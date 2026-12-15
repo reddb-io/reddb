@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.60.4
+
+### Patch Changes
+
+- [#3394](https://github.com/reddb-io/reddb/pull/3394) [`1a0c39d`](https://github.com/reddb-io/reddb/commit/1a0c39d3d90e898966808bbc99ea9bb0bbc0730b) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reduce allocations when serving HTTP Blob Cache GET hits and skip L2 promotions that would exceed the entire L1 or namespace budget.
+
 ## 1.60.3
 
 ### Patch Changes
