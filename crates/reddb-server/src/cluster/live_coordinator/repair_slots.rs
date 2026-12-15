@@ -119,4 +119,44 @@ mod tests {
         order.sort_unstable();
         assert_eq!(*order, [1, 2, 3, 4]);
     }
+
+    #[tokio::test]
+    async fn a_slow_urgent_transfer_does_not_starve_or_get_cancelled() {
+        let slots = &RepairSlots::default();
+        let started = &Barrier::new(2);
+        let waiting = &AtomicBool::new(false);
+        let completed = &Mutex::new(Vec::new());
+        let stalled = &tokio::sync::Notify::new();
+        let resume = &tokio::sync::Notify::new();
+        let run = slots.run(
+            vec![1, 2, 3],
+            false,
+            |&id| id == 3 && waiting.load(Ordering::Relaxed),
+            |id| async move {
+                match id {
+                    1 => {
+                        started.wait().await;
+                        waiting.store(true, Ordering::Relaxed);
+                        slots.yield_block().await;
+                        resume.notify_one();
+                        stalled.notify_one();
+                    }
+                    2 => {
+                        started.wait().await;
+                        stalled.notified().await;
+                    }
+                    3 => resume.notified().await,
+                    _ => unreachable!(),
+                }
+                completed.lock().push(id);
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .unwrap();
+        assert_eq!(completed.lock()[0], 1);
+        completed.lock().sort_unstable();
+        assert_eq!(*completed.lock(), [1, 2, 3]);
+        assert!(slots.handoff.lock().is_none());
+    }
 }

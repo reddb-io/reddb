@@ -1061,6 +1061,7 @@ pub struct LiveClusterCoordinator {
     last_reconcile_ms: AtomicU64,
     repair_cursor: AtomicU64,
     repair_slots: repair_slots::RepairSlots,
+    blocked_mirror_writes: AtomicU64,
     /// Tracks when a live hot-mirror first fell behind its owner so transient
     /// in-flight writes never trigger unnecessary snapshot backfills while
     /// stalled/rejoined replicas are healed promptly.
@@ -1140,6 +1141,7 @@ impl LiveClusterCoordinator {
             last_reconcile_ms: AtomicU64::new(0),
             repair_cursor: AtomicU64::new(0),
             repair_slots: Default::default(),
+            blocked_mirror_writes: AtomicU64::new(0),
             lag_first_seen: Mutex::new(HashMap::new()),
             evicted_range_rows_total: Arc::new(AtomicU64::new(0)),
             healed_ranges_total: AtomicU64::new(0),
@@ -8188,7 +8190,9 @@ impl LiveClusterCoordinator {
         // without growing the reorder buffer while a replacement is offline.
         while !req.is_range_snapshot && !matches!(state.snapshot, SnapshotInstall::Idle) {
             mirror.waiting_for_base.fetch_add(1, Ordering::Relaxed);
+            self.blocked_mirror_writes.fetch_add(1, Ordering::Release);
             let wait = mirror.applied_cv.wait_until(&mut state, wait_deadline);
+            self.blocked_mirror_writes.fetch_sub(1, Ordering::Release);
             mirror.waiting_for_base.fetch_sub(1, Ordering::Relaxed);
             if wait.timed_out() || !still_current(&state) {
                 return ClusterRangeBatchReply {
@@ -8612,7 +8616,9 @@ impl LiveClusterCoordinator {
     }
 
     pub(crate) async fn yield_background_repair(&self, collection: &str, range: u64) {
-        if !self.reconcile_in_progress.load(Ordering::Acquire) {
+        if self.blocked_mirror_writes.load(Ordering::Acquire) == 0
+            || !self.reconcile_in_progress.load(Ordering::Acquire)
+        {
             return;
         }
         let key = (self.config.node_id.clone(), collection.to_owned(), range);
