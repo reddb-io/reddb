@@ -22,7 +22,7 @@ body {
   margin: 0; color: var(--ink); background: var(--page); font: 1rem/1.55 var(--reddb-font-family-sans); }
 body[data-color-scheme="dark"] { color-scheme: dark; --accent: var(--reddb-color-red-300); }
 a { color: inherit; text-underline-offset: .2em; }
-a:hover { color: var(--accent); }
+a:where(:hover) { color: var(--accent); }
 :focus-visible { outline: 3px solid var(--reddb-color-focus); outline-offset: 2px; }
 button, textarea, input { font: inherit; color: inherit; }
 button { cursor: pointer; }
