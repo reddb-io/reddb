@@ -78,6 +78,31 @@ after(async () => {
   if (temporary) await rm(temporary, { recursive: true, force: true })
 })
 
+test('the embedded allocator batches memory growth and preserves live allocations', async () => {
+  const module = await WebAssembly.compile(await readFile(resolve(root, 'src/wasm/reddb_ffi.wasm')))
+  const imports = {}
+  for (const entry of WebAssembly.Module.imports(module)) {
+    (imports[entry.module] ??= {})[entry.name] = () => assert.fail('unexpected host call: ' + entry.name)
+  }
+  const { memory, malloc, free } = new WebAssembly.Instance(module, imports).exports
+  let size = memory.buffer.byteLength
+  let growths = 0
+  const pointers = []
+  for (let i = 0; i < 128; i++) {
+    const ptr = malloc(60000)
+    assert.ok(ptr)
+    pointers.push(ptr)
+    if (memory.buffer.byteLength !== size) growths++
+    size = memory.buffer.byteLength
+    new Uint8Array(memory.buffer, ptr, 60000).fill(i)
+  }
+  for (const [i, ptr] of pointers.entries()) {
+    assert.ok(new Uint8Array(memory.buffer, ptr, 60000).every(value => value === i))
+    free(ptr)
+  }
+  assert.ok(growths <= 10, 'expected about eight 1 MiB increments, saw ' + growths)
+})
+
 const providerBrowsers = { chromium, firefox, webkit }
 for (const name of selected) test(`${name}: SQL comments and whitespace preserve statement results in WASM`, async () => {
   const browser = await browsers[name].launch()

@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { copyFileSync, mkdirSync, readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -18,8 +19,15 @@ if (!env.CC_wasm32_wasip1 || !env.AR_wasm32_wasip1 || !env.WASI_SYSROOT) {
   env.AR_wasm32_wasip1 ??= join(sdk, 'bin', 'llvm-ar' + ext)
   env.WASI_SYSROOT ??= join(sdk, 'share', 'wasi-sysroot')
 }
+// Include the source digest in the link argument so Cargo relinks after C edits.
+const heap = join(root, 'packages/browser/scripts/wasm-heap.c')
+const digest = createHash('sha256').update(readFileSync(heap)).digest('hex').slice(0, 16)
+const object = join(metadata.target_directory, 'wasm-heap-' + digest + '.o')
+mkdirSync(metadata.target_directory, { recursive: true })
+execFileSync(env.CC_wasm32_wasip1, ['--target=wasm32-wasip1', '--sysroot=' + env.WASI_SYSROOT,
+  '-O3', '-c', heap, '-o', object], { cwd: root, stdio: 'inherit', env })
 const args = ['rustc', '--locked', '-p', 'reddb-io-ffi', '--lib', '--release', '--target', 'wasm32-wasip1', '--',
-  '-C', 'strip=symbols',
+  '-C', 'strip=symbols', '-C', 'link-arg=--wrap=sbrk', '-C', 'link-arg=' + object,
   '-C', 'link-arg=-zstack-size=8388608', '-C', 'link-arg=--export=malloc', '-C', 'link-arg=--export=free']
 execFileSync('cargo', ['+' + toolchain, ...args], { cwd: root, stdio: 'inherit', env })
 mkdirSync(out, { recursive: true })
