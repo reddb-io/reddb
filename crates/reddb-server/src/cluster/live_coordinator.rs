@@ -3168,7 +3168,8 @@ impl LiveClusterCoordinator {
         // and discard a plan if the leader or placement changed during I/O.
         let repairs_this_pass = repairs.len();
         let catalog_writer = tokio::sync::Mutex::new(());
-        let mut transfers = repairs.into_iter().map(|(key, range, repair)| {
+        use futures_util::StreamExt;
+        let transfers = repairs.into_iter().map(|(key, range, repair)| {
             let writer = &catalog_writer;
             async move {
                 let (replica, collection, rid) = &key;
@@ -3184,7 +3185,7 @@ impl LiveClusterCoordinator {
                         tokio::time::sleep(delay).await;
                     }
                     // A delayed heartbeat or live WAL may have caught up while
-                    // the previous pair transferred. Never reset a moving target.
+                    // earlier ranges transferred. Never reset a moving target.
                     let current = self.promotion_watermark(&range, replica).map(|(_, lsn)| lsn);
                     if current != *reported {
                         self.lag_first_seen.lock().remove(&key);
@@ -3264,13 +3265,10 @@ impl LiveClusterCoordinator {
                 self.healed_ranges_total.fetch_add(1, Ordering::Relaxed);
             }
         });
-        while let Some(first) = transfers.next() {
-            if let Some(second) = transfers.next() {
-                tokio::join!(first, second);
-            } else {
-                first.await;
-            }
-        }
+        // Refill a free slot immediately, even if the other range needs a full copy.
+        futures_util::stream::iter(transfers)
+            .for_each_concurrent(2, |transfer| transfer)
+            .await;
 
         // 3. Automated cold-tier Reed-Solomon archival, retention rotation,
         //    and hot-range online auto-split (bounded so background policy work
