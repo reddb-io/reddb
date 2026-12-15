@@ -602,12 +602,23 @@ pub type PendingRangeInstalls =
     std::collections::BTreeMap<String, std::collections::BTreeMap<u64, u16>>;
 
 pub fn load_range_installs(data_path: &Path) -> RdbFileResult<PendingRangeInstalls> {
-    let path = crate::primary_replica_root(data_path).join("range-installs.json");
-    match fs::read(path) {
+    let root = crate::primary_replica_root(data_path);
+    match fs::read(root.join("range-installs.json")) {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(|err| {
             RdbFileError::InvalidOperation(format!("invalid range install state: {err}"))
         }),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            // Windows also reports NotFound for a path through a regular file.
+            // Only an absent state directory or a missing marker is a clean boot.
+            match fs::metadata(root) {
+                Ok(meta) if meta.is_dir() => Ok(Default::default()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+                Ok(_) => Err(RdbFileError::InvalidOperation(
+                    "invalid range install state directory".into(),
+                )),
+                Err(e) => Err(e.into()),
+            }
+        }
         Err(err) => Err(err.into()),
     }
 }

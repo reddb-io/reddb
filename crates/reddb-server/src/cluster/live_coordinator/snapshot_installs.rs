@@ -150,4 +150,14 @@ mod tests {
         assert!(installs.state.read().pending["orders"].contains_key(&1));
         assert!(SnapshotInstalls::default().load(&path).is_err());
     }
+
+    #[test]
+    fn a_truncated_marker_blocks_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node.rdb");
+        let root = reddb_file::primary_replica_root(&path);
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("range-installs.json"), br#"{"orders":{"1":"#).unwrap();
+        assert!(SnapshotInstalls::default().load(&path).is_err());
+    }
 }
