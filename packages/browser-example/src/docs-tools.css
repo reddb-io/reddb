@@ -9,6 +9,9 @@
 @import '../../../vendor/ds/tokens/density-compact.css';
 @import '../../../vendor/ds/tokens/density-spacious.css';
 @source './DocsNavigation.svelte';
+@source './RestLab.svelte';
+@source '../../../vendor/ds/kits/base/src/{Input,Field,Textarea,CodeBlock,ToggleGroup}.svelte';
+@source '../../../vendor/ds/kits/base/src/{input,field,textarea,code-block,toggle-group}*.ts';
 @source '../../../vendor/ds/kits/base/src/heading.variants.ts';
 @source '../../../vendor/ds/kits/app/src/composites/sidebar-*.variants.ts';
 @source '../../../vendor/ds/kits/app/src/composites/Sidebar*.svelte';

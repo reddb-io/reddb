@@ -1554,6 +1554,50 @@ test('previous Guide bookmarks retain their query and heading under the section 
   } finally { await page.close() }
 })
 
+test('the local REST lab routes fetch to the SQL file, including on offline reload', { timeout: 180000 }, async () => {
+  const page = await browser.newPage()
+  try {
+    const downloads = []
+    page.on('request', request => {
+      if (/flight-sample\.rdb|flight-directory-/.test(request.url())) downloads.push(request.url())
+    })
+    await page.goto(url + 'lab/rest/')
+    const publish = page.getByRole('button', { name: 'Publish locally' })
+    const response = page.locator('[data-rest-response]')
+    await publish.click()
+    await response.filter({ hasText: /200 GET/ }).waitFor({ timeout: 120000 })
+    assert.match(await response.innerText(), /\[\]/)
+    assert.deepEqual(downloads, [])
+    const call = (method, path, body) => page.evaluate(async ({ method, path, body }) => {
+      const reply = await fetch('/rest/v1/' + path, { method, body, headers: { 'Content-Type': 'application/json' } })
+      return { status: reply.status, text: await reply.text() }
+    }, { method, path, body })
+    assert.equal((await call('GET', 'private')).status, 404)
+    assert.equal((await call('POST', 'notes', '{')).status, 400)
+    assert.equal((await call('POST', 'notes', 'x'.repeat(8193))).status, 413)
+    assert.equal((await call('POST', 'notes', '{"id":1,"body":"Hello","other":2}')).status, 422)
+    await page.getByText('POST', { exact: true }).first().click()
+    await page.getByRole('button', { name: 'Send POST' }).click()
+    await response.filter({ hasText: /201 POST/ }).waitFor()
+    await page.getByRole('button', { name: 'Run example' }).click()
+    await finished(page)
+    assert.deepEqual(await cells(page), ['1', 'Hello'])
+    await closeExplorer(page)
+    await page.context().setOffline(true)
+    await page.reload()
+    assert.equal((await call('GET', 'notes')).status, 404)
+    await publish.click()
+    await response.filter({ hasText: 'Hello' }).waitFor()
+    assert.equal((await call('PATCH', 'notes/1', '{"id":2}')).status, 422)
+    assert.ok([200, 204].includes((await call('PATCH', 'notes/1', '{"body":"offline"}')).status))
+    assert.deepEqual(JSON.parse((await call('GET', 'notes?body=eq.offline')).text), [{ id: 1, body: 'offline' }])
+    assert.equal((await call('DELETE', 'notes/1')).status, 204)
+    assert.equal((await call('GET', 'notes/1')).status, 404)
+    await page.getByRole('button', { name: 'Unpublish' }).click()
+    assert.equal((await call('GET', 'notes')).status, 404)
+  } finally { await page.close() }
+})
+
 test('documentation preferences survive links and reloads and keep the landing title readable', async () => {
   const page = await browser.newPage({ colorScheme: 'light' })
   try {

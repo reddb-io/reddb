@@ -3,6 +3,8 @@ import { BookOpen, FlaskConical, Cpu, Layers, Plug, Server, Terminal, Type } fro
 import ConsentBanner from '../vendor/docs-ds/rio-consent/ConsentBanner.svelte'
 import { startDocsMeasurement } from './docs-measurement'
 import DocsTools from './DocsTools.svelte'
+import RestLab from './RestLab.svelte'
+import { listenRest } from './local-rest'
 import DocsNativeValues from './DocsNativeValues.svelte'
 import type { Result } from './docs-graph'
 import DocsNavigation from './DocsNavigation.svelte'
@@ -99,6 +101,19 @@ if (location.hostname === 'docs.reddb.io' && navigator.onLine) {
   const settings = document.querySelector<HTMLButtonElement>('[data-cookie-settings]')!
   settings.hidden = false
   settings.addEventListener('click', () => window.dispatchEvent(new Event('rdb:consent-open')))
+}
+
+const restLab = document.querySelector<HTMLElement>('[data-rest-lab]')
+if (restLab) {
+  listenRest()
+  mount(RestLab, { target: surface(restLab, 'comfortable'), props: {
+    async open() {
+      const { prepareLabWorker } = await import('./docs-fares')
+      await prepareLabWorker()
+      const { connect } = await import('./docs-engine')
+      return connect()
+    },
+  } })
 }
 
 const preferences = document.querySelector('#docs-preferences')
