@@ -411,17 +411,145 @@ impl RedDB {
         Ok(true)
     }
 
+    /// Older allocation fences could publish the new header while all native
+    /// summaries still belonged to the previous generation. Only replay a
+    /// fully proven set of derived pages, never a catalog or WAL publication.
+    fn recover_stale_native_summaries(
+        &self,
+        metadata: &PhysicalMetadataFile,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::storage::engine::{Page, PageType, HEADER_SIZE, PAGE_SIZE};
+        use reddb_file as file;
+
+        let Some(pager) = self.store.pager() else {
+            return Ok(());
+        };
+        let _publication = self.store.vault_publication_lock.lock();
+        let _ownership = pager.lock_ownership_mutations();
+        let header = pager.physical_header()?;
+        if header.manifest_page == 0
+            || !self
+                .store
+                .read_native_manifest_summary(header.manifest_page)
+                .is_ok_and(|manifest| manifest.sequence < header.sequence)
+            || !Self::inspect_native_header_against_metadata(header, metadata).consistent
+        {
+            return Ok(());
+        }
+
+        // Never infer artifact descriptors or ownership from the live rows.
+        let Some(state) = self.native_physical_state() else {
+            return Ok(());
+        };
+        if state.registry.is_none()
+            || state.recovery.is_none()
+            || state.catalog.is_none()
+            || state.metadata_state.is_none()
+            || !state
+                .vector_artifact_pages
+                .as_ref()
+                .is_some_and(Vec::is_empty)
+            || header.vector_artifact_checksum
+                != file::native_store_page_checksum(
+                    &file::encode_native_vector_artifact_store_page(&[]),
+                )
+        {
+            return Ok(());
+        }
+        let summaries = [
+            (
+                header.collection_roots_page,
+                header.collection_roots_checksum,
+                file::encode_native_collection_roots_page(&metadata.superblock.collection_roots),
+            ),
+            (
+                header.registry_page,
+                header.registry_checksum,
+                file::encode_native_registry_summary_page(
+                    &self.native_registry_summary_from_metadata(metadata, &[], 0),
+                ),
+            ),
+            (
+                header.recovery_page,
+                header.recovery_checksum,
+                file::encode_native_recovery_summary_page(
+                    &Self::native_recovery_summary_from_metadata(metadata),
+                ),
+            ),
+            (
+                header.catalog_page,
+                header.catalog_checksum,
+                file::encode_native_catalog_summary_page(
+                    &Self::native_catalog_summary_from_metadata(metadata),
+                ),
+            ),
+            (
+                header.metadata_state_page,
+                header.metadata_state_checksum,
+                file::encode_native_metadata_state_summary_page(
+                    &Self::native_metadata_state_summary_from_metadata(metadata),
+                ),
+            ),
+            (
+                header.manifest_page,
+                header.manifest_checksum,
+                file::encode_native_manifest_summary_page(
+                    header.sequence,
+                    &metadata.manifest_events,
+                ),
+            ),
+        ];
+        // Validate the whole set before touching a single page. Distinct
+        // summary magics also reject stale pointers aliasing another role.
+        for (id, checksum, data) in &summaries {
+            if data.len() > PAGE_SIZE - HEADER_SIZE
+                || file::native_store_page_checksum(data) != *checksum
+            {
+                return Ok(());
+            }
+            let page = pager.read_page(*id)?;
+            if page.page_id() != *id
+                || page.verify_checksum().is_err()
+                || page.page_type().ok() != Some(PageType::NativeMeta)
+                || !page.as_bytes()[HEADER_SIZE..].starts_with(&data[..4])
+            {
+                return Ok(());
+            }
+        }
+        for (id, _, data) in summaries {
+            let mut page = Page::new(PageType::NativeMeta, id);
+            page.as_bytes_mut()[HEADER_SIZE..HEADER_SIZE + data.len()].copy_from_slice(&data);
+            if pager.is_read_only() {
+                page.update_checksum();
+                pager.restore_read_only_page(id, page)?;
+            } else {
+                // Keep the old manifest as the retry signal until all other
+                // images are durable, even if recovery itself is interrupted.
+                if id == header.manifest_page {
+                    pager.sync()?;
+                }
+                pager.write_page(id, page)?;
+            }
+        }
+        if !pager.is_read_only() {
+            pager.sync()?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn with_initialized_metadata(self) -> Result<Self, Box<dyn std::error::Error>> {
         let mut boot_metadata = None;
         if self.options.mode == StorageMode::Persistent {
             // A damaged authoritative record must never fall back to stale sidecars.
-            let has_internal_metadata = self.load_internal_physical_metadata()?.is_some();
+            let internal_metadata = self.load_internal_physical_metadata()?;
             // Load metadata without persisting (avoids blocking catalog snapshot on boot)
             match self.load_or_bootstrap_physical_metadata(false) {
                 Ok(metadata) => {
                     crate::reserved_fields::validate_physical_metadata_contracts(&metadata)
                         .map_err(|err| err.to_string())?;
-                    if !has_internal_metadata && !self.options.read_only {
+                    if let Some(internal) = &internal_metadata {
+                        self.recover_stale_native_summaries(internal)?;
+                    } else if !self.options.read_only {
                         self.persist_physical_metadata_record(&metadata)?;
                     }
                     boot_metadata = Some(metadata);
@@ -439,7 +567,7 @@ impl RedDB {
                     }
                 }
             }
-            // Skip repair on boot — deferred to first explicit persist_metadata() call.
+            // Defer a full catalog rebuild to the first explicit persist_metadata() call.
             // This avoids the recursive catalog_model_snapshot → physical_metadata loop
             // that caused stack overflow / 12-second hang on startup.
         }
@@ -1660,6 +1788,93 @@ fn current_unix_ms() -> u64 {
 #[cfg(test)]
 mod catalog_observation_tests {
     use super::*;
+
+    #[test]
+    fn reopen_recovers_only_proven_stale_native_summaries() {
+        use crate::storage::engine::PAGE_SIZE;
+        use std::fs;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("source.rdb");
+        let open = |path: &std::path::Path, read_only| {
+            crate::RedDBRuntime::with_options(
+                RedDBOptions::persistent(path)
+                    .with_bounded_disk_residency(true)
+                    .with_memory_budget(64 * 1024 * 1024)
+                    .with_read_only(read_only),
+            )
+            .unwrap()
+        };
+        let runtime = open(&path, false);
+        runtime
+            .execute_query("CREATE TABLE retained (v INTEGER)")
+            .unwrap();
+        runtime.checkpoint().unwrap();
+        let store = runtime.db().store();
+        let previous = store.physical_file_header().unwrap();
+        let old = fs::read(&path).unwrap();
+        runtime
+            .execute_query("INSERT INTO retained (v) VALUES (17)")
+            .unwrap();
+        runtime.checkpoint().unwrap();
+        let header = store.physical_file_header().unwrap();
+        assert!(header.sequence > previous.sequence);
+        let current = fs::read(&path).unwrap();
+        let pages = [
+            header.collection_roots_page,
+            header.registry_page,
+            header.recovery_page,
+            header.catalog_page,
+            header.metadata_state_page,
+            header.manifest_page,
+        ];
+        let range = |id: u32| {
+            let start = id as usize * PAGE_SIZE;
+            start..start + PAGE_SIZE
+        };
+        // Reproduce the leaked header with the previous, checksummed images.
+        // Also retry a crash after all but the last repair write.
+        for stale in [&pages[..], &pages[5..]] {
+            let copy = directory.path().join(format!("crash-{}.rdb", stale.len()));
+            let mut image = current.clone();
+            for &id in stale {
+                image[range(id)].copy_from_slice(&old[range(id)]);
+            }
+            fs::write(&copy, &image).unwrap();
+            for read_only in [true, false] {
+                let db = open(&copy, read_only);
+                let store = db.db().store();
+                assert_eq!(store.physical_file_header(), Some(header));
+                assert_eq!(store.get_collection("retained").unwrap().count(), 1);
+                for id in pages {
+                    let page = store.pager().unwrap().read_page(id).unwrap();
+                    assert_eq!(page.as_bytes().as_slice(), &current[range(id)], "page {id}");
+                }
+                let disk = fs::read(&copy).unwrap();
+                for id in pages {
+                    let expected = if read_only { &image } else { &current };
+                    assert_eq!(&disk[range(id)], &expected[range(id)], "page {id}");
+                }
+            }
+        }
+
+        // A mismatch in the final checksum must prevent even the first repair.
+        let mut inconsistent = header;
+        inconsistent.manifest_checksum ^= 1;
+        store.update_physical_file_header(inconsistent).unwrap();
+        store.pager().unwrap().sync().unwrap();
+        let mut image = fs::read(&path).unwrap();
+        for id in pages {
+            image[range(id)].copy_from_slice(&old[range(id)]);
+        }
+        let invalid = directory.path().join("unproven.rdb");
+        fs::write(&invalid, &image).unwrap();
+        let db = open(&invalid, true);
+        let store = db.db().store();
+        for id in pages {
+            let page = store.pager().unwrap().read_page(id).unwrap();
+            assert_eq!(page.as_bytes().as_slice(), &old[range(id)], "page {id}");
+        }
+    }
 
     #[test]
     fn summary_free_legacy_native_state_rebuilds_a_missing_sidecar_after_catalog_publication() {
