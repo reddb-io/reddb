@@ -919,7 +919,6 @@ fn cold_open_rebuilds_incomplete_legacy_runtime_indexes_before_queries() {
 
         // Refill both cache paths after DML invalidation. The v2 artifact
         // supplies the real false miss seen by the control-plane query.
-        std::thread::sleep(std::time::Duration::from_millis(1_100));
         for query in [LITERAL_QUERY, L2_QUERY] {
             let result = runtime.execute_query(query).expect("cache legacy miss");
             assert!(result.result.records.is_empty(), "{query}");
@@ -937,6 +936,11 @@ fn cold_open_rebuilds_incomplete_legacy_runtime_indexes_before_queries() {
             "legacy miss must be cached before the lifecycle gate closes"
         );
 
+        // The quiet period begins at insertion. Advance just this fixture's
+        // deadline and drive one promotion per entry without a wall-clock race.
+        runtime.inner.result_blob_entries.write().5 = Some(std::time::Instant::now());
+        runtime.promote_volatile_result_cache_entry();
+        runtime.promote_volatile_result_cache_entry();
         // Keep the literal in volatile L1 and evict the second query only from
         // the process map, leaving its encoded Blob Cache entry in L2.
         {

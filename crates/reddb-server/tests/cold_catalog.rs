@@ -217,6 +217,18 @@ fn cold_catalog_propagates_corruption_instead_of_reporting_an_empty_collection()
             "{view}: {error}"
         );
     }
+    let fenced = runtime
+        .execute_query("SELECT * FROM red.collections")
+        .expect_err("restoring bytes alone must not clear a failed proof");
+    assert!(
+        fenced.to_string().contains("proof mutation failed"),
+        "{fenced}"
+    );
+    let options = runtime.db().options().clone();
+    drop(manager);
+    drop(store);
+    drop(runtime);
+    let runtime = RedDBRuntime::with_options(options).expect("reopen after repair");
     assert_legacy_table_catalog(&runtime);
 }
 

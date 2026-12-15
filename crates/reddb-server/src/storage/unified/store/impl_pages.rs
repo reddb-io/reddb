@@ -5008,6 +5008,7 @@ mod checkpoint_work_tests {
                 .insert_auto("rows", row(id, id as i64))
                 .expect("insert");
         }
+        store.persist().expect("publish assigned row identities");
         let manager = store.get_collection("rows").expect("rows");
         let tree = store
             .btree_indices

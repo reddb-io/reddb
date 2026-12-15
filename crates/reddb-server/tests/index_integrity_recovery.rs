@@ -99,10 +99,10 @@ fn verify_rows(path: &Path, method: &str) {
             indexed.result.records[0].get("payload"),
             Some(&Value::text("current"))
         );
-        assert!(runtime
+        let findings = runtime
             .verify_persisted_indexes("records")
-            .expect("restored index must be complete, not just a scan fallback")
-            .is_empty());
+            .expect("restored index must be complete, not just a scan fallback");
+        assert!(findings.is_empty(), "{findings:?}");
         let scan = runtime
             .execute_query("SELECT id,org_id,payload FROM records ORDER BY id")
             .expect("all authoritative rows");
