@@ -2231,15 +2231,11 @@ fn a_reader_of_two_tables_does_not_deadlock_a_copy_that_cannot_be_deferred() {
     let directory = tempfile::tempdir().expect("temporary store");
     let runtime = wide_store(directory.path());
     let rows = 2 * crate::storage::unified::store::MAINTENANCE_PACED_FROM_ROWS as usize + 500;
-    for start in (0..rows).step_by(500) {
-        let values = (start..(start + 500).min(rows))
-            .map(|id| format!("({id}, 0)"))
-            .collect::<Vec<_>>()
-            .join(",");
-        runtime
-            .execute_query(&format!("INSERT INTO other (id, grp) VALUES {values}"))
-            .expect("load other");
-    }
+    // Copy the same rows in one statement, before starting the concurrent reader.
+    let copied = runtime
+        .execute_query("INSERT INTO other (id, grp) SELECT id, grp FROM wide")
+        .expect("load other");
+    assert_eq!(copied.affected_rows, rows as u64);
     runtime.checkpoint().expect("other on disk");
     // More changes than a delta takes: both tables are copied.
     for table in ["wide", "other"] {
