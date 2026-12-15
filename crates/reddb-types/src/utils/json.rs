@@ -3,6 +3,9 @@
 
 use std::fmt;
 
+// The nearest f64 to i64::MAX is 2^63, already outside the signed range.
+pub(crate) const I64_RANGE: std::ops::Range<f64> = (i64::MIN as f64)..-(i64::MIN as f64);
+
 /// Simplified JSON value representation.
 #[derive(Clone, Debug, PartialEq)]
 pub enum JsonValue {
@@ -143,8 +146,11 @@ impl JsonValue {
             JsonValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
             JsonValue::Integer(n) => out.push_str(&format!("{n}")),
             JsonValue::Number(n) => {
-                if n.fract() == 0.0 {
+                let integral = n.fract() == 0.0;
+                if integral && I64_RANGE.contains(n) {
                     out.push_str(&format!("{}", *n as i64));
+                } else if integral {
+                    out.push_str(&format!("{n:.0}"));
                 } else {
                     out.push_str(&format!("{}", n));
                 }
@@ -227,7 +233,7 @@ impl From<usize> for JsonValue {
     fn from(value: usize) -> JsonValue {
         i64::try_from(value)
             .map(JsonValue::Integer)
-            .unwrap_or_else(|_| JsonValue::Number(value as f64))
+            .unwrap_or_else(|_| JsonValue::Decimal(value.to_string()))
     }
 }
 
@@ -245,7 +251,7 @@ impl fmt::Display for JsonValue {
 
 /// Parser for JSON strings into [`JsonValue`].
 pub struct JsonParser<'a> {
-    input: &'a [u8],
+    input: &'a str,
     pos: usize,
     /// Current array/object nesting depth. Bounded by
     /// [`JSON_MAX_NESTING_DEPTH`] so a hostile body such as `[[[[…` cannot
@@ -262,7 +268,7 @@ impl<'a> JsonParser<'a> {
     /// Creates a new parser from input slice.
     pub fn new(input: &'a str) -> Self {
         Self {
-            input: input.as_bytes(),
+            input,
             pos: 0,
             depth: 0,
         }
@@ -359,6 +365,7 @@ impl<'a> JsonParser<'a> {
             }
         }
 
+        let mantissa_end = self.pos;
         if !self.eof() && (self.current_char() == b'e' || self.current_char() == b'E') {
             is_float = true;
             self.pos += 1;
@@ -373,8 +380,8 @@ impl<'a> JsonParser<'a> {
             }
         }
 
-        let slice = &self.input[start..self.pos];
-        let s = std::str::from_utf8(slice).map_err(|_| "invalid UTF-8 in number".to_string())?;
+        // Only ASCII bytes were consumed, so both offsets are UTF-8 boundaries.
+        let s = &self.input[start..self.pos];
         if !is_float {
             if let Ok(value) = s.parse::<i64>() {
                 return Ok(JsonValue::Integer(value));
@@ -384,10 +391,16 @@ impl<'a> JsonParser<'a> {
         if should_preserve_decimal_text(s) {
             return Ok(JsonValue::Decimal(s.to_string()));
         }
-        let value = s
-            .parse::<f64>()
-            .map_err(|_| "failed to parse number".to_string())?;
-        if !value.is_finite() {
+        let Ok(value) = s.parse::<f64>() else {
+            return Err("failed to parse number".to_string());
+        };
+        // Preserve underflow just like overflow. Exponent digits do not
+        // distinguish a true zero (0e-999) from a lost value (1e-999).
+        let underflow = value == 0.0
+            && self.input[start..mantissa_end]
+                .bytes()
+                .any(|digit| matches!(digit, b'1'..=b'9'));
+        if !value.is_finite() || underflow {
             return Ok(JsonValue::Decimal(s.to_string()));
         }
         Ok(JsonValue::Number(value))
@@ -430,8 +443,8 @@ impl<'a> JsonParser<'a> {
                                 // High surrogate — must be followed by a
                                 // `\uXXXX` low surrogate.
                                 if self.pos + 2 > self.input.len()
-                                    || self.input[self.pos] != b'\\'
-                                    || self.input[self.pos + 1] != b'u'
+                                    || self.input.as_bytes()[self.pos] != b'\\'
+                                    || self.input.as_bytes()[self.pos + 1] != b'u'
                                 {
                                     return Err(
                                         "expected low surrogate after high surrogate".to_string()
@@ -462,6 +475,7 @@ impl<'a> JsonParser<'a> {
                         _ => return Err("invalid escape sequence".to_string()),
                     }
                 }
+                0x00..=0x1f => return Err("unescaped control character in string".to_string()),
                 _ if ch < 0x80 => {
                     // ASCII fast path: byte == codepoint.
                     self.pos += 1;
@@ -475,9 +489,7 @@ impl<'a> JsonParser<'a> {
                     while self.peek_char().is_some_and(|byte| !byte.is_ascii()) {
                         self.pos += 1;
                     }
-                    let run = std::str::from_utf8(&self.input[start..self.pos])
-                        .map_err(|_| "invalid utf-8 in string body".to_string())?;
-                    result.push_str(run);
+                    result.push_str(&self.input[start..self.pos]);
                 }
             }
         }
@@ -594,16 +606,16 @@ impl<'a> JsonParser<'a> {
         if self.pos >= self.input.len() {
             None
         } else {
-            Some(self.input[self.pos])
+            Some(self.input.as_bytes()[self.pos])
         }
     }
 
     fn current_char(&self) -> u8 {
-        self.input[self.pos]
+        self.input.as_bytes()[self.pos]
     }
 
     fn remaining(&self) -> &[u8] {
-        &self.input[self.pos..]
+        &self.input.as_bytes()[self.pos..]
     }
 
     fn eof(&self) -> bool {

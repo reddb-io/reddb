@@ -25,6 +25,14 @@ path = "limits.rs"
 name = "upstream"
 path = "upstream/main.rs"
 
+[[test]]
+name = "base64_tables"
+path = "../../crates/reddb-types/src/encoding/base64.rs"
+
+[[test]]
+name = "regressions"
+path = "regressions.rs"
+
 [dev-dependencies]
 base64 = "=0.22.1"
 hex = "=0.4.3"

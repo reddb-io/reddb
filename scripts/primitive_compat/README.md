@@ -15,6 +15,33 @@ Quick checks run this command on changes to these tests, the lockfile and the co
 - [Upstream regression tests](upstream/README.md) exercise the production routines with fixed expectations from the releases we replaced. Their cases remain fixed even when Dependabot updates the reference crates.
 - `make test-fast` also runs two database targets. Run `cargo test --locked -p reddb-io-types --test legacy_row` for byte compatibility with a 63-column row written by the pre-change codec. Run `cargo test --locked -p reddb-io-server --test primitive_wire_compat` for PostgreSQL, RedWire, replication, a database from 1.46.0 and checkpoint/reopen tests.
 
+## Coverage and bug fixes
+
+Run the same checks as CI with Python 3.10+ and the pinned Rust toolchain.
+
+```sh
+rustup toolchain install 1.95.0 --profile minimal --component llvm-tools-preview
+python -B scripts/primitive_compat/test_coverage.py
+rustup run 1.95.0 python scripts/primitive_compat/check_coverage.py
+```
+
+Each file must reach **98% lines, 98% LLVM regions and 100% functions**. This includes the four replacement modules and both JSON modules. A missing file or empty counter fails. Regions record executable spans and do not prove every branch combination. Add new replacement sources to SOURCES and the workflow path filter.
+
+The coverage run builds the optimized comparison, boundary, Base64 table and regression targets. It uses a fresh profile directory and counts only production files. The private Base64 const builders also run at runtime against all symbols and lanes. The full upstream vectors run separately. No instrumentation ships with RedDB.
+
+For each fix, first reproduce the failure with a fixed expected result, then keep the test alongside the fix. Include the failing input and test name in the PR. Never update expected bytes solely to accept changed output.
+
+| Failure | Permanent checks |
+| --- | --- |
+| Wide integer digits rounded or clamped | compat.rs compares JSON to itoa. regressions.rs checks both writers, usize and limited buffers. |
+| Typed integer truncation, wrapping or saturation | limits.rs checks every width boundary. regressions.rs checks the float on each side of the signed and unsigned limits and invalid nested elements. |
+| Nonzero tiny numbers read as integer zero | regressions.rs distinguishes exponent underflow from true zero. |
+| Raw control characters accepted inside keys or strings | regressions.rs rejects all 32 control bytes. limits.rs checks the escaped forms for every Unicode scalar. |
+| Repeated validation of the remaining UTF-8 input | limits.rs parses a 336 KiB mixed string and checks both exact output and a coarse timeout for quadratic growth. |
+| Missing gzip negotiation after the runtime upgrade | crates/reddb-server/tests/grpc_compression_smoke.rs checks identity, gzip and zstd. |
+
+## Historical bytes
+
 The historical row came from the type registry examples plus boundary values in `crates/reddb-types/tests/legacy_row.rs`. We compiled the original `crates/reddb-types/src` from aedc001ce with jiff 0.2.41 and zstd 0.14.3 and saved `original_row().to_bytes()`. Do not regenerate the fixture with the current implementation to resolve a mismatch.
 
 If an update changes behavior, identify the smallest differing input and add it to the fixed tests before deciding whether RedDB should follow the change. An upstream API rename may only require adapting the comparison code. Passing these tests does not measure performance or establish that all upstream fixes apply. For speed comparisons, use `cargo bench -p reddb-io-types --bench primitives` on the same hardware and toolchain across revisions.

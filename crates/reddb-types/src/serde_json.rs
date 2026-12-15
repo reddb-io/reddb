@@ -1,4 +1,4 @@
-use crate::utils::json::{parse_json, JsonValue};
+use crate::utils::json::{parse_json, JsonValue, I64_RANGE};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::ops::{Index, IndexMut};
@@ -43,7 +43,7 @@ impl Value {
     pub fn as_i64(&self) -> Option<i64> {
         match self {
             Value::Integer(n) => Some(*n),
-            Value::Number(n) => Some(*n as i64),
+            Value::Number(n) if I64_RANGE.contains(n) => Some(*n as i64),
             Value::Decimal(n) => n.parse::<i64>().ok(),
             _ => None,
         }
@@ -52,7 +52,7 @@ impl Value {
     pub fn as_u64(&self) -> Option<u64> {
         match self {
             Value::Integer(n) if *n >= 0 => Some(*n as u64),
-            Value::Number(n) if *n >= 0.0 => Some(*n as u64),
+            Value::Number(n) if (0.0..(u64::MAX as f64)).contains(n) => Some(*n as u64),
             Value::Decimal(n) => n.parse::<u64>().ok(),
             _ => None,
         }
@@ -122,8 +122,11 @@ impl Value {
             Value::Bool(value) => out.write_str(if *value { "true" } else { "false" })?,
             Value::Integer(value) => write_i64(out, *value)?,
             Value::Number(value) => {
-                if value.fract() == 0.0 {
+                let integral = value.fract() == 0.0;
+                if integral && I64_RANGE.contains(value) {
                     write_i64(out, *value as i64)?;
+                } else if integral {
+                    write!(out, "{value:.0}")?;
                 } else {
                     write!(out, "{value}")?;
                 }

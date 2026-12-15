@@ -167,6 +167,14 @@ fn typed_integer_decode_never_truncates_wraps_or_saturates() {
 fn long_mixed_script_runs_cross_escaped_and_raw_boundaries() {
     let raw = "汉𠮷".repeat(16_384);
     let encoded = format!(r#""{raw}\u0000{raw}A\uD840\uDC00{raw}""#);
+    // Revalidating the remaining UTF-8 per scalar scanned over 16 GiB for
+    // this 336 KiB input. Allow seconds for a normally sub-millisecond parse.
+    let start = std::time::Instant::now();
     let decoded = json::from_str::<String>(&encoded).unwrap();
+    let elapsed = start.elapsed();
     assert_eq!(decoded, format!("{raw}\0{raw}A𠀀{raw}"));
+    assert!(
+        elapsed.as_secs() < 5,
+        "possible quadratic UTF-8 scan: {elapsed:?}"
+    );
 }
