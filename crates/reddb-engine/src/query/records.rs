@@ -70,39 +70,75 @@ fn sys_schema_with_row_columns(
                 return Arc::clone(layout);
             }
         }
-        let mut out: Vec<std::sync::Arc<str>> = Vec::with_capacity(11 + schema.len());
-        for name in schema.iter() {
-            out.push(std::sync::Arc::from(name.as_str()));
-        }
-        // Canonical r* system envelope (reserved everywhere, never collides).
-        out.push(sys_key_rid());
-        out.push(sys_key_rcollection());
-        out.push(sys_key_rkind());
-        out.push(sys_key_rtenant());
-        out.push(sys_key_rcreated_at());
-        out.push(sys_key_rupdated_at());
-        // Legacy unprefixed envelope aliases only when NOT declared by the user
-        // table (declared columns `collection`, `kind`, `tenant`, `created_at`,
-        // `updated_at` always take precedence!).
-        if !schema.iter().any(|name| name == "collection") {
-            out.push(sys_key_collection());
-        }
-        if !schema.iter().any(|name| name == "kind") {
-            out.push(sys_key_kind());
-        }
-        if !schema.iter().any(|name| name == "tenant") {
-            out.push(sys_key_tenant());
-        }
-        if !schema.iter().any(|name| name == "created_at") {
-            out.push(sys_key_created_at());
-        }
-        if !schema.iter().any(|name| name == "updated_at") {
-            out.push(sys_key_updated_at());
-        }
-        let arc = std::sync::Arc::new(out);
+        let arc = projected_row_schema(schema);
         *slot = Some((Arc::clone(schema), Arc::clone(&arc)));
         arc
     })
+}
+
+/// Shared layout for scans and compiled index projections.
+pub fn projected_row_schema(schema: &[String]) -> std::sync::Arc<Vec<std::sync::Arc<str>>> {
+    let mut out: Vec<std::sync::Arc<str>> = Vec::with_capacity(11 + schema.len());
+    for name in schema.iter() {
+        out.push(std::sync::Arc::from(name.as_str()));
+    }
+    // Canonical r* system envelope (reserved everywhere, never collides).
+    out.push(sys_key_rid());
+    out.push(sys_key_rcollection());
+    out.push(sys_key_rkind());
+    out.push(sys_key_rtenant());
+    out.push(sys_key_rcreated_at());
+    out.push(sys_key_rupdated_at());
+    // Legacy unprefixed envelope aliases only when NOT declared by the user
+    // table (declared columns `collection`, `kind`, `tenant`, `created_at`,
+    // `updated_at` always take precedence!).
+    if !schema.iter().any(|name| name == "collection") {
+        out.push(sys_key_collection());
+    }
+    if !schema.iter().any(|name| name == "kind") {
+        out.push(sys_key_kind());
+    }
+    if !schema.iter().any(|name| name == "tenant") {
+        out.push(sys_key_tenant());
+    }
+    if !schema.iter().any(|name| name == "created_at") {
+        out.push(sys_key_created_at());
+    }
+    if !schema.iter().any(|name| name == "updated_at") {
+        out.push(sys_key_updated_at());
+    }
+    std::sync::Arc::new(out)
+}
+
+/// Append the public envelope after the selected values, preserving user aliases.
+pub fn projected_table_row(
+    entity: &UnifiedEntity,
+    row: &crate::storage::entity::RowData,
+    sys_schema: std::sync::Arc<Vec<std::sync::Arc<str>>>,
+    mut values: Vec<Value>,
+) -> UnifiedRecord {
+    let created_at = entity.created_at;
+    let updated_at = entity.updated_at;
+    let first_alias = values.len() + 6;
+    let col_val = Value::text(entity.kind.collection());
+    let kind_val = Value::text(public_row_kind(row));
+    let tenant_val = runtime_row_tenant_value(row);
+    values.push(Value::UnsignedInteger(entity.logical_id().raw()));
+    values.push(col_val.clone());
+    values.push(kind_val.clone());
+    values.push(tenant_val.clone());
+    values.push(Value::UnsignedInteger(created_at));
+    values.push(Value::UnsignedInteger(updated_at));
+    for legacy in sys_schema.iter().skip(first_alias) {
+        values.push(match legacy.as_ref() {
+            "collection" => col_val.clone(),
+            "kind" => kind_val.clone(),
+            "tenant" => tenant_val.clone(),
+            "created_at" => Value::UnsignedInteger(created_at),
+            _ => Value::UnsignedInteger(updated_at),
+        });
+    }
+    UnifiedRecord::from_columnar(sys_schema, values)
 }
 
 fn runtime_row_tenant_value(row: &crate::storage::entity::RowData) -> Value {
@@ -203,8 +239,6 @@ fn public_row_kind(row: &crate::storage::entity::RowData) -> &'static str {
 /// in the output record.
 #[inline]
 pub fn runtime_table_record_lean_ref(entity: &UnifiedEntity) -> Option<UnifiedRecord> {
-    let created_at = entity.created_at;
-    let updated_at = entity.updated_at;
     let row = match &entity.data {
         EntityData::Row(row) => row,
         // Issue #414: graph/vector/queue/etc. entities must surface in
@@ -227,25 +261,7 @@ pub fn runtime_table_record_lean_ref(entity: &UnifiedEntity) -> Option<UnifiedRe
         let sys_schema = sys_schema_with_row_columns(schema);
         let mut values: Vec<Value> = Vec::with_capacity(sys_schema.len());
         values.extend(row.columns.iter().cloned());
-        let col_val = Value::text(entity.kind.collection());
-        let kind_val = Value::text(public_row_kind(row));
-        let tenant_val = runtime_row_tenant_value(row);
-        values.push(Value::UnsignedInteger(entity.logical_id().raw()));
-        values.push(col_val.clone());
-        values.push(kind_val.clone());
-        values.push(tenant_val.clone());
-        values.push(Value::UnsignedInteger(created_at));
-        values.push(Value::UnsignedInteger(updated_at));
-        for legacy in &sys_schema[schema.len() + 6..] {
-            values.push(match legacy.as_ref() {
-                "collection" => col_val.clone(),
-                "kind" => kind_val.clone(),
-                "tenant" => tenant_val.clone(),
-                "created_at" => Value::UnsignedInteger(created_at),
-                _ => Value::UnsignedInteger(updated_at),
-            });
-        }
-        let mut record = UnifiedRecord::from_columnar(sys_schema, values);
+        let mut record = projected_table_row(entity, row, sys_schema, values);
         fill_document_body_fields(&mut record, None, document_row_body_bytes(row).as_deref());
         Some(record)
     } else {
