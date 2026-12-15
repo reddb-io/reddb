@@ -338,8 +338,13 @@ impl LiveClusterCoordinator {
                 )
             }
             _ => {
-                self.stream_snapshot(&range, &target.node_id, &target.grpc_addr)
-                    .await?
+                self.stream_snapshot(
+                    &range,
+                    &target.node_id,
+                    &target.grpc_addr,
+                    req.replace_mirror_id.is_empty(),
+                )
+                .await?
             }
         };
         let _proposal = self.mirror_rebalance.lock().await;

@@ -816,6 +816,9 @@ pub enum ClusterCatalogEvent {
     },
 }
 
+// A displaced owner may be the sole candidate to fill its former range.
+type Evictions = BTreeMap<(String, u16, u16), Option<WireRangeOwnership>>;
+
 enum SnapshotInstall {
     Idle,
     /// The base may be partially evicted or applied. Only a fresh reset is safe.
@@ -835,7 +838,7 @@ struct RangeMirrorState {
     snapshot: SnapshotInstall,
     /// Small, already applied suffix available if this mirror becomes owner.
     applied_tail: VecDeque<ChangeRecord>,
-    /// Only a restarted mirror with no interrupted durable install may resume.
+    /// Only a fenced returning holder with no interrupted install may resume.
     resume_epoch: Option<u64>,
     last_epoch: u64,
     last_term: u64,
@@ -1373,7 +1376,7 @@ impl LiveClusterCoordinator {
         }
         // A range can leave and return within one committed prefix. Physical
         // deletion is safe only against its final placement, never an old epoch.
-        let mut evictions = BTreeSet::new();
+        let mut evictions = Evictions::new();
         let mut max_applied = already;
         for entry in entries {
             if entry.index <= already || entry.index > commit_index {
@@ -1386,12 +1389,12 @@ impl LiveClusterCoordinator {
             }
             max_applied = max_applied.max(entry.index);
         }
-        self.applied_cp_index.store(max_applied, Ordering::Release);
         self.schedule_evictions(evictions);
+        self.applied_cp_index.store(max_applied, Ordering::Release);
     }
 
     fn apply_catalog_event(&self, event: ClusterCatalogEvent) {
-        let mut evictions = BTreeSet::new();
+        let mut evictions = Evictions::new();
         self.apply_catalog_change(event, &mut evictions);
         self.schedule_evictions(evictions);
     }
@@ -1399,7 +1402,7 @@ impl LiveClusterCoordinator {
     fn apply_catalog_change(
         &self,
         event: ClusterCatalogEvent,
-        evictions: &mut BTreeSet<(String, u16, u16)>,
+        evictions: &mut Evictions,
     ) {
         match event {
             ClusterCatalogEvent::EstablishCollection {
@@ -1435,10 +1438,10 @@ impl LiveClusterCoordinator {
                 }
             }
             ClusterCatalogEvent::UpdateRange { range } => {
-                self.apply_range_updates_batch(vec![range], evictions);
+                self.apply_range_updates_batch(vec![range], false, evictions);
             }
             ClusterCatalogEvent::FailoverRanges { ranges } => {
-                self.apply_range_updates_batch(ranges, evictions);
+                self.apply_range_updates_batch(ranges, true, evictions);
                 // The previous page was planned against a different set of owners.
                 self.repair_cursor.store(0, Ordering::Relaxed);
             }
@@ -1491,16 +1494,17 @@ impl LiveClusterCoordinator {
     fn apply_range_updates_batch(
         &self,
         ranges: Vec<WireRangeOwnership>,
-        evictions: &mut BTreeSet<(String, u16, u16)>,
+        failover: bool,
+        evictions: &mut Evictions,
     ) {
         let mut left_ranges = Vec::new();
         {
             let mut catalog = self.catalog.write();
             for range in ranges {
                 if let Ok(entry) = range.to_range_ownership() {
-                    let was_holder = catalog
+                    let previous = catalog
                         .range(entry.collection(), entry.range_id())
-                        .is_some_and(|prev| prev.role_of(&self.local_identity) != RangeRole::NoCopy);
+                        .map_or(RangeRole::NoCopy, |prev| prev.role_of(&self.local_identity));
                     let now_holder = entry.role_of(&self.local_identity) != RangeRole::NoCopy;
                     let coll_name = entry.collection().as_str().to_string();
                     let rid = entry.range_id().value();
@@ -1510,9 +1514,10 @@ impl LiveClusterCoordinator {
                     let slots = (coll_name, range.slot_start, range.slot_end);
                     if now_holder {
                         evictions.remove(&slots);
-                    } else if was_holder {
+                    } else if previous != RangeRole::NoCopy {
                         left_ranges.push((slots.0.clone(), rid));
-                        evictions.insert(slots);
+                        let displaced = failover && previous == RangeRole::Owner;
+                        evictions.insert(slots, displaced.then_some(range));
                     }
                 }
             }
@@ -1523,8 +1528,11 @@ impl LiveClusterCoordinator {
         }
     }
 
-    fn schedule_evictions(&self, evictions: BTreeSet<(String, u16, u16)>) {
-        for (coll_name, slot_start, slot_end) in evictions {
+    fn schedule_evictions(&self, evictions: Evictions) {
+        for ((coll_name, slot_start, slot_end), displaced) in evictions {
+            if displaced.is_some_and(|wire| self.retain_displaced_base(&wire)) {
+                continue;
+            }
             // Offload disk-backed eviction off the heartbeat path so
             // `handle_heartbeat` always responds in < 2ms even on large ranges.
             if let (Some(handle), Ok(runtime)) = (self.tokio_handle.get(), self.runtime_ref()) {
@@ -2571,7 +2579,7 @@ impl LiveClusterCoordinator {
                 self.config.node_id
             )));
         }
-        self.stream_snapshot(&range, target_node_id, target_grpc_addr)
+        self.stream_snapshot(&range, target_node_id, target_grpc_addr, false)
             .await
     }
 
@@ -2642,6 +2650,7 @@ impl LiveClusterCoordinator {
         range: &RangeOwnership,
         target_node_id: &str,
         target_grpc_addr: &str,
+        filling_vacancy: bool,
     ) -> RedDBResult<(u64, u64)> {
         let collection = range.collection().as_str();
         let range_id = range.range_id().value();
@@ -2701,7 +2710,8 @@ impl LiveClusterCoordinator {
 
         let total_sent = snapshot_records.len() as u64;
         if range.owner() == &self.local_identity
-            && range.role_of(&node_identity_for_id(target_node_id)) == RangeRole::Replica
+            && (filling_vacancy
+                || range.role_of(&node_identity_for_id(target_node_id)) == RangeRole::Replica)
             && snapshot_lsn > 0
             && self.supervisor.has_valid_cluster_lease()
         {
@@ -5876,6 +5886,7 @@ impl LiveClusterCoordinator {
                 };
                 records.push(record);
             }
+            let new_records = records.len();
             if highest_lsn > 0 {
                 self.record_owner_commit(
                     &coll_name,
@@ -5889,7 +5900,7 @@ impl LiveClusterCoordinator {
             let mut waiters = Vec::new();
             if !records.is_empty() && !replica_addrs.is_empty() {
                 let record_count = records.len() as u32;
-                let encoded_fragments = self.encode_for_mirrors(&records);
+                let encoded_fragments = self.encode_for_mirrors(&records, new_records);
                 for addr in &replica_addrs {
                     if let Some(rx) = self.enqueue_mirror_batch(
                         &coll_name,
@@ -7611,6 +7622,7 @@ impl LiveClusterCoordinator {
 
             for (idx, rinfo) in admitted.iter().enumerate() {
                 let highest_lsn = per_range_highest[idx];
+                let new_records = per_range_records[idx].len();
                 if highest_lsn > 0 {
                     self.record_owner_commit(
                         &coll_name,
@@ -7626,7 +7638,7 @@ impl LiveClusterCoordinator {
                     continue;
                 }
                 let record_count = records.len() as u32;
-                let encoded_fragments = self.encode_for_mirrors(records);
+                let encoded_fragments = self.encode_for_mirrors(records, new_records);
                 let mut waiters = Vec::with_capacity(rinfo.replica_addrs.len());
                 for addr in &rinfo.replica_addrs {
                     if let Some(rx) = self.enqueue_mirror_batch(
@@ -11505,13 +11517,20 @@ mod tests {
     pub(super) fn two_mirrored_ranges(
         runtime: RedDBRuntime,
     ) -> (Arc<LiveClusterCoordinator>, RangeOwnership, RangeOwnership) {
+        mirrored_ranges_with_inventory(runtime, None)
+    }
+
+    pub(super) fn mirrored_ranges_with_inventory(
+        runtime: RedDBRuntime,
+        inventory: Option<String>,
+    ) -> (Arc<LiveClusterCoordinator>, RangeOwnership, RangeOwnership) {
         let peers = vec![
             ClusterPeerInfo::data("node-1", "127.0.0.1:5001", "127.0.0.1:8001", ""),
             ClusterPeerInfo::data("node-2", "127.0.0.1:5002", "127.0.0.1:8002", ""),
             ClusterPeerInfo::data("node-3", "127.0.0.1:5003", "127.0.0.1:8003", ""),
         ];
         let sup_peers: Vec<_> = peers.iter().map(ClusterPeerInfo::to_supervisor_peer).collect();
-        let sup = SupervisorNode::new_data(
+        let sup = SupervisorNode::new_data_with_inventory(
             runtime,
             crate::replication::supervisor::SupervisorConfig::from_failover_profile(
                 "node-1",
@@ -11519,6 +11538,7 @@ mod tests {
                 sup_peers,
                 crate::replication::FailoverProfile::AGGRESSIVE,
             ),
+            inventory,
         );
         let cfg = ClusterConfig::new(
             "test-cluster",

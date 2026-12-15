@@ -188,11 +188,85 @@ fn decode_suffix(req: &ClusterRangeWalRequest) -> Option<(Vec<ChangeRecord>, BTr
 }
 
 impl LiveClusterCoordinator {
-    pub(super) fn encode_for_mirrors(&self, records: &[ChangeRecord]) -> Arc<Vec<u8>> {
+    // With a fixed inventory and RF equal to the data member count, this
+    // former owner is the only possible replacement. Keep its rows fenced
+    // and outside placement until the owner verifies and admits the copy.
+    pub(super) fn retain_displaced_base(&self, wire: &WireRangeOwnership) -> bool {
+        if self.supervisor.inventory_id().is_none()
+            || wire.hot_mirror_replicas.len() + 2 != usize::from(wire.replication_factor)
+            || !self
+                .runtime
+                .get()
+                .is_some_and(|r| r.db().options().data_path.is_some())
+        {
+            return false;
+        }
+        {
+            // A configured but not yet admitted node could fill the vacancy
+            // instead, leaving this non-holder fenced indefinitely.
+            let admitted = self.peers.read();
+            if admitted.values().filter(|p| !p.is_witness).count()
+                != usize::from(wire.replication_factor)
+                || self
+                    .config
+                    .peers
+                    .iter()
+                    .any(|p| !p.is_witness && !admitted.contains_key(&p.node_id))
+            {
+                return false;
+            }
+        }
+        let Ok(collection) = CollectionId::new(&wire.collection) else {
+            return false;
+        };
+        let catalog = self.catalog.read();
+        let Some(range) = catalog.range(&collection, RangeId::new(wire.range_id)) else {
+            return false;
+        };
+        if range.role_of(&self.local_identity) != RangeRole::NoCopy
+            || !range.compressed_archive_replicas().is_empty()
+            || WireRangeOwnership::from_range(range) != *wire
+        {
+            return false;
+        }
+        let retained = !self.range_install_incomplete(&wire.collection, wire.range_id);
+        if retained {
+            // A fresh state cannot acknowledge a live batch against the old
+            // owner cursor. Do not arm an interrupted durable snapshot.
+            let mut state = RangeMirrorState::new();
+            state.resume_epoch = Some(wire.ownership_epoch);
+            state.snapshot = SnapshotInstall::NeedsReset;
+            self.snapshot_installs
+                .begin(None, &wire.collection, wire.range_id, wire.slot_end)
+                .expect("in-memory fence does not write a file");
+            self.range_mirrors
+                .lock()
+                .entry((wire.collection.clone(), wire.range_id))
+                .or_insert_with(|| {
+                    Arc::new(RangeMirror {
+                        state: Mutex::new(state),
+                        applied_cv: Condvar::new(),
+                    })
+                });
+        }
+        true
+    }
+
+    pub(super) fn encode_for_mirrors(
+        &self,
+        records: &[ChangeRecord],
+        new_records: usize,
+    ) -> Arc<Vec<u8>> {
         let fragments = Arc::new(encode_change_record_fragments(records));
-        self.recovery_wal
-            .lock()
-            .retain(records, Arc::clone(&fragments));
+        // Promotion prepends already-applied history for live shippers.
+        // Keep the first new batch independently replayable for the old owner.
+        let fresh = &records[records.len() - new_records..];
+        let retained = if new_records == records.len() {
+            Arc::clone(&fragments)
+        } else {
+            Arc::new(encode_change_record_fragments(fresh))
+        };
+        self.recovery_wal.lock().retain(fresh, retained);
         fragments
     }
 
@@ -286,7 +360,15 @@ impl LiveClusterCoordinator {
             }
             let range = catalog.range(&collection, range_id)?;
             let wire = WireRangeOwnership::from_range(range);
-            (range.role_of(&self.local_identity) == RangeRole::Replica
+            let eligible = match range.role_of(&self.local_identity) {
+                RangeRole::Replica => true,
+                RangeRole::NoCopy => {
+                    range.hot_mirror_replicas().len() + 2 == range.placement().replication_factor()
+                        && range.compressed_archive_replicas().is_empty()
+                }
+                _ => false,
+            };
+            (eligible
                 && wire.ownership_epoch == req.ownership_epoch
                 && wire.owner_id == req.owner_id
                 && u32::from(wire.slot_start) == req.slot_start
@@ -296,7 +378,12 @@ impl LiveClusterCoordinator {
         let wire = current(&self.catalog.read())?;
         let lock = self.range_write_lock(&req.collection, req.range_id);
         let _guard = lock.lock();
-        let mirror = self.range_mirror_state(&req.collection, req.range_id);
+        // A probe cannot create a mirror before replay has armed its fence.
+        let mirror = self
+            .range_mirrors
+            .lock()
+            .get(&(req.collection.clone(), req.range_id))
+            .cloned()?;
         let mut state = mirror.state.lock();
         if state.resume_epoch != Some(req.ownership_epoch)
             || !state.pending.is_empty()
@@ -420,7 +507,7 @@ impl LiveClusterCoordinator {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{mirror_row, two_mirrored_ranges};
+    use super::super::tests::{mirror_row, mirrored_ranges_with_inventory, two_mirrored_ranges};
     use super::*;
 
     fn probe() -> ClusterRangeWalRequest {
@@ -434,6 +521,62 @@ mod tests {
             target_lsn: 2,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn early_probe_and_unadmitted_replacement_leave_no_orphan_fence() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = RedDBRuntime::with_options(crate::RedDBOptions::persistent(
+            dir.path().join("standby.rdb"),
+        ))
+        .unwrap();
+        let (mut peer, lower, _) =
+            mirrored_ranges_with_inventory(rt.clone(), Some("inventory".into()));
+        let vacancy = lower.update_replicas(vec![node_identity_for_id("node-3")]);
+        let wire = WireRangeOwnership::from_range(&vacancy);
+        peer.apply_catalog_event(ClusterCatalogEvent::UpdateRange {
+            range: wire.clone(),
+        });
+        assert!(peer.runtime.set(rt).is_ok());
+        peer.supervisor.persist_self_vote_and_term(1).unwrap();
+        let req = ClusterRangeWalRequest {
+            ownership_epoch: wire.ownership_epoch,
+            ..probe()
+        };
+        assert!(peer.handle_recover_range_wal(req).digest.is_empty());
+        assert!(!peer.range_mirrors.lock().contains_key(&("kv".into(), 0)));
+
+        Arc::get_mut(&mut peer)
+            .unwrap()
+            .config
+            .peers
+            .push(ClusterPeerInfo::data(
+                "node-4",
+                "127.0.0.1:5004",
+                "127.0.0.1:8004",
+                "",
+            ));
+        assert!(!peer.retain_displaced_base(&wire));
+        assert!(!peer.range_install_incomplete("kv", 0));
+        Arc::get_mut(&mut peer).unwrap().config.peers.pop();
+        assert!(peer.retain_displaced_base(&wire));
+        assert!(peer.range_install_incomplete("kv", 0));
+        assert_eq!(
+            peer.range_mirror_state("kv", 0).state.lock().resume_epoch,
+            Some(wire.ownership_epoch)
+        );
+    }
+
+    #[test]
+    fn promoted_owner_retains_new_writes_apart_from_the_predecessor_tail() {
+        let (peer, _, _) = two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
+        let records = [mirror_row(1, 1), mirror_row(2, 1)];
+        let live = peer.encode_for_mirrors(&records, 1);
+        assert_eq!(*live, encode_change_record_fragments(&records));
+        let mut request = probe();
+        let parts = peer.recovery_wal.lock().suffix(&mut request, 1).unwrap();
+        assert_eq!(request.base_lsn, 1);
+        assert_eq!(*parts[0], encode_change_record_fragments(&records[1..]));
     }
 
     #[test]
@@ -551,8 +694,8 @@ mod tests {
             .collect();
         records[0].lsn = 1;
         records[1].lsn = 2;
-        for corrupt in [false, true] {
-            let path = dir.path().join(format!("wal-{corrupt}.rdb"));
+        for (corrupt, displaced) in [(false, false), (true, false), (false, true), (true, true)] {
+            let path = dir.path().join(format!("wal-{corrupt}-{displaced}.rdb"));
             let open =
                 || RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).unwrap();
             let apply = |rt: &RedDBRuntime, rows: &[ChangeRecord]| {
@@ -568,13 +711,37 @@ mod tests {
                 rt.checkpoint().unwrap();
             }
             let rt = open();
-            let (peer, lower, _) = two_mirrored_ranges(rt.clone());
-            peer.applied_cp_index.store(1, Ordering::Release);
-            peer.attach_runtime(rt.clone(), tokio::runtime::Handle::current())
-                .unwrap();
-            if peer.supervisor.current_term() == 0 {
-                peer.supervisor.persist_self_vote_and_term(1).unwrap();
+            let (peer, mut lower, _) =
+                mirrored_ranges_with_inventory(rt.clone(), displaced.then(|| "inventory".into()));
+            if displaced {
+                assert!(peer.runtime.set(rt.clone()).is_ok());
+                let third = node_identity_for_id("node-3");
+                let prior = lower.transfer_to(
+                    peer.local_identity.clone(),
+                    [lower.owner().clone(), third.clone()],
+                );
+                peer.apply_catalog_event(ClusterCatalogEvent::UpdateRange {
+                    range: WireRangeOwnership::from_range(&prior),
+                });
+                lower = prior.transfer_to(lower.owner().clone(), [third]);
+                peer.apply_catalog_event(ClusterCatalogEvent::FailoverRanges {
+                    ranges: vec![WireRangeOwnership::from_range(&lower)],
+                });
+                assert_eq!(peer.evicted_range_rows_total(), 0);
+                assert_eq!(lower.role_of(&peer.local_identity), RangeRole::NoCopy);
+                assert!(peer.promotion_watermark(&lower, "node-1").is_none());
+            } else {
+                peer.applied_cp_index.store(1, Ordering::Release);
+                peer.attach_runtime(rt.clone(), tokio::runtime::Handle::current())
+                    .unwrap();
             }
+            let epoch = lower.epoch().value();
+            peer.supervisor.persist_self_vote_and_term(epoch).unwrap();
+            let probe = || ClusterRangeWalRequest {
+                ownership_epoch: epoch,
+                term: epoch,
+                ..probe()
+            };
             let mut req = probe();
             let wrong_owner = ClusterRangeWalRequest {
                 owner_id: "node-3".into(),
@@ -585,7 +752,7 @@ mod tests {
             assert_eq!(base.rows, 1);
             assert!(!base.applied);
             let full = RedDBRuntime::with_options(crate::RedDBOptions::persistent(
-                dir.path().join(format!("owner-{corrupt}.rdb")),
+                dir.path().join(format!("owner-{corrupt}-{displaced}.rdb")),
             ))
             .unwrap();
             apply(&full, &records);
@@ -597,7 +764,11 @@ mod tests {
             assert_eq!(base.digest, expected_images.0);
             req.target_digest = expected_images.1;
             req.base_lsn = 1;
-            req.wal = encode_change_batch_binary(&records[1..]);
+            let new_row = records[1]
+                .clone()
+                .with_term(epoch)
+                .with_range_authority(0, epoch);
+            req.wal = encode_change_batch_binary(&[new_row]);
             req.base_digest = vec![0; 32];
             assert!(!peer.handle_recover_range_wal(req.clone()).applied);
             assert_eq!(peer.handle_recover_range_wal(probe()).rows, 1);
@@ -608,6 +779,9 @@ mod tests {
             }
             let result = peer.handle_recover_range_wal(req.clone());
             assert_eq!(result.applied, !corrupt);
+            if displaced {
+                assert!(peer.promotion_watermark(&lower, "node-1").is_none());
+            }
             assert_eq!(peer.range_install_incomplete("kv", 0), corrupt);
             assert_eq!(
                 peer.local_range_applied_lsn("kv", 0),
