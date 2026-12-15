@@ -1,5 +1,7 @@
 """Validate a complete series before rendering paired cache measurements."""
+import argparse
 from collections import defaultdict
+import csv
 import itertools
 import json
 import math
@@ -9,6 +11,8 @@ import sys
 
 
 def summarize(config, rows):
+    if type(config["smoke"]) is not bool or config["control"] not in ("A", "B"):
+        raise ValueError("Invalid mode or control")
     grouped = defaultdict(dict)
     slots = set()
     smoke = config["smoke"]
@@ -29,6 +33,8 @@ def summarize(config, rows):
             raise ValueError("Invalid latency percentiles")
         if not all(math.isfinite(x) for x in row.values() if isinstance(x, float)):
             raise ValueError("Non-finite measurement")
+        if any(row[k] < 0 for k in ("cpu_us", "throttled_us", "delay99", "anonymous_kib")):
+            raise ValueError("Negative counter")
         if row["ops_s"] <= 0 or row["evictions"] < 0 or (tier == "l1" and row["evictions"]):
             raise ValueError("Invalid throughput or cache state")
         grouped[tier, rate, block][arm] = row
@@ -122,5 +128,78 @@ def write_report(path):
     print(f"{total:,} replies verified. See {path / 'report.md'}")
 
 
+def history(directory, output):
+    writer = csv.writer(output)
+    writer.writerow(
+        [
+            "started",
+            "node",
+            "arch",
+            "driver",
+            "scenario",
+            "base",
+            "candidate",
+            "base_sha256",
+            "candidate_sha256",
+            "control",
+            "blocks",
+            "throttled_blocks",
+            "base_p99_ms",
+            "candidate_p99_ms",
+            "paired_p99_pct",
+            "noise_pct",
+            "base_get_s",
+            "candidate_get_s",
+            "paired_get_pct",
+            "base_cpu_us",
+            "candidate_cpu_us",
+            "base_anon_kib",
+            "candidate_anon_kib",
+        ]
+    )
+    reports = [json.loads(file.read_bytes()) for file in directory.glob("*/summary.json")]
+    for report in sorted(reports, key=lambda data: data["run"]["started"]):
+        run = report["run"]
+        if run["smoke"]:
+            continue
+        a, b = run["artifacts"]["A"], run["artifacts"]["B"]
+        for key, cell in report["scenarios"].items():
+            p99, ops = cell["p99"], cell["ops_s"]
+            writer.writerow(
+                [
+                    run["started"],
+                    run["node"],
+                    run["arch"],
+                    run["runtime"]["driver"],
+                    key,
+                    a["name"],
+                    b["name"],
+                    a["sha256"],
+                    b["sha256"],
+                    run["control"],
+                    cell["blocks"],
+                    cell["throttled_blocks"],
+                    p99["A"],
+                    p99["B"],
+                    p99["paired_pct"],
+                    p99["control_abs_pct"],
+                    ops["A"],
+                    ops["B"],
+                    ops["paired_pct"],
+                    cell["cpu_us"]["A"],
+                    cell["cpu_us"]["B"],
+                    cell["anonymous_kib"]["A"],
+                    cell["anonymous_kib"]["B"],
+                ]
+            )
+
+
 if __name__ == "__main__":
-    write_report(Path(sys.argv[1]))
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("directory", type=Path)
+    cli.add_argument("--history", action="store_true", help="Export child runs as CSV")
+    args = cli.parse_args()
+    if args.history:
+        history(args.directory, sys.stdout)
+    else:
+        write_report(args.directory)
