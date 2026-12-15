@@ -42,7 +42,7 @@ jobs:
       - name: Compare changed primitives with locked reference crates
         run: |
           if ! git diff --quiet HEAD^ HEAD -- tests/primitive_compat \
-            crates/reddb-types/src/{encoding,encoding.rs,numeric.rs,text.rs}; then
+            crates/reddb-types/src/{encoding,encoding.rs,numeric.rs,serde_json.rs,text.rs,utils/json.rs}; then
             cargo +stable test --release --locked --manifest-path tests/primitive_compat/Cargo.toml
           fi
       - name: Verify npm platform executable packaging

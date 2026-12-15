@@ -8,6 +8,11 @@ version = "0.0.0"
 edition = "2021"
 publish = false
 
+[lib]
+path = "lib.rs"
+test = false
+doctest = false
+
 [[test]]
 name = "compat"
 path = "compat.rs"

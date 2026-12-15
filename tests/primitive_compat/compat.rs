@@ -1,17 +1,7 @@
 //! Run with cargo test --release --locked --manifest-path tests/primitive_compat/Cargo.toml.
-//! Compile the shipping modules directly to avoid pulling the server into this test.
-#[path = "../../crates/reddb-types/src/encoding/base64.rs"]
-mod b64;
-#[path = "../../crates/reddb-types/src/encoding/hex.rs"]
-mod hexadecimal;
-#[path = "../../crates/reddb-types/src/numeric.rs"]
-mod numeric;
-#[path = "../../crates/reddb-types/src/text.rs"]
-mod text;
-
-use b64::Base64;
 use base64::engine::general_purpose::{GeneralPurpose, STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
+use primitive_compat::{b64::Base64, hexadecimal, numeric, serde_json, text};
 
 const CODECS: [(Base64, GeneralPurpose); 2] = [
     (Base64::Standard, STANDARD),
@@ -154,6 +144,24 @@ fn decimal_outputs_match_itoa_across_widths_and_signs() {
             oracle.format(signed).as_bytes(),
             "{signed}"
         );
+    }
+}
+
+#[test]
+fn json_integer_bytes_and_round_trips_match_itoa() {
+    let mut oracle = itoa::Buffer::new();
+    for bits in samples()
+        .take(100_000)
+        .chain([0, 1 << 53, (1 << 53) + 1, 1 << 63, u64::MAX])
+    {
+        let unsigned = serde_json::to_string(&bits).unwrap();
+        assert_eq!(unsigned, oracle.format(bits));
+        assert_eq!(serde_json::from_str::<u64>(&unsigned).unwrap(), bits);
+
+        let signed = bits as i64;
+        let encoded = serde_json::to_string(&signed).unwrap();
+        assert_eq!(encoded, oracle.format(signed));
+        assert_eq!(serde_json::from_str::<i64>(&encoded).unwrap(), signed);
     }
 }
 

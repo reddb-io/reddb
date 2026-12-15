@@ -595,6 +595,61 @@ mod tests {
     }
 
     #[test]
+    fn wide_integers_keep_every_digit_across_json_entry_points() {
+        for n in [
+            i64::MIN,
+            i64::MIN + 1,
+            -9_007_199_254_740_993,
+            9_007_199_254_740_993,
+            i64::MAX,
+        ] {
+            let expected = n.to_string();
+            assert_eq!(to_string(&n).unwrap(), expected);
+            assert_eq!(to_string_pretty(&n).unwrap(), expected);
+            assert_eq!(from_value::<i64>(to_value(&n)).unwrap(), n);
+            assert_eq!(from_str::<i64>(&expected).unwrap(), n);
+        }
+        for n in [
+            9_007_199_254_740_993,
+            i64::MAX as u64,
+            1 << 63,
+            u64::MAX - 1,
+            u64::MAX,
+        ] {
+            let expected = n.to_string();
+            assert_eq!(to_vec(&n).unwrap(), expected.as_bytes());
+            assert_eq!(to_value(&n).as_u64(), Some(n));
+            assert_eq!(from_value::<u64>(to_value(&n)).unwrap(), n);
+            assert_eq!(from_slice::<u64>(expected.as_bytes()).unwrap(), n);
+        }
+        assert_eq!(to_string(&usize::MAX).unwrap(), usize::MAX.to_string());
+        assert_eq!(
+            from_value::<usize>(to_value(&usize::MAX)).unwrap(),
+            usize::MAX
+        );
+        assert!(from_str::<u64>("18446744073709551616").is_err());
+        assert!(from_str::<i64>("9223372036854775808").is_err());
+    }
+
+    #[test]
+    fn nested_integers_preserve_exact_bytes_and_output_limits() {
+        let ids = vec![9_007_199_254_740_993u64, u64::MAX];
+        let document = json!({"ids": ids, "min": i64::MIN});
+        let expected =
+            r#"{"ids":[9007199254740993,18446744073709551615],"min":-9223372036854775808}"#;
+        assert_eq!(document.to_string_compact(), expected);
+        assert_eq!(
+            document
+                .to_string_compact_limited(expected.len())
+                .as_deref(),
+            Some(expected)
+        );
+        assert_eq!(document.to_string_compact_limited(expected.len() - 1), None);
+        let decoded = from_str::<Value>(expected).unwrap();
+        assert_eq!(from_value::<Vec<u64>>(decoded["ids"].clone()).unwrap(), ids);
+    }
+
+    #[test]
     fn string_and_byte_entry_points_round_trip_and_reject_bad_inputs() {
         let bytes = to_vec(&vec![1u8, 2, 3]).unwrap();
         assert_eq!(from_slice::<Vec<u8>>(&bytes).unwrap(), vec![1, 2, 3]);
@@ -690,7 +745,13 @@ impl JsonEncode for bool {
 
 impl JsonEncode for i64 {
     fn to_json_value(&self) -> Value {
-        Value::Number(*self as f64)
+        // Keep the existing Number representation for small integers. Beyond
+        // 53 bits a float cannot distinguish consecutive integer values.
+        if self.unsigned_abs() < (1 << f64::MANTISSA_DIGITS) {
+            Value::Number(*self as f64)
+        } else {
+            Value::Integer(*self)
+        }
     }
 }
 
@@ -720,13 +781,19 @@ impl JsonEncode for u32 {
 
 impl JsonEncode for u64 {
     fn to_json_value(&self) -> Value {
-        Value::Number(*self as f64)
+        if let Ok(n) = i64::try_from(*self) {
+            return n.to_json_value();
+        }
+        // Match the parser's lossless representation above i64::MAX.
+        let mut digits = String::with_capacity(20);
+        write_u64(&mut digits, *self).expect("writing to a String cannot fail");
+        Value::Decimal(digits)
     }
 }
 
 impl JsonEncode for usize {
     fn to_json_value(&self) -> Value {
-        Value::Number(*self as f64)
+        (*self as u64).to_json_value()
     }
 }
 
@@ -850,6 +917,7 @@ impl JsonDecode for u64 {
         match value {
             Value::Integer(n) => Ok(n as u64),
             Value::Number(n) => Ok(n as u64),
+            Value::Decimal(n) => n.parse().map_err(|_| "expected u64".to_string()),
             _ => Err("expected number".to_string()),
         }
     }
@@ -860,6 +928,7 @@ impl JsonDecode for usize {
         match value {
             Value::Integer(n) => Ok(n as usize),
             Value::Number(n) => Ok(n as usize),
+            Value::Decimal(n) => n.parse().map_err(|_| "expected usize".to_string()),
             _ => Err("expected number".to_string()),
         }
     }
