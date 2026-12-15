@@ -2785,8 +2785,6 @@ impl LiveClusterCoordinator {
     ///    missed writes while down), stream a fenced binary snapshot from the
     ///    owner to bring it to 100% exact row parity.
     pub async fn reconcile_cluster_health(self: &Arc<Self>) {
-        use futures_util::{stream, StreamExt};
-
         if !self.supervisor.is_control_leader() || self.supervisor.is_stopped() {
             return;
         }
@@ -3044,8 +3042,9 @@ impl LiveClusterCoordinator {
 
         // A returning mirror can be the only quorum partner after a second
         // failure. Overlap two independent transfers, bounding snapshot memory.
-        stream::iter(catchups)
-            .for_each_concurrent(2, |(key, range, owner_lsn, replica_lsn)| async move {
+        let mut transfers = catchups
+            .into_iter()
+            .map(|(key, range, owner_lsn, replica_lsn)| async move {
                 let (replica, collection, rid) = &key;
                 if !self.supervisor.is_control_leader()
                     || self.supervisor.is_stopped()
@@ -3073,8 +3072,14 @@ impl LiveClusterCoordinator {
                         "self-healing caught up lagging hot-mirror replica"
                     );
                 }
-            })
-            .await;
+            });
+        while let Some(first) = transfers.next() {
+            if let Some(second) = transfers.next() {
+                tokio::join!(first, second);
+            } else {
+                first.await;
+            }
+        }
 
         // 3. Automated cold-tier Reed-Solomon archival, retention rotation,
         //    and hot-range online auto-split (bounded so background policy work
