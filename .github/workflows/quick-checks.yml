@@ -39,6 +39,12 @@ jobs:
             rustc +stable --edition=2021 --test "$source" -o "$RUNNER_TEMP/primitive-tests"
             "$RUNNER_TEMP/primitive-tests"
           done
+      - name: Compare changed primitives with locked reference crates
+        run: |
+          if ! git diff --quiet HEAD^ HEAD -- tests/primitive_compat \
+            crates/reddb-types/src/{encoding,encoding.rs,numeric.rs,text.rs}; then
+            cargo +stable test --release --locked --manifest-path tests/primitive_compat/Cargo.toml
+          fi
       - name: Verify npm platform executable packaging
         run: node --test scripts/npm-platform-packages.test.mjs
       - name: Check PostgreSQL field fixtures against the RedWire JS encoder

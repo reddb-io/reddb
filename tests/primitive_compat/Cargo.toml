@@ -1,0 +1,19 @@
+# Independent reference implementations for compatibility tests only.
+# Keep these out of the server, drivers and workspace dependency graph.
+[workspace]
+
+[package]
+name = "primitive-compat"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[[test]]
+name = "compat"
+path = "compat.rs"
+
+[dev-dependencies]
+base64 = "=0.22.1"
+hex = "=0.4.3"
+itoa = "=1.0.18"
+strsim = "=0.11.1"
