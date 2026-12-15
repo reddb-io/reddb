@@ -1242,7 +1242,20 @@ impl LiveClusterCoordinator {
         {
             return None;
         }
-        Some(Duration::from_millis(self.config.failover_unreachable_ms) + Duration::from_secs(1))
+        let threshold = Duration::from_millis(self.config.failover_unreachable_ms);
+        // A down member cannot start a backfill yet. Only the managed leader
+        // polls every admitted peer. The maintenance window still caps deferral.
+        if self.supervisor.inventory_id().is_some() && self.supervisor.is_control_leader() {
+            let seen = self.supervisor.recently_seen_peers(threshold);
+            if self.peers.try_read()?.values().any(|peer| {
+                !peer.is_witness
+                    && peer.node_id != self.config.node_id
+                    && !seen.contains(&peer.node_id)
+            }) {
+                return None;
+            }
+        }
+        Some(threshold + Duration::from_secs(1))
     }
 
     /// Snapshot placement once per collection. Never hold catalog locks while
@@ -11126,6 +11139,40 @@ fn row_field_ci<'a>(row: &'a crate::storage::RowData, col: &str) -> Option<&'a V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn managed_leader_waits_for_missing_data_peer_before_quiet_checkpoint() {
+        use crate::replication::supervisor::{SupervisorConfig, SupervisorMode};
+
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = RedDBRuntime::with_options(crate::RedDBOptions::persistent(
+            dir.path().join("checkpoint.rdb"),
+        ))
+        .unwrap();
+        let local = ClusterPeerInfo::data("a", "a:5001", "", "");
+        let worker = ClusterPeerInfo::data("b", "b:5001", "", "");
+        let config = SupervisorConfig::from_failover_profile(
+            "a",
+            "a:5001",
+            vec![local.to_supervisor_peer()],
+            crate::replication::FailoverProfile::AGGRESSIVE,
+        )
+        .with_mode(SupervisorMode::ShardedCluster);
+        let sup = SupervisorNode::new_data_with_inventory(runtime, config, Some("test".into()));
+        let cfg = ClusterConfig::new("test", "a", "a:5001", "", "", vec![local, worker.clone()]);
+        let coord = LiveClusterCoordinator::new(cfg, sup);
+        let _ = coord.supervisor.run_election_round().await;
+        assert!(coord.supervisor.is_control_leader());
+        // Configured but not yet admitted workers do not block a checkpoint.
+        assert!(coord.checkpoint_quiet_period().is_some());
+        coord.peers.write().insert(worker.node_id.clone(), worker);
+        assert_eq!(coord.checkpoint_quiet_period(), None);
+        coord
+            .peers
+            .write()
+            .insert("b".into(), ClusterPeerInfo::witness("b", "b:5001"));
+        assert!(coord.checkpoint_quiet_period().is_some());
+    }
 
     #[test]
     fn owner_cursor_requires_contiguous_commits_and_current_authority() {
