@@ -408,7 +408,7 @@ fn collections_schema(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<Ht
     if let Some(deny) = server.check_collection_http_policy(req.headers, "select", collection) {
         return Some(deny);
     }
-    Some(server.handle_describe_collection(collection))
+    Some(server.local_collection_read(collection, || server.handle_describe_collection(collection)))
 }
 
 fn collections_scan(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
@@ -416,12 +416,12 @@ fn collections_scan(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<Http
     if let Some(deny) = server.check_collection_http_policy(req.headers, "select", collection) {
         return Some(deny);
     }
-    Some(server.handle_scan(collection, req.query))
+    Some(server.local_collection_read(collection, || server.handle_scan(collection, req.query)))
 }
 
 fn collections_chain_tip(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
     let collection = req.matched.params.get("collection")?;
-    Some(handle_chain_tip(&server.runtime, collection))
+    Some(server.local_collection_read(collection, || handle_chain_tip(&server.runtime, collection)))
 }
 
 fn collections_entities_get(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
@@ -430,7 +430,7 @@ fn collections_entities_get(server: &RedDBServer, req: &RouteRequest<'_>) -> Opt
     if let Some(deny) = server.check_collection_http_policy(req.headers, "select", collection) {
         return Some(deny);
     }
-    Some(server.handle_get_entity(collection, id))
+    Some(server.local_collection_read(collection, || server.handle_get_entity(collection, id)))
 }
 
 fn collections_entities_patch(
@@ -658,10 +658,14 @@ fn collections_documents_create(
 
 fn collections_similar(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
     let collection = req.matched.params.get("collection")?;
-    Some(server.handle_similar(collection, req.body.to_vec()))
+    Some(server.local_collection_read(collection, || {
+        server.handle_similar(collection, req.body.to_vec())
+    }))
 }
 
 fn collections_ivf_search(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
     let collection = req.matched.params.get("collection")?;
-    Some(server.handle_ivf_search(collection, req.body.to_vec()))
+    Some(server.local_collection_read(collection, || {
+        server.handle_ivf_search(collection, req.body.to_vec())
+    }))
 }

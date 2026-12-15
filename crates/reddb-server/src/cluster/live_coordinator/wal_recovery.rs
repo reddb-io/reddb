@@ -1,0 +1,802 @@
+//! Resume a returning hot mirror from the owner's bounded logical WAL. Physical
+//! WAL recovery restores rows, but not the per-range cursor. A row count only
+//! selects a candidate suffix. Both the base and final images must match.
+use super::*;
+use prost::Message;
+use reddb_grpc_proto::supervisor::{ClusterRangeWalReply, ClusterRangeWalRequest};
+
+const CACHE_BYTES: usize = 32 * 1024 * 1024;
+const CACHE_BATCHES: usize = 4096;
+const MAX_SUFFIX: usize = 4 * 1024 * 1024;
+const MAX_RECORDS: u64 = 4096;
+
+struct Batch {
+    collection: String,
+    range: u64,
+    last: u64,
+    records: u64,
+    inserts: u64,
+    fragments: Arc<Vec<u8>>,
+}
+
+impl Batch {
+    fn bytes(&self) -> usize {
+        self.fragments.capacity() + self.collection.capacity()
+    }
+}
+
+#[derive(Default)]
+pub(super) struct RecoveryWal {
+    batches: VecDeque<Batch>,
+    bytes: usize,
+}
+
+impl RecoveryWal {
+    fn retain(&mut self, records: &[ChangeRecord], fragments: Arc<Vec<u8>>) {
+        let Some(last) = records.last() else { return };
+        let Some(range) = last.range_id else { return };
+        if fragments.len() > MAX_SUFFIX || records.len() as u64 > MAX_RECORDS {
+            return;
+        }
+        let batch = Batch {
+            collection: last.collection.clone(),
+            range,
+            last: last.lsn,
+            records: records.len() as u64,
+            inserts: records
+                .iter()
+                .filter(|r| r.operation == ChangeOperation::Insert)
+                .count() as u64,
+            fragments,
+        };
+        self.bytes += batch.bytes();
+        self.batches.push_back(batch);
+        while self.bytes > CACHE_BYTES || self.batches.len() > CACHE_BATCHES {
+            if let Some(old) = self.batches.pop_front() {
+                self.bytes -= old.bytes();
+            }
+        }
+    }
+
+    // Only clone references under the lock. Concurrent writes beyond the
+    // captured watermark are handled by the normal live replication queue.
+    fn suffix(&self, req: &mut ClusterRangeWalRequest, missing: u64) -> Option<Vec<Arc<Vec<u8>>>> {
+        let mut fragments = Vec::new();
+        let mut bytes = 0;
+        let mut needed = missing;
+        req.base_lsn = req.target_lsn;
+        for b in self.batches.iter().rev() {
+            if needed == 0 {
+                break;
+            }
+            if b.range != req.range_id || b.collection != req.collection || b.last > req.target_lsn
+            {
+                continue;
+            }
+            bytes += b.fragments.len();
+            if bytes > MAX_SUFFIX || b.last != req.base_lsn {
+                return None;
+            }
+            req.base_lsn = b.last.checked_sub(b.records)?;
+            if req.target_lsn - req.base_lsn > MAX_RECORDS {
+                return None;
+            }
+            needed = needed.checked_sub(b.inserts)?;
+            fragments.push(Arc::clone(&b.fragments));
+        }
+        (needed == 0).then_some(fragments)
+    }
+}
+
+// Restrict recovery to simple live table rows. A versioned successor can
+// supersede a different physical ID, possibly outside the range being repaired.
+fn plain_row(row: &ChangeRecord, version: u32) -> Option<crate::storage::UnifiedEntity> {
+    let entity = UnifiedStore::deserialize_entity(row.entity_bytes.as_deref()?, version).ok()?;
+    if !matches!(&entity.kind, crate::storage::EntityKind::TableRow { table, .. }
+        if table.as_ref() == row.collection.as_str())
+        || entity.id.raw() != row.entity_id
+        || entity.logical_id() != entity.id
+        || entity.xmax != 0
+        || entity.branch_version().is_some()
+    {
+        return None;
+    }
+    Some(entity)
+}
+
+// Replay assigns a local xmin and each segment assigns its own sequence
+// number on insertion. Normalize only these two fields of a committed image
+// on a disposable copy. Neither the WAL nor the stored row is modified.
+fn digests(
+    runtime: &RedDBRuntime,
+    rows: &[ChangeRecord],
+    inserted: &BTreeSet<u64>,
+) -> Option<(Vec<u8>, Vec<u8>)> {
+    // A checkpoint can upgrade the local store. Use one canonical format
+    // even when the live source and the reopened mirror use different tails.
+    let version = reddb_file::STORE_VERSION_CURRENT;
+    let manager = runtime.snapshot_manager();
+    let mut sorted = BTreeMap::new();
+    for row in rows {
+        let mut entity = plain_row(row, version)?;
+        if manager.is_active(entity.xmin) || manager.is_aborted(entity.xmin) {
+            return None;
+        }
+        entity.set_xmin(0);
+        entity.sequence_id = 0;
+        let mut hash = blake3::Hasher::new();
+        let bytes = UnifiedStore::serialize_entity(&entity, version);
+        hash.update(&(bytes.len() as u64).to_le_bytes());
+        hash.update(&bytes);
+        hash.update(&serde_json::to_vec(&row.metadata).ok()?);
+        if sorted.insert(row.entity_id, hash.finalize()).is_some() {
+            return None;
+        }
+    }
+    if !inserted.iter().all(|id| sorted.contains_key(id)) {
+        return None;
+    }
+    let mut base = blake3::Hasher::new();
+    let mut target = blake3::Hasher::new();
+    for (id, hash) in sorted {
+        if !inserted.contains(&id) {
+            base.update(hash.as_bytes());
+        }
+        target.update(hash.as_bytes());
+    }
+    Some((
+        base.finalize().as_bytes().to_vec(),
+        target.finalize().as_bytes().to_vec(),
+    ))
+}
+
+fn decode_suffix(req: &ClusterRangeWalRequest) -> Option<(Vec<ChangeRecord>, BTreeSet<u64>)> {
+    let count = req.target_lsn.checked_sub(req.base_lsn)?;
+    // Check the RDCB envelope before allowing allocation/decompression.
+    if count > MAX_RECORDS
+        || req.wal.len() > MAX_SUFFIX + 14
+        || u32::from_le_bytes(req.wal.get(6..10)?.try_into().ok()?) as u64 != count
+        || (req.wal[5] != 0
+            && u32::from_le_bytes(req.wal.get(10..14)?.try_into().ok()?) as usize > MAX_SUFFIX)
+    {
+        return None;
+    }
+    let rows = decode_change_batch_binary(&req.wal).ok()?;
+    let mut inserted = BTreeSet::new();
+    for (offset, r) in rows.iter().enumerate() {
+        if r.collection != req.collection
+            || r.range_id != Some(req.range_id)
+            || r.ownership_epoch != Some(req.ownership_epoch)
+            || r.term != req.term
+            || r.lsn != req.base_lsn + offset as u64 + 1
+            || r.entity_bytes.is_none()
+            || r.old_key.is_some()
+            || r.publication.is_some()
+            || r.refresh_records.is_some()
+            || r.entity_kind == RANGE_METRICS_KIND
+        {
+            return None;
+        }
+        match r.operation {
+            ChangeOperation::Insert if inserted.insert(r.entity_id) => (),
+            // A replay of an insert may re-publish its image as an update.
+            ChangeOperation::Update if inserted.contains(&r.entity_id) => (),
+            _ => return None,
+        }
+    }
+    Some((rows, inserted))
+}
+
+impl LiveClusterCoordinator {
+    // With a fixed inventory and RF equal to the data member count, this
+    // former owner is the only possible replacement. Keep its rows fenced
+    // and outside placement until the owner verifies and admits the copy.
+    pub(super) fn retain_displaced_base(&self, wire: &WireRangeOwnership) -> bool {
+        if self.supervisor.inventory_id().is_none()
+            || wire.hot_mirror_replicas.len() + 2 != usize::from(wire.replication_factor)
+            || !self
+                .runtime
+                .get()
+                .is_some_and(|r| r.db().options().data_path.is_some())
+        {
+            return false;
+        }
+        {
+            // A configured but not yet admitted node could fill the vacancy
+            // instead, leaving this non-holder fenced indefinitely.
+            let admitted = self.peers.read();
+            if admitted.values().filter(|p| !p.is_witness).count()
+                != usize::from(wire.replication_factor)
+                || self
+                    .config
+                    .peers
+                    .iter()
+                    .any(|p| !p.is_witness && !admitted.contains_key(&p.node_id))
+            {
+                return false;
+            }
+        }
+        let Ok(collection) = CollectionId::new(&wire.collection) else {
+            return false;
+        };
+        let catalog = self.catalog.read();
+        let Some(range) = catalog.range(&collection, RangeId::new(wire.range_id)) else {
+            return false;
+        };
+        if range.role_of(&self.local_identity) != RangeRole::NoCopy
+            || !range.compressed_archive_replicas().is_empty()
+            || WireRangeOwnership::from_range(range) != *wire
+        {
+            return false;
+        }
+        let retained = !self.range_install_incomplete(&wire.collection, wire.range_id);
+        if retained {
+            // A fresh state cannot acknowledge a live batch against the old
+            // owner cursor. Do not arm an interrupted durable snapshot.
+            let mut state = RangeMirrorState::new();
+            state.resume_epoch = Some(wire.ownership_epoch);
+            state.snapshot = SnapshotInstall::NeedsReset;
+            self.snapshot_installs
+                .begin(None, &wire.collection, wire.range_id, wire.slot_end)
+                .expect("in-memory fence does not write a file");
+            self.range_mirrors
+                .lock()
+                .entry((wire.collection.clone(), wire.range_id))
+                .or_insert_with(|| {
+                    Arc::new(RangeMirror {
+                        state: Mutex::new(state),
+                        applied_cv: Condvar::new(),
+                    })
+                });
+        }
+        true
+    }
+
+    pub(super) fn encode_for_mirrors(
+        &self,
+        records: &[ChangeRecord],
+        new_records: usize,
+    ) -> Arc<Vec<u8>> {
+        let fragments = Arc::new(encode_change_record_fragments(records));
+        // Promotion prepends already-applied history for live shippers.
+        // Keep the first new batch independently replayable for the old owner.
+        let fresh = &records[records.len() - new_records..];
+        let retained = if new_records == records.len() {
+            Arc::clone(&fragments)
+        } else {
+            Arc::new(encode_change_record_fragments(fresh))
+        };
+        self.recovery_wal.lock().retain(fresh, retained);
+        fragments
+    }
+
+    pub(super) async fn try_range_wal(
+        &self,
+        wire: &WireRangeOwnership,
+        addr: &str,
+        term: u64,
+        target_lsn: u64,
+        snapshot: &[ChangeRecord],
+    ) -> Option<u64> {
+        let mut req = ClusterRangeWalRequest {
+            collection: wire.collection.clone(),
+            range_id: wire.range_id,
+            term,
+            ownership_epoch: wire.ownership_epoch,
+            owner_id: wire.owner_id.clone(),
+            slot_start: wire.slot_start.into(),
+            slot_end: wire.slot_end.into(),
+            target_lsn,
+            ..Default::default()
+        };
+        let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
+        let probe = self
+            .supervisor
+            .send_recover_range_wal_rpc(addr, req.clone(), timeout)
+            .await
+            .ok()?;
+        if probe.digest.len() != 32 || probe.applied {
+            return None;
+        }
+        let missing = (snapshot.len() as u64).checked_sub(probe.rows)?;
+        let fragments = self.recovery_wal.lock().suffix(&mut req, missing).or_else(|| {
+            tracing::debug!(target: "reddb::cluster", range_id = req.range_id, missing, "mirror WAL suffix unavailable");
+            None
+        })?;
+        let parts: Vec<_> = fragments.iter().rev().map(|b| b.as_slice()).collect();
+        req.wal = frame_change_record_fragments(
+            (target_lsn - req.base_lsn) as u32,
+            &parts,
+            DEFAULT_CHANGE_BATCH_COMPRESS_THRESHOLD,
+        );
+        let (_, ids) = decode_suffix(&req).or_else(|| {
+            tracing::debug!(target: "reddb::cluster", range_id = req.range_id, missing, "mirror WAL suffix ineligible");
+            None
+        })?;
+        let (base, expected) = digests(self.runtime_ref().ok()?, snapshot, &ids)?;
+        if ids.len() as u64 != missing || base != probe.digest {
+            tracing::debug!(target: "reddb::cluster", range_id = req.range_id, missing, "mirror WAL base mismatch");
+            return None;
+        }
+        req.base_digest = probe.digest;
+        req.target_digest = expected.clone();
+        if req.encoded_len() > crate::transport::grpc_max_message_bytes()
+            || !self.supervisor.has_valid_cluster_lease()
+            || self.supervisor.current_term() != term
+        {
+            return None;
+        }
+        let reply = self
+            .supervisor
+            .send_recover_range_wal_rpc(addr, req, timeout)
+            .await
+            .ok()?;
+        (reply.applied && reply.digest == expected && reply.rows == snapshot.len() as u64)
+            .then_some(missing)
+    }
+
+    pub(crate) fn handle_recover_range_wal(
+        &self,
+        req: ClusterRangeWalRequest,
+    ) -> ClusterRangeWalReply {
+        self.recover_mirror(&req).unwrap_or_else(|| {
+            tracing::debug!(target: "reddb::cluster", range_id=req.range_id, probe=req.base_digest.is_empty(), "mirror WAL recovery declined");
+            ClusterRangeWalReply::default()
+        })
+    }
+
+    fn recover_mirror(&self, req: &ClusterRangeWalRequest) -> Option<ClusterRangeWalReply> {
+        let _write = self.track_write();
+        self.sync_from_supervisor_log();
+        let collection = CollectionId::new(&req.collection).ok()?;
+        let range_id = RangeId::new(req.range_id);
+        let current = |catalog: &ShardOwnershipCatalog| {
+            if req.term == 0
+                || req.target_lsn == 0
+                || self.supervisor.is_stopped()
+                || req.term != self.supervisor.current_term()
+            {
+                return None;
+            }
+            let range = catalog.range(&collection, range_id)?;
+            let wire = WireRangeOwnership::from_range(range);
+            let eligible = match range.role_of(&self.local_identity) {
+                RangeRole::Replica => true,
+                RangeRole::NoCopy => {
+                    range.hot_mirror_replicas().len() + 2 == range.placement().replication_factor()
+                        && range.compressed_archive_replicas().is_empty()
+                }
+                _ => false,
+            };
+            (eligible
+                && wire.ownership_epoch == req.ownership_epoch
+                && wire.owner_id == req.owner_id
+                && u32::from(wire.slot_start) == req.slot_start
+                && u32::from(wire.slot_end) == req.slot_end)
+                .then_some(wire)
+        };
+        let wire = current(&self.catalog.read())?;
+        let lock = self.range_write_lock(&req.collection, req.range_id);
+        let _guard = lock.lock();
+        // A probe cannot create a mirror before replay has armed its fence.
+        let mirror = self
+            .range_mirrors
+            .lock()
+            .get(&(req.collection.clone(), req.range_id))
+            .cloned()?;
+        let mut state = mirror.state.lock();
+        if state.resume_epoch != Some(req.ownership_epoch)
+            || !state.pending.is_empty()
+            || state.applier.last_applied_lsn() != 0
+            || !matches!(
+                state.snapshot,
+                SnapshotInstall::Idle | SnapshotInstall::NeedsReset
+            )
+            || !self.range_install_incomplete(&req.collection, req.range_id)
+        {
+            return None;
+        }
+        let runtime = self.runtime_ref().ok()?;
+        let db = runtime.db();
+        let path = db.options().data_path.as_deref()?;
+        let store = db.store();
+        let _local = LocalExecGuard::enter();
+        store.get_collection(&req.collection)?;
+        let scan = || {
+            let rows = self.snapshot_rows(&store, &wire, req.term).ok()?;
+            Some((
+                rows.len() as u64,
+                digests(runtime, &rows, &BTreeSet::new())?.0,
+            ))
+        };
+        let (rows, base) = scan()?;
+        if req.base_digest.is_empty() {
+            return Some(ClusterRangeWalReply {
+                rows,
+                digest: base,
+                applied: false,
+            });
+        }
+        if req.base_digest != base || req.target_digest.len() != 32 {
+            return None;
+        }
+        let (records, inserted) = decode_suffix(req)?;
+        let shard = self.shard_column_for(&req.collection);
+        let bucket = self.time_bucket_ns_for(&req.collection);
+        for r in &records {
+            let entity = plain_row(r, reddb_file::STORE_VERSION_CURRENT)?;
+            // An update can supersede an older physical version with the
+            // same logical ID. Do not touch any pre-existing version here.
+            if r.operation == ChangeOperation::Update {
+                let mut exists = false;
+                store
+                    .try_for_each_table_row_version(&req.collection, entity.id, |_| {
+                        exists = true;
+                        false
+                    })
+                    .ok()?;
+                if exists {
+                    return None;
+                }
+            }
+            let key = extract_entity_shard_key_for_collection(&entity, &shard, bucket)?;
+            let slot = hash_shard_key_to_slot(&key).value();
+            if !(wire.slot_start..wire.slot_end).contains(&slot)
+                || store
+                    .try_get(&req.collection, entity.id, usize::MAX)
+                    .ok()?
+                    .is_some()
+            {
+                return None;
+            }
+        }
+        let authority = RangeAuthority {
+            range_id: req.range_id,
+            min_term: req.term,
+            min_ownership_epoch: req.ownership_epoch,
+        };
+        let catalog = self.catalog.read();
+        current(&catalog)?;
+        state.resume_epoch = None;
+        state.snapshot = SnapshotInstall::NeedsReset;
+        self.snapshot_installs
+            .begin(Some(path), &req.collection, req.range_id, wire.slot_end)
+            .ok()?;
+        drop(catalog);
+        let applier = LogicalChangeApplier::new(req.base_lsn);
+        applier
+            .apply_fenced_batch(&db, &records, ApplyMode::Replica, Some(&authority))
+            .ok()?;
+        let (final_rows, final_digest) = if records.is_empty() {
+            (rows, base)
+        } else {
+            scan()?
+        };
+        if final_rows != rows + inserted.len() as u64 || final_digest != req.target_digest {
+            tracing::warn!(target: "reddb::cluster", range_id = req.range_id, "mirror WAL verification failed, full snapshot required");
+            return None;
+        }
+        store.sync_control_metadata().ok()?;
+        let catalog = self.catalog.read();
+        current(&catalog)?;
+        self.snapshot_installs
+            .finish(Some(path), &req.collection, req.range_id, wire.slot_end)
+            .ok()?;
+        state
+            .applier
+            .set_snapshot_watermark(req.term, req.target_lsn);
+        state.last_term = req.term;
+        state.last_epoch = req.ownership_epoch;
+        state.applied_tail.clear();
+        state.snapshot = SnapshotInstall::Idle;
+        self.record_local_range_watermark(
+            &req.collection,
+            req.range_id,
+            req.term,
+            req.target_lsn,
+            req.ownership_epoch,
+        );
+        mirror.applied_cv.notify_all();
+        Some(ClusterRangeWalReply {
+            rows: final_rows,
+            digest: final_digest,
+            applied: true,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{mirror_row, mirrored_ranges_with_inventory, two_mirrored_ranges};
+    use super::*;
+
+    fn probe() -> ClusterRangeWalRequest {
+        ClusterRangeWalRequest {
+            collection: "kv".into(),
+            range_id: 0,
+            owner_id: "node-2".into(),
+            slot_end: 8192,
+            term: 1,
+            ownership_epoch: 1,
+            target_lsn: 2,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn early_probe_and_unadmitted_replacement_leave_no_orphan_fence() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = RedDBRuntime::with_options(crate::RedDBOptions::persistent(
+            dir.path().join("standby.rdb"),
+        ))
+        .unwrap();
+        let inventory = Some("inventory".to_owned());
+        let extra = ClusterPeerInfo::data("node-4", "127.0.0.1:5004", "127.0.0.1:8004", "");
+        let other = RedDBRuntime::with_options(crate::RedDBOptions::persistent(
+            dir.path().join("standby-extra.rdb"),
+        ))
+        .unwrap();
+        let (standby, _, _) =
+            mirrored_ranges_with_inventory(other.clone(), inventory.clone(), Some(extra));
+        let (peer, lower, _) = mirrored_ranges_with_inventory(rt.clone(), inventory, None);
+        let vacancy = lower.update_replicas(vec![node_identity_for_id("node-3")]);
+        let wire = WireRangeOwnership::from_range(&vacancy);
+        peer.apply_catalog_event(ClusterCatalogEvent::UpdateRange {
+            range: wire.clone(),
+        });
+        assert!(peer.runtime.set(rt).is_ok());
+        peer.supervisor.persist_self_vote_and_term(1).unwrap();
+        let req = ClusterRangeWalRequest {
+            ownership_epoch: wire.ownership_epoch,
+            ..probe()
+        };
+        assert!(peer.handle_recover_range_wal(req).digest.is_empty());
+        assert!(!peer.range_mirrors.lock().contains_key(&("kv".into(), 0)));
+
+        standby.apply_catalog_event(ClusterCatalogEvent::UpdateRange {
+            range: wire.clone(),
+        });
+        assert!(standby.runtime.set(other).is_ok());
+        assert_eq!(standby.peers.read().len(), 3);
+        assert!(!standby.retain_displaced_base(&wire));
+        assert!(!standby.range_install_incomplete("kv", 0));
+        assert!(peer.retain_displaced_base(&wire));
+        assert!(peer.range_install_incomplete("kv", 0));
+        assert_eq!(
+            peer.range_mirror_state("kv", 0).state.lock().resume_epoch,
+            Some(wire.ownership_epoch)
+        );
+    }
+
+    #[test]
+    fn promoted_owner_retains_new_writes_apart_from_the_predecessor_tail() {
+        let (peer, _, _) = two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
+        let records = [mirror_row(1, 1), mirror_row(2, 1)];
+        let live = peer.encode_for_mirrors(&records, 1);
+        assert_eq!(*live, encode_change_record_fragments(&records));
+        let mut request = probe();
+        let parts = peer.recovery_wal.lock().suffix(&mut request, 1).unwrap();
+        assert_eq!(request.base_lsn, 1);
+        assert_eq!(*parts[0], encode_change_record_fragments(&records[1..]));
+    }
+
+    #[test]
+    fn only_whole_contiguous_retained_batches_can_resume() {
+        let mut wal = RecoveryWal::default();
+        let mut req = probe();
+        let mut retain = |rows: &[ChangeRecord]| {
+            wal.retain(rows, Arc::new(encode_change_record_fragments(rows)));
+        };
+        retain(&[mirror_row(1, 1), mirror_row(2, 1)]);
+        retain(&[mirror_row(4, 1)]);
+        assert!(wal.suffix(&mut req, 1).is_none());
+        let parts = wal.suffix(&mut req, 2).unwrap();
+        assert_eq!(req.base_lsn, 0);
+        req.wal = frame_change_record_fragments(2, &[parts[0].as_slice()], 0);
+        assert_eq!(decode_suffix(&req).unwrap().1, BTreeSet::from([1, 2]));
+        req.target_lsn = 4;
+        assert!(wal.suffix(&mut req, 2).is_none());
+        assert!(wal.suffix(&mut req, 1).is_some());
+        for lsn in 5..=CACHE_BATCHES as u64 + 5 {
+            let rows = [mirror_row(lsn, 1)];
+            wal.retain(&rows, Arc::new(encode_change_record_fragments(&rows)));
+        }
+        assert_eq!(wal.batches.len(), CACHE_BATCHES);
+        assert!(wal.suffix(&mut req, 1).is_none());
+    }
+
+    #[test]
+    fn reject_wrong_authority_lsn_conflicts_and_updates_to_the_base() {
+        let mut req = probe();
+        let a = mirror_row(1, 1);
+        let b = mirror_row(2, 1);
+        let replay = ChangeRecord {
+            lsn: 2,
+            operation: ChangeOperation::Update,
+            ..a.clone()
+        };
+        req.wal = encode_change_batch_binary(&[a.clone(), replay]);
+        assert_eq!(decode_suffix(&req).unwrap().1, BTreeSet::from([1]));
+        for bad in [
+            a.clone(),
+            ChangeRecord {
+                term: 2,
+                ..b.clone()
+            },
+            ChangeRecord {
+                ownership_epoch: Some(2),
+                ..b.clone()
+            },
+            ChangeRecord {
+                collection: "other".into(),
+                ..b.clone()
+            },
+            ChangeRecord {
+                range_id: Some(1),
+                ..b.clone()
+            },
+            ChangeRecord {
+                entity_id: 1,
+                ..b.clone()
+            },
+            ChangeRecord {
+                operation: ChangeOperation::Delete,
+                ..b.clone()
+            },
+            ChangeRecord {
+                operation: ChangeOperation::Update,
+                ..b.clone()
+            },
+        ] {
+            req.wal = encode_change_batch_binary(&[a.clone(), bad]);
+            assert!(decode_suffix(&req).is_none());
+        }
+        req.wal.truncate(8);
+        assert!(decode_suffix(&req).is_none());
+        let rt = RedDBRuntime::in_memory().unwrap();
+        let image = |rows: &[ChangeRecord]| digests(&rt, rows, &BTreeSet::new()).unwrap().0;
+        assert_eq!(
+            image(&[a.clone(), b.clone()]),
+            image(&[b.clone(), a.clone()])
+        );
+        let mut row = a.clone();
+        let version = reddb_file::STORE_VERSION_CURRENT;
+        let mut entity = plain_row(&a, version).unwrap();
+        entity.set_xmin(99);
+        entity.sequence_id = 123;
+        row.entity_bytes = Some(UnifiedStore::serialize_entity(&entity, version));
+        assert_eq!(
+            image(std::slice::from_ref(&a)),
+            image(std::slice::from_ref(&row))
+        );
+        entity.updated_at += 1;
+        row.entity_bytes = Some(UnifiedStore::serialize_entity(&entity, version));
+        assert_ne!(
+            image(std::slice::from_ref(&a)),
+            image(std::slice::from_ref(&row))
+        );
+        entity.set_xmax(100);
+        row.entity_bytes = Some(UnifiedStore::serialize_entity(&entity, version));
+        assert!(digests(&rt, &[row], &BTreeSet::new()).is_none());
+        assert_ne!(image(&[a]), image(&[b]));
+    }
+
+    #[tokio::test]
+    async fn restarted_mirror_checks_base_before_wal_and_persists_failed_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut records: Vec<_> = (1..100u64)
+            .filter(|id| {
+                hash_shard_key_to_slot(&value_to_shard_key_bytes(&Value::Integer(*id as i64)))
+                    .value()
+                    < 8192
+            })
+            .take(2)
+            .map(|id| mirror_row(id, 1))
+            .collect();
+        records[0].lsn = 1;
+        records[1].lsn = 2;
+        for (corrupt, displaced) in [(false, false), (true, false), (false, true), (true, true)] {
+            let path = dir.path().join(format!("wal-{corrupt}-{displaced}.rdb"));
+            let open =
+                || RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).unwrap();
+            let apply = |rt: &RedDBRuntime, rows: &[ChangeRecord]| {
+                rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
+                    .unwrap();
+                LogicalChangeApplier::new(0)
+                    .apply_fenced_batch(&rt.db(), rows, ApplyMode::Replica, None)
+                    .unwrap();
+            };
+            {
+                let rt = open();
+                apply(&rt, &records[..1]);
+                rt.checkpoint().unwrap();
+            }
+            let rt = open();
+            let (peer, mut lower, _) = mirrored_ranges_with_inventory(
+                rt.clone(),
+                displaced.then(|| "inventory".into()),
+                None,
+            );
+            if displaced {
+                assert!(peer.runtime.set(rt.clone()).is_ok());
+                let third = node_identity_for_id("node-3");
+                let prior = lower.transfer_to(
+                    peer.local_identity.clone(),
+                    [lower.owner().clone(), third.clone()],
+                );
+                peer.apply_catalog_event(ClusterCatalogEvent::UpdateRange {
+                    range: WireRangeOwnership::from_range(&prior),
+                });
+                lower = prior.transfer_to(lower.owner().clone(), [third]);
+                peer.apply_catalog_event(ClusterCatalogEvent::FailoverRanges {
+                    ranges: vec![WireRangeOwnership::from_range(&lower)],
+                });
+                assert_eq!(peer.evicted_range_rows_total(), 0);
+                assert_eq!(lower.role_of(&peer.local_identity), RangeRole::NoCopy);
+                assert!(peer.promotion_watermark(&lower, "node-1").is_none());
+            } else {
+                peer.applied_cp_index.store(1, Ordering::Release);
+                peer.attach_runtime(rt.clone(), tokio::runtime::Handle::current())
+                    .unwrap();
+            }
+            let epoch = lower.epoch().value();
+            peer.supervisor.persist_self_vote_and_term(epoch).unwrap();
+            let probe = || ClusterRangeWalRequest {
+                ownership_epoch: epoch,
+                term: epoch,
+                ..probe()
+            };
+            let mut req = probe();
+            let wrong_owner = ClusterRangeWalRequest {
+                owner_id: "node-3".into(),
+                ..req.clone()
+            };
+            assert!(peer.handle_recover_range_wal(wrong_owner).digest.is_empty());
+            let base = peer.handle_recover_range_wal(req.clone());
+            assert_eq!(base.rows, 1);
+            assert!(!base.applied);
+            let full = RedDBRuntime::with_options(crate::RedDBOptions::persistent(
+                dir.path().join(format!("owner-{corrupt}-{displaced}.rdb")),
+            ))
+            .unwrap();
+            apply(&full, &records);
+            let wire = WireRangeOwnership::from_range(&lower);
+            let scan = |db: &RedDBRuntime| peer.snapshot_rows(&db.db().store(), &wire, 1).unwrap();
+            let expected = scan(&full);
+            let expected_images =
+                digests(&full, &expected, &BTreeSet::from([records[1].entity_id])).unwrap();
+            assert_eq!(base.digest, expected_images.0);
+            req.target_digest = expected_images.1;
+            req.base_lsn = 1;
+            let new_row = records[1]
+                .clone()
+                .with_term(epoch)
+                .with_range_authority(0, epoch);
+            req.wal = encode_change_batch_binary(&[new_row]);
+            req.base_digest = vec![0; 32];
+            assert!(!peer.handle_recover_range_wal(req.clone()).applied);
+            assert_eq!(peer.handle_recover_range_wal(probe()).rows, 1);
+            assert!(peer.range_install_incomplete("kv", 0));
+            req.base_digest = base.digest;
+            if corrupt {
+                req.target_digest[0] ^= 1;
+            }
+            let result = peer.handle_recover_range_wal(req.clone());
+            assert_eq!(result.applied, !corrupt);
+            if displaced {
+                assert!(peer.promotion_watermark(&lower, "node-1").is_none());
+            }
+            assert_eq!(peer.range_install_incomplete("kv", 0), corrupt);
+            assert_eq!(
+                peer.local_range_applied_lsn("kv", 0),
+                if corrupt { 0 } else { 2 }
+            );
+            assert!(!peer.handle_recover_range_wal(req).applied);
+            let pending = reddb_file::control_store::load_range_installs(&path).unwrap();
+            assert_eq!(
+                pending.get("kv").is_some_and(|m| m.contains_key(&0)),
+                corrupt
+            );
+        }
+    }
+}

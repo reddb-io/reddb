@@ -19,10 +19,12 @@ async function files(directory, prefix = './') {
 // The SQL playground never opens the documentation's airport sample.
 const assets = (await files(output)).filter(path =>
   !path.startsWith('./assets/flight-sample.rdb-') && !path.startsWith('./assets/flight-directory-'))
-const hash = createHash('sha256').update(await readFile(fileURLToPath(import.meta.url)))
+const restWorker = await readFile(new URL('../src/rest-worker.js', import.meta.url), 'utf8')
+const hash = createHash('sha256').update(await readFile(fileURLToPath(import.meta.url))).update(restWorker)
 for (const path of assets) hash.update(path).update(await readFile(resolve(output, path)))
 const revision = hash.digest('hex').slice(0, 16)
 await writeFile(resolve(output, 'service-worker.js'), `
+${restWorker}
 const prefix = 'reddb-browser-example:' + self.registration.scope + ':'
 const current = prefix + '${revision}'
 const assets = ${JSON.stringify(['./', ...assets])}

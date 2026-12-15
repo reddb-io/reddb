@@ -1,0 +1,12 @@
+@import 'tailwindcss/theme.css' layer(theme);
+@import 'tailwindcss/utilities.css' source(none);
+@import '../../../vendor/ds/theme/theme.css';
+@import '../../../vendor/ds/theme/theme-base.css';
+@import '../../../vendor/ds/theme/theme-application.css';
+@import '../../../vendor/ds/theme/scheme-light.css';
+@import '../../../vendor/ds/theme/scheme-dark.css';
+@import '../../../vendor/ds/tokens/density-tiny.css';
+@import '../../../vendor/ds/tokens/density-compact.css';
+@source './QuickPreferences.svelte';
+@source '../../../vendor/ds/kits/base/src/{Popover,Button,ToggleGroup,Icon,Stack}.svelte';
+@source '../../../vendor/ds/kits/base/src/{popover,button,toggle-group,icon,stack}*.ts';

@@ -95,6 +95,8 @@ export interface LocalVault {
 export interface Database extends Runtime {
   /** Local file-owner Vault; no server principals, tenant policy or remote administration. */
   readonly vault: LocalVault
+  /** Includes an aborted transaction awaiting ROLLBACK. */
+  inTransaction(): Promise<boolean>
   /** Persisted catalog columns: table_name, column_name, data_type, nullable. */
   catalog(): Promise<{ columns: string[]; rows: unknown[][] }>
   /** SELECT only, over the host's allowed tables and equality-filtered source rows. */

@@ -1,28 +1,23 @@
 <script lang="ts">
   import { onMount } from 'svelte'
-  import { MediaQuery } from 'svelte/reactivity'
-  import SlidersHorizontal from '@lucide/svelte/icons/sliders-horizontal'
+  import RestLab from './RestLab.svelte'
+  import { listenRest, stopRest, type LocalDB } from './local-rest'
+  import QuickPreferences from './QuickPreferences.svelte'
   import {
     Accordion, Alert, Badge, Button, CodeBlock, DescriptionList, Divider, Field, FileInput, Heading, Icon,
-    Kbd, Link, LoadingIndicator, Logo, Navbar, Popover, Prose, Stack, StatusIndicator, Tabs, Text, Textarea, ToggleGroup,
+    Kbd, Link, LoadingIndicator, Logo, Navbar, Prose, Stack, StatusIndicator, Tabs, Text, Textarea,
   } from '@reddb-io/design-system/base'
   import { ApplicationShell, SidebarPanel, Toolbar } from '@reddb-io/design-system/app'
   import CodeField from '@reddb-io/design-system/data/CodeField'
   import DataTable from '@reddb-io/design-system/data/DataTable'
   import { sqlGrammar } from './sql-grammar'
-  import { BrowserError, openDatabase, restoreDatabase, type Database } from '@reddb-io/browser'
+  import { BrowserError, openDatabase, openEmbedded, restoreDatabase, type Database } from '@reddb-io/browser'
   import RedDBWorker from '@reddb-io/browser/worker?worker'
   import { version as browserVersion } from '@reddb-io/browser/package.json'
 
-  const prefersDark = new MediaQuery('(prefers-color-scheme: dark)')
+  // The desktop and mobile Navbar actions share the same selection.
   let theme = $state(document.documentElement.dataset.colorScheme ?? 'dark')
   let density = $state(document.documentElement.dataset.density ?? 'compact')
-  $effect(() => {
-    document.documentElement.dataset.colorScheme = theme === 'system'
-      ? (prefersDark.current ? 'dark' : 'light') : theme
-    document.documentElement.dataset.density = density
-  })
-
   const defaultDatabaseName = 'reddb-browser-sql-playground-v1'
   let databaseName = $state(defaultDatabaseName)
   let backupFiles = $state<FileList | null>(null)
@@ -40,7 +35,7 @@
   })) ?? [])
   const rows = $derived(queryResult?.rows.map(row => Object.fromEntries(row.map((value, index) => [String(index), value]))) ?? [])
   let error = $state('')
-  let database: Database | undefined = $state()
+  let database = $state<Database | LocalDB>()
   let busy = $state(true)
   let engineState = $state('Abrindo o arquivo local…')
   let engineTone = $state<'info' | 'success' | 'danger'>('info')
@@ -90,7 +85,20 @@
     catch (failure) { result = 'Não foi possível confirmar a execução. Consulte o erro abaixo do editor.'; throw failure }
   }
 
-  async function connect() {
+  async function openRest(): Promise<LocalDB> {
+    if (!database || busy) throw new Error('Aguarde a abertura do banco.')
+    if ('invoke' in database) return database
+    busy = true
+    try {
+      if (await database.inTransaction()) throw new Error('Use COMMIT ou ROLLBACK antes de publicar.')
+      const opened = await connect(true)
+      if (!('invoke' in opened)) throw new Error('REST indisponível.')
+      return opened
+    } finally { busy = false }
+  }
+
+  async function connect(embedded = false) {
+    stopRest()
     const previous = database
     database = undefined
     if (previous) await previous.close()
@@ -99,12 +107,15 @@
     storageUnsupported = false
     const worker = new RedDBWorker()
     try {
-      const opened = await openDatabase({ name: databaseName, create: databaseName === defaultDatabaseName, worker })
+      const opened = embedded
+        ? await openEmbedded({ name: databaseName, worker })
+        : await openDatabase({ name: databaseName, create: databaseName === defaultDatabaseName, worker })
       try { if (databaseName === defaultDatabaseName) await opened.query(createNotes) }
       catch (failure) { await opened.close(); throw failure }
       database = opened
       engineState = 'WASM ativo · banco OPFS aberto'
       engineTone = 'success'
+      return opened
     } catch (failure) {
       worker.terminate()
       database = undefined
@@ -126,6 +137,7 @@
   }
 
   async function reopen() {
+    resultView = 'table'
     await connect()
     sql = selectNotes
     parameters = '[]'
@@ -175,6 +187,8 @@
     const restored = await restoreDatabase({ name, backup: new Uint8Array(await file.arrayBuffer()), worker: new RedDBWorker() })
     try { await database?.close() }
     catch (failure) { await restored.close(); throw failure }
+    stopRest()
+    resultView = 'table'
     database = restored
     databaseName = name
     const url = new URL(window.location.href)
@@ -266,6 +280,7 @@
   ]
 
   onMount(() => {
+    const unlisten = listenRest()
     databaseName = new URL(window.location.href).searchParams.get('database') || defaultDatabaseName
     const network = () => { networkState = navigator.onLine ? 'Rede disponível' : 'Navegador sem rede' }
     window.addEventListener('online', network)
@@ -276,6 +291,7 @@
     void prepareOffline()
     void inspectStorage()
     return () => {
+      unlisten()
       window.removeEventListener('online', network)
       window.removeEventListener('offline', network)
       void database?.close()
@@ -302,25 +318,7 @@
       {/snippet}
       {#snippet actions()}
         <Badge>{browserVersion}</Badge>
-        <Popover triggerLabel="Preferências rápidas" contentLabel="Preferências rápidas" variant="ghost" size="sm" align="end"
-          triggerClass="rounded-full aspect-square px-0" class="w-[17rem] max-h-[var(--bits-floating-available-height)] overflow-y-auto">
-          {#snippet trigger()}<Icon icon={SlidersHorizontal} size="sm" />{/snippet}
-          <Stack gap="layout-sm" class="[&_legend]:mb-[var(--reddb-spatial-gap-sm)] [&_legend]:text-caption [&_legend]:text-ink-muted">
-            <ToggleGroup legend="Tema" size="sm" listClass="w-full" optionClass="flex-1" bind:value={theme}
-              options={[
-                { value: 'system', label: 'Sistema' },
-                { value: 'light', label: 'Claro' },
-                { value: 'dark', label: 'Escuro' },
-              ]} />
-            <ToggleGroup legend="Densidade" size="sm" overflow="wrap" listClass="grid w-full grid-cols-2" bind:value={density}
-              options={[
-                { value: 'tiny', label: 'Mínima' },
-                { value: 'compact', label: 'Compacta' },
-                { value: 'comfortable', label: 'Confortável' },
-                { value: 'spacious', label: 'Espaçosa' },
-              ]} />
-          </Stack>
-        </Popover>
+        <QuickPreferences portuguese bind:theme bind:density/>
       {/snippet}
     </Navbar>
   {/snippet}
@@ -361,19 +359,26 @@
             <Tabs label="Visualização do resultado" bind:value={resultView} items={[
               { value: 'table', label: 'Resultado' },
               { value: 'json', label: 'JSON' },
+              { value: 'rest', label: 'REST' },
             ]} class="browser-results" listClass="browser-result-tabs" contentClass="browser-result-content">
               {#snippet children({ value })}
-                <div class="browser-result-summary" role="status">
-                  {#if busy}<LoadingIndicator label="Executando no Worker" size="sm" />
-                  {:else if queryResult}<StatusIndicator tone="success" label={`${queryResult.rows.length} linha(s) no resultado · execução local`} />
-                  {:else}<Text role="caption">{result}</Text>{/if}
-                </div>
-                {#if value === 'table'}
-                  {#if queryResult}
-                    <DataTable caption="Resultado da consulta RQL" captionHidden columnVisibility={false} emptyMessage="Sem linhas. Use Inserir para criar uma nota." {columns} {rows} />
-                  {/if}
+                {#if value === 'rest'}
+                  <div class="browser-json">
+                    <RestLab portuguese open={openRest} disabled={busy || !database || !offlineReady} />
+                  </div>
                 {:else}
-                  <div class="browser-json"><CodeBlock code={result} language="JSON" copyLabel="Copiar resultado" copiedLabel="Copiado" copyErrorLabel="Falha ao copiar. Tente novamente." regionLabel="Resultado da consulta em JSON" /></div>
+                  <div class="browser-result-summary" role="status">
+                    {#if busy}<LoadingIndicator label="Executando no Worker" size="sm" />
+                    {:else if queryResult}<StatusIndicator tone="success" label={`${queryResult.rows.length} linha(s) no resultado · execução local`} />
+                    {:else}<Text role="caption">{result}</Text>{/if}
+                  </div>
+                  {#if value === 'table'}
+                    {#if queryResult}
+                      <DataTable caption="Resultado da consulta RQL" captionHidden columnVisibility={false} emptyMessage="Sem linhas. Use Inserir para criar uma nota." {columns} {rows} />
+                    {/if}
+                  {:else}
+                    <div class="browser-json"><CodeBlock code={result} language="JSON" copyLabel="Copiar resultado" copiedLabel="Copiado" copyErrorLabel="Falha ao copiar. Tente novamente." regionLabel="Resultado da consulta em JSON" /></div>
+                  {/if}
                 {/if}
               {/snippet}
             </Tabs>

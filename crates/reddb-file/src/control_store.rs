@@ -596,6 +596,52 @@ fn write_bytes_atomically(path: &Path, temp_extension: &str, bytes: &[u8]) -> Rd
     Ok(())
 }
 
+/// Local snapshot installs, keyed by collection and range. The upper slot
+/// bound identifies children that inherit the fence on control-log replay.
+pub type PendingRangeInstalls =
+    std::collections::BTreeMap<String, std::collections::BTreeMap<u64, u16>>;
+
+pub fn load_range_installs(data_path: &Path) -> RdbFileResult<PendingRangeInstalls> {
+    let root = crate::primary_replica_root(data_path);
+    match fs::read(root.join("range-installs.json")) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|err| {
+            RdbFileError::InvalidOperation(format!("invalid range install state: {err}"))
+        }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            // Windows also reports NotFound for a path through a regular file.
+            // Only an absent state directory or a missing marker is a clean boot.
+            match fs::metadata(root) {
+                Ok(meta) if meta.is_dir() => Ok(Default::default()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+                Ok(_) => Err(RdbFileError::InvalidOperation(
+                    "invalid range install state directory".into(),
+                )),
+                Err(e) => Err(e.into()),
+            }
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+pub fn persist_range_installs(
+    data_path: &Path,
+    pending: &PendingRangeInstalls,
+) -> RdbFileResult<()> {
+    let root = crate::primary_replica_root(data_path);
+    let bytes = serde_json::to_vec(pending)
+        .map_err(|err| RdbFileError::InvalidOperation(err.to_string()))?;
+    write_bytes_atomically(&root.join("range-installs.json"), "install.tmp", &bytes)?;
+    // An eviction must never follow an unconfirmed directory publication.
+    #[cfg(unix)]
+    {
+        fs::File::open(&root)?.sync_all()?;
+        if let Some(parent) = root.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::File::open(parent)?.sync_all()?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

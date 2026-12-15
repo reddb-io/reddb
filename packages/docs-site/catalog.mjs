@@ -25,6 +25,7 @@ const routeAirports = "FROM flight_airport_locations\nWHERE code IN ('LIS', 'MAD
 const tripAirports = "('MCO', 'GRU', 'GIG', 'LHR')"
 
 export const examples = {
+  restNotes: ['Read the published notes', 'SELECT id, body FROM notes ORDER BY id'],
   itinerary: ['Plan a flight itinerary', flightQuery('flight-stops', ['LIS'], ['CIA', 'FCO']), [['Run example', 'Lisbon', 'Rome']]],
   cityTrips: ['Choose a trip', flightQuery('flight-stops', ['MCO'], ['GRU'], true), [
     ['Orlando → São Paulo', 'Orlando · US-FL', 'São Paulo · BR-SP'],

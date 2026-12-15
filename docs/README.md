@@ -2,7 +2,11 @@
 
 Edit the landing page and reader content in [pages/](pages/). The [site builder](../packages/docs-site/build.mjs) combines the templates with selected type and algorithm references from [legacy/](legacy/). The archive also supplies the contract matrices and the public `/llms.txt` reference.
 
-The [site assets](site/vendor/design-system/) and [native UI components](../packages/browser-example/vendor/docs-ds/) use the release pinned in the [design system manifest](../design-system.manifest.json). The landing uses spacious density. Reader pages use comfortable density and the developer console and data explorer use tiny density.
+The [site assets](site/vendor/design-system/) and [native UI components](../packages/browser-example/vendor/docs-ds/) use the release pinned in the [design system manifest](../design-system.manifest.json). The landing uses spacious density. Only reader pages include the Developer Console and Explore data action. Reader pages default to comfortable density and these tools default to tiny density.
+
+The desktop reader uses the App Kit's labelled `SidebarRail` and resizable `SidebarPanel`. Both start at Comfortable. Use Quick preferences to compare Compact and Comfortable. The Kit controls item sizes, padding and the floating disclosure. The page reserves the panel's actual width and keeps static navigation as a fallback. On small screens, open Contents from `BottomNavigation`.
+
+The reader and playground share the [Host Explorer preferences composition](https://github.com/reddb-io/design-system/blob/v2026.12.38/apps/showcase/src/routes/examples/host-explorer/QuickPreferences.svelte) with a `Popover` and two `ToggleGroup` controls. The documentation remembers explicit theme and density choices in local storage across pages. System follows the browser's color scheme. The standalone playground keeps its own page-local settings.
 
 Use `{{page:getting-started}}` in a page template to link to the canonical route for that source page. Append a heading fragment after the placeholder for a section link. The navbar uses comfortable density on both the landing and reader pages.
 
@@ -15,6 +19,12 @@ Mark SQL blocks with `<pre><code class="language-sql">` in HTML or a fenced `sql
 The documentation sample opens a browser-owned RedDB file with the full flight network. The itinerary and graph guides read directed edges from the local `flight_network` graph. It covers municipalities recorded for small, medium and large airports and seaplane bases in the EU, NA and SA continent groups. The city key combines the municipality and subdivision. The five original city keys remain valid in saved queries. Airport codes come from OurAirports and the capital flag matches nearby capital names in Natural Earth. Both sources are public domain. [OurAirports data dictionary](https://ourairports.com/help/data-dictionary.html) · [Natural Earth populated places](https://www.naturalearthdata.com/downloads/10m-cultural-vectors/10m-populated-places/)
 
 To regenerate the checked-in directory from its pinned sources, run `python packages/browser-example/scripts/flight-catalog.py`. During the build, the workspace Browser build writes a compressed native database image. The Data Explorer asks before downloading and restoring the sample into OPFS. After reload it reconnects to the local file. Deleting a database clears its queries from the current tab, and deleting the last file clears the session history. Existing documentation files import missing records in resumable transactions. The explorer reads collection models from `red.collections`. Countries use the `country_names` key–value collection and arrival guides use the `airport_guides` document collection. Opening an older sample copies its current rows into these collections once, including local edits. The four hubs connect the regions. The types guide uses Lisbon for table lookups, JSON arrival guides and graph traversal. Orlando, São Paulo, Rio de Janeiro and London share three itinerary presets and four airport document lookups. The eight fictional passenger guides are versioned so existing files receive only new examples and retain local edits and deletions. Route edges store fares in euro cents and durations in minutes.
+
+### Local REST lab
+
+Open [Local REST API](pages/rest-lab.html) over HTTPS or localhost and click **Publish locally**. Send the POST example, then run the SQL example to see the same note. This lab creates a small local file on demand without downloading the flight sample. The playground's **REST** tab uses its open file. Finish any SQL transaction before using REST.
+
+The service worker routes `fetch('/rest/v1/notes')` back to the requesting tab. Reloading unpublishes the table and keeps committed rows. No HTTP server or public endpoint is created.
 
 ### Flight fare lab
 

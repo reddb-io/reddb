@@ -74,3 +74,46 @@ fn read_session_uses_engine_policy_and_tenancy_on_native_rest() {
     store.put_policy(Policy::from_json_str(r#"{"id":"projects","version":2,"statements":[{"effect":"deny","actions":["select"],"resources":["table:projects"]}]}"#).expect("deny policy")).expect("revoke");
     assert_eq!(call("GET", "/rest/v1/projects", Some(&token)).status, 403);
 }
+
+#[test]
+fn item_mutations_bind_the_declared_key_type() {
+    let rt = RedDBRuntime::with_options(crate::api::RedDBOptions::memory_only()).expect("runtime");
+    let spec = Resource {
+        fields: vec!["id".into(), "body".into()],
+        key: Some("id".into()),
+        update: vec!["body".into()],
+        delete: true,
+        ..Default::default()
+    };
+    for (table, kind, literal, path) in [
+        ("notes", "INTEGER", "1", "1"),
+        ("codes", "TEXT", "'001'", "001"),
+    ] {
+        rt.execute_query(&format!(
+            "CREATE TABLE {table} (id {kind} PRIMARY KEY, body TEXT)"
+        ))
+        .expect("table");
+        rt.execute_query(&format!(
+            "INSERT INTO {table} (id, body) VALUES ({literal}, 'old')"
+        ))
+        .expect("row");
+        let mutate = |method, id, body: &[u8], headers: &Args| {
+            write::mutate(&rt, method, table, &spec, &[id], body, headers)
+                .unwrap_or_else(|error| error)
+        };
+        let headers = Args::new();
+        let other = if table == "notes" { "abc" } else { "1" };
+        assert_eq!(mutate("DELETE", other, b"", &headers).status, 404);
+        assert_eq!(
+            mutate("PATCH", path, br#"{"body":"new"}"#, &headers).status,
+            204
+        );
+        let prefer = Args::from([("prefer".into(), "return=representation".into())]);
+        let deleted = mutate("DELETE", path, b"", &prefer);
+        assert_eq!(deleted.status, 200);
+        assert!(std::str::from_utf8(&deleted.body)
+            .unwrap()
+            .contains("\"new\""));
+        assert_eq!(mutate("DELETE", path, b"", &headers).status, 404);
+    }
+}

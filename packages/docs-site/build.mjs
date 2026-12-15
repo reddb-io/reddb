@@ -27,6 +27,7 @@ const pages = [
   { path: 'reference/transactions', file: 'transactions', section: 'queries', title: 'Transactions', summary: 'Open a table transaction, read pending writes and finish with COMMIT or ROLLBACK.' },
   { path: 'reference/directed-path-edges', file: 'directed-path-edges', section: 'queries', title: 'directed_path_edges', summary: 'Arguments, edge rows and path selection in directed_path_edges.' },
   { path: 'lab', file: 'lab', section: 'lab', title: 'Lab', summary: 'Run graph and fare experiments in your browser.' },
+  { path: 'lab/rest', file: 'rest-lab', section: 'lab', title: 'Local REST API', summary: 'Publish a table in this tab and query it with fetch, even offline.' },
   { path: 'lab/route-selection', file: 'route-selection', section: 'lab', title: 'Explore route selection', summary: 'Predict a directed path and test it in a private browser graph.' },
   { path: 'guide/getting-started', file: 'getting-started', section: 'introduction', title: 'Getting started', summary: 'Understand collections, choose a deployment and connect to RedDB.' },
   { path: 'guide/collection-models', file: 'collection-models', section: 'collections', title: 'Collection models', summary: 'Choose a collection model and try its native operations.' },
@@ -112,6 +113,7 @@ for (const page of pages) {
       article = article.replace('{{hero}}', () => hero.html)
       await mkdir(output, { recursive: true })
       await writeFile(resolve(output, 'hero.css'), hero.css)
+      await writeFile(resolve(output, 'appearance.css'), hero.appearance)
     }
     if (page.file === 'drivers') {
       const { drivers } = JSON.parse(await readFile(resolve(docs, 'legacy/conformance/deployment-mode-matrix.json'), 'utf8'))
@@ -165,7 +167,7 @@ for (const page of pages) {
     '<a href="#' + id + '">' + title.replace(/<[^>]+>/g, '') + '</a>')
   const toc = anchors.length ? '<details class="article-toc"><summary>On this page</summary><nav aria-label="On this page">'
     + anchors.join('') + '</nav></details>' : ''
-  const readerParts = { root, article: page.path ? readerColumns(article) : article, footerNotices, section: section?.label, rail, nav, toc, menuIcon: icon('M3 4h18v16H3z M9 4v16'), archiveTree: archive.replace('/blob/', '/tree/') }
+  const readerParts = { root, article: page.path ? readerColumns(article) : article, footerNotices, section: section?.label, rail, nav, toc, archiveTree: archive.replace('/blob/', '/tree/') }
   const values = { signup, title: escape(page.title + (page.path ? ' · RedDB Docs' : '')), root, description: escape(page.summary),
     content: page.path ? reader.replace(/{{(\w+)}}/g, (_, key) => readerParts[key]) : article,
     pageClass: page.section === 'introduction' ? 'reader guide' : page.path ? 'reader' : 'landing',
@@ -177,7 +179,9 @@ for (const page of pages) {
   }
   const dest = resolve(output, page.path, 'index.html')
   await mkdir(dirname(dest), { recursive: true })
-  const html = layout.replace(/{{(\w+)}}/g, (_, key) => values[key])
+  const html = layout
+    .replace(/{{#reader}}([\s\S]*?){{\/reader}}/g, (_, content) => page.path ? content : '')
+    .replace(/{{(\w+)}}/g, (_, key) => values[key])
   await writeFile(dest, html)
   if (['types', 'algorithms', 'guide', 'reference'].includes(sectionPath) || ['engine', 'deployment'].includes(page.file)) searchPages.push({ path: page.path, title: escape(page.title), article })
 }
@@ -211,7 +215,7 @@ await cp(resolve(repo, 'packages/browser-example/dist'), resolve(output, 'browse
 const lab = 'types/flight-fares/'
 const worker = 'fare-api-worker.js'
 const template = await readFile(resolve(output, lab, worker), 'utf8')
-const assets = ['docs.css', 'workspace.js', 'search.js', 'webmcp.js',
+const assets = ['docs.css', 'appearance.css', 'workspace.js', 'search.js', 'webmcp.js',
   'pagefind/pagefind-component-ui.js', 'pagefind/pagefind-component-ui.css']
 for (const [source, prefix] of [
   [resolve(repo, 'packages/browser-example/dist'), 'browser/'],
@@ -227,14 +231,16 @@ for (const [source, prefix] of [
 }
 const sharedRevision = createHash('sha256').update(template)
 for (const file of assets.sort()) sharedRevision.update(file).update(await readFile(resolve(output, file)))
-for (const scope of [lab, 'algorithms/']) {
+const restWorker = await readFile(resolve(repo, 'packages/browser-example/src/rest-worker.js'), 'utf8')
+for (const scope of [lab, 'algorithms/', 'lab/rest/']) {
   const root = relative(resolve(output, scope), output).split(sep).join('/') + '/'
   const entry = scope + 'fare-db-worker.js'
   if (scope !== lab) await writeFile(resolve(output, entry), `import '${root}browser/fare-db-worker.js'\n`)
-  const revision = sharedRevision.copy()
+  const localApi = scope === 'lab/rest/' ? restWorker : ''
+  const revision = sharedRevision.copy().update(localApi)
   const pageFiles = [scope + 'index.html', entry]
   for (const file of pageFiles) revision.update(file).update(await readFile(resolve(output, file)))
-  await writeFile(resolve(output, scope, worker), template.replace('__FARE_REVISION__', revision.digest('hex').slice(0, 20))
+  await writeFile(resolve(output, scope, worker), localApi + '\n' + template.replace('__FARE_REVISION__', revision.digest('hex').slice(0, 20))
     .replace('__FARE_ASSETS__', JSON.stringify([...pageFiles, ...assets].map(file => root + file)))
     .replace('__SERVE_FARES__', JSON.stringify(scope === lab)))
 }

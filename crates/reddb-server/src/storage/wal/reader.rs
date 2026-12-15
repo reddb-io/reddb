@@ -50,6 +50,16 @@ impl WalReader {
         }
     }
 
+    /// Inject torn writes at the append position, before any V4 zero padding.
+    #[cfg(test)]
+    pub(crate) fn append_offset_for_test(self) -> io::Result<u64> {
+        let mut records = self.iter();
+        for record in records.by_ref() {
+            record?;
+        }
+        Ok(records.next_record_lsn())
+    }
+
     /// Scan a WAL file and collect the most recent full-page image for
     /// each page id observed. Returned map is `page_id → (lsn, data)`.
     /// Recovery applies these images before redo so torn writes are

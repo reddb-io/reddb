@@ -3,20 +3,29 @@ import { BookOpen, FlaskConical, Cpu, Layers, Plug, Server, Terminal, Type } fro
 import ConsentBanner from '../vendor/docs-ds/rio-consent/ConsentBanner.svelte'
 import { startDocsMeasurement } from './docs-measurement'
 import DocsTools from './DocsTools.svelte'
+import RestLab from './RestLab.svelte'
+import { listenRest } from './local-rest'
 import DocsNativeValues from './DocsNativeValues.svelte'
 import type { Result } from './docs-graph'
 import DocsNavigation from './DocsNavigation.svelte'
+import inverseLogo from '../../../vendor/ds/kits/base/src/marks/reddb-horizontal-inverse.svg?url'
+import QuickPreferences from './QuickPreferences.svelte'
 import styles from './docs-tools.css?inline'
+
+const surfaces = new Map<HTMLElement, string>()
 
 const sheet = new CSSStyleSheet()
 sheet.replaceSync(styles)
-function surface(host: HTMLElement, density: 'tiny' | 'comfortable') {
+function surface(host: HTMLElement, density: string) {
   const shadow = host.attachShadow({ mode: 'open' })
   shadow.adoptedStyleSheets = [sheet]
   const target = document.createElement('div')
   target.dataset.theme = 'application'
   target.dataset.density = density
-  target.dataset.colorScheme = 'light'
+  target.dataset.colorScheme = document.body.dataset.colorScheme
+  if (host.id === 'docs-tools') target.className = 'tools-root'
+  if (host.id === 'sidebar') target.className = 'h-full'
+  surfaces.set(target, density)
   shadow.append(target)
   return target
 }
@@ -24,7 +33,7 @@ const icons: Record<string, typeof BookOpen> = { Introduction: BookOpen, Collect
 let navigation: ComponentProps<typeof DocsTools>['navigation']
 
 // Keep the static links as the no-script version and the source of truth for routes.
-for (const nav of document.querySelectorAll<HTMLElement>('.rail, #sidebar .nav-group')) {
+function readNavigation(nav: HTMLElement) {
   const anchors = [...nav.querySelectorAll('a')]
   const rail = nav.classList.contains('rail')
   const items = anchors.map(a => {
@@ -35,18 +44,27 @@ for (const nav of document.querySelectorAll<HTMLElement>('.rail, #sidebar .nav-g
   })
   const currentId = anchors.find(a => a.matches('.selected, [aria-current="page"]'))?.href ?? ''
   const label = rail ? nav.getAttribute('aria-label')! : nav.querySelector('h3')!.textContent!
+  return { items, currentId, label }
+}
+const rail = document.querySelector<HTMLElement>('.rail')
+const sidebar = document.querySelector<HTMLElement>('#sidebar')
+if (rail && sidebar) {
+  const sections = readNavigation(rail)
+  navigation = sections
+  const groups = [...sidebar.querySelectorAll<HTMLElement>('.nav-group')].map(readNavigation)
   const host = document.createElement('div')
-  host.className = nav.className
-  const props = { items, currentId, label, rail }
-  if (rail) navigation = props
-  mount(DocsNavigation, { target: surface(host, 'comfortable'), props })
-  nav.replaceWith(host)
+  host.className = 'rail'
+  rail.replaceWith(host)
+  mount(DocsNavigation, { target: surface(host, 'comfortable'), props: { sections } })
+  sidebar.replaceChildren()
+  sidebar.classList.add('native-panel')
+  mount(DocsNavigation, { target: surface(sidebar, 'comfortable'), props: { sections, groups } })
 }
 // Size the drawer to the visible example track, including the outer page gutter.
 const track = document.querySelector<HTMLElement>('.reader-examples')
 const reader = document.querySelector<HTMLElement>('.reader main')
-if (reader && track) {
-  const toolsHost = document.querySelector<HTMLElement>('#docs-tools')!
+const toolsHost = document.querySelector<HTMLElement>('#docs-tools')
+if (toolsHost && reader && track) {
   new ResizeObserver(() => {
     if (getComputedStyle(track.parentElement!).display === 'grid') {
       const width = document.documentElement.clientWidth - track.getBoundingClientRect().left
@@ -56,16 +74,18 @@ if (reader && track) {
     }
   }).observe(reader)
 }
-const inline = new Map<string, (value?: Result) => void>()
-const tools = mount(DocsTools, { target: surface(document.querySelector('#docs-tools')!, 'tiny'), props: {
-  navigation, showInline(example, value) {
-    if (example) inline.get(example)?.(value)
-    else for (const show of inline.values()) show()
-  },
-} })
-for (const host of document.querySelectorAll<HTMLElement>('[data-native-values]')) {
-  const lab = mount(DocsNativeValues, { target: surface(host, 'comfortable'), props: { inspect: tools.inspectNative } })
-  inline.set(host.dataset.nativeValues!, lab.show)
+if (toolsHost) {
+  const inline = new Map<string, (value?: Result) => void>()
+  const tools = mount(DocsTools, { target: surface(toolsHost, 'tiny'), props: {
+    navigation, showInline(example, value) {
+      if (example) inline.get(example)?.(value)
+      else for (const show of inline.values()) show()
+    },
+  } })
+  for (const host of document.querySelectorAll<HTMLElement>('[data-native-values]')) {
+    const lab = mount(DocsNativeValues, { target: surface(host, 'comfortable'), props: { inspect: tools.inspectNative } })
+    inline.set(host.dataset.nativeValues!, lab.show)
+  }
 }
 
 if (location.hostname === 'docs.reddb.io' && navigator.onLine) {
@@ -81,4 +101,40 @@ if (location.hostname === 'docs.reddb.io' && navigator.onLine) {
   const settings = document.querySelector<HTMLButtonElement>('[data-cookie-settings]')!
   settings.hidden = false
   settings.addEventListener('click', () => window.dispatchEvent(new Event('rdb:consent-open')))
+}
+
+const restLab = document.querySelector<HTMLElement>('[data-rest-lab]')
+if (restLab) {
+  listenRest()
+  mount(RestLab, { target: surface(restLab, 'comfortable'), props: {
+    async open() {
+      const { prepareLabWorker } = await import('./docs-fares')
+      await prepareLabWorker()
+      const { connect } = await import('./docs-engine')
+      return connect()
+    },
+  } })
+}
+
+const preferences = document.querySelector('#docs-preferences')
+if (preferences) {
+  const logo = document.querySelector<HTMLImageElement>('.brand img')!
+  const lightLogo = logo.src
+  const pageDefault = document.body.classList.contains('landing') ? 'spacious' : 'comfortable'
+  mount(QuickPreferences, { target: preferences, props: {
+    target: document.body,
+    theme: document.body.dataset.themeChoice,
+    density: document.body.dataset.density,
+    onchoice(key, value) {
+      try { localStorage.setItem('reddb-docs-' + key, value) }
+      catch { /* Preferences still work on this page if storage is disabled. */ }
+    },
+    onchange(scheme, density) {
+      logo.src = scheme === 'dark' ? inverseLogo : lightLogo
+      for (const [surface, defaultDensity] of surfaces) {
+        surface.dataset.colorScheme = scheme
+        surface.dataset.density = density === pageDefault ? defaultDensity : density
+      }
+    },
+  } })
 }
