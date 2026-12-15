@@ -46,7 +46,9 @@
       <Card>
         <Stack gap="layout-sm">
           <Stack direction="row" gap="md" align="center">
-            <slide.icon aria-hidden="true" size={40} strokeWidth={1.6} class="shrink-0 text-primary" />
+            {#key slide.icon}
+              <slide.icon aria-hidden="true" size={40} strokeWidth={1.6} class="shrink-0 text-primary" />
+            {/key}
             <Stack gap="sm">
               <Text role="caption">{slide.label}</Text>
               <Heading level={3}>{slide.question}</Heading>

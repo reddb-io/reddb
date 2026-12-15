@@ -184,13 +184,17 @@ for (const page of pages) {
       : page.family === 'graph' ? 'Inspect flights leaving Lisbon in the same local RedDB database used by the itinerary planner. The graph commands below use the RedDB server.'
       : 'Explore the calculation in local SQL. The native index and acceleration features below use the RedDB server.'
     article = '<h1>' + escape(page.title) + '</h1>' + md.parse(introduction) + practice + '<p class="companion">' + note + '</p>'
-      + example(id) + md.parse(reference).replaceAll('<table>', '<div class="table-scroll"><table>').replaceAll('</table>', '</table></div>')
+      + example(id) + md.parse(reference)
+    article = article.replaceAll('<table>', '<div class="table-scroll"><table>').replaceAll('</table>', '</table></div>')
   }
   article = article.replace(/<code class="language-sql">([\s\S]*?)<\/code>/g,
     (_, source) => '<code class="language-sql">' + highlightSql(decodeHTML(source)) + '</code>')
   const rail = sections.map(s => `<a href="${href(pagePath(s.entry))}"${s.id === page.section ? ' class="selected" aria-current="location"' : ''}>${icon(s.icon)}<span>${s.label}</span></a>`).join('')
   const anchors = [...article.matchAll(/<h2 id="([^"]+)">([\s\S]*?)<\/h2>/g)].map(([, id, title]) =>
     '<a href="#' + id + '">' + title.replace(/<[^>]+>/g, '') + '</a>')
+  if (page.file === 'collection-models') {
+    nav += '<div class="nav-group"><h3>Choose a model</h3>' + anchors.join('') + '</div>'
+  }
   const toc = anchors.length ? '<details class="article-toc"><summary>On this page</summary><nav aria-label="On this page">'
     + anchors.join('') + '</nav></details>' : ''
   const readerParts = { root, article: page.path ? readerColumns(article) : article, footerNotices, section: section?.label, rail, nav, toc, archiveTree: archive.replace('/blob/', '/tree/') }

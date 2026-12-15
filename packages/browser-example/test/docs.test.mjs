@@ -460,15 +460,18 @@ test('collection tour and type index lead to the corresponding examples', async 
     const next = tour.getByRole('button', { name: 'Next slide' })
     await tour.getByRole('link', { name: 'Explore Table', exact: true }).waitFor()
     const seen = new Set()
+    const glyphs = new Set()
     for (let i = 0; i < 15; i++) {
       const link = tour.getByRole('link')
       seen.add(await link.innerText())
+      glyphs.add(await tour.locator('[role=group] svg').first().innerHTML())
       const href = await link.getAttribute('href')
       assert.equal(await page.locator(href).count(), 1, href)
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
       await next.press('Enter')
     }
     assert.equal(seen.size, 15)
+    assert.equal(glyphs.size, 15)
     await tour.getByRole('button', { name: 'Previous slide' }).click()
     await tour.getByRole('link', { name: 'Explore Blob Cache' }).click()
     await page.waitForURL(url + 'guide/collection-models/#cache')

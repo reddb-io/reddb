@@ -1,8 +1,8 @@
 <h1>Collection models</h1>
 <p class="lead">Start with the question your application needs to answer. A <strong>collection model</strong> determines how RedDB organizes the records and what you can do with them.</p>
 <p>For a trip to Rome, keep the airport names in a <a href="#records">table</a>, connect airports with a <a href="#graph">graph</a> and track changing fares in a <a href="#time">time series</a>. Each model answers a different question about the same trip.</p>
-<aside data-model-tour aria-label="Collection examples"></aside>
 <p>Use an empty tutorial database on RedDB server {{serverVersion}} for the declarations below. To run queries against prepared collections, jump to the <a href="#browser-examples">airport examples in your browser</a>.</p>
+<aside data-model-tour aria-label="Collection examples"></aside>
 <h2 id="catalog">Inspect the catalog</h2>
 <p>The <code>model</code> column identifies the collection contract. For a table, <code>DESCRIBE flight_airport_points</code> in the airport sample shows each column and its type, including <code>GEOPOINT</code> for <code>position</code>. See the <a href="{{page:types}}">column type reference</a> for the values each type accepts. The catalog can also report <code>mixed</code>, for example for an older collection containing both rows and vectors without a declared model. To find those collections, add <code>AND model = 'mixed'</code> before <code>ORDER BY</code>.</p>
 <pre><code class="language-sql">SELECT name, model FROM red.collections WHERE internal = false ORDER BY name;</code></pre>
