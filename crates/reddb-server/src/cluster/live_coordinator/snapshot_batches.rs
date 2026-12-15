@@ -7,9 +7,9 @@ use super::{
     DEFAULT_CHANGE_BATCH_COMPRESS_THRESHOLD,
 };
 
-// Match the WAL stream's 1 MiB target to bound work on the applying peer,
-// even for highly compressible rows. A larger row travels alone if it fits.
-const TARGET_BYTES: usize = 1024 * 1024;
+// Amortize snapshot RPCs and WAL batches while bounding uncompressed
+// apply work. A single larger record can still travel alone if it fits.
+const TARGET_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RECORDS: usize = 512;
 
 pub(super) fn prepare(
@@ -156,6 +156,16 @@ mod tests {
         let error = prepare(vec![row(1, 20), row(2, 1024)], header(), 1024)
             .expect_err("last row does not fit");
         assert!(error.to_string().contains("attachments/42 chunk 1"));
+    }
+
+    #[test]
+    fn large_rows_use_fewer_round_trips_only_when_the_envelope_allows() {
+        let rows: Vec<_> = (1..=90).map(|lsn| row(lsn, 100_000)).collect();
+        let wide = prepare(rows.clone(), header(), 8 * 1024 * 1024).unwrap();
+        let narrow = prepare(rows, header(), 1024 * 1024).unwrap();
+        assert_eq!(wide.len(), 3);
+        assert_eq!(narrow.len(), 9);
+        assert!(narrow.iter().all(|req| req.encoded_len() <= 1024 * 1024));
     }
 
     #[test]
