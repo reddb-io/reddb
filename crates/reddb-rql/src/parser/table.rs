@@ -1045,6 +1045,12 @@ impl<'a> Parser<'a> {
             if !self.consume(&Token::Comma)? {
                 break;
             }
+            if self.check(&Token::From) {
+                return Err(ParseError::new(
+                    "expected a projection after comma".to_string(),
+                    self.position(),
+                ));
+            }
         }
         Ok((select_items, projections))
     }
@@ -1069,6 +1075,9 @@ impl<'a> Parser<'a> {
         let alias = if self.consume(&Token::As)?
             || (allow_bare_alias
                 && matches!(self.peek(), Token::Ident(_) | Token::QuotedIdent(_))
+                // An adjacent identifier in 1abc is not a SQL alias.
+                && !self.lexer.source()[..self.position().offset as usize]
+                    .ends_with(|c: char| c.is_ascii_digit())
                 && !self.is_clause_keyword()
                 && !matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("FETCH")))
         {

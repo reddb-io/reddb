@@ -4,4 +4,4 @@ expression: "fmt_parse_error(\"SELECT * FROM t LIMIT abc\")"
 ---
 input: "SELECT * FROM t LIMIT abc"
 kind:  Syntax
-error: Parse error at 1:23: Unexpected token: abc (expected: integer)
+error: Parse error at 1:23: expected a nonnegative row count
