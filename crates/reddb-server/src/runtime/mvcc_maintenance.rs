@@ -1458,17 +1458,13 @@ mod tests {
                 .unwrap();
             assert!(status.success(), "writer child failed: {status}");
             if torn {
-                let wal = std::fs::read_dir(directory.path())
+                let wal = reddb_file::layout::unified_wal_path(&path);
+                let end = crate::storage::wal::WalReader::open(&wal)
                     .unwrap()
-                    .map(|entry| entry.unwrap().path())
-                    .filter(|file| {
-                        file.file_name()
-                            .is_some_and(|name| name.to_string_lossy().contains("wal"))
-                    })
-                    .max_by_key(|file| std::fs::metadata(file).unwrap().len())
-                    .expect("the store's WAL");
+                    .append_offset_for_test()
+                    .unwrap();
                 let file = std::fs::OpenOptions::new().write(true).open(&wal).unwrap();
-                file.set_len(file.metadata().unwrap().len() - 7).unwrap();
+                file.set_len(end - 7).unwrap();
             }
 
             let rows = {
