@@ -35,6 +35,11 @@ export const BUILTIN_GLYPHS: Readonly<Record<BuiltinIconName, readonly GlyphNode
     { d: "M3 12h14" },
     { d: "M21 19V5" },
   ],
+  "arrow-right-from-line": [
+    { d: "M3 5v14" },
+    { d: "M21 12H7" },
+    { d: "m15 18 6-6-6-6" },
+  ],
   maximize: [
     { d: "M15 3h6v6" },
     { d: "m21 3-7 7" },

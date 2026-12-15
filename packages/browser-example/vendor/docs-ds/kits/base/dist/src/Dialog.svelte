@@ -16,6 +16,7 @@
   import { setContext, untrack, type Snippet } from "svelte";
   import type { HTMLDialogAttributes } from "svelte/elements";
   import { button } from "./button.variants";
+  import Icon from "./Icon.svelte";
   import { dialog as dialogAppearance, dialogClose, type DialogSize } from "./dialog.variants";
 
   interface Props extends DialogContract, Omit<HTMLDialogAttributes, keyof DialogContract | "aria-describedby" | "aria-labelledby" | "class"> {
@@ -55,8 +56,8 @@
   }: Props = $props();
 
   const uid = $props.id();
-  // Controls inside a Dialog or Drawer default to compact `sm` chrome sizing (ADR 0054).
-  setContext(CONTROL_SIZE_CONTEXT, "sm");
+  // A drawer hosts page-level forms and commands. Keep dialog chrome compact.
+  setContext(CONTROL_SIZE_CONTEXT, untrack(() => "data-drawer" in rest ? "md" : "sm"));
   const titleId = `${uid}-title`;
   const descriptionId = `${uid}-description`;
 
@@ -134,7 +135,7 @@
       data-dialog-close
       aria-label={`Close ${title}`}
       class={button({ variant: "ghost", size: "sm", class: dialogClose() })}
-      onclick={close}><span aria-hidden="true">×</span></button
+      onclick={close}><Icon icon="x" size="lg" aria-hidden="true" /></button
     >
   {/if}
   {#if children}

@@ -16,6 +16,8 @@ export const sidebarPanel = tv({
       "pointer-events-auto relative min-h-0 w-[var(--reddb-spatial-gap-lg)] flex-1 touch-none cursor-col-resize select-none pointer-coarse:w-[var(--reddb-spatial-target-min)]",
       "before:absolute before:inset-y-0 before:start-1/2 before:w-px hover:before:bg-control-edge active:before:bg-foreground focus-visible:before:bg-focus",
     ].join(" "),
+    toggleIcon: "rtl:-scale-x-100",
+    // Keep the original slots for consumers using a fixed left arrow.
     hideIcon: "rtl:-scale-x-100",
     showIcon: "-scale-x-100 rtl:scale-x-100",
     root: "flex min-h-0 min-w-0 flex-col bg-elevation-sunken-surface text-foreground",

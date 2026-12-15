@@ -1,9 +1,9 @@
 <!-- The one title at the root of an application page's document outline. -->
 <script lang="ts">
   import type { PageHeadingContract } from "../core/contracts/pageheading";
-  import type { Snippet } from "svelte";
+  import { setContext, type Snippet } from "svelte";
   import type { HTMLAttributes } from "svelte/elements";
-  import { Heading, Stack } from "@reddb-io/design-system/base";
+  import { CONTROL_SIZE_CONTEXT, Heading, Stack } from "@reddb-io/design-system/base";
   import { pageHeading } from "./page-heading.variants";
 
   interface Props extends PageHeadingContract, Omit<HTMLAttributes<HTMLDivElement>, keyof PageHeadingContract | "class" | "title"> {
@@ -27,6 +27,7 @@
     ...rest
   }: Props = $props();
 
+  setContext(CONTROL_SIZE_CONTEXT, "md");
   const slots = $derived(pageHeading());
 </script>
 

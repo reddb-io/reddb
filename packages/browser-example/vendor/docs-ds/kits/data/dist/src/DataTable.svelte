@@ -53,6 +53,7 @@
     Alert,
     Button,
     CONTROL_SIZE_CONTEXT,
+    ControlGroup,
     Checkbox,
     ContentState,
     Input,
@@ -64,7 +65,7 @@
   import { createTableInspection, tableTabRow } from "./core/table-inspection";
   import { onDestroy, setContext, tick, untrack, type Snippet } from "svelte";
   import { quietControl } from "@reddb-io/design-system/base";
-  // Controls inside a DataTable toolbar, filters, bulk bar, or row actions inherit compact `sm` sizing (ADR 0054).
+  // Row actions stay small. The toolbar provides its own standard group.
   setContext(CONTROL_SIZE_CONTEXT, "sm");
   import {
     dataTableClasses as appearance,
@@ -749,7 +750,7 @@
   class={`${appearance.root} ${containerClass}`.trim()}
 >
   {#if searchable || Boolean(facets?.length) || filterableColumns.length > 0 || columnVisibility || Boolean(tableActions?.length) || actions || refreshing}
-  <div class={appearance.tools} data-table-tools>
+  <ControlGroup size="md" label={`${caption} tools`} class={appearance.tools} data-table-tools>
     {#if searchable}
       <div class="min-w-44 flex-1 max-w-xs">
         <Input
@@ -773,7 +774,7 @@
           onclick={() => (openToolbarMenu = openToolbarMenu === "facets" ? null : "facets")}
           class={quietControl({
             ink: activeFacetCount > 0 ? "foreground" : "muted",
-            class: "inline-flex h-[var(--reddb-spatial-control-height-md)] items-center gap-[var(--reddb-spatial-gap-sm)] rounded-md border border-control-edge px-[var(--reddb-spatial-inset-sm)] text-caption font-medium",
+            class: appearance.toolButton,
           })}
         >
           <span>+ Filter</span>
@@ -859,7 +860,7 @@
       <!-- A <summary> must be the disclosure's own element, so it wears the
            secondary Button's geometry rather than wrapping a Button. -->
       <summary
-        class="inline-flex h-[var(--reddb-spatial-control-height-md)] cursor-pointer list-none items-center rounded-md border border-control-edge px-[var(--reddb-spatial-inset-md)] text-caption font-medium text-foreground hover:border-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+        class={appearance.columnsTrigger}
       >Column visibility</summary>
       <fieldset
         class="absolute end-0 z-[var(--reddb-layer-raised)] grid min-w-max gap-[var(--reddb-spatial-gap-sm)] rounded-md border border-elevation-overlay-border bg-elevation-overlay-surface p-[var(--reddb-spatial-inset-sm)] text-elevation-overlay-foreground shadow-elevation-overlay"
@@ -888,7 +889,7 @@
           onclick={() => (openToolbarMenu = openToolbarMenu === "tableActions" ? null : "tableActions")}
           class={quietControl({
             ink: "foreground",
-            class: "inline-flex h-[var(--reddb-spatial-control-height-md)] items-center gap-[var(--reddb-spatial-gap-sm)] rounded-md border border-control-edge px-[var(--reddb-spatial-inset-sm)] text-caption font-medium",
+            class: appearance.toolButton,
           })}
         >
           <span>{tableActionsLabel}</span>
@@ -952,7 +953,7 @@
       </div>
     {/if}
     {#if refreshing}<LoadingIndicator size="sm" label="Refreshing" class={actions ? "" : "ms-auto"} />{/if}
-  </div>
+  </ControlGroup>
   {/if}
 
   {#if activeFacetChips.length > 0}

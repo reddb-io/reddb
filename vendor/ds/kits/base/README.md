@@ -1970,6 +1970,64 @@ and a `surface`:
 - `Icon` draws a lucide glyph (`icon`). Its size follows local Density, or the
   adjacent label with `size="text"`. `color` names a semantic Theme role.
 
+### Highlight, Blockquote and Callout
+
+Pick the smallest unit that carries the meaning. Use `Highlight` for a phrase,
+`Blockquote` for someone else's words and `Callout` for advice from the author.
+The examples on **Prose**, **Highlight**, **Blockquote** and **Callout** in the
+showcase include the three framework implementations.
+
+Both web flavors import these components from `@reddb-io/design-system/base`.
+The same markup works in a Svelte template and a React return expression.
+
+```jsx
+<Prose as="article">
+  <h2>Before you restore</h2>
+  <p>First, <Highlight>confirm the destination region</Highlight>.</p>
+  <p>The search matched <Highlight variant="mark">São Paulo</Highlight> twice.</p>
+  <Callout tone="success" title="Check the park">
+    <p>Find <code>red-sa-east-oci-01</code> under <code>red-sa-east</code>.</p>
+  </Callout>
+  <Blockquote attribution="Platform team · Sample review" tone="info">
+    We restored the backup in isolation before switching traffic.
+  </Blockquote>
+  <Callout collapsible filled={false} title="Why a separate copy?">
+    The original remains available while you compare records.
+  </Callout>
+  <p>Deleting this copy <Highlight variant="strong" tone="danger">permanently removes its data</Highlight>.</p>
+</Prose>
+```
+
+- `Highlight` inherits the surrounding type size. The default underline draws
+  attention to an instruction. Use `mark` for a search match and `strong` for
+  importance. Bold is neutral by default. All three accept a semantic `tone`.
+  Keep the consequence in the words so it survives printing without color.
+- `Blockquote` puts its rule on the leading edge. `cite` carries the source URL
+  on the quotation. Use `attribution` to show the credit underneath it.
+- `Callout` keeps its body visible by default. Set `icon`, `rule` or `filled`
+  to false independently. Set `title` to localize the heading. Reserve
+  `collapsible` for optional detail and keep essential warnings open.
+  Leave `open` unset for local state. Use `bind:open` in Svelte or
+  `open={open} onOpenChange={setOpen}` in React to control it.
+  Use `Alert` for live feedback about an action.
+
+#### Mapping Markdown
+
+`Prose` styles rendered markup, including bare `blockquote` and `mark`.
+For a renderer that recognizes GitHub-style alerts, map the parsed kind to
+`Callout` and render the remaining children as its body. Keep ordinary
+quotations intact. The application owns parsing and sanitization.
+
+| Marker | Tone | Default heading | Example |
+| --- | --- | --- | --- |
+| `[!NOTE]` | neutral | Note | Restore times vary with backup size. |
+| `[!TIP]` | success | Tip | Compare the full park identifier. |
+| `[!IMPORTANT]` | info | Important | Use a separate database. |
+| `[!WARNING]` | warning | Warning | Two copies can increase storage costs. |
+| `[!CAUTION]` | danger | Caution | Deleting the copy discards its changes. |
+
+See the [Rust example](../../native/gpui/README.md#texto-de-documentação) for the same composition.
+
 ## Navigation and notifications
 
 - `NavigationScope` is an injectable navigation seam. Every in-app link inside

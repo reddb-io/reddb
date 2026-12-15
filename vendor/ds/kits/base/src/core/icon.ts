@@ -10,6 +10,7 @@ export const BUILTIN_ICON_NAMES = [
   "menu",
   "chevron-down",
   "arrow-left-from-line",
+  "arrow-right-from-line",
   "x",
   "maximize",
   "restore",

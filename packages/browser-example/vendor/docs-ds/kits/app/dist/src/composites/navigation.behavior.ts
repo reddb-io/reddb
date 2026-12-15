@@ -33,6 +33,8 @@ export function navigationMarkerLabel(item: NavigationMarkers, label: string): s
 
 /** One destination shared by the Application Kit's navigation surfaces. */
 export interface ApplicationNavigationItem extends NavigationMarkers {
+  /** Optional section title shared by consecutive destinations. */
+  group?: string;
   /** Stable identity and the value matched by a surface's required `currentId`. */
   id: string;
   /** Visible destination name. */
@@ -45,6 +47,18 @@ export interface ApplicationNavigationItem extends NavigationMarkers {
   disabled?: boolean;
   /** Optional consumer action performed when the destination is chosen. */
   onselect?: () => void;
+}
+
+/** Preserve input order and a single current destination across sections. */
+export function navigationSections<T extends { group?: string }>(items: readonly T[]) {
+  const sections: { title?: string; items: T[] }[] = [];
+  for (const item of items) {
+    const title = item.group?.trim();
+    const last = sections[sections.length - 1];
+    if (last && last.title === title) last.items.push(item);
+    else sections.push({ title, items: [item] });
+  }
+  return sections;
 }
 
 /** A destination after the surface has resolved its single current item. */

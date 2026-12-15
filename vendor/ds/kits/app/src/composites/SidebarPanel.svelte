@@ -3,7 +3,7 @@
   import { setContext, type Snippet } from "svelte";
   import type { HTMLAttributes } from "svelte/elements";
   import { Badge, Button, CONTROL_SIZE_CONTEXT, Icon, ScrollArea, StatusIndicator, quietControl } from "@reddb-io/design-system/base";
-  import { panelWidth, resizePanel } from "../core/sidebar-panel";
+  import { panelWidth, resizePanel, sidebarToggleIcon } from "../core/sidebar-panel";
   import { navigationBadge, navigationMarkerLabel, type NavigationStatus } from "./navigation.behavior";
   import { sidebarPanel } from "./sidebar-panel.variants";
 
@@ -72,7 +72,7 @@
         onclick={() => collapsed = !collapsed}
       >
         <span class={styles.tab()} aria-hidden="true">
-          <Icon icon="arrow-left-from-line" size="sm" class={collapsed ? styles.showIcon() : styles.hideIcon()} />
+          <Icon icon={sidebarToggleIcon(!collapsed)} size="sm" class={styles.toggleIcon()} />
         </span>
       </button>
       {#if !collapsed}
