@@ -281,7 +281,10 @@ fn malformed_and_truncated_documents_never_yield_partial_results() {
     );
     for input in ["1e999", "-1234567890123456.0001"] {
         let parsed = parse_json(input).unwrap();
-        assert_eq!(parsed.as_f64(), input.parse().ok());
+        assert_eq!(
+            parsed.as_f64(),
+            input.parse::<f64>().ok().filter(|n| n.is_finite())
+        );
         assert_eq!(parsed.to_string(), input);
     }
 }
@@ -326,5 +329,95 @@ fn nonzero_decimal_underflow_does_not_silently_become_zero() {
     }
     for input in ["0e-999", "-0.0E-400"] {
         assert_eq!(json::from_str::<i64>(input).unwrap(), 0);
+    }
+}
+
+#[test]
+fn duplicate_decoded_keys_fail_before_object_lookup_or_map_conversion() {
+    for input in [
+        r#"{"a":1,"a":2}"#,
+        r#"{"a":1,"\u0061":2}"#,
+        r#"[{"𠀀":null,"\uD840\uDC00":false}]"#,
+        r#"{"":0,"":0}"#,
+        r#"{"a":0,"b":1,"c":2,"d":3,"e":4,"f":5,"g":6,"h":7,"i":8,"a":9}"#,
+    ] {
+        assert!(parse_json(input).is_err(), "{input}");
+        assert!(json::from_str::<Value>(input).is_err(), "{input}");
+    }
+    let valid = r#"[{"é":1,"e\u0301":2,"A":3,"a":4},{"a":2}]"#;
+    assert!(json::from_str::<Value>(valid).is_ok());
+}
+
+#[test]
+fn scientific_integers_keep_exact_decimal_value_in_both_writers() {
+    for (s, expected) in [
+        ("1234567890123e7", "12345678901230000000"),
+        ("1.234567890123E+19", "12345678901230000000"),
+        ("0.123e20", "12300000000000000000"),
+        ("-0.1e20", "-10000000000000000000"),
+        ("3e-324", "3e-324"),
+        ("-1234567890123e6", "-1234567890123000000"),
+        ("1e23", "100000000000000000000000"),
+        ("1e30", "1000000000000000000000000000000"),
+    ] {
+        let legacy = parse_json(s).unwrap();
+        let canonical = json::from_str::<Value>(s).unwrap();
+        for output in [legacy.to_string(), canonical.to_string()] {
+            assert!(output == expected || output == s, "{s} became {output}");
+        }
+        assert_eq!(json::from_str::<u64>(s).ok(), expected.parse().ok());
+        assert_eq!(json::from_str::<i64>(s).ok(), expected.parse().ok());
+    }
+}
+
+#[test]
+fn float_conversion_rejects_overflow_and_nonzero_underflow() {
+    for s in ["1e999", "-1e999", "1e-999", "-1e-999"] {
+        assert_eq!(parse_json(s).unwrap().as_f64(), None);
+        assert_eq!(json::from_str::<Value>(s).unwrap().as_f64(), None);
+    }
+    for s in ["1e39", "-1e39", "1e-50", "-1e-50"] {
+        assert!(json::from_str::<f32>(s).is_err(), "{s}");
+    }
+    for n in [
+        f32::MAX,
+        -f32::MAX,
+        f32::MIN_POSITIVE,
+        f32::from_bits(1),
+        0.0,
+    ] {
+        assert_eq!(json::from_value::<f32>(json::to_value(&n)).unwrap(), n);
+    }
+}
+
+#[test]
+fn invalid_numeric_values_cannot_be_written_as_json_tokens() {
+    for n in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(json::to_string(&n).is_err());
+        assert!(json::from_value::<f32>(Value::Number(n)).is_err());
+        assert!(json::to_string_pretty(&vec![n]).is_err());
+        assert!(Value::Number(n).to_string_compact_limited(100).is_none());
+        assert_eq!(JsonValue::Number(n).to_string(), "null");
+    }
+    for s in [
+        "", "-", "+1", "00", "1.", "1E+", "1,2", "0 ", "NaN", "null", "[]",
+    ] {
+        let doc = Value::Array(vec![Value::Decimal(s.into())]);
+        assert!(json::to_vec(&doc).is_err(), "{s}");
+        assert!(json::to_string_pretty(&doc).is_err());
+        assert!(doc.to_string_compact_limited(100).is_none());
+        assert_eq!(doc.to_string_compact(), "null");
+        assert_eq!(doc.to_string_pretty(), "null");
+        assert_eq!(JsonValue::Decimal(s.into()).to_string(), "null");
+    }
+    for s in [
+        "0",
+        "-0.0",
+        "-0e-999",
+        "1E+4",
+        "9.999999999999999999999",
+        "1e999",
+    ] {
+        assert_eq!(json::to_string(&Value::Decimal(s.into())).unwrap(), s);
     }
 }

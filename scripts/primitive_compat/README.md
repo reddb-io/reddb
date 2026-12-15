@@ -37,6 +37,12 @@ For each fix, first reproduce the failure with a fixed expected result, then kee
 | Typed integer truncation, wrapping or saturation | limits.rs checks every width boundary. regressions.rs checks the float on each side of the signed and unsigned limits and invalid nested elements. |
 | Nonzero tiny numbers read as integer zero | regressions.rs distinguishes exponent underflow from true zero. |
 | Raw control characters accepted inside keys or strings | regressions.rs rejects all 32 control bytes. limits.rs checks the escaped forms for every Unicode scalar. |
+| Scientific integer rounding and subnormal decimal drift | regressions.rs checks both writers and typed reads against exact decimal strings. |
+| Duplicate keys with different spellings | regressions.rs rejects equal decoded keys, including surrogate pairs, and preserves distinct Unicode sequences. |
+| Non-finite output and malformed decimal strings | regressions.rs checks error returns for compact, pretty, byte and bounded output. |
+| Narrowing a vector coordinate to infinity or zero | regressions.rs and primitive_wire_compat.rs check float boundaries and valid subnormals. |
+| Invalid Base64 in query parameters | primitive_wire_compat.rs distinguishes strict typed parameters from the legacy document fallback. |
+| Metadata references losing digits and tiny fractions becoming integers | application/entity.rs checks the patch representation and both storage conversions. |
 | Repeated validation of the remaining UTF-8 input | limits.rs parses a 336 KiB mixed string and checks both exact output and a coarse timeout for quadratic growth. |
 | Missing gzip negotiation after the runtime upgrade | crates/reddb-server/tests/grpc_compression_smoke.rs checks identity, gzip and zstd. |
 

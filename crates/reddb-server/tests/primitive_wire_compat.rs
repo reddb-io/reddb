@@ -207,3 +207,48 @@ fn wide_integer_and_multilingual_columns_survive_reopen() {
     drop(db);
     check(&RedDBRuntime::with_options(options).unwrap());
 }
+
+#[test]
+fn bytes_parameters_use_canonical_base64_and_keep_legacy_document_fallback() {
+    for (encoded, expected) in [("", &[][..]), ("AA==", &[0]), ("+/8=", &[251, 255])] {
+        let obj = serde_json::json!({"$bytes": encoded});
+        assert_eq!(
+            ParamValue::decode_json(&obj).unwrap(),
+            ParamValue::Bytes(expected.to_vec())
+        );
+    }
+    for malformed in [
+        "=AAA", "AA=A", "AB==", "AAB=", "AA==AA==", "AA", "-_8=", "!AAA",
+    ] {
+        let obj = serde_json::json!({"$bytes": malformed});
+        assert!(ParamValue::decode_json(&obj).is_err(), "{malformed}");
+        assert_eq!(
+            ParamValue::decode_json_lossy(&obj),
+            ParamValue::Json(obj.to_string().into_bytes())
+        );
+    }
+}
+
+#[test]
+fn json_bind_cannot_clamp_out_of_range_integers_or_lose_vector_coordinates() {
+    let boundary = 2f64.powi(63);
+    let value = serde_json::Value::Number(boundary);
+    assert_eq!(
+        ParamValue::decode_json(&value).unwrap(),
+        ParamValue::Float64(boundary)
+    );
+    assert!(ParamValue::decode_json(&serde_json::json!({"$int": boundary})).is_err());
+    assert_eq!(
+        ParamValue::decode_json(&serde_json::json!({"$int": -boundary})).unwrap(),
+        ParamValue::Int64(i64::MIN)
+    );
+    for input in ["[1e39]", "[1e-50]", "[1e999]", "[1e-999]"] {
+        let arr = serde_json::from_str(input).unwrap();
+        assert!(ParamValue::decode_json(&arr).is_err(), "{input}");
+    }
+    let ok = serde_json::from_str("[1.0000000000000001,0,1e-40]").unwrap();
+    assert_eq!(
+        ParamValue::decode_json(&ok).unwrap(),
+        ParamValue::Vector(vec![1.0, 0.0, 1e-40])
+    );
+}

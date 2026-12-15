@@ -1,4 +1,4 @@
-use crate::utils::json::{parse_json, JsonValue, I64_RANGE};
+use crate::utils::json::{decimal_f64, parse_json, valid_number, JsonValue, I64_RANGE};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::ops::{Index, IndexMut};
@@ -33,11 +33,19 @@ impl Value {
 
     pub fn as_f64(&self) -> Option<f64> {
         match self {
-            Value::Number(n) => Some(*n),
+            Value::Number(n) => n.is_finite().then_some(*n),
             Value::Integer(n) => Some(*n as f64),
-            Value::Decimal(n) => n.parse::<f64>().ok(),
+            Value::Decimal(n) => decimal_f64(n),
             _ => None,
         }
+    }
+
+    /// Allow ordinary rounding, but never turn a finite, nonzero value
+    /// into infinity or zero when narrowing a coordinate.
+    pub fn as_f32(&self) -> Option<f32> {
+        let n = self.as_f64()?;
+        let narrowed = n as f32;
+        (narrowed.is_finite() && (narrowed != 0.0 || n == 0.0)).then_some(narrowed)
     }
 
     pub fn as_i64(&self) -> Option<i64> {
@@ -89,13 +97,17 @@ impl Value {
 
     pub fn to_string_compact(&self) -> String {
         let mut out = String::new();
-        self.write_compact(&mut out);
+        if self.write_compact_to(&mut out).is_err() {
+            return "null".to_string();
+        }
         out
     }
 
     pub fn to_string_pretty(&self) -> String {
         let mut out = String::new();
-        self.write_pretty(&mut out, 0);
+        if self.write_pretty(&mut out, 0).is_err() {
+            return "null".to_string();
+        }
         out
     }
 
@@ -110,17 +122,13 @@ impl Value {
         Some(out.value)
     }
 
-    fn write_compact(&self, out: &mut String) {
-        self.write_compact_to(out)
-            .expect("writing JSON to a String cannot fail");
-    }
-
     /// Write canonical compact JSON to a fallible sink without an intermediate string.
     pub fn write_compact_to<W: fmt::Write + ?Sized>(&self, out: &mut W) -> fmt::Result {
         match self {
             Value::Null => out.write_str("null")?,
             Value::Bool(value) => out.write_str(if *value { "true" } else { "false" })?,
             Value::Integer(value) => write_i64(out, *value)?,
+            Value::Number(value) if !value.is_finite() => return Err(fmt::Error),
             Value::Number(value) => {
                 let integral = value.fract() == 0.0;
                 if integral && I64_RANGE.contains(value) {
@@ -131,7 +139,8 @@ impl Value {
                     write!(out, "{value}")?;
                 }
             }
-            Value::Decimal(value) => out.write_str(value)?,
+            Value::Decimal(value) if valid_number(value) => out.write_str(value)?,
+            Value::Decimal(_) => return Err(fmt::Error),
             Value::String(value) => write_quoted_string(out, value)?,
             Value::Array(values) => {
                 out.write_char('[')?;
@@ -159,7 +168,7 @@ impl Value {
         Ok(())
     }
 
-    fn write_pretty(&self, out: &mut String, indent: usize) {
+    fn write_pretty(&self, out: &mut String, indent: usize) -> fmt::Result {
         match self {
             Value::Null
             | Value::Bool(_)
@@ -167,7 +176,7 @@ impl Value {
             | Value::Number(_)
             | Value::Decimal(_)
             | Value::String(_) => {
-                out.push_str(&self.to_string_compact());
+                self.write_compact_to(out)?;
             }
             Value::Array(values) => {
                 out.push('[');
@@ -178,7 +187,7 @@ impl Value {
                             out.push_str(",\n");
                         }
                         out.push_str(&"  ".repeat(indent + 1));
-                        value.write_pretty(out, indent + 1);
+                        value.write_pretty(out, indent + 1)?;
                     }
                     out.push('\n');
                     out.push_str(&"  ".repeat(indent));
@@ -197,7 +206,7 @@ impl Value {
                         out.push('"');
                         out.push_str(&escape_string(key));
                         out.push_str("\": ");
-                        value.write_pretty(out, indent + 1);
+                        value.write_pretty(out, indent + 1)?;
                     }
                     out.push('\n');
                     out.push_str(&"  ".repeat(indent));
@@ -205,6 +214,7 @@ impl Value {
                 out.push('}');
             }
         }
+        Ok(())
     }
 }
 
@@ -942,11 +952,9 @@ impl JsonDecode for i32 {
 
 impl JsonDecode for f32 {
     fn from_json_value(value: Value) -> Result<Self, String> {
-        match value {
-            Value::Integer(n) => Ok(n as f32),
-            Value::Number(n) => Ok(n as f32),
-            _ => Err("expected number".to_string()),
-        }
+        value
+            .as_f32()
+            .ok_or_else(|| "expected number in f32 range".to_string())
     }
 }
 
@@ -1003,11 +1011,19 @@ pub fn to_value<T: JsonEncode + ?Sized>(value: &T) -> Value {
 }
 
 pub fn to_string<T: JsonEncode + ?Sized>(value: &T) -> Result<String, String> {
-    Ok(to_value(value).to_string_compact())
+    let mut out = String::new();
+    to_value(value)
+        .write_compact_to(&mut out)
+        .map_err(|_| "invalid JSON number")?;
+    Ok(out)
 }
 
 pub fn to_string_pretty<T: JsonEncode + ?Sized>(value: &T) -> Result<String, String> {
-    Ok(to_value(value).to_string_pretty())
+    let mut out = String::new();
+    to_value(value)
+        .write_pretty(&mut out, 0)
+        .map_err(|_| "invalid JSON number")?;
+    Ok(out)
 }
 
 pub fn to_vec<T: JsonEncode + ?Sized>(value: &T) -> Result<Vec<u8>, String> {

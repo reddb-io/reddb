@@ -6,6 +6,25 @@ use std::fmt;
 // The nearest f64 to i64::MAX is 2^63, already outside the signed range.
 pub(crate) const I64_RANGE: std::ops::Range<f64> = (i64::MIN as f64)..-(i64::MIN as f64);
 
+// Parsing a finite decimal can still yield infinity or silently round to zero.
+fn nonzero_mantissa(s: &str) -> bool {
+    s.bytes()
+        .take_while(|b| !matches!(b, b'e' | b'E'))
+        .any(|b| matches!(b, b'1'..=b'9'))
+}
+
+pub(crate) fn decimal_f64(s: &str) -> Option<f64> {
+    let n = s.parse::<f64>().ok()?;
+    (n.is_finite() && (n != 0.0 || !nonzero_mantissa(s))).then_some(n)
+}
+
+// Decimal is a public string variant. Only a single complete number may
+// cross a JSON boundary, even when the value did not come from the parser.
+pub(crate) fn valid_number(s: &str) -> bool {
+    let mut parser = JsonParser::new(s);
+    !s.is_empty() && parser.scan_number().is_ok() && parser.eof()
+}
+
 /// Simplified JSON value representation.
 #[derive(Clone, Debug, PartialEq)]
 pub enum JsonValue {
@@ -31,9 +50,9 @@ impl JsonValue {
     /// Returns the value as f64 if it is a number.
     pub fn as_f64(&self) -> Option<f64> {
         match self {
-            JsonValue::Number(n) => Some(*n),
+            JsonValue::Number(n) => n.is_finite().then_some(*n),
             JsonValue::Integer(n) => Some(*n as f64),
-            JsonValue::Decimal(n) => n.parse::<f64>().ok(),
+            JsonValue::Decimal(n) => decimal_f64(n),
             _ => None,
         }
     }
@@ -145,6 +164,7 @@ impl JsonValue {
             JsonValue::Null => out.push_str("null"),
             JsonValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
             JsonValue::Integer(n) => out.push_str(&format!("{n}")),
+            JsonValue::Number(n) if !n.is_finite() => out.push_str("null"),
             JsonValue::Number(n) => {
                 let integral = n.fract() == 0.0;
                 if integral && I64_RANGE.contains(n) {
@@ -155,7 +175,7 @@ impl JsonValue {
                     out.push_str(&format!("{}", n));
                 }
             }
-            JsonValue::Decimal(n) => out.push_str(n),
+            JsonValue::Decimal(n) => out.push_str(if valid_number(n) { n } else { "null" }),
             JsonValue::String(s) => {
                 out.push('"');
                 for ch in s.chars() {
@@ -330,8 +350,9 @@ impl<'a> JsonParser<'a> {
         }
     }
 
-    fn parse_number(&mut self) -> Result<JsonValue, String> {
-        let start = self.pos;
+    // Consume exactly the number grammar and report whether it contains
+    // a decimal point or exponent. The caller has checked for end of input.
+    fn scan_number(&mut self) -> Result<bool, String> {
         if self.current_char() == b'-' {
             self.pos += 1;
         }
@@ -365,7 +386,6 @@ impl<'a> JsonParser<'a> {
             }
         }
 
-        let mantissa_end = self.pos;
         if !self.eof() && (self.current_char() == b'e' || self.current_char() == b'E') {
             is_float = true;
             self.pos += 1;
@@ -380,6 +400,12 @@ impl<'a> JsonParser<'a> {
             }
         }
 
+        Ok(is_float)
+    }
+
+    fn parse_number(&mut self) -> Result<JsonValue, String> {
+        let start = self.pos;
+        let is_float = self.scan_number()?;
         // Only ASCII bytes were consumed, so both offsets are UTF-8 boundaries.
         let s = &self.input[start..self.pos];
         if !is_float {
@@ -391,16 +417,34 @@ impl<'a> JsonParser<'a> {
         if should_preserve_decimal_text(s) {
             return Ok(JsonValue::Decimal(s.to_string()));
         }
-        let Ok(value) = s.parse::<f64>() else {
-            return Err("failed to parse number".to_string());
+        let Some(value) = decimal_f64(s) else {
+            return Ok(JsonValue::Decimal(s.to_string()));
         };
-        // Preserve underflow just like overflow. Exponent digits do not
-        // distinguish a true zero (0e-999) from a lost value (1e-999).
-        let underflow = value == 0.0
-            && self.input[start..mantissa_end]
-                .bytes()
-                .any(|digit| matches!(digit, b'1'..=b'9'));
-        if !value.is_finite() || underflow {
+        // A short mantissa can still become a wide integer. Expand only
+        // the bounded range needed for integer conversion. Keep larger
+        // exponents as text rather than padding an unbounded string.
+        if value.abs() >= (1u64 << f64::MANTISSA_DIGITS) as f64 {
+            if let Some((mantissa, exponent)) = s.split_once(['e', 'E']) {
+                let power = exponent.parse::<usize>().map_err(|_| "invalid exponent")?;
+                if power > 20 {
+                    return Ok(JsonValue::Decimal(s.to_string()));
+                }
+                // The mantissa has at most 15 digits, so a value of this
+                // magnitude necessarily shifts past its fractional digits.
+                let fraction = mantissa.split_once('.').map_or(0, |(_, tail)| tail.len());
+                // At most 15 mantissa digits and 20 zeros fit in i128.
+                let coefficient = mantissa
+                    .replace('.', "")
+                    .parse::<i128>()
+                    .map_err(|_| "invalid mantissa")?;
+                let integer = coefficient * 10i128.pow((power - fraction) as u32);
+                return Ok(match i64::try_from(integer) {
+                    Ok(n) => JsonValue::Integer(n),
+                    Err(_) => JsonValue::Decimal(integer.to_string()),
+                });
+            }
+        }
+        if value.is_subnormal() {
             return Ok(JsonValue::Decimal(s.to_string()));
         }
         Ok(JsonValue::Number(value))
@@ -567,6 +611,20 @@ impl<'a> JsonParser<'a> {
                 }
                 _ => return Err("expected ',' or '}' in object".to_string()),
             }
+        }
+        // Compare decoded keys, including escaped spellings. Borrow keys
+        // only after parsing so large names never need to be cloned.
+        let duplicate = if entries.len() <= 8 {
+            entries
+                .iter()
+                .enumerate()
+                .any(|(i, (key, _))| entries[..i].iter().any(|(previous, _)| previous == key))
+        } else {
+            let mut seen = std::collections::HashSet::with_capacity(entries.len());
+            entries.iter().any(|(key, _)| !seen.insert(key))
+        };
+        if duplicate {
+            return Err("duplicate JSON object key".to_string());
         }
         Ok(JsonValue::Object(entries))
     }
