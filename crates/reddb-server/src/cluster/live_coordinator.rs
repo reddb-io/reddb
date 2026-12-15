@@ -6241,6 +6241,12 @@ impl LiveClusterCoordinator {
             return execute_local_leg();
         }
 
+        // Only the coordinator can retry a read. A local install invalidates
+        // the entire round just like a peer reporting a changed placement.
+        let try_local_leg = || match execute_local_leg() {
+            Err(RedDBError::Query(msg)) if msg == SCATTER_UNAVAILABLE => Ok(None),
+            result => result.map(Some),
+        };
         let params_json = encode_values_json(params);
         let mut completed = None;
 
@@ -6283,7 +6289,9 @@ impl LiveClusterCoordinator {
             };
 
             if remote_owners.is_empty() {
-                let local_result = execute_local_leg()?;
+                let Some(local_result) = try_local_leg()? else {
+                    continue;
+                };
                 let local_after: Vec<u64> = {
                     let catalog = self.catalog.read();
                     let mut ids: Vec<u64> = catalog
@@ -6320,7 +6328,7 @@ impl LiveClusterCoordinator {
             // spawn all remote legs onto the tokio runtime first so network
             // packets leave immediately, then execute the local leg inline
             // while peers scan in parallel, then await the remote replies.
-            let (local_result, remote_replies) = self.block_on_cluster(async {
+            let round = self.block_on_cluster(async {
                 let mut set = JoinSet::new();
                 let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
                 for (owner_id, expected_ranges) in remote_owners {
@@ -6388,7 +6396,11 @@ impl LiveClusterCoordinator {
                 {
                     None
                 } else {
-                    Some(execute_local_leg()?)
+                    let Some(result) = try_local_leg()? else {
+                        set.shutdown().await;
+                        return Ok(None);
+                    };
+                    Some(result)
                 };
                 let mut replies = Vec::new();
                 while let Some(joined) = set.join_next().await {
@@ -6396,8 +6408,11 @@ impl LiveClusterCoordinator {
                         replies.push(reply);
                     }
                 }
-                Ok::<_, RedDBError>((local_res, replies))
+                Ok::<_, RedDBError>(Some((local_res, replies)))
             })??;
+            let Some((local_result, remote_replies)) = round else {
+                continue;
+            };
 
             // Verify our local catalog did not shift mid-local-scan.
             let local_after: Vec<u64> = {
@@ -11532,6 +11547,53 @@ mod tests {
         *peer.catalog.write() = ingress.catalog_snapshot();
         assert_eq!(extract_count_star(&count().unwrap()), Some(0));
         task.abort();
+    }
+
+    #[test]
+    fn scatter_retries_after_a_local_install_finishes() {
+        let rt = RedDBRuntime::in_memory().unwrap();
+        rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
+            .unwrap();
+        rt.execute_query(r#"INSERT INTO "kv" (id) VALUES (2),(3)"#)
+            .unwrap();
+        let (coord, lower, upper) = two_mirrored_ranges(rt.clone());
+        assert!(coord.runtime.set(rt).is_ok());
+        coord.apply_catalog_event(ClusterCatalogEvent::FailoverRanges {
+            ranges: [lower, upper]
+                .iter()
+                .map(|range| {
+                    WireRangeOwnership::from_range(&range.transfer_to(
+                        coord.local_identity.clone(),
+                        [node_identity_for_id("node-3")],
+                    ))
+                })
+                .collect(),
+        });
+        let count = |local_only| {
+            coord.execute_scatter_read(
+                &CollectionId::new("kv").unwrap(),
+                r#"SELECT COUNT(*) FROM "kv""#,
+                &[],
+                None,
+                true,
+                false,
+                None,
+                local_only,
+            )
+        };
+        let installs = &coord.snapshot_installs;
+        installs.begin(None, "kv", 0, 8192).unwrap();
+        assert!(matches!(
+            count(true),
+            Err(RedDBError::Query(msg)) if msg == SCATTER_UNAVAILABLE
+        ));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(10));
+                installs.finish(None, "kv", 0, 8192).unwrap();
+            });
+            assert_eq!(extract_count_star(&count(false).unwrap()), Some(2));
+        });
     }
 
     #[test]
