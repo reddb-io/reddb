@@ -307,6 +307,10 @@ impl<'a> JsonParser<'a> {
 
     /// Parses a JSON value from the current position.
     pub fn parse_value(&mut self) -> Result<JsonValue, String> {
+        self.parse_value_inner(false)
+    }
+
+    fn parse_value_inner(&mut self, timeseries_tags: bool) -> Result<JsonValue, String> {
         self.skip_whitespace();
         if self.eof() {
             return Err("unexpected end of input".to_string());
@@ -325,7 +329,7 @@ impl<'a> JsonParser<'a> {
             }
             b'{' => {
                 self.push_depth()?;
-                let value = self.parse_object();
+                let value = self.parse_object(timeseries_tags);
                 self.depth -= 1;
                 value
             }
@@ -585,7 +589,7 @@ impl<'a> JsonParser<'a> {
         Ok(JsonValue::Array(items))
     }
 
-    fn parse_object(&mut self) -> Result<JsonValue, String> {
+    fn parse_object(&mut self, timeseries_tags: bool) -> Result<JsonValue, String> {
         self.expect_char(b'{')?;
         let mut entries = Vec::new();
         self.skip_whitespace();
@@ -611,6 +615,11 @@ impl<'a> JsonParser<'a> {
                 }
                 _ => return Err("expected ',' or '}' in object".to_string()),
             }
+        }
+        // Only the outer tag map has ordered overwrite semantics. Nested
+        // objects entered through parse_value() still reject duplicate keys.
+        if timeseries_tags {
+            return Ok(JsonValue::Object(entries));
         }
         // Compare decoded keys, including escaped spellings. Borrow keys
         // only after parsing so large names never need to be cloned.
@@ -688,8 +697,12 @@ fn should_preserve_decimal_text(input: &str) -> bool {
 
 /// Parses the provided JSON string into a [`JsonValue`].
 pub fn parse_json(input: &str) -> Result<JsonValue, String> {
+    parse_document(input, false)
+}
+
+pub(crate) fn parse_document(input: &str, timeseries_tags: bool) -> Result<JsonValue, String> {
     let mut parser = JsonParser::new(input);
-    let value = parser.parse_value()?;
+    let value = parser.parse_value_inner(timeseries_tags)?;
     parser.skip_whitespace();
     if parser.eof() {
         Ok(value)

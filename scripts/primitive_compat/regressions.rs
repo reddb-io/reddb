@@ -421,3 +421,19 @@ fn invalid_numeric_values_cannot_be_written_as_json_tokens() {
         assert_eq!(json::to_string(&Value::Decimal(s.into())).unwrap(), s);
     }
 }
+
+#[test]
+fn only_the_outer_timeseries_tag_map_keeps_the_last_write() {
+    let input = br#"{"host":"old","\u0068ost":"new","zone":3}"#;
+    assert!(json::from_slice::<Value>(input).is_err());
+    let tags = json::from_timeseries_tags_slice(input).unwrap();
+    assert_eq!(tags.to_string(), r#"{"host":"new","zone":3}"#);
+    for bad in [
+        br#"{"host":{"a":1,"a":2}}"#.as_slice(),
+        br#"{"host":[{"a":1,"a":2}]}"#,
+        br#"{"host":1} {}"#,
+        b"\xff",
+    ] {
+        assert!(json::from_timeseries_tags_slice(bad).is_err());
+    }
+}

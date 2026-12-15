@@ -1035,6 +1035,13 @@ pub fn from_str<T: JsonDecode>(input: &str) -> Result<T, String> {
     T::from_json_value(value)
 }
 
+/// Preserve RedDB's historical last-write-wins rule for the outer
+/// time-series tag map. Convert to the canonical map before exposing it.
+pub fn from_timeseries_tags_slice(input: &[u8]) -> Result<Value, String> {
+    let text = std::str::from_utf8(input).map_err(|e| e.to_string())?;
+    crate::utils::json::parse_document(text, true).map(Value::from)
+}
+
 pub fn from_slice<T: JsonDecode>(input: &[u8]) -> Result<T, String> {
     let s = std::str::from_utf8(input).map_err(|e| e.to_string())?;
     from_str(s)
