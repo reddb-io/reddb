@@ -528,9 +528,9 @@ before the CRC footer while collection/reference guards remain held. Native
 frames, deleted-row projection, metadata and auxiliary bytes are unchanged.
 
 Before staging a batch, the owned controller folds the old committed image if
-WAL capacity is insufficient. The headroom limit is the same 1 MiB policy used
-by native embedded overflow recovery, with larger indivisible actions retaining
-their required capacity. Successful batches become readable after the native
+WAL capacity is insufficient. The browser keeps the 1 MiB headroom limit
+because its committed image excludes the new batch. Larger indivisible actions
+retain their required capacity. Successful batches become readable after the native
 WAL and root barriers. Rejected replay restores the committed snapshot/WAL;
 ambiguous I/O or interrupted publication fences all reads/writes until reopen.
 It cannot checkpoint provisional rows to recover from an uncertain append.
