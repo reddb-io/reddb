@@ -72,7 +72,7 @@ def seed(conn, directory, tier):
 
 
 @contextmanager
-def server(arm, tier, cores):
+def server(arm, tier, cores, workers=None):
     env = dict(
         os.environ,
         REDDB_CACHE_BLOB_L1_BYTES_MAX="67108864",
@@ -82,6 +82,8 @@ def server(arm, tier, cores):
         REDDB_DURABILITY="sync",
         REDDB_DURABILITY_MODE="sync",
     )
+    if workers is not None:
+        env["REDDB_HTTP_EXECUTION_WORKERS"] = str(workers)
     with tempfile.TemporaryDirectory(dir=ROOT) as folder:
         directory = Path(folder)
         with socket.socket() as sock:
@@ -136,7 +138,7 @@ def server(arm, tier, cores):
             proc.stdin.close()
 
 
-def counters(conn, tier):
+def counters(conn, tier, workers=2):
     metrics = request(conn, "GET", "/metrics").splitlines()
     conn.close()
 
@@ -144,8 +146,8 @@ def counters(conn, tier):
         return parse(next(line.split()[1] for line in metrics if line.startswith(metric + " ")))
 
     ns = '{namespace="__all__"'
-    if read("reddb_execution_active_limit") != 2:
-        raise ValueError("Expected two execution workers")
+    if read("reddb_execution_active_limit") != workers:
+        raise ValueError(f"Expected {workers} execution workers")
     if read("reddb_cache_blob_l1_entries" + ns + "}") != (64 if tier == "l1" else 0):
         raise ValueError("Unexpected L1 occupancy")
     if tier == "l2" and read("reddb_cache_blob_l2_bytes_in_use" + ns + "}") <= 0:
@@ -183,12 +185,12 @@ def quota():
     return dict(line.split() for line in Path("/sys/fs/cgroup/cpu.stat").read_text().splitlines())
 
 
-def sample(target, tier, rate, count, core):
+def sample(target, tier, rate, count, core, clients=32, workers=2):
     proc, conn, directory = target
-    before = counters(conn, tier)
+    before = counters(conn, tier, workers)
     start = quota()
     cpu = cpu_us(proc.pid)
-    args = [ROOT / "paced", str(conn.port), str(count), str(rate), tier]
+    args = [ROOT / "paced", str(conn.port), str(count), str(rate), tier, str(clients)]
     output = subprocess.check_output(
         args,
         cwd=directory,
@@ -200,7 +202,7 @@ def sample(target, tier, rate, count, core):
     end = quota()
     mem = Path(f"/proc/{proc.pid}/smaps_rollup").read_text().splitlines()[1:]
     kib = {line.split()[0]: int(line.split()[1]) for line in mem}
-    accounting = interval(before, counters(conn, tier))
+    accounting = interval(before, counters(conn, tier, workers))
     values = output.split()
     if len(values) != len(FIELDS) + 1 or int(values[0]) != count:
         raise ValueError("Invalid GET sample")
@@ -209,10 +211,40 @@ def sample(target, tier, rate, count, core):
         **accounting,
         anonymous_kib=kib["Anonymous:"],
         rss_kib=kib["Rss:"],
-        cpu_us=used / (count + 32 * 16),
+        cpu_us=used / (count + clients * 16),
         throttled_us=int(end["throttled_usec"]) - int(start["throttled_usec"]),
         **dict(zip(FIELDS, map(float, values[1:]))),
     )
+
+
+def sweep(cores, smoke):
+    for block in range(1 if smoke else 4):
+        for tier in ("l1", "l2") if block % 2 == 0 else ("l2", "l1"):
+            print(f"Sweep {tier} restart {block + 1}", file=sys.stderr, flush=True)
+            with ExitStack() as stack:
+                targets = {}
+                for workers in (2, 3):
+                    target = stack.enter_context(server("A", tier, cores[-3:-1], workers))
+                    targets[workers] = target
+                    sample(target, tier, 0, 256 if smoke else 4096, cores[-1], workers=workers)
+                levels = (1, 2, 4, 8, 16, 32, 64)
+                for clients in levels if block < 2 else reversed(levels):
+                    for rate in (1536, 0) if block % 2 == 0 else (0, 1536):
+                        count = 256 if smoke else 2048 if rate else 4096
+                        order = (2, 3) if block in (0, 3) else (3, 2)
+                        for slot, workers in enumerate(order):
+                            row = sample(
+                                targets[workers], tier, rate, count, cores[-1], clients, workers
+                            )
+                            row.update(
+                                tier=tier,
+                                rate=rate,
+                                block=block,
+                                slot=slot,
+                                workers=workers,
+                                clients=clients,
+                            )
+                            print(json.dumps(row, allow_nan=False), flush=True)
 
 
 def main(config):
@@ -234,6 +266,8 @@ def main(config):
         flush=True,
     )
     smoke = config["smoke"]
+    if config.get("sweep"):
+        return sweep(cores, smoke)
     for rep in range(1 if smoke else 6):
         for tier in ("l1", "l2") if rep % 2 == 0 else ("l2", "l1"):
             print(f"Starting {tier} restart {rep + 1}", file=sys.stderr, flush=True)

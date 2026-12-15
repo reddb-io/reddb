@@ -116,7 +116,7 @@ def run(args):
     arch = labels["kubernetes.io/arch"]
     if arch not in ARCH or labels["kubernetes.io/os"] != "linux":
         raise ValueError("Expected a Linux arm64 or amd64 worker")
-    builds = {"A": args.base, "B": args.candidate}
+    builds = {"A": args.base} if args.sweep else {"A": args.base, "B": args.candidate}
     sources = {
         name: (HERE / name).read_text(encoding="utf-8").encode()
         for name in ("paced.rs", "measure.py")
@@ -124,7 +124,8 @@ def run(args):
     config = dict(
         node=args.node,
         arch=arch,
-        control=args.control,
+        control=None if args.sweep else args.control or "A",
+        sweep=args.sweep,
         smoke=args.smoke,
         started=datetime.now(timezone.utc).isoformat(),
         sources={n: hashlib.sha256(data).hexdigest() for n, data in sources.items()},
@@ -178,9 +179,17 @@ def run(args):
 
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
-    for flag in ("context", "namespace", "node", "base", "candidate"):
+    for flag in ("context", "namespace", "node", "base"):
         cli.add_argument("--" + flag, required=True)
+    mode = cli.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--candidate")
+    mode.add_argument(
+        "--sweep", action="store_true", help="Compare 2 vs 3 execution workers on the base build"
+    )
     cli.add_argument("--out", type=Path, required=True)
-    cli.add_argument("--control", choices=["A", "B"], default="A")
+    cli.add_argument("--control", choices=["A", "B"])
     cli.add_argument("--smoke", action="store_true", help="Short wire validation only")
-    run(cli.parse_args())
+    args = cli.parse_args()
+    if args.sweep and args.control:
+        cli.error("--control requires --candidate")
+    run(args)
