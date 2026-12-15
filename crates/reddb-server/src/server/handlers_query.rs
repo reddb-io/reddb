@@ -21,8 +21,17 @@ impl RedDBServer {
         if let Some(commit_policy) = commit_policy {
             query_request = query_request.with_commit_policy(commit_policy);
         }
+        let started = tracing::enabled!(target: "reddb::http::query", tracing::Level::TRACE)
+            .then(std::time::Instant::now);
         let exec_result =
             QueryRequestExecutor::new(&self.runtime, &prepared).execute(query_request);
+        if let Some(started) = started {
+            tracing::trace!(
+                target: "reddb::http::query",
+                engine_us = started.elapsed().as_micros() as u64,
+                "query execution finished"
+            );
+        }
 
         match exec_result {
             Ok(result) => {

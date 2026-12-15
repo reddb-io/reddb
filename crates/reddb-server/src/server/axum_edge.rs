@@ -3,8 +3,8 @@
 //! Replaces the thread-per-connection HTTP backend with an async
 //! axum/hyper service running on a tokio runtime. The execution engine
 //! stays 100% synchronous and disk-backed; the transport edge bridges to
-//! it through a bounded worker pool for buffered calls. Streaming requests
-//! and probes continue using the listener's blocking pool.
+//! it via `spawn_blocking`, exactly as the RedWire session bridges
+//! async-transport ↔ sync-engine.
 //!
 //! What is re-homed here, unchanged in behaviour:
 //!   * Routing and handlers — reached through the existing
@@ -55,6 +55,54 @@ use crate::transport::overload::{problem_json, OverloadReason, OverloadSnapshot}
 /// backpressure to a slow producer, large enough to avoid ping-ponging
 /// the blocking thread on every frame.
 const STREAM_CHANNEL_DEPTH: usize = 16;
+
+// Enter on the blocking thread, so the executor event inherits the two
+// preceding waits without carrying request text or holding a span across await.
+fn query_worker_span(wait: Duration, dispatch: Duration) -> tracing::span::EnteredSpan {
+    tracing::trace_span!(
+        target: "reddb::http::query",
+        "buffered_query",
+        admission_us = wait.as_micros() as u64,
+        dispatch_us = dispatch.as_micros() as u64,
+    )
+    .entered()
+}
+
+/// The admission gate limits running calls, but a blocking worker can hand its
+/// permit to another request before Tokio counts that thread as idle. Bursts of
+/// short calls can therefore grow the default pool to hundreds of threads.
+///
+/// Use only the blocking pool of a driverless runtime. Threads start on demand.
+/// Streams can outlive their execution permits and health checks bypass the
+/// gate entirely, so neither can take a thread reserved for buffered calls.
+#[derive(Default)]
+pub(super) struct BufferedPool(std::sync::OnceLock<io::Result<tokio::runtime::Runtime>>);
+
+impl BufferedPool {
+    fn runtime(&self, workers: usize) -> &io::Result<tokio::runtime::Runtime> {
+        // A full wave of calls may still be returning to the idle list when
+        // the next wave receives its permits. Allow one handoff per slot.
+        // Admission still limits simultaneous engine calls to `workers`.
+        // Preserve Tokio's existing ceiling even with a larger operator limit.
+        const TOKIO_BLOCKING_CEILING: usize = 512;
+        self.0.get_or_init(|| {
+            let limit = workers.saturating_mul(2).min(TOKIO_BLOCKING_CEILING);
+            tokio::runtime::Builder::new_current_thread()
+                .max_blocking_threads(limit)
+                .thread_name("red-http-buffer")
+                .build()
+        })
+    }
+}
+
+impl Drop for BufferedPool {
+    fn drop(&mut self) {
+        // The last server clone can be dropped by an async connection task.
+        if let Some(Ok(runtime)) = self.0.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
 
 /// Build the per-connection hyper server with HTTP/1 half-close support.
 ///
@@ -422,7 +470,7 @@ impl RedDBServer {
     }
 
     /// Buffered (non-streaming) path: run the synchronous router on the
-    /// worker pool, bounded by the per-handler deadline.
+    /// blocking pool, bounded by the per-handler deadline.
     async fn serve_buffered_request(
         &self,
         request: HttpRequest,
@@ -486,6 +534,14 @@ impl RedDBServer {
             }
         };
 
+        let pool = if is_health_request {
+            None
+        } else {
+            match self.buffered_pool.runtime(self.http_execution_workers()) {
+                Ok(pool) => Some(pool),
+                Err(_) => return internal_error_response(),
+            }
+        };
         let server = self.clone();
         let execution_ticket =
             (!is_health_request).then(|| self.runtime.execution_watchdog().start());
@@ -497,7 +553,14 @@ impl RedDBServer {
         let worker_cancellation = cancellation.clone();
         let mut execution_cancellation =
             BufferedExecutionCancellation::new(&cancellation, execution_ticket.as_ref());
+        let submitted = (request.method == "POST"
+            && request.path == "/query"
+            && tracing::enabled!(target: "reddb::http::query", tracing::Level::TRACE))
+        .then(Instant::now);
         let execute = move || {
+            let _query_span = submitted
+                .zip(execution_permit.as_ref())
+                .map(|(at, permit)| query_worker_span(permit.wait(), at.elapsed()));
             let _execution_completion = worker_ticket.as_ref().map(|ticket| ticket.completion());
             let _label_scope = worker_ticket.as_ref().map(|ticket| ticket.label_scope());
             let _cancellation_scope = worker_cancellation.install();
@@ -522,17 +585,16 @@ impl RedDBServer {
             }
             server.route(request)
         };
-        let join = async move {
-            let workers = self.http_execution_workers();
-            if is_health_request || workers > super::buffered_pool::MAX_WORKERS {
-                tokio::task::spawn_blocking(execute).await.map_err(|_| ())
-            } else {
-                self.buffered_pool
-                    .submit(workers, self.http_execution_active(), execute)
-                    .map_err(|_| ())?
-                    .await
-                    .map_err(|_| ())
-            }
+        let join = if let Some(pool) = pool {
+            // Nested async work must still see the listener's I/O and timer
+            // drivers and must not queue behind its own execution slot.
+            let listener = tokio::runtime::Handle::current();
+            pool.spawn_blocking(move || {
+                let _context = listener.enter();
+                execute()
+            })
+        } else {
+            tokio::task::spawn_blocking(execute)
         };
         let remaining = self.handler_timeout.saturating_sub(started.elapsed());
         match tokio::time::timeout(remaining, join).await {
@@ -545,7 +607,7 @@ impl RedDBServer {
                 internal_error_response()
             }
             Err(_elapsed) => {
-                // Dropping the reply receiver does not stop synchronous work.
+                // Dropping a JoinHandle does not stop spawn_blocking work.
                 // Signal the transport-neutral query budget so cooperative
                 // engine checkpoints unwind the worker and release both
                 // admission permits instead of leaving capacity stranded.
@@ -1240,7 +1302,8 @@ impl ChunkDecoder {
 }
 
 /// Build a multi-threaded tokio runtime for the primary HTTP listener.
-/// Engine calls run separately, so the edge only needs workers to drive I/O.
+/// The engine work runs on the shared `spawn_blocking` pool, so the edge
+/// itself wants only enough workers to drive I/O.
 pub(crate) fn build_edge_runtime() -> io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -1250,7 +1313,8 @@ pub(crate) fn build_edge_runtime() -> io::Result<tokio::runtime::Runtime> {
 /// Build a lighter runtime for background / secondary listeners (admin /
 /// metrics ports, the dual-server HTTP side, and test servers). A bounded
 /// worker count keeps the thread footprint small when many listeners run
-/// in one process. The synchronous engine still runs calls in parallel.
+/// in one process; the synchronous engine still parallelises through
+/// `spawn_blocking`.
 pub(crate) fn build_background_edge_runtime() -> io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -1268,6 +1332,73 @@ pub(crate) fn tls_acceptor(config: Arc<rustls::ServerConfig>) -> tokio_rustls::T
 mod tests {
     use super::*;
 
+    #[test]
+    fn query_trace_correlates_waits_with_engine_time_without_sql_text() {
+        #[derive(Clone, Default)]
+        struct Output(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl Write for Output {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().write(bytes)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let server = RedDBServer::new(crate::runtime::RedDBRuntime::in_memory().unwrap());
+        let output = Output::default();
+        let sink = output.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_env_filter("off,reddb::http::query=trace")
+            .with_writer(move || sink.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let _span = query_worker_span(Duration::from_micros(37), Duration::from_micros(41));
+            let reply = server.handle_query(br#"{"query":"SELECT 1 AS timing_marker"}"#.to_vec());
+            assert_eq!(reply.status, 200);
+        });
+        let log = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(log.lines().count(), 1);
+        assert!(log.contains(r#""admission_us":37"#));
+        assert!(log.contains(r#""dispatch_us":41"#));
+        assert!(log.contains(r#""engine_us":"#));
+        assert!(!log.contains("timing_marker"));
+    }
+
+    #[tokio::test]
+    async fn buffered_pool_reuses_the_two_occupied_workers_for_a_burst() {
+        let pool = BufferedPool::default();
+        let runtime = pool.runtime(1).as_ref().expect("blocking pool");
+        let mut ids = Vec::new();
+        let mut releases = Vec::new();
+        for _ in 0..2 {
+            let (ready, started) = oneshot::channel();
+            let (release, wait) = oneshot::channel();
+            releases.push(release);
+            runtime.spawn_blocking(move || {
+                ready
+                    .send(std::thread::current().id())
+                    .expect("report worker");
+                let _ = wait.blocking_recv();
+            });
+            ids.push(started.await.expect("occupied worker"));
+        }
+        assert_ne!(ids[0], ids[1]);
+        let burst: Vec<_> = (0..16)
+            .map(|_| runtime.spawn_blocking(|| std::thread::current().id()))
+            .collect();
+        for release in releases {
+            release.send(()).expect("release worker");
+        }
+        for task in burst {
+            assert!(ids.contains(&task.await.expect("burst reply")));
+        }
+        // The last owner can also be an async connection task.
+        drop(pool);
+    }
+
     #[tokio::test]
     async fn buffered_pool_is_shared_by_clones_and_separate_from_health() {
         let runtime = crate::runtime::RedDBRuntime::in_memory().expect("runtime");
@@ -1283,17 +1414,17 @@ mod tests {
             .handle_edge_request(request("/health/live"), HttpTransport::Http)
             .await;
         assert!(health.status().is_success());
-        assert_eq!(server.buffered_pool.thread_count(), 0);
+        assert!(server.buffered_pool.0.get().is_none());
         let metrics = peer
             .handle_edge_request(request("/metrics"), HttpTransport::Http)
             .await;
         assert!(metrics.status().is_success());
-        assert_eq!(server.buffered_pool.thread_count(), 1);
+        assert!(server.buffered_pool.0.get().is_some());
         assert!(Arc::ptr_eq(&server.buffered_pool, &peer.buffered_pool));
         assert_eq!(server.http_execution_active(), 0);
 
         let resized = peer.with_http_execution_workers(2);
-        assert_eq!(resized.buffered_pool.thread_count(), 0);
+        assert!(resized.buffered_pool.0.get().is_none());
         assert_eq!(server.http_execution_workers(), 1);
         assert_eq!(resized.http_execution_workers(), 2);
     }

@@ -72,7 +72,6 @@ parking_lot = { version = "0.12", features = ["arc_lock"] }
 # loop pops, sorts by LSN, and writes contiguous prefixes to the
 # BufWriter under the WAL file mutex. Preserves on-disk format.
 crossbeam-queue = "0.3"
-crossbeam-channel = "0.5"
 rayon = "1.12"
 # Pure-Rust H3 hexagonal geospatial index (no C FFI; ADR 0061
 # source-consumable). Wrapped behind `crate::geo::h3` so no other

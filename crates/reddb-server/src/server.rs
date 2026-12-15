@@ -108,7 +108,6 @@ fn graph_projection_json(projection: &crate::PhysicalGraphProjection) -> JsonVal
 }
 
 mod axum_edge;
-mod buffered_pool;
 pub mod handlers_admin;
 mod handlers_admin_metrics;
 mod handlers_admin_status;
@@ -310,7 +309,7 @@ pub struct RedDBServer {
     /// subset active and parks the remainder on a bounded async FIFO queue.
     execution_admission: ExecutionAdmission,
     /// Shared by all listeners and clones using this execution limit.
-    buffered_pool: Arc<buffered_pool::BufferedPool>,
+    buffered_pool: Arc<axum_edge::BufferedPool>,
     /// Small, independently bounded admission reserve for Kubernetes health
     /// probes. A saturated query pool must not make a healthy process fail
     /// readiness and disappear from its EndpointSlice. Only the four exact
@@ -1078,8 +1077,8 @@ impl RedDBServer {
 
     /// Serve the async axum/hyper HTTP edge (issue #931) on the given
     /// listener until it errors fatally. A dedicated multi-threaded tokio
-    /// runtime drives the I/O. Separate workers run synchronous engine
-    /// calls. This replaces the retired
+    /// runtime drives the I/O; the synchronous disk-backed engine is
+    /// reached via `spawn_blocking`. This replaces the retired
     /// thread-per-connection accept loop and its `(2*num_cpus)` thread
     /// cap — idle keep-alive connections are now cheap parked tasks.
     pub fn serve_on(&self, listener: TcpListener) -> io::Result<()> {

@@ -3072,7 +3072,6 @@ dependencies = [
  "bytes",
  "crc32fast",
  "criterion",
- "crossbeam-channel",
  "crossbeam-queue",
  "ed25519-dalek",
  "flate2",
