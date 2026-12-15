@@ -19,7 +19,7 @@
 //! - "SIEVE is Simpler than LRU" (NSDI '24)
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use super::page::Page;
@@ -297,6 +297,7 @@ impl AtomicCacheStats {
 pub struct PageCacheShard {
     /// Maximum number of pages to cache
     capacity: usize,
+    target: AtomicUsize,
     /// Publish index, slots and FIFO changes together. Hits do not take this lock.
     structure: Mutex<()>,
     /// Page ID -> Entry index mapping
@@ -333,6 +334,7 @@ impl PageCacheShard {
             fifo: Mutex::new(VecDeque::new()),
             entries: RwLock::new(Vec::new()),
             meta: ShardMeta::new(capacity),
+            target: AtomicUsize::new(capacity),
             free_slots: Mutex::new(Vec::new()),
             hand: Mutex::new(0),
             stats: AtomicCacheStats::default(),
@@ -478,9 +480,9 @@ impl PageCacheShard {
 
         // Check if we need to evict before getting free_slots lock
         let current_len = self.len();
-        if current_len >= self.capacity {
+        if current_len >= self.target.load(Ordering::Relaxed) {
             // Need to evict first (no locks held)
-            evicted = self.evict();
+            evicted = self.evict(None);
         }
 
         // Find or create a slot
@@ -546,7 +548,8 @@ impl PageCacheShard {
     /// Evict a page using SIEVE algorithm
     ///
     /// Returns the evicted page if it was dirty.
-    fn evict(&self) -> Option<Page> {
+    /// Maintenance passes a remaining probe budget and cannot write back.
+    fn evict(&self, mut clean_probes: Option<&mut usize>) -> Option<Page> {
         let mut fifo = cache_lock(&self.fifo);
         let mut hand = cache_lock(&self.hand);
 
@@ -569,6 +572,12 @@ impl PageCacheShard {
                 *hand = 0;
             }
 
+            if let Some(left) = clean_probes.as_deref_mut() {
+                if *left == 0 {
+                    return None;
+                }
+                *left -= 1;
+            }
             let page_id = fifo[*hand];
             attempts += 1;
 
@@ -592,8 +601,8 @@ impl PageCacheShard {
                 let entries = cache_read(&self.entries);
                 match entries.get(slot).and_then(|e| e.as_ref()) {
                     Some(entry) => {
-                        if entry.pin_count > 0 {
-                            // Pinned, can't evict
+                        if entry.pin_count > 0 || (clean_probes.is_some() && entry.dirty) {
+                            // Maintenance leaves dirty images to the pager.
                             false
                         } else if self.meta.is_visited(slot) {
                             // Clear visited bit, skip (SIEVE)
@@ -632,7 +641,7 @@ impl PageCacheShard {
                 };
                 // A pin or write may have arrived after candidate selection.
                 // Revalidate while taking the exact image, in release builds too.
-                if entry.pin_count > 0 {
+                if entry.pin_count > 0 || (clean_probes.is_some() && entry.dirty) {
                     *hand += 1;
                     continue;
                 }
@@ -1003,6 +1012,25 @@ impl PageCache {
 
     pub fn capacity(&self) -> usize {
         self.capacity
+    }
+
+    /// Adjust admission without reallocating slot metadata or touching hits.
+    /// Limit the work even if every candidate is dirty or pinned.
+    pub(super) fn retarget(&self, pages: usize) {
+        let per_shard = (pages / self.shards.len()).max(MIN_CACHE_CAPACITY);
+        for shard in &self.shards {
+            let target = per_shard.min(shard.capacity);
+            shard.target.store(target, Ordering::Relaxed);
+            let _structure = cache_lock(&shard.structure);
+            let mut probes = 128;
+            while probes > 0 && shard.len() > target {
+                shard.evict(Some(&mut probes));
+            }
+        }
+    }
+
+    pub(super) fn target(&self) -> usize {
+        self.shards[0].target.load(Ordering::Relaxed) * self.shards.len()
     }
 
     pub fn stats(&self) -> CacheStats {
@@ -1469,6 +1497,29 @@ mod tests {
         assert_eq!(cache.dirty_count(), 1);
         cache.mark_clean(42);
         assert_eq!(cache.dirty_count(), 0);
+    }
+
+    #[test]
+    fn retarget_evicts_only_clean_unpinned_pages_and_restores_capacity() {
+        let cache = PageCache::new(64);
+        for id in 0..64 {
+            cache.insert(id, make_page(id));
+        }
+        assert!(cache.pin(0));
+        cache.mark_dirty(8);
+        cache.retarget(8);
+        assert_eq!(cache.target(), 8);
+        assert_eq!(cache.len(), 9);
+        assert!(cache.contains(0) && cache.contains(8));
+        assert_eq!(cache.dirty_count(), 1);
+        assert_eq!(cache.dirty_evictions(), 0);
+        cache.unpin(0);
+        cache.retarget(8);
+        assert_eq!(cache.len(), 8);
+        cache.retarget(100);
+        assert_eq!(cache.target(), cache.capacity());
+        cache.insert(64, make_page(64));
+        assert_eq!(cache.len(), 9);
     }
 
     #[test]
