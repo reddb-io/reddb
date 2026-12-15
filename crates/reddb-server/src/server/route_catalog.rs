@@ -957,40 +957,44 @@ impl RoutePattern {
             return Some(params);
         }
 
-        let parts = split_request_path(path)?;
+        // A request can probe many patterns. Borrow the unmatched suffix so
+        // a static mismatch needs neither a segment vector nor a full scan.
+        // None means exhausted. Some("") preserves a trailing slash.
+        let mut rest = (path != "/").then_some(&path[1..]);
         let mut params = BTreeMap::new();
-        let mut part_index = 0;
 
         for segment in &self.segments {
             match segment {
                 RouteSegment::Static(expected) => {
-                    if parts.get(part_index)? != expected {
-                        return None;
-                    }
-                    part_index += 1;
+                    let tail = rest?.strip_prefix(expected.as_str())?;
+                    rest = if tail.is_empty() {
+                        None
+                    } else {
+                        Some(tail.strip_prefix('/')?)
+                    };
                 }
                 RouteSegment::Param(name) => {
-                    let value = parts.get(part_index)?;
+                    let part = rest?;
+                    let (value, tail) = match part.split_once('/') {
+                        Some((value, tail)) => (value, Some(tail)),
+                        None => (part, None),
+                    };
                     if value.is_empty() {
                         return None;
                     }
-                    params.insert(name.clone(), (*value).to_string());
-                    part_index += 1;
+                    params.insert(name.clone(), value.to_string());
+                    rest = tail;
                 }
                 RouteSegment::Wildcard => {
-                    if part_index < parts.len() {
-                        params.insert("*".to_string(), parts[part_index..].join("/"));
+                    if let Some(tail) = rest {
+                        params.insert("*".to_string(), tail.to_string());
                     }
                     return Some(params);
                 }
             }
         }
 
-        if part_index == parts.len() {
-            Some(params)
-        } else {
-            None
-        }
+        rest.is_none().then_some(params)
     }
 
     fn overlaps(&self, other: &Self) -> bool {
@@ -1048,16 +1052,6 @@ enum RouteSegment {
     Static(String),
     Param(String),
     Wildcard,
-}
-
-fn split_request_path(path: &str) -> Option<Vec<&str>> {
-    if !path.starts_with('/') {
-        return None;
-    }
-    if path == "/" {
-        return Some(Vec::new());
-    }
-    Some(path[1..].split('/').collect())
 }
 
 #[cfg(test)]
@@ -1144,6 +1138,51 @@ mod tests {
         .unwrap();
 
         assert!(catalog.find(RouteMethod::Get, "/collections/").is_none());
+    }
+
+    #[test]
+    fn matching_preserves_segment_boundaries_and_raw_parameters() {
+        let pattern = RoutePattern::parse("/cache/ns/:namespace/:key").unwrap();
+        for path in [
+            "cache/ns/a/b",
+            "/caches/ns/a/b",
+            "/cache/nsx/a/b",
+            "/cache/ns/a/",
+            "/cache/ns//b",
+            "/cache/ns/a/b/",
+            "/cache/ns/a/b/c",
+        ] {
+            assert!(pattern.matches(path).is_none(), "{path}");
+        }
+        let params = pattern.matches("/cache/ns/café/a%2Fb").unwrap();
+        assert_eq!(params["namespace"], "café");
+        assert_eq!(params["key"], "a%2Fb");
+        let trailing = RoutePattern::parse("/foo/").unwrap();
+        assert!(trailing.matches("/foo/").is_some());
+        assert!(trailing.matches("/foo").is_none());
+        assert!(trailing.matches("/foo//").is_none());
+        let root = RoutePattern::parse("/").unwrap();
+        assert!(root.matches("/").is_some());
+        assert!(root.matches("//").is_none());
+    }
+
+    #[test]
+    fn terminal_wildcard_preserves_empty_and_repeated_separators() {
+        let route = RoutePattern::parse("/files/:id/*").unwrap();
+        for (path, expected) in [
+            ("/files/x", None),
+            ("/files/x/", Some("")),
+            ("/files/x//", Some("/")),
+            ("/files/x/y//z/", Some("y//z/")),
+            ("/files/x/ç/%2F", Some("ç/%2F")),
+        ] {
+            let params = route.matches(path).unwrap();
+            assert_eq!(params.get("*").map(String::as_str), expected, "{path}");
+        }
+        assert!(route.matches("/files//y").is_none());
+        let wildcard = RoutePattern::parse("*").unwrap();
+        assert!(wildcard.matches("/").unwrap().is_empty());
+        assert_eq!(wildcard.matches("///abc").unwrap()["*"], "abc");
     }
 
     #[test]
