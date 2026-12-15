@@ -35,7 +35,7 @@ INSERT INTO routes EDGE (label, from, to, weight) VALUES ('flight', 'LIS', 'FCO'
 <pre><code class="language-sql">CREATE VECTOR guide_embeddings DIM 2 METRIC cosine;
 INSERT INTO guide_embeddings VECTOR (dense, content) VALUES ([0.8,0.2], 'Lisbon arrivals');
 VECTOR SEARCH guide_embeddings SIMILAR TO [1,0] MODE EXACT LIMIT 1;</code></pre>
-<h2 id="time">Time series, metrics and hypertables</h2>
+<h2 id="time">Time series and metrics</h2>
 <p>A <strong>time series</strong> records a numeric observation at a time. Here the value is a fare in cents, with a route tag and a Unix timestamp in nanoseconds. The <a href="{{page:flight-fares}}">fare lab</a> queries these observations in time order.</p>
 <pre><code class="language-sql">CREATE TIMESERIES fares;
 INSERT INTO fares (metric, value, tags, timestamp)
@@ -52,7 +52,7 @@ QUEUE PUSH fare_jobs '{"route":"LIS-FCO"}';</code></pre>
 <pre><code class="language-sql">QUEUE LPUSH fare_jobs '{"route":"LIS-MAD","urgent":true}';
 CREATE TABLE gate_assignments (flight TEXT, gate TEXT) WITH EVENTS;
 INSERT INTO gate_assignments (flight, gate) VALUES ('LIS-FCO', 'A3');</code></pre>
-<h2 id="estimates">Approximate counts and membership</h2>
+<h2 id="estimates">Counts and membership</h2>
 <p><strong>HyperLogLog</strong> estimates how many distinct travelers appeared. A <strong>Count-Min Sketch</strong> estimates how often a route appeared. A <strong>Cuckoo filter</strong> checks whether a booking reference might have appeared. A positive membership result can be a false positive, so consult the booking record before taking action.</p>
 <pre><code class="language-sql">CREATE HLL travelers;
 HLL ADD travelers 'traveler-1' 'traveler-1';
@@ -67,7 +67,7 @@ FILTER ADD seen_bookings 'booking-1';</code></pre>
 const cache = db.cache('flight-fares')
 await cache.put('LIS-FCO', JSON.stringify({ fare_cents: 16000 }), { ttl_ms: 30000 })
 const bytes = await cache.get('LIS-FCO')</code></pre>
-<h2 id="browser-examples">Airport collections in the browser</h2>
+<h2 id="browser-examples">Airport examples</h2>
 <p>In the Data Explorer, select a collection by name. The model beside its name comes from <code>red.collections.model</code>. Choose <code>flight_network</code> to follow graph edges, <code>airport_guides</code> to read a document, or <code>country_names</code> to look up a country by key.</p>
 <p>Opening an older airport database copies its current routes, guides and countries into these collections once. Your saved SQL can still read the original tables. Make subsequent edits in the native collections to update the examples.</p>
 <h3 id="airport-tables">Tables · look up an airport and its flights</h3>
