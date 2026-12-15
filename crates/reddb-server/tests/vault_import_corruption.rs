@@ -27,6 +27,12 @@ fn framed(entity: &[u8], metadata: Option<&[u8]>) -> String {
     ))
 }
 
+fn framed_with_names(entity: &[u8], metadata: Option<&[u8]>, names: &[u8]) -> String {
+    hex::encode(reddb_file::native_store::encode_native_record_with_names(
+        entity, metadata, names,
+    ))
+}
+
 fn reject(runtime: &RedDBRuntime, record: String, collection: &str) {
     assert!(
         runtime
@@ -65,15 +71,29 @@ fn native_vault_import_rejects_truncated_frames_and_every_entity_prefix() {
     for size in 0..frame.entity.len() {
         reject(
             &destination,
-            framed(&frame.entity[..size], None),
+            framed_with_names(&frame.entity[..size], None, frame.reference_names),
             "entity_prefix",
         );
     }
     for size in 1..frame.metadata.len() {
         reject(
             &destination,
-            framed(frame.entity, Some(&frame.metadata[..size])),
+            framed_with_names(
+                frame.entity,
+                Some(&frame.metadata[..size]),
+                frame.reference_names,
+            ),
             "metadata_prefix",
+        );
+    }
+    // Keep the payload intact and corrupt only the vocabulary. The name
+    // lengths and offsets must be checked before decoding the row.
+    assert!(!frame.reference_names.is_empty());
+    for names in [&[][..], &[0x80][..], &[1, 0xff][..]] {
+        reject(
+            &destination,
+            framed_with_names(frame.entity, Some(frame.metadata), names),
+            "bad_names",
         );
     }
     let mut trailing = bytes.clone();
@@ -140,17 +160,16 @@ fn native_vault_import_bounds_varints_lengths_counts_and_metadata_depth() {
         .export_vault_collection_records("app")
         .expect("dump");
     let bytes = hex::decode(&record[0]).expect("bytes");
-    let entity = reddb_file::decode_native_entity_record_frame(&bytes)
+    let frame = reddb_file::decode_native_entity_record_frame(&bytes)
         .expect("frame")
-        .expect("native frame")
-        .entity;
+        .expect("native frame");
     for tag in [4, 6, 7, 11] {
         // One metadata field named k, then a forged string/container count.
         let mut metadata = vec![1, 0, 0, 0, 1, 0, 0, 0, b'k', tag];
         metadata.extend_from_slice(&u32::MAX.to_le_bytes());
         reject(
             &runtime,
-            framed(entity, Some(&metadata)),
+            framed_with_names(frame.entity, Some(&metadata), frame.reference_names),
             &format!("metadata_{tag}"),
         );
     }
@@ -159,5 +178,9 @@ fn native_vault_import_bounds_varints_lengths_counts_and_metadata_depth() {
         metadata.extend_from_slice(&[6, 1, 0, 0, 0]);
     }
     metadata.push(0);
-    reject(&runtime, framed(entity, Some(&metadata)), "metadata_depth");
+    reject(
+        &runtime,
+        framed_with_names(frame.entity, Some(&metadata), frame.reference_names),
+        "metadata_depth",
+    );
 }

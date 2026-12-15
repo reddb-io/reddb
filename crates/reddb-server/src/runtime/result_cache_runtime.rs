@@ -1403,6 +1403,7 @@ mod crash_tests {
     #[test]
     fn committed_insert_before_cache_invalidation_does_not_recover_stale_result() {
         if let Some(path) = std::env::var_os(CHILD_PATH) {
+            std::env::set_var("REDDB_EMBEDDED_RDB_CRASH_AT", "disarmed");
             let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(path))
                 .expect("open child database");
             let operation = std::env::var(CHILD_OPERATION).expect("child operation");

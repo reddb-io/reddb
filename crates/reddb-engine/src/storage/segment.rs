@@ -1745,7 +1745,12 @@ impl GrowingSegment {
         }
     }
 
-    fn record_kind_batch(&mut self, kind: &'static str, run: &[UnifiedEntity]) {
+    fn record_kind_batch(
+        &mut self,
+        kind: &'static str,
+        run: &[UnifiedEntity],
+        earlier: &[UnifiedEntity],
+    ) {
         match &mut self.kind_index {
             SegmentKindIndex::Empty => {
                 self.kind_index = SegmentKindIndex::Homogeneous(kind);
@@ -1760,6 +1765,9 @@ impl GrowingSegment {
                         prev_set.insert(existing.id);
                     }
                 }
+                // The batch is indexed before being appended to either backing
+                // store. At the first change of kind its prefix is homogeneous.
+                prev_set.extend(earlier.iter().map(|entity| entity.id));
                 map.insert(prev_kind, prev_set);
                 let kind_set = map.entry(kind).or_default();
                 kind_set.reserve(run.len());
@@ -2384,6 +2392,7 @@ impl GrowingSegment {
 
         // A collection may receive a mixed-model batch. Index each item's actual
         // type while retaining batched lookup/reservation for homogeneous input.
+        let mut indexed = 0;
         for run in
             entities.chunk_by(|left, right| left.kind.storage_type() == right.kind.storage_type())
         {
@@ -2401,7 +2410,8 @@ impl GrowingSegment {
                         .store(index.memory_bytes(), Ordering::Relaxed);
                 }
             }
-            self.record_kind_batch(kind, run);
+            self.record_kind_batch(kind, run, &entities[..indexed]);
+            indexed += run.len();
         }
 
         let now = current_unix_secs();

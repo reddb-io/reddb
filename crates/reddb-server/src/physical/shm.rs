@@ -235,7 +235,32 @@ fn pid_alive(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn pid_alive(pid: u32) -> bool {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0},
+        System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE},
+    };
+
+    if pid == 0 {
+        return false;
+    }
+    // A missing PID is dead. Access denied and other probe errors must
+    // never allow takeover of another process's live shared memory.
+    // SAFETY: no borrowed pointers. The returned handle is ours to close.
+    let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if process.is_null() {
+        return io::Error::last_os_error().raw_os_error() != Some(ERROR_INVALID_PARAMETER as i32);
+    }
+    // SAFETY: the valid handle remains owned until the nonblocking wait returns.
+    unsafe {
+        let status = WaitForSingleObject(process, 0);
+        CloseHandle(process);
+        status != WAIT_OBJECT_0
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn pid_alive(_pid: u32) -> bool {
     // Conservative: assume alive on non-unix until a platform-specific
     // probe is wired. Crash recovery on those platforms is a follow-up.

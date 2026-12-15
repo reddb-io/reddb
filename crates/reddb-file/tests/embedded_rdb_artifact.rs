@@ -145,7 +145,7 @@ fn warm_append_crash_preserves_snapshot_and_published_wal() {
         let point = std::env::var_os("REDDB_EMBEDDED_RDB_CRASH_AT").expect("crash point");
         // Only this isolated child changes its environment. Populate the cache
         // first so the crash interrupts an append that reuses validation.
-        std::env::remove_var("REDDB_EMBEDDED_RDB_CRASH_AT");
+        std::env::set_var("REDDB_EMBEDDED_RDB_CRASH_AT", "disarmed");
         let _writer = reddb_file::EmbeddedRdbWriterLock::acquire(&path).expect("writer fence");
         EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"warm".to_vec()])
             .expect("warm child cache");
@@ -1285,10 +1285,21 @@ fn windows_writer_validates_under_an_uninterrupted_share_reservation() {
         2
     );
 
-    // A failed append must release the proof and leave the root intact.
+    // A capacity rejection happens before any write, so the same handle
+    // must still exclude other writers and the published root must be intact.
     let too_large = vec![0; warm.manifest.wal_region_bytes as usize + 1];
     EmbeddedRdbArtifact::append_wal_payloads(&path, &[too_large]).expect_err("WAL full");
+    assert_eq!(
+        write().expect_err("still protected").raw_os_error(),
+        Some(32)
+    );
+    assert_eq!(
+        EmbeddedRdbArtifact::open_strict_manifest(&path).expect("root"),
+        warm
+    );
+    drop(writer);
     rot_bit(&alias, offset);
+    let writer = reddb_file::EmbeddedRdbWriterLock::acquire(&path).expect("reacquire writer");
     assert!(append().is_err());
     assert_eq!(
         EmbeddedRdbArtifact::open_strict_manifest(&path).expect("root"),

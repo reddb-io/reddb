@@ -178,12 +178,16 @@ impl ScratchDir {
         }
         let resolved = |target: &Path| -> io::Result<PathBuf> {
             let absolute = std::path::absolute(target)?;
-            match (absolute.parent(), absolute.file_name()) {
-                (Some(parent), Some(name)) if parent.exists() => {
-                    Ok(fs::canonicalize(parent)?.join(name))
+            // Normalize the deepest existing parent even if more than one
+            // component is missing. On Windows canonical paths have a verbatim
+            // prefix, so mixing them with lexical paths misses descendants.
+            for parent in absolute.ancestors().skip(1) {
+                if parent.try_exists()? {
+                    let suffix = absolute.strip_prefix(parent).expect("ancestor");
+                    return Ok(fs::canonicalize(parent)?.join(suffix));
                 }
-                _ => Ok(absolute),
             }
+            Ok(absolute)
         };
         let scratch = resolved(&path)?;
         let data = resolved(data_path)?;
@@ -370,6 +374,7 @@ mod tests {
             volume.clone(),
             support.clone(),
             support.join("logs"),
+            support.join("snapshots").join("nested"),
         ] {
             let err = ScratchDir::claim(&dir, &data, None).expect_err("database directory");
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
