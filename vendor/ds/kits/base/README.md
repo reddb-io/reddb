@@ -1995,3 +1995,15 @@ Wrap the confirmation in `Celebration` and set `active` when an action succeeds.
 Change `triggerKey` to replay the effect while keeping the same child mounted.
 Keep the confirmation text visible independently of the effect. Inherit motion
 from the enclosing region so the result remains clear with motion disabled.
+
+## ExpandableToolbar
+
+Use this Base Kit group for secondary commands beside a file, row or preview. Keep a frequent command in the first slot with `visibleActions={1}`. Supply a stable ID, accessible label, glyph and callback for every action. Change the group key between related sets. Use `pressed` for a toggle, `disabled` for a temporarily unavailable action and `tooltip` for an optional shortcut hint.
+
+Hover or focus previews the commands. Activate the trigger to pin, then activate the same trigger or press Escape to dismiss. Left, Right, Home and End move in visual order and skip disabled commands. Touch uses the trigger directly. The host owns action state. Svelte supports `bind:pinned` and React accepts `pinned` with `onPinnedChange`.
+
+Use `mode="overlay"` to preserve the surrounding layout or `mode="push"` beside a shrinkable label. Align the trigger with a stable edge of the parent and leave space for all actions at the largest density. The default direction is automatic. For an explicit direction use left at the end of the row or right at the start. Both trigger glyphs and accessible labels can be customized.
+
+Set `radius="square"` for straight edges or `radius="pill"` for a circular trigger that opens into one capsule. The default `radius="theme"` uses the theme radius. Only the first and last visible controls round on their outside edge. With `visibleActions`, the trigger becomes an interior button when expanded. Group dividers do not start another capsule.
+
+See the [interactive example](../../apps/showcase/src/routes/examples/expandable-toolbar/+page.svelte), [React reference](../../apps/showcase/src/lib/guide/components/base.tsx) and [GPUI example](../../native/gpui/examples/expandable_toolbar.rs).

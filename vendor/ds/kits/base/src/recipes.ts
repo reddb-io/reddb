@@ -125,3 +125,4 @@ export * from "./core/collection-state";
 export * from "./core/pagination";
 export * from "./toaster.variants";
 export * from "./core/toast-queue";
+export * from "./expandable-toolbar.variants";

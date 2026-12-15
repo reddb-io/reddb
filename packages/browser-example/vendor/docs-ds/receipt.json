@@ -1,6 +1,6 @@
 {
-  "release": "v2026.12.37",
-  "bundleSha256": "09a3850eff14eed335445f07c70593ac390773c8033d601fdaa6017a64136ca1",
+  "release": "v2026.12.38",
+  "bundleSha256": "278952e272c3fd1d2042f52af3d6c570085f9026272ce187126898fbea4b13d0",
   "files": {
     "kits/app/dist/src/composites/BottomNavigation.svelte": "dc120f9b3367ac5785cb4b7d6ae58f93d7852749f12ee5b4299dab6113101439",
     "kits/app/dist/src/composites/SidebarNavigation.svelte": "0831ad81350dc59c74f1f9006ae959a081f178ce6daa4e0fb947321ace8b4f6e",
