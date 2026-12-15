@@ -1273,6 +1273,8 @@ impl RedDBRuntime {
                         let mut last_work = std::time::Instant::now();
                         #[cfg(not(target_family = "wasm"))]
                         let (mut retry_checkpoint, mut next_delta) = (std::time::Instant::now(), None);
+                        #[cfg(not(target_family = "wasm"))]
+                        let mut pending_checkpoint = None;
                         let mut allocator_pressure =
                             super::allocator_pressure::AllocatorPressure::default();
                         loop {
@@ -1309,7 +1311,10 @@ impl RedDBRuntime {
                                         + CLUSTER_DELTA_ROWS * rank / peers.len().max(1)
                                 });
                                 if std::time::Instant::now() >= retry_checkpoint {
-                                    match rt.checkpoint_cluster_delta(*threshold) {
+                                    match rt.checkpoint_cluster_delta(
+                                        *threshold,
+                                        &mut pending_checkpoint,
+                                    ) {
                                         Ok(true) => *threshold = CLUSTER_DELTA_ROWS,
                                         Ok(false) => {}
                                         Err(error) => {

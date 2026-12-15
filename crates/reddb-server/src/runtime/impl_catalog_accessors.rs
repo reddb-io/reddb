@@ -906,7 +906,9 @@ mod checkpoint_cut_test {
                 db.execute_query(&format!("INSERT INTO changes (id) VALUES {values}"))
                     .unwrap();
             }
-            assert!(!db.checkpoint_cluster_delta(CLUSTER_DELTA_ROWS).unwrap());
+            assert!(!db
+                .checkpoint_cluster_delta(CLUSTER_DELTA_ROWS, &mut None)
+                .unwrap());
             db.execute_query(&format!(
                 "INSERT INTO changes (id) VALUES ({CLUSTER_DELTA_ROWS})"
             ))
@@ -918,7 +920,15 @@ mod checkpoint_cut_test {
                 .stack_size(8 * 1024 * 1024)
                 .spawn(move || {
                     CUT.set(Some((ready, proceed)));
-                    assert!(worker.checkpoint_cluster_delta(CLUSTER_DELTA_ROWS).unwrap());
+                    let mut pending = None;
+                    assert!(!worker
+                        .checkpoint_cluster_delta(CLUSTER_DELTA_ROWS, &mut pending)
+                        .unwrap());
+                    // The same number of rows reaches the hard bound of the
+                    // first replica's staggered window even under load.
+                    assert!(worker
+                        .checkpoint_cluster_delta(CLUSTER_DELTA_ROWS / 2, &mut pending)
+                        .unwrap());
                     let copies = take_republished_collections();
                     assert!(
                         !copies.iter().any(|s| s.starts_with("changes:")),
@@ -932,7 +942,9 @@ mod checkpoint_cut_test {
                 .unwrap();
             resume.send(()).unwrap();
             handle.join().unwrap();
-            assert!(!db.checkpoint_cluster_delta(CLUSTER_DELTA_ROWS).unwrap());
+            assert!(!db
+                .checkpoint_cluster_delta(CLUSTER_DELTA_ROWS, &mut None)
+                .unwrap());
             std::process::exit(72);
         }
         let directory = tempfile::tempdir().unwrap();

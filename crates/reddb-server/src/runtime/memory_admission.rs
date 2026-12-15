@@ -10,6 +10,42 @@ use reddb_types::Value;
 pub(super) const CLUSTER_DELTA_ROWS: usize =
     crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX / 4;
 
+/// Owned by the maintenance thread. Sampling the WAL also sees overwrites
+/// that do not advance the count of distinct rows. No clock on the write path.
+pub(super) struct ClusterCheckpointWindow {
+    first: std::time::Instant,
+    changed: std::time::Instant,
+    wal: u64,
+}
+
+impl ClusterCheckpointWindow {
+    fn ready(
+        pending: &mut Option<Self>,
+        now: std::time::Instant,
+        threshold: usize,
+        rows: usize,
+        wal: u64,
+    ) -> bool {
+        use std::time::Duration;
+        let window = pending.get_or_insert(Self {
+            first: now,
+            changed: now,
+            wal,
+        });
+        if window.wal != wal {
+            window.changed = now;
+            window.wal = wal;
+        }
+        // Let a burst finish before admitting catalog I/O. Continuous traffic
+        // may spend at most another eighth of the journal. Preserve the
+        // stagger between replicas and bound the wait under repeated updates.
+        wal >= 256 * 1024 * 1024
+            || rows >= threshold.saturating_add(CLUSTER_DELTA_ROWS / 2)
+            || now.duration_since(window.changed) >= Duration::from_secs(1)
+            || now.duration_since(window.first) >= Duration::from_secs(30)
+    }
+}
+
 /// Reservations stay charged until a sample taken after their operation finishes.
 /// The mutex serializes sampling and admission, never the mutation itself.
 #[derive(Debug, Default)]
@@ -422,21 +458,37 @@ impl crate::RedDBRuntime {
 
     /// Run on the runtime's single maintenance worker. Enter through normal
     /// checkpoint admission, with no statement, range or publication lock held.
-    pub(super) fn checkpoint_cluster_delta(&self, threshold: usize) -> RedDBResult<bool> {
+    pub(super) fn checkpoint_cluster_delta(
+        &self,
+        threshold: usize,
+        pending: &mut Option<ClusterCheckpointWindow>,
+    ) -> RedDBResult<bool> {
         let db = self.db();
         if self.inner.lifecycle.phase() != super::lifecycle::Phase::Ready
             || db.options().read_only
             || db.options().auto_checkpoint_pages == 0
             || !self.reader_deferral_available()
-            || !db.store().cluster_delta_due(threshold)
         {
             return Ok(false);
         }
+        let Some((rows, wal)) = db.store().cluster_delta_progress(threshold) else {
+            *pending = None;
+            return Ok(false);
+        };
         let started = std::time::Instant::now();
+        if !ClusterCheckpointWindow::ready(pending, started, threshold, rows, wal) {
+            return Ok(false);
+        }
+        let waited_ms = pending
+            .take()
+            .map(|w| started.duration_since(w.first).as_millis() as u64);
         self.checkpoint_for_pressure(true)?;
         tracing::info!(
             target: "reddb::checkpoint",
             elapsed_ms = started.elapsed().as_millis() as u64,
+            waited_ms,
+            rows,
+            wal,
             "cluster background checkpoint completed"
         );
         Ok(true)
@@ -672,6 +724,33 @@ fn _assert_all_pools_named() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cluster_checkpoint_window_waits_for_wal_quiet_but_caps_rows_bytes_and_age() {
+        use super::{ClusterCheckpointWindow, CLUSTER_DELTA_ROWS};
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let threshold = CLUSTER_DELTA_ROWS / 2;
+        let mut pending = None;
+        let mut ready = |millis, rows, wal| {
+            ClusterCheckpointWindow::ready(
+                &mut pending,
+                start + Duration::from_millis(millis),
+                threshold,
+                rows,
+                wal,
+            )
+        };
+        assert!(!ready(0, threshold, 1));
+        assert!(!ready(800, threshold, 2));
+        assert!(!ready(1799, threshold, 2));
+        assert!(ready(1800, threshold, 2));
+        assert!(!ready(2000, CLUSTER_DELTA_ROWS - 1, 3));
+        assert!(ready(2100, CLUSTER_DELTA_ROWS, 4));
+        assert!(ready(2200, threshold, 256 * 1024 * 1024));
+        assert!(!ready(29999, threshold, 5));
+        assert!(ready(30000, threshold, 6));
+    }
+
     use super::*;
     use crate::{RedDBOptions, RedDBRuntime};
 
