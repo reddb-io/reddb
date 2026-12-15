@@ -1174,9 +1174,9 @@ dependencies = [
 
 [[package]]
 name = "hyper"
-version = "1.11.1"
+version = "1.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "27b501faa50e7a26c3d3560ca625132f4078a17771f4810baf70475ae48cbe43"
+checksum = "0b4103e2402359816f712c8d94e2258d6a1af36030e67bdec27448b22526eb0c"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -2250,7 +2250,6 @@ dependencies = [
  "getrandom 0.4.3",
  "reddb-io-grpc-proto",
  "reddb-io-server",
- "reddb-io-tonic",
  "reddb-io-types",
  "reddb-io-wire",
  "reqwest",
@@ -2259,6 +2258,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-rustls",
+ "tonic",
  "ureq",
  "webpki-roots",
 ]
@@ -2317,10 +2317,10 @@ version = "1.60.4"
 dependencies = [
  "bytes",
  "prost",
- "reddb-io-tonic",
- "reddb-io-tonic-prost",
  "reddb-io-wire",
+ "tonic",
  "tonic-build",
+ "tonic-prost",
  "tonic-prost-build",
 ]
 
@@ -2378,7 +2378,6 @@ dependencies = [
  "reddb-io-file",
  "reddb-io-grpc-proto",
  "reddb-io-rql",
- "reddb-io-tonic",
  "reddb-io-types",
  "reddb-io-wire",
  "regex",
@@ -2395,6 +2394,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-stream",
+ "tonic",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
@@ -2404,46 +2404,6 @@ dependencies = [
  "x509-parser",
  "zeroize",
  "zstd",
-]
-
-[[package]]
-name = "reddb-io-tonic"
-version = "1.60.4"
-dependencies = [
- "async-trait",
- "axum",
- "base64 0.22.1",
- "bytes",
- "flate2",
- "h2",
- "http",
- "http-body",
- "http-body-util",
- "hyper",
- "hyper-timeout",
- "hyper-util",
- "percent-encoding",
- "pin-project",
- "socket2",
- "sync_wrapper",
- "tokio",
- "tokio-rustls",
- "tokio-stream",
- "tower",
- "tower-layer",
- "tower-service",
- "tracing",
- "webpki-roots",
- "zstd",
-]
-
-[[package]]
-name = "reddb-io-tonic-prost"
-version = "1.60.4"
-dependencies = [
- "bytes",
- "prost",
- "reddb-io-tonic",
 ]
 
 [[package]]
@@ -3136,6 +3096,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "tonic"
+version = "0.14.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4afa42e3e9b8699a6306ba7dc44fb6f276300b0e1ea1a53f6e7a1571575c7673"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "flate2",
+ "h2",
+ "http",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-timeout",
+ "hyper-util",
+ "percent-encoding",
+ "pin-project",
+ "socket2",
+ "sync_wrapper",
+ "tokio",
+ "tokio-rustls",
+ "tokio-stream",
+ "tokio-util",
+ "tower",
+ "tower-layer",
+ "tower-service",
+ "tracing",
+ "webpki-roots",
+ "zstd",
+]
+
+[[package]]
 name = "tonic-build"
 version = "0.14.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3145,6 +3139,17 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "tonic-prost"
+version = "0.14.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "661635665bad9a3fe07d971e82b445144a7821a2e30658a8ba42ac16a7018179"
+dependencies = [
+ "bytes",
+ "prost",
+ "tonic",
 ]
 
 [[package]]
@@ -3420,9 +3425,9 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "want"
-version = "0.3.1"
+version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bfa7760aed19e106de2c7c0b581b509f2f25d3dacaf737cb82ac61bc6d760b0e"
+checksum = "ec4cdd0dd910afe868b7ef477227d8d538b46b3075031afee8a9f2acb0a2ed0b"
 dependencies = [
  "try-lock",
 ]
