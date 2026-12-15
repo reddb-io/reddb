@@ -452,6 +452,29 @@ test('the guides and route lab identify the bundled browser engine', async () =>
   } finally { await page.close() }
 })
 
+test('editorial hints, citations and warnings are readable before JavaScript loads', async () => {
+  const page = await browser.newPage({ javaScriptEnabled: false, viewport: { width: 390, height: 844 } })
+  try {
+    await page.goto(url + 'types/network/')
+    const port = page.locator('article [data-callout=info] p > mark[data-highlight=mark]')
+    assert.equal(await port.innerText(), '443')
+    assert.equal(await port.evaluate(el => getComputedStyle(el.parentElement).display), 'block')
+    await page.goto(url + 'types/validation/')
+    assert.equal(await page.locator('article [data-callout=success]').count(), 1)
+    assert.doesNotMatch(await page.locator('article').innerText(), /\[!TIP\]/)
+    await page.goto(url + 'guide/getting-started/')
+    const quote = page.locator('article [data-blockquote]')
+    assert.match(await quote.locator('blockquote[cite]').innerText(), /One query language/)
+    assert.equal(await quote.locator('figcaption').innerText(), 'RedDB README')
+    await page.goto(url + 'reference/transactions/')
+    assert.equal(await page.locator('[data-prose] strong[data-highlight=underline]').innerText(), 'same connection')
+    await page.goto(url + 'lab/rest/')
+    assert.match(await page.locator('[data-prose] strong[data-highlight=strong]').innerText(), /removes the selected row/)
+    await page.goto(url + 'deployment/')
+    assert.match(await page.locator('article [data-callout=warning]').innerText(), /Mount the data directory/)
+  } finally { await page.close() }
+})
+
 test('collection tour and type index lead to the corresponding examples', async () => {
   const page = await browser.newPage({ viewport: { width: 390, height: 844 } })
   try {
@@ -1619,6 +1642,12 @@ test('the local REST lab routes fetch to the SQL file, including on offline relo
     await publish.click()
     await response.filter({ hasText: /200 GET/ }).waitFor({ timeout: 120000 })
     assert.match(await response.innerText(), /\[\]/)
+    const request = page.getByRole('button', { name: 'JavaScript request' })
+    assert.equal(await request.getAttribute('aria-expanded'), 'true')
+    await request.click()
+    assert.equal(await request.getAttribute('aria-expanded'), 'false')
+    await request.click()
+    await page.locator('[data-callout] pre code').filter({ hasText: 'fetch(' }).waitFor()
     assert.deepEqual(downloads, [])
     const call = (method, path, body) => page.evaluate(async ({ method, path, body }) => {
       const reply = await fetch('/rest/v1/' + path, { method, body, headers: { 'Content-Type': 'application/json' } })

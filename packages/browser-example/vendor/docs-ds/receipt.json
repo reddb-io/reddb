@@ -180,6 +180,8 @@
     "kits/base/dist/src/core/link.ts": "225c57eed26918eb41312fc9ff990a01b71ce39a8d54b3673b64011db8c2b75f",
     "kits/base/dist/src/internal/BuiltinIcon.svelte": "bbba79a2c0639a8bc0112152df068e18be21b7a22b73aa6aaf9ff5767faea86f",
     "kits/base/dist/src/core/builtin-glyphs.ts": "d15c8d587105c27417cc011a342e6dadd4c288697180fb3fe0296c7dc09a6316",
-    "kits/data/dist/src/core/table-inspection.ts": "187bdb9d81fb396c2fbc8b71d9e4a6a046df812d0c0efcff0804fdb569a7654d"
+    "kits/data/dist/src/core/table-inspection.ts": "187bdb9d81fb396c2fbc8b71d9e4a6a046df812d0c0efcff0804fdb569a7654d",
+    "kits/base/dist/src/ControlGroup.svelte": "4b30114588372c2ea4dc46c5f794f43d0741b11d1d7e926decd58db7be70ab2f",
+    "kits/base/dist/src/control-group.variants.ts": "e0978c1d09f108cc20631f64ad1129789ee101a4c7b7a3f23022ae765299ffd4"
   }
 }

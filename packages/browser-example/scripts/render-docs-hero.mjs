@@ -13,10 +13,12 @@ export async function renderDocsHero(props) {
   })
   try {
     const { default: Hero } = await server.ssrLoadModule('/src/DocsHero.svelte')
+    const { default: Editorial } = await server.ssrLoadModule('/src/DocsEditorial.svelte')
     const { render } = await server.ssrLoadModule('svelte/server')
     const { default: css } = await server.ssrLoadModule('/src/docs-hero.css?inline')
     const { default: appearance } = await server.ssrLoadModule('/src/docs-appearance.css?inline')
-    return { html: render(Hero, { props }).body, css, appearance }
+    const editorial = props => render(Editorial, { props }).body
+    return { html: render(Hero, { props }).body, css, appearance, editorial }
   } finally {
     await server.close()
   }

@@ -107,6 +107,10 @@ if (docsearch.some(Boolean) && !docsearch.every(Boolean)) throw new Error('Set D
 const searchConfig = docsearch.every(Boolean)
   ? `data-app-id="${escape(docsearch[0])}" data-search-key="${escape(docsearch[1])}" data-index="${escape(docsearch[2])}"` : ''
 
+const hero = await renderDocsHero({ getStarted: './' + pagePath('getting-started') + '/', signup })
+const { editorial } = hero
+const alertTones = { NOTE: 'neutral', TIP: 'success', IMPORTANT: 'info', WARNING: 'warning', CAUTION: 'danger' }
+
 for (const page of pages) {
   const sectionPath = page.path.split('/')[0]
   const section = sections.find(item => item.id === page.section)
@@ -133,11 +137,16 @@ for (const page of pages) {
       .replace(/{{page:([\w/-]+)}}/g, (_, id) => href(pagePath(id)))
       .replace('{{footerNotices}}', footerNotices)
       .replace('{{typeIndex}}', () => typeIndex(href))
+      .replace(/<aside data-note="(\w+)" title="([^"]+)">([\s\S]*?)<\/aside>/g,
+        (_, tone, title, html) => editorial({ kind: 'callout', tone, title, html }))
+      .replace(/<strong data-emphasis="(underline|danger)">(.*?)<\/strong>/g, (_, style, html) =>
+        editorial({ kind: 'highlight', html, ...(style === 'danger' ? { variant: 'strong', tone: 'danger' } : {}) }))
+      .replace(/<blockquote cite="([^"]+)" data-source="([^"]+)">([\s\S]*?)<\/blockquote>/g,
+        (_, cite, title, html) => editorial({ kind: 'quote', cite, title, html }))
       .replace(/{{example:(\w+)}}/g, (_, id) => example(id))
       .replace(/{{list:(\w+)}}/g, (_, f) => '<div class="reference-list">' + list(f) + '</div>')
       .replace(/{{icon:([\w-]+)}}/g, (_, path) => icon(sections.find(s => s.id === path).icon))
     if (page.file === 'home') {
-      const hero = await renderDocsHero({ getStarted: href(pagePath('getting-started')), signup })
       article = article.replace('{{hero}}', () => hero.html)
       await mkdir(output, { recursive: true })
       await writeFile(resolve(output, 'hero.css'), hero.css)
@@ -158,6 +167,12 @@ for (const page of pages) {
   } else {
     const slugs = new Set()
     const md = new Marked({ renderer: {
+      blockquote({ tokens }) {
+        const body = this.parser.parse(tokens)
+        const alert = /^<p>\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s+/.exec(body)
+        if (!alert) return '<blockquote>' + body + '</blockquote>'
+        return editorial({ kind: 'callout', tone: alertTones[alert[1]], html: body.replace(alert[0], '<p>') })
+      },
       heading({ tokens, depth, text }) {
         const base = headingId(text)
         let id = base
@@ -183,7 +198,11 @@ for (const page of pages) {
       : Object.hasOwn(graphActions, id) ? 'The query reads directed edges from the local flight_network graph. The explorer computes this visualization from those edges.'
       : page.family === 'graph' ? 'Inspect flights leaving Lisbon in the same local RedDB database used by the itinerary planner. The graph commands below use the RedDB server.'
       : 'Explore the calculation in local SQL. The native index and acceleration features below use the RedDB server.'
-    article = '<h1>' + escape(page.title) + '</h1>' + md.parse(introduction) + practice + '<p class="companion">' + note + '</p>'
+    const companion = guide ? editorial({
+      kind: 'callout', tone: 'info', title: 'Try it',
+      html: '<p>' + note.replace(/<mark>(.*?)<\/mark>/g, (_, html) => editorial({ kind: 'highlight', variant: 'mark', html })) + '</p>',
+    }) : '<p class="companion">' + note + '</p>'
+    article = '<h1>' + escape(page.title) + '</h1>' + md.parse(introduction) + practice + companion
       + example(id) + md.parse(reference)
     article = article.replaceAll('<table>', '<div class="table-scroll"><table>').replaceAll('</table>', '</table></div>')
   }
@@ -197,7 +216,7 @@ for (const page of pages) {
   }
   const toc = anchors.length ? '<details class="article-toc"><summary>On this page</summary><nav aria-label="On this page">'
     + anchors.join('') + '</nav></details>' : ''
-  const readerParts = { root, article: page.path ? readerColumns(article) : article, footerNotices, section: section?.label, rail, nav, toc, archiveTree: archive.replace('/blob/', '/tree/') }
+  const readerParts = { root, article: page.path ? readerColumns(article, editorial) : article, footerNotices, section: section?.label, rail, nav, toc, archiveTree: archive.replace('/blob/', '/tree/') }
   const values = { signup, title: escape(page.title + (page.path ? ' · RedDB Docs' : '')), root, description: escape(page.summary),
     content: page.path ? reader.replace(/{{(\w+)}}/g, (_, key) => readerParts[key]) : article,
     pageClass: page.section === 'introduction' ? 'reader guide' : page.path ? 'reader' : 'landing',

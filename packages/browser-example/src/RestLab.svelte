@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Alert, Button, CodeBlock, Field, Input, Stack, Text, Textarea, ToggleGroup } from '@reddb-io/design-system/base'
+  import { Alert, Button, Callout, CodeBlock, Field, Input, Stack, Text, Textarea, ToggleGroup } from '@reddb-io/design-system/base'
   import { get } from 'svelte/store'
   import { publication, publish, send, stopRest, type LocalDB } from './local-rest'
 
@@ -84,7 +84,9 @@
     {/if}
     <Button variant="primary" disabled={busy || disabled} onclick={run}>{busy ? t('Sending…', 'Enviando…') : t('Send ', 'Enviar ') + method}</Button>
     {#if result}<pre aria-live="polite" data-rest-response class="whitespace-pre-wrap break-all max-h-64 overflow-auto text-caption">{result}</pre>{/if}
-    <CodeBlock code={snippet} language="JavaScript" regionLabel="fetch()" />
+    <Callout tone="info" title={t('JavaScript request', 'Requisição JavaScript')} collapsible open>
+      <CodeBlock code={snippet} language="JavaScript" regionLabel="fetch()" />
+    </Callout>
   {/if}
   {#if error}<Alert tone="danger">{error}</Alert>{/if}
 </Stack>

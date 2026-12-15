@@ -1,7 +1,7 @@
 <h1>Transactions</h1>
 <p class="lead">A table transaction groups changes on one connection. A read on that connection can see its own pending writes. <code>COMMIT</code> makes the changes part of the committed table state. <code>ROLLBACK</code> discards them.</p>
 <h2 id="begin">Begin and read your writes</h2>
-<p>Send <code>BEGIN</code>, the statements that belong together, and the final decision on the <strong>same connection</strong>. With a connection pool, keep the connection checked out for this entire sequence. An update reporting one affected row confirms that the statement ran. The change is pending until commit.</p>
+<p>Send <code>BEGIN</code>, the statements that belong together, and the final decision on the <strong data-emphasis="underline">same connection</strong>. With a connection pool, keep the connection checked out for this entire sequence. An update reporting one affected row confirms that the statement ran. The change is pending until commit.</p>
 <pre><code class="language-sql">CREATE TABLE fare_quotes (route TEXT, cents INT);
 INSERT INTO fare_quotes (route, cents) VALUES ('GIG-LHR', 108025);
 BEGIN;
