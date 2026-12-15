@@ -47,9 +47,10 @@ fn fetch(
 
 fn main() {
     let args: Vec<_> = std::env::args().collect();
-    let clients = 32;
+    let clients = args.get(5).map_or(32, |s| s.parse::<usize>().unwrap());
     let port = args[1].parse::<u16>().unwrap();
     let n = args[2].parse::<usize>().unwrap();
+    assert!(clients.is_power_of_two() && clients <= 64 && n >= clients && n % clients == 0);
     let rate = args[3].parse::<u64>().unwrap();
     let hot = args[4] == "l1";
 

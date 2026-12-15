@@ -1,5 +1,6 @@
 """Offline contracts only. No Kubernetes, releases, clock or throughput dependency."""
 import copy
+from contextlib import nullcontext, redirect_stdout
 import csv
 import io
 import itertools
@@ -176,6 +177,97 @@ http_handler_duration_seconds_sum{transport="http"} 0.008
         # Median of ratios is 2. Ratio of medians is 4.
         stats = report.summarize(dict(smoke=False, control="A"), rows)
         self.assertEqual(stats["l1-0"]["ops_s"]["paired_pct"], 100)
+
+
+class Sweep(unittest.TestCase):
+    def run_sweep(self, smoke):
+        def reply(target, tier, rate, count, core, clients=32, workers=2):
+            self.assertEqual(target, (tier, workers))
+            self.assertEqual(core, 5)
+            return dict(
+                verified=count,
+                ops_s=100 * workers,
+                p50=1,
+                p95=2,
+                p99=workers,
+                p999=5,
+                planned99=4,
+                delay99=1,
+                admission_us=10,
+                handler_us=30,
+                cpu_us=10,
+                anonymous_kib=20,
+                rss_kib=30,
+                throttled_us=0,
+                evictions=0,
+            )
+
+        def start(arm, tier, cores, workers):
+            self.assertEqual((arm, cores), ("A", [3, 4]))
+            return nullcontext((tier, workers))
+
+        output = io.StringIO()
+        with patch("measure.server", side_effect=start) as server, patch(
+            "measure.sample", side_effect=reply
+        ), redirect_stdout(output), patch("sys.stderr", io.StringIO()):
+            measure.sweep([3, 4, 5], smoke)
+        self.assertEqual(server.call_count, 4 if smoke else 16)
+        return [json.loads(line) for line in output.getvalue().splitlines()]
+
+    def test_sweep_order_counts_and_report(self):
+        for smoke in (True, False):
+            rows = self.run_sweep(smoke)
+            self.assertEqual(len(rows), 56 if smoke else 224)
+            self.assertEqual(sum(row["verified"] for row in rows), 14336 if smoke else 688128)
+            pairs = [
+                r["workers"]
+                for r in rows
+                if r["clients"] == 8 and r["rate"] == 0 and r["tier"] == "l1"
+            ]
+            self.assertEqual(pairs, [2, 3] if smoke else [2, 3, 3, 2, 3, 2, 2, 3])
+            config = dict(
+                smoke=smoke,
+                sweep=True,
+                node="test",
+                arch="arm64",
+                artifacts={"A": {"name": "base"}},
+            )
+            with tempfile.TemporaryDirectory() as root, redirect_stdout(io.StringIO()):
+                path = Path(root)
+                (path / "run.json").write_text(json.dumps(config))
+                (path / "samples.jsonl").write_text("\n".join(map(json.dumps, rows)))
+                report.write_report(path)
+                self.assertFalse((path / "summary.json").exists())
+                md = (path / "report.md").read_text(encoding="utf-8")
+                self.assertEqual(md.count("200 → 300"), 0 if smoke else 28)
+
+    def test_sweep_invalid_series_never_produces_a_report(self):
+        rows = self.run_sweep(True)
+        config = dict(smoke=True, artifacts={"A": {}})
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root)
+            for invalid in (rows[1:], rows + rows[:1]):
+                with self.assertRaises(ValueError):
+                    report.write_sweep(path, config, invalid)
+            for key, value in (
+                ("clients", 3),
+                ("workers", 1),
+                ("slot", 1),
+                ("verified", 1),
+                ("admission_us", -1),
+                ("planned99", 1),
+                ("delay99", 10),
+                ("p99", 0),
+                ("evictions", 1),
+            ):
+                with self.subTest(key=key), self.assertRaises(ValueError):
+                    report.write_sweep(path, config, [{**rows[0], key: value}, *rows[1:]])
+            self.assertFalse((path / "report.md").exists())
+
+    def test_worker_limit_must_match_the_requested_value(self):
+        with patch("measure.request", return_value="reddb_execution_active_limit 2\n"):
+            with self.assertRaisesRegex(ValueError, "Expected 3"):
+                measure.counters(Mock(), "l1", workers=3)
 
 
 class Kubernetes(unittest.TestCase):

@@ -89,6 +89,35 @@ python3 bench/lab/report.py --history ../lab-results > ../history.csv
 Keep nodes, driver hashes, build profiles and machine architectures separate
 when comparing history. Never infer Windows scheduling performance from Linux.
 
+### Execution worker sweep
+
+To isolate the effect of HTTP admission on a **single build**, replace
+`--candidate` with `--sweep` and omit `--control`.
+
+```bash
+lab --sweep --smoke --out ../lab-results/sweep-wire
+lab --sweep --out ../lab-results/sweep-01
+```
+
+The sweep sets `REDDB_HTTP_EXECUTION_WORKERS` to 2 and 3 on the same two
+server CPUs and checks the effective limit before and after every sample.
+It uses 1, 2, 4, 8, 16, 32 and 64 simultaneous connections. Each tier
+gets four fresh starts per setting. The first two go from low to high
+concurrency and the last two reverse it. The two-worker process runs
+first on starts one and four. The three-worker process runs first on
+starts two and three. The two offered loads alternate order on each restart.
+
+Smoke validates 14,336 replies. Full runs validate 688,128 replies across
+224 samples, with 2,048 GETs per sample at 1,536 GET/s and 4,096 at
+saturation. Inspect scheduled latency and send lag in `samples.jsonl`
+before interpreting the fixed rate, especially with one connection.
+The 16 warmup requests per connection run at saturation. With 64 clients,
+these account for a third of the fixed-rate HTTP counter window. Use the
+timed client percentiles to judge latency at that rate.
+The sweep produces `run.json`, `samples.jsonl` and `report.md`. It stays
+out of the three-process release comparison history. Check SQL latency
+under mixed load separately before changing a production worker limit.
+
 ## Native and WASM parser
 
 Use the [browser package](../../packages/browser) development environment
