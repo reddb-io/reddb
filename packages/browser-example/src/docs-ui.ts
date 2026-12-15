@@ -111,6 +111,7 @@ if (preferences) {
   const initialDensity = document.body.dataset.density
   mount(QuickPreferences, { target: preferences, props: {
     target: document.body,
+    density: initialDensity,
     onchange(scheme, density) {
       logo.src = scheme === 'dark' ? inverseLogo : lightLogo
       for (const [surface, defaultDensity] of surfaces) {

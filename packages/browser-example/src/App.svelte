@@ -13,6 +13,9 @@
   import RedDBWorker from '@reddb-io/browser/worker?worker'
   import { version as browserVersion } from '@reddb-io/browser/package.json'
 
+  // The desktop and mobile Navbar actions share the same selection.
+  let theme = $state(document.documentElement.dataset.colorScheme ?? 'dark')
+  let density = $state(document.documentElement.dataset.density ?? 'compact')
   const defaultDatabaseName = 'reddb-browser-sql-playground-v1'
   let databaseName = $state(defaultDatabaseName)
   let backupFiles = $state<FileList | null>(null)
@@ -292,7 +295,7 @@
       {/snippet}
       {#snippet actions()}
         <Badge>{browserVersion}</Badge>
-        <QuickPreferences portuguese/>
+        <QuickPreferences portuguese bind:theme bind:density/>
       {/snippet}
     </Navbar>
   {/snippet}

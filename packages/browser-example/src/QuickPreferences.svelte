@@ -1,18 +1,18 @@
 <script lang="ts">
-  import { untrack } from 'svelte'
   import { MediaQuery } from 'svelte/reactivity'
   import SlidersHorizontal from '@lucide/svelte/icons/sliders-horizontal'
   import { Icon, Popover, Stack, ToggleGroup } from '@reddb-io/design-system/base'
 
-  let { portuguese = false, target = document.documentElement, onchange }: {
+  let { portuguese = false, target = document.documentElement, theme = $bindable('light'),
+    density = $bindable('comfortable'), onchange }: {
     portuguese?: boolean
     target?: HTMLElement
+    theme?: string
+    density?: string
     onchange?: (scheme: string, density: string) => void
   } = $props()
   const label = $derived(portuguese ? 'Preferências rápidas' : 'Quick preferences')
   const prefersDark = new MediaQuery('(prefers-color-scheme: dark)')
-  let theme = $state(untrack(() => target.dataset.colorScheme ?? 'light'))
-  let density = $state(untrack(() => target.dataset.density ?? 'comfortable'))
   $effect(() => {
     const scheme = theme === 'system' ? (prefersDark.current ? 'dark' : 'light') : theme
     target.dataset.colorScheme = scheme
