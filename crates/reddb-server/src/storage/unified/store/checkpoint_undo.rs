@@ -366,6 +366,10 @@ mod tests {
             if exit_code == 193 {
                 let wal_path = reddb_file::layout::unified_wal_path(&path);
                 let baseline_wal = std::fs::read(&wal_path).expect("baseline WAL");
+                let end = WalReader::open(&wal_path)
+                    .unwrap()
+                    .append_offset_for_test()
+                    .unwrap() as usize;
                 let baseline_pages = std::fs::read(&path).expect("baseline pages");
                 let (image_offset, original_image) = WalReader::open(&wal_path)
                     .expect("WAL")
@@ -399,6 +403,7 @@ mod tests {
                     }
                     let mut invalid_wal = baseline_wal.clone();
                     if corruption == 5 {
+                        invalid_wal.truncate(end);
                         invalid_wal.extend(image.encode());
                     } else {
                         let offset = usize::try_from(image_offset).expect("fixture offset");
@@ -443,7 +448,7 @@ mod tests {
                     std::fs::create_dir_all(torn_wal_path.parent().expect("WAL parent"))
                         .expect("torn support directory");
                     std::fs::write(&torn_path, &baseline_pages).expect("copy pages");
-                    let mut torn = baseline_wal.clone();
+                    let mut torn = baseline_wal[..end].to_vec();
                     torn.extend_from_slice(tail);
                     std::fs::write(&torn_wal_path, &torn).expect("torn WAL");
                     let recovered = UnifiedStore::open_with_config(&torn_path, config())
@@ -515,9 +520,13 @@ mod tests {
                         assert!(
                             std::fs::read(&replay_wal_path)
                                 .expect("retained replay WAL")
-                                .starts_with(&replay_wal),
+                                .starts_with(&replay_wal[..end]),
                             "replay may append ownership evidence but must retain committed WAL"
                         );
+                        WalReader::open(&replay_wal_path)
+                            .unwrap()
+                            .append_offset_for_test()
+                            .expect("appended evidence and the remaining zero tail must be valid");
                     }
                     for _ in 0..2 {
                         let recovered = UnifiedStore::open_with_config(&replay_path, config())
