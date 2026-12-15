@@ -3658,6 +3658,18 @@ impl LiveClusterCoordinator {
         let range_lock = self.range_write_lock(&req.collection, req.range_id);
         let (wm_term, wm_lsn, records) = {
             let _lock = range_lock.lock();
+            // An archive may be served by a mirror. Hold off incoming snapshot
+            // chunks for the entire scan, just as for a peer backfill.
+            let mirror = self.range_mirror_state(&req.collection, req.range_id);
+            let state = mirror.state.lock();
+            if !matches!(state.snapshot, SnapshotInstall::Idle)
+                || self.range_install_incomplete(&req.collection, req.range_id)
+            {
+                return ClusterExportRangeArchiveReply {
+                    error: "snapshot incomplete for range archive".into(),
+                    ..Default::default()
+                };
+            }
             let (local_term, local_lsn) = self
                 .range_watermarks
                 .read()
@@ -4694,6 +4706,8 @@ impl LiveClusterCoordinator {
             (range, max_id)
         };
 
+        // Both children inherit their parent's local contents.
+        self.require_complete_range(collection, range.range_id())?;
         let wire_orig = WireRangeOwnership::from_range(&range);
         if wire_orig.slot_end.saturating_sub(wire_orig.slot_start) < 2 {
             return Err(RedDBError::InvalidOperation(format!(
@@ -5034,6 +5048,33 @@ impl LiveClusterCoordinator {
         self.block_on_cluster(self.rebalance_cluster_online(filter_collection))?
     }
 
+    fn require_complete_range(&self, collection: &str, range_id: RangeId) -> RedDBResult<()> {
+        if self.range_install_incomplete(collection, range_id.value()) {
+            return Err(RedDBError::Query(OWNER_UNAVAILABLE.into()));
+        }
+        Ok(())
+    }
+
+    // No placement or no usable routing key: falling back to the local
+    // runtime would expose even the ranges held here only as mirrors.
+    fn require_complete_local_collection(&self, collection: &str) -> RedDBResult<()> {
+        if self.collection_install_incomplete(collection) {
+            return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
+        }
+        Ok(())
+    }
+
+    // A reset may have started and finished inside the read. While other
+    // mirrors are installing, the routed range checks remain authoritative.
+    fn check_read_generation(&self, name: &str, before: Option<u64>) -> RedDBResult<()> {
+        if let (Some(a), Some(b)) = (before, self.collection_read_generation(name)) {
+            if a != b {
+                return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
+            }
+        }
+        Ok(())
+    }
+
     /// Main query entrypoint intercepted by `QueryRequestExecutor` whenever
     /// this runtime is part of a sharded cluster.
     ///
@@ -5093,7 +5134,14 @@ impl LiveClusterCoordinator {
         }
 
         match classified {
-            ClusterStatement::LocalOnly => Ok(None),
+            ClusterStatement::LocalOnly => {
+                if let Some(expr) = parsed_expr.as_ref() {
+                    for name in crate::runtime::impl_core::collect_table_refs(expr) {
+                        self.require_complete_local_collection(&name)?;
+                    }
+                }
+                Ok(None)
+            }
             ClusterStatement::TxnEnd => {
                 self.txn_targets.lock().remove(&connection_id);
                 Ok(None)
@@ -5141,6 +5189,7 @@ impl LiveClusterCoordinator {
                     .map_err(|e| RedDBError::InvalidOperation(e.to_string()))?;
                 // Auto-place collection on first access if created out-of-band.
                 if self.catalog.read().ranges_for(&coll_id).next().is_none() {
+                    self.require_complete_local_collection(&collection)?;
                     if runtime.db().store().get_collection(&collection).is_some() && !local_only {
                         let col = self.shard_column_for(&collection);
                         self.block_on_cluster(self.ensure_collection_placed(&collection, &col))??;
@@ -5263,7 +5312,10 @@ impl LiveClusterCoordinator {
                         RouteDecision::Unroutable { .. } if attempt > 1 => {
                             Err(RedDBError::Query(OWNER_UNAVAILABLE.into()))
                         }
-                        RouteDecision::Unroutable { .. } => Ok(None),
+                        RouteDecision::Unroutable { .. } => {
+                            self.require_complete_local_collection(&collection)?;
+                            Ok(None)
+                        }
                     };
 
                     match step {
@@ -5288,6 +5340,7 @@ impl LiveClusterCoordinator {
                 let coll_id = CollectionId::new(&collection)
                     .map_err(|e| RedDBError::InvalidOperation(e.to_string()))?;
                 if self.catalog.read().ranges_for(&coll_id).next().is_none() {
+                    self.require_complete_local_collection(&collection)?;
                     if runtime.db().store().get_collection(&collection).is_some() && !local_only {
                         let col = self.shard_column_for(&collection);
                         self.block_on_cluster(self.ensure_collection_placed(&collection, &col))??;
@@ -5380,7 +5433,10 @@ impl LiveClusterCoordinator {
                         RouteDecision::Redirect { hint, reason } => Err(RedDBError::MovedRedirect(
                             self.build_moved_redirect(&hint, &shard_keys[0], reason),
                         )),
-                        _ => Ok(None),
+                        _ => {
+                            self.require_complete_local_collection(&collection)?;
+                            Ok(None)
+                        }
                     };
                 }
 
@@ -5497,6 +5553,7 @@ impl LiveClusterCoordinator {
                 let coll_id = CollectionId::new(&collection)
                     .map_err(|e| RedDBError::InvalidOperation(e.to_string()))?;
                 if self.catalog.read().ranges_for(&coll_id).next().is_none() {
+                    self.require_complete_local_collection(&collection)?;
                     return Ok(None);
                 }
                 let res = self.execute_scatter_read(
@@ -5529,11 +5586,30 @@ impl LiveClusterCoordinator {
     ) -> RedDBResult<RuntimeQueryResult> {
         let runtime = self.runtime_ref()?;
         if !is_write {
+            let generation = self.collection_read_generation(coll_id.as_str());
+            let check_owner = || {
+                let catalog = self.catalog.read();
+                if !catalog
+                    .route_shard_key(coll_id, shard_key)
+                    .is_some_and(|r| {
+                        r.range_id() == range_id
+                            && r.epoch() == epoch
+                            && r.owner() == &self.local_identity
+                    })
+                {
+                    return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
+                }
+                self.require_complete_range(coll_id.as_str(), range_id)
+            };
+            check_owner()?;
             let _guard = LocalExecGuard::enter();
-            return match parsed_expr {
+            let result = match parsed_expr {
                 Some(expr) => runtime.execute_prepared_query(sql, expr),
                 None => runtime.execute_query_with_params(sql, params),
-            };
+            }?;
+            check_owner()?;
+            self.check_read_generation(coll_id.as_str(), generation)?;
+            return Ok(result);
         }
 
         self.execute_local_range_write(
@@ -5575,6 +5651,7 @@ impl LiveClusterCoordinator {
         let _write = self.track_write();
         let range_lock = self.range_write_lock(coll_id.as_str(), range_id.value());
         let mut write_state = range_lock.lock();
+        self.require_complete_range(coll_id.as_str(), range_id)?;
         let effective_policy = requested_commit_policy.unwrap_or(self.config.default_commit_policy);
         // Fencing below routing (ADR 0037 / issue #990 / #997):
         // 1. Verify catalog owner + epoch via `admit_public_write`.
@@ -5924,9 +6001,22 @@ impl LiveClusterCoordinator {
             None
         };
 
+        let check_owned_ranges = || -> RedDBResult<()> {
+            if self.collection_install_incomplete(coll_name)
+                && self.catalog.read().ranges_for(coll_id).any(|range| {
+                    range.owner() == &self.local_identity
+                        && self.range_install_incomplete(coll_name, range.range_id().value())
+                })
+            {
+                return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
+            }
+            Ok(())
+        };
         let execute_local_leg = || -> RedDBResult<RuntimeQueryResult> {
+            let generation = self.collection_read_generation(coll_name);
+            check_owned_ranges()?;
             let _guard = LocalExecGuard::enter();
-            if is_count_star {
+            let result = if is_count_star {
                 let count = if has_filter {
                     self.count_local_owned_filtered_rows(
                         runtime,
@@ -5939,7 +6029,7 @@ impl LiveClusterCoordinator {
                 } else {
                     self.count_local_owned_rows(runtime, coll_id, &shard_col, time_bucket_ns)?
                 };
-                Ok(build_count_star_result(sql, count))
+                build_count_star_result(sql, count)
             } else if let Some(ref spec) = agg_spec {
                 let tq = parsed_tq.as_ref().expect("agg_spec derived from parsed_tq");
                 let partials = self.compute_local_partial_agg(
@@ -5951,23 +6041,49 @@ impl LiveClusterCoordinator {
                     tq,
                     spec,
                 )?;
-                Ok(encode_partial_agg_result(sql, spec, &partials))
-            } else if let Some(mut tq) = parsed_tq.clone() {
-                if tq.limit.is_some() || tq.offset.is_some() {
+                encode_partial_agg_result(sql, spec, &partials)
+            } else {
+                let raw = if let Some(mut tq) = parsed_tq
+                    .clone()
+                    .filter(|q| q.limit.is_some() || q.offset.is_some())
+                {
                     // Strip local LIMIT/OFFSET before filtering out RF=3 hot-mirror
                     // rows so surviving owned rows are never prematurely truncated.
                     tq.limit = None;
                     tq.offset = None;
-                    let raw = runtime.execute_prepared_query(sql, QueryExpr::Table(tq))?;
-                    Ok(self.filter_result_to_owned_ranges(raw, coll_id, &shard_col, time_bucket_ns))
+                    runtime.execute_prepared_query(sql, QueryExpr::Table(tq))?
                 } else {
-                    let raw = runtime.execute_query_with_params(sql, params)?;
-                    Ok(self.filter_result_to_owned_ranges(raw, coll_id, &shard_col, time_bucket_ns))
+                    runtime.execute_query_with_params(sql, params)?
+                };
+                // A projection can omit (or alias another column as) the shard
+                // key. During a reset we must prove every row belongs to us.
+                if generation.is_none() || generation != self.collection_read_generation(coll_name)
+                {
+                    let projects_key = parsed_tq.as_ref().is_some_and(|tq| {
+                        tq.select_items.iter().any(|item| match item {
+                            SelectItem::Wildcard => true,
+                            SelectItem::Expr {
+                                expr: Expr::Column { field, .. },
+                                alias: None,
+                            } => field_ref_matches(field, &shard_col),
+                            _ => false,
+                        })
+                    });
+                    if !projects_key
+                        || raw
+                            .result
+                            .records
+                            .iter()
+                            .any(|r| r.get(&shard_col).is_none())
+                    {
+                        return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
+                    }
                 }
-            } else {
-                let raw = runtime.execute_query_with_params(sql, params)?;
-                Ok(self.filter_result_to_owned_ranges(raw, coll_id, &shard_col, time_bucket_ns))
-            }
+                self.filter_result_to_owned_ranges(raw, coll_id, &shard_col, time_bucket_ns)
+            };
+            check_owned_ranges()?;
+            self.check_read_generation(coll_name, generation)?;
+            Ok(result)
         };
 
         if local_only {
@@ -6112,16 +6228,24 @@ impl LiveClusterCoordinator {
                         Ok(None)
                     });
                 }
-                let local_res = execute_local_leg()?;
+                // A mirror-only ingress contributes no rows. Avoid touching
+                // storage under repair, but keep scoped authorization checks.
+                let local_res = if local_expected.is_empty()
+                    && crate::runtime::execution_context::current_auth_identity().is_none()
+                    && crate::runtime::execution_context::current_tenant().is_none()
+                    && self.can_use_direct_storage_scan(runtime, coll_id, parsed_tq.as_ref())
+                {
+                    None
+                } else {
+                    Some(execute_local_leg()?)
+                };
                 let mut replies = Vec::new();
                 while let Some(joined) = set.join_next().await {
                     if let Some(reply) = joined.map_err(|e| RedDBError::Internal(e.to_string()))?? {
                         replies.push(reply);
                     }
                 }
-                Ok::<(RuntimeQueryResult, Vec<ClusterForwardReply>), RedDBError>((
-                    local_res, replies,
-                ))
+                Ok::<_, RedDBError>((local_res, replies))
             })??;
 
             // Verify our local catalog did not shift mid-local-scan.
@@ -6157,8 +6281,18 @@ impl LiveClusterCoordinator {
             }
         }
         // Exhausting retries cannot make a missing or overlapping range safe.
-        let (local_result, remote_replies) =
+        let (local_result, mut remote_replies) =
             completed.ok_or_else(|| RedDBError::Query(SCATTER_UNAVAILABLE.into()))?;
+        // With no local leg, use a covered owner's real schema and metadata.
+        let local_result = match local_result {
+            Some(result) => result,
+            None => decode_forward_reply_to_runtime_result(
+                sql,
+                remote_replies
+                    .pop()
+                    .ok_or_else(|| RedDBError::Query(SCATTER_UNAVAILABLE.into()))?,
+            )?,
+        };
 
         if is_count_star {
             let mut total = extract_count_star(&local_result).unwrap_or(0);
@@ -7005,6 +7139,7 @@ impl LiveClusterCoordinator {
             .map_err(|e| RedDBError::InvalidOperation(e.to_string()))?;
 
         if self.catalog.read().ranges_for(&coll_id).next().is_none() {
+            self.require_complete_local_collection(&collection)?;
             if runtime.db().store().get_collection(&collection).is_some() {
                 let col = self.shard_column_for(&collection);
                 self.block_on_cluster(self.ensure_collection_placed(&collection, &col))??;
@@ -7232,6 +7367,7 @@ impl LiveClusterCoordinator {
             for (((range_id, epoch), (sample_key, batch_rows)), state) in
                 local_groups.into_iter().zip(&mut guards)
             {
+                self.require_complete_range(&coll_name, range_id)?;
                 let range = catalog
                     .admit_public_write(&self.local_identity, coll_id, &sample_key, epoch)
                     .map_err(|reject| match reject {
@@ -9491,7 +9627,15 @@ fn serde_json_to_value(val: serde_json::Value) -> Value {
 // signal used by the HTTP handler without changing the wire format.
 fn forward_error(err: &RedDBError) -> String {
     match err {
-        RedDBError::Query(msg) if msg == MIRROR_QUORUM_UNAVAILABLE || msg == FORWARD_UNCERTAIN => {
+        RedDBError::Query(msg)
+            if matches!(
+                msg.as_str(),
+                MIRROR_QUORUM_UNAVAILABLE
+                    | FORWARD_UNCERTAIN
+                    | OWNER_UNAVAILABLE
+                    | SCATTER_UNAVAILABLE
+            ) =>
+        {
             msg.clone()
         }
         RedDBError::CommitUncertain { .. } => FORWARD_UNCERTAIN.into(),
@@ -11654,6 +11798,98 @@ mod tests {
             .await
             .expect_err("incomplete source");
         assert!(error.to_string().contains("snapshot incomplete"));
+    }
+
+    #[test]
+    fn partial_snapshot_fences_only_the_affected_owner_range() {
+        let peer = mirror_replica();
+        let snapshot = ClusterRangeBatchRequest {
+            is_range_snapshot: true,
+            reset_range_before_apply: true,
+            snapshot_watermark_lsn: 2,
+            ..mirror_batch(&[mirror_row(1, 1)], 1)
+        };
+        assert!(peer.handle_replicate_range_batch(snapshot).accepted);
+
+        // Simulate a placement that reached this peer before it finished installing range 0.
+        let coll = CollectionId::new("kv").unwrap();
+        let promote = |id| {
+            let range = peer
+                .catalog_snapshot()
+                .range(&coll, RangeId::new(id))
+                .unwrap()
+                .transfer_to(
+                    peer.local_identity.clone(),
+                    [
+                        node_identity_for_id("node-2"),
+                        node_identity_for_id("node-3"),
+                    ],
+                );
+            peer.apply_range_updates_batch(vec![WireRangeOwnership::from_range(&range)]);
+            range.epoch()
+        };
+        let local = |sql: &str| {
+            peer.handle_forward_query(ClusterForwardRequest {
+                sql: sql.into(),
+                collection: "kv".into(),
+                local_only: true,
+                hop: 1,
+                ..Default::default()
+            })
+        };
+        promote(1);
+        let healthy = local(r#"SELECT id FROM "kv" WHERE id = 2"#);
+        assert!(healthy.ok, "{}", healthy.error);
+        let ambiguous = local(r#"SELECT id AS other_id FROM "kv""#);
+        assert!(!ambiguous.ok && ambiguous.rows_json.is_empty());
+        let scan = local(r#"SELECT id FROM "kv""#);
+        assert!(scan.ok, "{}", scan.error);
+        assert_eq!(scan.served_ranges, [1]);
+        assert!(decode_forward_reply_to_runtime_result("", scan)
+            .unwrap()
+            .result
+            .records
+            .is_empty());
+
+        let epoch = promote(0);
+        for sql in [
+            r#"SELECT id FROM "kv" WHERE id = 1"#,
+            r#"SELECT id FROM "kv""#,
+            r#"SELECT COUNT(*) FROM "kv""#,
+            r#"SELECT SUM(id) FROM "kv""#,
+        ] {
+            let reply = local(sql);
+            assert!(!reply.ok && reply.rows_json.is_empty(), "{sql}: {reply:?}");
+            assert!(reply.served_ranges.is_empty());
+        }
+        assert!(local(r#"SELECT id FROM "kv" WHERE id = 2"#).ok);
+        let result = peer.execute_local_range_write::<(), std::iter::Empty<_>>(
+            &coll,
+            b"1",
+            RangeId::new(0),
+            epoch,
+            None,
+            || panic!("partial owner mutated storage"),
+        );
+        assert!(matches!(result, Err(RedDBError::Query(msg)) if msg == OWNER_UNAVAILABLE));
+    }
+
+    #[test]
+    fn incomplete_mirror_cannot_export_a_range_archive() {
+        let peer = mirror_replica();
+        let snapshot = ClusterRangeBatchRequest {
+            is_range_snapshot: true,
+            reset_range_before_apply: true,
+            snapshot_watermark_lsn: 2,
+            ..mirror_batch(&[mirror_row(1, 1)], 1)
+        };
+        assert!(peer.handle_replicate_range_batch(snapshot).accepted);
+        let archive = peer.handle_export_range_archive(ClusterExportRangeArchiveRequest {
+            collection: "kv".into(),
+            range_id: 0,
+            ..Default::default()
+        });
+        assert!(!archive.ok && archive.compressed_payload.is_empty());
     }
 
     #[test]
