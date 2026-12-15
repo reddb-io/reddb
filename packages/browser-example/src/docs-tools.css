@@ -57,6 +57,11 @@
 .tools-row label, .db-tools label { display: inline-flex; align-items: center; flex-wrap: wrap; gap: var(--gap); }
 .tools-row input, .tools-row select, .db-tools select { min-height: var(--reddb-spatial-target-min); padding-inline: .35rem; border: 1px solid var(--edge); background: var(--reddb-color-elevation-base-surface); border-radius: .2rem; max-width: 100%; }
 .tools-row input { width: 8rem; }
+.cloud-ask { overflow: auto; flex-shrink: 0; max-height: 65%; overflow-wrap: anywhere; }
+.cloud-ask .tools-row input { flex: 1 1 12rem; }
+.cloud-ask p, .cloud-ask details { margin-top: var(--gap); }
+.cloud-ask summary { cursor: pointer; }
+.cloud-ask pre { white-space: pre-wrap; }
 .panel-space :is(select, .tools-row input) { color: var(--reddb-color-foreground); background: var(--reddb-color-elevation-sunken-surface); }
 .panel-space .tool-error { color: var(--reddb-color-feedback-danger-foreground); }
 .tools-form { padding: var(--gap) var(--inset); }

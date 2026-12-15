@@ -153,13 +153,16 @@ export function openEmbedded(options?: {
   /** Statements to execute only on creation, before returning the new database. */
   initialSql?: readonly string[]
   memoryBudgetBytes?: number
-  /** Permit the dedicated worker to contact configured AI providers. Defaults to false. */
-  allowProviderRequests?: boolean
+  /** False by default. A scoped session permits only query('ASK $1', [question])
+   * against one OpenAI-compatible model. expiresAt is Unix time in milliseconds. */
+  allowProviderRequests?: boolean | { ask: { baseUrl: string; model: string; token: string; expiresAt: number } }
 }): Promise<{
   invoke(method: string, params?: Record<string, unknown>): Promise<unknown>
   readonly cache: import('./wasm/embedded-driver.js').RedDB['cache']
   /** Copy the recoverable .rdb including its committed WAL. Requires a named database. */
   exportBackup(): Promise<Uint8Array>
+  /** Drop the scoped ASK token without closing the database or its transaction. */
+  clearAskSession(): Promise<void>
   query(sql: string, params?: readonly unknown[]): Promise<{
     columns: string[]; rows: unknown[][]; statement: string; affected: number | { $uint: string }
   }>

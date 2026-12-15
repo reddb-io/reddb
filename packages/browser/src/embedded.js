@@ -59,16 +59,23 @@ function descriptorLocks(host) {
 
 // Rust owns request shaping, status handling, backoff and decoding. Worker XHR
 // lets the synchronous embedded ABI use browser HTTP without blocking the page.
-function providerImports(memory, enabled) {
+function providerImports(memory, enabled, ask) {
   const decoder = new TextDecoder()
   let response, sleeper
   return {
     ai_http_send(ptr, len, timeout, size) {
-      if (!enabled) return -1
+      if (!enabled && !ask?.active) return -1
       response = undefined
       const [method, url, headers, body] = JSON.parse(decoder.decode(new Uint8Array(memory(), ptr, len)))
       const request = new XMLHttpRequest()
       try {
+        if (ask) {
+          if (!ask.token || Date.now() >= ask.expiresAt || method !== 'POST' ||
+              url !== ask.baseUrl + '/chat/completions' || JSON.parse(body).model !== ask.model) return -1
+          const auth = headers.find(([name]) => name.toLowerCase() === 'authorization')
+          if (auth?.[1] !== 'Bearer session') return -1
+          auth[1] = 'Bearer ' + ask.token
+        }
         request.open(method, url, false)
         request.responseType = 'arraybuffer'
         request.timeout = timeout >>> 0
@@ -98,7 +105,25 @@ function providerImports(memory, enabled) {
 export async function openEmbeddedRuntime(source, access, created = false, temp = false, memoryBudgetBytes, allowProviderRequests = false, journal) {
   const root = preopen(access, created, journal)
   const env = ['TMPDIR=/tmp']
-  if (allowProviderRequests === true) env.push('REDDB_BROWSER_PROVIDER_REQUESTS=1')
+  // A scoped credential belongs to this worker only. Keep it out of SQL, WASI,
+  // the database and backups, even if the file changes its provider settings.
+  let ask
+  if (allowProviderRequests?.ask) {
+    const { baseUrl, model, token, expiresAt } = allowProviderRequests.ask
+    const url = new URL(baseUrl)
+    if ((url.protocol !== 'https:' && !(url.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(url.hostname))) ||
+        url.username || url.password || /[?#\s]/.test(baseUrl) || baseUrl.endsWith('/') ||
+        typeof model !== 'string' || !model || /[\0\r\n]/.test(model) ||
+        typeof token !== 'string' || !/^\S+$/.test(token) || !Number.isSafeInteger(expiresAt) || expiresAt <= Date.now()) {
+      throw new Error('Invalid ASK session')
+    }
+    // postMessage already cloned these options. Clear that same copy on disconnect.
+    ask = allowProviderRequests.ask
+    ask.active = false
+    env.push('REDDB_AI_PROVIDER=openai-compat', 'REDDB_AI_MODEL=' + model,
+      'REDDB_OPENAI_COMPAT_API_BASE=' + baseUrl, 'REDDB_OPENAI_COMPAT_API_KEY=session')
+  }
+  if (ask || allowProviderRequests === true) env.push('REDDB_BROWSER_PROVIDER_REQUESTS=1')
   if (memoryBudgetBytes !== undefined) env.push('REDDB_MEMORY_BUDGET=' + memoryBudgetBytes)
   const host = new WASI(['reddb'], env, [
     new OpenFile(new File([])), ConsoleStdout.lineBuffered(console.info),
@@ -109,7 +134,7 @@ export async function openEmbeddedRuntime(source, access, created = false, temp 
   const imports = {
     reddb_host: {
       file_lock: locks.lock,
-      ...providerImports(() => instance.exports.memory.buffer, allowProviderRequests === true),
+      ...providerImports(() => instance.exports.memory.buffer, allowProviderRequests === true, ask),
     },
     wasi_snapshot_preview1: {
       ...host.wasiImport,
@@ -162,9 +187,13 @@ export async function openEmbeddedRuntime(source, access, created = false, temp 
   const handle = word(0)
   let closed = false
   return {
+    clearAskSession() {
+      if (ask) ask.token = ''
+    },
     invoke(method, params = {}) {
       if (closed) throw new Error('RedDB embedded session is closed')
       const ptr = allocate(JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }))
+      if (ask) ask.active = method === 'query' && params.sql === 'ASK $1'
       let status
       // A trap or a thrown host I/O error interrupts the Rust call. Retire
       // this instance before any cleanup can checkpoint a partial mutation.
@@ -172,7 +201,7 @@ export async function openEmbeddedRuntime(source, access, created = false, temp 
       catch (cause) {
         closed = true
         throw Object.assign(new Error(cause.message || String(cause)), { code: 'EMBEDDED_FAILED' })
-      }
+      } finally { if (ask) ask.active = false }
       try {
         check(status)
         const response = JSON.parse(take(word(4)))

@@ -6,6 +6,7 @@ import { svelte } from '@sveltejs/vite-plugin-svelte'
 import tailwindcss from '@tailwindcss/vite'
 
 export default defineConfig({
+  define: { __DOCS_CLOUD__: process.env.REDDB_DOCS_CLOUD === '1' },
   plugins: [{ name: 'flight-sample', async config() {
     const sizes = await prepareFlightSample(fileURLToPath(new URL('.', import.meta.url)))
     return { define: { __FLIGHT_SAMPLE_SIZE__: JSON.stringify(sizes) } }
