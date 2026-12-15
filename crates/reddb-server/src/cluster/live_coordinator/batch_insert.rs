@@ -20,6 +20,18 @@ async fn await_inventory(checks: impl Future<Output = bool>, stale: impl Fn() ->
     }
 }
 
+// The owner waits for a mirror *after* its local commit. Keep the original
+// reply alive for that nested wait on a managed, keyed DO NOTHING batch.
+// This budget never admits another attempt or extends the inventory probe.
+fn insert_reply_budget(deadline: Option<Instant>, keyed: bool, now: Instant) -> Option<Duration> {
+    let rpc = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
+    let Some(end) = deadline else {
+        return Some(rpc);
+    };
+    let remaining = end.checked_duration_since(now).filter(|d| !d.is_zero())?;
+    Some(if keyed { remaining + rpc } else { remaining })
+}
+
 // An earlier attempt may have committed locally but failed its mirror wait.
 // DO NOTHING emits no CDC for a conflict. Remember exactly which rows the
 // mutation engine skipped, then require a new mirror ACK for their row images.
@@ -304,10 +316,14 @@ impl LiveClusterCoordinator {
                     groups = self.group_insert(coll, keys, pending)?;
                     continue;
                 }
+                if Instant::now() >= end {
+                    continue;
+                }
             }
             let mut retry = Vec::new();
             self.block_on_cluster(async {
                 let mut set = JoinSet::new();
+                let keyed = conflict.is_some();
                 for ((owner, range_id, epoch), indices) in groups {
                     let mut sql = build_sub_insert_sql(coll.as_str(), columns, rows, &indices);
                     if let Some(key) = conflict {
@@ -352,6 +368,7 @@ impl LiveClusterCoordinator {
                                         ..Default::default()
                                     },
                                     deadline,
+                                    keyed,
                                 )
                                 .await;
                             (indices, result)
@@ -391,6 +408,7 @@ impl LiveClusterCoordinator {
         owner: &NodeIdentity,
         request: ClusterForwardRequest,
         deadline: Option<Instant>,
+        keyed: bool,
     ) -> RedDBResult<u64> {
         let id = node_id_from_identity(owner);
         let peer = self
@@ -401,14 +419,26 @@ impl LiveClusterCoordinator {
         });
         let reply = self
             .supervisor
-            .send_forward_query_rpc(&peer.grpc_addr, request, timeout)
+            .forward_query_with_budget(&peer.grpc_addr, request, timeout, || {
+                insert_reply_budget(deadline, keyed, Instant::now())
+            })
             .await
+            // Other fragments may have committed even on a connect error.
             .map_err(|_| RedDBError::Query(FORWARD_UNCERTAIN.into()))?;
         if !reply.ok {
             if !reply.moved_json.is_empty() {
                 return Err(RedDBError::Query(FORWARD_UNCERTAIN.into()));
             }
             return Err(RedDBError::Query(reply.error));
+        }
+        if let Some(overdue) = deadline.and_then(|end| Instant::now().checked_duration_since(end)) {
+            tracing::info!(
+                target: "reddb::cluster",
+                owner = %id,
+                after_admission_ms = overdue.as_millis() as u64,
+                affected = reply.affected,
+                "received original insert acknowledgement after admission closed"
+            );
         }
         Ok(reply.affected)
     }
@@ -434,6 +464,22 @@ fn retryable(err: &RedDBError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyed_batch_reserves_a_mirror_wait_without_reopening_admission() {
+        let end = Instant::now();
+        let before = end - Duration::from_millis(1);
+        let rpc = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
+        let budget = insert_reply_budget(Some(end), true, before).unwrap();
+        assert_eq!(budget, rpc + Duration::from_millis(1));
+        assert_eq!(
+            insert_reply_budget(Some(end), false, before),
+            Some(Duration::from_millis(1))
+        );
+        assert_eq!(insert_reply_budget(None, true, before), Some(rpc));
+        assert!(insert_reply_budget(Some(end), true, end).is_none());
+        assert!(insert_reply_budget(Some(end), true, end + rpc).is_none());
+    }
 
     #[tokio::test]
     async fn obsolete_owner_probe_cannot_admit_a_batch_or_consume_the_write_budget() {

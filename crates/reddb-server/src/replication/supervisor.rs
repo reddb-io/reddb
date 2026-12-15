@@ -2552,10 +2552,24 @@ impl SupervisorNode {
         req: ClusterForwardRequest,
         timeout: Duration,
     ) -> Result<ClusterForwardReply, ForwardQueryError> {
+        self.forward_query_with_budget(addr, req, timeout, || Some(timeout))
+            .await
+    }
+
+    pub(crate) async fn forward_query_with_budget(
+        &self,
+        addr: &str,
+        req: ClusterForwardRequest,
+        connect_timeout: Duration,
+        reply_budget: impl FnOnce() -> Option<Duration>,
+    ) -> Result<ClusterForwardReply, ForwardQueryError> {
         let channel = self
-            .peer_channel(addr, timeout)
+            .peer_channel(addr, connect_timeout)
             .await
             .map_err(ForwardQueryError::Connect)?;
+        let timeout = reply_budget().ok_or_else(|| {
+            ForwardQueryError::Connect("forward admission expired before dispatch".into())
+        })?;
         let mut client = RedDbSupervisorClient::new(channel);
         match tokio::time::timeout(timeout, client.forward_query(self.decorate_outbound(req))).await
         {
