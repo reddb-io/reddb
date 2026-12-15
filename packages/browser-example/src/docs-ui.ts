@@ -103,6 +103,12 @@ if (location.hostname === 'docs.reddb.io' && navigator.onLine) {
   settings.addEventListener('click', () => window.dispatchEvent(new Event('rdb:consent-open')))
 }
 
+const tour = document.querySelector<HTMLElement>('[data-model-tour]')
+if (tour) {
+  const target = surface(tour, 'comfortable')
+  void import('./CollectionTour.svelte').then(({ default: CollectionTour }) => mount(CollectionTour, { target }))
+}
+
 const restLab = document.querySelector<HTMLElement>('[data-rest-lab]')
 if (restLab) {
   listenRest()
