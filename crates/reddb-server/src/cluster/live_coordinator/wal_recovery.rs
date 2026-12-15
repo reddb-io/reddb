@@ -530,8 +530,15 @@ mod tests {
             dir.path().join("standby.rdb"),
         ))
         .unwrap();
-        let (mut peer, lower, _) =
-            mirrored_ranges_with_inventory(rt.clone(), Some("inventory".into()));
+        let inventory = Some("inventory".to_owned());
+        let extra = ClusterPeerInfo::data("node-4", "127.0.0.1:5004", "127.0.0.1:8004", "");
+        let other = RedDBRuntime::with_options(crate::RedDBOptions::persistent(
+            dir.path().join("standby-extra.rdb"),
+        ))
+        .unwrap();
+        let (standby, _, _) =
+            mirrored_ranges_with_inventory(other.clone(), inventory.clone(), Some(extra));
+        let (peer, lower, _) = mirrored_ranges_with_inventory(rt.clone(), inventory, None);
         let vacancy = lower.update_replicas(vec![node_identity_for_id("node-3")]);
         let wire = WireRangeOwnership::from_range(&vacancy);
         peer.apply_catalog_event(ClusterCatalogEvent::UpdateRange {
@@ -546,19 +553,13 @@ mod tests {
         assert!(peer.handle_recover_range_wal(req).digest.is_empty());
         assert!(!peer.range_mirrors.lock().contains_key(&("kv".into(), 0)));
 
-        Arc::get_mut(&mut peer)
-            .unwrap()
-            .config
-            .peers
-            .push(ClusterPeerInfo::data(
-                "node-4",
-                "127.0.0.1:5004",
-                "127.0.0.1:8004",
-                "",
-            ));
-        assert!(!peer.retain_displaced_base(&wire));
-        assert!(!peer.range_install_incomplete("kv", 0));
-        Arc::get_mut(&mut peer).unwrap().config.peers.pop();
+        standby.apply_catalog_event(ClusterCatalogEvent::UpdateRange {
+            range: wire.clone(),
+        });
+        assert!(standby.runtime.set(other).is_ok());
+        assert_eq!(standby.peers.read().len(), 3);
+        assert!(!standby.retain_displaced_base(&wire));
+        assert!(!standby.range_install_incomplete("kv", 0));
         assert!(peer.retain_displaced_base(&wire));
         assert!(peer.range_install_incomplete("kv", 0));
         assert_eq!(
@@ -711,8 +712,11 @@ mod tests {
                 rt.checkpoint().unwrap();
             }
             let rt = open();
-            let (peer, mut lower, _) =
-                mirrored_ranges_with_inventory(rt.clone(), displaced.then(|| "inventory".into()));
+            let (peer, mut lower, _) = mirrored_ranges_with_inventory(
+                rt.clone(),
+                displaced.then(|| "inventory".into()),
+                None,
+            );
             if displaced {
                 assert!(peer.runtime.set(rt.clone()).is_ok());
                 let third = node_identity_for_id("node-3");

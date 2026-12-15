@@ -11517,14 +11517,15 @@ mod tests {
     pub(super) fn two_mirrored_ranges(
         runtime: RedDBRuntime,
     ) -> (Arc<LiveClusterCoordinator>, RangeOwnership, RangeOwnership) {
-        mirrored_ranges_with_inventory(runtime, None)
+        mirrored_ranges_with_inventory(runtime, None, None)
     }
 
     pub(super) fn mirrored_ranges_with_inventory(
         runtime: RedDBRuntime,
         inventory: Option<String>,
+        standby: Option<ClusterPeerInfo>,
     ) -> (Arc<LiveClusterCoordinator>, RangeOwnership, RangeOwnership) {
-        let peers = vec![
+        let mut peers = vec![
             ClusterPeerInfo::data("node-1", "127.0.0.1:5001", "127.0.0.1:8001", ""),
             ClusterPeerInfo::data("node-2", "127.0.0.1:5002", "127.0.0.1:8002", ""),
             ClusterPeerInfo::data("node-3", "127.0.0.1:5003", "127.0.0.1:8003", ""),
@@ -11540,6 +11541,7 @@ mod tests {
             ),
             inventory,
         );
+        peers.extend(standby);
         let cfg = ClusterConfig::new(
             "test-cluster",
             "node-1",
