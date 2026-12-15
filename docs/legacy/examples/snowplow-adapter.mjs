@@ -5,6 +5,8 @@
 // (the batch insert endpoint). Referenced from
 // docs/migrating-from-snowplow.md.
 
+import { pathToFileURL } from 'node:url';
+
 const REDDB_URL = process.env.REDDB_URL ?? 'http://127.0.0.1:5000';
 const FLUSH_EVERY = Number(process.env.FLUSH_EVERY ?? 100);
 const FLUSH_INTERVAL_MS = Number(process.env.FLUSH_INTERVAL_MS ?? 5_000);
@@ -48,7 +50,7 @@ export function createAdapter({ url = REDDB_URL, flushEvery = FLUSH_EVERY } = {}
   };
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const sample = {
     payload_data: [
       { eid: '11111111-1111-1111-1111-111111111111', stm: '1700000000000', e: 'ue',

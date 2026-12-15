@@ -20,7 +20,9 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
-use reddb_server::runtime::ai::cdc_enrichment::{CdcEnrichmentConsumer, EnrichmentKind};
+use reddb_server::runtime::ai::cdc_enrichment::{
+    CdcEnrichmentConsumer, EnrichmentConfig, EnrichmentKind,
+};
 use reddb_server::runtime::ai::moderation::{
     install_local_moderation_backend, LocalModerationBackend, ModerationOutcome, ModerationRequest,
 };
@@ -154,10 +156,17 @@ fn provider_down_quarantine_then_clear_on_remoderation() {
 
     // Provider recovers; CDC re-moderation runs and clears the quarantine.
     PROVIDER_DOWN.store(false, Ordering::SeqCst);
-    let mut consumer = CdcEnrichmentConsumer::with_defaults();
+    let mut consumer = CdcEnrichmentConsumer::new(EnrichmentConfig {
+        max_attempts: 1,
+        ..EnrichmentConfig::default()
+    });
     let stats = consumer.tick(&rt, 1_000).expect("tick");
     assert!(stats.ingested >= 1, "the quarantined row must be ingested");
-    assert!(stats.attached >= 1, "re-moderation must complete");
+    assert!(
+        stats.attached >= 1,
+        "re-moderation must complete: {:?}",
+        consumer.dead_letters()
+    );
     assert_eq!(consumer.pending_len(), 0);
 
     // Re-moderated clean → now visible.
@@ -197,10 +206,17 @@ fn quarantine_then_remoderation_reject_tombstones() {
     // Provider recovers; re-moderation now sees the toxic content and
     // rejects → the row is tombstoned (hidden, retained).
     PROVIDER_DOWN.store(false, Ordering::SeqCst);
-    let mut consumer = CdcEnrichmentConsumer::with_defaults();
+    let mut consumer = CdcEnrichmentConsumer::new(EnrichmentConfig {
+        max_attempts: 1,
+        ..EnrichmentConfig::default()
+    });
     let stats = consumer.tick(&rt, 1_000).expect("tick");
     assert!(stats.ingested >= 1);
-    assert!(stats.attached >= 1, "re-moderation must complete");
+    assert!(
+        stats.attached >= 1,
+        "re-moderation must complete: {:?}",
+        consumer.dead_letters()
+    );
 
     // Rejected-tombstone row stays hidden from normal reads.
     assert_eq!(
@@ -228,9 +244,16 @@ fn quarantine_reject_hard_delete_removes_row() {
     .expect("quarantined insert commits");
 
     PROVIDER_DOWN.store(false, Ordering::SeqCst);
-    let mut consumer = CdcEnrichmentConsumer::with_defaults();
+    let mut consumer = CdcEnrichmentConsumer::new(EnrichmentConfig {
+        max_attempts: 1,
+        ..EnrichmentConfig::default()
+    });
     let stats = consumer.tick(&rt, 1_000).expect("tick");
-    assert!(stats.attached >= 1, "re-moderation must complete");
+    assert!(
+        stats.attached >= 1,
+        "re-moderation must complete: {:?}",
+        consumer.dead_letters()
+    );
 
     // Hard-deleted → hidden, and a second tick finds nothing to do.
     assert_eq!(row_count(&rt, "SELECT * FROM ephemeral"), 0);
