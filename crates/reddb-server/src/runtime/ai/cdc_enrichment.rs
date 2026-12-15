@@ -24,7 +24,7 @@
 //! and a production scheduler can drive it from a background thread without
 //! changing the semantics.
 
-use crate::application::entity::{CreateVectorInput, DeleteEntityInput, PatchEntityInput};
+use crate::application::entity::{CreateVectorInput, PatchEntityInput};
 use crate::application::ports::RuntimeEntityPort;
 use crate::catalog::{EmbedPolicy, ModerateDegradedMode, ModeratePolicy, VisionPolicy};
 use crate::replication::cdc::ChangeOperation;
@@ -555,67 +555,24 @@ impl RedDBRuntime {
         }
 
         let text = combine_moderate_text_from_row(&entity.data, &policy.fields);
-        if text.is_empty() {
-            // Nothing to screen — clear the quarantine so the row surfaces.
-            return self.clear_row_moderation_marker(collection, entity.id);
-        }
-
-        let outcome = crate::runtime::ai::moderation::moderate_local(&policy.model, text)?;
-        match outcome {
-            ModerationOutcome::Allow => self.clear_row_moderation_marker(collection, entity.id),
+        let outcome = if text.is_empty() {
+            ModerationOutcome::Allow
+        } else {
+            crate::runtime::ai::moderation::moderate_local(&policy.model, text)?
+        };
+        let marker = match outcome {
+            ModerationOutcome::Allow => Some(moderation_marker_clear_payload()),
+            ModerationOutcome::Reject { .. } if policy.hard_delete_on_reject => None,
             ModerationOutcome::Reject { .. } => {
-                if policy.hard_delete_on_reject {
-                    self.delete_entity(DeleteEntityInput {
-                        collection: collection.to_string(),
-                        id: entity.id,
-                    })?;
-                    Ok(())
-                } else {
-                    self.set_row_moderation_status(
-                        collection,
-                        entity.id,
-                        MODERATION_STATUS_REJECTED,
-                    )
-                }
+                Some(moderation_marker_set_payload(MODERATION_STATUS_REJECTED))
             }
-            // Provider still down — surface as a retryable error so the
-            // row stays pending and is retried/dead-lettered.
-            ModerationOutcome::ProviderDown { reason } => Err(RedDBError::Query(format!(
-                "re-moderation provider unavailable for collection '{collection}': {reason}"
-            ))),
-        }
-    }
-
-    /// Clear the moderation marker so a previously-quarantined row becomes
-    /// visible to normal reads. Patches the field to an empty string and
-    /// relies on the visibility helper treating only a present text marker
-    /// as hidden — so an empty marker is, by design, still hidden. To make
-    /// the row visible we instead remove the field via a `fields` patch
-    /// that sets it to JSON null, which the storage merge drops.
-    fn clear_row_moderation_marker(&self, collection: &str, id: EntityId) -> RedDBResult<()> {
-        self.patch_entity(PatchEntityInput {
-            collection: collection.to_string(),
-            id,
-            payload: moderation_marker_clear_payload(),
-            operations: Vec::new(),
-        })?;
-        Ok(())
-    }
-
-    /// Stamp the row with a moderation status (`pending`/`rejected`).
-    fn set_row_moderation_status(
-        &self,
-        collection: &str,
-        id: EntityId,
-        status: &str,
-    ) -> RedDBResult<()> {
-        self.patch_entity(PatchEntityInput {
-            collection: collection.to_string(),
-            id,
-            payload: moderation_marker_set_payload(status),
-            operations: Vec::new(),
-        })?;
-        Ok(())
+            ModerationOutcome::ProviderDown { reason } => {
+                return Err(RedDBError::Query(format!(
+                    "re-moderation provider unavailable for collection '{collection}': {reason}"
+                )));
+            }
+        };
+        self.apply_moderation_decision(collection, &entity, marker)
     }
 
     /// Compute the embedding for one committed row and attach it as a vector
