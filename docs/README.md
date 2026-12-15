@@ -2,7 +2,7 @@
 
 Edit the landing page and reader content in [pages/](pages/). The [site builder](../packages/docs-site/build.mjs) combines the templates with selected type and algorithm references from [legacy/](legacy/). The archive also supplies the contract matrices and the public `/llms.txt` reference.
 
-The [site assets](site/vendor/design-system/) and [native UI components](../packages/browser-example/vendor/docs-ds/) use the release pinned in the [design system manifest](../design-system.manifest.json). The landing uses spacious density. Reader pages use comfortable density and the developer console and data explorer use tiny density.
+The [site assets](site/vendor/design-system/) and [native UI components](../packages/browser-example/vendor/docs-ds/) use the release pinned in the [design system manifest](../design-system.manifest.json). The landing uses spacious density. Only reader pages include the Developer Console and Explore data action. Reader pages default to comfortable density and these tools default to tiny density.
 
 The desktop reader uses the App Kit's labelled `SidebarRail` and resizable `SidebarPanel`. Both start at Comfortable. Use Quick preferences to compare Compact and Comfortable. The Kit controls item sizes, padding and the floating disclosure. The page reserves the panel's actual width and keeps static navigation as a fallback. On small screens, open Contents from `BottomNavigation`.
 
