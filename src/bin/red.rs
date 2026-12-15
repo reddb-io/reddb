@@ -3280,38 +3280,8 @@ fn run_cli() {
 /// `file://host/path` authority form is treated as a path, since the
 /// bridge serves local databases only.
 fn canonicalize_file_uri(input: &str) -> Result<String, String> {
-    use std::path::{Component, Path, PathBuf};
-
-    let path_part = input.strip_prefix("file://").unwrap_or(input);
-    if path_part.is_empty() {
-        return Err("file:// URI has no path".to_string());
-    }
-
-    let raw = Path::new(path_part);
-    let absolute = if raw.is_absolute() {
-        raw.to_path_buf()
-    } else {
-        let cwd = std::env::current_dir().map_err(|e| format!("resolve current directory: {e}"))?;
-        cwd.join(raw)
-    };
-
-    // Lexical normalization: fold `.` and resolve `..` without touching the
-    // filesystem, so canonicalization never depends on the target existing.
-    let mut normalized = PathBuf::new();
-    for component in absolute.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                normalized.pop();
-            }
-            other => normalized.push(other.as_os_str()),
-        }
-    }
-
-    let rendered = normalized
-        .to_str()
-        .ok_or_else(|| "resolved path is not valid UTF-8".to_string())?;
-    Ok(format!("file://{rendered}"))
+    let cwd = std::env::current_dir().map_err(|e| format!("resolve current directory: {e}"))?;
+    reddb::server::ui_deeplink::canonicalize_target_uri(input, &cwd)
 }
 
 /// Open `url` in the platform default browser. Best-effort: a spawn
@@ -8393,7 +8363,10 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
         );
         // Resolved against the real cwd → matches it exactly.
         let cwd = std::env::current_dir().unwrap();
-        assert_eq!(out, format!("file://{}/relative.rdb", cwd.display()));
+        let reddb_wire::ConnectionTarget::File { path } = reddb_wire::parse(&out).unwrap() else {
+            panic!("local file expected");
+        };
+        assert_eq!(path, cwd.join("relative.rdb"));
     }
 
     #[test]
@@ -8401,7 +8374,10 @@ reddb_replica_lag_records{replica_id=\"b\"} 250\n";
         // A bare path (no scheme) is accepted and resolved the same way.
         let out = canonicalize_file_uri("./data/x.rdb").expect("canonicalizes");
         let cwd = std::env::current_dir().unwrap();
-        assert_eq!(out, format!("file://{}/data/x.rdb", cwd.display()));
+        let reddb_wire::ConnectionTarget::File { path } = reddb_wire::parse(&out).unwrap() else {
+            panic!("local file expected");
+        };
+        assert_eq!(path, cwd.join("data/x.rdb"));
     }
 
     #[test]

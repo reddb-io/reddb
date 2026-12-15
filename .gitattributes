@@ -1,3 +1,9 @@
 # Keep the upstream bytes verified by the design system receipt on every platform.
 vendor/ds/** text=auto eol=lf
 vendor/ds/**/*.woff2 binary
+
+# Byte-for-byte generated output and SQL conformance fixtures.
+docs/legacy/llms.txt text eol=lf
+docs/legacy/query/transactions.md text eol=lf
+tests/regress/expected/*.out text eol=lf
+tests/conformance/window/expected/*.out text eol=lf

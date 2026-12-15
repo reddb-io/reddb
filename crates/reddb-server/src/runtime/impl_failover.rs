@@ -648,7 +648,7 @@ impl RedDBRuntime {
             }
             #[cfg(windows)]
             {
-                // On Windows, OS byte-range locks on the `.rdb` and `.rdb-uwal`
+                // On Windows, OS byte-range locks on the `.rdb` and its unified WAL
                 // handles prevent `fs::rename` while any `Arc<UnifiedStore>` or
                 // `Arc<RedDB>` remains alive. Detach runtime-owned store clones
                 // and run a deadlock-free exclusive cutover retry loop.
@@ -919,13 +919,20 @@ mod tests {
             .with_replica_loop_enabled(false);
         let runtime = RedDBRuntime::with_options(options).expect("boot primary");
 
+        let parked = runtime
+            .primary_replication()
+            .unwrap()
+            .commit_waiter
+            .next_park();
         let waiter_rt = runtime.clone();
         let started = std::time::Instant::now();
         let handle = std::thread::spawn(move || {
             waiter_rt.await_replica_acks(999, 1, std::time::Duration::from_secs(30))
         });
 
-        std::thread::sleep(std::time::Duration::from_millis(30));
+        parked
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("commit waiter parked");
         runtime
             .demote_to_replica_in_process("127.0.0.1:1".into(), 2)
             .expect("demote primary");

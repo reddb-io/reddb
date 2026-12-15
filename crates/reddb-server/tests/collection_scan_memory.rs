@@ -16,6 +16,14 @@ static LIVE_BYTES: AtomicUsize = AtomicUsize::new(0);
 static PEAK_BYTES: AtomicUsize = AtomicUsize::new(0);
 static MEASUREMENT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+fn measurement_lock() -> std::sync::MutexGuard<'static, ()> {
+    // The lock carries no data. Each measurement establishes its own
+    // baseline, so a failed assertion must not fail unrelated measurements.
+    MEASUREMENT_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn account_allocated(bytes: usize) {
     let live = LIVE_BYTES.fetch_add(bytes, Ordering::Relaxed) + bytes;
     PEAK_BYTES.fetch_max(live, Ordering::Relaxed);
@@ -78,9 +86,7 @@ fn get(addr: std::net::SocketAddr, path: &str) -> serde_json::Value {
 
 #[test]
 fn collection_pages_bound_payload_memory_and_preserve_cursor_and_row_schema() {
-    let _measurement = MEASUREMENT_LOCK
-        .lock()
-        .expect("isolated allocation measurement");
+    let _measurement = measurement_lock();
     let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
     runtime
         .execute_query("SET CONFIG runtime.result_cache.enabled = false")
@@ -184,9 +190,7 @@ fn cold_vault_reads_do_not_retain_all_version_payloads() {
     use reddb_server::auth::{AuthConfig, AuthStore};
     use std::sync::Arc;
 
-    let _measurement = MEASUREMENT_LOCK
-        .lock()
-        .expect("isolated allocation measurement");
+    let _measurement = measurement_lock();
     let (_directory, runtime) = cold_runtime();
     let store = runtime.db().store();
     let pager = Arc::clone(store.pager().expect("pager"));
@@ -292,7 +296,7 @@ fn cold_runtime() -> (tempfile::TempDir, RedDBRuntime) {
 
 #[test]
 fn cold_collection_pages_include_persisted_rows_in_runtime_and_http() {
-    let _measurement = MEASUREMENT_LOCK.lock().expect("isolated fixture");
+    let _measurement = measurement_lock();
     let (_directory, runtime) = cold_runtime();
     runtime
         .execute_query(
@@ -365,7 +369,7 @@ fn cold_collection_pages_include_persisted_rows_in_runtime_and_http() {
 
 #[test]
 fn cold_collection_scan_propagates_decode_limit_instead_of_returning_empty_page() {
-    let _measurement = MEASUREMENT_LOCK.lock().expect("isolated fixture");
+    let _measurement = measurement_lock();
     let (_directory, runtime) = cold_runtime();
     runtime
         .execute_query(
@@ -386,7 +390,7 @@ fn cold_collection_scan_propagates_decode_limit_instead_of_returning_empty_page(
 
 #[test]
 fn cold_collection_page_skips_payloads_before_its_requested_window() {
-    let _measurement = MEASUREMENT_LOCK.lock().expect("isolated fixture");
+    let _measurement = measurement_lock();
     let (_directory, runtime) = cold_runtime();
     runtime
         .execute_query(r#"CREATE TABLE skip_scan ("key" TEXT, "value" TEXT, "version" INT, "tombstone" BOOLEAN)"#)
@@ -426,7 +430,7 @@ fn native_pages_preserve_the_resident_recovery_layout_for_cold_named_records() {
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    let _measurement = MEASUREMENT_LOCK.lock().expect("isolated fixture");
+    let _measurement = measurement_lock();
     let (_directory, cold) = cold_runtime();
     let resident = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("resident runtime");
     // File recovery restores records before runtime declares column schemas.
@@ -603,9 +607,7 @@ fn install_native_history(
 
 #[test]
 fn cold_config_current_reads_and_writes_do_not_retain_old_payloads() {
-    let _measurement = MEASUREMENT_LOCK
-        .lock()
-        .expect("isolated allocation measurement");
+    let _measurement = measurement_lock();
     let (_directory, runtime) = cold_runtime();
     runtime
         .execute_query("PUT CONFIG cfg_versions seed = 'initial'")

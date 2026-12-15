@@ -251,7 +251,14 @@ fn file_snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
                     .strip_prefix(base)
                     .expect("relative path")
                     .to_path_buf();
-                out.insert(relative, fs::read(&path).expect("read store file"));
+                // Windows can deny reads of the empty writer lock while
+                // the database is open. Keep its name and length in the snapshot.
+                let bytes = if metadata.len() == 0 {
+                    Vec::new()
+                } else {
+                    fs::read(&path).expect("read store file")
+                };
+                out.insert(relative, bytes);
             }
         }
     }
@@ -790,14 +797,22 @@ fn show_stats_returns_model_specific_metric_sets() {
     exec(&rt, "QUEUE READ jobs CONSUMER worker1 COUNT 1");
 
     exec(&rt, "CREATE TIMESERIES cpu_metrics RETENTION 7 d");
-    exec(
-        &rt,
-        "INSERT INTO cpu_metrics (metric, value, tags, timestamp) VALUES ('cpu.idle', 94.8, {host: 'srv1'}, 1704067200000000000)",
-    );
-    exec(
-        &rt,
-        "INSERT INTO cpu_metrics (metric, value, tags, timestamp) VALUES ('cpu.busy', 5.2, {host: 'srv1'}, 1704067201000000000)",
-    );
+    let oldest = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64
+        - 2_000_000_000;
+    for (metric, value, timestamp) in [
+        ("cpu.idle", 94.8, oldest),
+        ("cpu.busy", 5.2, oldest + 1_000_000_000),
+    ] {
+        exec(
+            &rt,
+            &format!(
+                r#"INSERT INTO cpu_metrics (metric, value, tags, timestamp) VALUES ('{metric}', {value}, {{"host": "srv1"}}, {timestamp})"#,
+            ),
+        );
+    }
 
     let (_, all_stats) = query_snapshot(&rt, "SHOW STATS");
     for collection in [
@@ -882,7 +897,7 @@ fn show_stats_returns_model_specific_metric_sets() {
     );
     assert_eq!(
         stat_value(&rt, "cpu_metrics", Value::Null, "oldest_timestamp_ns"),
-        Value::UnsignedInteger(1_704_067_200_000_000_000)
+        Value::UnsignedInteger(oldest)
     );
     assert_eq!(
         stat_value(
