@@ -12,6 +12,12 @@ struct State {
     generations: HashMap<String, u64>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReadGeneration {
+    pub(crate) pending: bool,
+    pub(super) completed: u64,
+}
+
 /// Serialize durable changes without holding the heartbeat/read lock across fsync.
 #[derive(Default)]
 pub(super) struct SnapshotInstalls {
@@ -106,15 +112,16 @@ impl LiveClusterCoordinator {
             .contains_key(collection)
     }
 
-    pub(crate) fn collection_read_generation(&self, collection: &str) -> Option<u64> {
+    pub(crate) fn collection_read_generation(&self, collection: &str) -> ReadGeneration {
         let state = self.snapshot_installs.state.read();
-        (!state.pending.contains_key(collection)).then(|| {
-            state
+        ReadGeneration {
+            pending: state.pending.contains_key(collection),
+            completed: state
                 .generations
                 .get(collection)
                 .copied()
-                .unwrap_or_default()
-        })
+                .unwrap_or_default(),
+        }
     }
 }
 

@@ -19,7 +19,7 @@ impl RedDBServer {
         let generation = coord.collection_read_generation(collection);
         let response = read();
         if matches!(response.status, 200 | 404)
-            && (generation.is_none() || generation != coord.collection_read_generation(collection))
+            && (generation.pending || generation != coord.collection_read_generation(collection))
         {
             return json_error(503, "local replica is recovering, retry the read");
         }

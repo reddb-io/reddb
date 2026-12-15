@@ -5064,13 +5064,14 @@ impl LiveClusterCoordinator {
         Ok(())
     }
 
-    // A reset may have started and finished inside the read. While other
-    // mirrors are installing, the routed range checks remain authoritative.
-    fn check_read_generation(&self, name: &str, before: Option<u64>) -> RedDBResult<()> {
-        if let (Some(a), Some(b)) = (before, self.collection_read_generation(name)) {
-            if a != b {
-                return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
-            }
+    // A second range can complete during the read while the first stays fenced.
+    fn check_read_generation(
+        &self,
+        name: &str,
+        before: snapshot_installs::ReadGeneration,
+    ) -> RedDBResult<()> {
+        if before.completed != self.collection_read_generation(name).completed {
+            return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
         }
         Ok(())
     }
@@ -6057,8 +6058,7 @@ impl LiveClusterCoordinator {
                 };
                 // A projection can omit (or alias another column as) the shard
                 // key. During a reset we must prove every row belongs to us.
-                if generation.is_none() || generation != self.collection_read_generation(coll_name)
-                {
+                if generation.pending || generation != self.collection_read_generation(coll_name) {
                     let projects_key = parsed_tq.as_ref().is_some_and(|tq| {
                         tq.select_items.iter().any(|item| match item {
                             SelectItem::Wildcard => true,
@@ -7946,11 +7946,12 @@ impl LiveClusterCoordinator {
             }
         }
 
-        // A restore can also target an owner. Drain admitted writes before
-        // publishing the fence, in the same lock order as a snapshot sender.
-        let reset_lock = (req.is_range_snapshot && req.reset_range_before_apply)
+        // A restore can target an owner. Drain writes before reset and keep
+        // writers out until the final chunk publishes its LSN and counter.
+        let snapshot_lock = req
+            .is_range_snapshot
             .then(|| self.range_write_lock(&req.collection, req.range_id));
-        let _reset = reset_lock.as_ref().map(|lock| lock.lock());
+        let _snapshot = snapshot_lock.as_ref().map(|lock| lock.lock());
         let mirror = self.range_mirror_state(&req.collection, req.range_id);
         let mut state = mirror.state.lock();
         if matches!(state.snapshot, SnapshotInstall::Idle)
@@ -7962,7 +7963,7 @@ impl LiveClusterCoordinator {
         // Use the writer's existing budget only for recovery, keeping the short
         // reorder window for live mirrors and a single deadline for both waits.
         let wait_ms = if state.applier.last_applied_lsn() == 0
-            || matches!(state.snapshot, SnapshotInstall::Receiving { .. })
+            || !matches!(state.snapshot, SnapshotInstall::Idle)
         {
             CLUSTER_RPC_TIMEOUT_MS
         } else {
@@ -8091,9 +8092,10 @@ impl LiveClusterCoordinator {
                     ..Default::default()
                 };
             }
-            // A split can change the bounds while we decode a large chunk.
+            // SplitRange must see the parent fence if it changes the bounds
+            // between validation and eviction. It takes the catalog write lock.
+            let catalog = self.catalog.read();
             let current = CollectionId::new(&req.collection).ok().and_then(|id| {
-                let catalog = self.catalog.read();
                 let range = catalog.range(&id, RangeId::new(req.range_id))?;
                 let wire = WireRangeOwnership::from_range(range);
                 Some((range.epoch().value(), (wire.slot_start, wire.slot_end)))
@@ -8120,6 +8122,9 @@ impl LiveClusterCoordinator {
                         ..Default::default()
                     };
                 }
+            }
+            drop(catalog);
+            if req.reset_range_before_apply {
                 self.range_watermarks
                     .write()
                     .remove(&(req.collection.clone(), req.range_id));
@@ -11801,6 +11806,44 @@ mod tests {
     }
 
     #[test]
+    fn completing_a_second_snapshot_invalidates_an_overlapping_read() {
+        let peer = mirror_replica();
+        let installs = &peer.snapshot_installs;
+        installs.begin(None, "kv", 0, 8192).unwrap();
+        let before = peer.collection_read_generation("kv");
+        installs.begin(None, "kv", 1, 16384).unwrap();
+        installs.finish(None, "kv", 1, 16384).unwrap();
+        assert!(peer.check_read_generation("kv", before).is_err());
+        assert!(peer.range_install_incomplete("kv", 0));
+    }
+
+    #[test]
+    fn split_during_snapshot_fences_both_children_and_rejects_parent_finish() {
+        let peer = mirror_replica();
+        let catalog = peer.catalog_snapshot();
+        let coll = CollectionId::new("kv").unwrap();
+        let range = catalog.range(&coll, RangeId::new(0)).unwrap();
+        let parent = WireRangeOwnership::from_range(range);
+        let installs = &peer.snapshot_installs;
+        installs.begin(None, "kv", 0, parent.slot_end).unwrap();
+        let split = parent.slot_end / 2;
+        let retained = WireRangeOwnership {
+            slot_end: split,
+            ..parent.clone()
+        };
+        let moved = WireRangeOwnership {
+            range_id: 2,
+            slot_start: split,
+            ..parent.clone()
+        };
+        installs.split(&retained, &moved);
+        assert!(installs.finish(None, "kv", 0, parent.slot_end).is_err());
+        installs.finish(None, "kv", 0, split).unwrap();
+        assert!(peer.range_install_incomplete("kv", 2));
+        assert!(!peer.range_install_incomplete("kv", 0));
+    }
+
+    #[test]
     fn partial_snapshot_fences_only_the_affected_owner_range() {
         let peer = mirror_replica();
         let snapshot = ClusterRangeBatchRequest {
@@ -11935,6 +11978,7 @@ mod tests {
         assert!(!peer.handle_replicate_range_batch(finish).accepted);
         assert!(peer.handle_replicate_range_batch(live).accepted);
         assert_eq!(peer.local_range_applied_lsn("kv", 0), 2);
+        assert_eq!(peer.next_range_lsn("kv", 0), 3);
     }
 
     #[test]
