@@ -2699,6 +2699,7 @@ impl LiveClusterCoordinator {
     ) -> RedDBResult<(u64, u64)> {
         let collection = range.collection().as_str();
         let range_id = range.range_id().value();
+        let started = Instant::now();
         // Ensure collection/hypertable DDL is installed on target first.
         let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
         let ddl_opt = self.known_ddl_sqls.read().get(collection).cloned();
@@ -2754,6 +2755,7 @@ impl LiveClusterCoordinator {
         };
 
         let total_sent = snapshot_records.len() as u64;
+        let capture_ms = started.elapsed().as_millis() as u64;
         if range.owner() == &self.local_identity
             && (filling_vacancy
                 || range.role_of(&node_identity_for_id(target_node_id)) == RangeRole::Replica)
@@ -2765,7 +2767,8 @@ impl LiveClusterCoordinator {
                 .await
             {
                 tracing::info!(target: "reddb::cluster", %collection, range_id, target_node_id,
-                    snapshot_lsn, sent, total_sent, "mirror resumed from logical WAL");
+                    snapshot_lsn, sent, total_sent, capture_ms, wal_ms = started.elapsed().as_millis() as u64 - capture_ms,
+                    "mirror resumed from logical WAL");
                 return Ok((sent, snapshot_lsn));
             }
         }
@@ -3024,7 +3027,9 @@ impl LiveClusterCoordinator {
                 not_before: Instant,
             },
         }
-        const MAX_REPAIRS_PER_PASS: usize = 8;
+        // Keep both workers fed across a returning member's ranges. Planning
+        // more ranges never increases the two concurrent transfers below.
+        const MAX_REPAIRS_PER_PASS: usize = 16;
         let cursor = self.repair_cursor.swap(0, Ordering::Relaxed) as usize;
         let mut repairs = Vec::new();
         let mut observed = 0;
