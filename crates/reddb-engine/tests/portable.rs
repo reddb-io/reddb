@@ -688,6 +688,30 @@ fn partial_writeback_persists_only_the_budget_and_fences_failures() {
     assert_eq!(pager.flush_some_dirty(2).unwrap(), 0);
     pager.sync().unwrap();
 
+    let checkpoint = open();
+    assert_eq!(checkpoint.drain_checkpoint_pages(2).unwrap(), 2);
+    assert_eq!(checkpoint.wal_barrier().0.get(), 42);
+    assert_eq!(checkpoint.dirty_page_count(), 1);
+    checkpoint
+        .with_file(|f| {
+            let ops = f.operations.borrow();
+            assert!(ops
+                .iter()
+                .any(|op| matches!(op, pager::Operation::Write(..))));
+            assert!(!ops.contains(&pager::Operation::Sync));
+        })
+        .unwrap();
+    checkpoint.sync().unwrap();
+    assert_eq!(checkpoint.dirty_page_count(), 0);
+    checkpoint
+        .with_file(|f| assert_eq!(f.operations.borrow().last(), Some(&pager::Operation::Sync)))
+        .unwrap();
+
+    let interrupted = open();
+    interrupted.with_file(|f| f.fail_at = Some(1)).unwrap();
+    assert!(interrupted.drain_checkpoint_pages(2).is_err());
+    assert!(interrupted.sync().is_err());
+
     for fault in [1, 2] {
         let pager = open();
         pager.with_file(|f| f.fail_at = Some(fault)).unwrap();
