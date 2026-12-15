@@ -2183,7 +2183,17 @@ impl SupervisorNode {
                     .filter(|p| p.id.as_str() < self.node_id())
                     .count() as u64;
                 let spread = (slot / 4).max(1);
-                let offset = (rank + 1) * slot - spread + seed % spread;
+                // Start near the front of each slot when the configured base
+                // already covers the lease. Keep the same minimum separation.
+                let start = if self.config.mode == SupervisorMode::ShardedCluster
+                    && self.config.election_timeout_base_ms >= self.config.lease_window_ms
+                    && self.config.election_timeout_base_ms >= self.config.lease_safety_margin_ms
+                {
+                    rank * slot
+                } else {
+                    (rank + 1) * slot - spread
+                };
+                let offset = start + seed % spread;
                 return Duration::from_millis(self.config.election_timeout_base_ms)
                     + Duration::from_millis(offset);
             }
@@ -3355,7 +3365,8 @@ mod tests {
                 .each_ref()
                 .map(|node| node.next_election_timeout().as_millis());
             timers.sort();
-            assert!(timers[0] >= 1150 && timers[2] < 1275);
+            assert!((1150..1160).contains(&timers[0]), "{timers:?}");
+            assert!(timers[2] < 1275);
             assert!(timers.windows(2).all(|w| w[1] - w[0] >= 30), "{timers:?}");
         }
     }
