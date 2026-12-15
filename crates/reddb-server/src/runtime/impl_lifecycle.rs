@@ -415,6 +415,16 @@ impl RedDBRuntime {
         let control_event_ledger: Arc<dyn crate::runtime::control_events::ControlEventLedger> =
             Arc::clone(&runtime_ledger)
                 as Arc<dyn crate::runtime::control_events::ControlEventLedger>;
+        // The process-wide layout is for diagnostics. Another database can
+        // replace it between opening the store and constructing these sinks.
+        let (audit_dest, slow_dest) = options
+            .resolve_tiered_layout()
+            .filter(|_| options.mode.is_persistent() && !options.read_only)
+            .map(|(_, paths)| (paths.audit_log_destination, paths.slow_log_destination))
+            .unwrap_or((
+                crate::storage::layout::LogDestination::Stderr,
+                crate::storage::layout::LogDestination::Stderr,
+            ));
         let runtime = Self {
             background_tasks: Some(Arc::new(background_tasks::RuntimeBackgroundTasks::default())),
             inner: Arc::new(RuntimeInner {
@@ -587,23 +597,17 @@ impl RedDBRuntime {
                     // #1375 — single-file embedded mode keeps the data
                     // directory to exactly the `.rdb` artifact, so the audit
                     // log must NOT land as a sibling. Route it to a
-                    // process-unique temp location even when a data path is
+                    // runtime-unique temp location even when a data path is
                     // set; only the non-embedded case uses the data dir.
                     let data_path = if embedded_single_file || options.read_only {
                         reddb_file::host::temp_dir()
                             .join("reddb-embedded-runtime")
-                            .join(format!("audit-{}", reddb_file::host::instance_id()))
+                            .join(format!("audit-{}", crate::crypto::uuid::Uuid::new_v4()))
                     } else {
                         options
                             .data_path
                             .clone()
                             .unwrap_or_else(|| reddb_file::host::temp_dir().join("reddb"))
-                    };
-                    let (audit_dest, _) = crate::api::tier_wiring::current_log_destinations();
-                    let audit_dest = if options.read_only {
-                        crate::storage::layout::LogDestination::Stderr
-                    } else {
-                        audit_dest
                     };
                     if !matches!(audit_dest, crate::storage::layout::LogDestination::File(_))
                         && (embedded_single_file
@@ -715,12 +719,6 @@ impl RedDBRuntime {
                         .ok()
                         .and_then(|s| s.parse::<u8>().ok())
                         .unwrap_or(100);
-                    let (_, slow_dest) = crate::api::tier_wiring::current_log_destinations();
-                    let slow_dest = if options.read_only || !options.mode.is_persistent() {
-                        crate::storage::layout::LogDestination::Stderr
-                    } else {
-                        slow_dest
-                    };
                     crate::telemetry::slow_query_logger::SlowQueryLogger::for_destination(
                         &slow_dest,
                         &fallback_dir,
