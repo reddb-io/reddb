@@ -690,10 +690,6 @@ pub(super) struct DurableRows {
 }
 
 impl DurableRows {
-    pub(super) fn exceeds_staging_budget(&self, collection: &str, limit: usize) -> bool {
-        self.references.exceeds_staging_budget(collection, limit)
-    }
-
     pub(super) fn memory_bytes(&self) -> usize {
         self.bytes + self.references.memory_bytes()
     }

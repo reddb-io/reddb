@@ -2271,24 +2271,15 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
     /// number actually written. Background-writer entry point —
     /// reuses the same persistence path as `flush()` but bounded.
     pub fn flush_some_dirty(&self, max: usize) -> Result<usize, PagerError> {
-        self.write_some_dirty(max, true)
-    }
-
-    /// Bound dirty memory while building a checkpoint. WAL and double-write
-    /// protection still precede home writes. The caller must sync the pager
-    /// before publishing the new roots, even if all dirty pages were drained.
-    pub fn drain_checkpoint_pages(&self, max: usize) -> Result<usize, PagerError> {
-        self.write_some_dirty(max, false)
-    }
-
-    fn write_some_dirty(&self, max: usize, sync_data: bool) -> Result<usize, PagerError> {
         let _ownership = self.lock_ownership_mutations();
         self.ensure_writeback_available()?;
         if self.config.read_only || max == 0 || self.batch_active()? {
             return Ok(0);
         }
         let count = self.write_cached_pages(max)?;
-        if sync_data && count != 0 {
+        // Unpublished pages can skip the DWB. Drain their data now without
+        // publishing the allocator or the manifest ahead of the final sync.
+        if count != 0 {
             if let Err(error) = self.file_lock()?.sync_data() {
                 self.writeback_failed
                     .store(true, std::sync::atomic::Ordering::Release);

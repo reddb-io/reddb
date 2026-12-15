@@ -162,9 +162,7 @@ impl<'a> CheckpointTreeBuilder<'a> {
             // Encoded bytes exclude slack and index pages. Allow up to twice
             // that budget, leaving the remaining pages for the final sync.
             self.pager
-                .drain_checkpoint_pages(
-                    2 * CHECKPOINT_WRITEBACK_BYTES / reddb_file::PAGED_PAGE_SIZE,
-                )
+                .flush_some_dirty(2 * CHECKPOINT_WRITEBACK_BYTES / reddb_file::PAGED_PAGE_SIZE)
                 .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
             self.bytes_since_writeback = 0;
         }
