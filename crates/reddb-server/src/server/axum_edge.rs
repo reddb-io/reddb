@@ -68,11 +68,15 @@ pub(super) struct BufferedPool(std::sync::OnceLock<io::Result<tokio::runtime::Ru
 
 impl BufferedPool {
     fn runtime(&self, workers: usize) -> &io::Result<tokio::runtime::Runtime> {
+        // A full wave of calls may still be returning to the idle list when
+        // the next wave receives its permits. Allow one handoff per slot.
+        // Admission still limits simultaneous engine calls to `workers`.
         // Preserve Tokio's existing ceiling even with a larger operator limit.
         const TOKIO_BLOCKING_CEILING: usize = 512;
         self.0.get_or_init(|| {
+            let limit = workers.saturating_mul(2).min(TOKIO_BLOCKING_CEILING);
             tokio::runtime::Builder::new_current_thread()
-                .max_blocking_threads(workers.min(TOKIO_BLOCKING_CEILING))
+                .max_blocking_threads(limit)
                 .thread_name("red-http-buffer")
                 .build()
         })
@@ -1312,7 +1316,7 @@ mod tests {
     #[tokio::test]
     async fn buffered_pool_reuses_the_two_occupied_workers_for_a_burst() {
         let pool = BufferedPool::default();
-        let runtime = pool.runtime(2).as_ref().expect("blocking pool");
+        let runtime = pool.runtime(1).as_ref().expect("blocking pool");
         let mut ids = Vec::new();
         let mut releases = Vec::new();
         for _ in 0..2 {
