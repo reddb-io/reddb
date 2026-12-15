@@ -10,6 +10,8 @@
 @source '../../../vendor/ds/kits/data/src/CodeField.svelte';
 @source '../../../vendor/ds/kits/data/src/TimeSeries.svelte';
 @source '../../../vendor/ds/kits/data/src/chart.variants.ts';
+@source '../../../vendor/ds/kits/data/src/chart-tooltip.variants.ts';
+@source '../../../vendor/ds/kits/data/src/chart-layout.variants.ts';
 @source '../../../vendor/ds/kits/data/src/geo-map.variants.ts';
 @source '../../../vendor/ds/kits/data/src/PanZoomViewport.svelte';
 @source '../../../vendor/ds/kits/data/src/pan-zoom.variants.ts';

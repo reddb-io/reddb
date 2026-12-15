@@ -6,7 +6,7 @@
   let { items, currentId, label, rail = false }: { items: ApplicationNavigationItem[]; currentId: string; label: string; rail?: boolean } = $props()
 </script>
 {#if rail}
-  <SidebarRail {items} {currentId} {label} showLabels railWidth={75} itemSize={30} iconSize={18} itemGap={4} labelGap={0} railPadding={2} labelSize={11}/>
+  <SidebarRail {items} {currentId} {label} showLabels/>
 {:else}
   <h3 class="group-title">{label}</h3>
   {#if currentId}<SidebarNavigation {label} {items} {currentId}/>

@@ -93,8 +93,8 @@
 <Drawer bind:open onopenchange={value => { if (!value) closed() }} title="Data explorer" side="right" class={'explorer' + (wide ? ' wide' : '')}>
   {#snippet header({ close })}
     <div class="tools-row drawer-title"><h2>Data explorer</h2>
-      <Button class="explorer-resize" variant="secondary" aria-pressed={wide} onclick={() => wide = !wide}>{wide ? 'Restore size' : 'Maximize explorer'}</Button>
-      <Button variant="ghost" onclick={close}>Close explorer</Button>
+      <Button class="explorer-resize" variant="secondary" icon={wide ? 'restore' : 'maximize'} aria-pressed={wide} onclick={() => wide = !wide}>{wide ? 'Restore size' : 'Maximize explorer'}</Button>
+      <Button variant="ghost" icon="x" onclick={close}>Close explorer</Button>
     </div>
   {/snippet}
   {#if open}
@@ -132,7 +132,7 @@
         </select></label>
       {/if}
       {#if result}<Button variant="secondary" disabled={busy} onclick={viewQuery}>View query in console</Button>{/if}
-      {#if !result?.transaction}<Button variant="ghost" disabled={busy} onclick={edit}>Edit SQL</Button>{/if}
+      {#if !result?.transaction}<Button variant="ghost" icon="pencil" disabled={busy} onclick={edit}>Edit SQL</Button>{/if}
     </div>
     {#if flight && cityCount}
       <label class="city-search">Find a city or airport
