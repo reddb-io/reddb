@@ -162,6 +162,16 @@ samples are retained in the capture's `SUMMARY.md`.
 This does not introduce a background maintenance worker or claim incremental
 checkpointing; paced incremental maintenance remains the architectural target.
 
+### 2026-12-15 amendment for wide autocommits
+
+When the native server's single-file embedded snapshot already includes the
+overflowing batch, the next WAL reservation can grow beyond 1 MiB. Its target
+is the greater of the existing headroom and the smallest of 16 encoded batches,
+16 MiB and half the snapshot size. Power-of-two rounding still applies. This
+trades space and potentially more replay at reopen for fewer full rewrites.
+The snapshot remains the commit barrier for that batch. Fresh files, batches
+that still require an append, and the browser controller keep their prior rules.
+
 ## Considered Options
 
 - **Single zoned `.rdb` for embedded** — kept (unchanged rationale: ergonomics
