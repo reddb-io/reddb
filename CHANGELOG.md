@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.61.0
+
+### Minor Changes
+
+- [#3425](https://github.com/reddb-io/reddb/pull/3425) [`5262f61`](https://github.com/reddb-io/reddb/commit/5262f61ddf07cb248fbf5302369c5733f53e8cce) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Buffered HTTP and HTTPS requests now share a bounded worker pool and wait in the same execution queue as other server protocols. Workers take requests directly when available, preserving the reserved slot for latency-sensitive operations. Enable `reddb::http::query=trace` to inspect query timing without logging SQL text in these events. Under heavy cache traffic, short SQL queries can see higher p99 latency. Storage formats and wire protocols are unchanged.
+
 ## 1.60.6
 
 ### Patch Changes
