@@ -182,7 +182,7 @@ fn cold_catalog_merges_replacements_deletions_and_resident_inserts_once() {
 #[test]
 fn cold_catalog_propagates_corruption_instead_of_reporting_an_empty_collection() {
     use reddb_engine::storage::page::{Page, PageType};
-    let (_directory, runtime) = cold_fixture();
+    let (directory, runtime) = cold_fixture();
     let store = runtime.db().store();
     let manager = store
         .get_collection("legacy_catalog_rows")
@@ -224,12 +224,22 @@ fn cold_catalog_propagates_corruption_instead_of_reporting_an_empty_collection()
         fenced.to_string().contains("proof mutation failed"),
         "{fenced}"
     );
-    let options = runtime.db().options().clone();
+    // Restoring bytes cannot clear a failed generation proof in a live tree.
+    // Reopen the prepared file through the default path and verify the catalog.
     drop(manager);
     drop(store);
     drop(runtime);
-    let runtime = RedDBRuntime::with_options(options).expect("reopen after repair");
-    assert_legacy_table_catalog(&runtime);
+    let options = RedDBOptions::persistent(directory.path().join("catalog.rdb"))
+        .with_memory_budget(64 * 1024 * 1024);
+    let reopened = RedDBRuntime::with_options(options).expect("reopen restored generation");
+    assert_legacy_table_catalog(&reopened);
+    let stats = reopened
+        .execute_query("SELECT metric, value FROM red.stats WHERE collection = 'red.memory_budget'")
+        .expect("active paging policy");
+    assert!(stats.result.records.iter().any(|row| {
+        row.get("metric") == Some(&Value::text("bounded_disk_residency"))
+            && row.get("value") == Some(&Value::UnsignedInteger(1))
+    }));
 }
 
 #[test]

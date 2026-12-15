@@ -103,6 +103,8 @@ struct CheckpointTreeBuilder<'a> {
     records: Vec<(Vec<u8>, Vec<u8>)>,
     bytes: usize,
     bytes_since_writeback: usize,
+    batch_bytes: usize,
+    writeback_bytes: usize,
 }
 
 impl<'a> CheckpointTreeBuilder<'a> {
@@ -117,7 +119,17 @@ impl<'a> CheckpointTreeBuilder<'a> {
                     | reddb_file::file_format::FILE_CAPABILITY_DWB_PUBLICATION,
             )
             .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
+        // Leave space for tree splits and other writers. Snapshot the target
+        // once per build so pressure changes cannot split an in-flight batch.
+        let cache_bytes = pager
+            .cache_target()
+            .saturating_mul(reddb_file::PAGED_PAGE_SIZE);
+        let writeback_bytes =
+            (cache_bytes / 4).clamp(reddb_file::PAGED_PAGE_SIZE, CHECKPOINT_WRITEBACK_BYTES);
         Ok(Self {
+            batch_bytes: (writeback_bytes / 4)
+                .clamp(reddb_file::PAGED_PAGE_SIZE, CHECKPOINT_BATCH_BYTES),
+            writeback_bytes,
             tree: UnifiedStore::new_derived_btree(pager)?,
             pager: Arc::clone(pager),
             format_version,
@@ -131,7 +143,7 @@ impl<'a> CheckpointTreeBuilder<'a> {
     fn push(&mut self, record: (Vec<u8>, Vec<u8>)) -> Result<(), StoreError> {
         let bytes = record.0.len() + record.1.len();
         if !self.records.is_empty()
-            && (self.bytes.saturating_add(bytes) > CHECKPOINT_BATCH_BYTES
+            && (self.bytes.saturating_add(bytes) > self.batch_bytes
                 || self.records.len() >= CHECKPOINT_BATCH_ROWS)
         {
             self.flush()?;
@@ -158,11 +170,11 @@ impl<'a> CheckpointTreeBuilder<'a> {
             .bulk_insert_sorted(&self.records)
             .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
         self.bytes_since_writeback = self.bytes_since_writeback.saturating_add(self.bytes);
-        if self.bytes_since_writeback >= CHECKPOINT_WRITEBACK_BYTES {
+        if self.bytes_since_writeback >= self.writeback_bytes {
             // Encoded bytes exclude slack and index pages. Allow up to twice
             // that budget, leaving the remaining pages for the final sync.
             self.pager
-                .flush_some_dirty(2 * CHECKPOINT_WRITEBACK_BYTES / reddb_file::PAGED_PAGE_SIZE)
+                .flush_some_dirty(2 * self.writeback_bytes / reddb_file::PAGED_PAGE_SIZE)
                 .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
             self.bytes_since_writeback = 0;
         }
@@ -1754,7 +1766,8 @@ impl UnifiedStore {
             PagerConfig {
                 read_only: true,
                 create: false,
-                disk_residency: config.resident_memory_bytes_max.is_some(),
+                disk_residency: config.resident_memory_bytes_max.is_some()
+                    || config.automatic_resident_bytes.is_some(),
                 cache_size: config
                     .page_cache_slots
                     .unwrap_or_else(|| PagerConfig::default().cache_size),
@@ -1765,6 +1778,14 @@ impl UnifiedStore {
         pager
             .enable_deferred_reclamation()
             .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
+        if let Some(limit) = config.automatic_resident_bytes.take() {
+            let header = pager
+                .header()
+                .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
+            if header.requires_disk_residency() {
+                config.resident_memory_bytes_max = Some(limit);
+            }
+        }
         let mut store = Self::with_config(config);
         store.pager = Some(Arc::new(pager));
         store.db_path = Some(path.to_path_buf());
@@ -1826,12 +1847,13 @@ impl UnifiedStore {
     /// identity on its own.
     pub(crate) fn open_with_config_for_recovery(
         path: impl AsRef<Path>,
-        config: UnifiedStoreConfig,
+        mut config: UnifiedStoreConfig,
         catalog_plan: Option<&crate::storage::compact::catalog_aliases::CanonicalCatalogPlan>,
     ) -> Result<Self, StoreError> {
         let path = path.as_ref();
         let mut pager_config = PagerConfig {
-            disk_residency: config.resident_memory_bytes_max.is_some(),
+            disk_residency: config.resident_memory_bytes_max.is_some()
+                || config.automatic_resident_bytes.is_some(),
             ..PagerConfig::default()
         };
         // ADR 0073 §2 — the page cache is pre-sized from its budget share.
@@ -1877,6 +1899,18 @@ impl UnifiedStore {
         let header = pager
             .header()
             .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
+        if let Some(limit) = config.automatic_resident_bytes.take() {
+            if !existed_before || header.requires_disk_residency() {
+                config.resident_memory_bytes_max = Some(limit);
+            }
+        }
+        // A crash before the first catalog publication must reopen with
+        // the same residency policy, even if only WAL records exist.
+        if !existed_before && config.resident_memory_bytes_max.is_some() {
+            pager
+                .fence_required_capabilities(reddb_file::FILE_CAPABILITY_DISK_RESIDENCY)
+                .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
+        }
         if config.resident_memory_bytes_max.is_none() && header.requires_disk_residency() {
             return Err(StoreError::Io(std::io::Error::new(std::io::ErrorKind::Unsupported,
                 "this database was prepared for disk residency; reopen with the disk-resident storage profile")));

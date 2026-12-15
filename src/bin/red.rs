@@ -69,9 +69,13 @@ fn open_local_runtime_with_read_only(
             let storage_profile = resolve_storage_profile(flags, "local")?;
             let options = reddb::api::RedDBOptions::persistent(&path)
                 .with_read_only(read_only)
-                .with_bounded_disk_residency(flag_bool(flags, "bounded-disk-residency"))
                 .with_storage_profile(storage_profile)
                 .map_err(|e| format!("storage profile: {e}"))?;
+            let options = if flag_bool(flags, "bounded-disk-residency") {
+                options.with_bounded_disk_residency(true)
+            } else {
+                options
+            };
             reddb::RedDBRuntime::with_options(options).map_err(|e| format!("open {path}: {e}"))
         }
         _ => reddb::RedDBRuntime::in_memory().map_err(|e| e.to_string()),

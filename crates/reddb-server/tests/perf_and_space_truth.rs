@@ -333,7 +333,7 @@ fn truth_03_real_on_disk_rdb_space_and_lossless_reopen() {
                 base.with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
                     .expect("paged profile")
             } else {
-                base
+                base.with_bounded_disk_residency(false)
             }
         };
 
@@ -1694,7 +1694,7 @@ fn truth_09_vacuum_full_shrinks_paged_rdb_and_reopens_losslessly() {
 
     let emb_dir = tempfile::tempdir().expect("embedded tempdir");
     let emb_path = emb_dir.path().join("embedded_vac.rdb");
-    let emb_opts = RedDBOptions::persistent(&emb_path);
+    let emb_opts = RedDBOptions::persistent(&emb_path).with_bounded_disk_residency(false);
     {
         let emb_rt = RedDBRuntime::with_options(emb_opts.clone()).expect("open embedded rt");
         emb_rt

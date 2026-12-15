@@ -143,6 +143,8 @@ pub struct UnifiedStoreConfig {
     /// Shared resident arena allowance for disk-backed collections. The host
     /// supplies the segment share of its process memory budget.
     pub resident_memory_bytes_max: Option<u64>,
+    /// Pending until the native pager has locked and validated the header.
+    pub automatic_resident_bytes: Option<u64>,
 }
 
 impl Default for UnifiedStoreConfig {
@@ -161,6 +163,7 @@ impl Default for UnifiedStoreConfig {
             embedded_wal_path: None,
             page_cache_slots: None,
             resident_memory_bytes_max: None,
+            automatic_resident_bytes: None,
         }
     }
 }

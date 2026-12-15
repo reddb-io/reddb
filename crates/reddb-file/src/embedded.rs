@@ -981,13 +981,20 @@ fn crash_inject(point: &str) {
     let _ = point;
     #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
     {
-        // An isolated recovery test can opt in before opening the store
-        // and arm a specific point only after warming it. Cache only the
-        // opt-in, so ordinary appends still avoid environment lookups.
-        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if (cfg!(test) || *ENABLED.get_or_init(|| std::env::var_os(CRASH_INJECT_ENV).is_some()))
-            && std::env::var(CRASH_INJECT_ENV).as_deref() == Ok(point)
-        {
+        // Server integration tests link this crate without cfg(test). They
+        // arm the fault after boot so recovery writes cannot fire it early.
+        #[cfg(any(test, debug_assertions))]
+        let configured = std::env::var(CRASH_INJECT_ENV).ok();
+        #[cfg(not(any(test, debug_assertions)))]
+        let configured = {
+            static CONFIGURED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+            CONFIGURED
+                .get_or_init(|| std::env::var(CRASH_INJECT_ENV).ok())
+                .as_deref()
+        };
+        #[cfg(any(test, debug_assertions))]
+        let configured = configured.as_deref();
+        if configured == Some(point) {
             std::process::exit(173);
         }
         if crate::buggify!(CRASH_INJECT_ENV, point) {

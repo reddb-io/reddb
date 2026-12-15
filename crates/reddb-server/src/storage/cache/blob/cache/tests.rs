@@ -15,6 +15,23 @@ fn small_cache(bytes: usize) -> BlobCache {
 }
 
 #[test]
+fn adaptive_targets_bound_l1_reclamation_and_preserve_the_configured_limit() {
+    let cache = small_cache(1024 * 1024);
+    let hard = cache.config().l1_bytes_max();
+    for i in 0..300 {
+        cache
+            .put("adaptive", &i.to_string(), BlobCachePut::new(vec![1; 128]))
+            .expect("cache entry");
+    }
+    cache.retarget_l1(1);
+    assert_eq!(cache.stats().evictions, 256);
+    cache.retarget_l1(1);
+    assert_eq!(cache.bytes_in_use.load(Ordering::Relaxed), 0);
+    cache.retarget_l1(usize::MAX);
+    assert_eq!(cache.l1_target.load(Ordering::Relaxed), hard);
+}
+
+#[test]
 fn slow_l2_promotion_preserves_concurrent_mutations() {
     use std::sync::mpsc::sync_channel;
 

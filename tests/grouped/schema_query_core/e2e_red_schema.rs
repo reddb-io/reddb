@@ -1614,8 +1614,7 @@ fn red_stats_reports_retained_request_result_ownership_through_clones() {
 #[test]
 fn red_stats_exposes_the_memory_budget_section_with_per_pool_shares_and_usage() {
     cleanup_scope();
-    // Default persistent runtimes use the embedded single-file artifact: WAL
-    // appends are synchronous artifact writes, not a resident writer/queue.
+    // A fresh local store uses the native pager and its WAL writer.
     let dir = tempfile::tempdir().expect("tempdir");
     let db_path = dir.path().join("data.rdb");
     let rt =
@@ -1648,6 +1647,8 @@ fn red_stats_exposes_the_memory_budget_section_with_per_pool_shares_and_usage() 
     expected_metrics.push("pressure_reclamations_triggered");
     expected_metrics.push("pressure_bytes_reclaimed");
     expected_metrics.push("high_water_bytes");
+    expected_metrics.push("working_set_percent");
+    expected_metrics.push("bounded_disk_residency");
     assert_eq!(
         metrics, expected_metrics,
         "documented budget field names, in order"
@@ -1700,9 +1701,11 @@ fn red_stats_exposes_the_memory_budget_section_with_per_pool_shares_and_usage() 
     );
     assert!(total_share > 0, "a real budget reaches the pools");
 
-    // Usage is live, not a placeholder: resident rows show up in the segment
-    // arena, embedded WAL appends retain no resident buffer to report, and the
-    // shared total is the sum of the per-pool rows.
+    assert_eq!(budget_unsigned(&rt, "bounded_disk_residency"), 1);
+    assert!(matches!(
+        budget_unsigned(&rt, "working_set_percent"),
+        25 | 50 | 75 | 100
+    ));
     exec(&rt, "CREATE TABLE budget_probe (id INT, body TEXT)");
     for id in 0..32 {
         exec(
@@ -1742,10 +1745,9 @@ fn red_stats_exposes_the_memory_budget_section_with_per_pool_shares_and_usage() 
         used_of(&Value::text("segment_arena"), "used_bytes") > 0,
         "resident rows must be visible in the segment arena pool"
     );
-    assert_eq!(
-        used_of(&Value::text("wal_buffers"), "used_bytes"),
-        0,
-        "embedded artifact WAL writes should not report disk occupancy as memory"
+    assert!(
+        used_of(&Value::text("wal_buffers"), "used_bytes") > 0,
+        "the paged store accounts for its resident WAL writer"
     );
 
     // The section is part of the unfiltered profiling scan too.

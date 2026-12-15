@@ -340,7 +340,10 @@ fn embedded_startup_bounds_snapshot_reads() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("embedded.rdb");
     {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        let runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
+        )
+        .expect("snapshot fixture");
         runtime
             .execute_query("CREATE TABLE startup_rows (id INTEGER PRIMARY KEY, payload TEXT)")
             .unwrap();

@@ -12,8 +12,15 @@ export const sections = [
   { id: 'lab', label: 'Lab', entry: 'lab', icon: 'M9 3h6 M10 3v7L4 20h16l-6-10V3 M7 15h10' },
 ]
 // Only the reader-facing reference families below are published from the archive.
+export const typeGroups = {
+  'Choosing a type': ['overview', 'validation'],
+  'Values and units': ['primitives', 'temporal', 'temperature'],
+  'Domain types': ['network', 'geo', 'locale'],
+  'Links and credentials': ['references', 'secrets'],
+}
+
 export const families = {
-  types: ['overview', 'primitives', 'temporal', 'temperature', 'network', 'geo', 'locale', 'references', 'secrets', 'validation'],
+  types: Object.values(typeGroups).flat(),
   graph: ['model', 'pathfinding', 'centrality', 'community', 'cycles', 'properties', 'topology'],
   vectors: ['hnsw', 'ivf', 'quantization', 'simd', 'tiered-search'],
 }
@@ -51,12 +58,13 @@ export const examples = {
   neighbors: ['Flights from Lisbon', "SELECT destination, minutes, fare_cents\nFROM flight_network\nWHERE origin = 'LIS'\nORDER BY minutes"],
   coordinates: ['Map the example airports', "SELECT code, position FROM flight_airport_points\nWHERE code IN ('MCO', 'GRU', 'GIG', 'LHR', 'LIS', 'MAD', 'FCO', 'JFK')\nORDER BY code"],
   primitives: ['Inspect flight values', "SELECT origin, destination, minutes, fare_cents,\n       minutes < 120 AS short_flight\nFROM flight_network WHERE route_id = 2"],
-  temporal: ['Declare a date column', 'CREATE TABLE IF NOT EXISTS demo_calendar (day DATE NOT NULL)'],
+  overview: ['Compare a gate label with a count', "SELECT CAST('0012' AS TEXT) AS gate,\n       CAST('0012' AS INTEGER) AS seats"],
+  temporal: ['Distinguish two scans in one second', 'SELECT CAST(1705312200125 AS TIMESTAMPMS) AS first_scan,\n       CAST(1705312200890 AS TIMESTAMPMS) AS second_scan'],
   temperature: ['Convert Celsius to Fahrenheit', "SELECT TEMPERATURE_VALUE(CAST('20 C' AS TEMPERATURE), 'F') AS fahrenheit"],
-  network: ['Declare an IPv4 column', 'CREATE TABLE IF NOT EXISTS demo_peers (peer IPV4 NOT NULL)'],
+  network: ['Normalize a service endpoint', "SELECT CAST('192.0.2.15' AS IPV4) AS peer,\n       CAST('00443' AS PORT) AS port"],
   locale: ['Compare airport country codes and currencies', 'SELECT airport_code, alpha2, alpha3, local_currency\nFROM flight_airport_locales ORDER BY airport_code'],
-  validation: ['Convert an integer to a float', 'SELECT CAST(42 AS FLOAT) AS number'],
-  references: ['Declare a node reference', 'CREATE TABLE IF NOT EXISTS demo_links (target NODEREF)'],
+  validation: ['Normalize a country and currency', "SELECT CAST('br' AS COUNTRY2) AS country,\n       CAST('brl' AS CURRENCY) AS currency"],
+  references: ['Link two airport nodes', 'SELECT CAST(42 AS NODEREF) AS origin,\n       CAST(43 AS NODEREF) AS destination'],
   secrets: ['Mask a meeting point', "SELECT airport_code, CASE WHEN airport_code = 'LIS'\n  THEN guide.arrival.meeting_point ELSE '***' END AS display_point\nFROM airport_guides ORDER BY airport_code"],
   ivf: ['Assign airports to two centroids', `SELECT code, CASE WHEN ${lisbonDistance}\n  < ${madridDistance} THEN 'LIS' ELSE 'MAD' END AS centroid\n${routeAirports}`],
   quantization: ['Encode longitude as one bit', `SELECT code, CASE WHEN longitude >= 0.0 THEN 1 ELSE 0 END AS east_bit\n${routeAirports}`],

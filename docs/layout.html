@@ -17,6 +17,10 @@
 </head>
 <body data-theme="application" data-color-scheme="light" class="{{pageClass}}" data-density="{{density}}" data-root="{{root}}">
   <script>
+    // Keep the mobile menu closed until workspace.js restores navigation state.
+    if (document.body.classList.contains('reader') && matchMedia('(max-width: 48rem)').matches) {
+      document.body.classList.add('menu-closed')
+    }
     // Restore explicit choices before the first paint, including on offline pages.
     try {
       const body = document.body.dataset
