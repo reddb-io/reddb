@@ -9,7 +9,7 @@
 {#if !result.rows.length}
   <p class="tool-message">This collection is empty.</p>
 {:else if view === 'kv'}
-  <DescriptionList class="collection-pairs" gap="sm" aria-label="Key–value entries"
+  <DescriptionList gap="sm" aria-label="Key–value entries"
     items={result.rows.map(([key, value]) => ({ term: display(key), detail: display(value) }))}/>
 {:else}
   <div class="tools-row tools-form"><label>Document <select aria-label="Document" bind:value={index}>

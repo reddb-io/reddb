@@ -293,7 +293,7 @@ test('navbar search opens the matching heading from the landing, reader and mobi
     await page.waitForURL(url + 'types/geo/#geopoint')
     assert.equal(await page.locator(':target').textContent(), 'GeoPoint')
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true)
-    await page.getByRole('button', { name: 'Toggle contents' }).click()
+    await page.getByRole('button', { name: 'Contents', exact: true }).click()
     await page.locator('#docs-search button').click()
     await input.fill('Longitude')
     await page.getByRole('link', { name: 'Longitude · Geo Types', exact: true }).click()
@@ -1345,7 +1345,7 @@ test('editing a route keeps the displayed SQL highlighted', async () => {
   } finally { await page.close() }
 })
 
-test('the navbar centers desktop search and keeps all four mobile actions reachable', async () => {
+test('the navbar centers desktop search and keeps all five mobile actions reachable', async () => {
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, reducedMotion: 'reduce' })
   try {
     await page.goto(url)
@@ -1372,14 +1372,14 @@ test('the navbar centers desktop search and keeps all four mobile actions reacha
         }
       }
     }
-    const actions = [search, header.getByRole('link', { name: /GitHub/ }), header.getByRole('link', { name: 'Sign up' }), header.getByRole('button', { name: 'Explore data' })]
+    const actions = [search, header.getByRole('button', { name: 'Quick preferences' }), header.getByRole('link', { name: /GitHub/ }), header.getByRole('link', { name: 'Sign up' }), header.getByRole('button', { name: 'Explore data' })]
     let right = 0
     for (const action of actions) {
       const box = await action.boundingBox()
       assert.ok(box && box.x >= right - 1 && box.x + box.width <= 320)
       right = box.x + box.width
     }
-    assert.equal(await actions[2].getAttribute('href'), 'https://app.reddb.io/register?source=docs')
+    assert.equal(await actions[3].getAttribute('href'), 'https://app.reddb.io/register?source=docs')
   } finally { await page.close() }
 })
 
@@ -1537,6 +1537,43 @@ test('previous Guide bookmarks retain their query and heading under the section 
   } finally { await page.close() }
 })
 
+test('reader uses the native panel disclosure, resize keys and quick preferences', async () => {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 } })
+  try {
+    await page.goto(url + 'guide/getting-started/')
+    const toggle = page.locator('[data-sidebar-toggle]')
+    await toggle.waitFor()
+    assert.equal(await page.locator('.breadcrumb button').count(), 0)
+    const panel = page.locator('[data-sidebar-dock]')
+    const rail = page.locator('[data-sidebar-rail]')
+    const initialRail = await rail.boundingBox()
+    const initial = await panel.boundingBox()
+    await panel.getByRole('separator').press('ArrowRight')
+    const resized = await panel.boundingBox()
+    assert.ok(resized.width > initial.width)
+    await toggle.press('Enter')
+    assert.equal(await toggle.getAttribute('aria-expanded'), 'false')
+    await toggle.press('Space')
+    assert.equal((await panel.boundingBox()).width, resized.width)
+    const trigger = page.getByRole('button', { name: 'Quick preferences' })
+    await trigger.click()
+    const popup = page.getByRole('dialog', { name: 'Quick preferences' })
+    for (const name of ['Tiny', 'Compact', 'Spacious', 'Comfortable']) {
+      await popup.getByText(name, { exact: true }).click()
+      assert.equal(await page.locator('body').getAttribute('data-density'), name.toLowerCase())
+      if (name === 'Compact') assert.ok((await rail.boundingBox()).width < initialRail.width)
+      if (name === 'Comfortable') assert.equal((await rail.boundingBox()).width, initialRail.width)
+    }
+    await popup.getByText('Dark', { exact: true }).click()
+    assert.equal(await page.locator('body').getAttribute('data-color-scheme'), 'dark')
+    await page.emulateMedia({ colorScheme: 'light' })
+    await popup.getByText('System', { exact: true }).click()
+    assert.equal(await page.locator('body').getAttribute('data-color-scheme'), 'light')
+    await page.keyboard.press('Escape')
+    await popup.waitFor({ state: 'hidden' })
+  } finally { await page.close() }
+})
+
 test('the native rail fills its reader column down to the console and scrolls on short screens', async () => {
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } })
   try {
@@ -1578,7 +1615,7 @@ test('closing contents gives its column to the article on guide and reference pa
       const rail = await page.locator('.rail').boundingBox()
       assert.equal((await page.locator('main').boundingBox()).x, rail.x + rail.width, path)
       assert.ok(closed.width >= open.width + column.width - 1, path)
-      await page.getByRole('button', { name: 'Toggle contents' }).click()
+      await page.getByRole('button', { name: 'Show Contents' }).click()
       assert.equal((await article.boundingBox()).width, open.width, path)
     }
   } finally { await page.close() }
@@ -1592,22 +1629,22 @@ test('the rail and dock can reopen contents on the current page or in another se
       await page.goto(path)
       const menu = page.locator('#sidebar')
       const rail = page.getByRole('navigation', { name: 'Documentation sections' })
-      const toggle = page.getByRole('button', { name: 'Toggle contents', includeHidden: true })
+      const toggle = width === 375 ? rail.getByRole('button', { name: 'Contents' }) : menu.locator('[data-sidebar-toggle]')
       if (width === 375) await toggle.click()
-      await menu.getByRole('button', { name: 'Hide contents' }).click()
+      await menu.getByRole('button', { name: /^(Close|Hide) Contents$/ }).click()
       if (width === 375) await rail.getByRole('button', { name: 'Contents' }).press('Enter')
       else await rail.getByRole('link', { name: 'Drivers' }).press('Enter')
       assert.equal(page.url(), path)
       assert.equal(await menu.isVisible(), true)
       assert.equal(await toggle.getAttribute('aria-expanded'), 'true')
-      await menu.getByRole('button', { name: 'Hide contents' }).click()
+      await menu.getByRole('button', { name: /^(Close|Hide) Contents$/ }).click()
       if (width === 375) {
         await rail.getByRole('button', { name: 'Contents' }).click()
         await menu.locator('.section-picker').getByRole('link', { name: 'Types' }).click()
       } else await rail.getByRole('link', { name: 'Types' }).click()
       await page.waitForURL(url + 'types/')
       await menu.getByRole('link', { name: 'Geo Types' }).waitFor()
-      await menu.getByRole('button', { name: 'Hide contents' }).click()
+      await menu.getByRole('button', { name: /^(Close|Hide) Contents$/ }).click()
       await page.reload()
       assert.equal(await menu.isVisible(), false)
     } finally { await page.close() }
@@ -1652,6 +1689,7 @@ test('the reader keeps graph SQL beside its contract and returns it to reading o
     const drawer = page.getByRole('dialog', { name: 'Data explorer' })
     await drawer.waitFor()
     assert.equal(await example.isVisible(), false)
+    await drawer.evaluate(el => Promise.all(el.getAnimations().map(animation => animation.finished)))
     assert.ok(Math.abs((await drawer.boundingBox()).x - right.x) < 2)
     await closeExplorer(page)
     assert.equal(await example.isVisible(), true)
@@ -1660,7 +1698,7 @@ test('the reader keeps graph SQL beside its contract and returns it to reading o
     assert.ok(inline.y >= narrow.y + narrow.height - 1)
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
     await page.locator('[data-bottom-navigation]').getByRole('button', { name: 'Contents' }).click()
-    assert.deepEqual(await page.locator('.section-picker a').allTextContents(), sections)
+    assert.deepEqual(await page.locator('.section-picker a').evaluateAll(links => links.map(link => link.textContent.trim())), sections)
   } finally { await page.close() }
 })
 
@@ -1670,7 +1708,7 @@ test('reader controls, editable results, recovery and independent tabs', async (
   const wasm = []
   page.on('request', req => { if (req.url().includes('.wasm')) wasm.push(req.url()) })
   await page.goto(url + 'algorithms/')
-  const menu = page.getByRole('button', { name: 'Toggle contents' })
+  const menu = page.locator('[data-sidebar-toggle]')
   await menu.click()
   assert.equal(await page.locator('#sidebar').isVisible(), false)
   await page.reload()
@@ -1826,7 +1864,7 @@ test('narrow dock keeps its captions inside each action and switches between con
     assert.equal(await menu.isVisible(), false)
     await page.getByRole('button', { name: 'Maximize panel' }).tap()
     await guide.tap()
-    await menu.getByRole('button', { name: 'Hide contents' }).tap()
+    await menu.getByRole('button', { name: /^(Close|Hide) Contents$/ }).tap()
     assert.equal(await consoleToggle.getAttribute('aria-expanded'), 'false')
     assert.equal(await page.locator('main').evaluate(el => el.inert), false)
     await guide.tap()

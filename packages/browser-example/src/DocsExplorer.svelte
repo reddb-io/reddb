@@ -2,6 +2,7 @@
   declare const __FLIGHT_SAMPLE_SIZE__: { downloadMB: number; storageMB: number }
 </script>
 <script lang="ts">
+  import { Heading } from '@reddb-io/design-system/base'
   import Input from '../vendor/docs-ds/kits/base/dist/src/Input.svelte'
   import Drawer from '../vendor/docs-ds/kits/base/dist/src/Drawer.svelte'
   import Button from '../vendor/docs-ds/kits/base/dist/src/Button.svelte'
@@ -92,7 +93,7 @@
 </script>
 <Drawer bind:open onopenchange={value => { if (!value) closed() }} title="Data explorer" side="right" class={'explorer' + (wide ? ' wide' : '')}>
   {#snippet header({ close })}
-    <div class="tools-row drawer-title"><h2>Data explorer</h2>
+    <div class="tools-row drawer-title"><Heading level={2}>Data explorer</Heading>
       <Button class="explorer-resize" variant="secondary" icon={wide ? 'restore' : 'maximize'} aria-pressed={wide} onclick={() => wide = !wide}>{wide ? 'Restore size' : 'Maximize explorer'}</Button>
       <Button variant="ghost" icon="x" onclick={close}>Close explorer</Button>
     </div>
