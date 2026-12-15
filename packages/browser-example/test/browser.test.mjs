@@ -385,6 +385,34 @@ test('official DS marks/fonts remain byte-identical and light/dark layouts pass 
 })
 
 
+test('quick preferences follow the system, allow overrides and reset on reload', async () => {
+  const browser = await chromium.launch()
+  try {
+    const page = await browser.newPage({ colorScheme: 'light' })
+    await ready(page)
+    const root = page.locator('html')
+    const panel = page.getByRole('dialog', { name: 'Preferências rápidas' })
+    const option = name => panel.getByRole('button', { name, exact: true })
+    await page.getByRole('button', { name: 'Preferências rápidas' }).click()
+    await option('Sistema').click()
+    await page.locator('html[data-color-scheme="light"]').waitFor()
+    await page.emulateMedia({ colorScheme: 'dark' })
+    await page.locator('html[data-color-scheme="dark"]').waitFor()
+    await option('Escuro').click()
+    await page.emulateMedia({ colorScheme: 'light' })
+    for (const [label, density] of [['Mínima', 'tiny'], ['Confortável', 'comfortable'], ['Compacta', 'compact'], ['Espaçosa', 'spacious']]) {
+      await option(label).click()
+      assert.equal(await root.getAttribute('data-density'), density)
+      assert.equal(await option(label).getAttribute('aria-pressed'), 'true')
+    }
+    assert.equal(await root.getAttribute('data-color-scheme'), 'dark')
+    await option('Claro').click()
+    await page.reload()
+    assert.equal(await root.getAttribute('data-color-scheme'), 'dark')
+    assert.equal(await root.getAttribute('data-density'), 'compact')
+  } finally { await browser.close() }
+})
+
 test('query workspace follows the DS reference with a code editor, real result grid and keyboard execution', async () => {
   const browser = await chromium.launch({ headless: true })
   try {
@@ -425,8 +453,12 @@ test('query workspace follows the DS reference with a code editor, real result g
     await page.getByRole('textbox', { name: 'Consulta RQL' }).fill("SELECT 'sem rede' AS modo, 42 AS resposta FROM notes")
     await page.keyboard.press('Control+Enter')
     await page.getByRole('gridcell', { name: 'sem rede', exact: true }).waitFor()
-    await page.getByRole('switch', { name: 'Tema escuro' }).click()
+    const preferences = page.getByRole('button', { name: 'Preferências rápidas' })
+    const panel = page.getByRole('dialog', { name: 'Preferências rápidas' })
+    await preferences.click()
+    await panel.getByRole('button', { name: 'Claro', exact: true }).click()
     assert.equal(await page.locator('html').getAttribute('data-color-scheme'), 'light')
+    await page.keyboard.press('Escape')
     await page.setViewportSize({ width: 390, height: 844 })
     const mobileEditor = await page.locator('#sql').boundingBox()
     const mobileResults = await page.locator('#query-result').boundingBox()
@@ -435,7 +467,13 @@ test('query workspace follows the DS reference with a code editor, real result g
     assert.ok(mobileFile.y >= mobileResults.y + mobileResults.height, 'local file controls follow the query on phones')
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth), true)
     await page.getByRole('button', { name: 'Menu', exact: true }).click()
-    assert.equal(await page.getByRole('switch', { name: 'Tema escuro' }).isChecked(), false)
+    await preferences.click()
+    assert.equal(await panel.getByRole('button', { name: 'Claro' }).getAttribute('aria-pressed'), 'true')
+    await panel.getByRole('button', { name: 'Espaçosa' }).click()
+    assert.equal(await page.locator('html').getAttribute('data-density'), 'spacious')
+    await page.keyboard.press('Escape')
+    await panel.waitFor({ state: 'hidden' })
+    await page.getByRole('gridcell', { name: 'sem rede', exact: true }).waitFor()
     assert.equal(await page.getByRole('link', { name: 'Guia JS/TS', exact: true }).isVisible(), true)
     await page.keyboard.press('Escape')
     assert.equal(await page.getByRole('button', { name: 'Menu', exact: true }).getAttribute('aria-expanded'), 'false')
