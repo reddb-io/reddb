@@ -41,4 +41,6 @@ export interface HistogramContract {
          * chart's own Density-sized height under its accessible name.
          */
     loading?: ChartLoading;
+    /** Displays vertical dashed mean (`avg`) and `p95` statistical markers over the distribution. */
+    showMarkers?: boolean;
 }

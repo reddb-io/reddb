@@ -1,5 +1,5 @@
 import { typeRoleMerge } from "@reddb-io/design-system/base/recipes";
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "@reddb-io/design-system/base/recipes";
 
 /**
  * The figure every LayerChart-powered chart renders (ADR 0013): it bridges each
@@ -15,7 +15,7 @@ import { tv, type VariantProps } from "tailwind-variants";
  */
 export const chartFigure = tv({
   base: [
-    "relative m-0 p-[var(--reddb-spatial-inset-sm)] text-foreground",
+    "relative m-0 p-[var(--reddb-composition-inset,var(--reddb-spatial-inset-sm))] text-foreground",
     "[--color-surface-100:var(--reddb-color-background)]",
     "[--color-surface-200:var(--reddb-color-muted)]",
     "[--color-surface-300:var(--reddb-color-muted)]",
@@ -25,12 +25,12 @@ export const chartFigure = tv({
   variants: {
     /** The Series Role (1–6) the chart's marks are drawn in. */
     series: {
-      1: "[--color-primary:var(--reddb-color-series-1)]",
-      2: "[--color-primary:var(--reddb-color-series-2)]",
-      3: "[--color-primary:var(--reddb-color-series-3)]",
-      4: "[--color-primary:var(--reddb-color-series-4)]",
-      5: "[--color-primary:var(--reddb-color-series-5)]",
-      6: "[--color-primary:var(--reddb-color-series-6)]",
+      1: "[--color-primary:var(--reddb-composition-accent,var(--reddb-color-series-1))]",
+      2: "[--color-primary:var(--reddb-composition-accent,var(--reddb-color-series-2))]",
+      3: "[--color-primary:var(--reddb-composition-accent,var(--reddb-color-series-3))]",
+      4: "[--color-primary:var(--reddb-composition-accent,var(--reddb-color-series-4))]",
+      5: "[--color-primary:var(--reddb-composition-accent,var(--reddb-color-series-5))]",
+      6: "[--color-primary:var(--reddb-composition-accent,var(--reddb-color-series-6))]",
     },
     /**
      * A fluid chart takes its container's width and never sets it: its drawing

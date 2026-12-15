@@ -10,6 +10,8 @@
   import { lazyChart } from "../chart-loader.svelte";
   import { compositeSkeletonShape } from "../core/chart-skeleton";
   import type { ChartLoading } from "../chart-loading";
+  import ChartHoverTooltip from "./ChartHoverTooltip.svelte";
+  import type { ChartTooltipPayload } from "../core/chart-tooltip";
   interface Props {
     model: CompositeModel;
     layoutMode: ChartLayout;
@@ -40,6 +42,7 @@
   let probe: HTMLElement;
   let rhythm = $state(COMFORTABLE_CHART_RHYTHM);
   let keyboard = $state(false);
+  let hoverPos = $state<{ x: number; y: number } | null>(null);
   const chart = lazyChart(compositeChartEngine, () => figure, () => loading);
   onMount(() => observeChartRhythm(probe, next => rhythm = next));
   const fills = $derived(fill || height === "fill");
@@ -47,14 +50,36 @@
   const drawingHeight = $derived(Math.max(1, box?.height ? Math.floor(box.height) : typeof height === "number" ? height : rhythm.row * chartRows(layoutMode, 10, size)));
   const layout = $derived(compositeLayout(model, drawingWidth, drawingHeight, orientation === "horizontal", presentation, primaryAxis, secondaryAxis, formatX));
   const inspection = $derived(compositeInspection(model, hiddenSeries, chartTimeIndex(model.samples, activeX, sample => sample.key), primaryAxis, secondaryAxis, formatX, legend === "compact"));
+  const seriesPaintById = $derived(new Map(model.series.map((s) => [s.id, s.paint])));
+  const hoverTooltip = $derived<ChartTooltipPayload | null>(
+    interactive && hoverPos && !inspection.empty && inspection.readings.length > 0
+      ? {
+          x: hoverPos.x,
+          y: hoverPos.y,
+          containerWidth: drawingWidth,
+          containerHeight: drawingHeight,
+          title: inspection.sampleLabel,
+          items: inspection.readings.map((reading) => ({
+            id: reading.id,
+            label: reading.label,
+            value: reading.value,
+            color: seriesPaintById.get(reading.id),
+          })),
+        }
+      : null,
+  );
   function pointer(event: PointerEvent): void {
     if (!interactive || !model.samples.length) return;
     const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
+    hoverPos = { x: event.clientX - rect.left, y: event.clientY - rect.top };
     const horizontal = orientation === "horizontal";
     const position = horizontal ? event.clientY - rect.top - layout.padding.top : event.clientX - rect.left - layout.padding.left;
     const fraction = Math.max(0, Math.min(1, position / (horizontal ? layout.plotHeight : layout.plotWidth)));
     keyboard = false;
     onactivechange(model.samples[compositeNearest(model.samples, model.sampleDomain[0] + fraction * (model.sampleDomain[1] - model.sampleDomain[0]))]!.key);
+  }
+  function leavePointer(): void {
+    hoverPos = null;
   }
   function key(event: KeyboardEvent): void {
     if (!interactive) return;
@@ -106,12 +131,13 @@
       aria-describedby={interactive ? `${uid}-help` : undefined}
       aria-valuemin={interactive ? 0 : undefined} aria-valuemax={interactive ? Math.max(0, model.samples.length - 1) : undefined}
       aria-valuenow={interactive ? inspection.index : undefined} aria-valuetext={interactive ? inspection.announcement : undefined}
-      onpointermove={pointer} onpointerdown={pointer} onkeydown={key} onblur={() => keyboard = false}>
+      onpointermove={pointer} onpointerdown={pointer} onpointerleave={leavePointer} onkeydown={key} onblur={() => { keyboard = false; hoverPos = null; }}>
       {#if chart.Engine}
         {@const Engine = chart.Engine}
         <Engine {model} {layout} {hiddenSeries} {presentation} cursor={interactive ? chartCursor(activeX, model.sampleDomain) : undefined} />
       {:else}<div data-chart-placeholder aria-hidden="true" class="h-full w-full"><Skeleton shape={compositeSkeletonShape(model, orientation)} class="h-full max-w-none" /></div>{/if}
       {#if inspection.empty}<div data-composite-empty class={styles.empty()}>{inspection.empty}</div>{/if}
+      <ChartHoverTooltip payload={hoverTooltip} />
     </div>
     {#if interactive}
       <div data-chart-tooltip aria-live={keyboard ? "polite" : "off"} class={readoutMode === "hidden" ? "sr-only" : `${styles.readout()} ${chartReadout(layoutMode, readoutMode)}`}>

@@ -1,4 +1,4 @@
-import { tv } from "tailwind-variants";
+import { tv } from "@reddb-io/design-system/base/recipes";
 
 /** Container-responsive workspace regions, independent of host viewport. */
 export const applicationWorkspace = tv({

@@ -1,7 +1,7 @@
 // ControlGroup's public appearance seam. Its gap resolves through the local
 // Density scope; orientation changes arrangement, never an appearance axis.
 
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 
 export const CONTROL_GROUP_ORIENTATIONS = ["horizontal", "vertical"] as const;
 export type ControlGroupOrientation = (typeof CONTROL_GROUP_ORIENTATIONS)[number];

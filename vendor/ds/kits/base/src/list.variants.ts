@@ -1,4 +1,4 @@
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 
 const GAP = {
   sm: "gap-[var(--reddb-spatial-gap-sm)]",

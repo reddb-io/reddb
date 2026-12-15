@@ -1,5 +1,5 @@
 // ScrollArea's structural overflow seam. Its inset stays a live Density role.
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 
 const ORIENTATION = {
   vertical: "overflow-x-hidden overflow-y-auto",

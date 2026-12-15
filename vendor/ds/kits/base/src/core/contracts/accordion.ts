@@ -1,4 +1,5 @@
 import type { AccordionItem } from "../../accordion.variants";
+import type { SectionHeadingLevel } from "../../section-heading.variants";
 
 /** Canonical portable Accordion properties, shared by native adapters. */
 export interface AccordionContract {
@@ -21,6 +22,16 @@ export interface AccordionContract {
      * its own item.
      */
     disabled?: boolean;
+/**
+     * Outline depth of each section header (`1`–`6`), keeping the document heading hierarchy
+     * unbroken when nested beneath a section heading. Defaults to `3`.
+     */
+    headingLevel?: SectionHeadingLevel;
+/**
+     * Keeps closed panels in the served HTML with `hidden="until-found"`, so search engines,
+     * LLMs and browser find-in-page (`Ctrl+F`) can read and auto-reveal collapsed answers.
+     */
+    hiddenUntilFound?: boolean;
 /** Extra classes merged onto every section's trigger Button. */
     triggerClass?: string;
 /** Extra classes merged onto every section's content region. */

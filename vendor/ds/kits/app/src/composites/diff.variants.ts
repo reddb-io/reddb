@@ -1,4 +1,4 @@
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "@reddb-io/design-system/base/recipes";
 import { typeRoleMerge } from "@reddb-io/design-system/base/recipes";
 
 export const DIFF_MODES = ["inline", "side-by-side"] as const;

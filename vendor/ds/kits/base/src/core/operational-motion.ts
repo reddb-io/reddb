@@ -1,3 +1,5 @@
+import { calmScope, REDUCED_MOTION_QUERY, watchMotion } from "./motion-preference";
+
 /** Native visibility/motion observation with adapter-owned cleanup. */
 export function observeActivity(
   element: Element,
@@ -9,7 +11,7 @@ export function observeActivity(
     change(false);
     return () => {};
   }
-  const media = win.matchMedia?.("(prefers-reduced-motion: reduce)");
+  let reduced = false;
   const bounds = element.getBoundingClientRect();
   let inView =
     typeof win.IntersectionObserver !== "function" ||
@@ -19,7 +21,7 @@ export function observeActivity(
       bounds.right >= 0 &&
       bounds.top <= win.innerHeight &&
       bounds.left <= win.innerWidth);
-  const update = () => change(inView && !doc.hidden && !media?.matches);
+  const update = () => change(inView && !doc.hidden && !reduced);
   const observer =
     typeof win.IntersectionObserver === "function"
       ? new win.IntersectionObserver((entries) => {
@@ -29,12 +31,14 @@ export function observeActivity(
       : undefined;
   observer?.observe(element);
   doc.addEventListener("visibilitychange", update);
-  media?.addEventListener("change", update);
-  update();
+  const stopMotion = watchMotion(element, (next) => {
+    reduced = next;
+    update();
+  });
   return () => {
     observer?.disconnect();
     doc.removeEventListener("visibilitychange", update);
-    media?.removeEventListener("change", update);
+    stopMotion();
   };
 }
 /** Semantics update immediately; only paint receives an optional fade. */
@@ -81,7 +85,8 @@ export function transferPresentation(
     !to ||
     from === to ||
     doc.hidden ||
-    win?.matchMedia?.("(prefers-reduced-motion: reduce)").matches
+    calmScope(host) || calmScope(from) || calmScope(to) ||
+    win?.matchMedia?.(REDUCED_MOTION_QUERY).matches
   )
     return () => {};
   const a = from.getBoundingClientRect(),

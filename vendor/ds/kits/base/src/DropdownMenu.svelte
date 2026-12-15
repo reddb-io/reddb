@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { getContext } from "svelte";
+  import { CONTROL_SIZE_CONTEXT, resolveControlSize, type ControlSize } from "./core/control-size";
   import { portalAppearance } from "./portal-appearance.svelte";
   import type { Snippet } from "svelte";
   import { DropdownMenu as Bits, Toolbar } from "bits-ui";
@@ -69,7 +71,7 @@
     open = $bindable(false),
     onopenchange,
     variant = "secondary",
-    size = "md",
+    size: ownSize,
     side = "bottom",
     align = "start",
     sideOffset = 8,
@@ -79,11 +81,13 @@
     class: className,
   }: Props = $props();
 
+  const groupSize = getContext<ControlSize | undefined>(CONTROL_SIZE_CONTEXT);
+  const resolvedSize = $derived(resolveControlSize(ownSize, groupSize));
   const uid = $props.id();
   const contentId = `${uid}-menu`;
   const groups = $derived(dropdownMenuGroups(items));
   const hasIcons = $derived(dropdownMenuItems(items).some((item) => item.icon !== undefined));
-  const slots = $derived(dropdownMenu({ size }));
+  const slots = $derived(dropdownMenu({ size: resolvedSize }));
 
   function choose(item: DropdownMenuItem): void {
     item.onselect?.();
@@ -110,7 +114,7 @@
     data-dropdown-menu-trigger
     aria-label={triggerLabel}
     {variant}
-    {size}
+    size={resolvedSize}
   >
     {#if trigger}{@render trigger()}{:else}{triggerLabel}{/if}
   </Button>

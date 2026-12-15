@@ -37,4 +37,14 @@ export interface KpiCardContract {
          * `neutral`.
          */
     tone?: KpiCardTone;
+    /**
+         * Density layout mode: `"default"` renders the full card with comparison copy;
+         * `"compact"` switches to a wallboard/NOC layout with tight insets, inline delta badge,
+         * and zero wasted whitespace under `tiny` density.
+         */
+    layout?: "default" | "compact";
+    /** Optional 0–100 target/SLA fill percentage rendered as a hairline bottom progress meter. */
+    progress?: number | null;
+    /** Optional real-time tick direction (`"up" | "down" | "flat"`) highlighting live updates. */
+    tick?: "up" | "down" | "flat";
 }

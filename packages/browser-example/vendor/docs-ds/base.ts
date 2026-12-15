@@ -37,3 +37,5 @@ export { default as Text } from "../../../../vendor/ds/kits/base/src/Text.svelte
 export type { ImageAsset } from "../../../../vendor/ds/kits/base/src/image.variants";
 export type { ButtonVariant } from "./kits/base/dist/src/button.variants";
 export { default as Card } from "../../../../vendor/ds/kits/base/src/Card.svelte";
+export { CONTROL_SIZE_CONTEXT } from "./kits/base/dist/src/core/control-size";
+export type { SectionHeadingLevel } from "../../../../vendor/ds/kits/base/src/section-heading.variants";

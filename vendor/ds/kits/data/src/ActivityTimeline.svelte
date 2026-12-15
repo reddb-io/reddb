@@ -34,7 +34,7 @@
     <ol class={styles.rows()}>
       {#each model.rows as row (row.id)}
         <li class={styles.row()}>
-          <div class={styles.header()}><p class={styles.title()}>{row.label}{#if row.context}<span class="font-regular text-ink-muted">{" · "}{row.context}</span>{/if}</p>{#if row.value}<span class="text-body tabular-nums">{row.value}</span>{/if}</div>
+          <div class={styles.header()}><p class={styles.title()}>{row.label}{#if row.context}<span class="font-regular text-ink-muted">{" · "}{row.context}</span>{/if}</p>{#if row.value}<span class="text-body numeric">{row.value}</span>{/if}</div>
           <div class={styles.header()}><p class={styles.meta()}>{row.summary ?? ""}</p>{#if row.detail}<p class={styles.meta()}>{row.detail}</p>{/if}</div>
           <div data-activity-track aria-hidden="true" class={styles.track()} style:height={`calc(var(--reddb-spatial-gap-md) * ${Math.max(1, ...row.events.map(event => event.lane + 1))})`}>
             {#each row.events as event (event.id)}<span data-activity-event={event.id} class={styles.event()} style:left={`${event.left}%`} style:width={event.start === event.end ? "1px" : `${event.width}%`} style:top={`calc(var(--reddb-spatial-gap-md) * ${event.lane})`} style:height="var(--reddb-spatial-gap-sm)" style:background={`var(--reddb-color-series-${event.series ?? 1})`}></span>{/each}

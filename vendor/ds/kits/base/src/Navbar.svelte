@@ -94,8 +94,7 @@
       <Logo href={mark.href} label={mark.label} on={mark.on} onclick={mark.onselect} size={NAVBAR_LOGO_SYMBOL_PX} class={styles.logo()} />
     {:else if mark}
       <Logo on={mark.on} size={NAVBAR_LOGO_SYMBOL_PX} class={styles.logo()} />
-    {/if}
-    {#if leading}<div data-navbar-leading class={styles.leading()}>{@render leading()}</div>{/if}
+    {/if}{#if leading}<div data-navbar-leading class={styles.leading()}>{@render leading()}</div>{/if}
   </div>
 {/snippet}
 

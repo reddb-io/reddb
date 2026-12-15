@@ -1,12 +1,15 @@
 <script lang="ts">
   import type { ToolbarContract } from "../core/contracts/toolbar";
   import { Toolbar as Bits } from "bits-ui";
-  import { tick, untrack } from "svelte";
+  import { getContext, setContext, tick, untrack } from "svelte";
   import { Button, DropdownMenu, Link, quietControl } from "@reddb-io/design-system/base";
   import {
+    CONTROL_SIZE_CONTEXT,
     collapseTail,
     observeRowCollapse,
+    resolveControlSize,
     rowEntries,
+    type ControlSize,
     type RowCollapseObserver,
   } from "@reddb-io/design-system/base/recipes";
   import { toolbarFocusAfterCollapse, toolbarMenuItems, toolbarOverflow } from "./command-surfaces.behavior";
@@ -21,13 +24,16 @@
     label,
     items = [],
     orientation = "horizontal",
-    size = "md",
+    size: ownSize,
     loop = true,
     overflow = "wrap",
     moreLabel = "More",
     class: className,
   }: Props = $props();
 
+  const groupSize = getContext<ControlSize | undefined>(CONTROL_SIZE_CONTEXT);
+  const size = $derived(resolveControlSize(ownSize, groupSize));
+  setContext(CONTROL_SIZE_CONTEXT, untrack(() => resolveControlSize(ownSize, groupSize)));
   const policy = $derived(toolbarOverflow(orientation, overflow));
   const slots = $derived(toolbar({ orientation, size, overflow: policy }));
   let root = $state<HTMLElement>();

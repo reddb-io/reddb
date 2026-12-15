@@ -2,6 +2,7 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
   import type { HTMLAnchorAttributes } from "svelte/elements";
+  import { safeRel } from "./core/link";
   import { link } from "./link.variants";
 
   interface Props extends Omit<HTMLAnchorAttributes, "children" | "class" | "href"> {
@@ -13,9 +14,10 @@
     children?: Snippet;
   }
 
-  const { href, class: className, children, ...rest }: Props = $props();
+  const { href, target, rel, class: className, children, ...rest }: Props = $props();
+  const resolvedRel = $derived(safeRel(target, rel));
 </script>
 
-<a {...rest} {href} data-link class={link({ class: className })}>
+<a {...rest} {href} {target} rel={resolvedRel} data-link class={link({ class: className })}>
   {@render children?.()}
 </a>

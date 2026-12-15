@@ -8,10 +8,12 @@
   focus remains the browser's own behavior.
 -->
 <script lang="ts">
+  import { afterFormReset, associatedForm } from "./core/native-controls";
   import { checkFieldName, getFieldContext } from "./a11y";
-  import { untrack } from "svelte";
+  import { getContext, untrack } from "svelte";
   import type { HTMLInputAttributes } from "svelte/elements";
   import { input, type InputSize } from "./input.variants";
+  import { CONTROL_SIZE_CONTEXT, resolveControlSize, type ControlSize } from "./core/control-size";
   import { inputValue } from "./core/input";
 
   interface Props extends Omit<HTMLInputAttributes, "class" | "value" | "size"> {
@@ -53,6 +55,11 @@
     if (element && initial !== undefined && element.type !== "file") element.defaultValue = initial === null ? "" : String(initial);
   });
 
+  // Keep bind:value in step with the browser without publishing a user edit.
+  $effect(() => afterFormReset(associatedForm(element, rest.form), () => {
+    if (element && element.type !== "file") value = inputValue(element);
+  }));
+
   function handleInput(event: Event & { currentTarget: EventTarget & HTMLInputElement }): void {
     const element = event.currentTarget;
     value = inputValue(element);
@@ -73,6 +80,9 @@
   $effect(() => {
     if (!insideField) checkFieldName("Input", element);
   });
+
+  const groupSize = getContext<ControlSize | undefined>(CONTROL_SIZE_CONTEXT);
+  const resolvedSize = $derived(resolveControlSize(size ?? undefined, groupSize));
 </script>
 
 <input
@@ -81,5 +91,5 @@
   value={initial}
   bind:this={element}
   oninput={handleInput}
-  class={input({ size: size ?? "md", class: className })}
+  class={input({ size: resolvedSize, class: className })}
 />

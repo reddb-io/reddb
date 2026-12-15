@@ -30,4 +30,8 @@ export interface SparklineContract {
          * chart's own Density-sized height under its accessible name.
          */
     loading?: ChartLoading;
+    /** Renders subtle resting marker dots for the latest observation and peak/trough extremes. */
+    showEndpoints?: boolean;
+    /** Optional horizontal dashed reference baseline value (e.g. target or mean). */
+    referenceValue?: number;
 }

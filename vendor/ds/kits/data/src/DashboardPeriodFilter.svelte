@@ -99,7 +99,7 @@
                 {/each}
               </div>
             {:else}
-              <div role="status" aria-atomic="true" class="text-heading tabular-nums">{heading ?? customLabel}</div>
+              <div role="status" aria-atomic="true" class="text-heading numeric">{heading ?? customLabel}</div>
             {/if}
             {#if error}<span role="status" class="text-caption text-feedback-danger-foreground">{error}</span>{/if}
             <RangeCalendar class={paired ? styles.months() : styles.calendar()} numberOfMonths={paired ? 2 : 1} fixedWeeks={false} dayClass={styles.day()} label={customLabel} weekStartsOn={1} preventDeselect bind:placeholder={shown} bind:value={range}

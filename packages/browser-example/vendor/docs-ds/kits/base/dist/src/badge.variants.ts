@@ -8,7 +8,7 @@
 //   - outline: the role's copy inside its border, on whatever ground it sits.
 // Neutral is ink on the muted surface, ink as a fill, or ink in a muted edge.
 // No tone fills with the Brand red: red on a status is danger (DESIGN.md).
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 import { typeRoleMerge } from "./type-roles";
 import type { Tone } from "./tone";
 

@@ -85,6 +85,7 @@
       <input
         {...rest}
         {...control}
+        aria-describedby={[control["aria-describedby"], rest["aria-describedby"]].filter(Boolean).join(" ") || undefined}
         defaultChecked={initial}
         checked={initial}
         bind:this={element}

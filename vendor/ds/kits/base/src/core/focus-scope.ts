@@ -25,3 +25,29 @@ export function focusMovedOutside(anchor: HTMLElement | undefined, popupSelector
   return !!active && active !== document?.body && active !== document?.documentElement &&
     !anchor?.contains(active) && !active.closest(popupSelector);
 }
+
+/** Keep a portalled search surface in its own inline editor's focus boundary. */
+export function watchInlineEditExit(editor: HTMLElement, leave: () => void): () => void {
+  const document = editor.ownerDocument;
+  let pending: ReturnType<typeof setTimeout> | undefined;
+  function inside(target: EventTarget | null): boolean {
+    if (!(target instanceof Element)) return false;
+    if (editor.contains(target)) return true;
+    const owner = target.closest<HTMLElement>("[data-search-select-surface]")?.dataset.searchSelectOwner;
+    return Boolean(owner && owner === editor.querySelector<HTMLElement>("[data-search-select]")?.dataset.searchSelectOwner);
+  }
+  function onFocusOut(event: FocusEvent) {
+    if (!inside(event.target) || inside(event.relatedTarget)) return;
+    // Selection and Escape can temporarily move focus to the document body.
+    // Let the picker restore its trigger before committing a draft.
+    clearTimeout(pending);
+    pending = setTimeout(() => {
+      if (editor.isConnected && !inside(document.activeElement)) leave();
+    }, 0);
+  }
+  document.addEventListener("focusout", onFocusOut, true);
+  return () => {
+    clearTimeout(pending);
+    document.removeEventListener("focusout", onFocusOut, true);
+  };
+}

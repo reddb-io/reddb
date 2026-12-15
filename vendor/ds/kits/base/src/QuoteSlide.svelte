@@ -53,7 +53,7 @@
     <figure data-slide-quote class={slots.quote()}>
       <blockquote><p class={slots.quoteText()}>&ldquo;{quote}&rdquo;</p></blockquote>
       <figcaption>
-        <Text as="span">{attribution}</Text>{#if source}<Text as="span" ink="muted">, {source}</Text>{/if}
+        <cite class="not-italic"><Text as="span">{attribution}</Text>{#if source}<Text as="span" ink="muted">, {source}</Text>{/if}</cite>
       </figcaption>
     </figure>
   </div>

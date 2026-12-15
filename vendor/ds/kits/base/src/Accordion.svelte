@@ -28,6 +28,8 @@
     value = $bindable(),
     multiple = false,
     disabled = false,
+    headingLevel = 3,
+    hiddenUntilFound = false,
     onvaluechange,
     children,
     class: className,
@@ -61,7 +63,7 @@
     {@const triggerId = `${uid}-${index}-trigger`}
     {@const contentId = `${uid}-${index}-content`}
     <Bits.Item value={item.value} disabled={item.disabled} class={styles.item()}>
-      <Bits.Header class={styles.header()}>
+      <Bits.Header level={headingLevel} class={styles.header()}>
         <Bits.Trigger>
           {#snippet child({ props })}
             <Button
@@ -78,7 +80,7 @@
           {/snippet}
         </Bits.Trigger>
       </Bits.Header>
-      <Bits.Content>
+      <Bits.Content {hiddenUntilFound}>
         {#snippet child({ props })}
           <div
             {...props}

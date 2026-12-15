@@ -6,7 +6,7 @@
 //     stacked groups, and a group's heading and its content;
 //   - section — the section tier, between page sections.
 // A caller places the Stack; it never re-spaces the Stack's children.
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 
 const GAP = {
   none: "gap-0",

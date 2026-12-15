@@ -1,7 +1,7 @@
 // EmptyState's appearance is one coordinated slot contract. The size axis
 // changes typography and Density-owned space together; bordered only decides
 // whether the otherwise empty region needs to draw its own boundary.
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 import { typeRoleMerge } from "./type-roles";
 
 const SIZE = {
@@ -30,7 +30,7 @@ export const emptyState = tv({
     media: "text-ink-muted",
     title: "font-medium leading-tight text-foreground",
     description: "max-w-prose text-ink-muted",
-    hint: "max-w-full rounded-md border border-muted px-2 py-1 font-mono text-ink-muted",
+    hint: "max-w-full rounded-md border border-muted px-2 py-1 font-code text-ink-muted",
     actions: "flex flex-wrap items-center justify-center gap-[var(--reddb-spatial-gap-md)] pt-1",
   },
   variants: { size: SIZE, bordered: BORDERED },

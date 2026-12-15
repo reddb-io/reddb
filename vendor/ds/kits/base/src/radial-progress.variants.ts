@@ -1,18 +1,22 @@
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 import { typeRoleMerge } from "./type-roles";
 
+// The default stroke leaves 28/36 of the diameter for the value. Four
+// font sizes leave just over 3em inside for a tabular "100%". Size the
+// ring before a reading arrives so loading never shifts its neighbours.
+// A caller's explicit diameter still overrides the utility on both axes.
 const SIZE = {
   sm: {
-    root: "size-[calc(var(--reddb-spatial-control-height-sm)*2)]",
-    value: "text-xs",
+    root: "size-[max(var(--reddb-spatial-control-height-sm)*2,var(--reddb-type-caption-font-size)*4)]",
+    value: "text-caption",
   },
   md: {
-    root: "size-[calc(var(--reddb-spatial-control-height-md)*2)]",
+    root: "size-[max(var(--reddb-spatial-control-height-md)*2,var(--reddb-type-label-font-size)*4)]",
     value: "text-label",
   },
   lg: {
-    root: "size-[calc(var(--reddb-spatial-control-height-lg)*2.4)]",
-    value: "text-base",
+    root: "size-[max(var(--reddb-spatial-control-height-lg)*2.4,var(--reddb-type-body-font-size)*4)]",
+    value: "text-body",
   },
 } as const;
 
@@ -22,8 +26,8 @@ export const radialProgress = tv({
     svg: "size-full -rotate-90",
     track: "fill-none stroke-muted",
     indicator:
-      "fill-none transition-[stroke-dashoffset] motion-reduce:transition-none",
-    value: "absolute inset-0 flex items-center justify-center font-medium tabular-nums",
+      "fill-none transition-[stroke-dashoffset] duration-[var(--reddb-motion-slide-duration)] motion-reduce:transition-none",
+    value: "absolute inset-0 flex items-center justify-center font-medium numeric",
   },
   variants: {
     size: SIZE,
@@ -36,7 +40,7 @@ export const radialProgress = tv({
       danger: { indicator: "stroke-feedback-danger-foreground" },
     },
     indeterminate: {
-      true: { svg: "motion-safe:animate-spin", value: "sr-only" },
+      true: { svg: "motion-safe:animate-spin reddb-motion-loop", value: "sr-only" },
       false: { svg: "", value: "" },
     },
   },

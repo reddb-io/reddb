@@ -11,8 +11,9 @@
 
 <script lang="ts">
   import { createModalController } from "./core/modal";
+  import { CONTROL_SIZE_CONTEXT } from "./core/control-size";
   import type { DialogContract } from "./core/contracts/dialog";
-  import { untrack, type Snippet } from "svelte";
+  import { setContext, untrack, type Snippet } from "svelte";
   import type { HTMLDialogAttributes } from "svelte/elements";
   import { button } from "./button.variants";
   import { dialog as dialogAppearance, dialogClose, type DialogSize } from "./dialog.variants";
@@ -54,6 +55,8 @@
   }: Props = $props();
 
   const uid = $props.id();
+  // Controls inside a Dialog or Drawer default to compact `sm` chrome sizing (ADR 0054).
+  setContext(CONTROL_SIZE_CONTEXT, "sm");
   const titleId = `${uid}-title`;
   const descriptionId = `${uid}-description`;
 

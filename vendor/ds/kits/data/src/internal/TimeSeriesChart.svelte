@@ -1,10 +1,10 @@
 <!-- Internal: the TimeSeries drawing, loaded lazily by TimeSeries.svelte (wave 5D). -->
 <script lang="ts">
-  import { Area, Axis, ChartCore as Chart, Grid, Rect, Spline, Svg } from "layerchart/svg";
+  import { Area, Axis, ChartCore as Chart, Grid, Point, Rect, Spline, Svg } from "layerchart/svg";
   import { curveLinear, curveMonotoneX } from "d3-shape";
   import { chartWindowPoints } from "../core/chart-time";
-  import { timeSeriesSamples } from "../time-series";
-  import { formatTimeTick, timeSeriesAreas, timeSeriesBars, timeSeriesDateTicks } from "../time-series";
+  import { TIME_TICK_CENTER_PX, VALUE_TICK_GAP_PX, timeSeriesSamples } from "../time-series";
+  import { formatTimeTick, timeSeriesAreas, timeSeriesBars, timeSeriesAxisTicks } from "../time-series";
   import type { ChartCurve, ChartNumberFormat } from "../chart";
   import type { ResolvedTimeSeries } from "../time-series";
 
@@ -38,12 +38,15 @@
   const { strokeWidth = 2, data, datasets, domain, samples, valueDomain, barDomain, cursor, formatX, variant, curve, presentation, format, baseline, width, height, padding }: Props = $props();
   const uid = $props.id();
   const clipId = `${uid}-plot`;
+  // A lone reading can sit exactly at either end of the value axis.
+  const sampleRadius = $derived(strokeWidth * 1.75);
+  const overhang = $derived(samples.length === 1 && (variant === "line" || variant === "area") ? sampleRadius : 0);
   const plotDatasets = $derived(datasets.map(dataset => ({ ...dataset, data: chartWindowPoints(dataset.data, domain, point => +point.x) })));
   const plotSamples = $derived(timeSeriesSamples(plotDatasets));
   const bars = $derived(timeSeriesBars(plotDatasets, plotSamples));
   const areas = $derived(timeSeriesAreas(plotDatasets, plotSamples));
   const interpolation = $derived(curve === "smooth" ? curveMonotoneX : curveLinear);
-  const dateTicks = $derived(timeSeriesDateTicks(samples, (width - padding.left - padding.right) / Math.max(padding.left, 1)));
+  const dateTicks = $derived(timeSeriesAxisTicks(samples, domain, width - padding.left - padding.right, formatX));
   const cursorPixel = $derived(cursor === undefined ? undefined : (+cursor - domain[0]) / (domain[1] - domain[0]) * (width - padding.left - padding.right));
 </script>
 
@@ -64,7 +67,7 @@
 >
   <Svg>
     {#if presentation === "full"}<Grid y />{/if}
-    <defs><clipPath id={clipId}><rect width={Math.max(1, width - padding.left - padding.right)} height={Math.max(1, height - padding.top - padding.bottom)} /></clipPath></defs>
+    <defs><clipPath id={clipId}><rect y={-overhang} width={Math.max(1, width - padding.left - padding.right)} height={Math.max(1, height - padding.top - padding.bottom) + 2 * overhang} /></clipPath></defs>
     <g clip-path={`url(#${clipId})`}>
     {#each plotDatasets as dataset (dataset.id)}
       <g data-chart-line={dataset.id}>
@@ -77,7 +80,18 @@
         {:else if variant === "area"}
           <Area data={dataset.data} y0={() => 0} curve={interpolation} fill={dataset.paint} fillOpacity={0.3} />
         {/if}
-        {#if variant !== "bar" && variant !== "stacked-area"}<Spline data={dataset.data} curve={interpolation} stroke={dataset.paint} strokeWidth={strokeWidth} />{/if}
+        {#if variant !== "bar" && variant !== "stacked-area"}
+          {@const sample = dataset.data.length === 1 ? dataset.data[0] : undefined}
+          {#if sample && Number.isFinite(sample.y)}
+            <Point d={sample}>
+              {#snippet children({ x, y })}
+                <circle data-chart-sample cx={x} cy={y} r={sampleRadius} fill={dataset.paint} />
+              {/snippet}
+            </Point>
+          {:else}
+            <Spline data={dataset.data} curve={interpolation} stroke={dataset.paint} strokeWidth={strokeWidth} />
+          {/if}
+        {/if}
       </g>
     {/each}
     {#if cursorPixel !== undefined}
@@ -85,8 +99,14 @@
     {/if}
     </g>
     {#if presentation === "full"}
-      <Axis placement="left" {format} tickLength={2} tickMarks={false} />
-      <Axis placement="bottom" ticks={dateTicks} tickOcclusion format={formatX ?? (dateTicks ? value => formatTimeTick(value, dateTicks) : undefined)} />
+      <Axis placement="left" {format} tickLength={VALUE_TICK_GAP_PX} tickMarks={false} />
+      <Axis
+        placement="bottom"
+        ticks={dateTicks}
+        tickOcclusion
+        tickLabelProps={{ verticalAnchor: "middle", dy: TIME_TICK_CENTER_PX }}
+        format={dateTicks ? value => formatX ? formatX(new Date(+value)) : formatTimeTick(value, dateTicks.length > 1 ? dateTicks : samples) : formatX}
+      />
     {/if}
   </Svg>
 </Chart>

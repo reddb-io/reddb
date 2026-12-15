@@ -1,7 +1,7 @@
 // OneTimeCodeInput's public appearance seam composes canonical Fieldset and
 // Input skins; segment size and group flow are the only added arrangement.
 
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 import { typeRoleMerge } from "./type-roles";
 import { fieldset } from "./fieldset.variants";
 import { input } from "./input.variants";

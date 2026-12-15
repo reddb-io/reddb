@@ -14,4 +14,4 @@
   let { side = "right", open = $bindable(false), class: className, ...dialogProps }: Props = $props();
 </script>
 
-<Dialog {...dialogProps} bind:open data-drawer="" class={drawer({ side, class: className })} />
+<Dialog {...dialogProps} bind:open data-drawer="" data-drawer-side={side} class={drawer({ side, class: className })} />

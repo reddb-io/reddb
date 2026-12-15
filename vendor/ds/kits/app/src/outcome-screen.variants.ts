@@ -1,4 +1,4 @@
-import { tv } from "tailwind-variants";
+import { tv } from "@reddb-io/design-system/base/recipes";
 import { typeRoleMerge } from "@reddb-io/design-system/base/recipes";
 /** Density-aware layout for a terminal outcome and its recovery actions. */
 export const outcomeScreen = tv({

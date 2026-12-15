@@ -1,4 +1,4 @@
-import { tv } from "tailwind-variants";
+import { tv } from "./tv";
 /** Invisible lifecycle anchor shared by the native renderers. */
 export const transfer = tv({
   base: "pointer-events-none absolute size-0 overflow-hidden",

@@ -1,4 +1,4 @@
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 
 /** Token-only modal surface appearance; behavior remains in Dialog.svelte. */
 export const dialog = tv({

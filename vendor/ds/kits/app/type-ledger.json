@@ -1,8 +1,4 @@
 {
   "$comment": "Type debt a Kit carries against kit-lint's type rule (ADR 0025): Tailwind and arbitrary sizes, off-Brand weights and, since ADR 0055, raw Brand steps (text-sm, text-xs, …) that bypass the Theme's type roles. Each entry is a file, a class as written and its occurrences. The lint fails on any type violation beyond these entries and on any entry larger than what the source still holds, so this ledger only shrinks: move the text onto a role (text-label, text-body, text-caption, text-code, …) and lower or remove the line.",
-  "debts": {
-    "src/composites/toolbar.variants.ts": {
-      "text-base": 1
-    }
-  }
+  "debts": {}
 }

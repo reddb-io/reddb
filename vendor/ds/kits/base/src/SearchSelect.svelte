@@ -2,10 +2,12 @@
 <script lang="ts">
   import { portalAppearance } from "./portal-appearance.svelte";
   import type { SearchSelectContract } from "./core/contracts/searchselect";
-  import { tick } from "svelte";
+  import { afterFormReset, associatedForm } from "./core/native-controls";
+  import { getContext, tick, untrack } from "svelte";
+  import { CONTROL_SIZE_CONTEXT, resolveControlSize, type ControlSize } from "./core/control-size";
   import { focusMovedOutside } from "./core/focus-scope";
   import { mergeChoices, requestChoices, type SearchResult } from "./core/choice-search";
-  import { isFirstInvalidSelect } from "./core/choices";
+  import { isFirstInvalidSelect, writeSelectValue } from "./core/choices";
   import type { FieldControlProps } from "./core/field";
   import { Combobox as Bits, Popover } from "bits-ui";
   import Field from "./Field.svelte";
@@ -45,9 +47,11 @@
     help, error, required = false, disabled = false,
     placeholder = "Choose an option", searchPlaceholder = "Search options",
     emptyText = "No matching options", requiredMessage = "Choose at least one option.",
-    clearable = true, open = $bindable(false), size: fieldSize = "md",
+    clearable = true, open = $bindable(false), size: ownSize,
     class: className, triggerClass, contentClass, onvaluechange, onopenchange,
   }: Props = $props();
+  const groupSize = getContext<ControlSize | undefined>(CONTROL_SIZE_CONTEXT);
+  const fieldSize = $derived(resolveControlSize(ownSize, groupSize));
   const styles = searchSelect();
   const uid = $props.id();
   const listId = `${uid}-listbox`;
@@ -58,6 +62,7 @@
   let invalid = $state(false);
   let nativeSelect = $state<HTMLSelectElement>();
   let anchor = $state<HTMLDivElement>();
+  const initial = untrack(() => value);
   const selected = $derived(Array.isArray(value) ? value : value ? [value] : []);
   const result = $derived(remote?.query === query ? remote : undefined);
   const available = $derived(searchOptions ? mergeChoices(remembered, options, result?.options ?? []) : options);
@@ -65,7 +70,8 @@
   const summary = $derived(selectedLabels.length > 1 ? `${selectedLabels.length} selected` : selectedLabels[0] ?? placeholder);
   const filtered = $derived(searchOptions ? result?.options ?? (query ? [] : options) : searchSelectOptions(options, query));
   const searchStatus = $derived(searchOptions && !result ? "Searching…" : result?.failed ? "Could not load options" : emptyText);
-  const fieldError = $derived(error ?? (invalid && !selected.length ? requiredMessage : undefined));
+  const busy = $derived(open && !disabled && searchOptions && !result ? true : undefined);
+  const fieldError = $derived(error ?? (invalid && required && !disabled && !selected.length ? requiredMessage : undefined));
 
   $effect(() => { if (!open) query = ""; });
   $effect(() => {
@@ -73,12 +79,13 @@
     if (open && !disabled && searchOptions) return requestChoices(searchOptions, query, next => { remote = next; });
   });
   $effect(() => { if (disabled && open) changeOpen(false); });
-  $effect(() => {
-    const form = nativeSelect?.form;
-    const reset = () => (invalid = false);
-    form?.addEventListener("reset", reset);
-    return () => form?.removeEventListener("reset", reset);
-  });
+  $effect(() => afterFormReset(associatedForm(nativeSelect, form || undefined), () => {
+    invalid = false;
+    open = false;
+    query = "";
+    value = initial;
+    if (nativeSelect) writeSelectValue(nativeSelect, initial);
+  }));
   function nativeChange(event: Event): void {
     const select = event.currentTarget as HTMLSelectElement;
     change(multiple ? [...select.selectedOptions].map(option => option.value) : select.value);
@@ -87,7 +94,7 @@
     anchor?.querySelector<HTMLButtonElement>("[data-search-select-trigger]")?.focus();
   }
   function nativeInvalid(event: Event): void {
-    event.preventDefault(); invalid = true;
+    invalid = true;
     if (isFirstInvalidSelect(event.currentTarget as HTMLSelectElement)) focusTrigger();
   }
   function change(next: string | string[]): void {
@@ -147,14 +154,14 @@
 {/if}
 
 {#snippet picker(control: FieldControlProps)}
-    <div class="grid gap-[var(--reddb-spatial-gap-sm)]" data-search-select data-multiple={multiple}>
+    <div class="grid gap-[var(--reddb-spatial-gap-sm)]" data-search-select data-search-select-owner={control.id} data-multiple={multiple}>
       {#if form !== false}
         {#if multiple}
-          <select bind:this={nativeSelect} bind:value multiple {name} {form} {disabled} {required} tabindex="-1" aria-hidden="true" class="sr-only" onchange={nativeChange} oninvalid={nativeInvalid}>
+          <select bind:this={nativeSelect} {value} multiple {name} {form} {disabled} {required} tabindex="-1" aria-hidden="true" class="sr-only" onchange={nativeChange} onfocus={focusTrigger} oninvalid={nativeInvalid}>
             {@render nativeOptions()}
           </select>
         {:else}
-          <select bind:this={nativeSelect} bind:value {name} {form} {disabled} {required} tabindex="-1" aria-hidden="true" class="sr-only" onchange={nativeChange} oninvalid={nativeInvalid}>
+          <select bind:this={nativeSelect} {value} {name} {form} {disabled} {required} tabindex="-1" aria-hidden="true" class="sr-only" onchange={nativeChange} onfocus={focusTrigger} oninvalid={nativeInvalid}>
             {#if !available.some(option => option.value === "")}<option value="">{placeholder}</option>{/if}
             {@render nativeOptions()}
           </select>
@@ -170,7 +177,7 @@
                 aria-invalid={control["aria-invalid"]} aria-errormessage={control["aria-errormessage"]} 
                 class={input({ size: fieldSize, class: styles.trigger({ class: triggerClass }) })}
                 onkeydown={(event: KeyboardEvent) => { if (event.key === "ArrowDown" || event.key === "ArrowUp") { event.preventDefault(); changeOpen(true); } }}
-                data-search-select-trigger>
+                aria-busy={busy} data-search-select-trigger>
                 <span class={styles.summary({ class: !selected.length ? styles.placeholder() : undefined })}>{summary}</span>
                 <Icon icon="chevron-down" size="text" class={styles.chevron({ withClear: clearable && selected.length > 0 })} aria-hidden="true" />
               </Button>
@@ -179,7 +186,7 @@
           <Popover.Portal to={portal.container}>
             <Popover.Content {...portal.attributes} aria-label={label} sideOffset={8} collisionPadding={8} align="start" trapFocus={false} customAnchor={anchor}
               onCloseAutoFocus={(event) => { if (tabExit || focusMovedOutside(anchor, "[data-search-select-surface]")) event.preventDefault(); tabExit = false; }}
-              class={popover({ class: styles.content({ class: contentClass }) })} data-search-select-surface>
+              class={popover({ class: styles.content({ class: contentClass }) })} data-search-select-surface data-search-select-owner={control.id}>
               {#if multiple}
                 <Bits.Root type="multiple" value={selected} onValueChange={choose} inputValue={query} items={[...available]} open onOpenChange={(next) => { if (!next && open) changeOpen(false); }}>
                   {@render choices()}
@@ -210,7 +217,7 @@
       <span class="sr-only" role="status">{selectedLabels.length ? selectedLabels.join(", ") : "No options selected"}</span>
     </div>
     {#snippet choices()}
-      <Bits.Input aria-label={`Search ${label}`} aria-controls={listId} placeholder={searchPlaceholder} class={input({ size: fieldSize, class: styles.search() })} onkeydown={searchKeydown}
+      <Bits.Input aria-busy={busy} aria-label={`Search ${label}`} aria-controls={listId} placeholder={searchPlaceholder} class={input({ size: fieldSize, class: styles.search() })} onkeydown={searchKeydown}
         oninput={(event) => (query = event.currentTarget.value)}>
         {#snippet child({ props })}
           <input {...props} aria-expanded={filtered.length > 0} aria-controls={filtered.length ? listId : undefined} aria-activedescendant={filtered.length && typeof props["aria-activedescendant"] === "string" ? props["aria-activedescendant"] : undefined} />

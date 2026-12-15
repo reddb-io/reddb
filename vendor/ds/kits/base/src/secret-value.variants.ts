@@ -1,4 +1,4 @@
-import { tv } from "tailwind-variants";
+import { tv } from "./tv";
 import { typeRoleMerge } from "./type-roles";
 export const secretValue = tv(
   {
@@ -9,7 +9,7 @@ export const secretValue = tv(
       value:
         // A secret is an opaque token and may break anywhere, but it keeps a
         // usable width: below it the reveal action wraps onto its own line.
-        "min-w-0 grow basis-[min(100%,16ch)] whitespace-pre-wrap font-mono text-body wrap-anywhere",
+        "min-w-0 grow basis-[min(100%,16ch)] whitespace-pre-wrap text-code wrap-anywhere",
       error:
         "m-0 text-caption text-feedback-danger-foreground wrap-break-word",
     },

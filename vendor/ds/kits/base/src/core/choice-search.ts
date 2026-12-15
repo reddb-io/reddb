@@ -48,6 +48,17 @@ export function searchChoices<Item extends SearchableItem>(items: readonly Item[
   return ranked.sort((a, b) => a.edits - b.edits).map(({ item }) => item);
 }
 
+/** A query is not a selection. Never serialize a stale ID behind edited text. */
+export function comboboxValue(options: readonly SelectOption[], value: string, text: string): string {
+  const option = options.find(item => item.value === value);
+  return option && !option.disabled && option.label === text ? value : "";
+}
+
+/** Keep constraint validation on the visible text field. Empty input uses native required. */
+export function validateCombobox(input: HTMLInputElement, value: string): void {
+  input.setCustomValidity(input.required && !input.disabled && input.value && !value ? "Choose an option." : "");
+}
+
 /** Combine available choices by value. Later sources supply fresher labels and states. */
 export function mergeChoices(...sources: (readonly SelectOption[])[]): SelectOption[] {
   return [...new Map(sources.flat().map(option => [option.value, option])).values()];

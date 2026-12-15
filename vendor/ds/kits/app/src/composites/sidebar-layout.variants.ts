@@ -1,4 +1,4 @@
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "@reddb-io/design-system/base/recipes";
 
 // Two presentations, two responsive contracts (ADR 0021).
 //
@@ -43,12 +43,12 @@ export const sidebarLayout = tv({
         root: [
           // Page chrome (see above): the viewport steps below are the frame's.
           "grid min-h-dvh items-stretch gap-0",
-          "transition-[grid-template-columns] motion-reduce:transition-none",
+          "transition-[grid-template-columns] duration-[var(--reddb-motion-slide-duration)] ease-[var(--reddb-easing-emphasized)] motion-reduce:transition-none",
         ].join(" "),
         panel: [
-          "max-md:fixed max-md:inset-y-0 max-md:z-[var(--reddb-layer-drawer)] max-md:w-[min(20rem,calc(100vw_-_var(--_reddb-sidebar-rail-width,calc(var(--reddb-spatial-control-height-md)+2*var(--reddb-spatial-inset-sm)))))]",
+          "overflow-hidden max-md:fixed max-md:inset-y-0 max-md:z-[var(--reddb-layer-drawer)] max-md:w-[min(20rem,calc(100vw_-_var(--_reddb-sidebar-rail-width,calc(var(--reddb-spatial-control-height-md)+2*var(--reddb-spatial-inset-sm)))))]",
           "max-md:overflow-y-auto max-md:p-[var(--reddb-spatial-inset-sm)]",
-          "max-md:transition-transform motion-reduce:transition-none",
+          "transition-[transform,opacity] duration-[var(--reddb-motion-slide-duration)] ease-[var(--reddb-easing-emphasized)] motion-reduce:transition-none",
         ].join(" "),
       },
     },
@@ -60,9 +60,9 @@ export const sidebarLayout = tv({
     },
     panelOpen: {
       false: {
-        panel: "max-md:pointer-events-none md:w-0 md:overflow-hidden md:pointer-events-none",
+        panel: "opacity-0 max-md:pointer-events-none md:w-0 md:overflow-hidden md:pointer-events-none",
       },
-      true: { panel: "max-md:translate-x-0" },
+      true: { panel: "translate-x-0 opacity-100" },
     },
   },
   compoundVariants: [
@@ -117,7 +117,7 @@ export const sidebarLayout = tv({
       panelOpen: false,
       class: {
         root: "md:grid-cols-[auto_0_minmax(0,1fr)]",
-        panel: "max-md:-translate-x-full",
+        panel: "-translate-x-full",
       },
     },
     {
@@ -136,7 +136,7 @@ export const sidebarLayout = tv({
       panelOpen: false,
       class: {
         root: "md:grid-cols-[minmax(0,1fr)_0_auto]",
-        panel: "max-md:translate-x-full",
+        panel: "translate-x-full",
       },
     },
     {

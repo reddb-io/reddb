@@ -29,7 +29,7 @@
     ...rest
   }: Props = $props();
 
-  const initial = untrack(() => appearanceValue(options, value, defaultValue));
+  const initial = untrack(() => appearanceValue(options, value, defaultValue) ?? value ?? defaultValue);
   let local = $state(initial);
   let initialized = $state(false);
   const selected = $derived(appearanceValue(options, value ?? local));
@@ -45,6 +45,8 @@
   onMount(() => { initialized = true; });
   $effect(() => {
     if (!initialized) return;
+    // An empty or fully disabled list cannot restore or replace a saved choice.
+    if (selected === undefined) { scope = undefined; return; }
     const persistence = appearancePersistence(storage);
     const changed = !scope || scope.axis !== axis || scope.key !== key || scope.storage !== storage;
     scope = { axis, key, storage };
@@ -60,6 +62,7 @@
       {...rest}
       {...control}
       htmlSize={nativeSize ?? undefined}
+      disabled={rest.disabled || selected === undefined}
       data-appearance-switch
       data-appearance-axis={axis}
       class={className}

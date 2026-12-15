@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
-  import { DescriptionList } from "@reddb-io/design-system/base";
+  import { Card, DescriptionList } from "@reddb-io/design-system/base";
   import type { PropertyPanelContract } from "../core/contracts/propertypanel";
   import { operational } from "../operational.variants";
 
@@ -20,18 +20,16 @@
   const s = operational();
 </script>
 
-<section
+<Card
   data-property-panel
+  role="region"
   aria-label={title}
-  class={[s.root({ class: className }), s.body()].join(" ")}
+  {title}
+  {description}
+  headerActions={actions}
+  class={className}
 >
-  <div class={s.header()}>
-    <p class={s.title()}>{title}</p>
-    {#if actions}<div class={s.actions()}>{@render actions()}</div>{/if}
-  </div>
-  {#if description}<p class={s.description()}>
-      {description}
-    </p>{/if}<DescriptionList
+  <DescriptionList
     gap="sm"
     class={s.properties()}
     items={items.map((item) => ({
@@ -39,4 +37,4 @@
       detail: String(item.value),
     }))}
   />
-</section>
+</Card>

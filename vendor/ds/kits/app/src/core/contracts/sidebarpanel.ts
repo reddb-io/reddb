@@ -5,6 +5,10 @@ import type { NavigationStatus } from "../../composites/navigation.behavior";
 export interface SidebarPanelContract {
 /** Visible panel heading and accessible region name. */
     title: string;
+    /** Visually hide the title when the controls lead the panel. The heading and region remain named. */
+    titleHidden?: boolean;
+    /** Add a collapsible, resizable inline-end edge for a start-side menu in a flex or auto-width track. */
+    resizable?: boolean;
 /** Optional header notification count or short text. Numeric counts above 99 display 99+ while retaining the exact accessible count. */
     badge?: number | string;
 /** Complete accessible notification description. */

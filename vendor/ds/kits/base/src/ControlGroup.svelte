@@ -1,7 +1,8 @@
 <!-- A named arrangement boundary for related caller-owned controls. -->
 <script lang="ts">
-  import type { Snippet } from "svelte";
+  import { setContext, untrack, type Snippet } from "svelte";
   import type { HTMLAttributes } from "svelte/elements";
+  import { CONTROL_SIZE_CONTEXT, type ControlSize } from "./core/control-size";
   import {
     controlGroup,
     type ControlGroupOrientation,
@@ -12,6 +13,8 @@
     label: string;
     /** Visual flow without changing keyboard order. */
     orientation?: ControlGroupOrientation;
+    /** Shared control height propagated to nested DS controls (ADR 0054). */
+    size?: ControlSize;
     /** The group element for rare imperative access. */
     ref?: HTMLDivElement;
     /** Extra classes merged onto the group. */
@@ -23,11 +26,15 @@
   let {
     label,
     orientation = "horizontal",
+    size,
     ref = $bindable(),
     class: className,
     children,
     ...rest
   }: Props = $props();
+
+  const initialSize = untrack(() => size);
+  if (initialSize !== undefined) setContext(CONTROL_SIZE_CONTEXT, initialSize);
 </script>
 
 <div

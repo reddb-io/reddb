@@ -232,7 +232,11 @@ through; with `href` it renders a native `<a>`. Disabled and loading buttons use
 the platform's disabled state. Because anchors have no equivalent, an inert
 anchor withholds its destination and tab stop and exposes `aria-disabled`.
 Loading also exposes `aria-busy` and keeps the label beside a decorative
-spinner.
+spinner. Always bind `loading={pending}` on buttons that trigger async API
+calls (releasing `pending = false` in `finally`) so controls lock during flight
+and prevent duplicate submissions. Both `primary` and `secondary` variants
+carry the `tactile` press-scale and hover sheen (`reddb-sheen`) automatically
+when the document runs in default `tactile` motion.
 
 The public `variant`, `size`, and `block` axes are enumerated by
 `BUTTON_VARIANTS` and `BUTTON_SIZES`. The exported `button` and `buttonSpinner`
@@ -433,7 +437,9 @@ callback reports each native activation.
 AppearanceSwitch composes Field and Select for one independent `theme`,
 `color-scheme`, or `density` axis. Options remain caller-owned, the selected
 value is applied to exactly one `data-*` attribute, and one storage key per
-axis restores a valid value on mount. `root` and `storage` are injectable so a
+axis restores a valid value once enabled options are available. Loading an
+empty list leaves the saved preference and the current scope intact.
+`root` and `storage` are injectable so a
 consumer may target an appearance scope or persistence adapter without
 coupling Base to an application store.
 
@@ -720,10 +726,14 @@ Its width is structural and does not change by Density; its inset remains a CSS
 variable reference, so a nested Density scope re-resolves it without changing
 markup or selecting an axis in the component.
 
-Stack puts its children in vertical flow and exposes exactly the `sm`, `md`,
-and `lg` gap roles the Density axis ships. The `STACK_GAPS` enumeration and
-exported `stack` appearance seam let a showcase or local specialization use the
-same closed vocabulary without copying it.
+Stack puts its children in vertical or horizontal flow across every Density
+tier: component gaps (`sm`, `md`, `lg` for tight groups inside one control),
+layout gaps (`layout-sm`, `layout-md` [the default], `layout-lg` between
+sibling Cards, fields, or page blocks), and `section` between major bands.
+Use `gap="layout-md"` or `gap="layout-lg"` between sibling `Card`s — never
+`gap="sm"` or `gap="md"`, which collapse cards together. The `STACK_GAPS`
+enumeration and exported `stack` appearance seam let a showcase or local
+specialization use the same closed vocabulary without copying it.
 
 SkipLink defaults to `#main-content` and the complete label “Skip to main
 content”. It is visually hidden until keyboard focus, then becomes a token-
@@ -740,7 +750,7 @@ without a router-specific URL. Native anchor attributes, a custom in-page
 <SkipLink />
 <main id="main-content" tabindex="-1">
   <Container>
-    <Stack gap="lg">
+    <Stack gap="layout-md">
       <h1>Deployment</h1>
       <p>Bounded content in token-backed vertical flow.</p>
     </Stack>
@@ -761,9 +771,13 @@ only a one-to-four-column responsive arrangement; it never replaces the
 underlying `<ul>` semantics.
 
 DescriptionList accepts term/detail entries and renders one valid `<dt>` and
-`<dd>` pair for each. Terms and details can be strings or caller-owned snippets,
-so business content stays local while pairing cannot drift. All four
-structures select no Theme, Color Scheme, Contrast, or active Density value.
+`<dd>` pair for each, with subtle row dividers enabled by default
+(`dividers={true}`), muted labels, foreground values, and Density-owned row
+rhythm. Terms and details can be strings or caller-owned snippets, so business
+content stays local while pairing cannot drift. Put card-level actions in
+`Card`'s `footer` (or `headerActions`) rather than appending buttons below a
+`DescriptionList` inside the Card body. All four structures select no Theme,
+Color Scheme, Contrast, or active Density value.
 
 ```svelte
 <script lang="ts">
@@ -1028,7 +1042,9 @@ choices across searches. `searchPlaceholder`, `emptyText`, `requiredMessage`
 and the collapsed `placeholder` are caller-owned copy seams.
 
 Native select controls preserve form submission, required validation, disabled
-exclusion and reset even while the search popup is closed. Multiple values use
+exclusion and reset even while the search popup is closed. The first invalid picker receives focus
+on its visible trigger even when a later text field is invalid. Canceling
+a reset preserves selections, including multiple values. Multiple values use
 repeated form entries under the same `name`. Selection and Escape restore the
 trigger's focus; Tab continues out of the picker. Clear and chip removal retain
 focus on the trigger and announce the remaining selection. Field carries help
@@ -1043,6 +1059,10 @@ appearance. The input retains keyboard focus while arrow keys highlight
 options through `aria-activedescendant`; typing narrows caller-owned option
 labels without discarding the typed text. Choosing an option replaces that
 text with its visible label and submits its value through the caller's form.
+Editing a label clears the previous selection. An unconfirmed query submits
+an empty value, and a required field blocks submission on its visible input.
+Remote lookups expose `aria-busy` while waiting for suggestions. Reset restores
+the initial query and option together, unless a listener cancels the reset.
 
 The component owns no business catalogue: callers pass `{ value, label,
 disabled? }` options. Its visible label, help, error, required state, selected
@@ -1123,9 +1143,21 @@ semantics. Page-specific rating meaning remains caller-owned.
 
 ToggleButton composes the canonical Button and adds `aria-pressed`, a stable
 `data-state`, and a bindable pressed value. ToggleGroup composes those buttons
-inside a named Fieldset, preserves exactly one pressed option, submits the
-selected value when named, and uses roving focus with arrow, Home, and End keys.
-Its option labels and values belong to the consumer.
+inside a named Fieldset and uses roving focus with arrow, Home, and End keys.
+The segmented row fits its options within the available width. ToggleGroup
+and Tabs choose the first enabled option when their requested key is absent
+or disabled. An empty string is a valid key. With no enabled options, no choice
+is active and a named ToggleGroup submits no field. Disabling the whole group
+preserves its visible selection and excludes it from submission.
+
+Use a Switch for an on/off setting and a ToggleGroup for a short set of
+exclusive choices. `overflow="wrap"` places each choice in a separate button
+when space is tight. Pass an `optionContent` snippet (Svelte) or render
+function (React) for icons or icons with text. Each option still needs a
+descriptive `label`. Keep its visual content free of interactive elements.
+In a locked `Form editMode="form"`, start a draft on Edit, preview the draft
+and commit it in `onconfirm` / `onConfirm`. InlineEdit owns its own draft.
+See [Host settings](../../apps/showcase/src/routes/examples/host-explorer/HostSettings.svelte).
 
 ```svelte
 <Slider label="Deployment capacity" name="capacity" value={40} formatValue={(value) => `${value}%`} />
@@ -1684,7 +1716,35 @@ Escape or Cancel restores the committed value and returns focus to Edit.
 Pass an optional `icon` glyph (for example Phone) and `inputType="tel"` for a saved
 telephone number. The glyph stays decorative in both states; passwords remain
 masked in the read view.
-InlineEdit owns its edit form; do not nest it inside another form.
+With `saveOnBlur`, a select trigger and its searchable popup act as a single
+editor. Escape in the popup returns to the trigger. Leaving the whole editor
+saves a changed draft or closes an unchanged one, and focus stays on the next
+control. Failed background saves retain the draft and show an error in place.
+An unsuccessful Clear also preserves the unsaved text.
+
+For a select editor, disabled and removed choices cannot be saved, even in
+an optional field. An empty optional field remains valid. `unavailableMessage`
+replaces unknown or disabled values in read mode and identifies them on save.
+The editor retains the draft so a valid replacement can be chosen. Supply
+`emptyLabel`, `searchPlaceholder` and `emptyText` for the empty trigger, search
+hint and no-results message. Option keywords work the same way as in `Select`.
+
+Standalone InlineEdit owns its edit form. Inside the Base Form, the default
+field mode isolates each editor from the parent submit and validation cycle.
+Use `editMode="form"` to validate and commit all drafts together. Batch saves
+show all editor errors and focus the first invalid field before checking
+native constraints, unless native validation was explicitly disabled.
+Pass `formatEditStatus` to localize the batch status for zero, one or multiple
+changed fields. A plain HTML
+form does not provide this context, so keep standalone editors outside it.
+
+With `presentation="field"`, an empty or whitespace-only value shows the
+supplied `emptyLabel` and a subtle pencil. The closed button exposes that text
+to assistive technology and omits the unit suffix until a value is present.
+Open it with Enter or Space. Enter saves a single-line draft, Ctrl/Cmd+Enter
+saves a multiline draft, and Escape discards changes. A failed save keeps
+the draft available for correction. The pencil and action icons use Base Icon
+dimensions, including when the consumer does not load Tailwind's default theme.
 
 ```svelte
 <InlineEdit label="Project name" presentation="input" sourceLabel="Configuration API"
@@ -1928,3 +1988,10 @@ and a `surface`:
     window losing focus;
   - inside an open modal dialog, the region moves into the dialog so it stays
     reachable (ADR 0056).
+
+## Celebration
+
+Wrap the confirmation in `Celebration` and set `active` when an action succeeds.
+Change `triggerKey` to replay the effect while keeping the same child mounted.
+Keep the confirmation text visible independently of the effect. Inherit motion
+from the enclosing region so the result remains clear with motion disabled.

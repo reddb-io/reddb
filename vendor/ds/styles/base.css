@@ -2,6 +2,7 @@
 @import "../assets/fonts.css";
 @import "../theme/theme.css";
 @import "../theme/theme-base.css";
+@import "../theme/theme-charts.css";
 @import "../theme/scheme-light.css";
 @import "../theme/scheme-dark.css";
 @import "../theme/print.css";

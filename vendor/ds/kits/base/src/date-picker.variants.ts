@@ -1,7 +1,7 @@
 // DatePicker composes DateField, Popover, and Calendar appearance. This seam
 // owns only their arrangement and removes the redundant nested Calendar frame.
 
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 
 export const datePicker = tv({
   slots: {

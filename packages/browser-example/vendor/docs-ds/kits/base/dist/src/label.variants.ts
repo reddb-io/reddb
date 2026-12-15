@@ -1,5 +1,5 @@
 // Label's token-only appearance seam. Association stays native through `for`.
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 import { typeRoleMerge } from "./type-roles";
 
 export const label = tv({

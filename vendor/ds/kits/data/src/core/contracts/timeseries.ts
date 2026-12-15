@@ -4,11 +4,16 @@ import type { ChartTimestamp, ChartTimeRange } from "../../chart";
 import type { TimeSeriesPoint, TimeSeriesDataset, TimeSeriesVariant } from "../../time-series";
 import type { ChartNumberFormat, ChartCurve, ChartSeries, ChartSize, ChartLayout, ChartReadout, ChartHeight } from "../../chart";
 import type { ChartLoading } from "../../chart-loading";
+import type {
+  VizEventAnnotation,
+  VizReferenceLine,
+  VizThresholdBand,
+} from "../../viz-core";
 /** Portable TimeSeries properties shared by native adapters. */
 export interface TimeSeriesContract {
   /** Exact continuous sample-axis viewport, shared between panels. Omitted, fits the supplied observations. Value scales still describe the supplied data. */
   timeRange?: ChartTimeRange;
-  /** Linked inspection timestamp. Null clears the drawn cursor and reads the latest observation; omitted, inspection is local. The nearest retained observation supplies the exact reading. Bindable. */
+  /** Linked inspection timestamp. Null clears the drawn cursor and reads the latest observation; omit to follow the nearest VizSyncGroup or local inspection. The nearest retained observation supplies the exact reading. Bindable. */
   activeX?: ChartTimestamp | null;
 
     /** `roomy` preserves the original chrome; `dense` moves details over the plot; `auto` uses dense geometry in narrow containers. Every mode inherits Density spatial roles without selecting Theme or Density. */
@@ -62,4 +67,18 @@ export interface TimeSeriesContract {
          * chart's own Density-sized height under its accessible name.
          */
     loading?: ChartLoading;
+    /** Horizontal reference lines (e.g. SLO targets, averages, budget caps). */
+    referenceLines?: readonly VizReferenceLine[];
+    /** Shaded horizontal threshold zones (e.g. warning / critical latency bands). */
+    thresholdBands?: readonly VizThresholdBand[];
+    /** Vertical event markers (e.g. deploys, failovers, incidents) anchored to timestamps. */
+    annotations?: readonly VizEventAnnotation[];
+    /** Optional previous-period baseline series drawn as a subtle dashed ghost line with tooltip delta. */
+    comparisonData?: readonly TimeSeriesPoint[];
+    /** Renders collision-free series value labels directly at the right edge of each line. */
+    directLabels?: boolean;
+    /** Enables click-and-drag brush-to-zoom across the X domain (syncs with VizSyncGroup when present). */
+    brushable?: boolean;
+    /** Enables clicking any point to pin anchor `A` and inspect `B - A` deltas on hover. */
+    pinnable?: boolean;
 }

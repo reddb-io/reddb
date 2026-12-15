@@ -1,11 +1,17 @@
-import { tv } from "tailwind-variants";
+import { tv } from "./tv";
 import { typeRoleMerge } from "./type-roles";
 
 export const inlineEdit = tv({
   slots: {
     root: "group/inline-edit flex min-w-0 flex-col gap-[var(--reddb-spatial-gap-sm)] text-foreground",
+    meta: "flex min-w-0 flex-col gap-[var(--reddb-spatial-gap-sm)]",
     label: "text-caption text-ink-muted",
+    description: "m-0 text-caption text-ink-muted",
+    controlColumn: "flex min-w-0 flex-col gap-[var(--reddb-spatial-gap-sm)]",
     row: "flex min-w-0 flex-wrap items-center gap-[var(--reddb-spatial-gap-sm)]",
+    // The field's 12ch flex basis is for horizontal rows. Let textarea rows set their own height.
+    rowMultiline: "grid min-w-0 grid-cols-1 gap-[var(--reddb-spatial-gap-sm)]",
+    multilineActions: "flex items-center justify-end gap-[var(--reddb-spatial-gap-sm)]",
     value: "min-w-0 wrap-break-word",
     field: "relative min-w-0 flex-1 basis-[12ch]",
     input: "min-w-0 w-full",
@@ -15,19 +21,73 @@ export const inlineEdit = tv({
     status: "m-0 wrap-break-word text-caption text-ink-muted",
     edit: "shrink-0",
     error: "m-0 text-caption text-feedback-danger-foreground",
+    fieldTrigger: "group/trigger -mx-[var(--reddb-spatial-inset-sm)] flex min-h-[var(--reddb-spatial-control-height-md)] w-[calc(100%+var(--reddb-spatial-inset-sm)*2)] min-w-0 cursor-pointer items-center justify-between gap-[var(--reddb-spatial-gap-md)] rounded-md border border-transparent px-[var(--reddb-spatial-inset-sm)] py-[var(--reddb-spatial-gap-sm)] text-left text-body hover:border-muted/70",
+    fieldStatic: "flex min-h-[var(--reddb-spatial-control-height-md)] w-full min-w-0 items-center justify-between gap-[var(--reddb-spatial-gap-md)] rounded-md border border-transparent px-0 py-[var(--reddb-spatial-gap-sm)] text-left text-body text-foreground",
+    fieldValue: "flex min-w-0 flex-1 items-center gap-[var(--reddb-spatial-gap-sm)]",
+    fieldTrailing: "inline-flex shrink-0 items-center gap-[var(--reddb-spatial-gap-sm)]",
+    suffix: "shrink-0 font-code text-caption text-ink-muted",
+    inputSuffix: "pointer-events-none absolute inset-y-0 end-[var(--reddb-spatial-inset-sm)] inline-flex items-center font-code text-caption text-ink-muted",
+    savedBadge: "inline-flex shrink-0 items-center gap-[var(--reddb-spatial-gap-sm)] rounded-sm bg-feedback-success-surface px-[var(--reddb-spatial-inset-sm)] py-0.5 font-code text-caption font-medium text-feedback-success-foreground",
+    pencil: "shrink-0 text-ink-muted transition-opacity duration-[var(--reddb-motion-press-duration)] ease-[var(--reddb-easing-spring)] group-hover/inline-edit:text-foreground",
+    iconActions: "inline-flex shrink-0 items-center gap-[var(--reddb-spatial-gap-sm)]",
+    iconActionBtn: "px-0 w-[var(--reddb-spatial-control-height-sm)]",
+    iconActionClear: "px-0 w-[var(--reddb-spatial-control-height-sm)] text-ink-muted hover:text-feedback-danger-foreground",
+    actionIcon: "shrink-0",
   },
   variants: {
     presentation: {
       text: { value: "inline-flex items-center gap-[var(--reddb-spatial-gap-sm)] text-body font-medium" },
       input: { value: "flex min-h-[var(--reddb-spatial-control-height-md)] flex-1 basis-[12ch] items-center gap-[var(--reddb-spatial-gap-sm)] text-editable-md" },
+      field: {
+        label: "text-caption font-medium text-ink-muted",
+        value: "flex min-w-0 flex-1 items-center gap-[var(--reddb-spatial-gap-sm)] text-body",
+      },
+    },
+    layout: {
+      stacked: {},
+      row: {
+        root: "grid grid-cols-1 gap-[var(--reddb-spatial-gap-sm)] sm:grid-cols-[minmax(11rem,16rem)_minmax(0,1fr)] sm:items-start sm:gap-[var(--reddb-spatial-gap-lg)]",
+        meta: "sm:pt-[var(--reddb-spatial-gap-sm)]",
+      },
+    },
+    empty: {
+      true: { readText: "text-caption text-ink-muted" },
+      false: {},
     },
     withIcon: {
       true: { input: "ps-[var(--reddb-spatial-control-height-md)]" },
     },
+    withSuffix: {
+      true: { input: "pe-14" },
+    },
     editVisibility: {
-      always: { edit: "" },
-      hover: { edit: "[@media(hover:hover)_and_(pointer:fine)]:opacity-0 group-hover/inline-edit:opacity-100 group-focus-within/inline-edit:opacity-100" },
+      always: {
+        edit: "",
+        pencil: "opacity-45 group-hover/inline-edit:opacity-100 group-focus-within/inline-edit:opacity-100",
+      },
+      hover: {
+        edit: "transition-opacity duration-[var(--reddb-motion-press-duration)] ease-[var(--reddb-easing-spring)] [@media(hover:hover)_and_(pointer:fine)]:opacity-0 group-hover/inline-edit:opacity-100 group-focus-within/inline-edit:opacity-100",
+        pencil: "[@media(hover:hover)_and_(pointer:fine)]:opacity-0 group-hover/inline-edit:opacity-100 group-focus-within/inline-edit:opacity-100",
+      },
     },
   },
-  defaultVariants: { editVisibility: "always", presentation: "text" },
+  compoundVariants: [
+    {
+      presentation: "field",
+      layout: "row",
+      class: {
+        label: "text-label font-medium text-foreground",
+      },
+    },
+    {
+      presentation: "field",
+      empty: true,
+      class: {
+        fieldTrigger:
+          "border-dashed border-muted/60 hover:border-solid hover:border-muted",
+        pencil: "opacity-50 group-hover/inline-edit:opacity-100",
+      },
+    },
+  ],
+  defaultVariants: { editVisibility: "always", presentation: "text", layout: "stacked", empty: false },
 }, typeRoleMerge);

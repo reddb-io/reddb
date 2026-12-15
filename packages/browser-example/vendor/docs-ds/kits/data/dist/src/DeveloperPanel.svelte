@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { Button, Icon, Tabs } from "@reddb-io/design-system/base";
-  import type { Snippet } from "svelte";
+  import { Button, CONTROL_SIZE_CONTEXT, Icon, Tabs } from "@reddb-io/design-system/base";
+  import { setContext, type Snippet } from "svelte";
   import type { DeveloperPanelContract } from "./core/contracts/developerpanel";
   import { clampDeveloperPanelHeight, developerPanelHeightForKey } from "./developer-panel";
   import { developerPanelClasses as styles } from "./developer-panel.variants";
@@ -21,6 +21,8 @@
   }
   let { label = "Developer panel", desktopOnly = false, open = $bindable(false), contained = false, onopenchange, children: extraTools, contexts = [], contextContent, contextToolbar, toolbarContexts, headerActions, class: className = "" }: Props = $props();
   const panelId = $props.id();
+  // Controls inside DeveloperPanel toolbars and inspectors inherit compact `sm` sizing (ADR 0054).
+  setContext(CONTROL_SIZE_CONTEXT, "sm");
   let root = $state<HTMLElement>();
   let maximized = $state(false);
   let resizedHeight = $state<number>();
@@ -93,7 +95,7 @@
       <div class={styles.customBody}>{#if contextContent}{@render contextContent({ value: "content" })}{:else}{@render extraTools?.()}{/if}</div>
     </div>
   {:else}
-    <Tabs label="Developer contexts" items={contextItems} size="sm" triggerClass="text-caption" value={context} onvaluechange={(value) => context = value} class={styles.contexts} listClass="order-last basis-full self-end [&>button]:shrink-0 @lg:order-none @lg:flex-initial" contentClass={styles.contextBody}>
+    <Tabs label="Developer contexts" items={contextItems} size="sm" triggerClass="text-caption" value={context} onvaluechange={(value) => context = value} class={styles.contexts} innerClass={styles.contextsInner} headerClass={styles.contextsHeader} listClass="order-last basis-full self-end @lg:order-none @lg:flex-initial" contentClass={styles.contextBody}>
       {#snippet leading()}<Button variant="ghost" size="sm" class={styles.title} title={label} onclick={toggle} aria-expanded={true}>{label}</Button>{/snippet}
       {#snippet actions()}{@render panelControls()}{/snippet}
       {#snippet children({ value: activeContext })}

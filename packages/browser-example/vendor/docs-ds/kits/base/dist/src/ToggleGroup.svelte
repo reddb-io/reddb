@@ -1,6 +1,7 @@
 <!-- Exactly one pressed option, composed from canonical Fieldset and ToggleButton. -->
 <script lang="ts">
-  import { untrack } from "svelte";
+  import { getContext, untrack, type Snippet } from "svelte";
+  import { CONTROL_SIZE_CONTEXT, resolveControlSize, type ControlSize } from "./core/control-size";
   import { afterFormReset, associatedForm } from "./core/native-controls";
   import { toggleGroupTarget, toggleGroupValue, type ToggleGroupContract } from "./core/toggle-group";
   import type { HTMLFieldsetAttributes } from "svelte/elements";
@@ -11,6 +12,8 @@
   interface Props extends ToggleGroupContract, Omit<HTMLFieldsetAttributes, "children" | "class" | "name" | "disabled"> {
     /** Extra classes merged onto the native fieldset. */
     class?: string;
+    /** Non-interactive visual content per segment, e.g. an Icon. The option label stays its accessible name. */
+    optionContent?: Snippet<[ToggleGroupOption]>;
     /** Called with a newly selected option; reset does not emit a user change. */
     onvaluechange?: (value: string) => void;
   }
@@ -24,15 +27,18 @@
     disabled = false,
     help,
     error,
-    size = "md",
+    size: ownSize,
     class: className,
     overflow = "scroll",
     listClass,
     optionClass,
+    optionContent,
     onvaluechange,
     ...rest
   }: Props = $props();
-  const styles = $derived(toggleGroup({ invalid: Boolean(error), size, overflow }));
+  const groupSize = getContext<ControlSize | undefined>(CONTROL_SIZE_CONTEXT);
+  const resolvedSize = $derived(resolveControlSize(ownSize, groupSize));
+  const styles = $derived(toggleGroup({ invalid: Boolean(error), size: resolvedSize, overflow }));
   const initial = untrack(() => value ?? defaultValue);
   let local = $state(initial);
   const selected = $derived(toggleGroupValue(options, value ?? local));
@@ -69,12 +75,15 @@
           class={styles.option({ class: optionClass })}
           tabindex={option.value === selected ? 0 : -1}
           data-toggle-value={option.value}
+          title={optionContent ? option.label : undefined}
+          children={optionContent ? segment : undefined}
           onclick={() => choose(option)}
           onkeydown={(event) => move(event, index)}
         />
+        {#snippet segment()}{@render optionContent?.(option)}{/snippet}
       {/each}
     </div>
-    {#if name}
+    {#if name && selected !== undefined}
       <input type="hidden" {name} value={selected} {disabled} form={rest.form} />
     {/if}
   {/snippet}

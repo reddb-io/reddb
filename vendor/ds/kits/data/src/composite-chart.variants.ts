@@ -1,5 +1,5 @@
 import { typeRoleMerge } from "@reddb-io/design-system/base/recipes";
-import { tv } from "tailwind-variants";
+import { tv } from "@reddb-io/design-system/base/recipes";
 
 /** One compact, framework-independent mixed-chart surface. */
 export const compositeChart = tv({
@@ -11,7 +11,7 @@ export const compositeChart = tv({
     legendItem: "inline-flex min-h-[var(--reddb-spatial-control-height-sm)] min-w-[var(--reddb-spatial-target-min)] max-w-full items-center justify-center gap-[var(--reddb-spatial-gap-sm)] rounded-md px-[var(--reddb-spatial-gap-sm)] text-caption aria-[pressed=false]:text-ink-muted",
     swatch: "w-[var(--reddb-spatial-inset-sm)] shrink-0",
     plot: "relative min-h-0 min-w-0 overflow-hidden focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus",
-    readout: "flex shrink-0 flex-wrap items-center gap-x-[var(--reddb-spatial-gap-md)] gap-y-[var(--reddb-spatial-gap-sm)] py-[var(--reddb-spatial-gap-sm)] text-caption text-ink-muted tabular-nums",
+    readout: "flex shrink-0 flex-wrap items-center gap-x-[var(--reddb-spatial-gap-md)] gap-y-[var(--reddb-spatial-gap-sm)] py-[var(--reddb-spatial-gap-sm)] text-caption text-ink-muted numeric",
     axes: "text-caption text-ink-muted",
     empty: "absolute inset-0 flex items-center justify-center p-[var(--reddb-spatial-inset-sm)] text-caption text-ink-muted",
     dialog: "m-0 h-dvh max-h-dvh w-dvw max-w-none rounded-none p-[var(--reddb-spatial-inset-sm)]",

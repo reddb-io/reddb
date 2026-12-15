@@ -65,6 +65,10 @@
       "svelte": "./kits/data/src/*.svelte",
       "default": "./kits/data/src/*.svelte"
     },
+    "./data/core": {
+      "types": "./kits/data/src/data-core.ts",
+      "default": "./kits/data/src/data-core.ts"
+    },
     "./data/dashboard-filters": {
       "types": "./kits/data/src/dashboard-filters.ts",
       "default": "./kits/data/src/dashboard-filters.ts"
@@ -120,6 +124,14 @@
     "./data/vector-explorer": {
       "types": "./kits/data/src/vector-explorer.ts",
       "default": "./kits/data/src/vector-explorer.ts"
+    },
+    "./data/viz-core": {
+      "types": "./kits/data/src/viz-core.ts",
+      "default": "./kits/data/src/viz-core.ts"
+    },
+    "./data/viz-sync": {
+      "types": "./kits/data/src/viz-sync.ts",
+      "default": "./kits/data/src/viz-sync.ts"
     },
     "./styles.css": "./styles/all.css",
     "./styles/all.css": "./styles/all.css",

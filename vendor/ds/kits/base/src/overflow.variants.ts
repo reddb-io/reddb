@@ -1,5 +1,5 @@
 // Overflow recipes (ADR 0053): the named text and row policies as classes.
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 
 /**
  * Text: `wrap` breaks between words and inside one only when it alone is wider

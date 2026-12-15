@@ -1,5 +1,5 @@
-/** The platform query shared by every Motion Primitive. */
-export const REDUCED_MOTION_QUERY = "(prefers-reduced-motion: reduce)";
+import { REDUCED_MOTION_QUERY, watchMediaPreference } from "./core/motion-preference";
+export { REDUCED_MOTION_QUERY };
 
 export interface ReducedMotionPreference {
   readonly current: boolean;
@@ -23,13 +23,7 @@ export function useReducedMotion(): ReducedMotionPreference {
     };
     sync();
 
-    if (typeof query.addEventListener === "function") {
-      query.addEventListener("change", sync);
-      return () => query.removeEventListener("change", sync);
-    }
-
-    query.addListener(sync);
-    return () => query.removeListener(sync);
+    return watchMediaPreference(query, sync);
   });
 
   return {

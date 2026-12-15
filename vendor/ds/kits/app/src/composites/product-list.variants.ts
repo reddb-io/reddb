@@ -1,5 +1,5 @@
 import { gridList, list, type GridListColumn, typeRoleMerge } from "@reddb-io/design-system/base/recipes";
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "@reddb-io/design-system/base/recipes";
 
 const ROOT = list({
   gap: "md",

@@ -7,7 +7,7 @@
 
 <script lang="ts">
   import type { ActivityFeedContract } from "../core/contracts/activityfeed";
-  import { Alert, Button, ContentState, LoadingIndicator, Timeline, collectionView } from "@reddb-io/design-system/base";
+  import { Alert, Button, LoadingIndicator, ContentState, Timeline, collectionView } from "@reddb-io/design-system/base";
   import type { HTMLAttributes } from "svelte/elements";
   import { activityFeed } from "./activity-feed.variants";
 
@@ -19,14 +19,22 @@
   }
 
   let { items, label = "Activity feed", state: collectionState, errorMessage = "Could not load activity.",
-    retryLabel = "Retry", loadingRows = 5, onretry, class: className, "aria-busy": ariaBusy, ...rest }: Props = $props();
+    retryLabel = "Retry", refreshingLabel = "Refreshing", loadingRows = 5, onretry, class: className, "aria-busy": ariaBusy, ...rest }: Props = $props();
   const styles = $derived(activityFeed());
   // Only the feed itself follows the state (ADR 0056).
   const view = $derived(collectionView(collectionState, items.length));
 </script>
 
-{#if view.stale}<Alert tone="danger">{errorMessage}{#if onretry} <Button size="sm" variant="secondary" onclick={onretry}>{retryLabel}</Button>{/if}</Alert>{/if}
-{#if collectionState === "refreshing" && !view.placeholder}<LoadingIndicator size="sm" label="Refreshing" />{/if}
+{#if view.stale}
+  <Alert tone="danger" class="mb-[var(--reddb-spatial-gap-md)]">
+    {errorMessage}
+    {#if onretry}
+      <div class="mt-[var(--reddb-spatial-gap-sm)]"><Button size="sm" variant="secondary" onclick={onretry}>{retryLabel}</Button></div>
+    {/if}
+  </Alert>
+{:else if view.busy && !view.placeholder}
+  <LoadingIndicator size="sm" class="mb-[var(--reddb-spatial-gap-md)]" label={refreshingLabel} />
+{/if}
 {#if view.placeholder}
   <ContentState state={view.placeholder} {label} emptyTitle="No activity" {errorMessage} {retryLabel} {onretry} shape="list" rows={loadingRows} data-activity-feed-state={view.placeholder} class={className}>
     <span></span>

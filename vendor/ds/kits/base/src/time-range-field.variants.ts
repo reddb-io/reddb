@@ -1,7 +1,7 @@
 // TimeRangeField composes Fieldset and TimeField; this seam only owns the
 // relationship between the two fields and the group's supporting text.
 
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 import { fieldset } from "./fieldset.variants";
 
 export const timeRangeField = tv({

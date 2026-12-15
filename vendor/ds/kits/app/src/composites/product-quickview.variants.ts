@@ -1,4 +1,4 @@
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "@reddb-io/design-system/base/recipes";
 
 // Container-first (ADR 0021): the two columns answer to the quickview's own
 // width, never the window's. The content is the grid, and an element cannot

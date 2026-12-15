@@ -225,7 +225,7 @@
       >
     {:else}<DataTable
         caption={label}
-        class="font-mono"
+        class="font-code"
         containerClass={chrome.grid}
         captionHidden
         columns={gridColumns}

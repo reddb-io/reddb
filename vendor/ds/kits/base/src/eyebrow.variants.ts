@@ -3,7 +3,7 @@
 // Size, tracking and weight are the Theme's eyebrow role — one tracking, the
 // Brand's `wide`, instead of the three the Kits used to spell by hand — and
 // the colour is the secondary reading role, `ink-muted`.
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 import { typeRoleMerge } from "./type-roles";
 
 export const eyebrow = tv({ base: "text-eyebrow uppercase text-ink-muted" }, typeRoleMerge);

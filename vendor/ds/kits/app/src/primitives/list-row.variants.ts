@@ -11,7 +11,7 @@
 // pressable and is not is the lie this axis exists to prevent, so it cannot be
 // set independently of the element that carries the behavior.
 
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "@reddb-io/design-system/base/recipes";
 import { typeRoleMerge } from "@reddb-io/design-system/base/recipes";
 
 // The row's `size` picks WHICH spatial role each slot wears, and the
@@ -37,7 +37,7 @@ const INTERACTIVE = {
   true: {
     // Hover, pressed, focus and disabled are the quiet-control contract the
     // component wraps an interactive row in (wave 6A).
-    root: "cursor-pointer",
+    root: "cursor-pointer transition-none",
   },
   false: { root: "" },
 } as const;

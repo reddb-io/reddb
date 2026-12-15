@@ -1,4 +1,4 @@
-import { tv } from "tailwind-variants";
+import { tv } from "@reddb-io/design-system/base/recipes";
 import { CHART_ROWS, type ChartHeight, type ChartLayout, type ChartReadout, type ChartSize } from "./chart";
 
 /** Native adapters share one container-query and Density-aware chart layout. */

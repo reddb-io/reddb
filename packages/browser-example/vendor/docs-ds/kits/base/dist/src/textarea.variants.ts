@@ -1,7 +1,7 @@
 // Textarea's public appearance seam. The native multiline behavior stays in
 // the element; consumers can extend this appearance without copying it.
 
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 import { typeRoleMerge } from "./type-roles";
 
 export const textarea = tv({

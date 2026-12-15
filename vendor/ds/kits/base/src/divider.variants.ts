@@ -1,4 +1,4 @@
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 
 export const DIVIDER_ORIENTATIONS = ["horizontal", "vertical"] as const;
 export type DividerOrientation = (typeof DIVIDER_ORIENTATIONS)[number];

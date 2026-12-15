@@ -1,4 +1,4 @@
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 import { typeRoleMerge } from "./type-roles";
 
 export const timeline = tv({
@@ -14,7 +14,7 @@ export const timeline = tv({
       "group-last:after:hidden",
     ].join(" "),
     content: "grid min-w-0 gap-[var(--reddb-spatial-gap-sm)]",
-    time: "text-code tabular-nums text-ink-muted",
+    time: "text-code numeric text-ink-muted",
     title: "font-medium text-foreground",
     description: "m-0 text-body text-ink-muted",
   },

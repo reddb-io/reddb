@@ -15,7 +15,7 @@
 // bar. A stop still reaches the panes' contents, which is where the space a
 // reader actually sees lives.
 
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "@reddb-io/design-system/base/recipes";
 
 const ORIENTATION = {
   /** Panes side by side, divided by a vertical rule. */

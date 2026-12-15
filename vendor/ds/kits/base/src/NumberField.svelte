@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { untrack } from "svelte";
+  import { getContext, untrack } from "svelte";
+  import { CONTROL_SIZE_CONTEXT, resolveControlSize, type ControlSize } from "./core/control-size";
   import type { HTMLInputAttributes } from "svelte/elements";
   import Button from "./Button.svelte";
   import Field from "./Field.svelte";
@@ -40,10 +41,12 @@
 
   let {
     label, value = $bindable(), defaultValue = null, onvaluechange, min, max, step = 1,
-    help, error, size: fieldSize = "md", decrementLabel, incrementLabel,
+    help, error, size: ownSize, decrementLabel, incrementLabel,
     id, required = false, disabled = false, readonly = false,
     class: className, ...rest
   }: Props = $props();
+  const groupSize = getContext<ControlSize | undefined>(CONTROL_SIZE_CONTEXT);
+  const fieldSize = $derived(resolveControlSize(ownSize, groupSize));
   let input = $state<HTMLInputElement>();
   const initialValue = untrack(() => value === undefined ? defaultValue : value);
   let local = $state(initialValue);

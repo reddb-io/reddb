@@ -1,4 +1,4 @@
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 /** Density-owned artwork bounds; the SVG's own viewBox keeps its aspect ratio. */
 export const stateIllustration = tv({
   base: "block h-auto max-w-full shrink-0",

@@ -1,6 +1,6 @@
 // Fieldset's association and appearance seams preserve the native group while
 // naming only DS roles.
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 import { typeRoleMerge } from "./type-roles";
 import { field } from "./field.variants";
 

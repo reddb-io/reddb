@@ -5,8 +5,12 @@
     initialTableSort,
     configureTableColumns,
     tableQueryField,
+    filterByFacets,
     filterRows,
+    groupTableRows,
     paginateRows,
+    rowsToCsv,
+    rowsToMarkdown,
     sortRows,
     stageChange,
     valueWithChanges,
@@ -16,14 +20,26 @@
     PaginatedRows,
     PaginationOptions,
     SortDirection,
+    TableActionItem,
     TableActionsContext,
+    TableActionsReveal,
+    TableBulkActionsContext,
+    TableBulkBarPosition,
     TableCellContext,
     TableChange,
     TableColumn,
     TableColumnAlign,
+    TableColumnPin,
+    TableDividers,
+    TableFacet,
+    TableFacetOption,
+    TableFacetSelection,
     TableFilters,
     TableRow,
+    TableRowGroup,
     TableRowKey,
+    TableRowRenderContext,
+    TableSelectionMode,
     TableQuery,
     TableSort,
     VirtualWindow,
@@ -36,6 +52,7 @@
   import {
     Alert,
     Button,
+    CONTROL_SIZE_CONTEXT,
     Checkbox,
     ContentState,
     Input,
@@ -44,26 +61,43 @@
     collectionView,
     paginationWindow,
   } from "@reddb-io/design-system/base";
-  import { tick, untrack, type Snippet } from "svelte";
+  import { createTableInspection, tableTabRow } from "./core/table-inspection";
+  import { onDestroy, setContext, tick, untrack, type Snippet } from "svelte";
   import { quietControl } from "@reddb-io/design-system/base";
-  import { dataTableClasses as appearance, dataTableRowClass } from "./table-appearance";
+  // Controls inside a DataTable toolbar, filters, bulk bar, or row actions inherit compact `sm` sizing (ADR 0054).
+  setContext(CONTROL_SIZE_CONTEXT, "sm");
+  import {
+    dataTableClasses as appearance,
+    dataTableAlignment,
+    dataTableCellClass,
+    dataTableHeadClass,
+    dataTableHeaderClass,
+    dataTableRowClass,
+    dataTableScrollClass,
+  } from "./table-appearance";
   import {
     initialTableSort,
     configureTableColumns,
     tableQueryField,
+    filterByFacets,
     filterRows,
+    groupTableRows,
     paginateRows,
     sortRows,
     stageChange,
     valueWithChanges,
     virtualWindow,
+    type TableActionItem,
     type TableActionsContext,
+    type TableBulkActionsContext,
     type TableCellContext,
     type TableChange,
     type TableColumn,
+    type TableFacetSelection,
     type TableFilters,
     type TableRow,
     type TableRowKey,
+    type TableRowRenderContext,
     type TableQuery,
     type TableSort,
     type VirtualWindowOptions,
@@ -82,17 +116,33 @@
     onfilterschange?: (filters: TableFilters) => void;
     /** Reports the page the reader moved to. */
     onpagechange?: (page: number) => void;
+    /** Reports changes to the global search query when `searchable` is enabled. */
+    onsearchchange?: (query: string) => void;
+    /** Reports the updated list of expanded row keys when `expandable` is enabled. */
+    onexpandedchange?: (keys: readonly TableRowKey[]) => void;
+    /** Reports the updated list of checked row keys when `selectionMode` is `"multi"`. */
+    onselectedrowschange?: (keys: readonly TableRowKey[]) => void;
+    /** Reports changes to the active faceted filter selections. */
+    onfacetschange?: (facets: TableFacetSelection) => void;
     /** Caller-owned buttons, links, menus or controls at the end of the toolbar; receives filtered rows, current page, selection and staged edits. Also renders when built-in filters and column visibility are absent. */
     actions?: Snippet<[TableActionsContext]>;
     /** Caller-owned rendering for read-only cells; editing keeps the Table's own editor. */
     cell?: Snippet<[TableCellContext]>;
     /** Caller-owned content for a grid with no rows after filtering. */
     empty?: Snippet;
+    /** Caller-owned detail panel rendered smoothly below an expanded row. */
+    expandedRow?: Snippet<[TableRowRenderContext]>;
+    /** Caller-owned quick action buttons rendered at the trailing end of each row. */
+    rowActions?: Snippet<[TableRowRenderContext]>;
+    /** Caller-owned bulk action controls shown when one or more rows are checked in `"multi"` selection mode. */
+    bulkActions?: Snippet<[TableBulkActionsContext]>;
     /**
      * Item activation (ADR 0026's sanctioned `onselect`): receives the row a
      * pointer or Enter/Space on a read-only cell activates.
      */
     onselect?: (key: TableRowKey, row: TableRow) => void;
+    /** Reports the key under the pointer or keyboard focus, or null when inspection ends. */
+    oninspectedrowchange?: (key: TableRowKey | null) => void;
     /** Called when the person retries after a failed load. */
     onretry?: () => void;
     /** Extra classes, merged onto the `table` element itself, inside its scroll region. */
@@ -122,13 +172,43 @@
     onpagechange,
     virtualize = false,
     captionHidden = false,
+    summary = false,
     columnVisibility = true,
     actions,
     cell,
     empty,
     emptyMessage = "No rows",
+    dividers = "horizontal",
     striped = false,
+    searchable = false,
+    searchQuery: controlledSearch,
+    searchPlaceholder = "Search…",
+    onsearchchange,
+    expandable = false,
+    expandedRows: controlledExpanded,
+    onexpandedchange,
+    expandedRow,
+    selectionMode = "none",
+    selectedRows: controlledSelectedRows,
+    onselectedrowschange,
+    bulkActions,
+    rowActions,
+    actionsReveal = "always",
+    actionsLabel = "Actions",
+    bulkBarPosition = "inline",
+    rowHref,
+    rowMenuItems,
+    rowMenuLabel = "Row actions",
+    tableActions,
+    tableActionsLabel = "Actions",
+    facets,
+    activeFacets: controlledFacets,
+    onfacetschange,
+    groupBy = null,
+    groupSummary,
     selectedRow = null,
+    inspectedRow = null,
+    oninspectedrowchange,
     onselect,
     state: collectionState,
     errorMessage = "Could not load rows.",
@@ -147,6 +227,14 @@
   const columns = $derived(configureTableColumns(declaredColumns, sortableFields, filterableFields, columnOrder));
   let localSort = $state<TableSort | null>(untrack(() => initialTableSort(columns, defaultSort, totalRows !== undefined)));
   let localFilters = $state<Record<string, string | undefined>>({});
+  let localSearch = $state("");
+  let localExpanded = $state<readonly TableRowKey[]>([]);
+  let localSelectedRows = $state<readonly TableRowKey[]>([]);
+  let localFacets = $state<Record<string, readonly string[]>>({});
+  let openToolbarMenu = $state<"facets" | "tableActions" | null>(null);
+  let rowMenuState = $state<{ key: TableRowKey; row: TableRow; x: number; y: number } | null>(null);
+  let collapsedGroups = $state<Record<string, boolean>>({});
+  let rootEl = $state<HTMLDivElement>();
   let localPage = $state(1);
   let visibility = $state<Record<string, boolean>>({});
   let scrollTop = $state(0);
@@ -170,11 +258,182 @@
   const activeChanges = $derived(controlledChanges ?? localChanges);
   const activeSort = $derived(controlledSort === undefined ? localSort : controlledSort);
   const activeFilters = $derived(controlledFilters ?? localFilters);
+  const activeSearch = $derived(controlledSearch ?? localSearch);
+  const activeExpanded = $derived(controlledExpanded ?? localExpanded);
+  const activeSelectedRows = $derived(controlledSelectedRows ?? localSelectedRows);
+  const activeFacetSelection = $derived(controlledFacets ?? localFacets);
   const requestedPage = $derived(controlledPage ?? localPage);
   const visibleColumns = $derived(columns.filter((column) => visibility[column.key] !== false));
-  const filteredRows = $derived(totalRows === undefined ? filterRows(rows, columns, activeFilters) : rows);
+  const hasExpandCol = $derived(expandable || expandedRow !== undefined);
+  const hasSelectCol = $derived(selectionMode === "multi");
+  const hasActionsCol = $derived(rowActions !== undefined || rowMenuItems !== undefined);
+  const primaryLinkKey = $derived(
+    visibleColumns.find((col) => col.primaryLink)?.key ?? visibleColumns[0]?.key,
+  );
+  const totalColSpan = $derived(
+    Math.max(1, visibleColumns.length + (hasExpandCol ? 1 : 0) + (hasSelectCol ? 1 : 0) + (hasActionsCol ? 1 : 0)),
+  );
+  const columnFilteredRows = $derived(totalRows === undefined ? filterRows(rows, columns, activeFilters) : rows);
+  const facetFilteredRows = $derived(
+    totalRows === undefined ? filterByFacets(columnFilteredRows, facets, activeFacetSelection) : columnFilteredRows,
+  );
+  const filteredRows = $derived.by(() => {
+    const q = activeSearch.trim().toLowerCase();
+    if (!q || totalRows !== undefined) return facetFilteredRows;
+    return facetFilteredRows.filter((row) =>
+      columns.some((col) => {
+        const raw = row[col.key];
+        const formatted = col.format ? col.format(raw, row) : String(raw ?? "");
+        return formatted.toLowerCase().includes(q) || String(raw ?? "").toLowerCase().includes(q);
+      }),
+    );
+  });
   const sortedRows = $derived(totalRows === undefined ? sortRows(filteredRows, columns, activeSort) : filteredRows);
+
+  const activeFacetCount = $derived(
+    Object.values(activeFacetSelection).reduce((sum, values) => sum + values.length, 0),
+  );
+  const activeFacetChips = $derived.by(() => {
+    if (!facets?.length) return [] as Array<{ facetKey: string; facetLabel: string; value: string; label: string }>;
+    const chips: Array<{ facetKey: string; facetLabel: string; value: string; label: string }> = [];
+    for (const facet of facets) {
+      const selected = activeFacetSelection[facet.key] ?? [];
+      for (const value of selected) {
+        const opt = facet.options.find((o) => o.value === value);
+        chips.push({
+          facetKey: facet.key,
+          facetLabel: facet.label,
+          value,
+          label: opt?.label ?? value,
+        });
+      }
+    }
+    return chips;
+  });
+
+  function toggleFacetValue(facetKey: string, value: string): void {
+    const current = activeFacetSelection[facetKey] ?? [];
+    const nextValues = current.includes(value)
+      ? current.filter((v) => v !== value)
+      : [...current, value];
+    const next: Record<string, readonly string[]> = { ...activeFacetSelection };
+    if (nextValues.length === 0) delete next[facetKey];
+    else next[facetKey] = nextValues;
+    localFacets = next;
+    localPage = 1;
+    onfacetschange?.(next);
+  }
+
+  function clearAllFacets(): void {
+    localFacets = {};
+    localPage = 1;
+    onfacetschange?.({});
+  }
+
+  function facetOptionCount(facetKey: string, value: string, explicit?: number): number {
+    if (explicit !== undefined) return explicit;
+    const facet = facets?.find((f) => f.key === facetKey);
+    if (!facet) return 0;
+    return columnFilteredRows.filter((row) =>
+      facet.match ? facet.match(row, [value]) : String(row[facetKey] ?? "") === value,
+    ).length;
+  }
+
+  function toggleGroupCollapsed(groupKey: string): void {
+    collapsedGroups = { ...collapsedGroups, [groupKey]: !collapsedGroups[groupKey] };
+  }
+
+  function openRowMenuAt(key: TableRowKey, row: TableRow, x: number, y: number): void {
+    if (!rowMenuItems) return;
+    openToolbarMenu = null;
+    const menuW = 220;
+    const menuH = 260;
+    const clampedX = typeof window !== "undefined" ? Math.min(window.innerWidth - menuW - 8, Math.max(8, x)) : x;
+    const clampedY = typeof window !== "undefined" ? Math.min(window.innerHeight - menuH - 8, Math.max(8, y)) : y;
+    rowMenuState = { key, row, x: clampedX, y: clampedY };
+  }
+
+  function openRowMenuFromTrigger(event: MouseEvent, key: TableRowKey, row: TableRow): void {
+    event.stopPropagation();
+    if (rowMenuState?.key === key) {
+      rowMenuState = null;
+      return;
+    }
+    const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
+    const x = rect.right - 220;
+    const y = typeof window !== "undefined" && rect.bottom + 260 > window.innerHeight ? rect.top - 240 : rect.bottom + 4;
+    openRowMenuAt(key, row, x, y);
+  }
+
+  function activateActionItem(item: TableActionItem): void {
+    if (item.disabled) return;
+    openToolbarMenu = null;
+    rowMenuState = null;
+    item.onSelect?.();
+  }
+
+  function pinClass(column: TableColumn): string {
+    if (column.pin === "start") return appearance.pinnedStart;
+    if (column.pin === "end") return appearance.pinnedEnd;
+    return "";
+  }
+
+  function setSearch(next: string): void {
+    localSearch = next;
+    localPage = 1;
+    onsearchchange?.(next);
+  }
+
+  function isRowExpanded(key: TableRowKey): boolean {
+    return activeExpanded.includes(key);
+  }
+
+  function toggleRowExpanded(key: TableRowKey): void {
+    const next = activeExpanded.includes(key)
+      ? activeExpanded.filter((k) => k !== key)
+      : [...activeExpanded, key];
+    localExpanded = next;
+    onexpandedchange?.(next);
+  }
+
+  function isRowChecked(key: TableRowKey): boolean {
+    return activeSelectedRows.includes(key);
+  }
+
+  function toggleRowChecked(key: TableRowKey): void {
+    const next = activeSelectedRows.includes(key)
+      ? activeSelectedRows.filter((k) => k !== key)
+      : [...activeSelectedRows, key];
+    localSelectedRows = next;
+    onselectedrowschange?.(next);
+  }
+
+  function clearMultiSelection(): void {
+    localSelectedRows = [];
+    onselectedrowschange?.([]);
+  }
+
+  function toggleSelectAllPage(): void {
+    const pageKeys = pagination.rows.map((r, i) => keyFor(r, pagination.start + i));
+    const allChecked = pageKeys.length > 0 && pageKeys.every((k) => activeSelectedRows.includes(k));
+    const next = allChecked
+      ? activeSelectedRows.filter((k) => !pageKeys.includes(k))
+      : [...new Set([...activeSelectedRows, ...pageKeys])];
+    localSelectedRows = next;
+    onselectedrowschange?.(next);
+  }
+
   const pagination = $derived(paginateRows(sortedRows, { page: requestedPage, pageSize }, totalRows));
+  const allPageChecked = $derived(
+    hasSelectCol &&
+      pagination.rows.length > 0 &&
+      pagination.rows.every((r, i) => activeSelectedRows.includes(keyFor(r, pagination.start + i))),
+  );
+  const selectedRowObjects = $derived(
+    hasSelectCol
+      ? sortedRows.filter((r, i) => activeSelectedRows.includes(keyFor(r, i)))
+      : [],
+  );
   const windowed = $derived(
     virtualize
       ? virtualWindow(pagination.rows, {
@@ -192,6 +451,57 @@
         },
   );
 
+  const renderedEntries = $derived.by(() => {
+    if (!groupBy || virtualize) {
+      return windowed.items.map((row, rowPosition) => ({
+        kind: "row" as const,
+        row,
+        rowPosition,
+      }));
+    }
+    const groups = groupTableRows(windowed.items, groupBy);
+    const out: Array<
+      | { kind: "group"; key: string; label: string; rows: readonly TableRow[]; collapsed: boolean }
+      | { kind: "row"; row: TableRow; rowPosition: number }
+    > = [];
+    let pos = 0;
+    for (const grp of groups) {
+      const collapsed = Boolean(collapsedGroups[grp.key]);
+      out.push({ kind: "group", key: grp.key, label: grp.label, rows: grp.rows, collapsed });
+      for (const row of grp.rows) {
+        if (!collapsed) out.push({ kind: "row", row, rowPosition: pos });
+        pos += 1;
+      }
+    }
+    return out;
+  });
+
+  $effect(() => {
+    if (!openToolbarMenu && !rowMenuState) return;
+    if (typeof window === "undefined") return;
+    const onPointerDown = (event: MouseEvent) => {
+      const target = event.target as Node | null;
+      if (rootEl && target && rootEl.contains(target)) {
+        const insidePopover = (target as HTMLElement).closest?.("[data-table-popover]");
+        if (insidePopover) return;
+      }
+      openToolbarMenu = null;
+      rowMenuState = null;
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        openToolbarMenu = null;
+        rowMenuState = null;
+      }
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  });
+
   function keyFor(row: TableRow, index: number): TableRowKey {
     if (typeof rowKey === "function") return rowKey(row, index);
     if (typeof rowKey === "string") {
@@ -207,6 +517,15 @@
   const refreshing = $derived(collectionState === "refreshing" && !view.placeholder);
   const filterableColumns = $derived(columns.filter((column) => column.filterable));
   const selectable = $derived(onselect !== undefined);
+  const tabRow = $derived(tableTabRow(renderedEntries, active.row));
+  const inspection = createTableInspection();
+  $effect(() => {
+    void renderedEntries;
+    void view.placeholder;
+    const table = grid, notify = oninspectedrowchange;
+    untrack(() => inspection.reconcile(table, notify));
+  });
+  onDestroy(inspection.clear);
 
   function selectRow(row: TableRow, rowPosition: number): void {
     const key = keyFor(row, pagination.start + windowed.start + rowPosition);
@@ -348,14 +667,35 @@
       if (canEdit(row, column)) {
         event.preventDefault();
         beginEdit(row, rowPosition, column, columnPosition, value);
-      } else if (event.key === "Enter" && selectable) {
-        event.preventDefault();
-        selectRow(row, rowPosition);
+      } else if (event.key === "Enter") {
+        const key = keyFor(row, pagination.start + windowed.start + rowPosition);
+        const href = rowHref?.(row, key);
+        if (href && typeof window !== "undefined") {
+          event.preventDefault();
+          window.location.assign(href);
+        } else if (selectable) {
+          event.preventDefault();
+          selectRow(row, rowPosition);
+        }
       }
       return;
     } else if (event.key === " " && selectable && !canEdit(row, column)) {
       event.preventDefault();
       selectRow(row, rowPosition);
+      return;
+    } else if ((event.key === "x" || event.key === "X") && hasSelectCol) {
+      event.preventDefault();
+      const key = keyFor(row, pagination.start + windowed.start + rowPosition);
+      toggleRowChecked(key);
+      return;
+    } else if ((event.key === "e" || event.key === "E") && hasExpandCol) {
+      event.preventDefault();
+      const key = keyFor(row, pagination.start + windowed.start + rowPosition);
+      toggleRowExpanded(key);
+      return;
+    } else if (event.key === "Escape" && activeSelectedRows.length > 0) {
+      event.preventDefault();
+      clearMultiSelection();
       return;
     }
     if (destination) {
@@ -374,9 +714,6 @@
     }
   }
 
-  function alignClass(column: TableColumn): string {
-    return column.align === "end" ? "text-end tabular-nums" : "text-start";
-  }
 
   $effect(() => {
     // Re-run as the window moves: the row observed last may have left the DOM.
@@ -404,13 +741,106 @@
 </script>
 
 <div
+  bind:this={rootEl}
   data-data-table
+  data-dividers={dividers}
   data-state={collectionState ?? "ready"}
   aria-busy={view.busy ? "true" : undefined}
   class={`${appearance.root} ${containerClass}`.trim()}
 >
-  {#if filterableColumns.length > 0 || columnVisibility || actions || refreshing}
+  {#if searchable || Boolean(facets?.length) || filterableColumns.length > 0 || columnVisibility || Boolean(tableActions?.length) || actions || refreshing}
   <div class={appearance.tools} data-table-tools>
+    {#if searchable}
+      <div class="min-w-44 flex-1 max-w-xs">
+        <Input
+          type="search"
+          data-table-search
+          aria-label={`Search ${caption}`}
+          placeholder={searchPlaceholder}
+          value={activeSearch}
+          oninput={(event) => setSearch(event.currentTarget.value)}
+        />
+      </div>
+    {/if}
+
+    {#if facets?.length}
+      <div class="relative" data-table-popover>
+        <button
+          type="button"
+          data-table-facets-trigger
+          aria-haspopup="dialog"
+          aria-expanded={openToolbarMenu === "facets"}
+          onclick={() => (openToolbarMenu = openToolbarMenu === "facets" ? null : "facets")}
+          class={quietControl({
+            ink: activeFacetCount > 0 ? "foreground" : "muted",
+            class: "inline-flex h-[var(--reddb-spatial-control-height-md)] items-center gap-[var(--reddb-spatial-gap-sm)] rounded-md border border-control-edge px-[var(--reddb-spatial-inset-sm)] text-caption font-medium",
+          })}
+        >
+          <span>+ Filter</span>
+          {#if activeFacetCount > 0}
+            <span class="rounded-sm bg-elevation-raised-surface px-1.5 py-0.5 font-code text-caption numeric text-foreground">
+              {activeFacetCount}
+            </span>
+          {/if}
+        </button>
+        {#if openToolbarMenu === "facets"}
+          <div
+            role="dialog"
+            aria-label={`Filter ${caption}`}
+            data-table-facets-popover
+            class={`${appearance.popover} start-0 min-w-64`}
+          >
+            <div class="flex items-center justify-between border-b border-muted/60 px-2 pb-1.5 mb-1">
+              <span class="text-caption font-medium text-ink-muted">Filters</span>
+              {#if activeFacetCount > 0}
+                <button
+                  type="button"
+                  onclick={clearAllFacets}
+                  class={quietControl({ ink: "muted", class: "rounded-sm px-1.5 py-0.5 font-code text-caption" })}
+                >
+                  Reset
+                </button>
+              {/if}
+            </div>
+            <div class="flex max-h-72 flex-col gap-[var(--reddb-spatial-gap-md)] overflow-y-auto p-1">
+              {#each facets as facet (facet.key)}
+                <div class="flex flex-col gap-0.5">
+                  <span class="px-1.5 py-0.5 text-caption font-medium uppercase tracking-wide text-ink-muted">
+                    {facet.label}
+                  </span>
+                  {#each facet.options as opt (opt.value)}
+                    {@const checked = (activeFacetSelection[facet.key] ?? []).includes(opt.value)}
+                    {@const count = facetOptionCount(facet.key, opt.value, opt.count)}
+                    <button
+                      type="button"
+                      role="menuitemcheckbox"
+                      aria-checked={checked}
+                      data-table-facet-option={`${facet.key}:${opt.value}`}
+                      onclick={() => toggleFacetValue(facet.key, opt.value)}
+                      class={quietControl({
+                        ink: checked ? "foreground" : "muted",
+                        selected: checked,
+                        class: "flex w-full items-center justify-between gap-[var(--reddb-spatial-gap-md)] rounded-sm px-2 py-1 text-left text-caption",
+                      })}
+                    >
+                      <span class="flex items-center gap-[var(--reddb-spatial-gap-md)]">
+                        <span
+                          aria-hidden="true"
+                          class={`inline-flex size-3.5 items-center justify-center rounded-sm border text-caption leading-tight ${checked ? "border-primary bg-primary text-on-primary" : "border-control-edge"}`}
+                        >{checked ? "✓" : ""}</span>
+                        <span>{opt.label}</span>
+                      </span>
+                      <span class="font-code text-caption numeric text-ink-muted">{count}</span>
+                    </button>
+                  {/each}
+                </div>
+              {/each}
+            </div>
+          </div>
+        {/if}
+      </div>
+    {/if}
+
     {#each filterableColumns as column (column.key)}
       <label class="grid gap-[var(--reddb-spatial-gap-sm)] text-label">
         <span>Filter {column.header}</span>
@@ -429,10 +859,10 @@
       <!-- A <summary> must be the disclosure's own element, so it wears the
            secondary Button's geometry rather than wrapping a Button. -->
       <summary
-        class="inline-flex h-[var(--reddb-spatial-control-height-md)] cursor-pointer list-none items-center rounded-md border border-control-edge px-[var(--reddb-spatial-inset-md)] text-foreground hover:border-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+        class="inline-flex h-[var(--reddb-spatial-control-height-md)] cursor-pointer list-none items-center rounded-md border border-control-edge px-[var(--reddb-spatial-inset-md)] text-caption font-medium text-foreground hover:border-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
       >Column visibility</summary>
       <fieldset
-        class="absolute z-[var(--reddb-layer-raised)] grid min-w-max gap-[var(--reddb-spatial-gap-sm)] rounded-md border border-elevation-overlay-border bg-elevation-overlay-surface p-[var(--reddb-spatial-inset-sm)] text-elevation-overlay-foreground shadow-elevation-overlay"
+        class="absolute end-0 z-[var(--reddb-layer-raised)] grid min-w-max gap-[var(--reddb-spatial-gap-sm)] rounded-md border border-elevation-overlay-border bg-elevation-overlay-surface p-[var(--reddb-spatial-inset-sm)] text-elevation-overlay-foreground shadow-elevation-overlay"
       >
         <legend class="sr-only">Visible columns</legend>
         {#each columns as column (column.key)}
@@ -447,6 +877,75 @@
       </fieldset>
     </details>
     {/if}
+
+    {#if tableActions?.length}
+      <div class="relative" data-table-popover>
+        <button
+          type="button"
+          data-table-actions-dropdown
+          aria-haspopup="menu"
+          aria-expanded={openToolbarMenu === "tableActions"}
+          onclick={() => (openToolbarMenu = openToolbarMenu === "tableActions" ? null : "tableActions")}
+          class={quietControl({
+            ink: "foreground",
+            class: "inline-flex h-[var(--reddb-spatial-control-height-md)] items-center gap-[var(--reddb-spatial-gap-sm)] rounded-md border border-control-edge px-[var(--reddb-spatial-inset-sm)] text-caption font-medium",
+          })}
+        >
+          <span>{tableActionsLabel}</span>
+          <span aria-hidden="true" class="text-ink-muted">▾</span>
+        </button>
+        {#if openToolbarMenu === "tableActions"}
+          <div
+            role="menu"
+            aria-label={`${caption} ${tableActionsLabel}`}
+            data-table-actions-menu
+            class={`${appearance.popover} end-0`}
+          >
+            {#each tableActions as item, idx (item.id)}
+              {@const prevSection = idx > 0 ? tableActions[idx - 1]?.section : undefined}
+              {#if item.section && item.section !== prevSection}
+                {#if idx > 0}
+                  <div role="separator" class="my-1 border-t border-muted/60"></div>
+                {/if}
+                <div class="px-2 py-1 text-caption font-medium uppercase tracking-wide text-ink-muted">
+                  {item.section}
+                </div>
+              {/if}
+              {#if item.href}
+                <a
+                  role="menuitem"
+                  href={item.href}
+                  target={item.target}
+                  onclick={() => activateActionItem(item)}
+                  class={quietControl({
+                    ink: item.tone === "danger" ? "inherit" : "foreground",
+                    class: `flex w-full items-center justify-between gap-[var(--reddb-spatial-gap-lg)] rounded-sm px-2 py-1.5 text-caption no-underline ${item.tone === "danger" ? "text-feedback-danger-foreground" : ""}`,
+                  })}
+                >
+                  <span>{item.label}</span>
+                  {#if item.shortcut}<span class="font-code text-caption text-ink-muted">{item.shortcut}</span>{/if}
+                </a>
+              {:else}
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={item.disabled}
+                  onclick={() => activateActionItem(item)}
+                  class={quietControl({
+                    ink: item.tone === "danger" ? "inherit" : "foreground",
+                    class: `flex w-full items-center justify-between gap-[var(--reddb-spatial-gap-lg)] rounded-sm px-2 py-1.5 text-left text-caption ${item.tone === "danger" ? "text-feedback-danger-foreground" : ""}`,
+                  })}
+                >
+                  <span>{item.label}</span>
+                  {#if item.shortcut}<span class="font-code text-caption text-ink-muted">{item.shortcut}</span>{/if}
+                </button>
+              {/if}
+            {/each}
+          </div>
+        {/if}
+      </div>
+    {/if}
+
     {#if actions}
       <div data-table-actions role="group" aria-label={`${caption} actions`} class="ms-auto flex min-w-0 flex-wrap items-center gap-[var(--reddb-spatial-gap-sm)]">
         {@render actions({ rows: sortedRows, pageRows: pagination.rows, selectedRow, changes: activeChanges, filters: activeFilters, sort: activeSort })}
@@ -454,6 +953,64 @@
     {/if}
     {#if refreshing}<LoadingIndicator size="sm" label="Refreshing" class={actions ? "" : "ms-auto"} />{/if}
   </div>
+  {/if}
+
+  {#if activeFacetChips.length > 0}
+    <div data-table-facet-chips class="flex flex-wrap items-center gap-[var(--reddb-spatial-gap-sm)]">
+      {#each activeFacetChips as chip (`${chip.facetKey}:${chip.value}`)}
+        <span class={appearance.facetChip}>
+          <span class="text-ink-muted">{chip.facetLabel}:</span>
+          <span class="font-medium text-foreground">{chip.label}</span>
+          <button
+            type="button"
+            aria-label={`Remove ${chip.facetLabel} ${chip.label} filter`}
+            onclick={() => toggleFacetValue(chip.facetKey, chip.value)}
+            class={quietControl({ ink: "muted", class: "rounded-sm px-1 text-caption leading-tight" })}
+          >×</button>
+        </span>
+      {/each}
+      <button
+        type="button"
+        data-table-facets-reset
+        onclick={clearAllFacets}
+        class={quietControl({ ink: "muted", class: "rounded-sm px-2 py-0.5 font-code text-caption" })}
+      >
+        Reset filters
+      </button>
+    </div>
+  {/if}
+
+  {#if hasSelectCol && activeSelectedRows.length > 0}
+    <div
+      data-table-bulk-bar
+      data-position={bulkBarPosition}
+      role="region"
+      aria-label={`${activeSelectedRows.length} rows selected`}
+      class={bulkBarPosition === "floating" ? appearance.bulkBarFloating : appearance.bulkBar}
+    >
+      <div class="flex items-center gap-[var(--reddb-spatial-gap-md)]">
+        <span class="font-code font-medium numeric text-foreground">
+          {activeSelectedRows.length} selected
+        </span>
+        {#if bulkActions}
+          <div class="flex flex-wrap items-center gap-[var(--reddb-spatial-gap-sm)]">
+            {@render bulkActions({
+              selectedKeys: activeSelectedRows,
+              selectedRows: selectedRowObjects,
+              clear: clearMultiSelection,
+            })}
+          </div>
+        {/if}
+      </div>
+      <button
+        type="button"
+        data-table-bulk-clear
+        onclick={clearMultiSelection}
+        class={quietControl({ ink: "muted", class: "rounded-sm px-2 py-0.5 font-code text-caption" })}
+      >
+        {bulkBarPosition === "floating" ? "Esc · Clear" : "Clear"}
+      </button>
+    </div>
   {/if}
 
   {#if view.stale}<Alert tone="danger">{errorMessage}{#if onretry} <Button size="sm" variant="secondary" onclick={onretry}>{retryLabel}</Button>{/if}</Alert>{/if}
@@ -465,7 +1022,7 @@
     role="region"
     aria-label={`${caption} data`}
     tabindex="0"
-    class={`${appearance.scroll} ${virtualize ? "relative" : ""}`.trim()}
+    class={summary ? appearance.summaryScroll : dataTableScrollClass(dividers, Boolean(virtualize))}
     style:max-height={virtualize ? `${virtualize.viewportHeight}px` : undefined}
     onscroll={(event) => (scrollTop = event.currentTarget.scrollTop)}
   >
@@ -473,49 +1030,81 @@
       bind:this={grid}
       role="grid"
       aria-rowcount={pagination.total + 1}
-      aria-colcount={visibleColumns.length}
-      class={`w-full min-w-max border-collapse text-left text-body ${className}`.trim()}
+      aria-colcount={totalColSpan}
+      class={`w-full text-left text-body ${dividers === "none" ? "border-separate border-spacing-y-0.5" : "border-collapse"} ${className}`.trim()}
       data-table
+      data-dividers={dividers}
     >
       <caption
         class={captionHidden
           ? "sr-only"
           : "caption-top px-[var(--reddb-spatial-inset-md)] pb-[var(--reddb-spatial-inset-sm)] text-left font-medium"}
       >{caption}</caption>
-      <thead class={appearance.header}>
+      <thead class={summary ? "bg-transparent" : dataTableHeaderClass(dividers)}>
         <tr>
+          {#if hasSelectCol}
+            <th scope="col" class={`${dataTableHeadClass(dividers)} w-10 px-[var(--reddb-spatial-inset-sm)] table-cell-rhythm align-middle`}>
+              <input
+                type="checkbox"
+                data-table-select-all
+                aria-label="Select all rows on page"
+                checked={allPageChecked}
+                onchange={toggleSelectAllPage}
+                class="size-4 cursor-pointer rounded-sm border border-control-edge accent-[var(--reddb-color-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+              />
+            </th>
+          {/if}
+          {#if hasExpandCol}
+            <th scope="col" class={`${dataTableHeadClass(dividers)} w-9 px-[var(--reddb-spatial-gap-sm)] table-cell-rhythm align-middle`}>
+              <span class="sr-only">Expand row</span>
+            </th>
+          {/if}
           {#each visibleColumns as column (column.key)}
             <th
               scope="col"
               aria-sort={sortValue(column)}
               data-align={column.align ?? "start"}
-              class={`${appearance.head} px-[var(--reddb-spatial-inset-md)] py-[var(--reddb-spatial-inset-sm)] align-middle font-medium ${alignClass(column)}`.trim()}
+              class={`${summary ? appearance.summaryHead : dataTableHeadClass(dividers)} px-[var(--reddb-spatial-inset-md)] table-cell-rhythm align-middle ${dataTableAlignment(column.align)} ${pinClass(column)}`.trim()}
             >
               {#if column.sortable}
                 <button
                   type="button"
                   class={quietControl({
                     ink: "inherit",
-                    class: "-mx-[var(--reddb-spatial-gap-sm)] inline-flex min-h-[var(--reddb-spatial-control-height-sm)] min-w-[var(--reddb-spatial-target-min)] items-center rounded-sm px-[var(--reddb-spatial-gap-sm)] [[data-align=center]>&]:justify-center [[data-align=end]>&]:justify-end",
+                    class: appearance.sort,
                   })}
                   onclick={() => toggleSort(column)}
-                >{column.header}</button>
+                >{column.header}{#if activeSort?.key === tableQueryField(column, "sort", totalRows !== undefined)}<svg
+                    aria-hidden="true"
+                    viewBox="0 0 12 12"
+                    class="size-3 shrink-0 text-foreground"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.6"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  >{#if activeSort.direction === "ascending"}<path d="M6 9.5V2.5M3 5.5L6 2.5L9 5.5" />{:else}<path d="M6 2.5V9.5M3 6.5L6 9.5L9 6.5" />{/if}</svg>{/if}</button>
               {:else}
                 {column.header}
               {/if}
             </th>
           {/each}
+          {#if hasActionsCol}
+            <th scope="col" class={`${dataTableHeadClass(dividers)} px-[var(--reddb-spatial-inset-md)] table-cell-rhythm text-end align-middle`}>
+              <span class="sr-only">{actionsLabel}</span>
+            </th>
+          {/if}
         </tr>
       </thead>
       <tbody>
         {#if windowed.offsetTop > 0}
           <tr aria-hidden="true">
-            <td colspan={visibleColumns.length} style:height={`${windowed.offsetTop}px`}></td>
+            <td colspan={totalColSpan} style:height={`${windowed.offsetTop}px`}></td>
           </tr>
         {/if}
         {#if view.placeholder === "loading" || view.placeholder === "error"}
           <tr>
-            <td colspan={Math.max(1, visibleColumns.length)} data-table-state class="p-[var(--reddb-spatial-inset-sm)]">
+            <td colspan={totalColSpan} data-table-state class="p-[var(--reddb-spatial-inset-sm)]">
               <ContentState
                 state={view.placeholder}
                 label={caption}
@@ -529,17 +1118,101 @@
             </td>
           </tr>
         {:else}
-        {#each windowed.items as row, rowPosition (keyFor(row, pagination.start + windowed.start + rowPosition))}
+        {#each renderedEntries as entry (entry.kind === "group" ? `group:${entry.key}` : `row:${keyFor(entry.row, pagination.start + windowed.start + entry.rowPosition)}`)}
+          {#if entry.kind === "group"}
+            <tr data-table-group-row={entry.key} class={appearance.groupRow}>
+              <td colspan={totalColSpan} class="px-[var(--reddb-spatial-inset-md)] py-[var(--reddb-spatial-gap-sm)]">
+                <button
+                  type="button"
+                  aria-expanded={!entry.collapsed}
+                  onclick={() => toggleGroupCollapsed(entry.key)}
+                  class={quietControl({
+                    ink: "foreground",
+                    class: "flex w-full items-center justify-between gap-[var(--reddb-spatial-gap-md)] rounded-sm px-1 py-0.5 text-left text-caption font-medium",
+                  })}
+                >
+                  <span class="flex items-center gap-[var(--reddb-spatial-gap-sm)]">
+                    <span
+                      aria-hidden="true"
+                      class={`inline-block font-code transition-transform duration-[var(--reddb-motion-press-duration)] ${entry.collapsed ? "" : "rotate-90"}`}
+                    >›</span>
+                    <span>{entry.label}</span>
+                    <span class="rounded-sm bg-elevation-raised-surface px-1.5 py-0.5 font-code text-caption numeric text-ink-muted">
+                      {entry.rows.length}
+                    </span>
+                  </span>
+                  {#if groupSummary}
+                    <span class="font-code text-caption numeric text-ink-muted">
+                      {groupSummary(entry.key, entry.rows)}
+                    </span>
+                  {/if}
+                </button>
+              </td>
+            </tr>
+          {:else}
+          {@const row = entry.row}
+          {@const rowPosition = entry.rowPosition}
           {@const dataIndex = pagination.start + windowed.start + rowPosition}
           {@const rowKeyValue = keyFor(row, dataIndex)}
-          {@const rowSelected = selectable && selectedRow !== null && selectedRow === rowKeyValue}
+          {@const rowSelected = (selectable && selectedRow !== null && selectedRow === rowKeyValue) || (hasSelectCol && isRowChecked(rowKeyValue))}
+          {@const rowExpanded = hasExpandCol && isRowExpanded(rowKeyValue)}
+          {@const resolvedHref = rowHref?.(row, rowKeyValue)}
+          {@const rowCtx = { row, key: rowKeyValue, rowIndex: dataIndex, expanded: rowExpanded, selected: rowSelected, href: resolvedHref }}
           <tr
             data-table-row
             data-table-row-selected={rowSelected ? "" : undefined}
+            data-table-row-inspected={inspectedRow === rowKeyValue ? "" : undefined}
+            data-table-row-expanded={rowExpanded ? "" : undefined}
             aria-rowindex={dataIndex + 2}
-            aria-selected={selectable ? rowSelected : undefined}
-            class={dataTableRowClass(dataIndex, striped, selectable, rowSelected)}
+            aria-selected={selectable || hasSelectCol ? rowSelected : undefined}
+            class={dataTableRowClass(dataIndex, striped, selectable, rowSelected, dividers, rowExpanded, inspectedRow === rowKeyValue)}
+            onpointerover={oninspectedrowchange && (event => inspection.enter(event, rowKeyValue, oninspectedrowchange!))}
+            onpointerout={oninspectedrowchange && inspection.leave}
+            onpointercancel={oninspectedrowchange && inspection.leave}
+            onfocusin={oninspectedrowchange && (event => inspection.enter(event, rowKeyValue, oninspectedrowchange!))}
+            onfocusout={oninspectedrowchange && inspection.leave}
+            oncontextmenu={(event) => {
+              if (!rowMenuItems) return;
+              event.preventDefault();
+              openRowMenuAt(rowKeyValue, row, event.clientX, event.clientY);
+            }}
           >
+            {#if hasSelectCol}
+              <td class={`${dataTableCellClass(dividers)} w-10 px-[var(--reddb-spatial-inset-sm)] table-cell-rhythm align-middle`}>
+                <input
+                  type="checkbox"
+                  data-table-select-row
+                  aria-label={`Select row ${dataIndex + 1}`}
+                  checked={isRowChecked(rowKeyValue)}
+                  onclick={(e) => e.stopPropagation()}
+                  onchange={() => toggleRowChecked(rowKeyValue)}
+                  class="size-4 cursor-pointer rounded-sm border border-control-edge accent-[var(--reddb-color-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+                />
+              </td>
+            {/if}
+            {#if hasExpandCol}
+              <td class={`${dataTableCellClass(dividers)} w-9 px-[var(--reddb-spatial-gap-sm)] table-cell-rhythm align-middle`}>
+                <button
+                  type="button"
+                  data-table-expand-toggle
+                  aria-expanded={rowExpanded}
+                  aria-label={rowExpanded ? `Collapse row ${dataIndex + 1}` : `Expand row ${dataIndex + 1}`}
+                  onclick={(e) => {
+                    e.stopPropagation();
+                    toggleRowExpanded(rowKeyValue);
+                  }}
+                  class={quietControl({
+                    ink: rowExpanded ? "foreground" : "muted",
+                    class: "inline-flex size-6 items-center justify-center rounded-sm font-code text-caption",
+                  })}
+                >
+                  <span
+                    aria-hidden="true"
+                    class={`inline-block transition-transform duration-[var(--reddb-motion-press-duration)] ${rowExpanded ? "rotate-90" : ""}`}
+                  >›</span>
+                </button>
+              </td>
+            {/if}
             {#each visibleColumns as column, columnPosition (column.key)}
               {@const original = row[column.key]}
               {@const value = valueWithChanges(original, activeChanges, rowKeyValue, column.key)}
@@ -550,8 +1223,8 @@
                 aria-colindex={columnPosition + 1}
                 aria-readonly={!canEdit(row, column)}
                 data-align={column.align ?? "start"}
-                tabindex={active.row === rowPosition && active.column === columnPosition ? 0 : -1}
-                class={`${appearance.cell} px-[var(--reddb-spatial-inset-md)] py-[var(--reddb-spatial-inset-sm)] align-middle focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus ${alignClass(column)}`.trim()}
+                tabindex={tabRow === rowPosition && active.column === columnPosition ? 0 : -1}
+                class={`${dataTableCellClass(dividers)} px-[var(--reddb-spatial-inset-md)] table-cell-rhythm align-middle focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus ${dataTableAlignment(column.align)} ${pinClass(column)}`.trim()}
                 onclick={(event) => {
                   active = { row: rowPosition, column: columnPosition };
                   event.currentTarget.focus();
@@ -585,17 +1258,74 @@
                 {:else if hasChange(rowKeyValue, column.key)}
                   <span data-table-pending>{textFor(column, value, row)}</span>
                 {:else if cell}
-                  {@render cell({ row, column, value, text: textFor(column, value, row) })}
+                  {@render cell({ row, column, value, text: textFor(column, value, row), href: resolvedHref })}
+                {:else if resolvedHref && column.key === primaryLinkKey}
+                  <a
+                    href={resolvedHref}
+                    onclick={(e) => e.stopPropagation()}
+                    class={quietControl({
+                      ink: "foreground",
+                      class: "-mx-1 inline-flex items-center rounded-sm px-1 font-medium underline-offset-4 hover:underline",
+                    })}
+                  >{textFor(column, value, row)}</a>
                 {:else}
                   {textFor(column, value, row)}
                 {/if}
               </td>
             {/each}
+            {#if hasActionsCol}
+              <td
+                data-table-row-actions
+                class={`${dataTableCellClass(dividers)} px-[var(--reddb-spatial-inset-sm)] table-cell-rhythm text-end align-middle`}
+              >
+                <div class="inline-flex items-center justify-end gap-[var(--reddb-spatial-gap-sm)] whitespace-nowrap">
+                  {#if rowActions}
+                    <div
+                      class={`inline-flex items-center gap-[var(--reddb-spatial-gap-sm)] transition-opacity duration-[var(--reddb-motion-press-duration)] ${
+                        actionsReveal === "hover" && !rowSelected && !rowExpanded && rowMenuState?.key !== rowKeyValue
+                          ? "opacity-0 group-hover/row:opacity-100 group-focus-within/row:opacity-100"
+                          : "opacity-100"
+                      }`}
+                    >
+                      {@render rowActions(rowCtx)}
+                    </div>
+                  {/if}
+                  {#if rowMenuItems}
+                    <button
+                      type="button"
+                      data-table-row-menu-trigger
+                      aria-haspopup="menu"
+                      aria-expanded={rowMenuState?.key === rowKeyValue}
+                      aria-label={`${rowMenuLabel} for row ${dataIndex + 1}`}
+                      onclick={(e) => openRowMenuFromTrigger(e, rowKeyValue, row)}
+                      class={quietControl({
+                        ink: rowMenuState?.key === rowKeyValue ? "foreground" : "muted",
+                        selected: rowMenuState?.key === rowKeyValue,
+                        class: "inline-flex size-7 items-center justify-center rounded-sm font-code text-label leading-tight",
+                      })}
+                    >⋯</button>
+                  {/if}
+                </div>
+              </td>
+            {/if}
           </tr>
+          {#if rowExpanded && expandedRow}
+            <tr
+              data-table-expanded-row
+              class={dividers === "none" ? appearance.expandedRowBorderless : appearance.expandedRow}
+            >
+              <td colspan={totalColSpan} class="p-0">
+                <div class={appearance.expandedPanel}>
+                  {@render expandedRow(rowCtx)}
+                </div>
+              </td>
+            </tr>
+          {/if}
+          {/if}
         {:else}
           <tr>
             <td
-              colspan={visibleColumns.length}
+              colspan={totalColSpan}
               data-table-empty
               class="px-[var(--reddb-spatial-inset-md)] py-[var(--reddb-spatial-inset-md)] text-center text-ink-muted"
               >{#if empty}{@render empty()}{:else}{emptyMessage}{/if}</td>
@@ -603,13 +1333,69 @@
         {/each}
         {#if windowed.offsetBottom > 0}
           <tr aria-hidden="true">
-            <td colspan={visibleColumns.length} style:height={`${windowed.offsetBottom}px`}></td>
+            <td colspan={totalColSpan} style:height={`${windowed.offsetBottom}px`}></td>
           </tr>
         {/if}
         {/if}
       </tbody>
     </table>
   </div>
+
+  {#if rowMenuState && rowMenuItems}
+    {@const items = rowMenuItems(rowMenuState.row, rowMenuState.key)}
+    {#if items.length > 0}
+      <div
+        role="menu"
+        aria-label={rowMenuLabel}
+        data-table-popover
+        data-table-row-menu
+        style:left={`${rowMenuState.x}px`}
+        style:top={`${rowMenuState.y}px`}
+        class="fixed z-[var(--reddb-layer-dropdown)] min-w-52 rounded-md border border-elevation-overlay-border bg-elevation-overlay-surface p-[var(--reddb-spatial-gap-sm)] text-elevation-overlay-foreground shadow-elevation-overlay"
+      >
+        {#each items as item, idx (item.id)}
+          {@const prevSection = idx > 0 ? items[idx - 1]?.section : undefined}
+          {#if item.section && item.section !== prevSection}
+            {#if idx > 0}
+              <div role="separator" class="my-1 border-t border-muted/60"></div>
+            {/if}
+            <div class="px-2 py-1 text-caption font-medium uppercase tracking-wide text-ink-muted">
+              {item.section}
+            </div>
+          {/if}
+          {#if item.href}
+            <a
+              role="menuitem"
+              href={item.href}
+              target={item.target}
+              onclick={() => activateActionItem(item)}
+              class={quietControl({
+                ink: item.tone === "danger" ? "inherit" : "foreground",
+                class: `flex w-full items-center justify-between gap-[var(--reddb-spatial-gap-lg)] rounded-sm px-2 py-1.5 text-caption no-underline ${item.tone === "danger" ? "text-feedback-danger-foreground" : ""}`,
+              })}
+            >
+              <span>{item.label}</span>
+              {#if item.shortcut}<span class="font-code text-caption text-ink-muted">{item.shortcut}</span>{/if}
+            </a>
+          {:else}
+            <button
+              type="button"
+              role="menuitem"
+              disabled={item.disabled}
+              onclick={() => activateActionItem(item)}
+              class={quietControl({
+                ink: item.tone === "danger" ? "inherit" : "foreground",
+                class: `flex w-full items-center justify-between gap-[var(--reddb-spatial-gap-lg)] rounded-sm px-2 py-1.5 text-left text-caption ${item.tone === "danger" ? "text-feedback-danger-foreground" : ""}`,
+              })}
+            >
+              <span>{item.label}</span>
+              {#if item.shortcut}<span class="font-code text-caption text-ink-muted">{item.shortcut}</span>{/if}
+            </button>
+          {/if}
+        {/each}
+      </div>
+    {/if}
+  {/if}
 
   {#if pagination.pageCount > 1}
     <Pagination

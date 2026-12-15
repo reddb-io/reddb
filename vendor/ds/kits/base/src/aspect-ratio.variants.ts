@@ -1,4 +1,4 @@
-import { tv, type VariantProps } from "tailwind-variants";
+import { tv, type VariantProps } from "./tv";
 
 /** The common media ratio; callers remain free to supply any positive ratio. */
 export const DEFAULT_ASPECT_RATIO = 16 / 9;

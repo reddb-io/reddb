@@ -20,6 +20,7 @@
   const headingId = `${instanceId}-title`;
   const {
     title,
+    level = 2,
     dismissible = false,
     dismissLabel = `Dismiss ${title}`,
     ondismiss,
@@ -48,7 +49,11 @@
   >
     <div class="flex items-start gap-[var(--reddb-spatial-gap-md)]">
       <Stack gap="sm" class="min-w-0 flex-1">
-        <Heading level={2} role="heading" id={headingId} class="m-0">{title}</Heading>
+        {#if level === "none"}
+          <p id={headingId} class="m-0 text-heading text-foreground">{title}</p>
+        {:else}
+          <Heading {level} role="heading" id={headingId} class="m-0">{title}</Heading>
+        {/if}
         {#if children}<div data-banner-content class="text-caption text-ink-muted">{@render children()}</div>{/if}
         {#if actions}
           <div data-banner-actions class="flex flex-wrap items-center gap-[var(--reddb-spatial-gap-sm)]">

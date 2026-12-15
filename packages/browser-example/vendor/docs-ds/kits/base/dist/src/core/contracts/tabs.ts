@@ -24,6 +24,10 @@ export interface TabsContract {
     size?: TabsSize;
     /** What a tab list wider than its container does: `wrap` (more lines, the default) or `scroll` (one line, ADR 0053). */
     overflow?: "wrap" | "scroll";
+/** Extra classes merged onto the inner Tabs container wrapping header and panels. */
+    innerClass?: string;
+/** Extra classes merged onto the Tabs header bar when leading or actions are rendered. */
+    headerClass?: string;
 /** Extra classes merged onto the tablist. */
     listClass?: string;
 /** Extra classes merged onto every tab trigger Button. */

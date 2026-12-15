@@ -1,11 +1,14 @@
 <!-- A Field-bound typeahead whose input retains focus while Bits UI owns listbox semantics. -->
 <script lang="ts">
+  import { afterFormReset } from "./core/native-controls";
+  import { getContext, untrack } from "svelte";
+  import { CONTROL_SIZE_CONTEXT, resolveControlSize, type ControlSize } from "./core/control-size";
   import { portalAppearance } from "./portal-appearance.svelte";
   import type { ComboboxContract } from "./core/contracts/combobox";
   import { Combobox as Bits } from "bits-ui";
   import Field from "./Field.svelte";
   import { input } from "./input.variants";
-  import { mergeChoices, requestChoices, searchChoices, type SearchResult } from "./core/choice-search";
+  import { comboboxValue, mergeChoices, requestChoices, searchChoices, validateCombobox, type SearchResult } from "./core/choice-search";
   import { combobox, type ComboboxOption, type ComboboxSize } from "./combobox.variants";
   import { popover } from "./popover.variants";
 
@@ -35,7 +38,7 @@
     disabled = false,
     placeholder,
     open = $bindable(false),
-    size: fieldSize = "md",
+    size: ownSize,
     class: className,
     inputClass,
     contentClass,
@@ -45,6 +48,8 @@
     onopenchange,
   }: Props = $props();
 
+  const groupSize = getContext<ControlSize | undefined>(CONTROL_SIZE_CONTEXT);
+  const fieldSize = $derived(resolveControlSize(ownSize, groupSize));
   const styles = $derived(combobox({ size: fieldSize }));
   let remote = $state<SearchResult>();
   let remembered = $state<ComboboxOption>();
@@ -56,11 +61,38 @@
   const filteredOptions = $derived(searchOptions ? result?.options ?? [] : searchChoices(options, inputValue));
   const available = $derived(searchOptions
     ? mergeChoices(remembered ? [remembered] : [], options, result?.options ?? []) : options);
+  const committed = $derived(comboboxValue(available, value, inputValue));
+  const initial = untrack(() => ({ value, inputValue }));
+  let element = $state<HTMLInputElement | null>(null);
+  $effect(() => {
+    required; disabled; inputValue;
+    if (element) validateCombobox(element, committed);
+  });
+  $effect(() => {
+    if (disabled && open) open = false;
+  });
+  $effect(() => afterFormReset(element?.form, () => {
+    open = false;
+    value = initial.value;
+    inputValue = initial.inputValue;
+    if (element) element.value = inputValue;
+  }));
   const status = $derived(searchOptions && !result ? "Searching…" : result?.failed ? "Could not load options" : "No matching options");
 
   function handleInput(event: Event): void {
-    inputValue = (event.currentTarget as HTMLInputElement).value;
-    oninputvaluechange?.(inputValue);
+    if (disabled) return;
+    const text = (event.currentTarget as HTMLInputElement).value;
+    // Paste and autofill can arrive without the keydown Bits uses to open the list.
+    if (text && !open && !(event as InputEvent).isComposing) {
+      open = true;
+      onopenchange?.(true);
+    }
+    if (value && !comboboxValue(available, value, text)) {
+      value = "";
+      onvaluechange?.("");
+    }
+    inputValue = text;
+    oninputvaluechange?.(text);
   }
 
   function handleValueChange(nextValue: string): void {
@@ -76,11 +108,10 @@
 
 <Field {label} {help} {error} {required} class={styles.root({ class: className })}>
   {#snippet children(control)}
+    {#if name}<input type="hidden" {name} value={committed} {disabled} />{/if}
     <Bits.Root
       type="single"
       items={[...available]}
-      {name}
-      {required}
       {disabled}
       {inputValue}
       bind:value
@@ -92,6 +123,10 @@
         <Bits.Input
           {...portal.anchor}
           {...control}
+          bind:ref={element}
+          clearOnDeselect={false}
+          aria-required={required || undefined}
+          aria-busy={open && !disabled && searchOptions && !result ? true : undefined}
           {placeholder}
           oninput={handleInput}
           class={input({ size: fieldSize, class: styles.input({ class: inputClass }) })}
