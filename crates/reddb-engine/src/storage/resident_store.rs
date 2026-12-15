@@ -410,18 +410,33 @@ impl ResidentStore {
         entity: &UnifiedEntity,
         collection: &str,
     ) -> Result<(), StoreError> {
+        self.index_entity_refs(entity, collection, false)
+    }
+
+    pub(super) fn index_entity_refs(
+        &self,
+        entity: &UnifiedEntity,
+        collection: &str,
+        restoring: bool,
+    ) -> Result<(), StoreError> {
         let mut registry_dirty = false;
         for cross_ref in entity.cross_refs() {
             if cross_ref.target_collection.is_empty() {
                 continue;
             }
+            // A private snapshot builds both indexes from empty. A new source/target/kind
+            // cannot already occur in the reverse list, even at a high-degree target.
+            // The forward and reverse keys use different collection names.
+            let mut check_reverse = !restoring;
             {
                 let mut forward = self.cross_refs.write();
                 let refs = forward.entry(cross_ref.source).or_default();
                 let inserted = !refs.iter().any(|(id, kind, coll)| {
-                    *id == cross_ref.target
-                        && *kind == cross_ref.ref_type
-                        && coll == &cross_ref.target_collection
+                    if *id != cross_ref.target || *kind != cross_ref.ref_type {
+                        return false;
+                    }
+                    check_reverse = true;
+                    coll == &cross_ref.target_collection
                 });
                 if inserted {
                     refs.push((
@@ -436,9 +451,10 @@ impl ResidentStore {
             {
                 let mut reverse = self.reverse_refs.write();
                 let refs = reverse.entry(cross_ref.target).or_default();
-                let inserted = !refs.iter().any(|(id, kind, coll)| {
-                    *id == cross_ref.source && *kind == cross_ref.ref_type && coll == collection
-                });
+                let inserted = !check_reverse
+                    || !refs.iter().any(|(id, kind, coll)| {
+                        *id == cross_ref.source && *kind == cross_ref.ref_type && coll == collection
+                    });
                 if inserted {
                     refs.push((cross_ref.source, cross_ref.ref_type, collection.to_string()));
                     registry_dirty = true;
