@@ -2536,8 +2536,23 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             .allocation_fence_pending
             .load(std::sync::atomic::Ordering::Acquire)
         {
-            self.write_header_and_sync()?;
-            self.write_header_and_sync()?;
+            // The checkpoint may already have staged a physical header whose
+            // native pages are still dirty. Detach the trunk in both slots
+            // without publishing that header or clearing its pending write.
+            let allocator = self.header_read()?.clone();
+            for _ in 0..reddb_file::PAGED_SUPERBLOCK_SLOT_COUNT {
+                self.commit_superblock(|image| {
+                    use reddb_file::file_format as format;
+                    format::set_database_header_page_count(image, allocator.page_count)
+                        .and_then(|()| {
+                            format::set_database_header_freelist_head(
+                                image,
+                                allocator.freelist_head,
+                            )
+                        })
+                        .map_err(|error| PagerError::InvalidDatabase(error.to_string()))
+                })?;
+            }
             self.allocation_fence_pending
                 .store(false, std::sync::atomic::Ordering::Release);
         }
