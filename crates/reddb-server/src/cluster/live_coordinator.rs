@@ -2942,7 +2942,7 @@ impl LiveClusterCoordinator {
         let peer_wms = self.supervisor.peer_range_watermarks();
         let local_wms = self.range_watermarks.read().clone();
 
-        let mut ranges: Vec<RangeOwnership> = self.catalog.read().entries().cloned().collect();
+        let ranges: Vec<RangeOwnership> = self.catalog.read().entries().cloned().collect();
         if ranges.is_empty() {
             if self.supervisor.inventory_id().is_some() {
                 self.reconcile_membership(&live_set).await;
@@ -2980,19 +2980,22 @@ impl LiveClusterCoordinator {
             },
         }
         const MAX_REPAIRS_PER_PASS: usize = 8;
-        // A registered mirror that is down cannot acknowledge writes.
-        ranges.sort_by_cached_key(|range| repair_priority(range, &live_set));
-        // A permanently failing first page must not starve later ranges.
-        // Only one reconciliation runs at a time. This cursor is a scheduling
-        // hint, never evidence of ownership or a completed transfer.
         let cursor = self.repair_cursor.swap(0, Ordering::Relaxed) as usize;
-        let start = if cursor < ranges.len() { cursor } else { 0 };
         let mut repairs = Vec::new();
+        let mut observed = 0;
         let term = self.supervisor.current_term();
-        for (index, range) in ranges.into_iter().enumerate().skip(start) {
-            if repairs.len() >= MAX_REPAIRS_PER_PASS {
-                self.repair_cursor.store(index as u64, Ordering::Relaxed);
-                break;
+        for (index, range) in repair_order(ranges, &live_set, cursor) {
+            let full = repairs.len() >= MAX_REPAIRS_PER_PASS;
+            if full {
+                // Start tracking lag for at most one more window before we
+                // copy. The next pass still checks placement and progress.
+                if observed == 0 {
+                    self.repair_cursor.store(index as u64, Ordering::Relaxed);
+                }
+                if observed == MAX_REPAIRS_PER_PASS {
+                    break;
+                }
+                observed += 1;
             }
             if !self.supervisor.is_control_leader() {
                 break;
@@ -3032,6 +3035,9 @@ impl LiveClusterCoordinator {
             // 1. Under-replicated repair (node death in 4+ node cluster OR
             //    restarted node returning to a 3-node cluster after failover).
             if live_mirrors.len() < desired_mirrors {
+                if full {
+                    continue;
+                }
                 let mut current_holders: BTreeSet<String> = BTreeSet::new();
                 current_holders.insert(owner_id.clone());
                 for rep in &live_mirrors {
@@ -3098,7 +3104,7 @@ impl LiveClusterCoordinator {
                 };
                 // A missing watermark can be queued immediately, but never
                 // reset a peer before its normal grace period has elapsed.
-                if reported.is_none() || now >= not_before {
+                if !full && (reported.is_none() || now >= not_before) {
                     repairs.push((
                         lag_key,
                         range,
@@ -10610,6 +10616,19 @@ fn apply_scatter_order_offset_limit(
     }
 }
 
+// Filling a vacancy can move an unrepaired range ahead of the saved
+// index. Wrap once so a partial pass can still reach it without a third pass.
+fn repair_order(
+    mut ranges: Vec<RangeOwnership>,
+    live: &BTreeSet<String>,
+    cursor: usize,
+) -> impl Iterator<Item = (usize, RangeOwnership)> {
+    ranges.sort_by_cached_key(|range| repair_priority(range, live));
+    let start = cursor.min(ranges.len());
+    ranges.rotate_left(start);
+    (start..ranges.len()).chain(0..start).zip(ranges)
+}
+
 // Place ranges without a live majority ahead of other missing copies,
 // then fill vacancies before refreshing the remaining live mirrors.
 fn repair_priority(range: &RangeOwnership, live: &BTreeSet<String>) -> (bool, bool) {
@@ -11660,6 +11679,22 @@ mod tests {
         assert!(image(&lower).is_empty());
         assert_eq!(image(&upper), before_upper);
         assert_eq!(peer.evicted_range_rows_total(), before_lower.len() as u64);
+    }
+
+    #[test]
+    fn repair_cursor_wraps_when_filling_a_vacancy_reorders_ranges() {
+        let (_, lower, upper) = two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
+        let live = BTreeSet::from(["node-1".into(), "node-2".into(), "node-3".into()]);
+        let order = |upper, cursor| {
+            repair_order(vec![lower.clone(), upper], &live, cursor)
+                .map(|(index, range)| (index, range.range_id().value()))
+                .collect::<Vec<_>>()
+        };
+        let vacant = upper.update_replicas([node_identity_for_id("node-1")]);
+        assert_eq!(order(vacant, 0), [(0, 1), (1, 0)]);
+        // After the first repair, range 0 moves before the saved index.
+        assert_eq!(order(upper.clone(), 1), [(1, 1), (0, 0)]);
+        assert_eq!(order(upper, 3), [(0, 0), (1, 1)]);
     }
 
     #[test]
