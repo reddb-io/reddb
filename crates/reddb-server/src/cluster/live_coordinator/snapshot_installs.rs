@@ -1,0 +1,153 @@
+use super::{LiveClusterCoordinator, WireRangeOwnership};
+use parking_lot::{Mutex, RwLock};
+use reddb_file::control_store::{
+    load_range_installs, persist_range_installs, PendingRangeInstalls,
+};
+use std::collections::HashMap;
+use std::path::Path;
+
+#[derive(Default)]
+struct State {
+    pending: PendingRangeInstalls,
+    generations: HashMap<String, u64>,
+}
+
+/// Serialize durable changes without holding the heartbeat/read lock across fsync.
+#[derive(Default)]
+pub(super) struct SnapshotInstalls {
+    writer: Mutex<()>,
+    state: RwLock<State>,
+}
+
+impl SnapshotInstalls {
+    pub(super) fn load(&self, path: &Path) -> Result<(), String> {
+        self.state.write().pending = load_range_installs(path).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub(super) fn begin(
+        &self,
+        path: Option<&Path>,
+        collection: &str,
+        range_id: u64,
+        slot_end: u16,
+    ) -> Result<(), String> {
+        let _writer = self.writer.lock();
+        let mut state = self.state.write();
+        state
+            .pending
+            .entry(collection.into())
+            .or_default()
+            .insert(range_id, slot_end);
+        if let Some(path) = path {
+            let pending = state.pending.clone();
+            drop(state);
+            persist_range_installs(path, &pending).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(
+        &self,
+        path: Option<&Path>,
+        collection: &str,
+        range_id: u64,
+        slot_end: u16,
+    ) -> Result<(), String> {
+        let _writer = self.writer.lock();
+        let mut pending = self.state.read().pending.clone();
+        let ranges = pending
+            .get_mut(collection)
+            .ok_or("missing snapshot fence")?;
+        if ranges.remove(&range_id) != Some(slot_end) {
+            return Err("snapshot range changed during install".into());
+        }
+        if ranges.is_empty() {
+            pending.remove(collection);
+        }
+        if let Some(path) = path {
+            persist_range_installs(path, &pending).map_err(|e| e.to_string())?;
+        }
+        let mut state = self.state.write();
+        state.pending = pending;
+        *state.generations.entry(collection.into()).or_default() += 1;
+        Ok(())
+    }
+
+    // The committed split replays on restart, including when the node was offline.
+    // Don't inherit an install that began after this historical split.
+    pub(super) fn split(&self, retained: &WireRangeOwnership, moved: &WireRangeOwnership) {
+        let _writer = self.writer.lock();
+        let mut state = self.state.write();
+        if let Some(ranges) = state.pending.get_mut(&retained.collection) {
+            if ranges.get(&retained.range_id) == Some(&moved.slot_end) {
+                ranges.insert(retained.range_id, retained.slot_end);
+                ranges.insert(moved.range_id, moved.slot_end);
+            }
+        }
+    }
+}
+
+impl LiveClusterCoordinator {
+    pub(crate) fn range_install_incomplete(&self, collection: &str, range_id: u64) -> bool {
+        self.snapshot_installs
+            .state
+            .read()
+            .pending
+            .get(collection)
+            .is_some_and(|ranges| ranges.contains_key(&range_id))
+    }
+
+    pub(crate) fn collection_install_incomplete(&self, collection: &str) -> bool {
+        self.snapshot_installs
+            .state
+            .read()
+            .pending
+            .contains_key(collection)
+    }
+
+    pub(crate) fn collection_read_generation(&self, collection: &str) -> Option<u64> {
+        let state = self.snapshot_installs.state.read();
+        (!state.pending.contains_key(collection)).then(|| {
+            state
+                .generations
+                .get(collection)
+                .copied()
+                .unwrap_or_default()
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_matching_install_can_release_its_own_durable_fence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node.rdb");
+        let installs = SnapshotInstalls::default();
+        installs.begin(Some(&path), "orders", 1, 512).unwrap();
+        installs.begin(Some(&path), "orders", 2, 1024).unwrap();
+        assert!(installs.finish(Some(&path), "orders", 1, 256).is_err());
+        assert_eq!(load_range_installs(&path).unwrap()["orders"].len(), 2);
+        installs.finish(Some(&path), "orders", 2, 1024).unwrap();
+        let recovered = SnapshotInstalls::default();
+        recovered.load(&path).unwrap();
+        assert_eq!(recovered.state.read().pending["orders"].len(), 1);
+        recovered.finish(Some(&path), "orders", 1, 512).unwrap();
+        assert!(load_range_installs(&path).unwrap().is_empty());
+    }
+
+    #[test]
+    fn publication_failure_keeps_the_mirror_fenced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node.rdb");
+        std::fs::write(reddb_file::primary_replica_root(&path), b"not a directory").unwrap();
+        let installs = SnapshotInstalls::default();
+        assert!(installs.begin(Some(&path), "orders", 1, 512).is_err());
+        assert!(installs.finish(Some(&path), "orders", 1, 512).is_err());
+        assert!(installs.state.read().pending["orders"].contains_key(&1));
+        assert!(SnapshotInstalls::default().load(&path).is_err());
+    }
+}

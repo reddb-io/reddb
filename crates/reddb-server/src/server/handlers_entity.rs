@@ -5,6 +5,27 @@ use crate::application::RuntimeEntityPortCtx;
 use crate::runtime::write_gate::WriteKind;
 
 impl RedDBServer {
+    /// These HTTP endpoints read local storage directly, bypassing SQL routing.
+    /// Discard hits and misses if a range install overlaps the read, even if
+    /// it finishes in that interval. Keep authorization and validation errors.
+    pub(super) fn local_collection_read(
+        &self,
+        collection: &str,
+        read: impl FnOnce() -> HttpResponse,
+    ) -> HttpResponse {
+        let Some(coord) = self.runtime.cluster_coordinator() else {
+            return read();
+        };
+        let generation = coord.collection_read_generation(collection);
+        let response = read();
+        if matches!(response.status, 200 | 404)
+            && (generation.is_none() || generation != coord.collection_read_generation(collection))
+        {
+            return json_error(503, "local replica is recovering, retry the read");
+        }
+        response
+    }
+
     pub(crate) fn handle_scan(
         &self,
         collection: &str,
@@ -574,6 +595,10 @@ impl RedDBServer {
     // ── KV endpoints ─────────────────────────────────────────────────
 
     pub(crate) fn handle_get_kv(&self, collection: &str, key: &str) -> HttpResponse {
+        self.local_collection_read(collection, || self.get_kv_response(collection, key))
+    }
+
+    fn get_kv_response(&self, collection: &str, key: &str) -> HttpResponse {
         match self.entity_use_cases().get_kv(collection, key) {
             Ok(Some((value, id))) => {
                 let mut object = Map::new();
@@ -682,6 +707,17 @@ impl RedDBServer {
     }
 
     pub(crate) fn handle_watch_kv(
+        &self,
+        collection: &str,
+        key: &str,
+        query: &BTreeMap<String, String>,
+    ) -> HttpResponse {
+        self.local_collection_read(collection, || {
+            self.watch_kv_response(collection, key, query)
+        })
+    }
+
+    fn watch_kv_response(
         &self,
         collection: &str,
         key: &str,

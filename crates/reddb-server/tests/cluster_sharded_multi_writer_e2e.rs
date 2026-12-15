@@ -165,7 +165,9 @@ async fn boot_three_node_cluster(
         .with_failover_unreachable_ms(650);
 
         let coordinator = LiveClusterCoordinator::new(cluster_cfg, Arc::clone(&supervisor));
-        coordinator.attach_runtime(runtime.clone(), handle.clone());
+        coordinator
+            .attach_runtime(runtime.clone(), handle.clone())
+            .unwrap();
 
         let auth_store = Arc::new(AuthStore::new(AuthConfig {
             require_auth: false,
@@ -2019,7 +2021,9 @@ async fn live_scale_out_join_fourth_node_split_range_and_rebalance_zero_loss() {
     .with_default_commit_policy(CommitPolicy::Quorum)
     .with_failover_unreachable_ms(320);
     let coord4 = LiveClusterCoordinator::new(cluster4_cfg, Arc::clone(&sup4));
-    coord4.attach_runtime(rt4.clone(), tokio::runtime::Handle::current());
+    coord4
+        .attach_runtime(rt4.clone(), tokio::runtime::Handle::current())
+        .unwrap();
 
     let auth4 = Arc::new(AuthStore::new(AuthConfig {
         require_auth: false,
@@ -2796,7 +2800,9 @@ async fn auto_rebalance_on_join_eviction_and_four_node_rf3_self_healing() {
     .with_default_commit_policy(CommitPolicy::Quorum)
     .with_failover_unreachable_ms(650);
     let coord4 = LiveClusterCoordinator::new(cluster4_cfg, Arc::clone(&sup4));
-    coord4.attach_runtime(rt4.clone(), tokio::runtime::Handle::current());
+    coord4
+        .attach_runtime(rt4.clone(), tokio::runtime::Handle::current())
+        .unwrap();
 
     let auth4 = Arc::new(AuthStore::new(AuthConfig {
         require_auth: false,
@@ -3041,7 +3047,9 @@ async fn chaos_kill_write_while_down_restart_and_auto_rejoin_catchup() {
         .with_default_commit_policy(CommitPolicy::Quorum)
         .with_failover_unreachable_ms(450);
         let coordinator = LiveClusterCoordinator::new(cluster_cfg, Arc::clone(&supervisor));
-        coordinator.attach_runtime(runtime.clone(), tokio::runtime::Handle::current());
+        coordinator
+            .attach_runtime(runtime.clone(), tokio::runtime::Handle::current())
+            .unwrap();
 
         let auth_store = Arc::new(AuthStore::new(AuthConfig {
             require_auth: false,

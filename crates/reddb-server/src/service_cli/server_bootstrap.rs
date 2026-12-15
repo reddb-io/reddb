@@ -803,7 +803,7 @@ fn attach_env_supervisor(
                 cluster_cfg,
                 Arc::clone(&supervisor),
             );
-            coordinator.attach_runtime(runtime.clone(), tokio::runtime::Handle::current());
+            coordinator.attach_runtime(runtime.clone(), tokio::runtime::Handle::current())?;
             tracing::info!(
                 target: "reddb::cluster",
                 node_id = %coordinator.node_id(),

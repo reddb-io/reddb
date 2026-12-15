@@ -103,6 +103,7 @@ mod failure_domains;
 mod managed;
 mod mirror_rebalance;
 mod snapshot_batches;
+mod snapshot_installs;
 use failure_domains::FailureDomains;
 use mirror_rebalance::RangeWriteState;
 
@@ -1025,6 +1026,7 @@ pub struct LiveClusterCoordinator {
     range_lsn_counters: Mutex<HashMap<(String, u64), u64>>,
     /// Per-range hot-mirror applier + reorder buffer for inbound `ReplicateRangeBatch`.
     range_mirrors: Mutex<HashMap<(String, u64), Arc<RangeMirror>>>,
+    snapshot_installs: snapshot_installs::SnapshotInstalls,
     /// Ordered, coalescing hot-mirror shippers keyed by `(collection, range_id, peer_addr)`
     /// shared by BOTH `QUORUM`/`AckN`/`RemoteWal` and `CommitPolicy::Local`.
     mirror_shippers:
@@ -1108,6 +1110,7 @@ impl LiveClusterCoordinator {
             mirror_rebalance: tokio::sync::Mutex::new(()),
             range_lsn_counters: Mutex::new(HashMap::new()),
             range_mirrors: Mutex::new(HashMap::new()),
+            snapshot_installs: Default::default(),
             mirror_shippers: Mutex::new(HashMap::new()),
             range_watermarks: RwLock::new(HashMap::new()),
             txn_targets: Mutex::new(HashMap::new()),
@@ -1136,13 +1139,35 @@ impl LiveClusterCoordinator {
         self: &Arc<Self>,
         runtime: RedDBRuntime,
         handle: tokio::runtime::Handle,
-    ) {
+    ) -> Result<(), String> {
+        if let Some(path) = runtime.db().options().data_path.as_deref() {
+            self.snapshot_installs.load(path)?;
+        }
         let tag = self.config.entity_id_node_tag();
         runtime.db().store().set_cluster_entity_id_prefix(tag);
         let _ = self.runtime.set(runtime.clone());
         let _ = self.tokio_handle.set(handle);
-        runtime.attach_cluster_coordinator(Arc::clone(self));
         self.sync_from_supervisor_log();
+        if runtime.db().options().data_path.is_some()
+            && self.applied_cp_index.load(Ordering::Acquire) != 0
+        {
+            // A returning mirror has no durable proof of what happened while
+            // it was down. Use only the final placement, never historical roles.
+            let catalog = self.catalog.read();
+            for range in catalog.entries() {
+                if range.role_of(&self.local_identity) == RangeRole::Replica {
+                    let wire = WireRangeOwnership::from_range(range);
+                    self.snapshot_installs.begin(
+                        None,
+                        &wire.collection,
+                        wire.range_id,
+                        wire.slot_end,
+                    )?;
+                }
+            }
+        }
+        runtime.attach_cluster_coordinator(Arc::clone(self));
+        Ok(())
     }
 
     pub fn config(&self) -> &ClusterConfig {
@@ -1397,6 +1422,7 @@ impl LiveClusterCoordinator {
             }
             ClusterCatalogEvent::SplitRange { retained, moved } => {
                 let mut catalog = self.catalog.write();
+                self.snapshot_installs.split(&retained, &moved);
                 // Narrow the retained child FIRST so the new moved child never
                 // overlaps the un-narrowed parent bounds (`RangeSplit` invariant).
                 if let Ok(ret_entry) = retained.to_range_ownership() {
@@ -2524,7 +2550,9 @@ impl LiveClusterCoordinator {
             // incoming chunks so it cannot export a partial base.
             let mirror = self.range_mirror_state(collection, range_id);
             let state = mirror.state.lock();
-            if !matches!(state.snapshot, SnapshotInstall::Idle) {
+            if !matches!(state.snapshot, SnapshotInstall::Idle)
+                || self.range_install_incomplete(collection, range_id)
+            {
                 return Err(RedDBError::InvalidOperation(format!(
                     "snapshot incomplete for {collection}/{range_id}"
                 )));
@@ -7756,8 +7784,18 @@ impl LiveClusterCoordinator {
             }
         }
 
+        // A restore can also target an owner. Drain admitted writes before
+        // publishing the fence, in the same lock order as a snapshot sender.
+        let reset_lock = (req.is_range_snapshot && req.reset_range_before_apply)
+            .then(|| self.range_write_lock(&req.collection, req.range_id));
+        let _reset = reset_lock.as_ref().map(|lock| lock.lock());
         let mirror = self.range_mirror_state(&req.collection, req.range_id);
         let mut state = mirror.state.lock();
+        if matches!(state.snapshot, SnapshotInstall::Idle)
+            && self.range_install_incomplete(&req.collection, req.range_id)
+        {
+            state.snapshot = SnapshotInstall::NeedsReset;
+        }
         // A returning mirror may still need a full base across several ranges.
         // Use the writer's existing budget only for recovery, keeping the short
         // reorder window for live mirrors and a single deadline for both waits.
@@ -7907,7 +7945,19 @@ impl LiveClusterCoordinator {
             // Storage errors can follow a partial delete or write. Require a
             // reset until this whole chunk has applied, including on error.
             state.snapshot = SnapshotInstall::NeedsReset;
+            let (_, slot_end) = range_slots.expect("validated range bounds");
             if req.reset_range_before_apply {
+                if let Err(error) = self.snapshot_installs.begin(
+                    db.options().data_path.as_deref(),
+                    &req.collection,
+                    req.range_id,
+                    slot_end,
+                ) {
+                    return ClusterRangeBatchReply {
+                        error: format!("persist snapshot fence: {error}"),
+                        ..Default::default()
+                    };
+                }
                 self.range_watermarks
                     .write()
                     .remove(&(req.collection.clone(), req.range_id));
@@ -7958,6 +8008,25 @@ impl LiveClusterCoordinator {
                 };
                 return ClusterRangeBatchReply {
                     accepted: true,
+                    ..Default::default()
+                };
+            }
+            // A crash after clearing the fence must replay the entire base.
+            let finish = db
+                .store()
+                .sync_control_metadata()
+                .map_err(|err| err.to_string())
+                .and_then(|()| {
+                    self.snapshot_installs.finish(
+                        db.options().data_path.as_deref(),
+                        &req.collection,
+                        req.range_id,
+                        slot_end,
+                    )
+                });
+            if let Err(error) = finish {
+                return ClusterRangeBatchReply {
+                    error: format!("complete snapshot install: {error}"),
                     ..Default::default()
                 };
             }
@@ -11016,7 +11085,9 @@ mod tests {
             let peers = vec![ClusterPeerInfo::data("b", &url, "", "")];
             let config = ClusterConfig::new("cluster", name, &url, "", "", peers);
             let coord = LiveClusterCoordinator::new(config, sup);
-            coord.attach_runtime(rt, tokio::runtime::Handle::current());
+            coord
+                .attach_runtime(rt, tokio::runtime::Handle::current())
+                .unwrap();
             coord
                 .catalog
                 .write()
@@ -11222,6 +11293,68 @@ mod tests {
         });
 
         (coord, r0, r1)
+    }
+
+    #[tokio::test]
+    async fn interrupted_snapshot_stays_fenced_after_restart() {
+        const CHILD_DB: &str = "REDDB_TEST_INTERRUPTED_RANGE_DB";
+        let dir = tempfile::tempdir().unwrap();
+        let child = std::env::var_os(CHILD_DB);
+        let path = child
+            .clone()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| dir.path().join("mirror.rdb"));
+        if child.is_none() {
+            let run = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "cluster::live_coordinator::tests::interrupted_snapshot_stays_fenced_after_restart", "--nocapture"])
+                .env(CHILD_DB, &path)
+                .output().unwrap();
+            assert_eq!(
+                run.status.code(),
+                Some(86),
+                "{}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+        }
+        let rt = RedDBRuntime::with_options(
+            crate::RedDBOptions::persistent(path)
+                .with_storage_profile(crate::StorageDeployPreset::Cluster.selection())
+                .unwrap(),
+        )
+        .unwrap();
+        if child.is_some() {
+            rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
+                .unwrap();
+        }
+        let (peer, _, _) = two_mirrored_ranges(rt.clone());
+        peer.attach_runtime(rt.clone(), tokio::runtime::Handle::current())
+            .unwrap();
+        let mut reset = ClusterRangeBatchRequest {
+            is_range_snapshot: true,
+            reset_range_before_apply: true,
+            snapshot_watermark_lsn: 2,
+            ..mirror_batch(&[mirror_row(1, 1)], 1)
+        };
+        if child.is_some() {
+            let reply = peer.handle_replicate_range_batch(reset);
+            assert!(reply.accepted, "{}", reply.error);
+            // No destructors or graceful shutdown checkpoint.
+            std::process::exit(86);
+        }
+        let server = crate::RedDBServer::new(rt);
+        server.assert_local_collection_reads("kv", true);
+        let error = peer
+            .stream_range_snapshot_to_peer("kv", 0, "node-3", "127.0.0.1:0")
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("snapshot incomplete"), "{error}");
+        reset.snapshot_final = true;
+        reset.change_records_binary =
+            encode_change_batch_binary(&[mirror_row(1, 1), mirror_row(2, 1)]);
+        let reply = peer.handle_replicate_range_batch(reset);
+        assert!(reply.accepted, "{}", reply.error);
+        assert_eq!(reply.range_applied_lsn, 2);
+        server.assert_local_collection_reads("kv", false);
     }
 
     fn mirror_replica() -> Arc<LiveClusterCoordinator> {
