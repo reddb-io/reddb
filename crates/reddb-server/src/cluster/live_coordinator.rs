@@ -1234,13 +1234,19 @@ impl LiveClusterCoordinator {
         ClusterWrite(&self.active_writes)
     }
 
+    pub(crate) fn repair_in_progress(&self) -> bool {
+        self.active_backfills
+            .try_lock()
+            .is_none_or(|jobs| !jobs.is_empty())
+    }
+
     // An unchanged WAL can mean the cluster is waiting to fence a failed
     // owner. Allow a full failure-detection interval before counting idle
     // time, and restart that wait while the mirror set is being repaired.
     pub(crate) fn checkpoint_quiet_period(&self) -> Option<Duration> {
         if self.active_writes.load(Ordering::Relaxed) != 0
             || !self.supervisor.has_valid_cluster_lease()
-            || !self.active_backfills.try_lock()?.is_empty()
+            || self.repair_in_progress()
         {
             return None;
         }
@@ -3291,7 +3297,9 @@ impl LiveClusterCoordinator {
                     if queue.is_empty() {
                         break;
                     }
-                    let index = queue.iter().position(|(key, _, _)| self.blocks_live_wal(key));
+                    let index = queue
+                        .iter()
+                        .position(|(key, _, _)| self.blocks_live_wal(key));
                     queue.remove(index.unwrap_or(0))
                 };
                 transfer(next).await;
@@ -8614,7 +8622,10 @@ impl LiveClusterCoordinator {
 
     fn blocks_live_wal(&self, (peer, collection, range): &(String, String, u64)) -> bool {
         peer == &self.config.node_id
-            && self.range_mirrors.lock().get(&(collection.clone(), *range))
+            && self
+                .range_mirrors
+                .lock()
+                .get(&(collection.clone(), *range))
                 .is_some_and(|m| m.waiting_for_base.load(Ordering::Relaxed) != 0)
     }
 

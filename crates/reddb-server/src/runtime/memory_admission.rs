@@ -16,6 +16,7 @@ pub(super) struct ClusterCheckpointWindow {
     first: std::time::Instant,
     changed: std::time::Instant,
     wal: u64,
+    repair_deferred: bool,
 }
 
 impl ClusterCheckpointWindow {
@@ -26,14 +27,22 @@ impl ClusterCheckpointWindow {
         rows: usize,
         wal: u64,
         quiet: Option<std::time::Duration>,
+        repairing: bool,
     ) -> bool {
         use std::time::Duration;
         let window = pending.get_or_insert(Self {
             first: now,
             changed: now,
             wal,
+            repair_deferred: false,
         });
-        if window.wal != wal || quiet.is_none() {
+        let age = now.duration_since(window.first);
+        if repairing && age >= Duration::from_secs(30) {
+            // Give an in-flight transfer one bounded extension. Keep the quiet
+            // period after it drains so the next tick cannot stall the handoff.
+            window.repair_deferred = true;
+        }
+        if window.wal != wal || quiet.is_none() || repairing {
             window.changed = now;
             window.wal = wal;
         }
@@ -43,7 +52,7 @@ impl ClusterCheckpointWindow {
         wal >= 256 * 1024 * 1024
             || rows >= threshold.saturating_add(CLUSTER_DELTA_ROWS / 2)
             || quiet.is_some_and(|period| now.duration_since(window.changed) >= period)
-            || now.duration_since(window.first) >= Duration::from_secs(30)
+            || age >= Duration::from_secs(if window.repair_deferred { 60 } else { 30 })
     }
 }
 
@@ -478,7 +487,16 @@ impl crate::RedDBRuntime {
             return Ok(false);
         };
         let started = std::time::Instant::now();
-        if !ClusterCheckpointWindow::ready(pending, started, threshold, rows, wal, quiet()) {
+        let quiet = quiet();
+        #[cfg(not(target_family = "wasm"))]
+        let repairing = quiet.is_none()
+            && self
+                .cluster_coordinator()
+                .is_some_and(|coord| coord.repair_in_progress());
+        #[cfg(target_family = "wasm")]
+        let repairing = false;
+        if !ClusterCheckpointWindow::ready(pending, started, threshold, rows, wal, quiet, repairing)
+        {
             return Ok(false);
         }
         let waited_ms = pending
@@ -740,6 +758,7 @@ mod tests {
                 1100,
                 80 * 1024 * 1024,
                 quiet,
+                false,
             )
         };
         let quiet = Some(Duration::from_millis(2250));
@@ -749,6 +768,34 @@ mod tests {
         assert!(!ready(4349, quiet));
         assert!(ready(4350, quiet));
         assert!(ready(30000, None));
+    }
+
+    #[test]
+    fn repair_can_delay_age_only_checkpoint_but_never_resource_limits() {
+        use super::{ClusterCheckpointWindow, CLUSTER_DELTA_ROWS};
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let mut pending = None;
+        let threshold = CLUSTER_DELTA_ROWS / 2;
+        let mut ready = |ms, repairing: bool, rows, wal| {
+            ClusterCheckpointWindow::ready(
+                &mut pending,
+                start + Duration::from_millis(ms),
+                threshold,
+                rows,
+                wal,
+                (!repairing).then_some(Duration::from_millis(2250)),
+                repairing,
+            )
+        };
+        assert!(!ready(0, false, threshold, 1));
+        assert!(!ready(30000, true, threshold, 1));
+        assert!(!ready(32249, false, threshold, 1));
+        assert!(ready(32250, false, threshold, 1));
+        assert!(ready(33000, true, CLUSTER_DELTA_ROWS, 1));
+        assert!(ready(34000, true, threshold, 256 * 1024 * 1024));
+        assert!(!ready(59999, true, threshold, 2));
+        assert!(ready(60000, true, threshold, 2));
     }
 
     #[test]
@@ -766,6 +813,7 @@ mod tests {
                 rows,
                 wal,
                 Some(Duration::from_secs(1)),
+                false,
             )
         };
         assert!(!ready(0, threshold, 1));
