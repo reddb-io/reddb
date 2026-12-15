@@ -87,6 +87,14 @@ pub struct HotMirrorFailoverEvidence {
 }
 
 impl HotMirrorFailoverEvidence {
+    pub(crate) fn is_current(&self, catalog: &ShardOwnershipCatalog) -> bool {
+        catalog
+            .range(&self.range.collection, self.range.range_id)
+            .is_some_and(|range| {
+                range.epoch() == self.epoch.new && range.owner() == &self.promoted_owner
+            })
+    }
+
     fn from_transition(outcome: TransitionOutcome) -> Self {
         Self {
             workflow: "hot-mirror-zero-rpo",
@@ -315,6 +323,33 @@ mod tests {
             ))
             .unwrap();
         (catalog, orders)
+    }
+
+    #[test]
+    fn a_committed_plan_can_lose_to_an_earlier_mirror_update() {
+        let (mut catalog, orders) = catalog_with("CN=node-a", &["CN=node-b", "CN=node-c"]);
+        let id = RangeId::new(1);
+        let inputs =
+            HotMirrorInputs::new(&catalog, orders.clone(), id, CommitWatermark::new(7, 400))
+                .with_catch_up(CatchUpEvidence::new(ident("CN=node-b"), 7, 400));
+        let plan = plan_hot_mirror_failover(&inputs).unwrap();
+        let mut scratch = catalog.clone();
+        let evidence =
+            execute_hot_mirror_failover(&mut scratch, &plan, &ident("CN=node-b")).unwrap();
+        assert!(evidence.is_current(&scratch));
+
+        let original = catalog.range(&orders, id).unwrap().clone();
+        let changed = original.update_replicas([ident("CN=node-b")]);
+        catalog.apply_update(changed).unwrap();
+        let proposed = scratch.range(&orders, id).unwrap().clone();
+        assert!(catalog.apply_update(proposed).is_err());
+        assert!(!evidence.is_current(&catalog));
+
+        let different = original.transfer_to(ident("CN=node-c"), [ident("CN=node-b")]);
+        assert_eq!(different.epoch(), evidence.epoch.new);
+        let mut other = ShardOwnershipCatalog::new();
+        other.apply_update(different).unwrap();
+        assert!(!evidence.is_current(&other));
     }
 
     #[test]

@@ -1257,6 +1257,29 @@ mod tests {
         request_with("GET", path, Vec::new())
     }
 
+    impl RedDBServer {
+        pub(crate) fn assert_local_collection_reads(&self, collection: &str, recovering: bool) {
+            for (path, normal) in [
+                (format!("/collections/{collection}/schema"), 200),
+                (format!("/collections/{collection}/scan"), 200),
+                (format!("/v1/collections/{collection}/scan"), 200),
+                (format!("/collections/{collection}/entities/999"), 404),
+            ] {
+                let response = self.route(request(&path));
+                let expected = if recovering { 503 } else { normal };
+                assert_eq!(
+                    response.status, expected,
+                    "{path} returned {:?}",
+                    response.body
+                );
+            }
+            let other = self.route(request("/collections/missing/schema"));
+            assert_eq!(other.status, 404);
+            let denied = self.local_collection_read(collection, || json_error(403, "forbidden"));
+            assert_eq!(denied.status, 403);
+        }
+    }
+
     fn request_with(method: &str, path: &str, body: Vec<u8>) -> HttpRequest {
         HttpRequest {
             method: method.to_string(),

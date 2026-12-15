@@ -13,12 +13,29 @@ fn same_grpc_authority(left: &str, right: &str) -> bool {
 
 #[derive(Default)]
 pub(super) struct RangeWriteState {
+    // Serialize snapshot streams for the same range, not unrelated vacancies.
+    replacement: Arc<tokio::sync::Mutex<()>>,
     // Keep shipping to both sets if a proposal's outcome is unknown. A
     // committed version change resolves the ambiguity, including after a retry.
     pending: Option<(u64, String)>,
 }
 
 impl RangeWriteState {
+    pub(super) fn required_acks(
+        range: &RangeOwnership,
+        policy: CommitPolicy,
+        destinations: usize,
+    ) -> usize {
+        // The owner contributes one vote. Losing a mirror during failover
+        // must not shrink the configured majority. Archives cannot vote.
+        match policy {
+            CommitPolicy::Local => 0,
+            CommitPolicy::AckN(n) => n as usize,
+            CommitPolicy::Quorum => range.placement().replication_factor() / 2,
+            CommitPolicy::RemoteWal => destinations,
+        }
+    }
+
     pub(super) fn targets(
         &mut self,
         coord: &LiveClusterCoordinator,
@@ -40,14 +57,7 @@ impl RangeWriteState {
                 addrs.push(peer.grpc_addr.clone());
             }
         }
-        // The owner contributes one vote. Losing a mirror during failover
-        // must not shrink the configured majority. Archives cannot vote.
-        let mut needed = match policy {
-            CommitPolicy::Local => 0,
-            CommitPolicy::AckN(n) => n as usize,
-            CommitPolicy::Quorum => range.placement().replication_factor() / 2,
-            CommitPolicy::RemoteWal => addrs.len(),
-        };
+        let mut needed = Self::required_acks(range, policy, addrs.len());
         self.include_pending(range.version().value(), &mut addrs, &mut needed);
         addrs.retain(|addr| !same_grpc_authority(addr, &coord.config.grpc_advertise_addr));
         if needed > addrs.len() {
@@ -72,6 +82,18 @@ impl RangeWriteState {
             }
         }
     }
+}
+
+fn vacant_slot(range: &RangeOwnership, to: &NodeIdentity) -> Option<RangeOwnership> {
+    let mut replicas = range.hot_mirror_replicas().to_vec();
+    if !range.compressed_archive_replicas().is_empty()
+        || replicas.len() + 1 >= range.placement().replication_factor()
+        || range.role_of(to) != RangeRole::NoCopy
+    {
+        return None;
+    }
+    replicas.push(to.clone());
+    Some(range.update_replicas(replicas))
 }
 
 fn replacement(
@@ -255,9 +277,6 @@ impl LiveClusterCoordinator {
         self: &Arc<Self>,
         req: &ClusterBackfillRangeRequest,
     ) -> RedDBResult<(u64, u64)> {
-        let _move = self.mirror_rebalance.try_lock().map_err(|_| {
-            RedDBError::InvalidOperation("mirror replacement already running".into())
-        })?;
         self.sync_from_supervisor_log();
         let coll = CollectionId::new(&req.collection)
             .map_err(|err| RedDBError::InvalidOperation(err.to_string()))?;
@@ -281,17 +300,29 @@ impl LiveClusterCoordinator {
         {
             return Err(stale());
         }
-        let updated = replacement(
-            &range,
-            &node_identity_for_id(&req.replace_mirror_id),
-            &target.identity(),
-        )
+        let updated = if req.replace_mirror_id.is_empty() {
+            vacant_slot(&range, &target.identity())
+        } else {
+            replacement(
+                &range,
+                &node_identity_for_id(&req.replace_mirror_id),
+                &target.identity(),
+            )
+        }
         .ok_or_else(stale)?;
         let payload = serde_json::to_vec(&ClusterCatalogEvent::UpdateRange {
             range: WireRangeOwnership::from_range(&updated),
         })
         .map_err(|err| RedDBError::Internal(err.to_string()))?;
         let lock = self.range_write_lock(&req.collection, req.range_id);
+        let replacement = Arc::clone(&lock.lock().replacement);
+        let _transfer = if req.replace_mirror_id.is_empty() {
+            replacement.lock().await
+        } else {
+            replacement.try_lock().map_err(|_| {
+                RedDBError::InvalidOperation("mirror replacement already running".into())
+            })?
+        };
         let term = self.supervisor.current_term();
         let pending = lock.lock().pending.clone();
         let snapshot = match pending {
@@ -307,10 +338,16 @@ impl LiveClusterCoordinator {
                 )
             }
             _ => {
-                self.stream_snapshot(&range, &target.node_id, &target.grpc_addr)
-                    .await?
+                self.stream_snapshot(
+                    &range,
+                    &target.node_id,
+                    &target.grpc_addr,
+                    req.replace_mirror_id.is_empty(),
+                )
+                .await?
             }
         };
+        let _proposal = self.mirror_rebalance.lock().await;
         {
             let mut state = lock.lock();
             self.sync_from_supervisor_log();
@@ -373,6 +410,21 @@ mod tests {
             mirrors.iter().copied().map(node_identity_for_id),
             PlacementMetadata::with_replication_factor(rf),
         )
+    }
+
+    #[test]
+    fn filling_a_vacancy_keeps_existing_voters_and_never_overfills() {
+        let current = range(3, &["b"]);
+        let c = node_identity_for_id("c");
+        assert!(vacant_slot(&current, current.owner()).is_none());
+        assert!(vacant_slot(&current, &node_identity_for_id("b")).is_none());
+        let updated = vacant_slot(&current, &c).unwrap();
+        assert_eq!(updated.hot_mirror_replicas(), &[node_identity_for_id("b"), c]);
+        assert_eq!(updated.epoch(), current.epoch());
+        assert!(updated.version() > current.version());
+        assert!(vacant_slot(&updated, &node_identity_for_id("d")).is_none());
+        let archived = current.with_compressed_archive_replicas([node_identity_for_id("e")]);
+        assert!(vacant_slot(&archived, &node_identity_for_id("d")).is_none());
     }
 
     #[test]
@@ -474,6 +526,7 @@ mod tests {
         for (old_needed, joint_needed) in [(0, 0), (1, 2), (2, 3)] {
             let mut state = RangeWriteState {
                 pending: Some((7, "d".to_owned())),
+                ..Default::default()
             };
             let mut targets = vec!["b".to_string(), "c".to_string()];
             let mut needed = old_needed;

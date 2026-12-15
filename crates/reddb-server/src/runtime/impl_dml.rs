@@ -1102,6 +1102,12 @@ impl RedDBRuntime {
                                     query.table
                                 )));
                             }
+                            if matches!(clause.action, OnConflictAction::DoNothing) {
+                                crate::cluster::live_coordinator::record_skipped_row(
+                                    query,
+                                    conflicting.logical_id(),
+                                );
+                            }
                         }
                         match &clause.action {
                             OnConflictAction::DoNothing => continue,
@@ -1440,7 +1446,9 @@ impl RedDBRuntime {
                 rows,
                 suppress_events: query.suppress_events,
             };
-            let needs_outputs = returning.is_some() || query.auto_embed.is_some();
+            let capture_ids = query.on_conflict.is_some()
+                && crate::cluster::live_coordinator::capture_insert_ids(query);
+            let needs_outputs = returning.is_some() || query.auto_embed.is_some() || capture_ids;
             let outputs = if select_conflict.is_some()
                 || query
                     .on_conflict
@@ -1473,6 +1481,11 @@ impl RedDBRuntime {
                 inserted_count += self.create_rows_batch_count(batch)? as u64;
                 None
             };
+            if capture_ids {
+                if let Some(outputs) = &outputs {
+                    crate::cluster::live_coordinator::record_insert_ids(outputs.iter().map(|o| o.id));
+                }
+            }
             if query.auto_embed.is_some() {
                 if let Some(ref outputs) = outputs {
                     auto_embed_ids.extend(outputs.iter().map(|output| output.id));

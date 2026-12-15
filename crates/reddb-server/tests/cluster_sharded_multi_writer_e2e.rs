@@ -165,7 +165,9 @@ async fn boot_three_node_cluster(
         .with_failover_unreachable_ms(650);
 
         let coordinator = LiveClusterCoordinator::new(cluster_cfg, Arc::clone(&supervisor));
-        coordinator.attach_runtime(runtime.clone(), handle.clone());
+        coordinator
+            .attach_runtime(runtime.clone(), handle.clone())
+            .unwrap();
 
         let auth_store = Arc::new(AuthStore::new(AuthConfig {
             require_auth: false,
@@ -1503,6 +1505,77 @@ async fn parallel_multi_owner_batch_ingest_uses_fenced_batch_apply() {
         assert_eq!(count, 60, "expected exact 60 rows on {}", node.node_id);
     }
 
+    // A client lost the reply to a prefix and reconnected to another ingress.
+    let retry = format!(
+        "INSERT INTO bulk_items (id, val) VALUES {}, (61, 671), (62, 682) ON CONFLICT (id) DO NOTHING",
+        values.join(",")
+    );
+    for (ingress, expected) in [(1, 2), (2, 0)] {
+        let rt = nodes[ingress].runtime.clone();
+        let sql = retry.clone();
+        let affected = tokio::task::spawn_blocking(move || {
+            exec_sql(&rt, &sql).expect("retry by shard key").affected_rows
+        })
+        .await
+        .expect("join retry");
+        assert_eq!(affected, expected);
+    }
+    // A subsequent retry must neither replay the old payload over an UPDATE
+    // nor try to resolve a physical MVCC successor as a logical row ID.
+    let writer = nodes[0].runtime.clone();
+    let replayer = nodes[2].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        exec_sql(&writer, "UPDATE bulk_items SET val = 99 WHERE id = 7").unwrap();
+        assert_eq!(exec_sql(&replayer, &retry).unwrap().affected_rows, 0);
+        let result = exec_sql(&writer, "SELECT val FROM bulk_items WHERE id = 7").unwrap();
+        assert_eq!(result.result.records.len(), 1);
+        assert_eq!(val_as_i64(result.result.records[0].get("val")), Some(99));
+        assert!(exec_sql(&writer, "INSERT INTO bulk_items (id, val) VALUES (7, 99)").is_err());
+        let invalid = format!(
+            "INSERT INTO bulk_items (id, val) VALUES {}, (NULL, 999) ON CONFLICT (id) DO NOTHING",
+            values.join(",")
+        );
+        let error = exec_sql(&writer, &invalid).expect_err("nullable key cannot be retried");
+        assert!(error.to_string().contains("non-null shard key"), "{error}");
+        let wrong_target = retry.replace("CONFLICT (id)", "CONFLICT (val)");
+        let error = exec_sql(&writer, &wrong_target).expect_err("not the partition key");
+        assert!(error.to_string().contains("DO NOTHING on the shard key"), "{error}");
+        let update = retry.replace("DO NOTHING", "DO UPDATE SET val = 1");
+        let error = exec_sql(&writer, &update).expect_err("cannot silently drop DO UPDATE");
+        assert!(error.to_string().contains("DO NOTHING on the shard key"), "{error}");
+    })
+    .await
+    .expect("replay after update");
+    // Skipping a duplicate locally does not establish a quorum. Each retry
+    // must also have shipped the rows to another member under the range fence.
+    let mut positions = std::collections::BTreeMap::<u64, Vec<u64>>::new();
+    for node in &nodes {
+        for w in node.coordinator.local_range_watermarks_proto() {
+            if w.collection == "bulk_items" {
+                positions.entry(w.range_id).or_default().push(w.applied_lsn);
+            }
+        }
+    }
+    let quorum_rows: u64 = positions
+        .values_mut()
+        .map(|lsns| {
+            assert!(lsns.len() >= 2, "missing mirror watermark");
+            lsns.sort_unstable_by(|a, b| b.cmp(a));
+            lsns[1]
+        })
+        .sum();
+    assert!(
+        quorum_rows >= 60 + 3 * 62,
+        "missing replay ACKs: {quorum_rows}"
+    );
+    for node in &nodes {
+        let rt = node.runtime.clone();
+        let count = tokio::task::spawn_blocking(move || read_count_star(&rt, "bulk_items"))
+            .await
+            .expect("join count after retries");
+        assert_eq!(count, 62);
+    }
+
     for n in nodes {
         n.kill();
     }
@@ -2019,7 +2092,9 @@ async fn live_scale_out_join_fourth_node_split_range_and_rebalance_zero_loss() {
     .with_default_commit_policy(CommitPolicy::Quorum)
     .with_failover_unreachable_ms(320);
     let coord4 = LiveClusterCoordinator::new(cluster4_cfg, Arc::clone(&sup4));
-    coord4.attach_runtime(rt4.clone(), tokio::runtime::Handle::current());
+    coord4
+        .attach_runtime(rt4.clone(), tokio::runtime::Handle::current())
+        .unwrap();
 
     let auth4 = Arc::new(AuthStore::new(AuthConfig {
         require_auth: false,
@@ -2796,7 +2871,9 @@ async fn auto_rebalance_on_join_eviction_and_four_node_rf3_self_healing() {
     .with_default_commit_policy(CommitPolicy::Quorum)
     .with_failover_unreachable_ms(650);
     let coord4 = LiveClusterCoordinator::new(cluster4_cfg, Arc::clone(&sup4));
-    coord4.attach_runtime(rt4.clone(), tokio::runtime::Handle::current());
+    coord4
+        .attach_runtime(rt4.clone(), tokio::runtime::Handle::current())
+        .unwrap();
 
     let auth4 = Arc::new(AuthStore::new(AuthConfig {
         require_auth: false,
@@ -3041,7 +3118,9 @@ async fn chaos_kill_write_while_down_restart_and_auto_rejoin_catchup() {
         .with_default_commit_policy(CommitPolicy::Quorum)
         .with_failover_unreachable_ms(450);
         let coordinator = LiveClusterCoordinator::new(cluster_cfg, Arc::clone(&supervisor));
-        coordinator.attach_runtime(runtime.clone(), tokio::runtime::Handle::current());
+        coordinator
+            .attach_runtime(runtime.clone(), tokio::runtime::Handle::current())
+            .unwrap();
 
         let auth_store = Arc::new(AuthStore::new(AuthConfig {
             require_auth: false,
