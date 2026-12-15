@@ -136,12 +136,12 @@ def server(arm, tier, cores):
             proc.stdin.close()
 
 
-def evictions(conn, tier):
+def counters(conn, tier):
     metrics = request(conn, "GET", "/metrics").splitlines()
     conn.close()
 
-    def read(metric):
-        return int(next(line.split()[1] for line in metrics if line.startswith(metric + " ")))
+    def read(metric, parse=int):
+        return parse(next(line.split()[1] for line in metrics if line.startswith(metric + " ")))
 
     ns = '{namespace="__all__"'
     if read("reddb_execution_active_limit") != 2:
@@ -150,7 +150,28 @@ def evictions(conn, tier):
         raise ValueError("Unexpected L1 occupancy")
     if tier == "l2" and read("reddb_cache_blob_l2_bytes_in_use" + ns + "}") <= 0:
         raise ValueError("No L2 bytes")
-    return read("reddb_cache_blob_evict_total" + ns + ',reason="capacity"}')
+    result = {"evictions": read("reddb_cache_blob_evict_total" + ns + ',reason="capacity"}')}
+    for key, name in (
+        ("wait", "http_execution_queue_wait_seconds"),
+        ("handler", "http_handler_duration_seconds"),
+    ):
+        label = '{transport="http"}'
+        result[key + "_count"] = read(name + "_count" + label)
+        seconds = read(name + "_sum" + label, float)
+        result[key + "_us"] = round(seconds * 1e6)
+    return result
+
+
+def interval(before, after):
+    # Use each histogram's own count. Metrics scrapes can also reach the HTTP handler.
+    delta = {key: value - before[key] for key, value in after.items()}
+    if min(delta.values()) < 0 or not delta["wait_count"] or not delta["handler_count"]:
+        raise ValueError("Missing observations or HTTP counter reset")
+    return dict(
+        evictions=delta["evictions"],
+        admission_us=delta["wait_us"] / delta["wait_count"],
+        handler_us=delta["handler_us"] / delta["handler_count"],
+    )
 
 
 def cpu_us(pid):
@@ -164,7 +185,7 @@ def quota():
 
 def sample(target, tier, rate, count, core):
     proc, conn, directory = target
-    before = evictions(conn, tier)
+    before = counters(conn, tier)
     start = quota()
     cpu = cpu_us(proc.pid)
     args = [ROOT / "paced", str(conn.port), str(count), str(rate), tier]
@@ -179,13 +200,13 @@ def sample(target, tier, rate, count, core):
     end = quota()
     mem = Path(f"/proc/{proc.pid}/smaps_rollup").read_text().splitlines()[1:]
     kib = {line.split()[0]: int(line.split()[1]) for line in mem}
-    delta = evictions(conn, tier) - before
+    accounting = interval(before, counters(conn, tier))
     values = output.split()
-    if len(values) != len(FIELDS) + 1 or int(values[0]) != count or delta < 0:
+    if len(values) != len(FIELDS) + 1 or int(values[0]) != count:
         raise ValueError("Invalid GET sample")
     return dict(
         verified=count,
-        evictions=delta,
+        **accounting,
         anonymous_kib=kib["Anonymous:"],
         rss_kib=kib["Rss:"],
         cpu_us=used / (count + 32 * 16),

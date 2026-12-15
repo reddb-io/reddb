@@ -46,6 +46,51 @@ def fixture(smoke=False):
 
 
 class Series(unittest.TestCase):
+    def test_http_counters_ignore_other_transports_and_check_cache_tier(self):
+        metrics = """
+reddb_execution_active_limit 2
+reddb_cache_blob_l1_entries{namespace="__all__"} 0
+reddb_cache_blob_l2_bytes_in_use{namespace="__all__"} 42
+reddb_cache_blob_evict_total{namespace="__all__",reason="capacity"} 17
+http_execution_queue_wait_seconds_count{transport="https"} 1000
+http_execution_queue_wait_seconds_sum{transport="https"} 444
+http_execution_queue_wait_seconds_count{transport="http"} 20
+http_execution_queue_wait_seconds_sum{transport="http"} 0.000005
+http_handler_duration_seconds_count{transport="http"} 24
+http_handler_duration_seconds_sum{transport="http"} 0.008
+"""
+        with patch("measure.request", return_value=metrics):
+            got = measure.counters(Mock(), "l2")
+            self.assertEqual(
+                got, dict(evictions=17, wait_count=20, wait_us=5, handler_count=24, handler_us=8000)
+            )
+            with self.assertRaisesRegex(ValueError, "occupancy"):
+                measure.counters(Mock(), "l1")
+
+    def test_histogram_windows_use_separate_counts(self):
+        start = dict(wait_count=200, wait_us=800, handler_count=220, handler_us=3000, evictions=3)
+        end = dict(wait_count=202, wait_us=804, handler_count=223, handler_us=3300, evictions=4)
+        self.assertEqual(
+            measure.interval(start, end), dict(evictions=1, admission_us=2.0, handler_us=100.0)
+        )
+        for bad in (start, {**end, "wait_us": 0}, {**end, "handler_count": 220}):
+            with self.assertRaises(ValueError):
+                measure.interval(start, bad)
+
+    def test_reject_partial_http_accounting(self):
+        rows = fixture(True)
+        config = dict(smoke=True, control="A")
+        rows[0].update(handler_us=45)
+        with self.assertRaises(ValueError):
+            report.summarize(config, rows)
+        rows[0].update(admission_us=3)
+        with self.assertRaises(ValueError):
+            report.summarize(config, rows)
+        for row in rows:
+            row.update(handler_us=45, admission_us=3)
+        stats = report.summarize(config, rows)
+        self.assertEqual(stats["l1-0"]["admission_us"]["B"], 3)
+
     def test_history_orders_runs_and_skips_smoke(self):
         with tempfile.TemporaryDirectory() as root:
             for day, smoke in ((3, False), (1, False), (2, True)):
@@ -73,7 +118,9 @@ class Series(unittest.TestCase):
             self.assertEqual(
                 [row["started"] for row in rows], ["2026-10-01"] * 4 + ["2026-10-03"] * 4
             )
-            self.assertEqual(rows[0]["candidate_anon_kib"], "200.0")
+            self.assertEqual(rows[0]["candidate_anonymous_kib"], "200.0")
+            self.assertEqual(rows[0]["base_admission_us"], "")
+            self.assertEqual(rows[0]["candidate_p50_ms"], "1.0")
 
     def test_paired_deltas_control_and_throttling(self):
         rows = fixture()

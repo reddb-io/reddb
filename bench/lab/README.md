@@ -65,6 +65,13 @@ that pod if necessary. No other workloads are part of the run.
   Saturation uses 8,192. Check actual throughput and delay99 for missed
   send times. p99 runs from send through validation, planned99 from the
   scheduled time through validation. Both use milliseconds.
+- The second table separates client lag and HTTP admission wait. Each HTTP
+  mean uses the change in the corresponding histogram sum divided by the
+  change in its own count between metrics scrapes. This window includes
+  warmup and can include a scrape. Handler duration includes admission.
+  Admission is the wait for an execution permit. The delay between getting
+  a permit and entering the Tokio blocking worker is not separately exposed.
+  These means cannot be subtracted from a client percentile.
 - The server gets two CPUs and the generator a third via process affinity.
   They are not exclusive. Anonymous memory and RSS are post-sample Linux
   readings, not allocation counts or high-water marks. The lab measures

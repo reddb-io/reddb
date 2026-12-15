@@ -17,6 +17,7 @@ def summarize(config, rows):
     slots = set()
     smoke = config["smoke"]
     blocks = 1 if smoke else 18
+    http_samples = 0
     expected = set(itertools.product(("l1", "l2"), (0, 1536), range(blocks), "ABC"))
     for row in rows:
         tier, rate, block, arm = key = tuple(row[k] for k in ("tier", "rate", "block", "arm"))
@@ -35,11 +36,17 @@ def summarize(config, rows):
             raise ValueError("Non-finite measurement")
         if any(row[k] < 0 for k in ("cpu_us", "throttled_us", "delay99", "anonymous_kib")):
             raise ValueError("Negative counter")
+        if "handler_us" in row or "admission_us" in row:
+            if min(row.get("handler_us", -1), row.get("admission_us", -1)) < 0:
+                raise ValueError("Incomplete HTTP accounting")
+            http_samples += 1
         if row["ops_s"] <= 0 or row["evictions"] < 0 or (tier == "l1" and row["evictions"]):
             raise ValueError("Invalid throughput or cache state")
         grouped[tier, rate, block][arm] = row
     if expected:
         raise ValueError(f"Missing {len(expected)} samples")
+    if http_samples not in (0, len(slots)):
+        raise ValueError("Mixed HTTP accounting modes")
 
     summary = {}
     for tier, rate in itertools.product(("l1", "l2"), (1536, 0)):
@@ -52,7 +59,7 @@ def summarize(config, rows):
             "blocks": blocks,
             "throttled_blocks": sum(any(r["throttled_us"] for r in g.values()) for g in groups),
         }
-        for metric in (
+        metrics = (
             "p50",
             "p95",
             "p99",
@@ -63,7 +70,10 @@ def summarize(config, rows):
             "planned99",
             "delay99",
             "evictions",
-        ):
+        )
+        if http_samples:
+            metrics += ("admission_us", "handler_us")
+        for metric in metrics:
             values = {a: [g[a][metric] for g in groups] for a in "ABC"}
             result = {a: median(x) for a, x in values.items()}
             if not smoke and metric in ("p99", "ops_s"):
@@ -124,74 +134,79 @@ def write_report(path):
                 f"{cell['ops_s']['paired_pct']:+.1f}% | {pair('cpu_us', 1)} | "
                 f"{pair('anonymous_kib', 0)} | {cell['throttled_blocks']}/{cell['blocks']} |"
             )
+        lines.extend(
+            [
+                "",
+                "Scheduled p99 includes client lag. Admission and handler values "
+                "are medians of per-window means, including warmup and metrics traffic.",
+                "",
+                "| Tier / offered GET/s | Send lag p99 ms | Scheduled p99 ms | "
+                "Admission µs | HTTP handler µs |",
+                "|---|---:|---:|---:|---:|",
+            ]
+        )
+        for key, cell in summary.items():
+            tier, rate = key.split("-")
+            fields = ("delay99", "planned99", "admission_us", "handler_us")
+            values = [
+                " → ".join(f"{cell[k][a]:.3f}" for a in "AB") if k in cell else "—" for k in fields
+            ]
+            lines.append(
+                f"| {tier.upper()} / {rate if rate != '0' else 'max'} | "
+                + " | ".join(values)
+                + " |"
+            )
     (path / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print(f"{total:,} replies verified. See {path / 'report.md'}")
 
 
 def history(directory, output):
-    writer = csv.writer(output)
-    writer.writerow(
-        [
-            "started",
-            "node",
-            "arch",
-            "driver",
-            "scenario",
-            "base",
-            "candidate",
-            "base_sha256",
-            "candidate_sha256",
-            "control",
-            "blocks",
-            "throttled_blocks",
-            "base_p99_ms",
-            "candidate_p99_ms",
-            "paired_p99_pct",
-            "noise_pct",
-            "base_get_s",
-            "candidate_get_s",
-            "paired_get_pct",
-            "base_cpu_us",
-            "candidate_cpu_us",
-            "base_anon_kib",
-            "candidate_anon_kib",
-        ]
-    )
     reports = [json.loads(file.read_bytes()) for file in directory.glob("*/summary.json")]
+    writer = None
     for report in sorted(reports, key=lambda data: data["run"]["started"]):
         run = report["run"]
         if run["smoke"]:
             continue
         a, b = run["artifacts"]["A"], run["artifacts"]["B"]
         for key, cell in report["scenarios"].items():
-            p99, ops = cell["p99"], cell["ops_s"]
-            writer.writerow(
-                [
-                    run["started"],
-                    run["node"],
-                    run["arch"],
-                    run["runtime"]["driver"],
-                    key,
-                    a["name"],
-                    b["name"],
-                    a["sha256"],
-                    b["sha256"],
-                    run["control"],
-                    cell["blocks"],
-                    cell["throttled_blocks"],
-                    p99["A"],
-                    p99["B"],
-                    p99["paired_pct"],
-                    p99["control_abs_pct"],
-                    ops["A"],
-                    ops["B"],
-                    ops["paired_pct"],
-                    cell["cpu_us"]["A"],
-                    cell["cpu_us"]["B"],
-                    cell["anonymous_kib"]["A"],
-                    cell["anonymous_kib"]["B"],
-                ]
+            row = dict(
+                started=run["started"],
+                node=run["node"],
+                arch=run["arch"],
+                driver=run["runtime"]["driver"],
+                scenario=key,
+                base=a["name"],
+                candidate=b["name"],
+                base_sha256=a["sha256"],
+                candidate_sha256=b["sha256"],
+                control=run["control"],
+                blocks=cell["blocks"],
+                throttled_blocks=cell["throttled_blocks"],
+                paired_p99_pct=cell["p99"]["paired_pct"],
+                noise_pct=cell["p99"]["control_abs_pct"],
+                paired_get_pct=cell["ops_s"]["paired_pct"],
             )
+            for arm, label in (("A", "base"), ("B", "candidate")):
+                for field in (
+                    "p50",
+                    "p95",
+                    "p99",
+                    "delay99",
+                    "planned99",
+                    "ops_s",
+                    "cpu_us",
+                    "anonymous_kib",
+                    "rss_kib",
+                    "admission_us",
+                    "handler_us",
+                    "evictions",
+                ):
+                    unit = "_ms" if field in ("p50", "p95", "p99", "delay99", "planned99") else ""
+                    row[f"{label}_{field}{unit}"] = cell.get(field, {}).get(arm, "")
+            if writer is None:
+                writer = csv.DictWriter(output, fieldnames=list(row), lineterminator="\n")
+                writer.writeheader()
+            writer.writerow(row)
 
 
 if __name__ == "__main__":
