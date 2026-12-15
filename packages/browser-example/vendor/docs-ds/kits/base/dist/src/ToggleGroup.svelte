@@ -3,7 +3,7 @@
   import { getContext, untrack, type Snippet } from "svelte";
   import { CONTROL_SIZE_CONTEXT, resolveControlSize, type ControlSize } from "./core/control-size";
   import { afterFormReset, associatedForm } from "./core/native-controls";
-  import { toggleGroupTarget, toggleGroupValue, type ToggleGroupContract } from "./core/toggle-group";
+  import { revealToggle, toggleGroupTarget, toggleGroupValue, type ToggleGroupContract } from "./core/toggle-group";
   import type { HTMLFieldsetAttributes } from "svelte/elements";
   import Fieldset from "./Fieldset.svelte";
   import ToggleButton from "./ToggleButton.svelte";
@@ -58,7 +58,7 @@
     if (next === undefined) return;
     event.preventDefault();
     choose(options[next]!);
-    list.querySelectorAll<HTMLButtonElement>("button")[next]?.focus();
+    revealToggle(list, next);
   }
 </script>
 

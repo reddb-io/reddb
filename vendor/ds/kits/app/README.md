@@ -806,3 +806,34 @@ Svelte supports bind:collapsed, bind:open and bind:value. React uses onCollapsed
 FilterPanel places search and footer outside the scrolling groups. Start with an empty value object. Each key maps to checked values. An empty group imposes no restriction, choices within it are alternatives and separate groups must all match. Compute counts with the other groups applied. Keep the selected ID outside the filter results. Use resizable for the floating collapse control beside SidebarRail.
 
 InspectorPanel takes heading, actions and views above independently scrolling details. Label the section and the scroll region separately. The host-explorer example keeps the selection, synchronized chart window and view in the owner.
+
+## Listing hierarchy
+
+Use `PageHeading` for the title and its primary action. Pass actions to the DataTable toolbar and row commands to the row slot. Each region provides its own control size. Use the same size for peers and distinguish intent with `variant` and `tone`. The form and drawer restore standard controls. Filter text follows the local caption role independently of Density.
+
+### Svelte
+
+```svelte
+<FilterPanel title="Databases" {groups} bind:value bind:query
+  searchLabel="Search databases" placeholder="Name or ID"
+  showActive clearable resultLabel={summary} />
+```
+
+### React
+
+```tsx
+<FilterPanel title="Databases" groups={groups} value={value} onValueChange={setValue}
+  searchLabel="Search databases" placeholder="Name or ID"
+  query={query} onQueryChange={setQuery}
+  showActive clearable resultLabel={summary} />
+```
+
+The owner filters the rows and formats `summary`. Add a period control in the search slot. Supply `criteria` as an array of stable IDs and localized labels for additional tags, and remove each by ID with `onremovecriterion` or `onRemoveCriterion`. Use `onclear` or `onClear` to replace individual change callbacks with one reset of all controlled values and URL parameters. When omitted, the panel clears its query and groups through the standard change callbacks. Keep an explicit `activeCount` in sync if you supply it.
+
+## Navigation with filters
+
+Use `FilterPanel` with the `navigation` slot, an optional `trigger` glyph and a search field. In Svelte use snippets and `bind:open`. In React use nodes with `open` and `onOpenChange`. The panel starts closed when navigation is present. Choose `placement="below"` for short menus or `placement="replace"` to reclaim the full height. The footer stays available. Closing keeps the selection and its count. Set `activeCount` to include search or a range. Without navigation the groups remain visible.
+
+Give consecutive `SidebarNavigation` destinations a common `group`. Use `grouped` on a standalone `CategoryFilter` for uppercase headings and a leading rule. Checked groups initially expand even with `defaultCollapsed`. An empty group leaves results unrestricted. A choice combines with its peers using OR and with other groups using AND. Pass the selected values to your query and give the filtered, sorted rows stable keys for inspection.
+
+See the Svelte Device Explorer, the React example in Network Activity and the GPUI `network_activity` example.

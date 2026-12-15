@@ -68,6 +68,7 @@ export { default as ShoppingCart } from "./composites/ShoppingCart.svelte";
 export { default as SidebarNavigation } from "./composites/SidebarNavigation.svelte";
 export { default as SidebarPanel } from "./composites/SidebarPanel.svelte";
 export { sidebarPanel } from "./composites/sidebar-panel.variants";
+export { sidebarToggleIcon } from "./core/sidebar-panel";
 export { default as SidebarRail } from "./composites/SidebarRail.svelte";
 export { default as StoreNavigation } from "./composites/StoreNavigation.svelte";
 export { default as PageFrame } from "./composites/PageFrame.svelte";
@@ -513,4 +514,4 @@ export { default as SettingsOverview } from "./composites/SettingsOverview.svelt
 export { default as FilterPanel } from "./composites/FilterPanel.svelte";
 export { default as InspectorPanel } from "./composites/InspectorPanel.svelte";
 export { matchesSetting, toggleSections } from "./core/settings";
-export type { FilterGroup } from "./core/contracts/filterpanel";
+export type { FilterCriterion, FilterGroup } from "./core/contracts/filterpanel";

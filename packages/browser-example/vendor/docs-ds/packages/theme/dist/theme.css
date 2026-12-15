@@ -395,23 +395,22 @@
   height: calc(var(--reddb-spatial-icon-size-lg) * 1.25);
 }
 :is([data-density="compact"], :host([data-density="compact"])) [data-sidebar-rail][data-sidebar-rail-labels]:not([data-density="compact"] [data-density]:not([data-density="compact"]) *) {
-  width: calc(var(--reddb-spatial-control-height-md) * 2 + var(--reddb-spatial-gap-md));
-  min-width: calc(var(--reddb-spatial-control-height-md) * 2 + var(--reddb-spatial-gap-md) + 1px);
+  width: calc(var(--reddb-spatial-control-height-md) * 2 + var(--reddb-spatial-inset-sm) * 2);
+  min-width: calc(var(--reddb-spatial-control-height-md) * 2 + var(--reddb-spatial-inset-sm) * 2 + 1px);
   padding-inline: var(--reddb-spatial-gap-sm);
   padding-block: var(--reddb-spatial-gap-md);
 }
 :is([data-density="compact"], :host([data-density="compact"])) [data-sidebar-rail][data-sidebar-rail-labels]:not([data-density="compact"] [data-density]:not([data-density="compact"]) *) [data-sidebar-rail-item] {
-  height: calc((var(--reddb-spatial-control-height-md) * 2 + var(--reddb-spatial-gap-md) - 2 * var(--reddb-spatial-gap-sm)) / 1.08);
+  height: calc((var(--reddb-spatial-control-height-md) * 2 + var(--reddb-spatial-inset-sm) * 2 - 2 * var(--reddb-spatial-gap-sm)) / 1.08);
   gap: var(--reddb-spatial-gap-sm);
   padding: var(--reddb-spatial-gap-sm);
 }
 :is([data-density="compact"], :host([data-density="compact"])) [data-sidebar-rail][data-sidebar-rail-labels]:not([data-density="compact"] [data-density]:not([data-density="compact"]) *) [data-sidebar-rail-label] {
-  font-size: calc(var(--reddb-type-caption-font-size) * 0.85);
+  font-size: var(--reddb-type-caption-font-size);
   line-height: 1.15;
   font-weight: 500;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 :is([data-density="compact"], :host([data-density="compact"])) [data-sidebar-rail][data-sidebar-rail-labels]:not([data-density="compact"] [data-density]:not([data-density="compact"]) *) [data-sidebar-rail-glyph] {
   width: calc(var(--reddb-spatial-icon-size-lg) * 1.15);

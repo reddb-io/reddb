@@ -1,6 +1,6 @@
 {
   "source": "reddb-io/design-system",
-  "version": "v2026.12.38",
+  "version": "v2026.12.44",
   "framework": "svelte",
   "consumer": "reddb-browser-playground",
   "kits": ["base", "app", "data"],

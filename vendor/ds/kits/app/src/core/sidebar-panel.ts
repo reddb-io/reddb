@@ -1,3 +1,8 @@
+/** Point toward the next action. Only right-to-left layouts mirror the glyph. */
+export function sidebarToggleIcon(expanded: boolean) {
+  return expanded ? "arrow-left-from-line" : "arrow-right-from-line";
+}
+
 // Menu width is independent of the data pane. Keep the last expanded width
 // across collapse and let the host choose when to switch to a mobile Drawer.
 export const panelWidth = { min: 208, initial: 272, max: 400, step: 8 } as const;

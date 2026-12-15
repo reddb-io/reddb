@@ -8,13 +8,16 @@ export const bottomNavigation = tv({
     badge: "h-[var(--reddb-spatial-icon-size-md)] min-w-[var(--reddb-spatial-icon-size-md)] justify-center rounded-full p-0 numeric",
     list: [
       "m-0 flex list-none items-stretch gap-[var(--reddb-spatial-gap-sm)] overflow-x-auto p-0",
-      "px-[var(--reddb-spatial-inset-sm)] py-[var(--reddb-spatial-inset-sm)] @max-lg/dock:gap-0 @max-lg/dock:px-0",
+      "px-[var(--reddb-spatial-inset-sm)] @max-lg/dock:gap-0 @max-lg/dock:px-0",
     ].join(" "),
     entry: "min-w-[var(--reddb-spatial-target-min)] flex-1 @max-lg/dock:flex-auto",
-    // A horizontal rail: the current item's 2px ink indicator moves from
-    // NavItem's start edge to the top edge, the one the bar shares with the
-    // content above it.
-    item: "min-h-[max(var(--reddb-spatial-control-height-lg),var(--reddb-spatial-target-min))] justify-center rounded-none border-s-0 border-t-2 px-0 text-center flex-col gap-[var(--reddb-spatial-gap-sm)] text-caption focus-visible:-outline-offset-2",
+    // Keep the selection border against the dock divider. Vertical space
+    // belongs inside each target, between its border and its contents.
+    item: [
+      "h-full min-h-[max(var(--reddb-spatial-control-height-lg),var(--reddb-spatial-target-min))]",
+      "justify-center rounded-none border-s-0 border-t-2",
+      "px-0 py-[var(--reddb-spatial-inset-sm)] text-center flex-col gap-[var(--reddb-spatial-gap-sm)] text-caption focus-visible:-outline-offset-2",
+    ].join(" "),
   },
 }, typeRoleMerge);
 

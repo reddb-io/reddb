@@ -18,7 +18,7 @@ export interface PopoverContract {
     disabled?: boolean;
 /** Button emphasis for the trigger. */
     variant?: ButtonVariant;
-/** Button size for the trigger. */
+/** Trigger size. Inherits its group or defaults to md. */
     size?: ButtonSize;
 /** Preferred side of the trigger; collision handling may flip it. */
     side?: Side;

@@ -1,7 +1,7 @@
 <!-- Internal: the TimeSeries drawing, loaded lazily by TimeSeries.svelte (wave 5D). -->
 <script lang="ts">
   import { Area, Axis, ChartCore as Chart, Grid, Point, Rect, Spline, Svg } from "layerchart/svg";
-  import { curveLinear, curveMonotoneX } from "d3-shape";
+  import { curveLinear, curveMonotoneX, curveStepAfter } from "d3-shape";
   import { chartWindowPoints } from "../core/chart-time";
   import { TIME_TICK_CENTER_PX, VALUE_TICK_GAP_PX, timeSeriesSamples } from "../time-series";
   import { formatTimeTick, timeSeriesAreas, timeSeriesBars, timeSeriesAxisTicks } from "../time-series";
@@ -70,7 +70,8 @@
     <defs><clipPath id={clipId}><rect y={-overhang} width={Math.max(1, width - padding.left - padding.right)} height={Math.max(1, height - padding.top - padding.bottom) + 2 * overhang} /></clipPath></defs>
     <g clip-path={`url(#${clipId})`}>
     {#each plotDatasets as dataset (dataset.id)}
-      <g data-chart-line={dataset.id}>
+      {@const shape = dataset.shape === "step" ? curveStepAfter : dataset.shape === "smooth" ? curveMonotoneX : dataset.shape === "linear" ? curveLinear : interpolation}
+      <g data-chart-line={dataset.id} stroke-dasharray={dataset.dashed ? "4 3" : undefined}>
         {#if variant === "bar"}
           <Rect data={bars.find(series => series.id === dataset.id)?.data ?? []} x0="x" x1="x1" y0="y" y1="y1" fill={dataset.paint} data-chart-column />
         {:else if variant === "stacked-area"}
@@ -78,7 +79,7 @@
           <Area data={band} x="x" y0="y" y1="y1" defined={point => point.defined} curve={interpolation} fill={dataset.paint} fillOpacity={0.7} data-chart-area={dataset.id} />
           <Spline data={band} x="x" y="y1" defined={point => point.defined} curve={interpolation} stroke={dataset.paint} strokeWidth={strokeWidth} />
         {:else if variant === "area"}
-          <Area data={dataset.data} y0={() => 0} curve={interpolation} fill={dataset.paint} fillOpacity={0.3} />
+          <Area data={dataset.data} y0={() => 0} curve={shape} fill={dataset.paint} fillOpacity={0.3} />
         {/if}
         {#if variant !== "bar" && variant !== "stacked-area"}
           {@const sample = dataset.data.length === 1 ? dataset.data[0] : undefined}
@@ -89,7 +90,7 @@
               {/snippet}
             </Point>
           {:else}
-            <Spline data={dataset.data} curve={interpolation} stroke={dataset.paint} strokeWidth={strokeWidth} />
+            <Spline data={dataset.data} curve={shape} stroke={dataset.paint} strokeWidth={strokeWidth} />
           {/if}
         {/if}
       </g>
