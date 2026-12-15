@@ -61,8 +61,8 @@ if (rail && sidebar) {
 // Size the drawer to the visible example track, including the outer page gutter.
 const track = document.querySelector<HTMLElement>('.reader-examples')
 const reader = document.querySelector<HTMLElement>('.reader main')
-if (reader && track) {
-  const toolsHost = document.querySelector<HTMLElement>('#docs-tools')!
+const toolsHost = document.querySelector<HTMLElement>('#docs-tools')
+if (toolsHost && reader && track) {
   new ResizeObserver(() => {
     if (getComputedStyle(track.parentElement!).display === 'grid') {
       const width = document.documentElement.clientWidth - track.getBoundingClientRect().left
@@ -72,16 +72,18 @@ if (reader && track) {
     }
   }).observe(reader)
 }
-const inline = new Map<string, (value?: Result) => void>()
-const tools = mount(DocsTools, { target: surface(document.querySelector('#docs-tools')!, 'tiny'), props: {
-  navigation, showInline(example, value) {
-    if (example) inline.get(example)?.(value)
-    else for (const show of inline.values()) show()
-  },
-} })
-for (const host of document.querySelectorAll<HTMLElement>('[data-native-values]')) {
-  const lab = mount(DocsNativeValues, { target: surface(host, 'comfortable'), props: { inspect: tools.inspectNative } })
-  inline.set(host.dataset.nativeValues!, lab.show)
+if (toolsHost) {
+  const inline = new Map<string, (value?: Result) => void>()
+  const tools = mount(DocsTools, { target: surface(toolsHost, 'tiny'), props: {
+    navigation, showInline(example, value) {
+      if (example) inline.get(example)?.(value)
+      else for (const show of inline.values()) show()
+    },
+  } })
+  for (const host of document.querySelectorAll<HTMLElement>('[data-native-values]')) {
+    const lab = mount(DocsNativeValues, { target: surface(host, 'comfortable'), props: { inspect: tools.inspectNative } })
+    inline.set(host.dataset.nativeValues!, lab.show)
+  }
 }
 
 if (location.hostname === 'docs.reddb.io' && navigator.onLine) {

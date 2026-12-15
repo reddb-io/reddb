@@ -178,7 +178,9 @@ for (const page of pages) {
   }
   const dest = resolve(output, page.path, 'index.html')
   await mkdir(dirname(dest), { recursive: true })
-  const html = layout.replace(/{{(\w+)}}/g, (_, key) => values[key])
+  const html = layout
+    .replace(/{{#reader}}([\s\S]*?){{\/reader}}/g, (_, content) => page.path ? content : '')
+    .replace(/{{(\w+)}}/g, (_, key) => values[key])
   await writeFile(dest, html)
   if (['types', 'algorithms', 'guide', 'reference'].includes(sectionPath) || ['engine', 'deployment'].includes(page.file)) searchPages.push({ path: page.path, title: escape(page.title), article })
 }

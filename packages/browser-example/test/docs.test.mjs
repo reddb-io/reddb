@@ -452,6 +452,8 @@ test('published reference pages execute their own examples, including stored and
     assert.equal(await page.locator('body').getAttribute('data-density'), path ? 'comfortable' : 'spacious')
     assert.equal(await page.locator('.rail').count(), path ? 1 : 0, path)
     assert.equal(await page.locator('#sidebar').count(), path ? 1 : 0, path)
+    assert.equal(await page.locator('[data-explore]').count(), path ? 1 : 0, path)
+    assert.equal(await page.locator('#docs-tools').count(), path ? 1 : 0, path)
     for (const button of await page.locator('[data-run]').all()) {
       await button.click()
       await finished(page)
@@ -947,7 +949,7 @@ test('a migration retry leaves a conflicting local collection intact', async () 
 test('collection picker opens graph, document, key–value, table, map and time series views from local data', async () => {
   const page = await browser.newPage()
   try {
-    await page.goto(url)
+    await page.goto(url + 'guide/getting-started/')
     await page.getByRole('button', { name: 'Explore data' }).click()
     await page.getByRole('button', { name: 'Create local database' }).click()
     const picker = page.getByLabel('Collection', { exact: true })
@@ -1345,7 +1347,7 @@ test('editing a route keeps the displayed SQL highlighted', async () => {
   } finally { await page.close() }
 })
 
-test('the navbar centers desktop search and keeps all five mobile actions reachable', async () => {
+test('the navbar centers desktop search and keeps the explorer and console on reader pages only', async () => {
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, reducedMotion: 'reduce' })
   try {
     await page.goto(url)
@@ -1362,6 +1364,13 @@ test('the navbar centers desktop search and keeps all five mobile actions reacha
         await search.waitFor()
         const bar = await header.boundingBox()
         const trigger = await search.boundingBox()
+        await header.getByRole('button', { name: 'Quick preferences' }).waitFor()
+        assert.equal(await header.locator('[data-explore]').count(), path ? 1 : 0)
+        assert.equal(await page.locator('#docs-tools').count(), path ? 1 : 0)
+        if (!path) {
+          assert.equal(await page.getByRole('button', { name: /Developer Console/i }).count(), 0)
+          assert.equal(await page.locator('.workspace').evaluate(el => getComputedStyle(el).paddingBottom), '0px')
+        }
         assert.ok(Math.abs(trigger.y + trigger.height / 2 - bar.y - bar.height / 2) <= 1)
         if (path) {
           assert.equal(bar.height, homeHeader)
@@ -1870,7 +1879,8 @@ test('mobile reader keeps the console and every dock action in separate touch ar
     assert.equal(await dock.isVisible(), false)
     await page.setViewportSize({ width: 375, height: 740 })
     await page.goto(url)
-    await page.getByRole('button', { name: /Developer Console/i }).waitFor()
+    await page.getByRole('button', { name: 'Quick preferences' }).waitFor()
+    assert.equal(await page.getByRole('button', { name: /Developer Console/i }).count(), 0)
     assert.equal(await dock.count(), 0)
   } finally { await page.close() }
 })
@@ -1960,7 +1970,7 @@ test('narrow drawer and console keep the query, history and timings reachable', 
 
 test('download, restore into a copy, cancel and confirm deletion of only the chosen file', async () => {
   const page = await browser.newPage()
-  await page.goto(url)
+  await page.goto(url + 'guide/getting-started/')
   await page.getByRole('button', { name: 'Explore data' }).click()
   await page.getByRole('button', { name: 'Create local database' }).click()
   await page.getByLabel('Collection', { exact: true }).selectOption('stations')

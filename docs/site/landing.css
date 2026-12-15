@@ -43,6 +43,3 @@
   .guide-cards svg { grid-row: span 2; margin-top: .2rem; }
   .guide-cards strong { margin: 0; }
 }
-@media (max-width: 48rem) {
-  .landing { --bar: calc(2.25rem + env(safe-area-inset-bottom)); }
-}

@@ -48,7 +48,8 @@ nav.rail { width: var(--rail); display: flex; flex-direction: column; align-item
 div.rail { display: grid; grid-template-rows: minmax(0, 1fr); width: max-content; }
 .rail a:hover, .nav-group a:hover { background: var(--reddb-color-state-hover); }
 .rail .selected { color: var(--accent); background: var(--reddb-color-state-selected); }
-.workspace { min-height: calc(100dvh - var(--top)); padding-bottom: var(--bar); display: grid; grid-template-columns: max-content max-content minmax(0,1fr); align-items: start; }
+.workspace { min-height: calc(100dvh - var(--top)); display: grid; grid-template-columns: max-content max-content minmax(0,1fr); align-items: start; }
+.reader .workspace { padding-bottom: var(--bar); }
 .sidebar { position: sticky; top: var(--top); height: calc(100dvh - var(--top) - var(--bar)); overflow-y: auto; overscroll-behavior: contain; }
 .sidebar:not(.native-panel) { grid-column: 2; width: var(--sidebar); border-right: 1px solid var(--line); padding: 1.25rem 1rem; background: var(--subtle); }
 .native-panel { width: max-content; overflow: visible; z-index: 4; }
