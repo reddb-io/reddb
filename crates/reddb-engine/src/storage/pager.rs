@@ -2254,6 +2254,17 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         self.cache.capacity()
     }
 
+    /// Never race a flush that has temporarily marked its images clean.
+    pub fn retarget_cache(&self, pages: usize) {
+        if let Some(_ownership) = self.ownership_mutations.try_lock() {
+            self.cache.retarget(pages);
+        }
+    }
+
+    pub fn cache_target(&self) -> usize {
+        self.cache.target()
+    }
+
     /// Count dirty pages currently in the page cache.
     pub fn dirty_page_count(&self) -> usize {
         self.cache.dirty_count()
@@ -2263,8 +2274,8 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
     /// Returned in `[0, 1]`. Used by the background writer to
     /// decide when to kick in aggressive flushing.
     pub fn dirty_fraction(&self) -> f64 {
-        let capacity = self.cache.capacity().max(1) as f64;
-        self.cache.dirty_count() as f64 / capacity
+        let capacity = self.cache.target().max(1) as f64;
+        (self.cache.dirty_count() as f64 / capacity).min(1.0)
     }
 
     /// Flush up to `max` dirty pages from the cache. Returns the
@@ -2536,8 +2547,23 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             .allocation_fence_pending
             .load(std::sync::atomic::Ordering::Acquire)
         {
-            self.write_header_and_sync()?;
-            self.write_header_and_sync()?;
+            // The checkpoint may already have staged a physical header whose
+            // native pages are still dirty. Detach the trunk in both slots
+            // without publishing that header or clearing its pending write.
+            let allocator = self.header_read()?.clone();
+            for _ in 0..reddb_file::PAGED_SUPERBLOCK_SLOT_COUNT {
+                self.commit_superblock(|image| {
+                    use reddb_file::file_format as format;
+                    format::set_database_header_page_count(image, allocator.page_count)
+                        .and_then(|()| {
+                            format::set_database_header_freelist_head(
+                                image,
+                                allocator.freelist_head,
+                            )
+                        })
+                        .map_err(|error| PagerError::InvalidDatabase(error.to_string()))
+                })?;
+            }
             self.allocation_fence_pending
                 .store(false, std::sync::atomic::Ordering::Release);
         }

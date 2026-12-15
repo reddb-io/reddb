@@ -9,9 +9,46 @@ const ROWS: usize = 2048;
 const CHILD_PATH: &str = "REDDB_TEST_BOUNDED_WRITE_PROGRESS_PATH";
 
 fn options(path: &Path) -> RedDBOptions {
-    RedDBOptions::persistent(path)
-        .with_memory_budget(BUDGET_BYTES)
-        .with_bounded_disk_residency(true)
+    RedDBOptions::persistent(path).with_memory_budget(BUDGET_BYTES)
+}
+
+#[test]
+fn automatic_residency_follows_the_file_and_preserves_legacy_snapshots() {
+    let directory = tempfile::tempdir().expect("private residency fixture");
+    let path = directory.path().join("automatic.rdb");
+    for read_only in [false, true, false] {
+        let runtime = RedDBRuntime::with_options(options(&path).with_read_only(read_only))
+            .expect("automatic open");
+        let store = runtime.db().store();
+        assert!(store.is_paged());
+        assert_eq!(
+            store.config().resident_memory_bytes_max,
+            Some(
+                runtime
+                    .memory_accounting()
+                    .share_bytes(reddb_server::storage::memory_pools::MemoryPool::SegmentArena)
+            )
+        );
+        if !read_only {
+            runtime.checkpoint().expect("publish");
+        }
+    }
+    assert!(RedDBRuntime::with_options(options(&path).with_bounded_disk_residency(false)).is_err());
+
+    let legacy = directory.path().join("legacy.rdb");
+    {
+        let runtime =
+            RedDBRuntime::with_options(options(&legacy).with_bounded_disk_residency(false))
+                .expect("explicit snapshot");
+        assert!(!runtime.db().store().is_paged());
+        runtime.checkpoint().expect("publish snapshot");
+    }
+    let runtime = RedDBRuntime::with_options(options(&legacy)).expect("legacy reopen");
+    assert!(!runtime.db().store().is_paged());
+    assert_eq!(
+        runtime.db().store().config().resident_memory_bytes_max,
+        None
+    );
 }
 
 fn payload(id: usize) -> String {

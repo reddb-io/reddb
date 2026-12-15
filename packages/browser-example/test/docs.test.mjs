@@ -15,6 +15,7 @@ import { populateFlights } from '../src/flight-directory.ts'
 import { flightDetailsQuery, flightLegs, flightQuery, flightResult } from '../src/docs-flights.ts'
 import { families } from '../../docs-site/catalog.mjs'
 import { verifyOfflineFares } from './fare-offline.mjs'
+import { verifyCloudLogin } from './docs-cloud.mjs'
 
 const root = fileURLToPath(new URL('../../../dist/docs/', import.meta.url))
 let browser, server, url = process.env.REDDB_DOCS_TEST_URL
@@ -41,6 +42,10 @@ after(async () => {
   await browser?.close()
   if (server) await new Promise(resolve => server.close(resolve))
 })
+
+test('Cloud sign-in confines inference to the authorized local sample', {
+  skip: process.env.REDDB_DOCS_CLOUD !== '1' || Boolean(process.env.REDDB_DOCS_TEST_URL), timeout: 300000,
+}, async () => verifyCloudLogin(browser, url))
 
 async function finished(page) {
   const dialog = page.getByRole('dialog', { name: 'Data explorer' })
@@ -447,6 +452,46 @@ test('the guides and route lab identify the bundled browser engine', async () =>
   } finally { await page.close() }
 })
 
+test('collection tour and type index lead to the corresponding examples', async () => {
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 } })
+  try {
+    await page.goto(url + 'guide/collection-models/')
+    const tour = page.getByRole('region', { name: 'Choose a collection model' })
+    const next = tour.getByRole('button', { name: 'Next slide' })
+    await tour.getByRole('link', { name: 'Explore Table', exact: true }).waitFor()
+    const seen = new Set()
+    const glyphs = new Set()
+    for (let i = 0; i < 15; i++) {
+      const link = tour.getByRole('link')
+      seen.add(await link.innerText())
+      glyphs.add(await tour.locator('[role=group] svg').first().innerHTML())
+      const href = await link.getAttribute('href')
+      assert.equal(await page.locator(href).count(), 1, href)
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+      await next.press('Enter')
+    }
+    assert.equal(seen.size, 15)
+    assert.equal(glyphs.size, 15)
+    await tour.getByRole('button', { name: 'Previous slide' }).click()
+    await tour.getByRole('link', { name: 'Explore Blob Cache' }).click()
+    await page.waitForURL(url + 'guide/collection-models/#cache')
+    await page.goto(url + 'types/')
+    const index = page.locator('.type-index')
+    assert.equal(await index.locator('h3').count(), 4)
+    const links = await index.locator('a').evaluateAll(anchors => anchors.map(a => a.href))
+    for (const slug of families.types) {
+      const path = url + 'types/' + slug + '/'
+      assert.ok(links.includes(path), path)
+      await page.goto(path)
+      await page.locator('#in-practice').waitFor()
+      for (const link of links.filter(href => href.startsWith(path + '#'))) {
+        assert.equal(await page.locator(new URL(link).hash).count(), 1, link)
+      }
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), path)
+    }
+  } finally { await page.close() }
+})
+
 test('published reference pages execute their own examples, including stored and scalar SQL', async () => {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
   const paths = ['', 'lab/', 'guide/getting-started/', 'guide/collection-models/', 'types/', 'types/flight-fares/', 'algorithms/']
@@ -471,6 +516,11 @@ test('published reference pages execute their own examples, including stored and
         assert.equal(values.length, 1)
         assert.ok(Math.abs(Number(values[0]) - 1839.55) < 0.01, values[0])
       }
+      if (path === 'types/overview/') assert.deepEqual(values, ['0012', '12'])
+      if (path === 'types/validation/') assert.deepEqual(values, ['BR', 'BRL'])
+      if (path === 'types/temporal/') assert.deepEqual(values, ['1705312200125', '1705312200890'])
+      if (path === 'types/network/') assert.deepEqual(values, ['192.0.2.15', '443'])
+      if (path === 'types/references/') assert.deepEqual(values, ['42', '43'])
       if (path === 'types/temperature/') assert.deepEqual(values, ['68'])
       if (path === 'types/locale/') assert.deepEqual(values, [
         'GIG', 'BR', 'BRA', 'BRL', 'GRU', 'BR', 'BRA', 'BRL',
@@ -1461,6 +1511,8 @@ test('the consent banner gates Google measurement and reopens from Cookie settin
     await page.goto(production + 'guide/getting-started/')
     const banner = page.getByRole('region', { name: 'Cookies' })
     await banner.waitFor()
+    const bounds = await banner.boundingBox()
+    assert.ok(bounds.width >= 300 && bounds.x >= 0 && bounds.x + bounds.width <= 375)
     assert.equal(tags, 0)
     await banner.getByRole('button', { name: 'Essential only' }).click()
     await page.reload()
@@ -1865,6 +1917,16 @@ test('reader controls, editable results, recovery and independent tabs', async (
   await finished(other)
   assert.ok((await cells(other)).includes('Lisbon'))
   await context.close()
+})
+
+test('mobile menu starts closed even before the navigation module loads', async () => {
+  const page = await browser.newPage({ viewport: { width: 375, height: 780 } })
+  try {
+    await page.route('**/workspace.js', route => route.abort())
+    await page.goto(url + 'guide/getting-started/')
+    await page.locator('#sidebar').waitFor({ state: 'attached' })
+    assert.equal(await page.locator('#sidebar').isVisible(), false)
+  } finally { await page.close() }
 })
 
 test('mobile dock, menu and console support a narrow viewport', async () => {

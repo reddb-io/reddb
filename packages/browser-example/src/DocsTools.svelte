@@ -11,6 +11,7 @@
   import { analyzeGraph, type Rows, type Result, type NativeType } from './docs-graph'
   import { fetchFare, priceHistory, serveFareRequests } from './docs-fares'
   import * as engine from './docs-engine'
+  import { cloudEnabled, returning, signIn, finishSignIn } from './docs-cloud'
   import type { ExplorerCollection } from './docs-collections'
   import { isFlightMode, flightQuery, flightLegs, flightDetailsQuery, flightResult } from './docs-flights'
   import { bindFareTransaction, formatFare } from './fare-transaction'
@@ -66,7 +67,51 @@
     } catch { return [] }
   }
   let history = $state<Entry[]>(readHistory()), storageNote = $state('')
-  let consoleOpen = $state(false), drawerOpen = $state(false), busy = $state(false)
+  let consoleOpen = $state(returning), drawerOpen = $state(false), busy = $state(returning)
+  let cloudNote = $state(''), cloudError = $state(''), connected = $state(false)
+  let question = $state(''), answer = $state<Awaited<ReturnType<typeof engine.askCloud>>>()
+  let expiry: number | undefined
+  async function login() {
+    if (busy) return
+    busy = true; cloudError = ''
+    try {
+      await engine.connect(label => cloudNote = label, true)
+      if (!engine.databaseName().startsWith('reddb-docs-samples-')) {
+        cloudError = 'Choose the documentation sample before signing in. Restored files stay offline.'
+        return
+      }
+      cloudNote = 'Opening sign-in…'
+      await signIn(engine.databaseName(), engine.releaseForLogin)
+    } catch { cloudError = 'Could not start sign-in. Check your connection and try again.' }
+    finally { busy = false; cloudNote = '' }
+  }
+  async function completeLogin() {
+    cloudNote = 'Checking sign-in…'
+    try {
+      const session = await finishSignIn(engine.databaseName(), label => cloudNote = label)
+      cloudNote = 'Connecting your local sample…'
+      await engine.connectCloud(session)
+      connected = true
+      expiry = window.setTimeout(() => void disconnect('AI access expired. Sign in again.'), session.expiresAt - Date.now())
+    } catch { cloudError = 'Sign-in did not complete. Your local database is still available.' }
+    finally { busy = false; cloudNote = '' }
+  }
+  async function disconnect(note = '') {
+    clearTimeout(expiry)
+    connected = false; answer = undefined; question = ''; cloudError = ''; cloudNote = note
+    try { await engine.disconnectCloud() }
+    catch { cloudError = 'Could not disconnect AI. Reload this page before continuing.' }
+  }
+  async function ask() {
+    if (busy || !connected || !question.trim()) return
+    busy = true; cloudError = ''; answer = undefined
+    cloudNote = 'Running ASK on your local database with Cloud AI…'
+    try {
+      const reply = await engine.askCloud(question.trim())
+      if (connected) answer = reply
+    } catch { if (connected) cloudError = 'ASK could not complete. Check your connection or sign in again.' }
+    finally { busy = false; if (connected) cloudNote = '' }
+  }
   let sql = $state('SELECT 42 AS answer'), mode = $state(''), source = $state('Harbor'), target = $state('Observatory')
   let preset = $state(false)
   let directCents = $state(16000)
@@ -303,6 +348,7 @@
     void execute(button.hasAttribute('data-native-load'))
   }
   onMount(() => {
+    if (returning) void completeLogin()
     const lab = document.querySelector<HTMLFormElement>('[data-route-lab]')
     const unbindLab = lab && bindRouteLab(lab, async (statement, direct) => {
       if (busy) return { error: 'Another query is running.' }
@@ -358,6 +404,7 @@
     document.addEventListener('reddb:open-contents', closeConsole)
     document.addEventListener('click', examples)
     return () => {
+      clearTimeout(expiry)
       document.removeEventListener('reddb:contents-state', syncContents)
       unbindLab?.()
       unbindTransaction?.()
@@ -389,6 +436,29 @@
           <span>{history.length} {history.length === 1 ? 'query' : 'queries'} this session</span>
           <Button variant="secondary" size="sm" aria-expanded={composing} onclick={() => composing = !composing}>SQL editor</Button>
         </div>
+        {#if cloudEnabled}
+          <div class="cloud-ask tools-form">
+            {#if connected}
+              <form class="tools-row" onsubmit={event => { event.preventDefault(); void ask() }}>
+                <input aria-label="Ask RedDB" placeholder="Ask about your local sample" bind:value={question} disabled={busy} maxlength="2000" />
+                <Button type="submit" size="sm" disabled={busy || !question.trim()}>Ask RedDB</Button>
+                <Button type="button" variant="secondary" size="sm" disabled={busy} onclick={() => disconnect()}>Disconnect AI</Button>
+              </form>
+            {:else}
+              <div class="tools-row">
+                <Button size="sm" disabled={busy} onclick={login}>Sign in to RedDB Cloud</Button>
+                <span>Sign-in requests a one-hour AI key and creates the local sample if needed. Commit pending changes before leaving.</span>
+              </div>
+            {/if}
+            <p>ASK sends your question, relevant schema and selected rows to Cloud AI.</p>
+            {#if cloudNote}<p role="status">{cloudNote}</p>{/if}
+            {#if cloudError}<p class="tool-error" role="alert">{cloudError}</p>{/if}
+            {#if answer}
+              <p role="status">{answer.answer}</p>
+              <details><summary>Execution and sources</summary><pre>{answer.trace}</pre></details>
+            {/if}
+          </div>
+        {/if}
         {#if composing}
           <!-- svelte-ignore a11y_no_noninteractive_element_interactions: the form delegates Ctrl+Enter from the native SQL textbox. -->
           <form class="tools-form" bind:this={editor} onsubmit={e => {
@@ -411,7 +481,10 @@
           </DeveloperRequestInspector>
         </div>
       </div>
-    {:else}<DocsDatabase bind:busy changed={(deleted, last) => { resetResult(deleted, last); showInline() }} openExplorer={() => { drawerOpen = true; void browse() }}/>{/if}
+    {:else}<DocsDatabase bind:busy changed={(deleted, last) => {
+      if (connected && !engine.cloudConnected()) void disconnect()
+      resetResult(deleted, last); showInline()
+    }} openExplorer={() => { drawerOpen = true; void browse() }}/>{/if}
   {/snippet}
 </DeveloperPanel>
 {/key}

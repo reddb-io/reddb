@@ -981,16 +981,18 @@ fn crash_inject(point: &str) {
     let _ = point;
     #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
     {
-        #[cfg(test)]
+        // Server integration tests link this crate without cfg(test). They
+        // arm the fault after boot so recovery writes cannot fire it early.
+        #[cfg(any(test, debug_assertions))]
         let configured = std::env::var(CRASH_INJECT_ENV).ok();
-        #[cfg(not(test))]
+        #[cfg(not(any(test, debug_assertions)))]
         let configured = {
             static CONFIGURED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
             CONFIGURED
                 .get_or_init(|| std::env::var(CRASH_INJECT_ENV).ok())
                 .as_deref()
         };
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         let configured = configured.as_deref();
         if configured == Some(point) {
             std::process::exit(173);

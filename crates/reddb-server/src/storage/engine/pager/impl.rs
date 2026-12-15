@@ -1022,6 +1022,23 @@ mod tests {
         cleanup(&path);
     }
 
+    // A second handle to the locked database fails on *read* on Windows.
+    // A read-only copy lets the allocator reach the intended write failure.
+    fn fail_trunk_write(pager: &Pager) {
+        let copy = tempfile::NamedTempFile::new().unwrap();
+        let writable = pager
+            .core
+            .with_file(|file| {
+                std::io::Seek::rewind(&mut file.0).unwrap();
+                std::io::copy(&mut file.0, &mut copy.as_file()).unwrap();
+                std::mem::replace(&mut file.0, File::open(copy.path()).unwrap())
+            })
+            .unwrap();
+        let result = pager.allocate_page(PageType::BTreeLeaf);
+        pager.core.with_file(|file| file.0 = writable).unwrap();
+        assert!(result.is_err());
+    }
+
     #[test]
     fn failed_trunk_fence_is_completed_before_retrying_allocation() {
         let path = temp_db_path("retry-trunk-fence");
@@ -1035,14 +1052,15 @@ mod tests {
         let trunk = pager.header().unwrap().freelist_head;
         assert_ne!(trunk, 0);
 
+        // A checkpoint has staged a header but its native pages are not durable yet.
+        let published = pager.physical_header().unwrap();
+        let mut staged = published;
+        staged.sequence += 1;
+        pager.update_physical_header(staged).unwrap();
+
         // A real write error after the trunk has been read must not turn a
         // subsequent allocation into an unfenced fast-path reuse.
-        let writable = pager
-            .core
-            .with_file(|file| std::mem::replace(&mut file.0, File::open(&path).unwrap()))
-            .unwrap();
-        assert!(pager.allocate_page(PageType::BTreeLeaf).is_err());
-        pager.core.with_file(|file| file.0 = writable).unwrap();
+        fail_trunk_write(&pager);
         pager.allocate_page(PageType::BTreeLeaf).unwrap();
 
         let zone = read_owned_zone(&pager);
@@ -1055,7 +1073,16 @@ mod tests {
                 header.freelist_head, trunk,
                 "copy {copy} still owns consumed trunk"
             );
+            assert_eq!(
+                header.physical, published,
+                "copy {copy} leaked a checkpoint"
+            );
         }
+        assert_eq!(pager.physical_header().unwrap(), staged);
+        pager.sync().unwrap();
+        let (_, image) = pager.newest_superblock().unwrap();
+        let header = reddb_file::decode_database_header(&image).unwrap();
+        assert_eq!(header.physical, staged);
         drop(pager);
         cleanup(&path);
     }
@@ -1079,15 +1106,7 @@ mod tests {
         }
         pager.sync().expect("persist free list");
         let baseline = pager.page_count().expect("page count");
-        let writable = pager
-            .core
-            .with_file(|file| std::mem::replace(&mut file.0, File::open(&path).expect("read only")))
-            .expect("inject write failure");
-        assert!(pager.allocate_page(PageType::BTreeLeaf).is_err());
-        pager
-            .core
-            .with_file(|file| file.0 = writable)
-            .expect("restore file");
+        fail_trunk_write(&pager);
         let error = pager
             .allocate_page(PageType::BTreeLeaf)
             .expect_err("writeback must stay fenced");

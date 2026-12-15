@@ -1,5 +1,13 @@
 # @reddb-io/browser
 
+## 1.60.6
+
+## 1.60.5
+
+### Patch Changes
+
+- [#3415](https://github.com/reddb-io/reddb/pull/3415) [`31668d3`](https://github.com/reddb-io/reddb/commit/31668d313528d94d791b53c2d9c49e974cfccff1) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Allow an embedded browser session to use a temporary credential for parameterized ASK queries against a single OpenAI-compatible model. Clear access without closing the database or ending a transaction.
+
 ## 1.60.4
 
 ## 1.60.3

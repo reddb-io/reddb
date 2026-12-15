@@ -182,8 +182,10 @@ impl RedDBRuntime {
             self.inner.checkpoint_columnar_emission_budget_chunks,
         )?;
         let store = self.inner.db.snapshot().store();
-        let staging_budget =
-            (self.memory_accounting().budget().resolved_bytes / 16).min(32 * 1024 * 1024) as usize;
+        let accounting = self.memory_accounting();
+        let staging_budget = accounting
+            .working_set_target((accounting.budget().resolved_bytes / 16).min(32 * 1024 * 1024))
+            as usize;
         // A copy is staged in durable batches so that other statements commit
         // between them. A caller that already holds the publication lock (a
         // checkpoint taken at the start of a statement) leaves them no gap:
@@ -906,7 +908,7 @@ mod checkpoint_cut_test {
                 db.execute_query(&format!("INSERT INTO changes (id) VALUES {values}"))
                     .unwrap();
             }
-            assert!(!db.checkpoint_cluster_delta(CLUSTER_DELTA_ROWS).unwrap());
+            assert!(!db.checkpoint_pending_delta(CLUSTER_DELTA_ROWS).unwrap());
             db.execute_query(&format!(
                 "INSERT INTO changes (id) VALUES ({CLUSTER_DELTA_ROWS})"
             ))
@@ -918,7 +920,7 @@ mod checkpoint_cut_test {
                 .stack_size(8 * 1024 * 1024)
                 .spawn(move || {
                     CUT.set(Some((ready, proceed)));
-                    assert!(worker.checkpoint_cluster_delta(CLUSTER_DELTA_ROWS).unwrap());
+                    assert!(worker.checkpoint_pending_delta(CLUSTER_DELTA_ROWS).unwrap());
                     let copies = take_republished_collections();
                     assert!(
                         !copies.iter().any(|s| s.starts_with("changes:")),
@@ -932,7 +934,7 @@ mod checkpoint_cut_test {
                 .unwrap();
             resume.send(()).unwrap();
             handle.join().unwrap();
-            assert!(!db.checkpoint_cluster_delta(CLUSTER_DELTA_ROWS).unwrap());
+            assert!(!db.checkpoint_pending_delta(CLUSTER_DELTA_ROWS).unwrap());
             std::process::exit(72);
         }
         let directory = tempfile::tempdir().unwrap();

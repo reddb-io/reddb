@@ -5,7 +5,10 @@ fn hardlink_cannot_open_a_second_resident_store_and_discard_commits() {
     let dir = tempfile::tempdir().expect("directory");
     let path = dir.path().join("original.rdb");
     let alias = dir.path().join("alias.rdb");
-    let first = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("writer");
+    let first = RedDBRuntime::with_options(
+        RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
+    )
+    .expect("writer");
     first
         .execute_query("CREATE TABLE audit_rows (id INT)")
         .expect("schema");

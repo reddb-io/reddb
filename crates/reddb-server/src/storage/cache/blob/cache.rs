@@ -684,6 +684,7 @@ pub struct BlobCache {
     dependency_index: RwLock<HashMap<ScopedLabel, HashSet<BlobCacheKey>>>,
     l2: RwLock<Option<Arc<dyn BlobCacheL2Backend>>>,
     bytes_in_use: AtomicUsize,
+    l1_target: AtomicUsize,
     namespace_bytes_in_use: RwLock<HashMap<String, usize>>,
     sweep_shard_cursor: AtomicUsize,
     namespace_flush_epoch: AtomicU64,
@@ -757,6 +758,7 @@ impl BlobCache {
             .map(|_| RwLock::new(Shard::new()))
             .collect();
         Ok(Self {
+            l1_target: AtomicUsize::new(config.l1_bytes_max),
             config,
             internal_store: RwLock::new(internal_store),
             shards,
@@ -1738,8 +1740,8 @@ impl BlobCache {
     fn fits_l1(&self, entry: &Entry) -> bool {
         entry.l1_charge_bytes
             <= self
-                .config
-                .l1_bytes_max
+                .l1_target
+                .load(Ordering::Relaxed)
                 .min(self.config.namespace_bytes_max)
     }
 
@@ -2091,8 +2093,27 @@ impl BlobCache {
         }
     }
 
+    pub(crate) fn retarget_l1(&self, bytes: usize) {
+        let target = bytes.min(self.config.l1_bytes_max);
+        self.l1_target.store(target, Ordering::Relaxed);
+        self.evict_to_target(0, 256);
+    }
+
     fn evict_until_within_budget(&self, preferred_start: usize) {
-        while self.bytes_in_use.load(Ordering::Relaxed) > self.config.l1_bytes_max {
+        // A foreground put must respect the hard limit, but should not pay
+        // the entire backlog from a maintenance resize.
+        self.evict_to_target(preferred_start, 2);
+    }
+
+    fn evict_to_target(&self, preferred_start: usize, mut remaining: usize) {
+        loop {
+            let used = self.bytes_in_use.load(Ordering::Relaxed);
+            if used <= self.l1_target.load(Ordering::Relaxed)
+                || (remaining == 0 && used <= self.config.l1_bytes_max)
+            {
+                break;
+            }
+            remaining = remaining.saturating_sub(1);
             let mut evicted = false;
             for offset in 0..self.shards.len() {
                 let idx = (preferred_start + offset) % self.shards.len();
