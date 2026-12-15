@@ -1021,6 +1021,7 @@ pub struct LiveClusterCoordinator {
     forward_coordinator: ForwardCoordinator,
     /// Last committed `FileControlPlaneLog` entry index materialized locally.
     applied_cp_index: AtomicU64,
+    apply_cp_lock: Mutex<()>,
     active_writes: Arc<AtomicU64>,
     /// Per-range local write serialization lock (`(collection, range_id)`) so
     /// CDC delta capture and monotonic per-range LSN assignment never race on
@@ -1115,6 +1116,7 @@ impl LiveClusterCoordinator {
             routing_policy,
             forward_coordinator,
             applied_cp_index: AtomicU64::new(0),
+            apply_cp_lock: Mutex::new(()),
             active_writes: Arc::new(AtomicU64::new(0)),
             range_write_locks: Mutex::new(HashMap::new()),
             mirror_rebalance: tokio::sync::Mutex::new(()),
@@ -1363,10 +1365,15 @@ impl LiveClusterCoordinator {
         commit_index: u64,
         entries: &[reddb_file::DurableControlPlaneEntry],
     ) {
+        // Heartbeat and foreground catch-up may replay the same prefix concurrently.
+        let _apply = self.apply_cp_lock.lock();
         let already = self.applied_cp_index.load(Ordering::Acquire);
         if commit_index <= already {
             return;
         }
+        // A range can leave and return within one committed prefix. Physical
+        // deletion is safe only against its final placement, never an old epoch.
+        let mut evictions = BTreeSet::new();
         let mut max_applied = already;
         for entry in entries {
             if entry.index <= already || entry.index > commit_index {
@@ -1374,15 +1381,26 @@ impl LiveClusterCoordinator {
             }
             if entry.kind == DurableControlPlaneKind::OwnershipTransition {
                 if let Ok(event) = serde_json::from_slice::<ClusterCatalogEvent>(&entry.payload) {
-                    self.apply_catalog_event(event);
+                    self.apply_catalog_change(event, &mut evictions);
                 }
             }
             max_applied = max_applied.max(entry.index);
         }
         self.applied_cp_index.store(max_applied, Ordering::Release);
+        self.schedule_evictions(evictions);
     }
 
     fn apply_catalog_event(&self, event: ClusterCatalogEvent) {
+        let mut evictions = BTreeSet::new();
+        self.apply_catalog_change(event, &mut evictions);
+        self.schedule_evictions(evictions);
+    }
+
+    fn apply_catalog_change(
+        &self,
+        event: ClusterCatalogEvent,
+        evictions: &mut BTreeSet<(String, u16, u16)>,
+    ) {
         match event {
             ClusterCatalogEvent::EstablishCollection {
                 collection,
@@ -1417,10 +1435,10 @@ impl LiveClusterCoordinator {
                 }
             }
             ClusterCatalogEvent::UpdateRange { range } => {
-                self.apply_range_updates_batch(vec![range]);
+                self.apply_range_updates_batch(vec![range], evictions);
             }
             ClusterCatalogEvent::FailoverRanges { ranges } => {
-                self.apply_range_updates_batch(ranges);
+                self.apply_range_updates_batch(ranges, evictions);
             }
             ClusterCatalogEvent::RegisterPeers { peers } => {
                 if self.supervisor.inventory_id().is_some() {
@@ -1468,8 +1486,12 @@ impl LiveClusterCoordinator {
         }
     }
 
-    fn apply_range_updates_batch(&self, ranges: Vec<WireRangeOwnership>) {
-        let mut left_ranges: Vec<(String, u64, u16, u16)> = Vec::new();
+    fn apply_range_updates_batch(
+        &self,
+        ranges: Vec<WireRangeOwnership>,
+        evictions: &mut BTreeSet<(String, u16, u16)>,
+    ) {
+        let mut left_ranges = Vec::new();
         {
             let mut catalog = self.catalog.write();
             for range in ranges {
@@ -1480,17 +1502,27 @@ impl LiveClusterCoordinator {
                     let now_holder = entry.role_of(&self.local_identity) != RangeRole::NoCopy;
                     let coll_name = entry.collection().as_str().to_string();
                     let rid = entry.range_id().value();
-                    if catalog.apply_update(entry).is_ok() && was_holder && !now_holder {
-                        left_ranges.push((coll_name, rid, range.slot_start, range.slot_end));
+                    if catalog.apply_update(entry).is_err() {
+                        continue;
+                    }
+                    let slots = (coll_name, range.slot_start, range.slot_end);
+                    if now_holder {
+                        evictions.remove(&slots);
+                    } else if was_holder {
+                        left_ranges.push((slots.0.clone(), rid));
+                        evictions.insert(slots);
                     }
                 }
             }
         }
-        for (coll_name, rid, slot_start, slot_end) in left_ranges {
-            self.range_watermarks
-                .write()
-                .remove(&(coll_name.clone(), rid));
-            self.range_mirrors.lock().remove(&(coll_name.clone(), rid));
+        for key in left_ranges {
+            self.range_watermarks.write().remove(&key);
+            self.range_mirrors.lock().remove(&key);
+        }
+    }
+
+    fn schedule_evictions(&self, evictions: BTreeSet<(String, u16, u16)>) {
+        for (coll_name, slot_start, slot_end) in evictions {
             // Offload disk-backed eviction off the heartbeat path so
             // `handle_heartbeat` always responds in < 2ms even on large ranges.
             if let (Some(handle), Ok(runtime)) = (self.tokio_handle.get(), self.runtime_ref()) {
@@ -9821,8 +9853,10 @@ fn evict_range_if_unowned_impl(
         return 0;
     };
 
+    // Keep the placement stable through deletion. A worker queued before a
+    // rejoin must not delete the new holder's rows after its scan.
+    let cat = catalog.read();
     let to_delete: Vec<EntityId> = {
-        let cat = catalog.read();
         let mut ids = Vec::new();
         let scan = coll.try_scan_for_each(None, usize::MAX, |entity| {
             if let Some(ent_key) =
@@ -11531,6 +11565,75 @@ mod tests {
     }
 
     #[test]
+    fn catalog_replay_evicts_only_ranges_still_unowned_at_commit() {
+        let rt = RedDBRuntime::in_memory().unwrap();
+        rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
+            .unwrap();
+        rt.execute_query(r#"INSERT INTO "kv" (id) VALUES (2),(3),(6),(12)"#)
+            .unwrap();
+        let (peer, lower, upper) = two_mirrored_ranges(rt.clone());
+        // No Tokio handle. Run any eviction synchronously, including one
+        // triggered by an intermediate placement during control-log replay.
+        assert!(peer.runtime.set(rt.clone()).is_ok());
+        let image = |range: &RangeOwnership| {
+            let wire = WireRangeOwnership::from_range(range);
+            let mut rows: Vec<_> = peer
+                .snapshot_rows(&rt.db().store(), &wire, 1)
+                .unwrap()
+                .into_iter()
+                .map(|row| (row.entity_id, row.entity_bytes.unwrap()))
+                .collect();
+            rows.sort_unstable_by_key(|row| row.0);
+            rows
+        };
+        let before_lower = image(&lower);
+        let before_upper = image(&upper);
+        assert_eq!((before_lower.len(), before_upper.len()), (2, 2));
+
+        let local = peer.local_identity.clone();
+        let other = node_identity_for_id("node-3");
+        let removed = lower.update_replicas([other.clone()]);
+        let rejoined = removed.update_replicas([local.clone(), other.clone()]);
+        let promoted = rejoined.transfer_to(local, [lower.owner().clone(), other.clone()]);
+        let departed = promoted.transfer_to(lower.owner().clone(), [other]);
+        let entry = |index, range: &RangeOwnership| reddb_file::DurableControlPlaneEntry {
+            index,
+            term: 1,
+            kind: DurableControlPlaneKind::OwnershipTransition,
+            payload: serde_json::to_vec(&ClusterCatalogEvent::UpdateRange {
+                range: WireRangeOwnership::from_range(range),
+            })
+            .unwrap(),
+        };
+        let entries = [
+            entry(1, &removed),
+            entry(2, &rejoined),
+            entry(3, &promoted),
+            entry(4, &departed),
+        ];
+        let current = || {
+            peer.catalog
+                .read()
+                .range(lower.collection(), lower.range_id())
+                .map(WireRangeOwnership::from_range)
+        };
+
+        // Only the first three entries were committed when this node restarted.
+        peer.apply_committed_entries(3, &entries);
+        assert_eq!(current(), Some(WireRangeOwnership::from_range(&promoted)));
+        assert_eq!(image(&lower), before_lower);
+        assert_eq!(image(&upper), before_upper);
+        assert_eq!(peer.evicted_range_rows_total(), 0);
+
+        // A later, committed departure must still reclaim just the lower half.
+        peer.apply_committed_entries(4, &entries);
+        assert_eq!(current(), Some(WireRangeOwnership::from_range(&departed)));
+        assert!(image(&lower).is_empty());
+        assert_eq!(image(&upper), before_upper);
+        assert_eq!(peer.evicted_range_rows_total(), before_lower.len() as u64);
+    }
+
+    #[test]
     fn only_the_owner_probes_required_mirrors_during_recovery() {
         let (coord, range, _) = two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
         let mirror = node_identity_for_id("node-3");
@@ -11538,7 +11641,9 @@ mod tests {
             coord.degraded_write_peers(r.collection(), r.range_id(), r.epoch(), policy)
         };
         let apply = |r: &RangeOwnership| {
-            coord.apply_range_updates_batch(vec![WireRangeOwnership::from_range(r)]);
+            coord.apply_catalog_event(ClusterCatalogEvent::UpdateRange {
+                range: WireRangeOwnership::from_range(r),
+            });
         };
         let remote = range.update_replicas(vec![mirror.clone()]);
         apply(&remote);
@@ -11796,7 +11901,9 @@ mod tests {
             .range(&CollectionId::new("kv").unwrap(), RangeId::new(0))
             .unwrap()
             .update_replicas(vec![node_identity_for_id("node-3")]);
-        peer.apply_range_updates_batch(vec![WireRangeOwnership::from_range(&range)]);
+        peer.apply_catalog_event(ClusterCatalogEvent::UpdateRange {
+            range: WireRangeOwnership::from_range(&range),
+        });
         state.last_epoch = 1;
         state.last_term = 1;
         state.applier.set_snapshot_watermark(1, 2);
@@ -12008,7 +12115,9 @@ mod tests {
                         node_identity_for_id("node-3"),
                     ],
                 );
-            peer.apply_range_updates_batch(vec![WireRangeOwnership::from_range(&range)]);
+            peer.apply_catalog_event(ClusterCatalogEvent::UpdateRange {
+                range: WireRangeOwnership::from_range(&range),
+            });
             range.epoch()
         };
         let local = |sql: &str| {
