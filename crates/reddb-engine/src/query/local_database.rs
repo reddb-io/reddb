@@ -88,6 +88,11 @@ impl<F: VfsFile> LocalDatabase<F> {
         self.query_with_params(sql, &[], now_ms)
     }
 
+    /// Reopening an exclusive file must not silently discard staged changes.
+    pub fn in_transaction(&self) -> bool {
+        self.database.transaction.is_some()
+    }
+
     /// Host-side read operations honor the interrupted-publication fence.
     pub fn check_healthy(&self) -> Result<()> {
         self.database.check_healthy()

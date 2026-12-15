@@ -1,19 +1,29 @@
 //! Opt-in collection resources. Every data statement runs synchronously inside
 //! the HTTP request's identity guard, including both hops of a relationship.
 use super::*;
+#[cfg(not(target_os = "wasi"))]
 use crate::runtime::execution_context::{current_auth_identity, current_auth_principal};
 use crate::runtime::query_request::{
     ParamValue, PreparedRegistry, QueryRequest, QueryRequestExecutor,
 };
 use serde::Deserialize;
 
+#[cfg(not(target_os = "wasi"))]
 mod admin;
+#[cfg(not(target_os = "wasi"))]
 mod meter;
 mod read;
-#[cfg(test)]
+mod table;
+#[cfg(all(test, not(target_os = "wasi")))]
 mod tests;
+#[cfg(not(target_os = "wasi"))]
 mod visitor;
 mod write;
+use table::validate_table;
+#[cfg(target_os = "wasi")]
+mod local;
+#[cfg(target_os = "wasi")]
+pub(crate) use local::request;
 
 type Result<T> = std::result::Result<T, HttpResponse>;
 type Row = BTreeMap<String, JsonValue>;
@@ -21,10 +31,12 @@ type Args = BTreeMap<String, String>;
 pub(super) const MAX_BODY_BYTES: usize = 8192;
 
 // Used before the route catalog normalizes aliases at dispatch.
+#[cfg(not(target_os = "wasi"))]
 pub(super) fn is_collection_path(path: &str) -> bool {
     path.starts_with("/rest/v1/") || path.starts_with("/v1/rest/")
 }
 
+#[cfg(not(target_os = "wasi"))]
 pub(super) fn is_publication_path(path: &str) -> bool {
     path.strip_prefix("/v1")
         .unwrap_or(path)
@@ -35,6 +47,7 @@ pub(super) fn is_publication_path(path: &str) -> bool {
         })
 }
 
+#[cfg(not(target_os = "wasi"))]
 pub(super) fn visitor_insert_candidate(method: &str, path: &str, headers: &Args) -> bool {
     method == "POST"
         && !headers.contains_key("authorization")
@@ -54,7 +67,7 @@ fn config_error() -> HttpResponse {
     json_error(503, "Invalid or unavailable REST configuration")
 }
 fn ident(s: &str) -> bool {
-    s.len() <= 100 && super::handlers_query::is_safe_sql_identifier(s)
+    s.len() <= 100 && reddb_wire::redwire::stream::is_safe_sql_identifier(s)
 }
 fn valid_segment(s: &str) -> bool {
     (1..=100).contains(&s.len())
@@ -78,6 +91,7 @@ struct Resource {
     nested_only: bool,
     relations: BTreeMap<String, Relation>,
     insert: Vec<String>,
+    #[cfg(not(target_os = "wasi"))]
     visitor_insert: Option<visitor::Publication>,
     generate_key: bool,
     update: Vec<String>,
@@ -100,11 +114,13 @@ struct Relation {
 
 type Catalog = BTreeMap<String, Resource>;
 
+#[cfg(not(target_os = "wasi"))]
 #[derive(Default)]
 pub(super) struct Publications {
     last: std::sync::Mutex<Option<(Arc<str>, Arc<Catalog>)>>,
 }
 
+#[cfg(not(target_os = "wasi"))]
 impl Publications {
     fn snapshot(&self, rt: &RedDBRuntime) -> Result<Arc<Catalog>> {
         let json = match config(rt, "rest.resources")? {
@@ -132,6 +148,7 @@ impl Resource {
         if !ident(name) || name.starts_with('_') || name.eq_ignore_ascii_case("red") {
             return Err(config_error());
         }
+        #[cfg(not(target_os = "wasi"))]
         if let Some(visitor) = &self.visitor_insert {
             visitor.validate(name, self)?;
         }
@@ -245,7 +262,7 @@ fn execute(
     QueryRequestExecutor::new(rt, &registry)
         .execute(QueryRequest::sql(sql, params))
         .map_err(|err| {
-            let (status, msg) = super::transport::map_runtime_error(&err);
+            let (status, msg) = super::response::map_runtime_error(&err);
             let detail = match &err {
                 crate::api::RedDBError::Query(s) => s.as_str(),
                 _ => "",
@@ -330,6 +347,7 @@ fn empty(status: u16) -> HttpResponse {
     }
 }
 
+#[cfg(not(target_os = "wasi"))]
 impl RedDBServer {
     pub(super) fn rest_collections(
         &self,

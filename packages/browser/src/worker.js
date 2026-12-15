@@ -317,6 +317,7 @@ async function execute(method, params) {
       if (typeof database.readQuery !== 'function') throw error('VERSION_MISMATCH', 'WASM scoped reads are missing')
       return database.readQuery(params.sql, params.params, params.scopes)
     }
+    if (method === 'inTransaction') return database.inTransaction()
     if (method === 'exportBackup') {
       try { database.checkHealthy(); return exportBackup() }
       catch (failure) {

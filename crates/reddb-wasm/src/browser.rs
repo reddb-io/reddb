@@ -350,6 +350,11 @@ impl BrowserDatabase {
         js_sys::JSON::parse(&result.to_json().to_string_compact())
     }
 
+    #[wasm_bindgen(js_name = inTransaction)]
+    pub fn in_transaction(&self) -> bool {
+        self.database.in_transaction()
+    }
+
     #[wasm_bindgen(js_name = checkHealthy)]
     pub fn check_healthy(&self) -> Result<(), JsValue> {
         self.database.check_healthy().map_err(local_query_error)

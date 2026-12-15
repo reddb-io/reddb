@@ -104,6 +104,14 @@ const fn cache_method(method: &'static str) -> StdioMethodCatalogEntry {
 /// remote disposition in one table makes a silent local-only method impossible:
 /// dispatch rejects any non-auth method absent from this catalog.
 const STDIO_METHOD_CATALOG: &[StdioMethodCatalogEntry] = &[
+    #[cfg(target_os = "wasi")]
+    stdio_method(
+        "rest.request",
+        "rest.request",
+        StdioRemoteDisposition::Unsupported {
+            error_code: "UNSUPPORTED_TRANSPORT",
+        },
+    ),
     cache_method("cache.get"),
     cache_method("cache.put"),
     cache_method("cache.exists"),
@@ -671,6 +679,8 @@ fn dispatch_method(
     params: &Value,
 ) -> Result<Value, (&'static str, String)> {
     match method {
+        #[cfg(target_os = "wasi")]
+        "rest.request" => Ok(crate::browser_rest::request(runtime, params)),
         method if method.starts_with("cache.") => {
             cache::dispatch(runtime.result_blob_cache(), method, params)
         }

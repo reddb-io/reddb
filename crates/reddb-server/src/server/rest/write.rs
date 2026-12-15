@@ -145,6 +145,7 @@ pub(super) fn insert_row(
     Ok(empty(201))
 }
 
+#[cfg(not(target_os = "wasi"))]
 pub(super) fn queue(
     rt: &RedDBRuntime,
     user: &crate::auth::UserId,
