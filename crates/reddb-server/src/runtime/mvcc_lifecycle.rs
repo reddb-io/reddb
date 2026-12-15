@@ -19,6 +19,7 @@
 //! call-site edits.
 
 use super::execution_context::current_connection_id;
+use super::memory_admission::CheckpointBoundary;
 use super::*;
 
 thread_local! {
@@ -601,7 +602,7 @@ impl RedDBRuntime {
         capture_autocommit_events: bool,
         f: impl FnOnce() -> RedDBResult<T>,
     ) -> RedDBResult<T> {
-        self.with_deferred_store_wal(capture_autocommit_events, true, f)
+        self.with_deferred_store_wal(capture_autocommit_events, CheckpointBoundary::Statement, f)
     }
 
     /// One chunk of a statement that is already running. The statement took
@@ -612,8 +613,12 @@ impl RedDBRuntime {
         &self,
         f: impl FnOnce() -> RedDBResult<T>,
     ) -> RedDBResult<T> {
-        let by_volume = CHUNKS_CHECKPOINT_BY_VOLUME.with(|allowed| allowed.get());
-        self.with_deferred_store_wal(true, by_volume, f)
+        let boundary = if CHUNKS_CHECKPOINT_BY_VOLUME.with(|allowed| allowed.get()) {
+            CheckpointBoundary::LargeUpdateChunk
+        } else {
+            CheckpointBoundary::Growth
+        };
+        self.with_deferred_store_wal(true, boundary, f)
     }
 
     /// Decide, for the chunks a statement is about to write, whether a
@@ -630,18 +635,14 @@ impl RedDBRuntime {
     fn with_deferred_store_wal<T>(
         &self,
         capture_autocommit_events: bool,
-        by_volume: bool,
+        boundary: CheckpointBoundary,
         f: impl FnOnce() -> RedDBResult<T>,
     ) -> RedDBResult<T> {
         let conn_id = current_connection_id();
         if self.inner.transaction_state.in_transaction(conn_id) {
             return self.with_deferred_store_wal_if_transaction(f);
         }
-        if by_volume {
-            self.checkpoint_before_statement()?;
-        } else {
-            self.drain_committed_writes_under_pressure(0)?;
-        }
+        self.checkpoint_when_due(0, boundary)?;
         if !capture_autocommit_events {
             return f();
         }

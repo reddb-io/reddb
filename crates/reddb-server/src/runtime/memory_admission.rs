@@ -170,6 +170,13 @@ impl<'runtime> MutationMemoryReservations<'runtime> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CheckpointBoundary {
+    Statement,
+    LargeUpdateChunk,
+    Growth,
+}
+
 const MAX_PRESSURE_TICKS: usize = 64;
 const FIELD_BASE_BYTES: u64 = 64;
 const INDEX_ENTRY_BYTES: u64 = 96;
@@ -333,7 +340,7 @@ impl crate::RedDBRuntime {
     /// Before an autocommit statement: a checkpoint may be due by memory or
     /// by write volume.
     pub(super) fn checkpoint_before_statement(&self) -> RedDBResult<()> {
-        self.checkpoint_when_due(0, true)
+        self.checkpoint_when_due(0, CheckpointBoundary::Statement)
     }
 
     /// While a statement admits the growth of its own rows: by memory only.
@@ -344,15 +351,23 @@ impl crate::RedDBRuntime {
         &self,
         growth_bytes: u64,
     ) -> RedDBResult<()> {
-        self.checkpoint_when_due(growth_bytes, false)
+        self.checkpoint_when_due(growth_bytes, CheckpointBoundary::Growth)
     }
 
-    fn checkpoint_when_due(&self, growth_bytes: u64, by_volume: bool) -> RedDBResult<()> {
+    pub(super) fn checkpoint_when_due(
+        &self,
+        growth_bytes: u64,
+        boundary: CheckpointBoundary,
+    ) -> RedDBResult<()> {
         let store = self.inner.db.snapshot().store();
         if self.inner.db.snapshot().options().read_only
             || self.inner.lifecycle.phase() != super::lifecycle::Phase::Ready
             || !store.is_paged()
-            || store.vault_publication_lock.is_owned_by_current_thread()
+            // A preflighted bulk UPDATE keeps the reentrant publication lock
+            // across its durable chunks. Only the boundary before the next
+            // capture can checkpoint under that lock, never row admission.
+            || (boundary != CheckpointBoundary::LargeUpdateChunk
+                && store.vault_publication_lock.is_owned_by_current_thread())
             || crate::storage::UnifiedStore::deferred_store_wal_capture_active()
             || self.current_xid().is_some()
         {
@@ -370,7 +385,7 @@ impl crate::RedDBRuntime {
                 >= threshold
         });
         // By volume too: see `collection_outgrowing_its_delta`.
-        let outgrowing = if memory || !by_volume {
+        let outgrowing = if memory || boundary == CheckpointBoundary::Growth {
             None
         } else {
             store.collection_outgrowing_its_delta()
