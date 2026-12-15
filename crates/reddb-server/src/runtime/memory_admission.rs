@@ -25,6 +25,7 @@ impl ClusterCheckpointWindow {
         threshold: usize,
         rows: usize,
         wal: u64,
+        quiet: Option<std::time::Duration>,
     ) -> bool {
         use std::time::Duration;
         let window = pending.get_or_insert(Self {
@@ -32,7 +33,7 @@ impl ClusterCheckpointWindow {
             changed: now,
             wal,
         });
-        if window.wal != wal {
+        if window.wal != wal || quiet.is_none() {
             window.changed = now;
             window.wal = wal;
         }
@@ -41,7 +42,7 @@ impl ClusterCheckpointWindow {
         // stagger between replicas and bound the wait under repeated updates.
         wal >= 256 * 1024 * 1024
             || rows >= threshold.saturating_add(CLUSTER_DELTA_ROWS / 2)
-            || now.duration_since(window.changed) >= Duration::from_secs(1)
+            || quiet.is_some_and(|period| now.duration_since(window.changed) >= period)
             || now.duration_since(window.first) >= Duration::from_secs(30)
     }
 }
@@ -462,6 +463,7 @@ impl crate::RedDBRuntime {
         &self,
         threshold: usize,
         pending: &mut Option<ClusterCheckpointWindow>,
+        quiet: impl FnOnce() -> Option<std::time::Duration>,
     ) -> RedDBResult<bool> {
         let db = self.db();
         if self.inner.lifecycle.phase() != super::lifecycle::Phase::Ready
@@ -476,7 +478,7 @@ impl crate::RedDBRuntime {
             return Ok(false);
         };
         let started = std::time::Instant::now();
-        if !ClusterCheckpointWindow::ready(pending, started, threshold, rows, wal) {
+        if !ClusterCheckpointWindow::ready(pending, started, threshold, rows, wal, quiet()) {
             return Ok(false);
         }
         let waited_ms = pending
@@ -725,6 +727,31 @@ fn _assert_all_pools_named() {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn failure_detection_and_mirror_repair_are_not_wal_idle_time() {
+        use super::ClusterCheckpointWindow;
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let mut pending = None;
+        let mut ready = |ms, quiet| {
+            ClusterCheckpointWindow::ready(
+                &mut pending,
+                start + Duration::from_millis(ms),
+                1024,
+                1100,
+                80 * 1024 * 1024,
+                quiet,
+            )
+        };
+        let quiet = Some(Duration::from_millis(2250));
+        assert!(!ready(0, quiet));
+        assert!(!ready(1000, quiet));
+        assert!(!ready(2100, None));
+        assert!(!ready(4349, quiet));
+        assert!(ready(4350, quiet));
+        assert!(ready(30000, None));
+    }
+
+    #[test]
     fn cluster_checkpoint_window_waits_for_wal_quiet_but_caps_rows_bytes_and_age() {
         use super::{ClusterCheckpointWindow, CLUSTER_DELTA_ROWS};
         use std::time::{Duration, Instant};
@@ -738,6 +765,7 @@ mod tests {
                 threshold,
                 rows,
                 wal,
+                Some(Duration::from_secs(1)),
             )
         };
         assert!(!ready(0, threshold, 1));

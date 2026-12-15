@@ -1232,6 +1232,19 @@ impl LiveClusterCoordinator {
         ClusterWrite(&self.active_writes)
     }
 
+    // An unchanged WAL can mean the cluster is waiting to fence a failed
+    // owner. Allow a full failure-detection interval before counting idle
+    // time, and restart that wait while the mirror set is being repaired.
+    pub(crate) fn checkpoint_quiet_period(&self) -> Option<Duration> {
+        if self.active_writes.load(Ordering::Relaxed) != 0
+            || !self.supervisor.has_valid_cluster_lease()
+            || !self.active_backfills.try_lock()?.is_empty()
+        {
+            return None;
+        }
+        Some(Duration::from_millis(self.config.failover_unreachable_ms) + Duration::from_secs(1))
+    }
+
     /// Snapshot placement once per collection. Never hold catalog locks while
     /// scanning rows or compressing values.
     pub(crate) fn third_replica_rows(

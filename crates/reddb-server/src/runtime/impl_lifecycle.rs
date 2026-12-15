@@ -1314,6 +1314,7 @@ impl RedDBRuntime {
                                     match rt.checkpoint_cluster_delta(
                                         *threshold,
                                         &mut pending_checkpoint,
+                                        || coord.checkpoint_quiet_period(),
                                     ) {
                                         Ok(true) => *threshold = CLUSTER_DELTA_ROWS,
                                         Ok(false) => {}
