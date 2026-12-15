@@ -2425,7 +2425,7 @@ impl LiveClusterCoordinator {
             return Ok(0);
         };
         let mut to_delete = Vec::new();
-        coll.scan_for_each(None, |entity| {
+        coll.try_scan_for_each(None, usize::MAX, |entity| {
             if let Some(ent_key) =
                 extract_entity_shard_key_for_collection(entity, &shard_col, time_bucket)
             {
@@ -2435,7 +2435,8 @@ impl LiveClusterCoordinator {
                 }
             }
             true
-        });
+        })
+        .map_err(|err| RedDBError::Internal(format!("scan reset {collection}: {err}")))?;
         if to_delete.is_empty() {
             return Ok(0);
         }
@@ -2527,6 +2528,68 @@ impl LiveClusterCoordinator {
             .await
     }
 
+    // Backfill and archive must see the same live rows, including a paged base
+    // and its resident overlay. A read failure must abort before the first reset.
+    fn snapshot_rows(
+        &self,
+        store: &UnifiedStore,
+        range: &WireRangeOwnership,
+        term: u64,
+    ) -> RedDBResult<Vec<ChangeRecord>> {
+        let collection = &range.collection;
+        let Some(coll) = store.get_collection(collection) else {
+            return Ok(Vec::new());
+        };
+        let shard = self.shard_column_for(collection);
+        let bucket = self.time_bucket_ns_for(collection);
+        let version = store.format_version();
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let mut records = Vec::new();
+        coll.try_scan_for_each(None, usize::MAX, |entity| {
+            let Some(key) = extract_entity_shard_key_for_collection(entity, &shard, bucket) else {
+                return true;
+            };
+            let slot = hash_shard_key_to_slot(&key).value();
+            if (range.slot_start..range.slot_end).contains(&slot) {
+                let (entity_kind, bytes) = snapshot_entity(entity, version);
+                records.push(ChangeRecord {
+                    term,
+                    lsn: records.len() as u64 + 1,
+                    timestamp,
+                    operation: ChangeOperation::Insert,
+                    collection: collection.clone(),
+                    entity_id: entity.id.raw(),
+                    entity_kind,
+                    entity_bytes: Some(bytes),
+                    metadata: None,
+                    publication: None,
+                    old_key: None,
+                    refresh_records: None,
+                    range_id: Some(range.range_id),
+                    ownership_epoch: Some(range.ownership_epoch),
+                });
+            }
+            true
+        })
+        .map_err(|err| RedDBError::Internal(format!("scan snapshot {collection}: {err}")))?;
+        // The scan callback cannot re-enter the collection. The caller still
+        // holds both the range write lock and the mirror installation lock.
+        for record in &mut records {
+            record.metadata = coll
+                .try_get_metadata(EntityId::new(record.entity_id), usize::MAX)
+                .map_err(|err| RedDBError::Internal(format!("snapshot metadata: {err}")))?
+                .map(|m| {
+                    crate::replication::cdc::server_json_to_wire_json(
+                        crate::application::entity::metadata_to_json(&m),
+                    )
+                });
+        }
+        Ok(records)
+    }
+
     async fn stream_snapshot(
         &self,
         range: &RangeOwnership,
@@ -2553,8 +2616,6 @@ impl LiveClusterCoordinator {
 
         let wire_cur = WireRangeOwnership::from_range(range);
         let owner_id = wire_cur.owner_id.clone();
-        let shard_col = self.shard_column_for(collection);
-        let time_bucket = self.time_bucket_ns_for(collection);
         let runtime = self.runtime_ref()?;
         let term = self.supervisor.current_term().max(1);
         let cur_epoch = range.epoch().value();
@@ -2587,51 +2648,7 @@ impl LiveClusterCoordinator {
                 )));
             }
             let snap_lsn = self.local_range_applied_lsn(collection, range_id);
-            let db = runtime.db();
-            let store = db.store();
-            let format_version = store.format_version();
-            let timestamp = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64;
-            let mut records = Vec::new();
-            let mut seq = 0u64;
-            if let Some(coll) = store.get_collection(collection) {
-                coll.scan_for_each(None, |entity| {
-                    if let Some(ent_key) =
-                        extract_entity_shard_key_for_collection(entity, &shard_col, time_bucket)
-                    {
-                        let slot = hash_shard_key_to_slot(&ent_key).value();
-                        if slot >= wire_cur.slot_start && slot < wire_cur.slot_end {
-                            let (entity_kind, entity_bytes) =
-                                snapshot_entity(entity, format_version);
-                            let metadata = store.get_metadata(collection, entity.id).map(|m| {
-                                crate::replication::cdc::server_json_to_wire_json(
-                                    crate::application::entity::metadata_to_json(&m),
-                                )
-                            });
-                            seq += 1;
-                            records.push(ChangeRecord {
-                                term,
-                                lsn: seq,
-                                timestamp,
-                                operation: ChangeOperation::Insert,
-                                collection: collection.to_string(),
-                                entity_id: entity.id.raw(),
-                                entity_kind,
-                                entity_bytes: Some(entity_bytes),
-                                metadata,
-                                publication: None,
-                                old_key: None,
-                                refresh_records: None,
-                                range_id: Some(range_id),
-                                ownership_epoch: Some(cur_epoch),
-                            });
-                        }
-                    }
-                    true
-                });
-            }
+            let records = self.snapshot_rows(&runtime.db().store(), &wire_cur, term)?;
             (snap_lsn, records)
         };
 
@@ -3108,7 +3125,7 @@ impl LiveClusterCoordinator {
         let shard_col = self.shard_column_for(collection);
         let time_bucket = self.time_bucket_ns_for(collection);
         let mut count = 0u64;
-        coll.scan_for_each(None, |entity| {
+        coll.try_scan_for_each(None, usize::MAX, |entity| {
             if entity.xmax == 0 {
                 if let Some(ent_key) =
                     extract_entity_shard_key_for_collection(entity, &shard_col, time_bucket)
@@ -3120,7 +3137,8 @@ impl LiveClusterCoordinator {
                 }
             }
             true
-        });
+        })
+        .ok()?;
         Some(count)
     }
 
@@ -3665,8 +3683,6 @@ impl LiveClusterCoordinator {
         };
 
         let wire_cur = WireRangeOwnership::from_range(&range);
-        let shard_col = self.shard_column_for(&req.collection);
-        let time_bucket = self.time_bucket_ns_for(&req.collection);
         let ddl_sql = self
             .known_ddl_sqls
             .read()
@@ -3697,52 +3713,15 @@ impl LiveClusterCoordinator {
                 .map(|&(t, l, _)| (t, l))
                 .unwrap_or((self.supervisor.current_term().max(1), 0));
             let term = local_term.max(self.supervisor.current_term()).max(1);
-            let db = runtime.db();
-            let store = db.store();
-            let format_version = store.format_version();
-            let timestamp = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64;
-            let mut records = Vec::new();
-            let mut seq = 0u64;
-            if let Some(coll) = store.get_collection(&req.collection) {
-                coll.scan_for_each(None, |entity| {
-                    if let Some(ent_key) =
-                        extract_entity_shard_key_for_collection(entity, &shard_col, time_bucket)
-                    {
-                        let slot = hash_shard_key_to_slot(&ent_key).value();
-                        if slot >= wire_cur.slot_start && slot < wire_cur.slot_end {
-                            let (entity_kind, entity_bytes) =
-                                snapshot_entity(entity, format_version);
-                            let metadata =
-                                store.get_metadata(&req.collection, entity.id).map(|m| {
-                                    crate::replication::cdc::server_json_to_wire_json(
-                                        crate::application::entity::metadata_to_json(&m),
-                                    )
-                                });
-                            seq += 1;
-                            records.push(ChangeRecord {
-                                term,
-                                lsn: seq,
-                                timestamp,
-                                operation: ChangeOperation::Insert,
-                                collection: req.collection.clone(),
-                                entity_id: entity.id.raw(),
-                                entity_kind,
-                                entity_bytes: Some(entity_bytes),
-                                metadata,
-                                publication: None,
-                                old_key: None,
-                                refresh_records: None,
-                                range_id: Some(req.range_id),
-                                ownership_epoch: Some(cur_epoch),
-                            });
-                        }
-                    }
-                    true
-                });
-            }
+            let records = match self.snapshot_rows(&runtime.db().store(), &wire_cur, term) {
+                Ok(records) => records,
+                Err(err) => {
+                    return ClusterExportRangeArchiveReply {
+                        error: err.to_string(),
+                        ..Default::default()
+                    };
+                }
+            };
             (term, local_lsn, records)
         };
 
@@ -3773,7 +3752,7 @@ impl LiveClusterCoordinator {
             raw_crc32,
             raw_bytes_len: raw_bytes.len() as u64,
             compressed_payload,
-            shard_column: shard_col,
+            shard_column: self.shard_column_for(&req.collection),
             ddl_sql,
             error: String::new(),
         }
@@ -9743,7 +9722,7 @@ fn evict_range_if_unowned_impl(
     let to_delete: Vec<EntityId> = {
         let cat = catalog.read();
         let mut ids = Vec::new();
-        coll.scan_for_each(None, |entity| {
+        let scan = coll.try_scan_for_each(None, usize::MAX, |entity| {
             if let Some(ent_key) =
                 extract_entity_shard_key_for_collection(entity, shard_col, time_bucket)
             {
@@ -9759,6 +9738,10 @@ fn evict_range_if_unowned_impl(
             }
             true
         });
+        if let Err(error) = scan {
+            tracing::warn!(%collection, %error, "failed to scan unowned range");
+            return 0;
+        }
         ids
     };
 
@@ -11505,6 +11488,61 @@ mod tests {
         assert!(reply.accepted, "{}", reply.error);
         assert_eq!(reply.range_applied_lsn, 2);
         server.assert_local_collection_reads("kv", false);
+    }
+
+    #[test]
+    fn paged_range_reset_deletes_only_the_replaced_slots_after_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("paged.rdb");
+        let open = || {
+            RedDBRuntime::with_options(
+                crate::RedDBOptions::persistent(&path).with_bounded_disk_residency(true),
+            )
+            .unwrap()
+        };
+        {
+            let rt = open();
+            rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
+                .unwrap();
+            rt.execute_query(r#"INSERT INTO "kv" (id) VALUES (2),(3),(6),(7)"#)
+                .unwrap();
+            rt.checkpoint().unwrap();
+        }
+        let rt = open();
+        let (peer, lower, upper) = two_mirrored_ranges(rt.clone());
+        assert!(peer.runtime.set(rt.clone()).is_ok());
+        let coll = rt.db().store().get_collection("kv").unwrap();
+        assert!(coll.has_backing());
+        let count = || {
+            let mut n = 0;
+            coll.try_scan_for_each(None, usize::MAX, |_| {
+                n += 1;
+                true
+            })
+            .unwrap();
+            n
+        };
+        assert_eq!(count(), 4);
+        let expected = [2, 3, 6, 7]
+            .into_iter()
+            .filter(|&id| {
+                hash_shard_key_to_slot(&value_to_shard_key_bytes(&Value::Integer(id))).value()
+                    < 8192
+            })
+            .count();
+        for (range, n) in [(lower, expected), (upper, 4 - expected)] {
+            let wire = WireRangeOwnership::from_range(&range);
+            let rows = peer.snapshot_rows(&rt.db().store(), &wire, 1).unwrap();
+            assert_eq!(rows.len(), n);
+        }
+        let removed = peer.evict_range_slot_rows("kv", 0, 8192).unwrap();
+        assert_eq!(removed, expected);
+        assert_eq!(count(), 4 - expected);
+        assert_eq!(
+            peer.evict_range_slot_rows("kv", 8192, 16384).unwrap(),
+            4 - expected
+        );
+        assert_eq!(count(), 0);
     }
 
     fn mirror_replica() -> Arc<LiveClusterCoordinator> {
