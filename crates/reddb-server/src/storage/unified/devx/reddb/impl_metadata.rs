@@ -1792,7 +1792,22 @@ mod catalog_observation_tests {
     #[test]
     fn reopen_recovers_only_proven_stale_native_summaries() {
         use crate::storage::engine::PAGE_SIZE;
+        use reddb_file::VfsFile;
         use std::fs;
+
+        // Windows excludes a second handle while the pager holds the file lock.
+        let disk_image = |store: &crate::storage::UnifiedStore| {
+            store
+                .pager()
+                .unwrap()
+                .with_file(|file| {
+                    let mut bytes = vec![0; file.file_len().unwrap() as usize];
+                    file.seek(std::io::SeekFrom::Start(0)).unwrap();
+                    file.read_exact(&mut bytes).unwrap();
+                    bytes
+                })
+                .unwrap()
+        };
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("source.rdb");
         let open = |path: &std::path::Path, read_only| {
@@ -1811,14 +1826,14 @@ mod catalog_observation_tests {
         runtime.checkpoint().unwrap();
         let store = runtime.db().store();
         let previous = store.physical_file_header().unwrap();
-        let old = fs::read(&path).unwrap();
+        let old = disk_image(&store);
         runtime
             .execute_query("INSERT INTO retained (v) VALUES (17)")
             .unwrap();
         runtime.checkpoint().unwrap();
         let header = store.physical_file_header().unwrap();
         assert!(header.sequence > previous.sequence);
-        let current = fs::read(&path).unwrap();
+        let current = disk_image(&store);
         let pages = [
             header.collection_roots_page,
             header.registry_page,
@@ -1849,7 +1864,7 @@ mod catalog_observation_tests {
                     let page = store.pager().unwrap().read_page(id).unwrap();
                     assert_eq!(page.as_bytes().as_slice(), &current[range(id)], "page {id}");
                 }
-                let disk = fs::read(&copy).unwrap();
+                let disk = disk_image(&store);
                 for id in pages {
                     let expected = if read_only { &image } else { &current };
                     assert_eq!(&disk[range(id)], &expected[range(id)], "page {id}");
@@ -1862,7 +1877,7 @@ mod catalog_observation_tests {
         inconsistent.manifest_checksum ^= 1;
         store.update_physical_file_header(inconsistent).unwrap();
         store.pager().unwrap().sync().unwrap();
-        let mut image = fs::read(&path).unwrap();
+        let mut image = disk_image(&store);
         for id in pages {
             image[range(id)].copy_from_slice(&old[range(id)]);
         }
