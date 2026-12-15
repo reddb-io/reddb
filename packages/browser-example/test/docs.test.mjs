@@ -472,6 +472,10 @@ test('editorial hints, citations and warnings are readable before JavaScript loa
     assert.match(await page.locator('[data-prose] strong[data-highlight=strong]').innerText(), /removes the selected row/)
     await page.goto(url + 'deployment/')
     assert.match(await page.locator('article [data-callout=warning]').innerText(), /Mount the data directory/)
+    await page.goto(url + 'guide/nano-esp32/')
+    assert.match(await page.locator('[data-callout=danger] strong[data-highlight=strong]').innerText(), /all saved data/)
+    await page.goto(url + 'algorithms/vectors/ivf/')
+    assert.match(await page.locator('article [data-callout=neutral]').first().innerText(), /What runs in the browser/)
   } finally { await page.close() }
 })
 
@@ -544,6 +548,32 @@ test('individual type examples return the highlighted results without the airpor
     }
     assert.equal(examples.size, 50)
     assert.deepEqual(downloads, [])
+  } finally { await page.close() }
+})
+
+test('multi-statement type examples work in an empty scratch database', async () => {
+  const page = await browser.newPage({ javaScriptEnabled: false })
+  try {
+    await createDatabaseImage(fileURLToPath(new URL('../', import.meta.url)), async () => {}, async db => {
+      async function run(id) {
+        const pair = page.locator('.reader-pair').filter({ has: page.locator('#' + id) })
+        const sql = await pair.locator('code.language-sql').innerText()
+        const rows = []
+        for (const statement of sql.split(';').map(part => part.trim()).filter(Boolean)) {
+          const result = await db.query(statement)
+          if (/^(SELECT|VECTOR SEARCH)/.test(statement)) rows.push(...result.rows)
+        }
+        return rows
+      }
+      await page.goto(url + 'types/primitives/')
+      assert.deepEqual(await run('enum'), [['enum(1)']])
+      assert.ok((await run('vector'))[0].includes('Gate map'))
+      await page.goto(url + 'types/secrets/')
+      await run('password')
+      assert.deepEqual(await run('verifypassword'), [[true], [false]])
+      assert.deepEqual(await run('worked-example'), [['departures']])
+      await assert.rejects(run('secret'), /vault/)
+    })
   } finally { await page.close() }
 })
 

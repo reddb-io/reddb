@@ -103,7 +103,6 @@ pre { overflow: auto; }
 .reference-list { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,15rem),1fr)); column-gap: 1.25rem; border-top: 1px solid var(--line); }
 .reference-list a { position: relative; display: block; border-bottom: 1px solid var(--line); padding: .9rem 2rem .9rem 0; text-decoration: none; }
 .reference-list a::after { content: '→'; position: absolute; right: .2rem; top: 50%; transform: translateY(-50%); color: var(--accent); }
-.companion { color: var(--muted); font-size: .9rem; }
 footer { font-size: .85rem; }
 .recaptcha-disclosure { display: none; }
 body:has(.grecaptcha-badge) .recaptcha-disclosure { display: inline; }
@@ -130,6 +129,7 @@ th { background: var(--subtle); }
 .reader-prose, .reader-examples { min-width: 0; }
 @container (width < 49rem) {
   .reader-prose + .reader-examples { margin-block-start: var(--reddb-spatial-layout-gap-sm); }
+  .reader-examples:has(> aside:last-child) { margin-block-end: var(--reddb-spatial-layout-gap-sm); }
 }
 @container (min-width: 49rem) {
   .reading { display: grid; --tracks: minmax(0, 1fr) minmax(16rem, 38%); --gutter: clamp(1rem, 2.5cqi, 3rem); grid-template-columns: var(--tracks); column-gap: var(--gutter); max-width: none; padding-inline: clamp(1.25rem, 2.5vw, 3rem); }

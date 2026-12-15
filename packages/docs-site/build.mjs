@@ -203,15 +203,15 @@ for (const page of pages) {
       : Object.hasOwn(graphActions, id) ? 'The query reads directed edges from the local flight_network graph. The explorer computes this visualization from those edges.'
       : page.family === 'graph' ? 'Inspect flights leaving Lisbon in the same local RedDB database used by the itinerary planner. The graph commands below use the RedDB server.'
       : 'Explore the calculation in local SQL. The native index and acceleration features below use the RedDB server.'
-    const companion = guide ? editorial({
-      kind: 'callout', tone: 'info', title: 'Try it',
+    const companion = editorial({
+      kind: 'callout', tone: guide ? 'info' : 'neutral', title: guide ? 'Try it' : 'What runs in the browser',
       html: '<p>' + note + '</p>',
-    }) : '<p class="companion">' + note + '</p>'
+    })
     article = '<h1>' + escape(page.title) + '</h1>' + md.parse(introduction) + practice + companion
       + example(id) + md.parse(reference)
-    article = article.replace(/<mark>(.*?)<\/mark>/g, (_, html) => editorial({ kind: 'highlight', variant: 'mark', html }))
     article = article.replaceAll('<table>', '<div class="table-scroll"><table>').replaceAll('</table>', '</table></div>')
   }
+  article = article.replace(/<mark>(.*?)<\/mark>/g, (_, html) => editorial({ kind: 'highlight', variant: 'mark', html }))
   article = article.replace(/<code class="language-sql">([\s\S]*?)<\/code>/g,
     (_, source) => '<code class="language-sql">' + highlightSql(decodeHTML(source)) + '</code>')
   const rail = sections.map(s => `<a href="${href(pagePath(s.entry))}"${s.id === page.section ? ' class="selected" aria-current="location"' : ''}>${icon(s.icon)}<span>${s.label}</span></a>`).join('')

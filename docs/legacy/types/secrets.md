@@ -12,11 +12,11 @@ value is written.
 | `Password` | argon2id hash                             | `PASSWORD('plain')`| never — verify instead             |
 
 > [!WARNING]
-> Run each statement separately with the fictional inputs below. Use a test server for Secret. Password also works in a scratch database in the browser. Real credentials can end up in command history or logs.
+> Use only the fictional inputs below. Real credentials can end up in command history or logs.
 
 ## Secret
 
-A flight status integration needs its provider token again when it refreshes the board. The server encrypts the value with AES-256-GCM using the vault key. A normal query should show the provider name and a masked token, <mark>***</mark>.
+Run each statement separately on a test server. A flight status integration needs its provider token again when it refreshes the board. The server encrypts the value with AES-256-GCM using the vault key. A normal query should show the provider name and a masked token, <mark>***</mark>.
 
 ```sql
 CREATE TABLE demo_providers (name TEXT, token SECRET);
@@ -30,7 +30,7 @@ SELECT name, token FROM demo_providers;
 
 ## Password
 
-A kiosk operator signs in with a passphrase. RedDB hashes it with Argon2id before storage. Verify a candidate with `VERIFY_PASSWORD`. The first attempt returns <mark>true</mark> and the second returns <mark>false</mark>. Selecting the password column displays a mask.
+Try this in a scratch database in the browser or on a test server. A kiosk operator signs in with a passphrase. RedDB hashes it with Argon2id before storage. Verify a candidate with `VERIFY_PASSWORD`. The first attempt returns <mark>true</mark> and the second returns <mark>false</mark>. Selecting the password column displays a mask.
 
 ```sql
 CREATE TABLE demo_operators (name TEXT, pw PASSWORD);
@@ -61,7 +61,7 @@ INSERT INTO demo_assignments (operator_name, provider, pw)
 VALUES ('desk', 'departures', PASSWORD('example-only'));
 SELECT provider FROM demo_assignments
 WHERE operator_name = 'desk'
-  AND VERIFY_PASSWORD(pw, 'example-only');
+  AND VERIFY_PASSWORD(pw, 'example-only') = true;
 ```
 
 Change the candidate to `other-example` and the query returns no rows.

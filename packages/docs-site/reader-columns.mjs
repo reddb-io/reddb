@@ -17,7 +17,7 @@ export function readerColumns(article, editorial) {
     if (node.nodeName === '#comment') continue
     if (node.nodeName === '#text' && !node.value.trim()) continue
     const companion = ['figure', 'pre', 'aside', 'form', 'details'].includes(node.tagName)
-      || node.attrs?.some(attr => attr.name === 'data-native-values' || (attr.name === 'class' && attr.value === 'companion'))
+      || node.attrs?.some(attr => attr.name === 'data-native-values')
     if (!companion && (examples.length || /^h[1-6]$/.test(node.tagName))) finish()
     const target = companion ? examples : prose
     target.push(serializeOuter(node))
