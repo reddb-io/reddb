@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: Use the latest stable release archive (omit to rebuild docs from the selected ref)
+        description: Use the latest stable archive if it matches the selected commit (omit to rebuild)
         type: string
         required: false
 
@@ -26,24 +26,31 @@ jobs:
         with:
           persist-credentials: false
       - name: Select the latest stable release and verify its site
+        id: site
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
           [[ "$latest" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          if [[ -z "$RELEASE_TAG" ]]; then
+          release_sha=""
+          if [[ -n "$RELEASE_TAG" ]]; then
+            [[ "$RELEASE_TAG" == "$latest" ]] || { echo "Refusing to replace $latest with $RELEASE_TAG"; exit 1; }
+            release_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_TAG" --jq .sha)
+          fi
+          # The release can finish after newer documentation has already shipped.
+          if [[ "$release_sha" != "$GITHUB_SHA" ]]; then
             echo "REDDB_SERVER_VERSION=${latest#v}" >> "$GITHUB_ENV"
+            echo "rebuild=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          [[ "$RELEASE_TAG" == "$latest" ]] || { echo "Refusing to replace $latest with $RELEASE_TAG"; exit 1; }
           archive="reddb-docs-${RELEASE_TAG#v}.tar.gz"
           gh release download "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" -p "$archive" -p SHA256SUMS
           awk -v archive="$archive" '$2 == archive' SHA256SUMS | sha256sum --check --strict -
           mkdir -p dist/docs
           tar -xzf "$archive" -C dist/docs
       - uses: ./.github/actions/build-docs
-        if: inputs.release_tag == ''
+        if: steps.site.outputs.rebuild == 'true'
         env:
           DOCSEARCH_APP_ID: ${{ vars.DOCSEARCH_APP_ID }}
           DOCSEARCH_SEARCH_KEY: ${{ vars.DOCSEARCH_SEARCH_KEY }}

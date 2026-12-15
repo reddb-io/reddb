@@ -561,7 +561,7 @@ test("wait-for-npm-package tolerates npm CDN propagation lag and isolates per-at
   );
   assert.match(script, /--cache "\$attempt_cache"/, "each poll must use an isolated cache dir");
   assert.match(verifyJob, /timeout-minutes:\s*12/, "verify-published-sdk needs headroom for CDN propagation");
-  assert.match(verifyJob, /for install_attempt in 1 2 3;/, "verify-published-sdk must retry transient CDN skew on npm install");
+  assert.match(verifyJob, /SECONDS >= 600/, "metadata and tarball retries must fit the verification job");
 
   // Behavioral test: execute the script with a fake `npm` binary in PATH.
   // Skip only if bash is unavailable on the host.
