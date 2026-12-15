@@ -167,8 +167,18 @@ pub(super) struct WalRowReferences {
 }
 
 impl WalRowReferences {
-    pub(super) fn row_count(&self) -> usize {
-        self.rows.len()
+    /// A full 2,048-row interval targets 16 MiB of WAL images, one pager
+    /// writeback window. The first interval scales with the replica's rank.
+    /// Count only the latest image of each row, off the commit path.
+    pub(super) fn cluster_delta_due(&self, row_limit: usize) -> bool {
+        if self.rows.len() >= row_limit {
+            return true;
+        }
+        let mut remaining = row_limit.saturating_mul(reddb_file::PAGED_PAGE_SIZE / 2);
+        self.rows.values().any(|reference| {
+            remaining = remaining.saturating_sub(reference.length as usize);
+            remaining == 0
+        })
     }
 
     pub(super) fn memory_bytes(&self) -> usize {
@@ -251,6 +261,39 @@ mod tests {
             },
             record,
         )
+    }
+
+    #[test]
+    fn cluster_delta_counts_latest_images_and_preserves_the_stagger() {
+        let mut refs = WalRowReferences::default();
+        let row = |id, length| CheckpointWalBatch {
+            rows: vec![CheckpointWalRow {
+                collection: "rows".into(),
+                id: EntityId::new(id),
+                reference: WalRowReference {
+                    generation: 1,
+                    offset: 0,
+                    length,
+                    checksum: 0,
+                },
+            }],
+            ..Default::default()
+        };
+        let limit = 4096;
+        let window = 16 * 1024 * 1024;
+        refs.remember(row(1, window / 2 - 1), limit);
+        assert!(!refs.cluster_delta_due(1024));
+        refs.remember(row(1, window / 2), limit);
+        assert!(refs.cluster_delta_due(1024));
+        assert!(!refs.cluster_delta_due(2048));
+        refs.remember(row(2, window / 2), limit);
+        assert!(refs.cluster_delta_due(2048));
+        assert!(!refs.cluster_delta_due(2389));
+        refs.remember(row(1, 10), limit);
+        assert!(!refs.cluster_delta_due(2048));
+        refs.remember(row(2, 10), limit);
+        assert!(refs.cluster_delta_due(2));
+        assert!(!refs.cluster_delta_due(3));
     }
 
     #[test]
