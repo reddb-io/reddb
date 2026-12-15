@@ -40,8 +40,10 @@ fn embedded_options_on_a_paged_store_keep_stats_available() {
 fn native_embedded_stats_still_report_the_embedded_wal() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let path = directory.path().join("data.rdb");
-    let runtime =
-        RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("new embedded runtime");
+    let runtime = RedDBRuntime::with_options(
+        RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
+    )
+    .expect("new embedded runtime");
     assert!(!runtime.db().is_paged());
     assert!(runtime.db().embedded_pending_wal_records().is_some());
     runtime

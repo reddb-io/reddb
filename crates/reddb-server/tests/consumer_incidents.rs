@@ -98,7 +98,10 @@ fn read_only_fixture(legacy: bool) {
     let directory = tempfile::tempdir().expect("fixture directory");
     let path = directory.path().join("readonly.rdb");
     {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("create");
+        let runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
+        )
+        .expect("create");
         runtime
             .execute_query("CREATE TABLE owner (id INT PRIMARY KEY, payload TEXT)")
             .expect("schema");
@@ -460,7 +463,10 @@ fn promoted_legacy_snapshot_keeps_new_writes_in_wal() {
     let directory = tempfile::tempdir().expect("fixture");
     let path = directory.path().join("legacy.rdb");
     {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("create");
+        let runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
+        )
+        .expect("create");
         runtime
             .execute_query("CREATE TABLE promoted_rows (id INT)")
             .expect("schema");

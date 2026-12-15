@@ -326,6 +326,8 @@ pub struct MemoryEnforcementSnapshot {
 pub struct MemoryAccounting {
     budget: MemoryBudget,
     shares: BudgetShares,
+    // Soft working-set targets only. Admission always uses the original budget.
+    working_set_quarters: AtomicU64,
     used_bytes: [AtomicU64; MEMORY_POOL_COUNT],
     admissions_denied: AtomicU64,
     pressure_reclamations_triggered: AtomicU64,
@@ -352,6 +354,7 @@ impl MemoryAccounting {
         Self {
             budget,
             shares,
+            working_set_quarters: AtomicU64::new(4),
             used_bytes: std::array::from_fn(|_| AtomicU64::new(0)),
             admissions_denied: AtomicU64::new(0),
             pressure_reclamations_triggered: AtomicU64::new(0),
@@ -369,6 +372,20 @@ impl MemoryAccounting {
     /// The shares this pool accounts against.
     pub fn shares(&self) -> BudgetShares {
         self.shares
+    }
+
+    pub(crate) fn working_set_quarters(&self) -> u64 {
+        self.working_set_quarters.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_working_set_quarters(&self, quarters: u64) {
+        assert!((1..=4).contains(&quarters));
+        self.working_set_quarters.store(quarters, Ordering::Relaxed);
+    }
+
+    pub(crate) fn working_set_target(&self, ceiling: u64) -> u64 {
+        // Divide last so small limits round down only once.
+        (u128::from(ceiling) * u128::from(self.working_set_quarters()) / 4) as u64
     }
 
     /// Overwrite a pool's live usage. The reporting shape for pools whose

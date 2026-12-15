@@ -2254,6 +2254,17 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         self.cache.capacity()
     }
 
+    /// Never race a flush that has temporarily marked its images clean.
+    pub fn retarget_cache(&self, pages: usize) {
+        if let Some(_ownership) = self.ownership_mutations.try_lock() {
+            self.cache.retarget(pages);
+        }
+    }
+
+    pub fn cache_target(&self) -> usize {
+        self.cache.target()
+    }
+
     /// Count dirty pages currently in the page cache.
     pub fn dirty_page_count(&self) -> usize {
         self.cache.dirty_count()
@@ -2263,7 +2274,7 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
     /// Returned in `[0, 1]`. Used by the background writer to
     /// decide when to kick in aggressive flushing.
     pub fn dirty_fraction(&self) -> f64 {
-        let capacity = self.cache.capacity().max(1) as f64;
+        let capacity = self.cache.target().max(1) as f64;
         self.cache.dirty_count() as f64 / capacity
     }
 

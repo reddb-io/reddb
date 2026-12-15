@@ -1,22 +1,51 @@
 # Bounded disk residency implementation
 
-This implements the server disk-residency work in ADR 0038 phase 4 under the
-shared memory governance of ADR 0073. It is development work, disabled by default.
-The real server can opt in with `red server --bounded-disk-residency`; library
-hosts use `RedDBOptions::with_bounded_disk_residency(true)`. Both select the same
-factory and derive the resident segment cap from the `SegmentArena` share of the
-resolved memory budget (`REDDB_MEMORY_BUDGET` for the server). This is not yet a
-qualified server memory ceiling: the remaining admission gaps below still apply.
+Fresh, persistent, standalone local databases with the embedded single-file
+profile use the native pager automatically. A native database has a support
+directory for its WAL and recovery files. Keep that directory with the data
+file. Use a backup or a checkpointed export to move a live database.
 
-The explicit option supports standalone, embedded/single-file, local storage.
-Other profiles, replication roles and remote backends fail before opening the
-store. Managed/default activation remains disabled pending qualification.
-New databases use the native pager from first boot. Existing native paged files
-can be prepared; legacy snapshot containers are rejected without conversion and
-must first be restored into an independent paged copy.
-Preparing a database upgrades its writer format; older and non-opted-in writers
-reject prepared files. Retain an independent, unconverted copy for rollback.
-Preparation scans legacy data and must be measured separately from prepared boot.
+On reopen the locked native header selects bounded residency for prepared files.
+An ordinary open preserves existing snapshot containers and unprepared native
+files. Temporary, memory-only, replicated and remote databases retain their
+previous defaults. To create a snapshot container explicitly use
+`RedDBOptions::with_bounded_disk_residency(false)`. An explicit resident writer
+cannot open a prepared file.
+
+To prepare an existing **native** file, use `red server --bounded-disk-residency`
+or `RedDBOptions::with_bounded_disk_residency(true)`. Unsupported profiles and
+snapshot containers are rejected. Restore snapshots to an independent native
+copy first. Preparation scans legacy data and upgrades the writer format.
+Keep an unconverted backup for rollback to older binaries.
+
+## Adaptive memory targets
+
+ADR 0073 still determines the admission ceiling at startup. Explicit options,
+`REDDB_MEMORY_BUDGET` and profile limits retain precedence over detection.
+The maintenance worker samples the shared ledger and environment every five
+seconds. It uses cgroup v2 usage less inactive file pages when available,
+otherwise host memory on Linux and Windows. With no OS reading it uses the
+ledger alone. At 85% pressure it reduces targets by one quarter of their
+initial size, down to 25%. Two consecutive readings at or below 65% restore
+one step. Intermediate readings hold the current target.
+
+The page cache trims clean unpinned pages in bounded SIEVE passes. The blob
+cache trims L1 within its configured cap. Segment and index usage reaching
+three quarters of their current targets can trigger a checkpoint when there
+are pending WAL-backed rows. The existing publication protocol retains pending
+transactions and pinned generations. Checkpoint staging, batch and writeback
+sizes follow the available working set. The row decode limit stays fixed so
+pressure alone cannot make a previously readable row too large.
+
+```sql
+SELECT entity, metric, value FROM red.stats WHERE collection = 'red.memory_budget'
+```
+
+`working_set_percent` reports the current target multiplier and
+`bounded_disk_residency` reports the active mode (1 or 0). Compare these with
+the original pool shares and sampled usage. Reclamation can lag behind the
+target. The admission ledger does not cover every process allocation. The
+qualification requirements below still apply to deployment and latency claims.
 
 The motivating Platform measurement retained 2,366,465,376 bytes in segments for
 805,776 physical records, in addition to 644,055,040 page-cache bytes and
@@ -92,12 +121,10 @@ is still required for legacy files. Prepared boot follows metadata and one tree
 path, without decoding collection payloads; a short committed WAL remains as a
 resident overlay until checkpoint publication. Repeated opens retain that WAL.
 
-The preparation contract fences file version 1.0.4 in both recoverable superblocks
-before publishing trusted counters. Older engines reject it. Current pager hosts
-also reject a prepared file for writing unless they opt into disk residency;
-read-only inspection remains possible. Default new files retain version 1.0.3.
-The capability flag is a host storage contract, not runtime activation. Preserve a
-preparation copy for downgrade; no downgrade writer may reinterpret these counters.
+The pager fences the disk-residency capability in both recoverable superblocks
+before publishing trusted counters. The default local runtime recognizes this
+capability on reopen. Older engines and explicitly resident writers reject the
+file. Preserve a pre-conversion copy for downgrade.
 
 Native read-only opens acquire a shared file lock and reject an active writer.
 They open the pager without write permission, restore double-write and checkpoint
@@ -158,7 +185,7 @@ This is not a measured boot/maintenance claim or global memory admission.
 
 ## Runtime HASH integration (2026-11-01)
 
-The opt-in cold runtime installs HASH providers with immutable definition/schema
+The disk-resident runtime installs HASH providers with immutable definition/schema
 fingerprints instead of resident posting maps. Restore registers all projectors
 before a shared checkpoint builds missing roots; a compatible prepared root is
 reused. Standalone BTREE/H3/bitmap providers and BTREE equality pockets remain
@@ -196,7 +223,7 @@ server/transport memory ceiling, boot target, or STG qualification.
 
 ## Compact exact COUNT projection (2026-11-01)
 
-The opt-in runtime prepares an internal secondary projection containing xmin,
+The disk-resident runtime prepares an internal secondary projection containing xmin,
 xmax and moderation visibility for every physical record. Physical identity is
 the posting suffix. The codec/schema fingerprint and exact data generation must
 match before a query trusts the root. Initial preparation shares the secondary
@@ -223,7 +250,7 @@ global admission, HTTP behavior, boot p95 or a release performance result.
 
 ## Paged BTREE restoration and composite ranges (2026-11-01)
 
-The opt-in runtime restores scalar and fixed-arity composite BTREE indexes as
+The disk-resident runtime restores scalar and fixed-arity composite BTREE indexes as
 generation-bound native roots. Initial preparation scans source rows to build
 prefix-free ordered tuples; compatible reopen retains index descriptors without
 rebuilding resident posting maps. UNIQUE and scalar equality use paged equality
@@ -510,7 +537,7 @@ peak allocated growth over 100 cycles after warmup. It does not rely on sleeps,
 wall-clock deadlines or background scheduling. Latency and concurrency/load
 measurements remain separate activation evidence.
 
-## Remaining implementation before activation
+## Remaining deployment qualification
 
 - Connect the remaining persisted secondary trees to runtime providers and
   qualify compact MVCC-aware COUNT; extend scan projections where needed.

@@ -103,6 +103,8 @@ struct CheckpointTreeBuilder<'a> {
     records: Vec<(Vec<u8>, Vec<u8>)>,
     bytes: usize,
     bytes_since_writeback: usize,
+    batch_bytes: usize,
+    writeback_bytes: usize,
 }
 
 impl<'a> CheckpointTreeBuilder<'a> {
@@ -117,7 +119,17 @@ impl<'a> CheckpointTreeBuilder<'a> {
                     | reddb_file::file_format::FILE_CAPABILITY_DWB_PUBLICATION,
             )
             .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
+        // Leave space for tree splits and other writers. Snapshot the target
+        // once per build so pressure changes cannot split an in-flight batch.
+        let cache_bytes = pager
+            .cache_target()
+            .saturating_mul(reddb_file::PAGED_PAGE_SIZE);
+        let writeback_bytes =
+            (cache_bytes / 4).clamp(reddb_file::PAGED_PAGE_SIZE, CHECKPOINT_WRITEBACK_BYTES);
         Ok(Self {
+            batch_bytes: (writeback_bytes / 4)
+                .clamp(reddb_file::PAGED_PAGE_SIZE, CHECKPOINT_BATCH_BYTES),
+            writeback_bytes,
             tree: UnifiedStore::new_derived_btree(pager)?,
             pager: Arc::clone(pager),
             format_version,
@@ -131,7 +143,7 @@ impl<'a> CheckpointTreeBuilder<'a> {
     fn push(&mut self, record: (Vec<u8>, Vec<u8>)) -> Result<(), StoreError> {
         let bytes = record.0.len() + record.1.len();
         if !self.records.is_empty()
-            && (self.bytes.saturating_add(bytes) > CHECKPOINT_BATCH_BYTES
+            && (self.bytes.saturating_add(bytes) > self.batch_bytes
                 || self.records.len() >= CHECKPOINT_BATCH_ROWS)
         {
             self.flush()?;
@@ -158,11 +170,11 @@ impl<'a> CheckpointTreeBuilder<'a> {
             .bulk_insert_sorted(&self.records)
             .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
         self.bytes_since_writeback = self.bytes_since_writeback.saturating_add(self.bytes);
-        if self.bytes_since_writeback >= CHECKPOINT_WRITEBACK_BYTES {
+        if self.bytes_since_writeback >= self.writeback_bytes {
             // Encoded bytes exclude slack and index pages. Allow up to twice
             // that budget, leaving the remaining pages for the final sync.
             self.pager
-                .flush_some_dirty(2 * CHECKPOINT_WRITEBACK_BYTES / reddb_file::PAGED_PAGE_SIZE)
+                .flush_some_dirty(2 * self.writeback_bytes / reddb_file::PAGED_PAGE_SIZE)
                 .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
             self.bytes_since_writeback = 0;
         }

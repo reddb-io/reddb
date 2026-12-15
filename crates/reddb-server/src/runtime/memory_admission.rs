@@ -361,6 +361,7 @@ impl crate::RedDBRuntime {
         let threshold = store
             .config()
             .resident_memory_bytes_max
+            .map(|limit| self.memory_accounting().working_set_target(limit))
             .map(|limit| limit.saturating_sub(limit / 4));
         let memory = threshold.is_some_and(|threshold| {
             self.memory_accounting()
@@ -422,13 +423,13 @@ impl crate::RedDBRuntime {
 
     /// Run on the runtime's single maintenance worker. Enter through normal
     /// checkpoint admission, with no statement, range or publication lock held.
-    pub(super) fn checkpoint_cluster_delta(&self, threshold: usize) -> RedDBResult<bool> {
+    pub(super) fn checkpoint_pending_delta(&self, threshold: usize) -> RedDBResult<bool> {
         let db = self.db();
         if self.inner.lifecycle.phase() != super::lifecycle::Phase::Ready
             || db.options().read_only
             || db.options().auto_checkpoint_pages == 0
             || !self.reader_deferral_available()
-            || !db.store().cluster_delta_due(threshold)
+            || !db.store().checkpoint_delta_due(threshold)
         {
             return Ok(false);
         }
@@ -437,7 +438,7 @@ impl crate::RedDBRuntime {
         tracing::info!(
             target: "reddb::checkpoint",
             elapsed_ms = started.elapsed().as_millis() as u64,
-            "cluster background checkpoint completed"
+            "background checkpoint completed"
         );
         Ok(true)
     }

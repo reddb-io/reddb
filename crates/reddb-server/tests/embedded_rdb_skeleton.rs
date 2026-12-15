@@ -42,7 +42,10 @@ fn embedded_runtime_persists_table_data_inside_single_rdb_file() {
     let path = dir.path().join("data.rdb");
 
     {
-        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("open runtime");
+        let rt = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
+        )
+        .expect("open runtime");
         rt.execute_query("CREATE TABLE users (id INT, name TEXT)")
             .expect("create table");
         rt.execute_query("INSERT INTO users (id, name) VALUES (1, 'ada'), (2, 'linus')")
@@ -73,8 +76,10 @@ fn embedded_runtime_persists_table_data_inside_single_rdb_file() {
 #[test]
 fn embedded_runtime_replays_internal_wal_without_flush_or_drop() {
     if let Ok(path) = std::env::var("REDDB_EMBEDDED_RDB_WAL_CHILD_PATH") {
-        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(path))
-            .expect("child opens runtime");
+        let rt = RedDBRuntime::with_options(
+            RedDBOptions::persistent(path).with_bounded_disk_residency(false),
+        )
+        .expect("child opens runtime");
         rt.execute_query("CREATE TABLE events (id INT, body TEXT)")
             .expect("child creates table");
         rt.execute_query("INSERT INTO events (id, body) VALUES (1, 'boot'), (2, 'commit')")
@@ -198,7 +203,10 @@ fn a_second_writer_process_cannot_open_an_open_embedded_store() {
     };
 
     {
-        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("open runtime");
+        let rt = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
+        )
+        .expect("open runtime");
         rt.execute_query("CREATE TABLE t (id INT)")
             .expect("create table");
         rt.execute_query("INSERT INTO t (id) VALUES (1)")
@@ -245,7 +253,10 @@ fn reopening_an_embedded_store_does_not_grow_its_config() {
     };
 
     let baseline = {
-        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("open runtime");
+        let rt = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
+        )
+        .expect("open runtime");
         rt.execute_query("CREATE TABLE t (id INT)")
             .expect("create table");
         config_rows(&rt)
@@ -261,7 +272,12 @@ fn reopening_an_embedded_store_does_not_grow_its_config() {
 fn clean_embedded_reopen_preserves_the_published_snapshot() {
     let directory = temp_dir("clean_snapshot");
     let path = directory.path().join("data.rdb");
-    let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+    let open = || {
+        RedDBRuntime::with_options(
+            RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
+        )
+        .unwrap()
+    };
     {
         let rt = open();
         for sql in [
@@ -329,7 +345,12 @@ fn clean_embedded_reopen_preserves_the_published_snapshot() {
 fn first_count_reuses_the_validated_embedded_snapshot() {
     let directory = temp_dir("first_count_snapshot");
     let path = directory.path().join("data.rdb");
-    let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+    let open = || {
+        RedDBRuntime::with_options(
+            RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
+        )
+        .unwrap()
+    };
     {
         let rt = open();
         rt.execute_query("CREATE TABLE events (id INT)").unwrap();
@@ -382,7 +403,10 @@ fn interrupted_first_count_preserves_committed_rows() {
     let dir = temp_dir("interrupted_first_count");
     let seed = dir.path().join("seed.rdb");
     {
-        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&seed)).unwrap();
+        let rt = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&seed).with_bounded_disk_residency(false),
+        )
+        .unwrap();
         rt.execute_query("CREATE TABLE events (id INT)").unwrap();
         rt.execute_query("INSERT INTO events (id) VALUES (1),(2)")
             .unwrap();
@@ -424,7 +448,12 @@ fn collection_count_reads_no_data_after_reopen() {
     use reddb_engine::storage::scan_metrics;
     let dir = temp_dir("count_projection");
     let path = dir.path().join("counts.rdb");
-    let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+    let open = || {
+        RedDBRuntime::with_options(
+            RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
+        )
+        .unwrap()
+    };
     {
         let rt = open();
         rt.execute_query("CREATE TABLE events (id INT)").unwrap();
@@ -467,7 +496,10 @@ fn collection_count_follows_transaction_visibility() {
     use reddb_server::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
     let dir = temp_dir("transaction_count");
     let path = dir.path().join("counts.rdb");
-    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+    let rt = RedDBRuntime::with_options(
+        RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
+    )
+    .unwrap();
     rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
         .unwrap();
     rt.execute_query("CREATE TABLE events (id INT)").unwrap();
@@ -543,7 +575,10 @@ fn collection_count_recovers_at_wal_publication() {
     let dir = temp_dir("count_commit");
     let seed = dir.path().join("seed.rdb");
     {
-        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&seed)).unwrap();
+        let rt = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&seed).with_bounded_disk_residency(false),
+        )
+        .unwrap();
         rt.execute_query("CREATE TABLE events (id INT)").unwrap();
         rt.execute_query("INSERT INTO events (id) VALUES (1),(2)")
             .unwrap();

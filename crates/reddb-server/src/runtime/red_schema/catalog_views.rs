@@ -1128,6 +1128,21 @@ fn append_memory_budget_stats(
             enforcement.pressure_bytes_reclaimed,
         ),
         ("high_water_bytes", enforcement.high_water_bytes),
+        (
+            "working_set_percent",
+            accounting.working_set_quarters() * 25,
+        ),
+        (
+            "bounded_disk_residency",
+            u64::from(
+                runtime
+                    .db()
+                    .store()
+                    .config()
+                    .resident_memory_bytes_max
+                    .is_some(),
+            ),
+        ),
     ] {
         rows.push(stats_row(
             schema,

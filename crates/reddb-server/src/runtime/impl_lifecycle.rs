@@ -1309,7 +1309,7 @@ impl RedDBRuntime {
                                         + CLUSTER_DELTA_ROWS * rank / peers.len().max(1)
                                 });
                                 if std::time::Instant::now() >= retry_checkpoint {
-                                    match rt.checkpoint_cluster_delta(*threshold) {
+                                    match rt.checkpoint_pending_delta(*threshold) {
                                         Ok(true) => *threshold = CLUSTER_DELTA_ROWS,
                                         Ok(false) => {}
                                         Err(error) => {
@@ -1320,7 +1320,7 @@ impl RedDBRuntime {
                                     }
                                 }
                             }
-                            allocator_pressure.tick();
+                            allocator_pressure.tick(&rt);
                         }
                     },
                 );
@@ -1865,7 +1865,7 @@ mod cache_boot_tests {
     fn single_file_l2_survives_runtime_restart_without_sidecar() {
         let directory = tempfile::tempdir().expect("single-file L2 fixture");
         let path = directory.path().join("cache-l2.rdb");
-        let options = RedDBOptions::persistent(&path);
+        let options = RedDBOptions::persistent(&path).with_bounded_disk_residency(false);
         let runtime = RedDBRuntime::with_options(options.clone()).expect("initial runtime");
         runtime
             .result_blob_cache()
