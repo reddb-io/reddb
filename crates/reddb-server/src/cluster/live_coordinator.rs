@@ -3168,7 +3168,6 @@ impl LiveClusterCoordinator {
         // and discard a plan if the leader or placement changed during I/O.
         let repairs_this_pass = repairs.len();
         let catalog_writer = tokio::sync::Mutex::new(());
-        use futures_util::StreamExt;
         let transfers = repairs.into_iter().map(|(key, range, repair)| {
             let writer = &catalog_writer;
             async move {
@@ -3266,9 +3265,15 @@ impl LiveClusterCoordinator {
             }
         });
         // Refill a free slot immediately, even if the other range needs a full copy.
-        futures_util::stream::iter(transfers)
-            .for_each_concurrent(2, |transfer| transfer)
-            .await;
+        let transfers = Mutex::new(transfers);
+        let worker = || async {
+            loop {
+                let next = transfers.lock().next();
+                let Some(transfer) = next else { break };
+                transfer.await;
+            }
+        };
+        tokio::join!(worker(), worker());
 
         // 3. Automated cold-tier Reed-Solomon archival, retention rotation,
         //    and hot-range online auto-split (bounded so background policy work
