@@ -82,13 +82,11 @@ pub(super) struct BufferedPool(std::sync::OnceLock<io::Result<tokio::runtime::Ru
 
 impl BufferedPool {
     fn runtime(&self, workers: usize) -> &io::Result<tokio::runtime::Runtime> {
-        // A full wave of calls may still be returning to the idle list when
-        // the next wave receives its permits. Allow one handoff per slot.
-        // Admission still limits simultaneous engine calls to `workers`.
-        // Preserve Tokio's existing ceiling even with a larger operator limit.
+        // Direct pulls run on the same worker until the queue drains.
+        // No spare handoff thread is needed per execution slot.
         const TOKIO_BLOCKING_CEILING: usize = 512;
         self.0.get_or_init(|| {
-            let limit = workers.saturating_mul(2).min(TOKIO_BLOCKING_CEILING);
+            let limit = workers.min(TOKIO_BLOCKING_CEILING);
             tokio::runtime::Builder::new_current_thread()
                 .max_blocking_threads(limit)
                 .thread_name("red-http-buffer")
@@ -214,7 +212,7 @@ impl Drop for BufferedExecutionCancellation<'_> {
 /// duration metrics land in the right bucket).
 #[derive(Clone)]
 pub(super) struct EdgeState {
-    pub(super) server: RedDBServer,
+    pub(super) server: Arc<RedDBServer>,
     pub(super) transport: HttpTransport,
 }
 
@@ -248,7 +246,7 @@ impl RedDBServer {
             );
         }
         router.with_state(EdgeState {
-            server: self.clone(),
+            server: Arc::new(self.clone()),
             transport,
         })
     }
@@ -399,7 +397,7 @@ impl RedDBServer {
     /// the old `handle_connection` thread carried (limiter, handler
     /// deadline, metrics), minus the per-connection OS thread.
     async fn handle_edge_request(
-        &self,
+        self: &Arc<Self>,
         req: axum::extract::Request,
         transport: HttpTransport,
     ) -> Response {
@@ -486,7 +484,7 @@ impl RedDBServer {
     /// Buffered (non-streaming) path: run the synchronous router on the
     /// blocking pool, bounded by the per-handler deadline.
     async fn serve_buffered_request(
-        &self,
+        self: &Arc<Self>,
         request: HttpRequest,
         permit: HttpConnectionPermit,
         principal_permit: Option<PrincipalInflightPermit>,
@@ -1396,18 +1394,15 @@ mod tests {
 
         let server = RedDBServer::new(crate::runtime::RedDBRuntime::in_memory().unwrap())
             .with_http_execution_workers(1);
+        let server = Arc::new(server);
         let pool = server.buffered_pool.runtime(1).as_ref().unwrap();
-        let mut releases: Vec<oneshot::Sender<()>> = Vec::new();
-        for _ in 0..2 {
-            let (ready, started) = oneshot::channel();
-            let (release, wait) = oneshot::channel();
-            pool.spawn_blocking(move || {
-                ready.send(()).unwrap();
-                let _ = wait.blocking_recv();
-            });
-            started.await.unwrap();
-            releases.push(release);
-        }
+        let (ready, started) = oneshot::channel();
+        let (release, wait) = oneshot::channel::<()>();
+        pool.spawn_blocking(move || {
+            ready.send(()).unwrap();
+            let _ = wait.blocking_recv();
+        });
+        started.await.unwrap();
         let request = axum::http::Request::builder()
             .uri("/metrics")
             .body(Body::empty())
@@ -1424,7 +1419,7 @@ mod tests {
         let mut second = std::pin::pin!(peer.acquire());
         assert!(second.as_mut().poll(&mut cx).is_pending());
         assert_eq!((peer.active(), peer.queued()), (0, 2));
-        drop(releases);
+        release.send(()).unwrap();
         assert!(first.await.status().is_success());
         drop(second.await.unwrap());
         assert_eq!((peer.active(), peer.queued()), (0, 0));
@@ -1437,6 +1432,7 @@ mod tests {
 
         let server = RedDBServer::new(crate::runtime::RedDBRuntime::in_memory().unwrap())
             .with_http_execution_workers(1);
+        let server = Arc::new(server);
         let peer = server.runtime.execution_admission();
         let busy = peer.acquire().await.unwrap();
         let request = axum::http::Request::builder()
@@ -1460,7 +1456,7 @@ mod tests {
     #[tokio::test]
     async fn buffered_pool_reuses_the_two_occupied_workers_for_a_burst() {
         let pool = BufferedPool::default();
-        let runtime = pool.runtime(1).as_ref().expect("blocking pool");
+        let runtime = pool.runtime(2).as_ref().expect("blocking pool");
         let mut ids = Vec::new();
         let mut releases = Vec::new();
         for _ in 0..2 {
@@ -1493,7 +1489,8 @@ mod tests {
     async fn buffered_pool_is_shared_by_clones_and_separate_from_health() {
         let runtime = crate::runtime::RedDBRuntime::in_memory().expect("runtime");
         let server = RedDBServer::new(runtime).with_http_execution_workers(1);
-        let peer = server.clone();
+        let server = Arc::new(server);
+        let peer = Arc::clone(&server);
         let request = |path: &str| {
             axum::http::Request::builder()
                 .uri(path)
@@ -1513,7 +1510,7 @@ mod tests {
         assert!(Arc::ptr_eq(&server.buffered_pool, &peer.buffered_pool));
         assert_eq!(server.http_execution_active(), 0);
 
-        let resized = peer.with_http_execution_workers(2);
+        let resized = peer.as_ref().clone().with_http_execution_workers(2);
         assert!(resized.buffered_pool.0.get().is_none());
         assert_eq!(server.http_execution_workers(), 1);
         assert_eq!(resized.http_execution_workers(), 2);
@@ -1572,7 +1569,7 @@ mod tests {
             .header(http::header::CONTENT_TYPE, "application/json")
             .body(Body::from(r#"{"query":"SELECT 1"}"#))
             .expect("request");
-        let request_server = server.clone();
+        let request_server = Arc::new(server.clone());
         let request_task = tokio::spawn(async move {
             request_server
                 .handle_edge_request(request, HttpTransport::Http)

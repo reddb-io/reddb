@@ -184,14 +184,18 @@ impl ExecutionAdmission {
     // single-worker host has one queue and no reserve.
     fn next(&self, state: &State) -> Option<usize> {
         if state.active == self.active_max() || state.waiting.is_empty() {
-            None
-        } else if state.bulk_active < self.bulk_limit() {
-            Some(0)
-        } else if state.bulk_waiting == state.waiting.len() {
-            None
-        } else {
-            state.waiting.iter().position(|w| w.latency)
+            return None;
         }
+        // Keep the reserved query eligible when a bulk worker returns before
+        // the extra thread wakes. Within either class, never skip an older job.
+        if self.active_max() > 1
+            && state.bulk_active == state.active
+            && state.bulk_active + state.bulk_waiting >= self.bulk_limit()
+            && state.bulk_waiting < state.waiting.len()
+        {
+            return state.waiting.iter().position(|w| w.latency);
+        }
+        (state.bulk_active < self.bulk_limit()).then_some(0)
     }
 
     fn take(
@@ -346,6 +350,46 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::{Context, Waker};
     use tokio::sync::Barrier;
+
+    #[test]
+    fn returning_bulk_worker_keeps_the_probe_reserve_and_fifo_per_class() {
+        let pool = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let gate = ExecutionAdmission::new(3, 4);
+        let busy = gate.try_acquire_classified(false).unwrap();
+        let returning = gate.try_acquire_classified(false).unwrap();
+        let (release, blocked) = oneshot::channel();
+        let (ready, started) = oneshot::channel();
+        pool.spawn_blocking(move || {
+            ready.send(()).unwrap();
+            let _ = blocked.blocking_recv();
+        });
+        started.blocking_recv().unwrap();
+
+        let (send, recv) = std::sync::mpsc::channel();
+        let mut requests = Vec::new();
+        for (id, latency) in [(1, false), (2, false), (3, true)] {
+            let tx = send.clone();
+            requests.push(
+                gate.submit(latency, pool.handle(), move |slot| {
+                    tx.send(id).unwrap();
+                    drop(slot);
+                })
+                .unwrap(),
+            );
+        }
+        // A bulk call finishes after the probe became eligible, but before
+        // its worker started. The returning thread can serve the probe now.
+        drop(returning);
+        assert_eq!((gate.active(), gate.queued()), (1, 3));
+        release.send(()).unwrap();
+        drop(send);
+        assert_eq!(recv.into_iter().collect::<Vec<_>>(), [3, 1, 2]);
+        drop(busy);
+        assert_eq!((gate.active(), gate.queued()), (0, 0));
+    }
 
     #[tokio::test]
     async fn direct_pull_alternates_with_async_waiters_in_registration_order() {

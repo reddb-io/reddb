@@ -143,7 +143,7 @@ pub(super) async fn redwire_ws_upgrade(
         return rejection.into_response();
     }
 
-    let server = state.server.clone();
+    let server = state.server.as_ref().clone();
     ws.protocols([REDWIRE_WS_SUBPROTOCOL])
         .on_upgrade(move |socket| async move {
             run_ws_session(socket, server).await;
