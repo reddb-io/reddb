@@ -17,6 +17,10 @@ doctest = false
 name = "compat"
 path = "compat.rs"
 
+[[test]]
+name = "limits"
+path = "limits.rs"
+
 [dev-dependencies]
 base64 = "=0.22.1"
 hex = "=0.4.3"

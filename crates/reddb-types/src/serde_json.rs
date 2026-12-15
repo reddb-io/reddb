@@ -882,75 +882,58 @@ impl JsonDecode for bool {
     }
 }
 
+// All supported integer destinations fit in 64 bits. Widen before
+// checking the destination so float-to-int saturation cannot turn an
+// out-of-range input into a valid boundary value.
+fn decode_integer<T: TryFrom<i128> + std::str::FromStr>(value: Value) -> Result<T, String> {
+    let integer = match value {
+        Value::Integer(n) => i128::from(n),
+        Value::Number(n) if n.fract() == 0.0 => n as i128,
+        Value::Decimal(n) => return n.parse().map_err(|_| "invalid integer".to_string()),
+        _ => return Err("expected integer".to_string()),
+    };
+    T::try_from(integer).map_err(|_| "integer out of range".to_string())
+}
+
 impl JsonDecode for u8 {
     fn from_json_value(value: Value) -> Result<Self, String> {
-        match value {
-            Value::Integer(n) => Ok(n as u8),
-            Value::Number(n) => Ok(n as u8),
-            _ => Err("expected number".to_string()),
-        }
+        decode_integer(value)
     }
 }
 
 impl JsonDecode for u16 {
     fn from_json_value(value: Value) -> Result<Self, String> {
-        match value {
-            Value::Integer(n) => Ok(n as u16),
-            Value::Number(n) => Ok(n as u16),
-            _ => Err("expected number".to_string()),
-        }
+        decode_integer(value)
     }
 }
 
 impl JsonDecode for u32 {
     fn from_json_value(value: Value) -> Result<Self, String> {
-        match value {
-            Value::Integer(n) => Ok(n as u32),
-            Value::Number(n) => Ok(n as u32),
-            _ => Err("expected number".to_string()),
-        }
+        decode_integer(value)
     }
 }
 
 impl JsonDecode for u64 {
     fn from_json_value(value: Value) -> Result<Self, String> {
-        match value {
-            Value::Integer(n) => Ok(n as u64),
-            Value::Number(n) => Ok(n as u64),
-            Value::Decimal(n) => n.parse().map_err(|_| "expected u64".to_string()),
-            _ => Err("expected number".to_string()),
-        }
+        decode_integer(value)
     }
 }
 
 impl JsonDecode for usize {
     fn from_json_value(value: Value) -> Result<Self, String> {
-        match value {
-            Value::Integer(n) => Ok(n as usize),
-            Value::Number(n) => Ok(n as usize),
-            Value::Decimal(n) => n.parse().map_err(|_| "expected usize".to_string()),
-            _ => Err("expected number".to_string()),
-        }
+        decode_integer(value)
     }
 }
 
 impl JsonDecode for i64 {
     fn from_json_value(value: Value) -> Result<Self, String> {
-        match value {
-            Value::Integer(n) => Ok(n),
-            Value::Number(n) => Ok(n as i64),
-            _ => Err("expected number".to_string()),
-        }
+        decode_integer(value)
     }
 }
 
 impl JsonDecode for i32 {
     fn from_json_value(value: Value) -> Result<Self, String> {
-        match value {
-            Value::Integer(n) => Ok(n as i32),
-            Value::Number(n) => Ok(n as i32),
-            _ => Err("expected number".to_string()),
-        }
+        decode_integer(value)
     }
 }
 

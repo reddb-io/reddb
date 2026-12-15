@@ -468,21 +468,16 @@ impl<'a> JsonParser<'a> {
                     result.push(ch as char);
                 }
                 _ => {
-                    // Multi-byte UTF-8 sequence. The parser's input came
-                    // from `&str` (validated UTF-8 at JsonParser::new), so
-                    // a complete codepoint starts here. Decoding byte-by-
-                    // byte via `ch as char` would map each continuation
-                    // byte to a Latin-1 codepoint, producing mojibake (the
-                    // root cause of issue #191 — `é` → `Ã©`, `🦀` → four
-                    // garbled chars). Instead, lift a full codepoint out
-                    // of the underlying UTF-8 stream.
-                    let next = std::str::from_utf8(&self.input[self.pos..])
-                        .map_err(|_| "invalid utf-8 in string body".to_string())?
-                        .chars()
-                        .next()
-                        .ok_or_else(|| "unterminated string literal".to_string())?;
-                    self.pos += next.len_utf8();
-                    result.push(next);
+                    // Consume a whole UTF-8 run. ASCII delimiters cannot
+                    // occur inside a multibyte scalar. Validating the entire
+                    // remaining document per character would be quadratic.
+                    let start = self.pos;
+                    while self.peek_char().is_some_and(|byte| !byte.is_ascii()) {
+                        self.pos += 1;
+                    }
+                    let run = std::str::from_utf8(&self.input[start..self.pos])
+                        .map_err(|_| "invalid utf-8 in string body".to_string())?;
+                    result.push_str(run);
                 }
             }
         }
