@@ -167,19 +167,8 @@ pub(super) struct WalRowReferences {
 }
 
 impl WalRowReferences {
-    /// Checked by cluster maintenance, never on the commit path. Count the
-    /// latest physical record per row without reading the WAL. Half a page per
-    /// budgeted row gives a 16 MiB trigger at 2,048 rows and preserves the
-    /// staggered first checkpoint across replicas.
-    pub(super) fn reaches_cluster_delta(&self, row_limit: usize) -> bool {
-        if self.rows.len() >= row_limit {
-            return true;
-        }
-        let mut remaining = row_limit.saturating_mul(reddb_file::PAGED_PAGE_SIZE / 2);
-        self.rows.values().any(|reference| {
-            remaining = remaining.saturating_sub(reference.length as usize);
-            remaining == 0
-        })
+    pub(super) fn row_count(&self) -> usize {
+        self.rows.len()
     }
 
     pub(super) fn memory_bytes(&self) -> usize {
@@ -262,38 +251,6 @@ mod tests {
             },
             record,
         )
-    }
-
-    #[test]
-    fn cluster_delta_counts_distinct_rows_or_their_latest_record_bytes() {
-        let batch = |id, length| CheckpointWalBatch {
-            rows: vec![CheckpointWalRow {
-                collection: "rows".into(),
-                id: EntityId::new(id),
-                reference: WalRowReference {
-                    generation: 1,
-                    offset: 0,
-                    length,
-                    checksum: 0,
-                },
-            }],
-            ..Default::default()
-        };
-        let mut refs = WalRowReferences::default();
-        let limit = 4096;
-        refs.remember(batch(1, 100), limit);
-        refs.remember(batch(2, 100), limit);
-        assert!(!refs.reaches_cluster_delta(3));
-        assert!(refs.reaches_cluster_delta(2));
-
-        // Replacing a row changes the byte trigger without adding a row.
-        let budget = 3 * 8192;
-        refs.remember(batch(1, budget - 101), limit);
-        assert!(!refs.reaches_cluster_delta(3));
-        refs.remember(batch(1, budget - 100), limit);
-        assert!(refs.reaches_cluster_delta(3));
-        refs.remember(batch(1, 100), limit);
-        assert!(!refs.reaches_cluster_delta(3));
     }
 
     #[test]
