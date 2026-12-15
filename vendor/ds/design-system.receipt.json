@@ -1,6 +1,6 @@
 {
-  "version": "v2026.12.36",
-  "revision": "e66fbb3a83af6ce4dca7124e3bf794ee80cd12db",
+  "version": "v2026.12.37",
+  "revision": "c18e4e4ee491db456d97a65659ceb333aa1fdca5",
   "distribution": {
     "format": "source",
     "minify": false,
@@ -963,7 +963,7 @@
     "theme/scheme-dark.css": "90e26efe9ee6e459d856ece997ca796e437bbe3baf7a36d3cace5622636c0d2b",
     "theme/scheme-light.css": "c265b7e40feec5e5a2103136fea65fcd711063171a99afb245104cd053284d9d",
     "theme/theme-application.css": "ede79b250f1b42a3a1302f9177ebbfe25fe05e8988b50fafeb4148fd61a68548",
-    "theme/theme-base.css": "0bf46ca4436372e91b01af2fe6d4a4ce24efa6d135c65f3bdedcf56a42d85648",
+    "theme/theme-base.css": "b72cb4bf730f170e51c503ff069677f48b5e2cb7a829a06e0a1ed970d0d85677",
     "theme/theme-charts.css": "d822709037c9d8f45c11f36f2388cdaed6311f8738796ee82f16b7f877437461",
     "theme/theme.css": "030e1cc4adf204eccefbbb28e730c2b1fa0a383ec0c8ee8640b3e0814c3fa86e",
     "styles/all.css": "26e9d870e7601675fc458d64af5e65f41b4bb1c50236161a68976b0487088894",

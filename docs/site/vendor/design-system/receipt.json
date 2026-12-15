@@ -1,7 +1,7 @@
 {
-  "release": "https://github.com/reddb-io/design-system/releases/tag/v2026.12.36",
+  "release": "https://github.com/reddb-io/design-system/releases/tag/v2026.12.37",
   "bundle": "bundle.tar.gz",
-  "sha256": "cbe782333ed9d60ac69edded4d5a2bb0264804227e051e7d01ae38ad434e260c",
+  "sha256": "09a3850eff14eed335445f07c70593ac390773c8033d601fdaa6017a64136ca1",
   "files": {
     "tokens.css": {
       "source": "packages/tokens/dist/tokens.css",
