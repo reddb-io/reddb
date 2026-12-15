@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.60.5
+
+### Patch Changes
+
+- [#3417](https://github.com/reddb-io/reddb/pull/3417) [`9b786be`](https://github.com/reddb-io/reddb/commit/9b786be524dfe18c8b5781ceb8431e45908e04a6) Thanks [@filipeforattini](https://github.com/filipeforattini)! - New standalone local databases use bounded disk paging by default. Keep the WAL support directory with the database. Existing snapshots and unprepared native files retain their previous format. The runtime adjusts cache targets and checkpoint work as memory pressure changes. Inspect the active mode and working set percentage in `red.stats`.
+
+- [#3414](https://github.com/reddb-io/reddb/pull/3414) [`440c15e`](https://github.com/reddb-io/reddb/commit/440c15e6d725aaa0c89e009568b3d685bb365050) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Reduce full snapshot rewrites during wide autocommits in native single-file databases. The WAL can reserve up to 16 MiB of headroom when a checkpoint already covers the batch. This can increase the amount of WAL replayed at startup. The file format and durability settings are unchanged.
+
+- [#3395](https://github.com/reddb-io/reddb/pull/3395) [`aedc001`](https://github.com/reddb-io/reddb/commit/aedc001cee8378ce0fb4244a38557f5d9615a39c) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Keep interrupted range snapshots fenced across restarts. Withhold promotion and backfill from incomplete cluster mirrors, route reads to healthy owners, and return a retryable error for unavailable local reads during recovery.
+
+  Preserve explicit `ON CONFLICT (shard_key) DO NOTHING` on literal multi-range inserts. In managed clusters, check owners before dispatch and retry transient failures of these keyed fragments within the admission budget. Reconfirm existing rows with the requested mirror policy. A retry can fill a partial batch and will leave existing values intact. Ordinary inserts can still have an unknown outcome if a connection fails after dispatch.
+
+- [#3416](https://github.com/reddb-io/reddb/pull/3416) [`6c3b14a`](https://github.com/reddb-io/reddb/commit/6c3b14ad987071a7b9538a39f7e5e96c6019672a) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Keep unfinished checkpoint metadata out of allocator updates. On reopen, recover stale native summaries only when the internal metadata reproduces the published checksums. Read-only opens leave the file unchanged.
+
 ## 1.60.4
 
 ### Patch Changes
