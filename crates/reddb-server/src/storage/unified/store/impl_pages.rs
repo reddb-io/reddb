@@ -1754,7 +1754,8 @@ impl UnifiedStore {
             PagerConfig {
                 read_only: true,
                 create: false,
-                disk_residency: config.resident_memory_bytes_max.is_some(),
+                disk_residency: config.resident_memory_bytes_max.is_some()
+                    || config.automatic_resident_bytes.is_some(),
                 cache_size: config
                     .page_cache_slots
                     .unwrap_or_else(|| PagerConfig::default().cache_size),
@@ -1765,6 +1766,14 @@ impl UnifiedStore {
         pager
             .enable_deferred_reclamation()
             .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
+        if let Some(limit) = config.automatic_resident_bytes.take() {
+            let header = pager
+                .header()
+                .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
+            if header.requires_disk_residency() {
+                config.resident_memory_bytes_max = Some(limit);
+            }
+        }
         let mut store = Self::with_config(config);
         store.pager = Some(Arc::new(pager));
         store.db_path = Some(path.to_path_buf());
@@ -1826,12 +1835,13 @@ impl UnifiedStore {
     /// identity on its own.
     pub(crate) fn open_with_config_for_recovery(
         path: impl AsRef<Path>,
-        config: UnifiedStoreConfig,
+        mut config: UnifiedStoreConfig,
         catalog_plan: Option<&crate::storage::compact::catalog_aliases::CanonicalCatalogPlan>,
     ) -> Result<Self, StoreError> {
         let path = path.as_ref();
         let mut pager_config = PagerConfig {
-            disk_residency: config.resident_memory_bytes_max.is_some(),
+            disk_residency: config.resident_memory_bytes_max.is_some()
+                || config.automatic_resident_bytes.is_some(),
             ..PagerConfig::default()
         };
         // ADR 0073 §2 — the page cache is pre-sized from its budget share.
@@ -1877,6 +1887,18 @@ impl UnifiedStore {
         let header = pager
             .header()
             .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
+        if let Some(limit) = config.automatic_resident_bytes.take() {
+            if !existed_before || header.requires_disk_residency() {
+                config.resident_memory_bytes_max = Some(limit);
+            }
+        }
+        // A crash before the first catalog publication must reopen with
+        // the same residency policy, even if only WAL records exist.
+        if !existed_before && config.resident_memory_bytes_max.is_some() {
+            pager
+                .fence_required_capabilities(reddb_file::FILE_CAPABILITY_DISK_RESIDENCY)
+                .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
+        }
         if config.resident_memory_bytes_max.is_none() && header.requires_disk_residency() {
             return Err(StoreError::Io(std::io::Error::new(std::io::ErrorKind::Unsupported,
                 "this database was prepared for disk residency; reopen with the disk-resident storage profile")));

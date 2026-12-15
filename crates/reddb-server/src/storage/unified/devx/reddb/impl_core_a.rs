@@ -44,13 +44,13 @@ fn store_config_from_options(
         .with_group_commit(options.group_commit)
         .with_page_cache_slots(shares.page_cache_slots());
     config.auto_index_id = options.auto_index_id;
-    // The explicit server/library option and scoped legacy test fixtures select
-    // the same factory. Defaults remain resident until deployment qualification.
+    let arena = shares.share_bytes(crate::storage::memory_pools::MemoryPool::SegmentArena);
     if options.bounded_disk_residency
         || (cfg!(test) && QUALIFICATION_DISK_RESIDENCY.with(|enabled| enabled.get()))
     {
-        config.resident_memory_bytes_max =
-            Some(shares.share_bytes(crate::storage::memory_pools::MemoryPool::SegmentArena));
+        config.resident_memory_bytes_max = Some(arena);
+    } else if options.automatic_disk_residency && options.supports_disk_residency() {
+        config.automatic_resident_bytes = Some(arena);
     }
 
     if let Ok(value) = std::env::var("REDDB_DURABILITY") {
@@ -488,12 +488,7 @@ impl RedDB {
         {
             return Err("read-only database path does not exist".into());
         }
-        if options.bounded_disk_residency
-            && (!embedded_single_file_selected(options)
-                || options.replication.role != crate::replication::ReplicationRole::Standalone
-                || options.remote_backend.is_some()
-                || options.remote_backend_atomic.is_some())
-        {
+        if options.bounded_disk_residency && !options.supports_disk_residency() {
             return Err(
                 "bounded disk residency requires standalone single-file local storage".into(),
             );
@@ -720,6 +715,10 @@ impl RedDB {
             ensure_tier_support_dirs(options);
         }
         let store_config = store_config_from_options(options)?;
+        // Existing snapshots keep their writer lock and factory. Native files
+        // decide residency from the locked superblock inside the pager open.
+        let create_paged =
+            store_config.automatic_resident_bytes.is_some() && !path_buf.try_exists()?;
         // Bootstrapping runtime catalogs may update the resident view. A
         // read-only open must never attach a writer to the source artifact.
         let embedded_store_config = if options.read_only {
@@ -736,6 +735,7 @@ impl RedDB {
             bootstrap_writer_lock
         } else if embedded_single_file_selected(options)
             && !options.bounded_disk_residency
+            && !create_paged
             && !options.read_only
             && (path_buf.exists() || options.create_if_missing)
             && (!path_buf.exists()
@@ -748,7 +748,7 @@ impl RedDB {
         } else {
             None
         };
-        let embedded_open = if options.bounded_disk_residency {
+        let embedded_open = if options.bounded_disk_residency || create_paged {
             // The snapshot-backed embedded factory has no durable page ownership
             // coordinator. Explicit residency must create/open the native pager,
             // including on the very first boot, before registering disk indexes.

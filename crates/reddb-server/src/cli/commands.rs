@@ -482,7 +482,7 @@ fn server_flags() -> Vec<FlagSchema> {
         FlagSchema::new("primary-addr").with_description("Primary gRPC address for replica mode"),
         FlagSchema::boolean("read-only").with_description("Open the database in read-only mode"),
         FlagSchema::boolean("bounded-disk-residency").with_description(
-            "Opt into bounded disk residency for standalone single-file databases; upgrades the writer format",
+            "Prepare an existing standalone native file for disk residency (automatic for new local databases). Upgrades the writer format",
         ),
         FlagSchema::boolean("no-create-if-missing")
             .with_description(
