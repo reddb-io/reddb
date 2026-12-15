@@ -4,6 +4,7 @@
 use super::*;
 use prost::Message;
 use reddb_grpc_proto::supervisor::{ClusterRangeWalReply, ClusterRangeWalRequest};
+use reddb_wire::replication::ChangeRecordJsonValue;
 
 #[path = "mirror_digest.rs"]
 mod mirror_digest;
@@ -123,7 +124,7 @@ fn digests(
 // Replay assigns a local xmin and each segment assigns its own sequence
 // number on insertion. Normalize only these two fields of a committed image
 // on a disposable copy. Neither the WAL nor the stored row is modified.
-fn digest_entities<M: Serialize>(
+fn digest_entities<M: std::borrow::Borrow<Option<ChangeRecordJsonValue>>>(
     runtime: &RedDBRuntime,
     rows: impl Iterator<Item = Option<(crate::storage::UnifiedEntity, M)>>,
     inserted: &BTreeSet<u64>,
@@ -144,6 +145,11 @@ fn digest_entities<M: Serialize>(
         hash.update(&(bytes.len() as u64).to_le_bytes());
         hash.update(&bytes);
         bytes.clear();
+        // The paged record codec omits an empty metadata map. Hash the same
+        // image on a resident owner and a reopened mirror without changing CDC.
+        let metadata = metadata.borrow().as_ref().filter(
+            |value| !matches!(value, ChangeRecordJsonValue::Object(fields) if fields.is_empty()),
+        );
         serde_json::to_writer(&mut bytes, &metadata).ok()?;
         hash.update(&bytes);
         if sorted.insert(entity.id.raw(), hash.finalize()).is_some() {
@@ -805,6 +811,24 @@ mod tests {
         row.entity_bytes = Some(UnifiedStore::serialize_entity(&entity, version));
         assert!(digests(&rt, &[row], &BTreeSet::new()).is_none());
         assert_ne!(image(&[a]), image(&[b]));
+    }
+
+    #[test]
+    fn wal_digest_matches_omitted_and_empty_metadata_but_preserves_fields() {
+        let rt = RedDBRuntime::in_memory().unwrap();
+        let digest = |metadata| {
+            let mut row = mirror_row(1, 1);
+            row.metadata = metadata;
+            digests(&rt, &[row], &BTreeSet::new()).unwrap().0
+        };
+        let empty = ChangeRecordJsonValue::Object(Default::default());
+        assert_eq!(digest(None), digest(Some(empty)));
+        let mut fields = ChangeRecordJsonValue::Object(Default::default());
+        fields["rank"] = ChangeRecordJsonValue::from(0);
+        assert_ne!(digest(None), digest(Some(fields.clone())));
+        let before = digest(Some(fields.clone()));
+        fields["rank"] = ChangeRecordJsonValue::from(1);
+        assert_ne!(before, digest(Some(fields)));
     }
 
     #[tokio::test]
