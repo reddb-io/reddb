@@ -75,7 +75,7 @@ function typeIndex(href) {
       return '<li><a href="' + href(path) + '"><strong>' + escape(title) + '</strong></a>'
         + '<p>' + escape(typeGuides[slug].task) + '</p>' + types.join(' \u00b7 ') + '</li>'
     })
-    return '<section><h3>' + label + '</h3><ul>' + rows.join('') + '</ul></section>'
+    return '<section><h3 id="' + headingId(label) + '">' + label + '</h3><ul>' + rows.join('') + '</ul></section>'
   })
   return '<div class="type-index">' + groups.join('') + '</div>'
 }
