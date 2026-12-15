@@ -2883,12 +2883,21 @@ impl LiveClusterCoordinator {
             }
         }
 
-        let mut repairs_this_pass = 0usize;
+        // Reserve work before issuing RPCs. An existing mirror can be the
+        // only remaining quorum partner if another owner dies during rejoin.
+        enum Repair {
+            Add(Vec<NodeIdentity>),
+            CatchUp {
+                owner_lsn: u64,
+                reported: Option<u64>,
+                not_before: Instant,
+            },
+        }
         const MAX_REPAIRS_PER_PASS: usize = 8;
-        let mut catchups = Vec::new();
-
+        let mut repairs = Vec::new();
+        let term = self.supervisor.current_term();
         for range in ranges {
-            if repairs_this_pass >= MAX_REPAIRS_PER_PASS || !self.supervisor.is_control_leader() {
+            if repairs.len() >= MAX_REPAIRS_PER_PASS || !self.supervisor.is_control_leader() {
                 break;
             }
             let coll_name = range.collection().as_str().to_string();
@@ -2943,64 +2952,14 @@ impl LiveClusterCoordinator {
                         )
                     })
                     .cloned();
-                if let Some(cand_id) = candidate {
-                    match self
-                        .backfill_range_from_source(&coll_name, rid, &owner_id, &cand_id)
-                        .await
-                    {
-                        Ok(_) => {
-                            let mut new_replicas = live_mirrors.clone();
-                            new_replicas.push(node_identity_for_id(&cand_id));
-                            let updated = range.update_replicas(new_replicas);
-                            let event = ClusterCatalogEvent::UpdateRange {
-                                range: WireRangeOwnership::from_range(&updated),
-                            };
-                            if let Ok(payload) = serde_json::to_vec(&event) {
-                                let reply = self
-                                    .supervisor
-                                    .propose_to_leader(
-                                        DurableControlPlaneKind::OwnershipTransition,
-                                        payload,
-                                    )
-                                    .await;
-                                if matches!(reply, Ok(ref r) if r.committed) {
-                                    self.apply_catalog_event(event);
-                                    self.healed_ranges_total.fetch_add(1, Ordering::Relaxed);
-                                    *replica_load.entry(cand_id.clone()).or_insert(0) += 1;
-                                    repairs_this_pass += 1;
-                                    tracing::info!(
-                                        target: "reddb::cluster",
-                                        collection = %coll_name,
-                                        range_id = rid,
-                                        owner = %owner_id,
-                                        added_replica = %cand_id,
-                                        "self-healing restored hot-mirror replica"
-                                    );
-                                    continue;
-                                } else {
-                                    tracing::warn!(
-                                        target: "reddb::cluster",
-                                        collection = %coll_name,
-                                        range_id = rid,
-                                        added_replica = %cand_id,
-                                        reply = ?reply,
-                                        "self-healing UpdateRange proposal failed"
-                                    );
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                target: "reddb::cluster",
-                                collection = %coll_name,
-                                range_id = rid,
-                                owner = %owner_id,
-                                candidate = %cand_id,
-                                error = %err,
-                                "self-healing backfill_range_from_source failed"
-                            );
-                        }
-                    }
+                if let Some(candidate) = candidate {
+                    *replica_load.entry(candidate.clone()).or_insert(0) += 1;
+                    repairs.push((
+                        (candidate, coll_name, rid),
+                        range,
+                        Repair::Add(live_mirrors),
+                    ));
+                    continue;
                 }
             }
 
@@ -3027,71 +2986,121 @@ impl LiveClusterCoordinator {
                     self.lag_first_seen.lock().remove(&lag_key);
                     continue;
                 }
-                let grace =
-                    active_mirror_stall_grace(rep_lsn, self.config.failover_unreachable_ms);
-                let should_heal = {
-                    let mut lag_map = self.lag_first_seen.lock();
-                    match lag_map.get_mut(&lag_key) {
-                        Some((first_seen, last_seen_lsn)) => {
-                            if rep_lsn > *last_seen_lsn {
-                                // Replica is actively making forward progress via
-                                // live shipping; reset its stall timer.
-                                *first_seen = now;
-                                *last_seen_lsn = rep_lsn;
-                                false
-                            } else {
-                                now.saturating_duration_since(*first_seen) >= grace
-                            }
-                        }
-                        None => {
-                            lag_map.insert(lag_key.clone(), (now, rep_lsn));
-                            false
-                        }
+                let grace = active_mirror_stall_grace(rep_lsn, self.config.failover_unreachable_ms);
+                let not_before = {
+                    let mut lag = self.lag_first_seen.lock();
+                    let (since, last) = lag.entry(lag_key.clone()).or_insert((now, rep_lsn));
+                    if rep_lsn > *last {
+                        *since = now;
+                        *last = rep_lsn;
                     }
+                    let Some(deadline) = since.checked_add(grace) else {
+                        continue;
+                    };
+                    deadline
                 };
-                if should_heal {
-                    // Reserve one attempt per range. Never reset two mirrors of
-                    // the same range in parallel, even when both report zero.
-                    catchups.push((lag_key, range, owner_lsn, rep_lsn));
-                    repairs_this_pass += 1;
+                // A missing watermark can be queued immediately, but never
+                // reset a peer before its normal grace period has elapsed.
+                if reported.is_none() || now >= not_before {
+                    repairs.push((
+                        lag_key,
+                        range,
+                        Repair::CatchUp {
+                            owner_lsn,
+                            reported,
+                            not_before,
+                        },
+                    ));
                     break;
                 }
             }
         }
 
-        // A returning mirror can be the only quorum partner after a second
-        // failure. Overlap two independent transfers, bounding snapshot memory.
-        let mut transfers = catchups
-            .into_iter()
-            .map(|(key, range, owner_lsn, replica_lsn)| async move {
+        // Overlap at most two distinct ranges. Serialize membership proposals,
+        // and discard a plan if the leader or placement changed during I/O.
+        let repairs_this_pass = repairs.len();
+        let catalog_writer = tokio::sync::Mutex::new(());
+        let mut transfers = repairs.into_iter().map(|(key, range, repair)| {
+            let writer = &catalog_writer;
+            async move {
                 let (replica, collection, rid) = &key;
-                if !self.supervisor.is_control_leader()
-                    || self.supervisor.is_stopped()
-                    || self.catalog.read().range(range.collection(), range.range_id()) != Some(&range)
-                {
+                let valid = || {
+                    self.supervisor.is_control_leader()
+                        && self.supervisor.current_term() == term
+                        && !self.supervisor.is_stopped()
+                        && self.catalog.read().range(range.collection(), range.range_id())
+                            == Some(&range)
+                };
+                if let Repair::CatchUp { reported, not_before, .. } = &repair {
+                    if let Some(delay) = not_before.checked_duration_since(Instant::now()) {
+                        tokio::time::sleep(delay).await;
+                    }
+                    // A delayed heartbeat or live WAL may have caught up while
+                    // the previous pair transferred. Never reset a moving target.
+                    let current = self.promotion_watermark(&range, replica).map(|(_, lsn)| lsn);
+                    if current != *reported {
+                        self.lag_first_seen.lock().remove(&key);
+                        return;
+                    }
+                }
+                if !valid() {
                     return;
                 }
                 let owner = node_id_from_identity(range.owner());
+                let start = Instant::now();
                 let result = self
                     .backfill_range_from_source(collection, *rid, &owner, replica)
                     .await;
-                // Reapply the stall grace on failure so a broken target cannot
-                // starve other ranges or the other mirror on the next pass.
                 self.lag_first_seen.lock().remove(&key);
-                if result.is_ok() {
-                    self.healed_ranges_total.fetch_add(1, Ordering::Relaxed);
-                    tracing::info!(
-                        target: "reddb::cluster",
-                        collection = %collection,
-                        range_id = *rid,
-                        owner = %owner,
-                        replica = %replica,
-                        owner_lsn,
-                        replica_lsn,
-                        "self-healing caught up lagging hot-mirror replica"
+                if let Err(error) = result {
+                    tracing::warn!(
+                        target: "reddb::cluster", %collection, range_id = *rid, %owner,
+                        %replica, %error, "self-healing backfill failed"
                     );
+                    return;
                 }
-            });
+                let copy_ms = start.elapsed().as_millis() as u64;
+                match repair {
+                    Repair::Add(mut mirrors) => {
+                        let _guard = writer.lock().await;
+                        if !valid() {
+                            return;
+                        }
+                        mirrors.push(node_identity_for_id(replica));
+                        let event = ClusterCatalogEvent::UpdateRange {
+                            range: WireRangeOwnership::from_range(&range.update_replicas(mirrors)),
+                        };
+                        let Ok(payload) = serde_json::to_vec(&event) else {
+                            return;
+                        };
+                        let reply = self
+                            .supervisor
+                            .propose_to_leader(DurableControlPlaneKind::OwnershipTransition, payload)
+                            .await;
+                        if !matches!(reply, Ok(ref r) if r.committed) {
+                            tracing::warn!(
+                                target: "reddb::cluster", %collection, range_id = *rid,
+                                added_replica = %replica, ?reply, "self-healing UpdateRange proposal failed"
+                            );
+                            return;
+                        }
+                        self.sync_from_supervisor_log();
+                        tracing::info!(
+                            target: "reddb::cluster", %collection, range_id = *rid, %owner,
+                            added_replica = %replica, copy_ms, "self-healing restored hot-mirror replica"
+                        );
+                    }
+                    Repair::CatchUp { owner_lsn, reported, .. } => {
+                        tracing::info!(
+                            target: "reddb::cluster", %collection, range_id = *rid, %owner,
+                            %replica, owner_lsn, replica_lsn = reported.unwrap_or(0), copy_ms,
+                            "self-healing caught up lagging hot-mirror replica"
+                        );
+                    }
+                }
+                self.healed_ranges_total.fetch_add(1, Ordering::Relaxed);
+            }
+        });
         while let Some(first) = transfers.next() {
             if let Some(second) = transfers.next() {
                 tokio::join!(first, second);
