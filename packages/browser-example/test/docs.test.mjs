@@ -1889,6 +1889,7 @@ test('narrow drawer and console keep the query, history and timings reachable', 
     await page.locator('[data-example=first] [data-run]').tap()
     const dialog = page.getByRole('dialog', { name: 'Data explorer' })
     await dialog.locator('tbody tr').first().waitFor()
+    await dialog.evaluate(el => Promise.all(el.getAnimations().map(animation => animation.finished)))
     assert.equal((await dialog.boundingBox()).width, 320)
     assert.equal(await dialog.getByRole('button', { name: 'Maximize explorer' }).isVisible(), false)
     const title = await dialog.locator('.drawer-title h2').boundingBox()
