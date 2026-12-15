@@ -2881,15 +2881,17 @@ impl UnifiedStore {
         ));
         let started = Instant::now();
         let snapshot = self.to_binary_dump_bytes();
-        // When `resident_covers_actions` is true, every row in the overflowing
-        // autocommit batch (and any updated result-cache epoch marker) is
-        // already materialized inside `snapshot`. Publishing the snapshot IS
-        // the atomic durability barrier, so we do not need to re-append the
-        // multi-MiB WAL payload or bloat `wal_region_bytes` to `encoded_len`!
+        let snapshot_bytes = snapshot.len() as u64;
+        let headroom = snapshot_bytes.min(EMBEDDED_WAL_HEADROOM_LIMIT);
         let capacity = if resident_covers_actions {
-            (snapshot.len() as u64).min(EMBEDDED_WAL_HEADROOM_LIMIT)
+            // The snapshot commits this batch. Amortize the next full image
+            // over up to 16 similar batches, capped at 16 MiB. Half an image
+            // leaves room for the allocator to round up to a power of two.
+            let target = encoded_len.saturating_mul(16).min(16 * 1024 * 1024);
+            headroom.max(target.min(snapshot_bytes / 2))
         } else {
-            encoded_len.max((snapshot.len() as u64).min(EMBEDDED_WAL_HEADROOM_LIMIT))
+            // This batch still has to fit in the WAL after publication.
+            headroom.max(encoded_len)
         };
         let checkpoint = crate::storage::EmbeddedRdbArtifact::write_snapshot_with_wal_capacity(
             path, &snapshot, capacity,
@@ -4667,6 +4669,67 @@ mod tests {
                 2 * 1024 * 1024
             );
             assert!(recovered.get_collection("keys").is_some());
+        }
+    }
+
+    #[test]
+    fn embedded_wide_autocommit_amortizes_snapshots_and_recovers_the_tail() {
+        use crate::storage::EmbeddedRdbArtifact;
+
+        fn row(id: u64) -> UnifiedEntity {
+            let text: String = (0..512).map(|n| replay_crash_payload(id, n)).collect();
+            UnifiedEntity::table_row(EntityId::new(id), "keys", id, vec![Value::text(text)])
+        }
+
+        for mode in [DurabilityMode::Strict, DurabilityMode::WalDurableGrouped] {
+            let (_directory, path, store) = embedded_fixture(mode, 3 * 1024 * 1024);
+            let manifest = || {
+                EmbeddedRdbArtifact::open_strict_manifest(&path)
+                    .unwrap()
+                    .manifest
+            };
+            assert_eq!(manifest().wal_region_bytes, 64 * 1024);
+            store.insert("keys", row(1)).unwrap();
+            let first = manifest();
+            assert_eq!(first.wal_live_bytes, 0);
+            assert_eq!(first.wal_region_bytes, 2 * 1024 * 1024);
+
+            // The next image must follow more than the old 1 MiB of WAL.
+            // Leave a committed tail after that second publication.
+            let mut previous = first;
+            let mut id = 1;
+            loop {
+                id += 1;
+                assert!(id <= 20, "fixture must cross the expanded region");
+                store.insert("keys", row(id)).unwrap();
+                let now = manifest();
+                if now.snapshot_offset != previous.snapshot_offset {
+                    assert!(previous.wal_live_bytes > EMBEDDED_WAL_HEADROOM_LIMIT);
+                    assert_eq!(now.wal_live_bytes, 0);
+                    assert!(now.snapshot_offset >= now.wal_region_offset + now.wal_region_bytes);
+                    break;
+                }
+                previous = now;
+            }
+            id += 1;
+            store.insert("keys", row(id)).unwrap();
+            let open = EmbeddedRdbArtifact::open(&path).unwrap();
+            assert!(open.manifest.wal_live_bytes > 0);
+            let snapshot = EmbeddedRdbArtifact::read_snapshot(&open).unwrap().unwrap();
+            let recovered =
+                UnifiedStore::load_from_bytes_with_config(&snapshot, UnifiedStoreConfig::default())
+                    .unwrap();
+            for payload in EmbeddedRdbArtifact::read_wal_payloads(&open).unwrap() {
+                recovered.apply_encoded_store_wal_action(&payload).unwrap();
+            }
+            assert_eq!(
+                recovered.get_collection("keys").unwrap().count(),
+                id as usize
+            );
+            for key in 1..=id {
+                let actual = recovered.get("keys", EntityId::new(key)).unwrap();
+                assert!(actual.data == row(key).data, "row {key} diverged");
+            }
         }
     }
 
