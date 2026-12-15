@@ -235,6 +235,7 @@ async function execute(method, params) {
     return
   }
   if (method === 'invoke' && embedded) return embedded.invoke(params.method, params.params)
+  if (method === 'clearAskSession' && embedded) return embedded.clearAskSession()
   if (method === 'exportBackup' && embedded) {
     if (!access) throw error('INVALID_ARGUMENT', 'Export requires a named OPFS database')
     // Paged files may still have committed frames in their journal. The worker

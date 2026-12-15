@@ -6,6 +6,45 @@ This Svelte 5/TypeScript/Vite application bundles the workspace build of
 `@reddb-io/browser`, including its Worker and both WASM engines.
 No Rust build, RedDB server, CDN, account or external API is required at runtime.
 
+## Optional Cloud AI in the documentation console
+
+The documentation build leaves sign-in off by default. To enable it, build the
+browser example with `REDDB_DOCS_CLOUD=1` and assemble the documentation site.
+Serve `cloud.json` separately at the documentation root, over HTTPS. Every
+value in this file is visible to visitors. Use only public endpoints and a
+public OAuth client. Keep credentials and private addresses out of the site.
+
+```json
+{
+  "issuer": "https://login.example.com",
+  "clientId": "example-docs",
+  "scope": "inference",
+  "credentialUrl": "https://api.example.com/temporary-access",
+  "baseUrl": "https://ai.example.com/v1",
+  "model": "example"
+}
+```
+
+Register the exact URL of the `reference/` page, including the trailing slash.
+The issuer must publish OpenID discovery metadata with same-origin authorization
+and token endpoints and allow authorization code exchange with PKCE (S256).
+The client posts the account bearer to `credentialUrl` in the Authorization
+header. The expected JSON response contains a separate, inference-only `token`
+and a positive integer `expires_in` in seconds. The service must enforce its
+scope, expiry and usage limits. Enable CORS for the docs origin on discovery,
+token exchange, credential issuance and chat. The chat endpoint must support
+OpenAI-compatible tool calls without redirects.
+
+Open **Developer Console → Queries** to sign in. Only the local documentation
+sample can use Cloud AI. The worker keeps the credential in memory for at most
+one hour. Disconnecting AI clears local access. Navigation requires signing in
+again. To run the local OAuth and inference fixtures against a Cloud-enabled
+build, set `REDDB_DOCS_CLOUD=1` and run
+`node --test --test-name-pattern="Cloud sign-in" packages/browser-example/test/docs.test.mjs`
+from the repository root.
+
+## Offline playground
+
 The interface opens a local SQL database with `openDatabase`, creates an empty
 `notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL)` table if missing, and executes
 CREATE TABLE, INSERT, UPDATE, DELETE and SELECT through the published `query` API.

@@ -78,6 +78,37 @@ after(async () => {
   if (temporary) await rm(temporary, { recursive: true, force: true })
 })
 
+test('scoped ASK denies unrelated SQL, credential reuse and expired sessions', async () => {
+  const browser = await chromium.launch()
+  try {
+    const page = await browser.newPage()
+    await page.goto(origin)
+    await page.evaluate(async () => {
+      const { openEmbedded } = await import('/src/index.js')
+      const ask = { baseUrl: location.origin + '/v1', token: 'temporary', model: 'test', expiresAt: Date.UTC(2030, 0, 2) }
+      window.sample = await openEmbedded({ allowProviderRequests: { ask } })
+    })
+    const advance = await controlWorkerClock(page, 'worker.js')
+    const before = requests
+    await assert.rejects(page.evaluate(() => window.sample.query("ASK 'How many stations?'")), /disabled/)
+    await advance(86400000)
+    await assert.rejects(page.evaluate(() => window.sample.query('ASK $1', ['How many stations?'])), /disabled/)
+    assert.equal(requests, before)
+    await advance(-86400000)
+    await page.evaluate(async () => {
+      await window.sample.query('CREATE TABLE notes (id INTEGER)')
+      await window.sample.query('BEGIN')
+      await window.sample.query('INSERT INTO notes (id) VALUES (1)')
+      await window.sample.clearAskSession()
+      await window.sample.query('COMMIT')
+    })
+    await assert.rejects(page.evaluate(() => window.sample.query('ASK $1', ['How many notes?'])), /disabled/)
+    assert.equal(requests, before)
+    assert.deepEqual(await page.evaluate(async () => (await window.sample.query('SELECT id FROM notes')).rows), [[1]])
+    await page.evaluate(() => window.sample.close())
+  } finally { await browser.close() }
+})
+
 test('the embedded allocator batches memory growth and preserves live allocations', async () => {
   const module = await WebAssembly.compile(await readFile(resolve(root, 'src/wasm/reddb_ffi.wasm')))
   const imports = {}
