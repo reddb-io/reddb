@@ -2621,54 +2621,73 @@ impl LiveClusterCoordinator {
         let Some(coll) = store.get_collection(collection) else {
             return Ok(Vec::new());
         };
-        let shard = self.shard_column_for(collection);
-        let bucket = self.time_bucket_ns_for(collection);
         let version = store.format_version();
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
         let mut records = Vec::new();
+        self.scan_snapshot_range(&coll, range, |entity| {
+            let (entity_kind, bytes) = snapshot_entity(entity, version);
+            records.push(ChangeRecord {
+                term,
+                lsn: records.len() as u64 + 1,
+                timestamp,
+                operation: ChangeOperation::Insert,
+                collection: collection.clone(),
+                entity_id: entity.id.raw(),
+                entity_kind,
+                entity_bytes: Some(bytes),
+                metadata: None,
+                publication: None,
+                old_key: None,
+                refresh_records: None,
+                range_id: Some(range.range_id),
+                ownership_epoch: Some(range.ownership_epoch),
+            });
+        })?;
+        // The scan callback cannot re-enter the collection. The caller still
+        // holds both the range write lock and the mirror installation lock.
+        for record in &mut records {
+            record.metadata = Self::snapshot_metadata(&coll, EntityId::new(record.entity_id))?;
+        }
+        Ok(records)
+    }
+
+    fn scan_snapshot_range(
+        &self,
+        coll: &crate::storage::SegmentManager,
+        range: &WireRangeOwnership,
+        mut visit: impl FnMut(&crate::storage::UnifiedEntity),
+    ) -> RedDBResult<()> {
+        let collection = &range.collection;
+        let shard = self.shard_column_for(collection);
+        let bucket = self.time_bucket_ns_for(collection);
         coll.try_scan_for_each(None, usize::MAX, |entity| {
             let Some(key) = extract_entity_shard_key_for_collection(entity, &shard, bucket) else {
                 return true;
             };
             let slot = hash_shard_key_to_slot(&key).value();
             if (range.slot_start..range.slot_end).contains(&slot) {
-                let (entity_kind, bytes) = snapshot_entity(entity, version);
-                records.push(ChangeRecord {
-                    term,
-                    lsn: records.len() as u64 + 1,
-                    timestamp,
-                    operation: ChangeOperation::Insert,
-                    collection: collection.clone(),
-                    entity_id: entity.id.raw(),
-                    entity_kind,
-                    entity_bytes: Some(bytes),
-                    metadata: None,
-                    publication: None,
-                    old_key: None,
-                    refresh_records: None,
-                    range_id: Some(range.range_id),
-                    ownership_epoch: Some(range.ownership_epoch),
-                });
+                visit(entity);
             }
             true
         })
-        .map_err(|err| RedDBError::Internal(format!("scan snapshot {collection}: {err}")))?;
-        // The scan callback cannot re-enter the collection. The caller still
-        // holds both the range write lock and the mirror installation lock.
-        for record in &mut records {
-            record.metadata = coll
-                .try_get_metadata(EntityId::new(record.entity_id), usize::MAX)
-                .map_err(|err| RedDBError::Internal(format!("snapshot metadata: {err}")))?
-                .map(|m| {
-                    crate::replication::cdc::server_json_to_wire_json(
-                        crate::application::entity::metadata_to_json(&m),
-                    )
-                });
-        }
-        Ok(records)
+        .map_err(|err| RedDBError::Internal(format!("scan snapshot {collection}: {err}")))
+    }
+
+    fn snapshot_metadata(
+        coll: &crate::storage::SegmentManager,
+        id: EntityId,
+    ) -> RedDBResult<Option<reddb_wire::replication::ChangeRecordJsonValue>> {
+        Ok(coll
+            .try_get_metadata(id, usize::MAX)
+            .map_err(|err| RedDBError::Internal(format!("snapshot metadata: {err}")))?
+            .map(|m| {
+                crate::replication::cdc::server_json_to_wire_json(
+                    crate::application::entity::metadata_to_json(&m),
+                )
+            }))
     }
 
     async fn stream_snapshot(

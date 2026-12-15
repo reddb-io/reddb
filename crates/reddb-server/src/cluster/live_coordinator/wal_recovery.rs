@@ -5,6 +5,9 @@ use super::*;
 use prost::Message;
 use reddb_grpc_proto::supervisor::{ClusterRangeWalReply, ClusterRangeWalRequest};
 
+#[path = "mirror_digest.rs"]
+mod mirror_digest;
+
 const CACHE_BYTES: usize = 32 * 1024 * 1024;
 const CACHE_BATCHES: usize = 4096;
 const MAX_SUFFIX: usize = 4 * 1024 * 1024;
@@ -90,23 +93,19 @@ impl RecoveryWal {
 
 // Restrict recovery to simple live table rows. A versioned successor can
 // supersede a different physical ID, possibly outside the range being repaired.
-fn plain_row(row: &ChangeRecord, version: u32) -> Option<crate::storage::UnifiedEntity> {
-    let entity = UnifiedStore::deserialize_entity(row.entity_bytes.as_deref()?, version).ok()?;
-    if !matches!(&entity.kind, crate::storage::EntityKind::TableRow { table, .. }
-        if table.as_ref() == row.collection.as_str())
-        || entity.id.raw() != row.entity_id
-        || entity.logical_id() != entity.id
-        || entity.xmax != 0
-        || entity.branch_version().is_some()
-    {
-        return None;
-    }
-    Some(entity)
+fn plain_entity(entity: &crate::storage::UnifiedEntity, collection: &str) -> bool {
+    matches!(&entity.kind, crate::storage::EntityKind::TableRow { table, .. }
+        if table.as_ref() == collection)
+        && entity.logical_id() == entity.id
+        && entity.xmax == 0
+        && entity.branch_version().is_none()
 }
 
-// Replay assigns a local xmin and each segment assigns its own sequence
-// number on insertion. Normalize only these two fields of a committed image
-// on a disposable copy. Neither the WAL nor the stored row is modified.
+fn plain_row(row: &ChangeRecord, version: u32) -> Option<crate::storage::UnifiedEntity> {
+    let entity = UnifiedStore::deserialize_entity(row.entity_bytes.as_deref()?, version).ok()?;
+    (entity.id.raw() == row.entity_id && plain_entity(&entity, &row.collection)).then_some(entity)
+}
+
 fn digests(
     runtime: &RedDBRuntime,
     rows: &[ChangeRecord],
@@ -115,21 +114,39 @@ fn digests(
     // A checkpoint can upgrade the local store. Use one canonical format
     // even when the live source and the reopened mirror use different tails.
     let version = reddb_file::STORE_VERSION_CURRENT;
+    let entities = rows
+        .iter()
+        .map(|row| Some((plain_row(row, version)?, &row.metadata)));
+    digest_entities(runtime, entities, inserted)
+}
+
+// Replay assigns a local xmin and each segment assigns its own sequence
+// number on insertion. Normalize only these two fields of a committed image
+// on a disposable copy. Neither the WAL nor the stored row is modified.
+fn digest_entities<M: Serialize>(
+    runtime: &RedDBRuntime,
+    rows: impl Iterator<Item = Option<(crate::storage::UnifiedEntity, M)>>,
+    inserted: &BTreeSet<u64>,
+) -> Option<(Vec<u8>, Vec<u8>)> {
     let manager = runtime.snapshot_manager();
     let mut sorted = BTreeMap::new();
+    let mut bytes = Vec::new();
     for row in rows {
-        let mut entity = plain_row(row, version)?;
+        let (mut entity, metadata) = row?;
         if manager.is_active(entity.xmin) || manager.is_aborted(entity.xmin) {
             return None;
         }
         entity.set_xmin(0);
         entity.sequence_id = 0;
         let mut hash = blake3::Hasher::new();
-        let bytes = UnifiedStore::serialize_entity(&entity, version);
+        bytes.clear();
+        UnifiedStore::write_entity_binary(&mut bytes, &entity, reddb_file::STORE_VERSION_CURRENT);
         hash.update(&(bytes.len() as u64).to_le_bytes());
         hash.update(&bytes);
-        hash.update(&serde_json::to_vec(&row.metadata).ok()?);
-        if sorted.insert(row.entity_id, hash.finalize()).is_some() {
+        bytes.clear();
+        serde_json::to_writer(&mut bytes, &metadata).ok()?;
+        hash.update(&bytes);
+        if sorted.insert(entity.id.raw(), hash.finalize()).is_some() {
             return None;
         }
     }
@@ -452,14 +469,7 @@ impl LiveClusterCoordinator {
         let path = db.options().data_path.as_deref()?;
         let store = db.store();
         let _local = LocalExecGuard::enter();
-        store.get_collection(&req.collection)?;
-        let scan = || {
-            let rows = self.snapshot_rows(&store, &wire, req.term).ok()?;
-            Some((
-                rows.len() as u64,
-                digests(runtime, &rows, &BTreeSet::new())?.0,
-            ))
-        };
+        let scan = || self.mirror_digest(runtime, &store, &wire, req.term);
         let (rows, base) = scan()?;
         if req.base_digest.is_empty() {
             return Some(ClusterRangeWalReply {
