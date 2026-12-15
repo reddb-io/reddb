@@ -444,6 +444,7 @@ impl LiveClusterCoordinator {
                 .then_some(wire)
         };
         let wire = current(&self.catalog.read())?;
+        let start = Instant::now();
         let lock = self.range_write_lock(&req.collection, req.range_id);
         let _guard = lock.lock();
         // A probe cannot create a mirror before replay has armed its fence.
@@ -470,8 +471,14 @@ impl LiveClusterCoordinator {
         let store = db.store();
         let _local = LocalExecGuard::enter();
         let scan = || self.mirror_digest(runtime, &store, &wire, req.term);
+        let locked = Instant::now();
         let (rows, base) = scan()?;
+        let scanned = Instant::now();
+        let lock_ms = locked.duration_since(start).as_millis() as u64;
+        let scan_ms = scanned.duration_since(locked).as_millis() as u64;
         if req.base_digest.is_empty() {
+            tracing::info!(target: "reddb::cluster", range_id=req.range_id, lock_ms, scan_ms,
+                "mirror WAL base probed");
             return Some(ClusterRangeWalReply {
                 rows,
                 digest: base,
@@ -524,10 +531,12 @@ impl LiveClusterCoordinator {
             .begin(Some(path), &req.collection, req.range_id, wire.slot_end)
             .ok()?;
         drop(catalog);
+        let applying = Instant::now();
         let applier = LogicalChangeApplier::new(req.base_lsn);
         applier
             .apply_fenced_batch(&db, &records, ApplyMode::Replica, Some(&authority))
             .ok()?;
+        let applied = Instant::now();
         let (final_rows, final_digest) = if records.is_empty() {
             (rows, base)
         } else {
@@ -537,6 +546,7 @@ impl LiveClusterCoordinator {
             tracing::warn!(target: "reddb::cluster", range_id = req.range_id, "mirror WAL verification failed, full snapshot required");
             return None;
         }
+        let verified = Instant::now();
         store.sync_control_metadata().ok()?;
         let catalog = self.catalog.read();
         current(&catalog)?;
@@ -558,6 +568,11 @@ impl LiveClusterCoordinator {
             req.ownership_epoch,
         );
         mirror.applied_cv.notify_all();
+        tracing::info!(target: "reddb::cluster", range_id=req.range_id, lock_ms, scan_ms,
+            prepare_ms=applying.duration_since(scanned).as_millis() as u64,
+            apply_ms=applied.duration_since(applying).as_millis() as u64,
+            verify_ms=verified.duration_since(applied).as_millis() as u64,
+            sync_ms=verified.elapsed().as_millis() as u64, "mirror WAL recovery completed");
         Some(ClusterRangeWalReply {
             rows: final_rows,
             digest: final_digest,

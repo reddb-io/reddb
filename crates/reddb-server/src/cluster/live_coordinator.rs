@@ -2726,7 +2726,8 @@ impl LiveClusterCoordinator {
         // `(snapshot_lsn, entities)` view so subsequent live writes strictly
         // follow `snapshot_lsn + 1` with zero gaps and zero stalls on peers!
         let range_lock = self.range_write_lock(collection, range_id);
-        let (snapshot_lsn, snapshot_records): (u64, Vec<ChangeRecord>) = {
+        let capture = || {
+            let waiting = Instant::now();
             let _lock = range_lock.lock();
             if self
                 .catalog
@@ -2750,8 +2751,18 @@ impl LiveClusterCoordinator {
                 )));
             }
             let snap_lsn = self.local_range_applied_lsn(collection, range_id);
+            let lock_ms = waiting.elapsed().as_millis() as u64;
             let records = self.snapshot_rows(&runtime.db().store(), &wire_cur, term)?;
-            (snap_lsn, records)
+            Ok((snap_lsn, records, lock_ms))
+        };
+        // The receiver needs these same RPC workers for live acknowledgements.
+        // Hand off the runtime worker before a cold scan or a blocking range lock.
+        let (snapshot_lsn, snapshot_records, lock_ms) = if tokio::runtime::Handle::try_current()
+            .is_ok_and(|rt| rt.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+        {
+            tokio::task::block_in_place(capture)?
+        } else {
+            capture()?
         };
 
         let total_sent = snapshot_records.len() as u64;
@@ -2767,7 +2778,7 @@ impl LiveClusterCoordinator {
                 .await
             {
                 tracing::info!(target: "reddb::cluster", %collection, range_id, target_node_id,
-                    snapshot_lsn, sent, total_sent, capture_ms, wal_ms = started.elapsed().as_millis() as u64 - capture_ms,
+                    snapshot_lsn, sent, total_sent, lock_ms, capture_ms, wal_ms = started.elapsed().as_millis() as u64 - capture_ms,
                     "mirror resumed from logical WAL");
                 return Ok((sent, snapshot_lsn));
             }
