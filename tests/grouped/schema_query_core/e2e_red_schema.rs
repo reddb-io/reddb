@@ -234,8 +234,9 @@ const SCRUB_COLUMNS: [&str; 15] = [
     "duration_ms",
 ];
 
-fn persistent_runtime_at(path: &Path) -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("persistent runtime")
+fn embedded_runtime_at(path: &Path) -> RedDBRuntime {
+    RedDBRuntime::with_options(RedDBOptions::persistent(path).with_bounded_disk_residency(false))
+        .expect("embedded runtime")
 }
 
 fn file_snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
@@ -1767,7 +1768,7 @@ fn scrub_healthy_store_returns_summary_and_does_not_mutate_files() {
     cleanup_scope();
     let dir = tempfile::tempdir().expect("tempdir");
     let db_path = dir.path().join("data.rdb");
-    let rt = persistent_runtime_at(&db_path);
+    let rt = embedded_runtime_at(&db_path);
 
     exec(&rt, "CREATE TABLE events (id INT, name TEXT)");
     exec(&rt, "INSERT INTO events (id, name) VALUES (1, 'created')");
@@ -1837,7 +1838,7 @@ fn scrub_reports_corrupt_manifest_finding_without_repairing_store() {
     let dir = tempfile::tempdir().expect("tempdir");
     let db_path = dir.path().join("data.rdb");
     {
-        let rt = persistent_runtime_at(&db_path);
+        let rt = embedded_runtime_at(&db_path);
         exec(&rt, "CREATE TABLE events (id INT, name TEXT)");
         exec(&rt, "INSERT INTO events (id, name) VALUES (1, 'created')");
         rt.checkpoint().expect("checkpoint before corruption");
@@ -1871,9 +1872,11 @@ fn scrub_reports_corrupt_manifest_finding_without_repairing_store() {
     // store (ADR 0038 §2 fail-closed reads). The common pager error cannot
     // distinguish formats, so it advises preserving the files and restoring a
     // verified backup. SQL is unreachable here; scrub uses the offline API.
-    let open_err = reddb::RedDBRuntime::with_options(reddb::RedDBOptions::persistent(&db_path))
-        .err()
-        .expect("a corrupt manifest must fail the open");
+    let open_err = RedDBRuntime::with_options(
+        RedDBOptions::persistent(&db_path).with_bounded_disk_residency(false),
+    )
+    .err()
+    .expect("a corrupt manifest must fail the open");
     let rendered = format!("{open_err:?}");
     assert!(
         rendered.contains("unrecoverable") && rendered.contains("verified backup"),
@@ -1902,7 +1905,7 @@ fn scrub_background_tick_is_bounded_and_visible_in_red_stats() {
     cleanup_scope();
     let dir = tempfile::tempdir().expect("tempdir");
     let db_path = dir.path().join("data.rdb");
-    let rt = persistent_runtime_at(&db_path);
+    let rt = embedded_runtime_at(&db_path);
 
     exec(&rt, "CREATE TABLE events (id INT, name TEXT)");
     for id in 0..8 {

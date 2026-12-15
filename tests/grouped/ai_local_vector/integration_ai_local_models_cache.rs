@@ -88,6 +88,10 @@ fn register(addr: &str) {
     assert_eq!(status, 201, "register failed: {body}");
 }
 
+fn cache_path(db: &support::TempDbFile) -> std::path::PathBuf {
+    db.path().parent().expect("data directory").join("cache")
+}
+
 fn configure_cache_dir(addr: &str, path: &Path) {
     let body = serde_json::json!({"value": path.to_str().expect("UTF-8 fixture path")}).to_string();
     let (status, response) = send(addr, "PUT", "/config/ai.local.cache_dir", &body);
@@ -96,8 +100,8 @@ fn configure_cache_dir(addr: &str, path: &Path) {
 
 #[test]
 fn pull_installs_artifact_from_fixture_and_writes_manifest() {
-    let (_db, addr) = spawn_persistent_http_server("ai-cache-pull");
-    let cache_dir = unique_temp_dir("pull_cache");
+    let (db, addr) = spawn_persistent_http_server("ai-cache-pull");
+    let cache_dir = cache_path(&db);
     configure_cache_dir(&addr, &cache_dir);
     register(&addr);
 
@@ -144,8 +148,8 @@ fn pull_installs_artifact_from_fixture_and_writes_manifest() {
 
 #[test]
 fn pull_without_fixture_returns_actionable_error() {
-    let (_db, addr) = spawn_persistent_http_server("ai-cache-no-fixture");
-    let cache_dir = unique_temp_dir("no_fixture_cache");
+    let (db, addr) = spawn_persistent_http_server("ai-cache-no-fixture");
+    let cache_dir = cache_path(&db);
     configure_cache_dir(&addr, &cache_dir);
     register(&addr);
 
@@ -160,8 +164,8 @@ fn pull_without_fixture_returns_actionable_error() {
 
 #[test]
 fn pull_with_missing_fixture_dir_returns_400() {
-    let (_db, addr) = spawn_persistent_http_server("ai-cache-missing-fixture");
-    let cache_dir = unique_temp_dir("missing_fixture_cache");
+    let (db, addr) = spawn_persistent_http_server("ai-cache-missing-fixture");
+    let cache_dir = cache_path(&db);
     configure_cache_dir(&addr, &cache_dir);
     register(&addr);
 
@@ -185,8 +189,8 @@ fn pull_with_missing_fixture_dir_returns_400() {
 
 #[test]
 fn pull_against_unregistered_model_returns_404() {
-    let (_db, addr) = spawn_persistent_http_server("ai-cache-unregistered");
-    let cache_dir = unique_temp_dir("unreg_cache");
+    let (db, addr) = spawn_persistent_http_server("ai-cache-unregistered");
+    let cache_dir = cache_path(&db);
     configure_cache_dir(&addr, &cache_dir);
     let fixture = make_fixture("unreg");
     let body_json =
@@ -198,8 +202,8 @@ fn pull_against_unregistered_model_returns_404() {
 
 #[test]
 fn cache_drop_removes_artifacts_but_keeps_registration() {
-    let (_db, addr) = spawn_persistent_http_server("ai-cache-drop");
-    let cache_dir = unique_temp_dir("drop_cache");
+    let (db, addr) = spawn_persistent_http_server("ai-cache-drop");
+    let cache_dir = cache_path(&db);
     configure_cache_dir(&addr, &cache_dir);
     register(&addr);
 
@@ -239,8 +243,8 @@ fn cache_drop_removes_artifacts_but_keeps_registration() {
 
 #[test]
 fn corrupt_manifest_makes_cache_unhealthy() {
-    let (_db, addr) = spawn_persistent_http_server("ai-cache-corrupt");
-    let cache_dir = unique_temp_dir("corrupt_cache");
+    let (db, addr) = spawn_persistent_http_server("ai-cache-corrupt");
+    let cache_dir = cache_path(&db);
     configure_cache_dir(&addr, &cache_dir);
     register(&addr);
 
@@ -263,8 +267,8 @@ fn corrupt_manifest_makes_cache_unhealthy() {
 
 #[test]
 fn missing_artifact_file_makes_cache_unhealthy() {
-    let (_db, addr) = spawn_persistent_http_server("ai-cache-missing-artifact");
-    let cache_dir = unique_temp_dir("missing_file_cache");
+    let (db, addr) = spawn_persistent_http_server("ai-cache-missing-artifact");
+    let cache_dir = cache_path(&db);
     configure_cache_dir(&addr, &cache_dir);
     register(&addr);
 
@@ -284,8 +288,8 @@ fn missing_artifact_file_makes_cache_unhealthy() {
 
 #[test]
 fn pull_is_idempotent_and_overwrites_existing_install() {
-    let (_db, addr) = spawn_persistent_http_server("ai-cache-idempotent");
-    let cache_dir = unique_temp_dir("idempotent_cache");
+    let (db, addr) = spawn_persistent_http_server("ai-cache-idempotent");
+    let cache_dir = cache_path(&db);
     configure_cache_dir(&addr, &cache_dir);
     register(&addr);
 
@@ -320,8 +324,8 @@ fn pull_is_idempotent_and_overwrites_existing_install() {
 
 #[test]
 fn fixture_dir_via_config_works_when_request_omits_it() {
-    let (_db, addr) = spawn_persistent_http_server("ai-cache-config-fixture");
-    let cache_dir = unique_temp_dir("config_fixture_cache");
+    let (db, addr) = spawn_persistent_http_server("ai-cache-config-fixture");
+    let cache_dir = cache_path(&db);
     configure_cache_dir(&addr, &cache_dir);
     register(&addr);
 

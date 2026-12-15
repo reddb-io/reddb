@@ -1404,8 +1404,10 @@ mod crash_tests {
     fn committed_insert_before_cache_invalidation_does_not_recover_stale_result() {
         if let Some(path) = std::env::var_os(CHILD_PATH) {
             std::env::set_var("REDDB_EMBEDDED_RDB_CRASH_AT", "disarmed");
-            let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(path))
-                .expect("open child database");
+            let runtime = RedDBRuntime::with_options(
+                RedDBOptions::persistent(path).with_bounded_disk_residency(false),
+            )
+            .expect("open child database");
             let operation = std::env::var(CHILD_OPERATION).expect("child operation");
             if operation.starts_with("format_crash:") || operation.starts_with("format_seal:") {
                 let store = runtime.db().store();
@@ -1561,8 +1563,10 @@ mod crash_tests {
                 "{operation} child did not reach crash hook: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
-            let runtime =
-                RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("reopen");
+            let runtime = RedDBRuntime::with_options(
+                RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
+            )
+            .expect("reopen");
             let before = runtime.result_cache_metrics();
             let cached = runtime
                 .execute_query("SELECT id FROM cache_gap ORDER BY id")
@@ -1652,8 +1656,10 @@ mod crash_tests {
         let directory = tempfile::tempdir().expect("temporary directory");
         let path = directory.path().join("warm-fenced.rdb");
         {
-            let runtime =
-                RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("runtime");
+            let runtime = RedDBRuntime::with_options(
+                RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
+            )
+            .expect("runtime");
             for sql in [
                 "CREATE TABLE warm_fence (id INT)",
                 "INSERT INTO warm_fence (id) VALUES (1)",
@@ -1665,7 +1671,10 @@ mod crash_tests {
             runtime.inner.result_blob_entries.write().5 = Some(std::time::Instant::now());
             runtime.promote_volatile_result_cache_entry();
         }
-        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("reopen");
+        let runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
+        )
+        .expect("reopen");
         assert!(
             runtime.db().store().result_cache_format_fenced(),
             "durable fence must load before the first query"
@@ -1714,8 +1723,10 @@ mod crash_tests {
                 .env(CHILD_OPERATION, operation)
                 .status().expect("run child");
             assert_eq!(status.code(), Some(expected_status), "crash at {operation}");
-            let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path))
-                .expect("recover database");
+            let runtime = RedDBRuntime::with_options(
+                RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
+            )
+            .expect("recover database");
             assert_eq!(
                 runtime
                     .db()
