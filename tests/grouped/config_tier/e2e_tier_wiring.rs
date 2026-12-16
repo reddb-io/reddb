@@ -19,40 +19,13 @@
 #[path = "../../support/mod.rs"]
 mod support;
 
+use crate::config_tier_shared::ran_in_clean_process;
 use reddb::{
     fold_dwb_into_wal_enabled, meta_json_sidecar_enabled, seqn_journal_enabled,
     seqn_journal_retention, shm_provisioning_enabled, tier_wiring, LayoutOverrides, LogDestination,
     RedDBOptions, RedDBRuntime, StorageLayout, DEFAULT_METADATA_JOURNAL_RETENTION,
     OPT_IN_METADATA_JOURNAL_RETENTION,
 };
-
-// Every runtime open can change process-global layout defaults, even in
-// unrelated tests in the same integration binary.
-fn ran_in_clean_process() -> bool {
-    const CHILD: &str = "REDDB_TIER_TEST_CHILD";
-    let thread = std::thread::current();
-    let name = thread.name().expect("named test thread");
-    if std::env::var(CHILD).as_deref() == Ok(name) {
-        return false;
-    }
-    let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
-        .args(["--exact", name])
-        .env(CHILD, name)
-        .env_remove("REDDB_META_JSON_SIDECAR")
-        .env_remove("REDDB_SEQN_JOURNAL")
-        .env_remove("REDDB_SEQN_JOURNAL_RETENTION")
-        .env_remove("REDDB_SHM_PROVISION")
-        .env_remove("REDDB_FOLD_DWB_INTO_WAL")
-        .output()
-        .expect("run isolated tier test");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success() && stdout.contains("1 passed"),
-        "{name}: {stdout}{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    true
-}
 
 fn open_at_layout(prefix: &str, layout: StorageLayout) -> (RedDBRuntime, support::TempDbFile) {
     let guard = support::temp_db_file(prefix);

@@ -230,12 +230,12 @@ fn handle_stream(
 }
 
 #[derive(Debug)]
-pub(super) struct HttpRequest {
+pub(crate) struct HttpRequest {
     path: String,
-    body: Vec<u8>,
+    pub(crate) body: Vec<u8>,
 }
 
-pub(super) fn read_request(stream: &mut TcpStream) -> Option<HttpRequest> {
+pub(crate) fn read_request(stream: &mut TcpStream) -> Option<HttpRequest> {
     // Accepted sockets can inherit the nonblocking listener's mode on Windows.
     // Wait for both the headers and the body, even if they arrive separately.
     stream.set_nonblocking(false).ok()?;
@@ -276,33 +276,6 @@ pub(super) fn read_request(stream: &mut TcpStream) -> Option<HttpRequest> {
         path,
         body: buffer[body_start..body_start + content_len].to_vec(),
     })
-}
-
-#[test]
-fn nonblocking_accept_waits_for_the_complete_body_and_rejects_truncation() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    for complete in [true, false] {
-        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (mut server, _) = listener.accept().unwrap();
-        server.set_nonblocking(true).unwrap();
-        client
-            .write_all(b"POST /embeddings HTTP/1.1\r\nContent-Length: 2\r\n\r\n{")
-            .unwrap();
-
-        let reader = thread::spawn(move || read_request(&mut server));
-        if complete {
-            // Force a fragmented request without assuming TCP packet boundaries.
-            thread::sleep(Duration::from_millis(20));
-            client.write_all(b"}").unwrap();
-        }
-        client.shutdown(std::net::Shutdown::Write).unwrap();
-        let request = reader.join().unwrap();
-        if complete {
-            assert_eq!(request.unwrap().body, b"{}");
-        } else {
-            assert!(request.is_none());
-        }
-    }
 }
 
 fn find_header_end(buffer: &[u8]) -> Option<usize> {

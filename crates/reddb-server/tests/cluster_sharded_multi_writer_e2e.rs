@@ -105,6 +105,16 @@ async fn boot_three_node_cluster(
     commit_policy: CommitPolicy,
     ranges_per_collection: usize,
 ) -> Vec<LiveClusterNode> {
+    boot_three_node_cluster_with_lease(dir, commit_policy, ranges_per_collection, 2500, 2200).await
+}
+
+async fn boot_three_node_cluster_with_lease(
+    dir: &Path,
+    commit_policy: CommitPolicy,
+    ranges_per_collection: usize,
+    lease_window_ms: u64,
+    lease_safety_margin_ms: u64,
+) -> Vec<LiveClusterNode> {
     let mut listeners = Vec::new();
     let mut peers = Vec::new();
     for idx in 1..=3 {
@@ -143,11 +153,11 @@ async fn boot_three_node_cluster(
         )
         .with_mode(SupervisorMode::ShardedCluster)
         .with_timings(
-            40,   // heartbeat_interval_ms
-            360,  // election_timeout_base_ms
-            80,   // election_timeout_jitter_ms
-            2500, // lease_window_ms
-            2200, // lease_safety_margin_ms (direct leader lease TTL in supervisor.rs)
+            40,  // heartbeat_interval_ms
+            360, // election_timeout_base_ms
+            80,  // election_timeout_jitter_ms
+            lease_window_ms,
+            lease_safety_margin_ms,
         );
         let supervisor = SupervisorNode::new_data(runtime.clone(), sup_cfg);
 
@@ -3677,7 +3687,17 @@ async fn cold_tier_erasure_2_plus_1_survival_bitrot_and_archive_recovery() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn range_level_physical_backup_and_isolated_corrupt_range_repair() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 6).await;
+    // Range repair needs a stable owner throughout the 160 durable writes.
+    // Keep the short failover fixture for the tests that measure elections.
+    let profile = FailoverProfile::AGGRESSIVE;
+    let nodes = boot_three_node_cluster_with_lease(
+        dir.path(),
+        CommitPolicy::Quorum,
+        6,
+        profile.lease_window_ms,
+        profile.lease_safety_margin_ms(),
+    )
+    .await;
 
     // 1. Create two independent collections: `metrics_a` (120 rows) and `metrics_b` (40 rows).
     let rt0 = nodes[0].runtime.clone();
@@ -3696,16 +3716,16 @@ async fn range_level_physical_backup_and_isolated_corrupt_range_repair() {
     .await
     .expect("join ddl");
 
-    let place_deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < place_deadline {
-        if nodes
-            .iter()
-            .all(|n| n.coordinator.catalog_snapshot().range_count() == 12)
-        {
-            break;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !nodes.iter().all(|node| {
+            node.coordinator.catalog_snapshot().range_count() == 12
+                && node.supervisor.has_valid_cluster_lease()
+        }) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    })
+    .await
+    .expect("all nodes must have both placements and a valid lease");
 
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {

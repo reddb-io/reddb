@@ -1,4 +1,4 @@
-use super::ai_provider::{MockAiErrorKind, MockAiProvider, MockAiProviderConfig};
+use super::support::mock_ai_provider::{MockAiErrorKind, MockAiProvider, MockAiProviderConfig};
 
 #[test]
 fn mock_ai_provider_serves_openai_compatible_embeddings_and_counts_inputs() {
@@ -54,6 +54,43 @@ fn mock_ai_provider_can_return_rate_limit_and_server_errors() {
         assert_eq!(response.status, status);
         assert!(response.body.contains("mock"));
         assert_eq!(provider.counters().total_requests, 1);
+    }
+}
+
+#[test]
+fn nonblocking_accept_waits_for_the_complete_body_and_rejects_truncation() {
+    use super::support::mock_ai_provider::read_request;
+    use std::io::Write;
+    use std::net::{TcpListener, TcpStream};
+    use std::thread;
+    use std::time::Duration;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    for complete in [true, false] {
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        server.set_nonblocking(true).unwrap();
+        client
+            .write_all(b"POST /embeddings HTTP/1.1\r\nContent-Length: 2\r\n\r\n{")
+            .unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = thread::spawn(move || tx.send(read_request(&mut server)).unwrap());
+        if complete {
+            assert!(matches!(
+                rx.recv_timeout(Duration::from_millis(20)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ));
+            client.write_all(b"}").unwrap();
+        }
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let request = rx.recv().unwrap();
+        reader.join().unwrap();
+        if complete {
+            assert_eq!(request.unwrap().body, b"{}");
+        } else {
+            assert!(request.is_none());
+        }
     }
 }
 

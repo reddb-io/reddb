@@ -573,7 +573,7 @@ fn test_queue_move_bypasses_push_dedup_but_preserves_producer_guard() {
 
     exec(
         &rt,
-        "CREATE QUEUE jobs WITH DLQ failed_jobs MAX_ATTEMPTS 1 DEDUP_WINDOW 1 s",
+        "CREATE QUEUE jobs WITH DLQ failed_jobs MAX_ATTEMPTS 1 DEDUP_WINDOW 300 s",
     );
     let pushed = exec(&rt, "QUEUE PUSH jobs 'first' DEDUP 'push-key'");
     let original_id = text(&pushed.result.records[0], "message_id");

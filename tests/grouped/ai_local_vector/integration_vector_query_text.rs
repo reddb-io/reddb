@@ -85,7 +85,8 @@ fn spawn_mock_embedding_server(embedding: &[f32]) -> (String, thread::JoinHandle
 
     let handle = thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("mock server should accept");
-        super::ai_provider::read_request(&mut stream).expect("complete embedding request");
+        super::support::mock_ai_provider::read_request(&mut stream)
+            .expect("complete embedding request");
         let response = format!(
             "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
             body.len(),
