@@ -152,6 +152,19 @@ pub(crate) fn table_row_index_fields(
     Vec::new()
 }
 
+// Preserve the caller's thread-local context when it has the usual Rust
+// worker stack or larger. Windows also allows 1 MiB host threads.
+#[cfg(windows)]
+fn recovery_needs_larger_stack() -> bool {
+    let (mut low, mut high) = (0, 0);
+    // SAFETY: both outputs point to distinct live usize values. Windows
+    // writes the calling thread's stack bounds synchronously.
+    unsafe {
+        windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits(&mut low, &mut high);
+    }
+    high.saturating_sub(low) < 2 * 1024 * 1024
+}
+
 impl RedDBRuntime {
     /// Open a process-local database without a data or WAL file.
     pub fn memory_only() -> RedDBResult<Self> {
@@ -266,10 +279,8 @@ impl RedDBRuntime {
         // Native Windows hosts may enter with a 1 MiB stack. Recovery
         // includes both page replay and runtime catalog reconstruction.
         #[cfg(windows)]
-        if options
-            .data_path
-            .as_ref()
-            .is_some_and(|path| path.is_file())
+        if options.data_path.as_ref().is_some_and(|path| path.is_file())
+            && recovery_needs_larger_stack()
         {
             return std::thread::Builder::new()
                 .name("reddb-recovery".into())
