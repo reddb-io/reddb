@@ -308,18 +308,16 @@ test("npm platform packages publish before cli/sdk and no package runs an instal
 
 test("each enabled native Node addon must load before publication and after npm installation", () => {
   const workflow = read(".github/workflows/release.yml");
-  const buildJob = workflow.slice(workflow.indexOf("\n  build:\n"), workflow.indexOf("\n  artifact-sizes:\n"));
-  const step = buildJob.slice(buildJob.indexOf("- name: Build + smoke-test Node addon"));
-  const stepBody = step.slice(0, step.indexOf("\n      - name: Strip"));
-
-  assert.match(stepBody, /if: "!matrix\.cross"/, "cross/musl legs must not build an addon they cannot load");
-  assert.doesNotMatch(stepBody, /continue-on-error/, "native addon failures must fail the build");
-  assert.match(stepBody, /set -euo pipefail/);
-  assert.match(stepBody, /cargo build --locked --release --target \$\{\{ matrix\.target \}\}/);
-  assert.match(stepBody, /Engine\.open\(\)/, "the addon must be loaded and opened before it ships");
-  assert.match(stepBody, /native-engine\.e2e\.test\.mjs/);
-  assert.match(buildJob, /reddb-node-\$\{\{ matrix\.asset_name \}\}\*/, "addon is uploaded with the leg's assets");
-  assert.match(buildJob, /timeout-minutes: 90/, "the second engine compile needs the longer timeout");
+  const addon = workflowJob(workflow, "build-addon");
+  const check = workflowJob(workflow, "verify-native-sdk");
+  assert.match(addon, /matrix: .*outputs\.matrix_native/, "only native targets build the addon");
+  assert.match(addon, /set -euo pipefail/);
+  assert.match(addon, /cargo build --locked --release --target \$\{\{ matrix\.target \}\}/);
+  assert.match(addon, /Engine\.open\(\)/, "the addon must be loaded and opened before it ships");
+  assert.match(addon, /reddb-node-\$\{\{ matrix\.asset_name \}\}\.node\*/);
+  assert.match(check, /needs: \[platforms, build, build-addon\]/);
+  assert.match(check, /REDDB_BINARY_PATH=.*native-engine\.e2e\.test\.mjs/);
+  assert.match(workflowJob(workflow, "publish-github"), /needs\['verify-native-sdk'\]\.result == 'success'/);
   assert.match(workflow, /-name 'reddb-node-\*'/, "the addon must be in SHA256SUMS so the platform package can verify it");
   const npmJob = workflow.slice(workflow.indexOf("\n  publish-npm-platforms:\n"), workflow.indexOf("\n  publish-npm:\n"));
   assert.match(npmJob, /gh release download[^\n]*\n[^\n]*--pattern 'reddb-node-\*\.node'/, "the npm builder must receive the released addon");

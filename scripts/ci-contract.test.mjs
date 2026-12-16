@@ -1,6 +1,5 @@
 // Keep the on-demand CI context names aligned with ADR 0059.
-// Quick checks run automatically; compilation and broader release-adjacent
-// validation remain explicitly requested.
+// Core CI runs nightly. The full cross-platform suite remains manual.
 
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -68,11 +67,12 @@ test("every required context is actually produced by ci.yml (manifest reflects r
   }
 });
 
-test("core CI is manual while quick checks stay automatic", () => {
+test("core CI runs nightly or on request, never on the PR or release path", () => {
   const ciTriggers = read(CI).match(/^on:\n([\s\S]*?)(?=^[^\s#])/m)?.[1];
   assert.ok(ciTriggers, `${CI} must define triggers`);
   assert.match(ciTriggers, /^  workflow_dispatch:/m);
-  assert.doesNotMatch(ciTriggers, /^  (merge_group|push|pull_request|schedule):/m);
+  assert.match(ciTriggers, /^  schedule:\n    - cron: '23 5 \* \* \*'$/m);
+  assert.doesNotMatch(ciTriggers, /^  (merge_group|push|pull_request|workflow_run):/m);
 
   const quick = read(".github/workflows/quick-checks.yml");
   for (const event of ["pull_request", "push", "merge_group"]) {
@@ -80,11 +80,11 @@ test("core CI is manual while quick checks stay automatic", () => {
   }
 });
 
-test("platform selection precedes the explicit manual gate", () => {
+test("platform selection precedes the suite", () => {
   const ci = read(CI);
   const jobs = jobBlocks(ci);
   const platforms = jobs.get("platforms");
-  assert.ok(platforms.includes("!inputs.server_libc && (inputs.component == 'none' || inputs.preview_platforms)"));
+  assert.ok(platforms.includes("inputs.preview_platforms || github.event_name == 'schedule' || (!inputs.server_libc && inputs.component == 'none')"));
   assert.match(platforms, /^    timeout-minutes: 3$/m);
   assert.match(platforms, /^    permissions: \{\}$/m);
   assert.doesNotMatch(platforms, /actions\/checkout/);
@@ -96,9 +96,9 @@ test("platform selection precedes the explicit manual gate", () => {
   assert.doesNotMatch(gate, /actions\/checkout|merge_group|pull_request/);
 });
 
-test("CI jobs require the manual gate or an explicit standalone selection", () => {
+test("CI jobs require the suite gate or an explicit standalone selection", () => {
   const jobs = jobBlocks(read(CI));
-  assert.match(jobs.get("server-libc"), /^    if: inputs\.server_libc$/m);
+  assert.match(jobs.get("server-libc"), /^    if: inputs\.server_libc && !inputs\.preview_platforms$/m);
   jobs.delete("server-libc");
   for (const component of ["browser", "drivers", "images"]) {
     const id = "standalone-" + component;
@@ -114,7 +114,7 @@ test("CI jobs require the manual gate or an explicit standalone selection", () =
   assert.ok(jobs.size > 0);
   for (const [jobId, block] of jobs) {
     assert.ok(block.includes("needs.gate.outputs.run_heavy == 'true'"),
-      `${jobId} is not guarded by the manual gate`);
+      `${jobId} is not guarded by the suite gate`);
   }
 });
 

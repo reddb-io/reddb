@@ -1,20 +1,21 @@
 # GitHub Actions and local checks
 
-Only `quick-checks.yml` runs automatically on PRs, merge groups and pushes to
+Only `quick-checks.yml` runs on PRs, merge groups and pushes to
 main or develop. It checks manifests, workflow policy, version consistency and
-small fixtures on one Ubuntu runner with a three-minute limit. No validation
-is scheduled.
+small fixtures on one Ubuntu runner with a three-minute limit. Core CI runs once per night on the default branch at 05:23 UTC
+(02:23 in São Paulo). It runs the standard unit and integration shards outside
+the publication workflow. A nightly failure does not hold up a release.
 
 | Purpose | Workflows |
 | --- | --- |
 | PR feedback and issue routing | `quick-checks.yml`, `red-issues-needs-triage.yml` |
-| Manual cross-platform CI and individual component checks | `ci.yml` |
+| Nightly core tests, manual full CI and individual component checks | `ci.yml` |
 | Versioning and publishing | `changesets.yml`, `release.yml` |
 | Deploy the verified release site | `docs.yml` |
 
 ## Manual checks
 
-Choose `CI` and leave `component` set to `none` for normal CI. Use
+Choose `CI` and leave `component` set to `none` to reproduce the nightly suite. Use
 `full_ci=true` for the full suite. For a single check, use one of the
 following commands with the other inputs at their defaults.
 
@@ -25,7 +26,17 @@ gh workflow run ci.yml -f component=images
 gh workflow run ci.yml -f nano_only=true
 ```
 
+The full suite includes extra feature, driver and platform checks. To run it
+independently of releases, use `gh workflow run ci.yml --ref main -f full_ci=true`.
+Previews, component runs and the nightly suite have separate cancellation groups.
+
 ## Release channels
+
+Stable builds compile native Node addons in parallel with server binaries.
+The SDK tests download the matching pair from the same run before publication.
+Pages deployment runs separately after dispatch. Follow the link in the release
+job summary for its final status. Previews and build-only runs cannot cancel a
+publication.
 
 Tag pushes still use the stable release path. Manual `stable` and `next`
 dispatches retain their version and registry controls. Only `stable` accepts
@@ -86,7 +97,10 @@ pnpm --filter @reddb-io/browser exec playwright install --with-deps chromium fir
 
 ## Standard public runners
 
-CI, stable/RC builds and publication use standard GitHub-hosted runners:
+After the public runner group admits `reddb-io/reddb/.github/workflows/ci.yml@refs/heads/main`,
+set the repository Actions variable `REDDB_USE_PUBLIC_RUNNERS=true` for the
+contract and docs matrix checks on main. Unset it to return to hosted execution.
+The other jobs, including all release builds and publication, use GitHub runners:
 `ubuntu-24.04`, `ubuntu-24.04-arm`, `windows-2025` and `macos-15`.
 The ARM64 release leg remains native. Platform switches below retain their
 existing defaults; this migration does not enable additional targets.

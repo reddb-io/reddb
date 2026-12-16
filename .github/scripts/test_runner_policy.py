@@ -30,6 +30,25 @@ class RunnerPolicy(unittest.TestCase):
             return subprocess.run([sys.executable, str(ROOT / '.github/scripts/quick-check.py')],
                                   cwd=root, text=True, capture_output=True)
 
+    def test_only_core_ci_can_run_nightly(self):
+        workflow = {'on': {'schedule': [{'cron': '23 5 * * *'}]},
+                    'jobs': {'build': {'runs-on': 'ubuntu-latest'}}}
+        self.assertEqual(self.check_workflow(workflow, 'ci.yml').returncode, 0)
+        self.assertNotEqual(self.check_workflow(workflow, 'release.yml').returncode, 0)
+        workflow['on']['schedule'][0]['cron'] = '* * * * *'
+        self.assertNotEqual(self.check_workflow(workflow, 'ci.yml').returncode, 0)
+
+    def test_parallel_native_builds_and_async_docs(self):
+        jobs = RELEASE['jobs']
+        self.assertEqual(jobs['build']['needs'], jobs['build-addon']['needs'])
+        self.assertEqual(jobs['build']['if'], jobs['build-addon']['if'])
+        self.assertEqual(jobs['build-addon']['strategy']['matrix'], jobs['verify-native-sdk']['strategy']['matrix'])
+        self.assertIn('verify-native-sdk', jobs['publish-github']['needs'])
+        docs = jobs['publish-docs']['steps'][0]['run']
+        self.assertIn('docs.yml/dispatches', docs)
+        self.assertIn('GITHUB_STEP_SUMMARY', docs)
+        self.assertNotIn('sleep', docs)
+
     def test_standard_native_arm_runner_is_accepted(self):
         workflow = {'on': {'workflow_dispatch': {}}, 'jobs': {'build': {'runs-on': 'ubuntu-24.04-arm'}}}
         self.assertEqual(self.check_workflow(workflow).returncode, 0)
