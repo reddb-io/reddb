@@ -6,10 +6,12 @@
 
 <script lang="ts">
   import type { TableCellValue, TableColumn, TableRow, TableCellContext } from "./core/table";
-  import type { Snippet } from "svelte";
+  import { setContext, type Snippet } from "svelte";
+  import { CONTROL_SIZE_CONTEXT } from "./core/control-size";
   import type { HTMLTableAttributes } from "svelte/elements";
   import { table as tableAppearance, type TableDividers } from "./table.variants";
 
+  setContext(CONTROL_SIZE_CONTEXT, "sm");
   const uid = $props.id();
 
   interface Props extends Omit<HTMLTableAttributes, "children" | "class"> {

@@ -1,7 +1,7 @@
 # Redis dashboard scrape contract
 
 This fixture collects **upstream Redis** using the same Redis 7.4 line as the
-[KV benchmark](../../.github/workflows/kv-bench.yml). RedDB serves native KV and
+[KV benchmark](../../bench/kv/gate.sh). RedDB serves native KV and
 Blob Cache over its own APIs. The Redis migration guide describes their
 [operation mapping](../../docs/legacy/guides/migrate-redis-to-blob-cache.md).
 The native RedDB [/metrics route](../../crates/reddb-server/src/server/routes/metrics.route.rs)

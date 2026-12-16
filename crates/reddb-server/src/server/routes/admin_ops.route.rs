@@ -581,6 +581,12 @@ const OPS_EC_FIELD_ROUTES: &[RouteEntry] = &[
     ),
 ];
 
+const CLUSTER_TOPOLOGY_ALIASES: &[RouteAlias] = &[RouteAlias::canonical(
+    RouteMethod::Get,
+    "/v1/cluster/topology",
+    "canonical v1 cluster path",
+)];
+
 pub(crate) fn register(registry: &mut RouteRegistry) {
     registry.routes(
         RouteGroupDefaults {

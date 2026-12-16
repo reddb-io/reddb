@@ -1,8 +1,8 @@
 # TLA+ specs for RedDB safety models
 
 Formal models of RedDB's replication and transaction safety contracts. Each
-module asserts a focused bounded safety envelope and is model-checked by TLC in
-CI (`.github/workflows/tla-check.yml`). The models are deliberately small so
+module asserts a focused bounded safety envelope and is model-checked by TLC
+with `make check-tla`. The models are deliberately small so
 they exhaust their state space in seconds-to-minutes, not hours.
 
 The randomized executable counterpart is the
@@ -69,14 +69,14 @@ bounded model:
   with a read/write overlap admitted by the optimistic protocol, documenting
   that the model is not equivalent to naive strict two-phase locking.
 
-The CI config keeps all transactions on the SSI path (`EnabledLevels = {"SSI"}`)
+The model config keeps all transactions on the SSI path (`EnabledLevels = {"SSI"}`)
 because SSI includes the Snapshot Isolation visibility and FCW checks while
 making the serial-oracle property non-vacuous in a small three-transaction,
 two-row model. For local reachability checks, temporarily add
 `NoFCWConflictReached`, `NoDangerousStructureReached`, or
 `NoOptimisticAdmitsMoreThan2PL` as an invariant; TLC must reject the model with
 a counterexample reaching the corresponding witness state. These negated
-witness invariants are not in CI because their success condition is failure.
+witness invariants are excluded from the local target because their success condition is failure.
 
 ## Ownership transition model
 
@@ -88,7 +88,7 @@ caught-up new owner. Crash failover requires the old owner to be down. Forced
 transition skips old-owner cooperation, but still bumps the epoch and requires
 the new owner to cover every acknowledged entry at or below the range commit
 watermark. The model intentionally records transition kinds for inspection only;
-the CI invariants are the safety contract: `SingleOwnerPerEpoch` and
+the checked invariants are the safety contract: `SingleOwnerPerEpoch` and
 `NoAcknowledgedWriteLoss`.
 
 The bounded spec is ahead of the live per-range implementation in three tracked
@@ -99,17 +99,16 @@ issue was opened for this model because those slices already capture the gap.
 
 ## Running locally
 
-Needs a JDK (17+) and `tla2tools.jar` (pinned to `v1.8.0` in CI):
+Needs a JDK (17+) and `tla2tools.jar` (pinned to `v1.8.0` by `make check-tla`):
 
 ```sh
-curl -fsSL -o tla2tools.jar \
+# Run from the repository root.
+mkdir -p tools
+curl -fsSL -o tools/tla2tools.jar \
   https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
-
-# Check one module (repeat for Durability, SafeReconfig, CommitProtocol):
-java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC \
-  -deadlock -config ElectionSafety.cfg ElectionSafety.tla
+make check-tla
 ```
 
 `-deadlock` disables deadlock checking on purpose: these are bounded models, so
 terminal states (no further enabled action) are expected and are not errors.
-TLC exits non-zero on a violated invariant, which fails the CI job.
+TLC exits non-zero on a violated invariant, which fails the Make target.

@@ -4,7 +4,7 @@
   import type { HTMLAttributes } from "svelte/elements";
   import { Badge, Icon, Indicator, StatusIndicator } from "@reddb-io/design-system/base";
   import NavItem from "../primitives/NavItem.svelte";
-  import { navigationBadge, navigationItems, navigationMarkerLabel, type ApplicationNavigationItem } from "./navigation.behavior";
+  import { navigationBadge, navigationSections, navigationItems, navigationMarkerLabel, type ApplicationNavigationItem } from "./navigation.behavior";
   import { sidebarNavigation } from "./sidebar-navigation.variants";
 
   interface Props extends SidebarNavigationContract, Omit<HTMLAttributes<HTMLElement>, "class"> {
@@ -30,8 +30,10 @@
       {@render toolbar()}
     </div>
   {/if}
-  <ul class={styles.list()}>
-    {#each resolvedItems as item (item.id)}
+  {#each navigationSections(resolvedItems) as section}
+  {#if section.title}<div class={styles.heading()}>{section.title}</div>{/if}
+  <ul aria-label={section.title} class={sidebarNavigation({ grouped: !!section.title }).list()}>
+    {#each section.items as item (item.id)}
       <li>
         {#snippet glyph()}
           {#if item.icon}
@@ -71,4 +73,5 @@
       </li>
     {/each}
   </ul>
+  {/each}
 </nav>

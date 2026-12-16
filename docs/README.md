@@ -6,13 +6,21 @@ The [site assets](site/vendor/design-system/) and [native UI components](../pack
 
 The desktop reader uses the App Kit's labelled `SidebarRail` and resizable `SidebarPanel`. Both start at Comfortable. Use Quick preferences to compare Compact and Comfortable. The Kit controls item sizes, padding and the floating disclosure. The page reserves the panel's actual width and keeps static navigation as a fallback. On small screens, open Contents from `BottomNavigation`.
 
-The reader and playground share the [Host Explorer preferences composition](https://github.com/reddb-io/design-system/blob/v2026.12.38/apps/showcase/src/routes/examples/host-explorer/QuickPreferences.svelte) with a `Popover` and two `ToggleGroup` controls. The documentation remembers explicit theme and density choices in local storage across pages. System follows the browser's color scheme. The standalone playground keeps its own page-local settings.
+The reader and playground share the [Host Explorer preferences composition](https://github.com/reddb-io/design-system/blob/v2026.12.44/apps/showcase/src/routes/examples/host-explorer/QuickPreferences.svelte) with a `Popover` and two `ToggleGroup` controls. The documentation remembers explicit theme and density choices in local storage across pages. System follows the browser's color scheme. The standalone playground keeps its own page-local settings.
 
 Use `{{page:getting-started}}` in a page template to link to the canonical route for that source page. Append a heading fragment after the placeholder for a section link. The navbar uses comfortable density on both the landing and reader pages.
 
 Use `{{browserVersion}}` for the bundled WebAssembly engine and `{{serverVersion}}` for images and tagged links. Both use the version of the Browser package in the build. A manual documentation rebuild sets `REDDB_SERVER_VERSION` to the latest published server version when `main` is ahead.
 
 Mark SQL blocks with `<pre><code class="language-sql">` in HTML or a fenced `sql` block in Markdown. The site builder highlights them with the playground’s SQL grammar.
+
+## Emphasis and notes
+
+The reader renders each text column with `Prose` at build time. Use ordinary bold for key terms, `<strong data-emphasis="underline">` for an instruction and `<strong data-emphasis="danger">` for a destructive consequence. In type guides, wrap expected values in `<mark>` inside the practice hint. These map to the three `Highlight` variants.
+
+Use `<blockquote cite="..." data-source="...">` for a sourced quotation. For a standalone note, use `<aside data-note="warning" title="..."><p>...</p></aside>` or a Markdown quote starting with `[!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]` or `[!CAUTION]`. These render as `Callout`. Keep warnings visible. Only optional material such as the REST request snippet should collapse. Use `Alert` for feedback after a user action.
+
+For a runnable type example, put a fenced block with the info string `sql run Read a departure in UTC` under the type's level-two heading. Put one read-only scalar query in the block and wrap the expected result in `<mark>` in the preceding paragraph. The reader test runs each query, checks the result against that text and watches for unexpected sample downloads. Use ordinary SQL fences and explicit setup instructions for examples that write data or require a server.
 
 ## Flight directory
 

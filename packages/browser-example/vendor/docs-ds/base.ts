@@ -4,6 +4,7 @@ export { default as Badge } from "./kits/base/dist/src/Badge.svelte";
 export { default as Button } from "./kits/base/dist/src/Button.svelte";
 export { default as Checkbox } from "./kits/base/dist/src/Checkbox.svelte";
 export { default as ContentState } from "./kits/base/dist/src/ContentState.svelte";
+export { default as ControlGroup } from "./kits/base/dist/src/ControlGroup.svelte";
 export { default as DescriptionList } from "./kits/base/dist/src/DescriptionList.svelte";
 export { default as Divider } from "./kits/base/dist/src/Divider.svelte";
 export { default as DropdownMenu } from "./kits/base/dist/src/DropdownMenu.svelte";

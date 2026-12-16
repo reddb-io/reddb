@@ -8,110 +8,66 @@ value is written.
 
 | Type       | At rest                                   | Insert with        | Read back                          |
 | ---------- | ----------------------------------------- | ------------------ | ---------------------------------- |
-| `Secret`   | AES-256-GCM ciphertext                    | `SECRET('value')`  | decrypt/secret policy (admin) |
+| `Secret`   | AES-256-GCM ciphertext                    | `SECRET('value')`  | masked in ordinary results |
 | `Password` | argon2id hash                             | `PASSWORD('plain')`| never — verify instead             |
+
+> [!WARNING]
+> Use only the fictional inputs below. Real credentials can end up in command history or logs.
 
 ## Secret
 
-`Secret` stores an AES-256-GCM ciphertext keyed by the vault's master AES key.
-Use it for API keys, tokens, and other credentials your service must be able
-to read back in full.
+Run each statement separately on a test server. A flight status integration needs its provider token again when it refreshes the board. The server encrypts the value with AES-256-GCM using the vault key. A normal query should show the provider name and a masked token, <mark>***</mark>.
 
 ```sql
-CREATE TABLE integrations (
-  id      Uuid NOT NULL,
-  name    Text NOT NULL,
-  api_key Secret
-)
+CREATE TABLE demo_providers (name TEXT, token SECRET);
+INSERT INTO demo_providers (name, token)
+VALUES ('departures', SECRET('demo-token'));
+SELECT name, token FROM demo_providers;
 ```
 
-Insert plaintext with the `SECRET(...)` constructor. The value is encrypted at
-write time; the plaintext never touches storage.
-
-```sql
-INSERT INTO integrations VALUES ('...', 'stripe', SECRET('sk_live_...'))
-```
-
-Reads require a decrypt/secret policy — for now, admin. When the vault is
-sealed, reads return `***` instead of the ciphertext or plaintext; the
-plaintext is only returned to an authorised reader while the vault is
-unsealed.
-
-```rust
-Value::Secret(vec![/* AES-256-GCM ciphertext bytes */])
-```
+> [!IMPORTANT]
+> The server needs an initialized vault key for this insert. A server without that key rejects the write. Display masking by itself provides no encryption.
 
 ## Password
 
-`Password` stores an argon2id hash. It is a write-and-verify type: the
-plaintext is hashed on insert and is **never** round-tripped back to a client.
-Use it for user login credentials.
+Try this in a scratch database in the browser or on a test server. A kiosk operator signs in with a passphrase. RedDB hashes it with Argon2id before storage. Verify a candidate with `VERIFY_PASSWORD`. The first attempt returns <mark>true</mark> and the second returns <mark>false</mark>. Selecting the password column displays a mask.
 
 ```sql
-CREATE TABLE users (
-  id       Uuid PRIMARY KEY,
-  email    Text,
-  password Password
-)
-```
-
-Insert with the `PASSWORD(...)` constructor, which hashes the plaintext with
-argon2id before storage.
-
-```sql
-INSERT INTO users VALUES ('...', 'alice@example.com', PASSWORD('hunter2'))
-```
-
-```rust
-Value::Password("$argon2id$v=19$...".to_string())
+CREATE TABLE demo_operators (name TEXT, pw PASSWORD);
+INSERT INTO demo_operators (name, pw)
+VALUES ('desk', PASSWORD('example-only'));
 ```
 
 ### VERIFY_PASSWORD
 
-Because the hash cannot be reversed, you compare a candidate against a stored
-`Password` column with the `VERIFY_PASSWORD` function rather than an equality
-check. It takes the `Password` column and a candidate `Text` value and returns
-a boolean.
+Run both checks against the same row. A candidate is the second argument, and the first argument must be the password column.
 
 ```sql
-VERIFY_PASSWORD(password_column, 'candidate')
+SELECT VERIFY_PASSWORD(pw, 'example-only') AS matches
+FROM demo_operators WHERE name = 'desk';
+SELECT VERIFY_PASSWORD(pw, 'other-example') AS matches
+FROM demo_operators WHERE name = 'desk';
 ```
-
-Authenticate a user by filtering on the verification result:
-
-```sql
-SELECT id, email FROM users WHERE VERIFY_PASSWORD(password, 'hunter2')
-```
-
-Selecting the `password` column directly does not expose the hash as plaintext
-— it is redacted to `***`.
 
 ## Worked Example
 
-A `users` table combining both types — an argon2id-hashed login password and
-an encrypted API key:
+Give the operator a provider assignment. Check the login and return only the provider name for a matching operator.
 
 ```sql
-CREATE COLLECTION users (
-  id       Uuid PRIMARY KEY,
-  email    Text,
-  password Password,
-  api_key  Secret
-)
+CREATE TABLE demo_assignments (
+  operator_name TEXT, provider TEXT, pw PASSWORD
+);
+INSERT INTO demo_assignments (operator_name, provider, pw)
+VALUES ('desk', 'departures', PASSWORD('example-only'));
+SELECT provider FROM demo_assignments
+WHERE operator_name = 'desk'
+  AND VERIFY_PASSWORD(pw, 'example-only') = true;
 ```
 
-```sql
-INSERT INTO users VALUES ('...', 'alice@example.com', PASSWORD('hunter2'), SECRET('sk_live_...'))
-```
-
-```sql
-SELECT id, email FROM users WHERE VERIFY_PASSWORD(password, 'hunter2')
-```
+Change the candidate to `other-example` and the query returns no rows.
 
 ## See Also
 
 - [Type System Overview](/types/overview.md)
 - [Primitive Types](/types/primitives.md)
 - [Validation & Coercion](/types/validation.md)
-</content>
-</invoke>

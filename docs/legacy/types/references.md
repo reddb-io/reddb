@@ -2,81 +2,79 @@
 
 Reference types create cross-entity links between different data models. They enable unified queries across tables, graphs, vectors, and documents.
 
+> [!NOTE]
+> A cast builds a reference. It does not create the target or verify that it exists.
+
 ## NodeRef
 
-Reference to a graph node by entity ID.
+Several itineraries can share the airport node <mark>42</mark>. A change to the airport name then needs one edit. Use a snapshot if a ticket must retain the original name.
 
-Many flights can share one **airport node**. Look it up for the current airport name.
-
-```rust
-Value::NodeRef(42)  // References node with entity_id=42
+```sql run Point to a departure airport
+SELECT CAST(42 AS NODEREF) AS departure_airport
 ```
 
 ## EdgeRef
 
-Reference to a graph edge by entity ID.
+Two flights share both endpoints. Attach a quote to edge <mark>101</mark> and a second quote to edge `102` to distinguish departures on the same route.
 
-Point a **fare quote** at the leg it prices. Endpoints alone can be ambiguous when several flights connect the same two airports.
-
-```rust
-Value::EdgeRef(101)  // References edge with entity_id=101
+```sql run Identify a particular flight
+SELECT CAST(101 AS EDGEREF) AS morning_leg,
+       CAST(102 AS EDGEREF) AS evening_leg
 ```
 
 ## VectorRef
 
-Reference to a vector embedding by entity ID.
+Several translations refer to the same guide embedding. The reference <mark>vector:guides:200</mark> identifies both its collection and its ID, so each translation can reuse the coordinates.
 
-Keep a **guide embedding** in its vector collection while editorial records point to it. This avoids copying the embedding into each translation.
-
-```rust
-Value::VectorRef(200)  // References vector with entity_id=200
+```sql run Reuse a guide embedding
+SELECT CAST(CAST('guides:200' AS VECTORREF)
+       AS TEXT) AS embedding
 ```
 
 ## RowRef
 
-Reference to a table row (table_id, row_id). Stored as 16 bytes.
+Row 7 can exist in both a seats table and a bookings table. The printed reference <mark>row:seats:7</mark> keeps the table name with the row ID. Change `seats` to `bookings` and compare.
 
-An **assignment** can refer to one table row. The table identity distinguishes rows with the same ID in different tables.
-
-```rust
-Value::RowRef("users", 1)  // References row 1 in the users table
+```sql run Identify a seat assignment
+SELECT CAST(CAST('seats:7' AS ROWREF)
+       AS TEXT) AS assignment
 ```
 
 ## KeyRef
 
-Reference to a KV pair (collection name + key string).
+A planner reads the current retry limit from <mark>config:max_retries</mark>. Store that key when callers should see future changes. Copy the numeric limit into audit records that must keep the original setting.
 
-Refer to a **planner setting** by key when you want its current value. Copy the value for a historical receipt.
-
-```rust
-Value::KeyRef("config", "max_retries")
+```sql run Name a shared setting
+SELECT CAST(CAST('config:max_retries' AS KEYREF)
+       AS TEXT) AS retry_setting
 ```
 
 ## DocRef
 
-Reference to a document (collection name + entity_id).
+Link many itineraries to one arrival guide. The `#` in <mark>guides#42</mark> separates the collection and document ID. Reading the latest instructions still requires a lookup.
 
-Link many itineraries to one **arrival guide**. Reading the current revision takes a document lookup.
-
-```rust
-Value::DocRef("events", 42)
+```sql run Link to an arrival guide
+SELECT CAST(CAST('guides#42' AS DOCREF)
+       AS TEXT) AS arrival_guide
 ```
 
 ## TableRef
 
-Reference to a table/collection by name.
+A report definition covers the entire <mark>flight_network</mark> collection. Its name is enough to identify the source. Use `RowRef` instead for a report about a single record.
 
-A **report definition** can point to a collection as a whole without selecting one row.
-
-```rust
-Value::TableRef("users")
+```sql run Choose a report source
+SELECT CAST('flight_network' AS TABLEREF)
+       AS report_source
 ```
 
 ## PageRef
 
-Reference to a physical storage page. Used internally by the storage engine.
+A storage diagnostic identifies physical page <mark>page:42</mark>. The query formats a diagnostic ID without reading a page. Use a logical reference for a booking that must survive relocation.
 
-A page describes **physical placement**. Choose a logical reference for a booking that must remain identifiable when records move.
+```sql run Format a storage diagnostic
+SELECT CAST(CAST(42 AS PAGEREF) AS TEXT)
+       AS storage_page
+```
 
 ## Example: Cross-Model Linking
 
@@ -87,17 +85,13 @@ CREATE TABLE host_index (
   ip Text NOT NULL,
   graph_node NodeRef,
   embedding VectorRef,
-  document DocRef
-)
+  guide_ref DocRef
+);
 ```
 
-```rust
-let host_id = db.row("host_index", vec![
-    ("ip", Value::Text("10.0.0.1".into())),
-    ("graph_node", Value::NodeRef(node_id)),
-    ("embedding", Value::VectorRef(vector_id)),
-    ("document", Value::DocRef("logs", doc_id)),
-]).save()?;
+```sql
+INSERT INTO host_index (ip, graph_node, embedding, guide_ref)
+VALUES ('192.0.2.15', CAST(42 AS NODEREF),
+        CAST('guides:200' AS VECTORREF), CAST('guides#42' AS DOCREF));
+SELECT ip, graph_node, embedding, guide_ref FROM host_index;
 ```
-
-This pattern lets you maintain explicit cross-references between your different data models while keeping them queryable through the universal query engine.

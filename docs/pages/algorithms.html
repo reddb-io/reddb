@@ -14,7 +14,7 @@
 <p>Breadth-first search visits neighbors one hop at a time. Here RedDB reads directed edges in Wasm, then JavaScript finds a minimum-hop path. Change the airport codes in the data explorer to trace another route, such as LIS to JFK.</p>
 {{example:bfs}}
 <h2 id="rank-nearest-neighbors">Rank nearest neighbors</h2>
-<p>Treat latitude and longitude as a two-dimensional vector. Subtract Lisbon airport’s coordinates from each European airport’s coordinates, then sum the squares and sort. Lisbon ranks first with zero distance. The score is in squared degrees and illustrates vector ranking.</p>
+<p>Treat latitude and longitude as a two-dimensional vector. Subtract Lisbon airport’s coordinates from each European airport’s coordinates, then sum the squares and sort. Lisbon ranks first with a distance of <mark>0</mark>. The score is in squared degrees and illustrates vector ranking.</p>
 {{example:nearest}}
 <h2 id="graph-reference">Graph reference</h2>
 {{list:graph}}

@@ -14,6 +14,10 @@ export interface TimeSeriesDataset {
   label: string;
   /** Points in this measurement; missing timestamps are not interpolated in the readout. */
   data: readonly TimeSeriesPoint[];
+  /** Optional line interpolation, independent of the other datasets. */
+  shape?: "step" | "linear" | "smooth";
+  /** Render this line with short dashes. */
+  dashed?: boolean;
   /** DS Series Role. Explicit role; omitted roles use the automatic 10/40 palette. */
   series?: ChartSeries;
   /** Explicit color custom-property name, overriding a palette entry. */

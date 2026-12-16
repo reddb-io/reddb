@@ -7,3 +7,7 @@ docs/legacy/llms.txt text eol=lf
 docs/legacy/query/transactions.md text eol=lf
 tests/regress/expected/*.out text eol=lf
 tests/conformance/window/expected/*.out text eol=lf
+# Local benchmark verification hashes the original artifact bytes.
+bench/results/** text=auto eol=lf
+bench/kv/gate.sh text eol=lf
+scripts/compare-hotpaths.sh text eol=lf

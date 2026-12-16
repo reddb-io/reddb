@@ -238,9 +238,15 @@ fn tls_rejection_when_clear_text_saturates_then_recovers() {
 
 #[test]
 fn tls_handler_deadline_emits_503_then_recovers() {
-    let handler_timeout = Duration::from_millis(200);
-    let inject_ms: u64 = 500;
-    let slack = Duration::from_millis(2_000);
+    // The deadline must fire while the handler is *running*, not while the
+    // request still waits for a worker thread: a queued request expiring is
+    // the queue-timeout 503 (with Retry-After), a different contract. With a
+    // 200 ms deadline a CPU-saturated host sometimes had not started the
+    // worker yet, so the deadline is wide enough to cover pickup and the
+    // injection is far beyond it.
+    let handler_timeout = Duration::from_secs(2);
+    let inject_ms: u64 = 6_000;
+    let drain_guard = Duration::from_secs(30);
 
     let (_dir, tls_cfg, cert_der) = build_tls_config("deadline");
     let (_db, runtime) = support::persistent_runtime("http-tls-limiter-deadline");
@@ -274,14 +280,13 @@ fn tls_handler_deadline_emits_503_then_recovers() {
         "deadline-503 should not carry Retry-After, got: {body:?}"
     );
     assert!(
-        elapsed <= Duration::from_millis(inject_ms) + slack,
-        "TLS handler exit too slow: {elapsed:?}"
+        elapsed < Duration::from_millis(inject_ms),
+        "the deadline must answer before the slow handler finishes: {elapsed:?}"
     );
 
-    for _ in 0..100 {
-        if server.http_limiter().current() == 0 {
-            break;
-        }
+    // The worker keeps its permit until the injected sleep ends.
+    let drain_started = Instant::now();
+    while server.http_limiter().current() != 0 && drain_started.elapsed() < drain_guard {
         thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(

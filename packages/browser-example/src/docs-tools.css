@@ -11,8 +11,8 @@
 @source './DocsNavigation.svelte';
 @source './RestLab.svelte';
 @source './CollectionTour.svelte';
-@source '../../../vendor/ds/kits/base/src/{Carousel,Card,Link}.svelte';
-@source '../../../vendor/ds/kits/base/src/{carousel,card,link}.variants.ts';
+@source '../../../vendor/ds/kits/base/src/{Carousel,Card,Link,Callout,Disclosure}.svelte';
+@source '../../../vendor/ds/kits/base/src/{carousel,card,link,editorial,disclosure}.variants.ts';
 @source '../../../vendor/ds/kits/base/src/{Input,Field,Textarea,CodeBlock,ToggleGroup}.svelte';
 @source '../../../vendor/ds/kits/base/src/{input,field,textarea,code-block,toggle-group}*.ts';
 @source '../../../vendor/ds/kits/base/src/heading.variants.ts';

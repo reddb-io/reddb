@@ -107,6 +107,11 @@ export { default as Pagination } from "./Pagination.svelte";
 export { default as PhoneMockup } from "./PhoneMockup.svelte";
 export { default as Popover } from "./Popover.svelte";
 export { default as Progress } from "./Progress.svelte";
+export { default as Blockquote } from "./Blockquote.svelte";
+export { default as Callout } from "./Callout.svelte";
+export { default as Highlight } from "./Highlight.svelte";
+export type { BlockquoteContract, CalloutContract, HighlightContract, HighlightVariant } from "./core/contracts/editorial";
+export { blockquote, callout, highlight } from "./editorial.variants";
 export { default as Prose } from "./Prose.svelte";
 export { default as QuoteSlide } from "./QuoteSlide.svelte";
 export { default as RadialProgress } from "./RadialProgress.svelte";
@@ -212,11 +217,13 @@ export const BASE_COMPONENTS = [
   "AudioMeter",
   "Avatar",
   "Badge",
+  "Blockquote",
   "Breadcrumbs",
   "BrowserMockup",
   "BulletsSlide",
   "Button",
   "Calendar",
+  "Callout",
   "Card",
   "Carousel",
   "Celebration",
@@ -249,6 +256,7 @@ export const BASE_COMPONENTS = [
   "Form",
   "GridList",
   "Heading",
+  "Highlight",
   "Icon",
   "Image",
   "Indicator",
@@ -369,11 +377,13 @@ export const BASE_COMPONENT_PURPOSES = {
   AudioMeter: "Data display",
   VoiceInput: "Data input",
   Avatar: "Data display",
+  Blockquote: "Data display",
   Badge: "Data display",
   Breadcrumbs: "Navigation",
   BrowserMockup: "Mockup",
   BulletsSlide: "Layout",
   Button: "Actions",
+  Callout: "Data display",
   Calendar: "Data input",
   Card: "Data display",
   Carousel: "Data display",
@@ -408,6 +418,7 @@ export const BASE_COMPONENT_PURPOSES = {
   FileInput: "Data input",
   Form: "Data input",
   GridList: "Data display",
+  Highlight: "Data display",
   Heading: "Data display",
   Icon: "Data display",
   Image: "Data display",
@@ -522,6 +533,7 @@ export const BASE_COMPOSITES = [
   "BrowserMockup",
   "BulletsSlide",
   "Calendar",
+  "Callout",
   "Card",
   "Carousel",
   "Checkbox",
@@ -532,6 +544,7 @@ export const BASE_COMPOSITES = [
   "DatePicker",
   "DateRangeField",
   "DateRangePicker",
+  "Dialog",
   "Drawer",
   "DropdownMenu",
   "Disclosure",

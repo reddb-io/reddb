@@ -1012,3 +1012,27 @@ chart interaction state. Persist queries and dashboard filter values separately.
 Use SummaryTable inside a SettingsSection for a short list of saved rules. Supply caption, columns, rows and rowKey. Omit priority on identity and the defining value. Medium priority columns appear at the xl container role and wide ones at 4xl. Cell renderers receive the DataTable context and current tier so narrow rows can fold status into the name. The panel width drives this choice.
 
 Row activation opens the record. Use selectionMode="multi", stable selectedRows and bulkActions for explicit management. Keep actions local and independent of the row activation callback. SummaryTable shares DataTable keyboard handling and density. Use Tiny for 28px rows or Compact for 34px on fine pointers.
+
+## Compact monitors and listings
+
+Import `TimeSeries` from `@reddb-io/design-system/data/TimeSeries` in the selected Svelte or React delivery. Pass the same data and monitor object in either framework.
+
+```ts
+const data = [
+  { id: "rx", label: "Download", shape: "step", data: download },
+  { id: "tx", label: "Upload", shape: "smooth", dashed: true, data: upload },
+] as const;
+const monitor = {
+  view: "sparkline", unit: "Kbps", window: 31,
+  counts: devices, countLabel: "Devices", placement: "overlay",
+  showPause: true, showAge: true, showTime: true,
+} as const;
+```
+
+The compact header always uses one row. The title stays pinned, with up to 60% of the available width. Set `titleIcon` to add a glyph, `icons` to replace series names by dataset id, and `countIcon` for the count. Keep descriptive labels in the data. The keyboard explorer and hover titles include them. `legendOverflow: "scroll"` lets the readings scroll horizontally. Choose `"truncate"` for a fixed list ending in an ellipsis when whole readings no longer fit.
+
+Measurements and counts are arrays of `{ x, y }` with epoch milliseconds for x. Supply a fresh array on updates. Share a single numeric scale across compatible line series. Use `step`, `linear` or `smooth` and set `dashed` independently. The application computes aggregates such as mean latency. Keep incompatible units on separate axes or charts. Choose `inspector` for compact axes or `activity` for a larger plot. The `sparkline` view keeps the latest 31 unique timestamps by default. Use a stable component key per device to isolate pause and hover state.
+
+For small integer counts, each square represents one unit. Use `overlay`, `separate`, `only` or `off`. Narrow plots sample the matrix by available width. The cursor reads original observations. Pause, time and age default off. Pause retains a snapshot while the owner continues supplying data. Age uses wall time or the supplied replay clock `now`. Use arrows, Home, End and Escape to inspect or return to the latest point.
+
+Import `emptyListing`, `readListing`, `writeListing` and `ListingSchema` from `@reddb-io/design-system/data/core`. Read from `readListing(url.searchParams, schema)` and pass the result to the view or serialize it with `JSON.stringify`. Use `writeListing(url, state, schema)` to obtain a new URL. The codec retains unrelated parameters and fragments. Repeated `f.<key>` values select alternatives, `q` holds search text, `min` is an integer and `sort` pairs with `dir`. Products own navigation, storage, authorization and remote queries. Keep sensitive text out of shared URLs.

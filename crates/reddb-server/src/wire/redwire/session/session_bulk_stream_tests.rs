@@ -359,6 +359,10 @@ async fn stuck_redwire_execution_still_degrades_readiness_after_deadline() {
     use std::sync::atomic::Ordering;
 
     const CORRELATION_ID: u64 = u64::MAX - 42;
+    // Hang guards only: the assertions below are about ordering, not latency.
+    // A tight bound here failed on a CPU-saturated host while the reply was
+    // still on its way; a real lost wakeup still fails at this bound.
+    const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(30);
     let _serial = BLOCKING_GATE_SERIAL.lock().await;
 
     let runtime = std::sync::Arc::new(RedDBRuntime::in_memory().expect("runtime"));
@@ -376,7 +380,7 @@ async fn stuck_redwire_execution_still_degrades_readiness_after_deadline() {
         .write_all(&encode_frame(&query))
         .await
         .expect("write blocking query");
-    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+    tokio::time::timeout(HANG_GUARD, async {
         while REDWIRE_TEST_BLOCKING_GATE_ENTERED.load(Ordering::Acquire) != CORRELATION_ID {
             tokio::task::yield_now().await;
         }
@@ -384,7 +388,7 @@ async fn stuck_redwire_execution_still_degrades_readiness_after_deadline() {
     .await
     .expect("query entered deterministic blocking gate");
 
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+    tokio::time::timeout(HANG_GUARD, async {
         while runtime.execution_watchdog().is_ready() {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
@@ -393,12 +397,9 @@ async fn stuck_redwire_execution_still_degrades_readiness_after_deadline() {
     .expect("a wedged execution must degrade readiness after the deadline");
 
     gate.release();
-    let response = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        read_one_frame(&mut client),
-    )
-    .await
-    .expect("released query replies");
+    let response = tokio::time::timeout(HANG_GUARD, read_one_frame(&mut client))
+        .await
+        .expect("released query replies");
     assert_eq!(response.kind, MessageKind::Result);
     assert!(
         runtime.execution_watchdog().is_ready(),

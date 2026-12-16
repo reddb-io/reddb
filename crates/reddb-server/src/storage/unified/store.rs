@@ -550,6 +550,8 @@ struct ConfigReads {
 mod impl_vault_import;
 mod key_index;
 mod keyed_write;
+mod range_cursor;
+pub(crate) use range_cursor::RangeCursor;
 mod result_cache_epoch;
 pub(crate) use result_cache_epoch::ResultCacheRange;
 mod row_publication;

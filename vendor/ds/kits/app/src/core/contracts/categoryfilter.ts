@@ -6,6 +6,8 @@ export interface CategoryFilterContract {
     legend: string;
     /** Give the choices a compact disclosure header. Closing keeps selections in the native form. */
     collapsible?: boolean;
+    /** Use a compact uppercase heading, vertical grouping rule and aligned counts. */
+    grouped?: boolean;
     /** Start a collapsible group closed. Defaults to expanded. */
     defaultCollapsed?: boolean;
 /** Caller-owned categories rendered as native checkbox choices. */

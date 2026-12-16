@@ -9,11 +9,12 @@
 </script>
 
 <script lang="ts">
+  import Monitor from "./internal/Monitor.svelte";
   import { Skeleton } from "@reddb-io/design-system/base";
   import { tokenColor } from "@reddb-io/design-system/base/recipes";
 
   import type { TimeSeriesContract } from "./core/contracts/timeseries";
-  import { onMount } from "svelte";
+
   import { quietControl } from "@reddb-io/design-system/base";
   import { timeSeriesPadding, formatTimeSample, nearestTimeIndex, timeSeriesBars, timeSeriesDatasets, timeSeriesDomain, timeSeriesSamples, timeSeriesValueDomain, type TimeSeriesPoint, type TimeSeriesDataset, type TimeSeriesVariant } from "./time-series";
   import {
@@ -64,6 +65,7 @@
   let {
     data,
     timeRange,
+    monitor,
     activeX = $bindable(),
     onactivexchange,
     onselect,
@@ -129,10 +131,10 @@
   let box = $state<DOMRectReadOnly>();
   let plotBox = $state<DOMRectReadOnly>();
   let rhythm = $state(COMFORTABLE_CHART_RHYTHM);
-  let probe: HTMLElement;
+  let probe = $state<HTMLElement>();
   let figure = $state<HTMLElement>();
   const chart = lazyChart(timeSeriesEngine, () => figure, () => loading);
-  onMount(() => observeChartRhythm(probe, (next) => (rhythm = next)));
+  $effect(() => { if (!monitor && probe) return observeChartRhythm(probe, (next) => (rhythm = next)); });
   const datasets = $derived(timeSeriesDatasets(data, label, series, palette));
   const explores = $derived(interactive ?? (data.length > 0 && "data" in data[0]!));
   const legacyRows = $derived(explores ? 6 : 10);
@@ -342,6 +344,10 @@
 
 </script>
 
+{#if monitor}
+  <Monitor {monitor} {palette} {color} {data} {label} {series} {format} {formatX} {height} {strokeWidth} {loading} {valueDomain}
+    class={className} active={effectiveActiveX == null ? null : +effectiveActiveX} onchange={inspect} />
+{:else}
 <figure
   bind:this={figure}
   data-ds-chart
@@ -599,3 +605,4 @@
     </div>
   {/if}
 </figure>
+{/if}

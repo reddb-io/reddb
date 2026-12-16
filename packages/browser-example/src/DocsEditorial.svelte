@@ -1,0 +1,23 @@
+<script lang="ts">
+  import { Blockquote, Callout, Highlight, Prose, type HighlightVariant, type Tone } from '@reddb-io/design-system/base'
+
+  let { kind, html, tone, title, cite, variant }: {
+    kind: 'prose' | 'callout' | 'quote' | 'highlight'
+    html: string
+    tone?: Tone
+    title?: string
+    cite?: string
+    variant?: HighlightVariant
+  } = $props()
+</script>
+
+<!-- Only checked-in guide content reaches this build-time renderer. -->
+{#if kind === 'prose'}
+  <Prose measure="full" class="reader-prose">{@html html}</Prose>
+{:else if kind === 'callout'}
+  <Callout {tone} {title}>{@html html}</Callout>
+{:else if kind === 'quote'}
+  <Blockquote attribution={title} {cite}>{@html html}</Blockquote>
+{:else}
+  <Highlight {variant} {tone}>{@html html}</Highlight>
+{/if}

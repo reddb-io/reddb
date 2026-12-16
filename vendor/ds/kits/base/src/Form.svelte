@@ -1,6 +1,7 @@
 <!-- Native submission scaffold; supports optional form-level batch editing (`editMode="form"`) with descendant `InlineEdit` fields. -->
 <script lang="ts">
-  import { untrack, type Snippet } from "svelte";
+  import { CONTROL_SIZE_CONTEXT } from "./core/control-size";
+  import { setContext, untrack, type Snippet } from "svelte";
   import type { HTMLFormAttributes } from "svelte/elements";
   import Button from "./Button.svelte";
   import { form, formEditBar, formFields } from "./form.variants";
@@ -67,6 +68,7 @@
     return count;
   });
 
+  setContext(CONTROL_SIZE_CONTEXT, "md");
   setFormEditContext({
     getMode: () => editMode ?? "field",
     getEditing: () => active,
@@ -167,7 +169,7 @@
   aria-busy={editMode === "form" && saving ? "true" : rest["aria-busy"]}
   onsubmit={handleSubmit}
   onkeydown={handleKeydown}
-  class={form({ dividers: measure === "full" ? dividers : false, class: className })}
+  class={form({ dividers: measure === "full" && dividers, editBar: editMode === "form" && showActions, class: className })}
 >
   {#if measure !== "full"}
     <div data-form-fields class={fieldsClass}>
@@ -192,13 +194,12 @@
       </div>
       <div class={barStyles.actions()}>
         {#if active}
-          <Button variant="ghost" size="sm" disabled={saving} onclick={cancelBatch}>{cancelLabel}</Button>
-          <Button type="submit" variant="primary" size="sm" disabled={saving} loading={saving}>{saveLabel}</Button>
+          <Button variant="ghost" disabled={saving} onclick={cancelBatch}>{cancelLabel}</Button>
+          <Button type="submit" variant="primary" disabled={saving} loading={saving}>{saveLabel}</Button>
         {:else}
           <Button
             type="button"
             variant="secondary"
-            size="sm"
             icon="pencil"
             data-form-edit-trigger
             onclick={() => setEditingState(true)}

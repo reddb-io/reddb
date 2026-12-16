@@ -10,3 +10,5 @@
 @source './QuickPreferences.svelte';
 @source '../../../vendor/ds/kits/base/src/{Popover,Button,ToggleGroup,Icon,Stack}.svelte';
 @source '../../../vendor/ds/kits/base/src/{popover,button,toggle-group,icon,stack}*.ts';
+@source '../../../vendor/ds/kits/base/src/{Prose,Highlight,Blockquote,Callout}.svelte';
+@source '../../../vendor/ds/kits/base/src/{prose,editorial}.variants.ts';

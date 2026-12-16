@@ -1,22 +1,19 @@
 # Parser Fuzzing
 
-Nightly parser fuzzing runs `sql_parser`, `migration_parser`, and
-`conn_string_parser` from `.github/workflows/parser-fuzz-nightly.yml`.
-
-## Local Run
+Run `sql_parser`, `migration_parser`, `conn_string_parser` and
+`query_with_params` from the repository root with nightly Rust and protoc.
 
 ```bash
 cargo +nightly install cargo-fuzz --locked
-python3 scripts/seed-parser-fuzz-corpus.py
-cargo +nightly fuzz run sql_parser -- -max_total_time=60
-cargo +nightly fuzz run migration_parser -- -max_total_time=60
-cargo +nightly fuzz run conn_string_parser -- -max_total_time=60
+make fuzz-parsers FUZZ_SECONDS=60
 ```
+
+The default time budget is 2700 seconds per target. The full CI workflow
+also runs a 30-second smoke check per target when requested.
 
 ## Reproduce a Crash
 
-Download the workflow artifact, place the reproducer under
-`fuzz/artifacts/<target>/`, then run:
+Use the reproducer in `fuzz/artifacts/<target>/`.
 
 ```bash
 cargo +nightly fuzz run <target> fuzz/artifacts/<target>/<artifact>
@@ -28,6 +25,5 @@ test or to `crates/reddb-server/tests/conformance/negative/`.
 
 ## Corpus
 
-The workflow seeds `fuzz/corpus/sql_parser` from the parser conformance TOMLs on
-every run, then restores and uploads the evolved corpus per target. The corpus is
-ignored in git because it is generated and can grow quickly.
+The Make target seeds `fuzz/corpus/sql_parser` from parser conformance TOMLs.
+The evolved corpus stays in the local, git-ignored `fuzz/corpus/` directory.

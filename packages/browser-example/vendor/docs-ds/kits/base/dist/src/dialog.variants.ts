@@ -22,7 +22,7 @@ export const dialog = tv({
 
 /** The standard close control, pinned to the surface's top trailing corner. */
 export const dialogClose = tv({
-  base: "absolute top-[var(--reddb-spatial-inset-sm)] right-[var(--reddb-spatial-inset-sm)]",
+  base: "absolute top-[var(--reddb-spatial-inset-sm)] right-[var(--reddb-spatial-inset-sm)] w-[var(--reddb-spatial-control-height-sm)] px-0",
 });
 
 export type DialogVariants = VariantProps<typeof dialog>;

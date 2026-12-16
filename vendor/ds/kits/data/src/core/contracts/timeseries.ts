@@ -1,3 +1,4 @@
+import type { MonitorOptions } from "../monitor";
 import type { ChartPalette } from "../chart-color";
 import type { ColorToken } from "../chart-color";
 import type { ChartTimestamp, ChartTimeRange } from "../../chart";
@@ -11,6 +12,8 @@ import type {
 } from "../../viz-core";
 /** Portable TimeSeries properties shared by native adapters. */
 export interface TimeSeriesContract {
+  /** Bounded monitor for uniformly sampled lines with optional per-sample unit counts. Uses the supplied height, formatters and domain. */
+  monitor?: MonitorOptions;
   /** Exact continuous sample-axis viewport, shared between panels. Omitted, fits the supplied observations. Value scales still describe the supplied data. */
   timeRange?: ChartTimeRange;
   /** Linked inspection timestamp. Null clears the drawn cursor and reads the latest observation; omit to follow the nearest VizSyncGroup or local inspection. The nearest retained observation supplies the exact reading. Bindable. */
