@@ -642,12 +642,11 @@ impl Node {
         serde_json::from_str(&text).map_err(|e| format!("{e}: {text}"))
     }
 
-    /// Publish a generation now (`/tick` checkpoint).
+    /// Publish a generation through the dedicated checkpoint operation.
     fn checkpoint(&self) {
         let token = self.token.lock().unwrap().clone();
-        let body = r#"{"operations":["checkpoint"],"dry_run":false}"#;
         let (status, text) =
-            http(&self.http, "POST", "/tick", token.as_deref(), Some(body)).expect("tick");
+            http(&self.http, "POST", "/checkpoint", token.as_deref(), None).expect("checkpoint");
         assert_eq!(status, 200, "{text}");
         assert!(!text.contains("\"ok\":false"), "{text}");
     }
@@ -729,8 +728,10 @@ fn http(
     body: Option<&str>,
 ) -> Result<(u16, String), String> {
     let mut stream = TcpStream::connect(addr).map_err(|e| e.to_string())?;
+    // A generation checkpoint uploads the entire database before replying.
+    let timeout = if path == "/checkpoint" { 900 } else { 60 };
     stream
-        .set_read_timeout(Some(Duration::from_secs(60)))
+        .set_read_timeout(Some(Duration::from_secs(timeout)))
         .map_err(|e| e.to_string())?;
     let body = body.unwrap_or("");
     let mut request = format!(
@@ -1326,6 +1327,11 @@ fn archive_put_rate_is_zero_when_idle_and_windowed_under_writes() {
     );
 }
 
+#[test]
+fn archived_batches_survive_both_wal_and_generation_restore() {
+    restore_bulk(8);
+}
+
 /// Manual measurement on a ~500 MB database: archive lag under load,
 /// generation publication, and restore time on a new node.
 /// `cargo test --features backend-s3 --test serverless_wal_archive -- --ignored --nocapture`
@@ -1336,9 +1342,16 @@ fn measure_500mb_archive_lag_and_restore() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(600 * 1024 * 1024);
+    restore_bulk(target_bytes / (BULK_ROWS * 1000));
+}
+
+const BULK_ROWS: u64 = 500;
+
+fn restore_bulk(statements: u64) {
     let cluster = Cluster::new(30).with_env("RED_SERVERLESS_GENERATION_WAL_BYTES", "0");
     let mut a = cluster.boot("a", None);
     a.query("CREATE TABLE bulk (id INT, payload TEXT)").unwrap();
+    a.query("CREATE TABLE archive_fence (tag TEXT)").unwrap();
     // Pseudo-random payloads so page compression cannot shrink the store
     // far below the logical size.
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-*/=<>()[]{}!?#$%&@^_~:;,.";
@@ -1353,8 +1366,7 @@ fn measure_500mb_archive_lag_and_restore() {
             })
             .collect::<String>()
     };
-    let rows_per_statement = 500u64;
-    let statements = target_bytes / (rows_per_statement * 1000);
+    let rows_per_statement = BULK_ROWS;
     let started = Instant::now();
     let mut max_lag = 0f64;
     let mut max_lag_bytes = 0f64;
@@ -1373,7 +1385,7 @@ fn measure_500mb_archive_lag_and_restore() {
             "INSERT INTO bulk (id, payload) VALUES {}",
             values.join(", ")
         ))
-        .expect("bulk insert");
+        .unwrap_or_else(|error| panic!("bulk insert {statement} failed: {error}\n{}", a.stderr()));
         if statement % 20 == 0 {
             let metrics = a.metrics();
             let lag = metrics["reddb_serverless_wal_archive_lag_seconds"];
@@ -1383,13 +1395,33 @@ fn measure_500mb_archive_lag_and_restore() {
         }
     }
     let load = started.elapsed();
+    // Capture and upload run asynchronously. Both LSNs can still describe
+    // an earlier batch, even when the pending-byte gauge is zero. Fence the
+    // crash on a later transaction observed in the remote WAL itself.
+    const MARKER: &str = "after_last_bulk_commit_42fb9b6e";
+    let mut inspected: std::collections::HashSet<_> = cluster.segment_keys().into_iter().collect();
+    a.query(&format!(
+        "INSERT INTO archive_fence (tag) VALUES ('{MARKER}')"
+    ))
+    .expect("append the restore fence");
     let deadline = Instant::now() + Duration::from_secs(120);
     let metrics = loop {
-        let sample = a.metrics();
-        if sample["reddb_serverless_wal_archive_lag_bytes"] == 0.0 {
-            break sample;
+        let uploaded = cluster.segment_keys().into_iter().any(|key| {
+            if !inspected.insert(key.clone()) {
+                return false;
+            }
+            let bytes = cluster.s3.read(&key).expect("archived segment");
+            bytes
+                .windows(MARKER.len())
+                .any(|part| part == MARKER.as_bytes())
+        });
+        if uploaded {
+            break a.metrics();
         }
-        assert!(Instant::now() < deadline, "archive did not catch up");
+        assert!(
+            Instant::now() < deadline,
+            "restore fence did not reach storage"
+        );
         std::thread::sleep(Duration::from_millis(200));
     };
     eprintln!(
@@ -1402,6 +1434,9 @@ fn measure_500mb_archive_lag_and_restore() {
     a.kill9();
     wait_lease_expiry(&cluster);
     let boot = Instant::now();
+    // Allow the checkpoint handler to upload the full store within the
+    // same budget as the bulk HTTP client.
+    let cluster = cluster.with_env("REDDB_HTTP_HANDLER_TIMEOUT_MS", "900000");
     // The bulk restore replays the entire stream, unlike the small fault fixtures.
     let mut b = cluster.spawn("b", Some("a"));
     b.wait_ready(Duration::from_secs(900));
