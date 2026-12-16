@@ -12925,7 +12925,8 @@ mod tests {
                     .unwrap();
             } else {
                 let mut change = rows[0].clone();
-                change.entity_kind = "timeseries".into();
+                // A generic row envelope still carries the typed entity.
+                change.entity_kind = "row".into();
                 change.entity_bytes = Some(UnifiedStore::serialize_entity(
                     &live,
                     store.format_version(),
