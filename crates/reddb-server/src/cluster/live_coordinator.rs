@@ -1771,6 +1771,25 @@ impl LiveClusterCoordinator {
         }
     }
 
+    fn topology_local_applied_lsn(&self, projected: &ClusterTopologyRange) -> Option<u64> {
+        // The HTTP projection runs after build_topology_reply releases its
+        // catalog guard. Never attach progress from a different placement.
+        let collection = CollectionId::new(&projected.collection).ok()?;
+        let catalog = self.catalog.read();
+        let range = catalog.range(&collection, RangeId::new(projected.range_id))?;
+        if range.epoch().value() != projected.ownership_epoch
+            || range.version().value() != projected.catalog_version
+            || node_id_from_identity(range.owner()) != projected.owner_id
+        {
+            return None;
+        }
+        let before = self.collection_read_generation(&projected.collection);
+        let (_, lsn) = self.promotion_watermark(range, &self.config.node_id)?;
+        self.check_read_generation(&projected.collection, before)
+            .ok()?;
+        Some(lsn)
+    }
+
     /// JSON projection of the live sharded cluster topology for HTTP
     /// `GET /cluster/topology` and smart clients.
     pub fn topology_json(&self, filter_collection: &str) -> crate::json::Value {
@@ -1856,6 +1875,12 @@ impl LiveClusterCoordinator {
                 m.insert(
                     "ownership_epoch".into(),
                     crate::json::Value::Integer(r.ownership_epoch as i64),
+                );
+                m.insert(
+                    "local_applied_lsn".into(),
+                    self.topology_local_applied_lsn(r)
+                        .map(|lsn| crate::json::Value::String(lsn.to_string()))
+                        .unwrap_or(crate::json::Value::Null),
                 );
                 m.insert(
                     "catalog_version".into(),
@@ -13295,6 +13320,50 @@ mod tests {
         assert!(!peer.handle_replicate_range_batch(continuation).accepted);
         assert!(peer.handle_replicate_range_batch(snapshot(row)).accepted);
         assert_eq!(peer.local_range_applied_lsn("kv", 0), 1);
+    }
+
+    #[test]
+    fn topology_reports_only_complete_local_copies_at_the_projected_placement() {
+        use crate::json::Value as Json;
+
+        let peer = mirror_replica();
+        let applied = || {
+            let topology = peer.topology_json("kv");
+            let range = topology["ranges"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["range_id"].as_u64() == Some(0))
+                .unwrap();
+            range.get("local_applied_lsn").unwrap().clone()
+        };
+        assert_eq!(applied(), Json::String("0".into()));
+        peer.record_local_range_watermark("kv", 0, 1, u64::MAX, 1);
+        assert_eq!(applied(), Json::String(u64::MAX.to_string()));
+        let mut projected = peer
+            .build_topology_reply("kv")
+            .ranges
+            .into_iter()
+            .find(|r| r.range_id == 0)
+            .unwrap();
+        projected.ownership_epoch += 1;
+        assert_eq!(peer.topology_local_applied_lsn(&projected), None);
+        projected.ownership_epoch -= 1;
+        projected.owner_id = "node-3".into();
+        assert_eq!(peer.topology_local_applied_lsn(&projected), None);
+        peer.snapshot_installs.begin(None, "kv", 0, 8192).unwrap();
+        assert_eq!(applied(), Json::Null);
+        peer.snapshot_installs.finish(None, "kv", 0, 8192).unwrap();
+        assert_eq!(applied(), Json::String(u64::MAX.to_string()));
+        let catalog = peer.catalog_snapshot();
+        let range = catalog
+            .range(&CollectionId::new("kv").unwrap(), RangeId::new(0))
+            .unwrap();
+        let vacant = range.update_replicas([node_identity_for_id("node-3")]);
+        peer.apply_catalog_event(ClusterCatalogEvent::UpdateRange {
+            range: WireRangeOwnership::from_range(&vacant),
+        });
+        assert_eq!(applied(), Json::Null);
     }
 
     #[test]
