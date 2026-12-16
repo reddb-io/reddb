@@ -129,6 +129,10 @@ fn replay_round(round: u32) {
     let db_path = dir.path().join("data.rdb");
     {
         let runtime = open_paged(&db_path);
+        assert_eq!(
+            runtime.lock_manager().config().default_timeout,
+            ROUND_DEADLINE
+        );
         let errors = replay_concurrently(&runtime);
         assert!(
             errors.is_empty(),
@@ -149,13 +153,15 @@ fn replay_round(round: u32) {
 
 #[test]
 fn concurrent_migration_replay_keeps_system_trees_and_ddl_healthy() {
-    // Keep all four writers racing on the same catalog. Allow for durable
-    // flushes on a busy disk without changing any other test's lock timeout.
+    // The round watchdog bounds the whole replay, including catalog waits.
+    // Only this child gets that budget. The separate timeout test below
+    // exercises the normal lock deadline and checks that rejection is atomic.
     const KEY: &str = "REDDB_CONCURRENCY_LOCKING_DEADLOCK_TIMEOUT_MS";
-    if std::env::var(KEY).as_deref() != Ok("30000") {
+    let budget = ROUND_DEADLINE.as_millis().to_string();
+    if std::env::var(KEY).as_ref() != Ok(&budget) {
         let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
             .args(["--exact", std::thread::current().name().expect("test name")])
-            .env(KEY, "30000")
+            .env(KEY, budget)
             .output()
             .expect("run concurrent migrations");
         let stdout = String::from_utf8_lossy(&output.stdout);

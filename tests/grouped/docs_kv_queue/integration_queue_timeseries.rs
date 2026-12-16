@@ -511,7 +511,7 @@ fn test_queue_persistent_reopen_retains_messages_and_pending_ownership() {
 fn test_queue_push_dedup_suppresses_retry_until_window_expires() {
     let rt = rt();
 
-    exec(&rt, "CREATE QUEUE dedup_jobs DEDUP_WINDOW 1 s");
+    exec(&rt, "CREATE QUEUE dedup_jobs DEDUP_WINDOW 300 s");
     let first = exec(&rt, "QUEUE PUSH dedup_jobs 'first' DEDUP 'retry-1'");
     let first_id = text(&first.result.records[0], "message_id");
 
@@ -534,21 +534,24 @@ fn test_queue_push_dedup_suppresses_retry_until_window_expires() {
     exec(&rt, "ALTER QUEUE dedup_jobs SET DEDUP_WINDOW 50 ms");
     let second = exec(&rt, "QUEUE PUSH dedup_jobs 'second' DEDUP 'retry-2'");
     let second_id = text(&second.result.records[0], "message_id");
-    let second_duplicate = exec(&rt, "QUEUE PUSH dedup_jobs 'second-dup' DEDUP 'retry-2'");
-    assert_eq!(
-        text(&second_duplicate.result.records[0], "message_id"),
-        second_id,
-        "ALTER QUEUE SET DEDUP_WINDOW must apply to later pushes",
-    );
-
+    exec(&rt, "ALTER QUEUE dedup_jobs SET DEDUP_WINDOW 600 s");
+    let third = exec(&rt, "QUEUE PUSH dedup_jobs 'third' DEDUP 'retry-3'");
+    // Both keys span the same delay. Only the key created under the
+    // shorter window may expire, even if the scheduler pauses the test.
     sleep(Duration::from_millis(80));
     let after_expiry = exec(&rt, "QUEUE PUSH dedup_jobs 'new-window' DEDUP 'retry-2'");
     assert_ne!(
         text(&after_expiry.result.records[0], "message_id"),
         second_id
     );
+    let third_duplicate = exec(&rt, "QUEUE PUSH dedup_jobs 'third-dup' DEDUP 'retry-3'");
+    assert_eq!(
+        text(&third_duplicate.result.records[0], "message_id"),
+        text(&third.result.records[0], "message_id"),
+        "ALTER QUEUE SET DEDUP_WINDOW must apply to later pushes",
+    );
     let len = exec(&rt, "QUEUE LEN dedup_jobs");
-    assert_eq!(uint(&len.result.records[0], "len"), 2);
+    assert_eq!(uint(&len.result.records[0], "len"), 3);
 }
 
 #[test]
@@ -681,10 +684,10 @@ fn test_queue_move_preserves_ordering_key_and_replays_tail_of_key() {
 fn test_dlq_promotion_bypasses_target_push_dedup_index() {
     let rt = rt();
 
-    exec(&rt, "CREATE QUEUE failed_consult DEDUP_WINDOW 1 s");
+    exec(&rt, "CREATE QUEUE failed_consult DEDUP_WINDOW 300 s");
     exec(
         &rt,
-        "CREATE QUEUE source_consult WITH DLQ failed_consult MAX_ATTEMPTS 1 DEDUP_WINDOW 1 s",
+        "CREATE QUEUE source_consult WITH DLQ failed_consult MAX_ATTEMPTS 1 DEDUP_WINDOW 300 s",
     );
     exec(
         &rt,
@@ -710,10 +713,10 @@ fn test_dlq_promotion_bypasses_target_push_dedup_index() {
         "DLQ promotion must not be suppressed by the DLQ target's dedup index",
     );
 
-    exec(&rt, "CREATE QUEUE failed_write DEDUP_WINDOW 1 s");
+    exec(&rt, "CREATE QUEUE failed_write DEDUP_WINDOW 300 s");
     exec(
         &rt,
-        "CREATE QUEUE source_write WITH DLQ failed_write MAX_ATTEMPTS 1 DEDUP_WINDOW 1 s",
+        "CREATE QUEUE source_write WITH DLQ failed_write MAX_ATTEMPTS 1 DEDUP_WINDOW 300 s",
     );
     exec(
         &rt,
