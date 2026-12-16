@@ -1025,16 +1025,20 @@ mod vector_tests {
                 .vector
                 .expect("metrics")
         };
-        // A read must still finish when promotion prevents cache admission.
-        // Initialize the format first, since that step also needs the lock.
+        // Admission tries the reentrant store fence before the promotion lock.
+        // Keep the fence on this reader so only the promotion gate can refuse it.
+        let store = db.store();
+        let _publication = store.vault_publication_lock.lock();
         rt.ensure_result_cache_format().expect("cache format");
         let promotion = rt.inner.result_blob_promotion.lock();
         assert!(!search().cache_hit);
         drop(promotion);
+        assert!(!rt.inner.result_blob_entries.read().4.contains(sql));
 
         // The blocked admission left no entry. Require a cold search followed
         // by a hit, then prove ANALYZE bypasses that same warm entry.
         assert!(!search().cache_hit);
+        assert!(rt.inner.result_blob_entries.read().4.contains(sql));
         assert!(search().cache_hit);
         let analyzed = rt
             .execute_query(&format!("EXPLAIN ANALYZE {sql}"))
