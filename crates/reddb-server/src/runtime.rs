@@ -1984,6 +1984,7 @@ pub use impl_index_integrity::IndexIntegrityFinding;
 mod impl_search;
 mod impl_serverless;
 mod impl_timeseries;
+pub(crate) use impl_timeseries::{intern_timeseries_series, resolve_timeseries_series_tags};
 mod impl_tree;
 mod impl_vcs;
 mod index_store;

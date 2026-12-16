@@ -1214,6 +1214,23 @@ impl LogicalChangeApplier {
                 "replication entity identity does not match its payload".into(),
             ));
         }
+        // Range copies transport native series tags inline. Rebuild the local
+        // dictionary and its tag index in the same WAL capture as the point.
+        if record.range_id.is_some() && record.entity_kind == "timeseries" {
+            if let Some(crate::storage::EntityData::TimeSeries(point)) =
+                incoming.as_mut().map(|entity| &mut entity.data)
+            {
+                if point.series_id.is_none() {
+                    point.series_id = Some(crate::runtime::intern_timeseries_series(
+                        &store,
+                        &record.collection,
+                        &point.metric,
+                        &point.tags,
+                    )?);
+                    point.tags.clear();
+                }
+            }
+        }
         let publish_progress = publish_progress.filter(|_| {
             incoming
                 .as_ref()

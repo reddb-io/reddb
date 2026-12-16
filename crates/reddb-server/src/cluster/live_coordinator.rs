@@ -2750,8 +2750,16 @@ impl LiveClusterCoordinator {
             .unwrap_or_default()
             .as_millis() as u64;
         let mut records = Vec::new();
+        let mut interned = Vec::new();
         self.scan_snapshot_range(&coll, range, |entity| {
-            let (entity_kind, bytes) = snapshot_entity(entity, version);
+            let (entity_kind, bytes) = match &entity.data {
+                crate::storage::EntityData::TimeSeries(point) if point.series_id.is_some() => {
+                    // Resolve the local dictionary only after the scan releases its locks.
+                    interned.push((records.len(), entity.clone()));
+                    ("timeseries".to_string(), Vec::new())
+                }
+                _ => snapshot_entity(entity, version),
+            };
             records.push(ChangeRecord {
                 term,
                 lsn: records.len() as u64 + 1,
@@ -2771,6 +2779,10 @@ impl LiveClusterCoordinator {
         })?;
         // The scan callback cannot re-enter the collection. The caller still
         // holds both the range write lock and the mirror installation lock.
+        for (index, mut entity) in interned {
+            inline_mirror_series_tags(store, &mut entity)?;
+            records[index].entity_bytes = Some(UnifiedStore::serialize_entity(&entity, version));
+        }
         for record in &mut records {
             record.metadata = Self::snapshot_metadata(&coll, EntityId::new(record.entity_id))?;
         }
@@ -9747,8 +9759,33 @@ fn mirror_change_entity(
                     "no live row for mirror update of {collection}/{entity_id}"
                 ))
             }),
-        _ => Ok(store.get(collection, id)),
+        _ => {
+            let mut entity = store.get(collection, id);
+            if let Some(entity) = &mut entity {
+                inline_mirror_series_tags(store, entity)?;
+            }
+            Ok(entity)
+        }
     }
+}
+
+// A series ID is meaningful only in the dictionary of the node that allocated it.
+fn inline_mirror_series_tags(
+    store: &UnifiedStore,
+    entity: &mut crate::storage::UnifiedEntity,
+) -> RedDBResult<()> {
+    if let crate::storage::EntityData::TimeSeries(point) = &mut entity.data {
+        if let Some(id) = point.series_id.take() {
+            if point.tags.is_empty() {
+                let collection = entity.kind.collection();
+                point.tags = crate::runtime::resolve_timeseries_series_tags(store, collection, id)
+                    .ok_or_else(|| {
+                        RedDBError::Internal(format!("missing series {id} for {collection}"))
+                    })?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn snapshot_entity(
@@ -12365,6 +12402,78 @@ mod tests {
             4 - expected
         );
         assert_eq!(count(), 0);
+    }
+
+    #[test]
+    fn live_and_snapshot_series_use_the_receivers_tag_dictionary() {
+        let source = RedDBRuntime::in_memory().unwrap();
+        let ddl = "CREATE TIMESERIES cpu_metrics";
+        source.execute_query(ddl).unwrap();
+        source
+            .execute_query(
+                r#"INSERT INTO cpu_metrics (metric,value,tags,timestamp)
+                   VALUES ('cpu',42,{"host":"east"},1796601600000000000)"#,
+            )
+            .unwrap();
+        let (peer, lower, _) = two_mirrored_ranges(source.clone());
+        let mut wire = WireRangeOwnership::from_range(&lower);
+        wire.collection = "cpu_metrics".into();
+        wire.slot_end = PRODUCTION_HASH_SLOT_COUNT;
+        let store = source.db().store();
+        let rows = peer.snapshot_rows(&store, &wire, 1).unwrap();
+        assert_eq!(rows.len(), 1);
+        let live = mirror_change_entity(
+            &store,
+            "cpu_metrics",
+            ChangeOperation::Insert,
+            rows[0].entity_id,
+            "timeseries",
+        )
+        .unwrap()
+        .unwrap();
+        let authority = RangeAuthority {
+            range_id: 0,
+            min_term: 1,
+            min_ownership_epoch: 1,
+        };
+        for snapshot in [true, false] {
+            let target = RedDBRuntime::in_memory().unwrap();
+            target.execute_query(ddl).unwrap();
+            // Both nodes allocated series zero, but for different hosts.
+            crate::runtime::intern_timeseries_series(
+                &target.db().store(),
+                "cpu_metrics",
+                "cpu",
+                &HashMap::from([("host".to_string(), "west".to_string())]),
+            )
+            .unwrap();
+            let apply = LogicalChangeApplier::new(0);
+            if snapshot {
+                apply
+                    .apply_fenced_batch(&target.db(), &rows, ApplyMode::Replica, Some(&authority))
+                    .unwrap();
+            } else {
+                let mut change = rows[0].clone();
+                change.entity_kind = "timeseries".into();
+                change.entity_bytes = Some(UnifiedStore::serialize_entity(
+                    &live,
+                    store.format_version(),
+                ));
+                apply
+                    .apply_range_batch(&target.db(), &[change], &authority)
+                    .unwrap();
+            }
+            for (host, count) in [("east", 1), ("west", 0)] {
+                let sql =
+                    format!("SELECT metric, tags FROM cpu_metrics WHERE tags.host = '{host}'");
+                let result = target.execute_query(&sql).unwrap();
+                assert_eq!(
+                    result.result.records.len(),
+                    count,
+                    "{host} snapshot={snapshot}"
+                );
+            }
+        }
     }
 
     fn mirror_replica() -> Arc<LiveClusterCoordinator> {
