@@ -2140,9 +2140,11 @@ fn a_first_base_left_uninstalled_then_a_delta_keeps_every_index() {
 /// deadlock, every read returns the right answer, and the indexes agree after.
 #[test]
 fn readers_of_a_table_while_it_is_copied_and_installed() {
-    let _deadline = Deadline::new("readers during a reserved copy", Duration::from_secs(600));
+    let deadline = Deadline::new("readers during a reserved copy", Duration::from_secs(600));
+    deadline.step("build wide store");
     let directory = tempfile::tempdir().expect("temporary store");
     let runtime = Arc::new(wide_store(directory.path()));
+    deadline.step("update wide rows");
     assert_eq!(
         runtime
             .execute_query("UPDATE wide SET grp = 1 WHERE id < 6000")
@@ -2151,9 +2153,11 @@ fn readers_of_a_table_while_it_is_copied_and_installed() {
         6_000
     );
     let stop = Arc::new(AtomicBool::new(false));
+    let (ready, started_workers) = mpsc::channel();
     let spawn = |work: Box<dyn Fn(&RedDBRuntime) + Send>, pause: Duration| {
         let runtime = Arc::clone(&runtime);
         let stop = Arc::clone(&stop);
+        let mut ready = Some(ready.clone());
         std::thread::spawn(move || {
             let (mut longest, mut done) = (Duration::ZERO, 0u64);
             while !stop.load(Ordering::Relaxed) {
@@ -2161,6 +2165,9 @@ fn readers_of_a_table_while_it_is_copied_and_installed() {
                 work(&runtime);
                 longest = longest.max(started.elapsed());
                 done += 1;
+                if let Some(tx) = ready.take() {
+                    tx.send(()).expect("report first operation");
+                }
                 std::thread::sleep(pause);
             }
             (longest, done)
@@ -2210,7 +2217,14 @@ fn readers_of_a_table_while_it_is_copied_and_installed() {
         }),
         Duration::from_millis(5),
     );
-    std::thread::sleep(Duration::from_millis(200));
+    // A fixed head start can expire before the first query has even run.
+    // Keep all four loops running while each completes its first operation.
+    drop(ready);
+    for count in 0..4 {
+        deadline.step(format!("start concurrent workload ({count}/4 ready)"));
+        started_workers.recv().expect("worker started");
+    }
+    deadline.step("copy and install with concurrent readers and writers");
     let started = Instant::now();
     let deferred = runtime
         .checkpoint_deferring_read_collections()
@@ -2220,6 +2234,7 @@ fn readers_of_a_table_while_it_is_copied_and_installed() {
     std::thread::sleep(Duration::from_millis(200));
     stop.store(true, Ordering::Relaxed);
     let report = |name: &str, handle: std::thread::JoinHandle<(Duration, u64)>| {
+        deadline.step(format!("join {name}"));
         let (longest, done) = handle.join().expect(name);
         eprintln!("  {name}: {done} done, longest {longest:?}");
         longest
@@ -2237,6 +2252,7 @@ fn readers_of_a_table_while_it_is_copied_and_installed() {
         longest_write < took + Duration::from_secs(2),
         "a write waited {longest_write:?}"
     );
+    deadline.step("verify both tables after publication");
     check_invariants_on(
         &runtime,
         &["wide".to_string(), "other".to_string()],
