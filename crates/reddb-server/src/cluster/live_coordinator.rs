@@ -2894,8 +2894,8 @@ impl LiveClusterCoordinator {
             }
         }
 
-        // Recheck any work prepared during leader silence before recapturing
-        // the range. A cached proof never substitutes for either WAL digest.
+        // A bounded WAL repair can use election work or warm the index on
+        // first contact. Cached hashes never substitute for either WAL digest.
         if filling_vacancy
             && range.owner() == &self.local_identity
             && self.supervisor.has_valid_cluster_lease()
@@ -2916,7 +2916,7 @@ impl LiveClusterCoordinator {
                         .await
                     {
                         tracing::info!(target: "reddb::cluster", %collection, range_id, target_node_id,
-                            lsn, sent, "mirror resumed from verified election hashes");
+                            lsn, sent, "mirror resumed from verified range hashes");
                         return Ok((sent, lsn));
                     }
                 }
