@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::time::Duration;
 
@@ -6,10 +7,25 @@ use tokio::sync::oneshot;
 
 #[derive(Default)]
 pub(super) struct RepairSlots {
+    last_pass: Mutex<(u64, BTreeSet<String>)>,
     handoff: Mutex<Option<oneshot::Sender<oneshot::Sender<()>>>>,
 }
 
 impl RepairSlots {
+    pub(super) fn start_pass(&self, now_ms: u64, live: &BTreeSet<String>) -> bool {
+        let mut last = self.last_pass.lock();
+        // A returning data member can repair quorum immediately. The
+        // per-mirror stall deadline and the active-pass guard still apply.
+        if now_ms.saturating_sub(last.0) < 250 && last.1 == *live {
+            return false;
+        }
+        last.0 = now_ms;
+        if last.1 != *live {
+            last.1.clone_from(live);
+        }
+        true
+    }
+
     pub(super) async fn run<T: Clone, F: Future<Output = ()>>(
         &self,
         repairs: Vec<T>,
@@ -110,6 +126,21 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::sync::Barrier;
+
+    #[test]
+    fn new_data_member_wakes_repair_without_bypassing_the_next_interval() {
+        let slots = RepairSlots::default();
+        let mut live = BTreeSet::from(["a".to_owned(), "b".to_owned()]);
+        assert!(slots.start_pass(1250, &live));
+        assert!(!slots.start_pass(1370, &live));
+        live.insert("c".to_owned());
+        assert!(slots.start_pass(1370, &live));
+        assert!(!slots.start_pass(1619, &live));
+        assert!(slots.start_pass(1620, &live));
+        live.remove("b");
+        live.insert("d".to_owned());
+        assert!(slots.start_pass(1621, &live));
+    }
 
     #[tokio::test]
     async fn degraded_cluster_uses_spare_slots_only_for_blocked_writes() {

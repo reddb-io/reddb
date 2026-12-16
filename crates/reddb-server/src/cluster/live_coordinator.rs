@@ -1062,8 +1062,6 @@ pub struct LiveClusterCoordinator {
     active_backfills: Mutex<BTreeSet<(String, String, u64)>>,
     /// Guard preventing overlapping background self-healing reconciliation passes.
     reconcile_in_progress: AtomicBool,
-    /// Timestamp (ms since `booted_at`) of the last reconciliation pass.
-    last_reconcile_ms: AtomicU64,
     repair_cursor: AtomicU64,
     repair_slots: repair_slots::RepairSlots,
     blocked_mirror_writes: AtomicU64,
@@ -1144,7 +1142,6 @@ impl LiveClusterCoordinator {
             failover_in_progress: Mutex::new(BTreeSet::new()),
             active_backfills: Mutex::new(BTreeSet::new()),
             reconcile_in_progress: AtomicBool::new(false),
-            last_reconcile_ms: AtomicU64::new(0),
             repair_cursor: AtomicU64::new(0),
             repair_slots: Default::default(),
             blocked_mirror_writes: AtomicU64::new(0),
@@ -3189,10 +3186,6 @@ impl LiveClusterCoordinator {
         if elapsed_ms < min_boot_ms {
             return;
         }
-        let last_ms = self.last_reconcile_ms.load(Ordering::Relaxed);
-        if elapsed_ms.saturating_sub(last_ms) < 250 {
-            return;
-        }
         if self
             .reconcile_in_progress
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -3207,7 +3200,6 @@ impl LiveClusterCoordinator {
             }
         }
         let _guard = ResetFlag(&self.reconcile_in_progress);
-        self.last_reconcile_ms.store(elapsed_ms, Ordering::Relaxed);
 
         self.sync_from_supervisor_log();
         let live_remote = self.supervisor.recently_seen_peers(Duration::from_millis(
@@ -3225,10 +3217,10 @@ impl LiveClusterCoordinator {
             .filter(|p| p.node_id == self.config.node_id || live_remote.contains(&p.node_id))
             .map(|p| p.node_id.clone())
             .collect();
-        if live_data_ids.len() < 2 {
+        let live_set: BTreeSet<String> = live_data_ids.iter().cloned().collect();
+        if !self.repair_slots.start_pass(elapsed_ms, &live_set) || live_data_ids.len() < 2 {
             return;
         }
-        let live_set: BTreeSet<String> = live_data_ids.iter().cloned().collect();
         let peer_wms = self.supervisor.peer_range_watermarks();
         let local_wms = self.range_watermarks.read().clone();
 
