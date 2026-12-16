@@ -6271,7 +6271,7 @@ impl LiveClusterCoordinator {
         requested_commit_policy: Option<CommitPolicy>,
         incoming_hops: u8,
     ) -> RedDBResult<Option<RuntimeQueryResult>> {
-        let params_json = encode_values_json(params);
+        let params_json = encode_values_json(params)?;
         let commit_policy_str = requested_commit_policy
             .map(CommitPolicy::detail_label)
             .unwrap_or_default();
@@ -6468,7 +6468,7 @@ impl LiveClusterCoordinator {
             Err(RedDBError::Query(msg)) if msg == SCATTER_UNAVAILABLE => Ok(None),
             result => result.map(Some),
         };
-        let params_json = encode_values_json(params);
+        let params_json = encode_values_json(params)?;
         let mut completed = None;
 
         for scatter_round in 0..8usize {
@@ -7467,7 +7467,7 @@ impl LiveClusterCoordinator {
         if remote_peers.is_empty() {
             return Ok(());
         }
-        let params_json = encode_values_json(params);
+        let params_json = encode_values_json(params)?;
         let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
         let mut set = JoinSet::new();
         for peer in remote_peers {
@@ -8128,7 +8128,12 @@ impl LiveClusterCoordinator {
         req: ClusterForwardRequest,
     ) -> ClusterForwardReply {
         self.sync_from_supervisor_log();
-        let params = decode_values_json(&req.params_json);
+        let Ok(params) = decode_values_json(&req.params_json) else {
+            return ClusterForwardReply {
+                error: "invalid forwarded parameters".into(),
+                ..Default::default()
+            };
+        };
         let commit_policy = if req.commit_policy.is_empty() {
             None
         } else {
@@ -8221,9 +8226,8 @@ impl LiveClusterCoordinator {
             };
         }
 
-        match exec {
-            Ok(res) => {
-                let mut reply = encode_runtime_result_to_forward_reply(res);
+        match exec.and_then(encode_runtime_result_to_forward_reply) {
+            Ok(mut reply) => {
                 reply.served_ranges = local_served_ranges;
                 reply
             }
@@ -10055,27 +10059,27 @@ fn format_sql_literal(val: &Value) -> String {
     }
 }
 
-fn encode_values_json(params: &[Value]) -> Vec<u8> {
+fn encode_values_json(params: &[Value]) -> RedDBResult<Vec<u8>> {
     if params.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let arr: Vec<serde_json::Value> = params.iter().map(value_to_serde_json).collect();
-    serde_json::to_vec(&arr).unwrap_or_default()
+    let arr = params
+        .iter()
+        .map(value_to_serde_json)
+        .collect::<RedDBResult<Vec<_>>>()?;
+    serde_json::to_vec(&arr).map_err(|e| RedDBError::Query(e.to_string()))
 }
 
-fn decode_values_json(bytes: &[u8]) -> Vec<Value> {
+fn decode_values_json(bytes: &[u8]) -> serde_json::Result<Vec<Value>> {
     if bytes.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let Ok(serde_json::Value::Array(arr)) = serde_json::from_slice::<serde_json::Value>(bytes)
-    else {
-        return Vec::new();
-    };
-    arr.into_iter().map(serde_json_to_value).collect()
+    let arr = serde_json::from_slice::<Vec<serde_json::Value>>(bytes)?;
+    Ok(arr.into_iter().map(serde_json_to_value).collect())
 }
 
-fn value_to_serde_json(val: &Value) -> serde_json::Value {
-    match val {
+fn value_to_serde_json(val: &Value) -> RedDBResult<serde_json::Value> {
+    Ok(match val {
         Value::Null => serde_json::Value::Null,
         Value::Boolean(b) => serde_json::Value::Bool(*b),
         Value::Integer(i) | Value::BigInt(i) | Value::Duration(i) => {
@@ -10090,11 +10094,16 @@ fn value_to_serde_json(val: &Value) -> serde_json::Value {
         Value::Timestamp(t) | Value::TimestampMs(t) => serde_json::Value::Number((*t).into()),
         Value::Date(d) => serde_json::Value::Number((*d).into()),
         Value::Port(p) => serde_json::Value::Number((*p).into()),
-        Value::Array(items) => {
-            serde_json::Value::Array(items.iter().map(value_to_serde_json).collect())
-        }
+        Value::Array(items) => serde_json::Value::Array(
+            items
+                .iter()
+                .map(value_to_serde_json)
+                .collect::<RedDBResult<_>>()?,
+        ),
+        Value::Json(_) | Value::Vector(_) => serde_json::from_str(&val.to_json().to_string())
+            .map_err(|e| RedDBError::Query(e.to_string()))?,
         other => serde_json::Value::String(format!("{other:?}")),
-    }
+    })
 }
 
 fn serde_json_to_value(val: serde_json::Value) -> Value {
@@ -10143,29 +10152,45 @@ fn forward_error(err: &RedDBError) -> String {
     }
 }
 
-fn encode_runtime_result_to_forward_reply(res: RuntimeQueryResult) -> ClusterForwardReply {
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ForwardRows {
+    columns: Vec<String>,
+    rows: Vec<serde_json::Map<String, serde_json::Value>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unsigned: Vec<(usize, String)>,
+}
+
+fn encode_runtime_result_to_forward_reply(
+    res: RuntimeQueryResult,
+) -> RedDBResult<ClusterForwardReply> {
     let mut rows_out = Vec::with_capacity(res.result.records.len());
+    let mut unsigned = Vec::new();
     for rec in &res.result.records {
         let mut obj = serde_json::Map::new();
         for (k, v) in rec.iter_fields() {
-            obj.insert(k.to_string(), value_to_serde_json(v));
+            // Positive JSON numbers alone cannot distinguish i64 from u64.
+            if matches!(v, Value::UnsignedInteger(_)) {
+                unsigned.push((rows_out.len(), k.to_string()));
+            }
+            obj.insert(k.to_string(), value_to_serde_json(v)?);
         }
-        rows_out.push(serde_json::Value::Object(obj));
+        rows_out.push(obj);
     }
-    let envelope = serde_json::json!({
-        "columns": res.result.columns,
-        "rows": rows_out,
-    });
-    ClusterForwardReply {
+    let envelope = ForwardRows {
+        columns: res.result.columns,
+        rows: rows_out,
+        unsigned,
+    };
+    Ok(ClusterForwardReply {
         ok: true,
         statement_type: res.statement_type.to_string(),
         affected: res.affected_rows,
-        rows_json: serde_json::to_vec(&envelope).unwrap_or_default(),
+        rows_json: serde_json::to_vec(&envelope).map_err(|e| RedDBError::Query(e.to_string()))?,
         bookmark: res.bookmark.unwrap_or_default(),
         error: String::new(),
         moved_json: Vec::new(),
         served_ranges: Vec::new(),
-    }
+    })
 }
 
 fn decode_forward_reply_to_runtime_result(
@@ -10185,25 +10210,27 @@ fn decode_forward_reply_to_runtime_result(
 
     let mut unified = UnifiedResult::empty();
     if !reply.rows_json.is_empty() {
-        if let Ok(serde_json::Value::Object(env)) =
-            serde_json::from_slice::<serde_json::Value>(&reply.rows_json)
-        {
-            if let Some(serde_json::Value::Array(cols)) = env.get("columns") {
-                unified.columns = cols
-                    .iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect();
+        let env: ForwardRows = serde_json::from_slice(&reply.rows_json)
+            .map_err(|_| RedDBError::Query(SCATTER_UNAVAILABLE.into()))?;
+        unified.columns = env.columns;
+        for row in env.rows {
+            let mut record = UnifiedRecord::new();
+            for (key, value) in row {
+                record.set(key.as_str(), serde_json_to_value(value));
             }
-            if let Some(serde_json::Value::Array(rows)) = env.get("rows") {
-                for row in rows {
-                    if let serde_json::Value::Object(map) = row {
-                        let mut record = UnifiedRecord::new();
-                        for (k, v) in map {
-                            record.set(k.as_str(), serde_json_to_value(v.clone()));
-                        }
-                        unified.push(record);
-                    }
+            unified.push(record);
+        }
+        for (index, key) in env.unsigned {
+            let Some(record) = unified.records.get_mut(index) else {
+                return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
+            };
+            match record.get(&key) {
+                Some(Value::Integer(n)) if *n >= 0 => {
+                    let value = Value::UnsignedInteger(*n as u64);
+                    record.set(key.as_str(), value);
                 }
+                Some(Value::UnsignedInteger(_)) => {}
+                _ => return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into())),
             }
         }
     }
@@ -11545,6 +11572,34 @@ fn row_field_ci<'a>(row: &'a crate::storage::RowData, col: &str) -> Option<&'a V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forwarded_native_rows_keep_nested_json_and_unsigned_time() {
+        let mut result = build_count_star_result("", 1);
+        let row = &mut result.result.records[0];
+        let time = Value::UnsignedInteger(1_796_602_200_000_000_000);
+        let body = Value::Json(br#"{"visits":[1,2]}"#.to_vec());
+        row.set("timestamp", time.clone());
+        row.set("body", body.clone());
+        row.set("visits", Value::Json(b"[1,2]".to_vec()));
+        let reply = encode_runtime_result_to_forward_reply(result).unwrap();
+        let decoded = decode_forward_reply_to_runtime_result("", reply).unwrap();
+        let row = &decoded.result.records[0];
+        assert_eq!(row.get("timestamp"), Some(&time));
+        assert_eq!(row.get("count"), Some(&Value::Integer(1)));
+        assert_eq!(row.get("body").unwrap().to_json(), body.to_json());
+        assert_eq!(row.get("visits").unwrap().to_json().to_string(), "[1,2]");
+    }
+
+    #[test]
+    fn damaged_forwarding_never_looks_like_an_empty_or_partial_result() {
+        assert!(decode_values_json(b"[1,").is_err());
+        let mut reply =
+            encode_runtime_result_to_forward_reply(build_count_star_result("", 1)).unwrap();
+        assert!(!String::from_utf8_lossy(&reply.rows_json).contains("unsigned"));
+        reply.rows_json = br#"{"columns":["count"],"rows":[{"count":1},null]}"#.to_vec();
+        assert!(decode_forward_reply_to_runtime_result("", reply).is_err());
+    }
 
     #[test]
     fn replicated_mutations_need_matching_wal_coverage() {
