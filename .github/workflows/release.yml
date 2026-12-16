@@ -601,7 +601,7 @@ jobs:
         run: sccache --show-stats || true
 
   artifact-sizes:
-    # PLAN.md B2 — measure static binary and image size (non-blocking warning report).
+    # Images are measured separately by digest after signing.
     name: Artifact Size Report
     needs:
       - plan
@@ -626,9 +626,9 @@ jobs:
         with:
           shared-key: release-artifact-size-rust-1.91.0
           cache-on-failure: "true"
-      - name: Measure binary and image size
+      - name: Measure static binary size
         continue-on-error: true
-        run: make artifact-size
+        run: make binary-size
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
@@ -959,7 +959,7 @@ jobs:
           - \`checksums.txt\` / \`SHA256SUMS\`: aggregate SHA-256 manifest for release binaries and SBOMs.
           - \`red-${TAG}.spdx.json\` / \`red-${TAG}.cyclonedx.json\`: source SBOMs for the release.
           - [Nano ESP32 installer](https://docs.reddb.io/guide/nano-esp32/). Experimental recovery firmware ships separately when available as \`reddb-nano-esp32-${TAG#v}.tar.gz\` with its own \`.sha256\` file. The image replaces flash contents.
-          - \`artifact-sizes.md\`: non-blocking size report from the release workflow, not an installer input.
+          - \`artifact-sizes.md\`: static binary size report. Published image sizes are in the workflow summary.
           MARKDOWN
           echo "---- composed body ----"
           cat release-body.md
@@ -1438,6 +1438,8 @@ jobs:
       - plan
       - platforms
       - publish-github
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -1547,6 +1549,8 @@ jobs:
       - plan
       - platforms
       - publish-github
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -1643,6 +1647,18 @@ jobs:
         run: |
           set -euo pipefail
           cosign sign --yes "${IMAGE}@${DIGEST}"
+
+  check-server-image:
+    needs: publish-docker
+    uses: ./.github/workflows/check-images.yml
+    with:
+      image: ghcr.io/${{ github.repository }}@${{ needs.publish-docker.outputs.digest }}
+
+  check-client-image:
+    needs: publish-client-image
+    uses: ./.github/workflows/check-images.yml
+    with:
+      image: ghcr.io/${{ github.repository }}-client@${{ needs.publish-client-image.outputs.digest }}
 
   # ===========================================================================
   # publish-python — Build and upload reddb wheels to PyPI.

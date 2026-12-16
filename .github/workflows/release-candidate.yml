@@ -309,6 +309,8 @@ jobs:
   staging-image:
     name: Build STG candidate image
     if: inputs.staging_only
+    outputs:
+      digest: ${{ steps.image.outputs.digest }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     permissions:
@@ -382,3 +384,9 @@ jobs:
         with:
           name: staging-candidate-${{ github.sha }}
           path: staging-candidate/
+
+  check-staging-image:
+    needs: staging-image
+    uses: ./.github/workflows/check-images.yml
+    with:
+      image: ghcr.io/${{ github.repository }}@${{ needs.staging-image.outputs.digest }}

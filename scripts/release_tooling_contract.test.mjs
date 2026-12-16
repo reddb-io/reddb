@@ -208,6 +208,10 @@ test("Docker release images publish from GitHub Actions under reddb-io GHCR only
     assert.ok(publishClient.includes('/red_client-linux-' + cpu + '-static docker-bin/'));
     assert.ok(publishDocker.includes('/red-linux-' + cpu + ' docker-bin/'));
   }
+  assert.doesNotMatch(releaseWorkflow, /run: make artifact-size/);
+  for (const job of ["publish-docker", "publish-client-image"]) {
+    assert.ok(releaseWorkflow.includes("@" + "${{ needs." + job + ".outputs.digest }}"));
+  }
   assert.match(publishDocker, /file: docker\/Dockerfile\.release/);
 
   for (const [jobName, job, imagePattern] of [
