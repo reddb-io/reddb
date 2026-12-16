@@ -66,6 +66,9 @@ for (const route of Object.values(JSON.parse(require('node:fs').readFileSync(0, 
         self.assertEqual(jobs['build']['needs'], jobs['build-addon']['needs'])
         self.assertEqual(jobs['build']['if'], jobs['build-addon']['if'])
         self.assertEqual(jobs['build-addon']['strategy']['matrix'], jobs['verify-native-sdk']['strategy']['matrix'])
+        for job in ('build-addon', 'verify-native-sdk'):
+            node = next(step for step in jobs[job]['steps'] if step.get('uses', '').startswith('actions/setup-node@'))
+            self.assertEqual(node['with']['node-version'], '22')
         self.assertIn('verify-native-sdk', jobs['publish-github']['needs'])
         docs = jobs['publish-docs']['steps'][0]['run']
         self.assertIn('docs.yml/dispatches', docs)

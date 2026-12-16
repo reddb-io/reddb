@@ -432,11 +432,6 @@ jobs:
             '
           sudo chown -R "$(id -u):$(id -g)" target/${{ matrix.target }}
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
-        if: "!matrix.cross"
-        with:
-          node-version: '22'
-
       - name: Strip (Linux native)
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         run: |
@@ -608,6 +603,10 @@ jobs:
           shared-key: release-addon-${{ runner.os }}-${{ matrix.target }}
           workspaces: drivers/node -> target
 
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '22'
+
       - name: Build + smoke-test Node addon (in-process embedded engine)
         # `@reddb-io/sdk` loads this as `reddb.node` instead of spawning `red`.
         # Only legs that run on their own architecture build it, because an
@@ -662,6 +661,10 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: addon-${{ matrix.asset_name }}
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '22'
+
       - name: SDK integration tests with the release addon
         shell: bash
         env:
