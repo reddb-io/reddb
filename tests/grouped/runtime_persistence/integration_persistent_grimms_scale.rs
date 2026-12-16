@@ -13,7 +13,8 @@ const EDGE_COUNT: usize = 46_202;
 const TABLE_ROWS: usize = 53_946;
 const NODE_BATCH: usize = 512;
 const EDGE_BATCH: usize = 512;
-const TABLE_BATCH: usize = 1_024;
+// Keep each INSERT within the parser token budget without reducing TABLE_ROWS.
+const TABLE_BATCH: usize = 512;
 
 #[test]
 #[ignore = "persistent grimms-scale fixture"]

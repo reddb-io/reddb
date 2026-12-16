@@ -32,6 +32,17 @@ impl UnifiedStore {
         self.resident.reserve_entity_ids(n)
     }
 
+    pub(crate) fn reserve_user_id_floor(&self) {
+        if self.is_paged()
+            && !self.is_read_only()
+            && self.next_entity_id_snapshot() < crate::storage::FIRST_USER_ENTITY_ID
+        {
+            let id = self.next_entity_id();
+            self.boot_metadata_id.store(id.raw(), Ordering::Release);
+        }
+        self.register_entity_id(EntityId::new(crate::storage::FIRST_USER_ENTITY_ID - 1));
+    }
+
     pub(crate) fn register_entity_id(&self, id: EntityId) {
         self.resident.register_entity_id(id)
     }
@@ -93,29 +104,29 @@ impl UnifiedStore {
     /// Uses compact binary encoding with varint for efficient storage.
     /// No JSON - pure binary with pages and indices.
     pub fn save_to_file(&self, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
-        let buf = self.to_binary_dump_bytes();
+        let buf = self.to_binary_dump_bytes()?;
         reddb_file::write_native_store_bytes_atomically(path, &buf)?;
         Ok(())
     }
 
-    pub(crate) fn to_binary_dump_bytes(&self) -> Vec<u8> {
+    pub(crate) fn to_binary_dump_bytes(&self) -> Result<Vec<u8>, StoreError> {
         self.encode_binary_dump(|| self.set_format_version(STORE_VERSION_CURRENT))
     }
 
-    pub(crate) fn basebackup_dump_bytes(&self) -> Vec<u8> {
+    pub(crate) fn basebackup_dump_bytes(&self) -> Result<Vec<u8>, StoreError> {
         // A backup has its own format header. Exporting it must not change the
         // codec of the live pager or the stream already sent to other replicas.
         self.encode_binary_dump(|| {})
     }
 
-    fn encode_binary_dump(&self, before_footer: impl FnOnce()) -> Vec<u8> {
+    fn encode_binary_dump(&self, before_footer: impl FnOnce()) -> Result<Vec<u8>, StoreError> {
         let _vault_guard = self.vault_publication_lock.lock();
         let pending_vault_versions = self.pending_vault_versions.read();
         let (_, excluded) = self.snapshot_manager.get().map_or_else(
             || (0, Default::default()),
             |manager| manager.checkpoint_excluded_state(),
         );
-        self.resident.snapshot_bytes_with_compression(
+        self.resident.try_snapshot_bytes_with_compression(
             &pending_vault_versions,
             &excluded,
             |name| self.dense_checkpoint_rows(name),
@@ -159,7 +170,7 @@ mod aux_metadata_dump_tests {
         let old =
             UnifiedEntity::table_row(EntityId::new(1), "rows", 1, vec![Value::text("snapshot")]);
         store.insert_auto("rows", old).expect("snapshot row");
-        let snapshot = store.to_binary_dump_bytes();
+        let snapshot = store.to_binary_dump_bytes().expect("encode test snapshot");
         crate::storage::EmbeddedRdbArtifact::create_with_snapshot(&path, &snapshot)
             .expect("artifact");
         let newer = UnifiedEntity::table_row(
@@ -214,7 +225,7 @@ mod aux_metadata_dump_tests {
         store.create_collection("k").expect("create collection");
         store.set_aux_metadata(b"contract-blob".to_vec());
 
-        let bytes = store.to_binary_dump_bytes();
+        let bytes = store.to_binary_dump_bytes().expect("encode test snapshot");
         let reloaded = UnifiedStore::load_from_bytes(&bytes).expect("reload dump");
 
         assert_eq!(reloaded.aux_metadata(), b"contract-blob".to_vec());
@@ -223,7 +234,7 @@ mod aux_metadata_dump_tests {
     #[test]
     fn empty_aux_metadata_round_trips_as_empty() {
         let store = UnifiedStore::with_config(UnifiedStoreConfig::default());
-        let bytes = store.to_binary_dump_bytes();
+        let bytes = store.to_binary_dump_bytes().expect("encode test snapshot");
         let reloaded = UnifiedStore::load_from_bytes(&bytes).expect("reload dump");
 
         assert!(reloaded.aux_metadata().is_empty());
@@ -243,7 +254,7 @@ mod aux_metadata_dump_tests {
                 ),
             )
             .expect("config row");
-        let mut legacy = store.to_binary_dump_bytes();
+        let mut legacy = store.to_binary_dump_bytes().expect("encode test snapshot");
         let canonical = b"red.queue.meta";
         let old = b"red_queue_meta";
         let mut replacements = 0;
@@ -273,7 +284,9 @@ mod aux_metadata_dump_tests {
                 .collection(),
             "red.queue.meta"
         );
-        let republished = migrated.to_binary_dump_bytes();
+        let republished = migrated
+            .to_binary_dump_bytes()
+            .expect("republish migrated rows");
         assert!(
             republished.windows(old.len()).all(|window| window != old),
             "new snapshots must not republish legacy identities"

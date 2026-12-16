@@ -43,6 +43,7 @@ fn restore_to_target_time_skips_records_after_t() {
     // Snapshot at t=100, base_lsn=0.
     let primary = RedDB::open(&primary_path).unwrap();
     primary.flush().unwrap();
+    drop(primary); // Archive the closed checkpoint, including on Windows.
     let snapshot_prefix = snapshot_dir.to_string_lossy().to_string();
     let snapshot_key = archive_snapshot(
         &LocalBackend,
@@ -65,7 +66,6 @@ fn restore_to_target_time_skips_records_after_t() {
         },
     )
     .unwrap();
-    drop(primary);
 
     // 10 records: lsn=1..10, timestamps 200..1100 in steps of 100.
     // Pick T_mid = 600 → records with ts <= 600 (lsn 1..5) apply,

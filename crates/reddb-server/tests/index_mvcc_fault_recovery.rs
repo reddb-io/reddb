@@ -15,7 +15,9 @@ const TABLE: &str = "platform_databases";
 const KEY: &[u8] = b"org-a";
 
 fn open(path: &Path) -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("open persistent runtime")
+    // Posting corruption below targets the in-memory hash and B-tree implementations.
+    RedDBRuntime::with_options(RedDBOptions::persistent(path).with_bounded_disk_residency(false))
+        .expect("open persistent runtime")
 }
 
 fn execute(runtime: &RedDBRuntime, sql: &str) {

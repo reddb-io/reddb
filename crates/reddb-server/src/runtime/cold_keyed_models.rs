@@ -7,6 +7,99 @@ use reddb_engine::storage::collection_read::{CollectionCursor, PagedCollection};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+fn expire_rows(rt: &RedDBRuntime, name: &str) {
+    let manager = rt.db().store().get_collection(name).unwrap();
+    for mut entity in manager.query_all(|_| true) {
+        entity.created_at = 1;
+        if let EntityData::Row(row) = &mut entity.data {
+            if let Some(named) = &mut row.named {
+                named.insert("created_at".into(), Value::UnsignedInteger(1));
+            }
+            if let Some(schema) = &row.schema {
+                let index = schema
+                    .iter()
+                    .position(|field| field == "created_at")
+                    .unwrap();
+                row.columns[index] = Value::UnsignedInteger(1);
+            }
+        }
+        manager.update(entity).unwrap();
+    }
+}
+
+#[test]
+fn mutable_retention_ties_are_bounded_and_resume_after_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("retention.rdb");
+    {
+        let mut rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        rt.stop_background_tasks_for_test();
+        rt.execute_query("CREATE TABLE events (id INTEGER) WITH timestamps = true")
+            .unwrap();
+        rt.execute_query("INSERT INTO events (id) VALUES (1), (2), (3), (4), (5)")
+            .unwrap();
+        expire_rows(&rt, "events");
+        rt.flush().unwrap();
+        rt.execute_query("ALTER COLLECTION events SET RETENTION 1 s")
+            .unwrap();
+        rt.sweep_retention_tick(2);
+        rt.execute_query("ALTER COLLECTION events UNSET RETENTION")
+            .unwrap();
+        let rows = rt.execute_query("SELECT id FROM events").unwrap();
+        assert_eq!(
+            rows.result.records.len(),
+            3,
+            "one tick removes exactly two tied rows"
+        );
+        rt.execute_query("ALTER COLLECTION events SET RETENTION 1 s")
+            .unwrap();
+    }
+    {
+        let mut rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        rt.stop_background_tasks_for_test();
+        let mut previous = 3;
+        for _ in 0..10 {
+            rt.sweep_retention_tick(2);
+            rt.execute_query("ALTER COLLECTION events UNSET RETENTION")
+                .unwrap();
+            let remaining = rt
+                .execute_query("SELECT id FROM events")
+                .unwrap()
+                .result
+                .records
+                .len();
+            assert!(remaining <= previous && previous - remaining <= 2);
+            previous = remaining;
+            if remaining <= 1 {
+                break;
+            }
+            rt.execute_query("ALTER COLLECTION events SET RETENTION 1 s")
+                .unwrap();
+        }
+        assert_eq!(
+            previous, 1,
+            "the cursor eventually passes old versions after boot"
+        );
+        rt.execute_query("ALTER COLLECTION events SET RETENTION 1 s")
+            .unwrap();
+    }
+    {
+        let mut rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        rt.stop_background_tasks_for_test();
+        for _ in 0..10 {
+            rt.sweep_retention_tick(2);
+        }
+        rt.execute_query("ALTER COLLECTION events UNSET RETENTION")
+            .unwrap();
+        assert!(rt
+            .execute_query("SELECT id FROM events")
+            .unwrap()
+            .result
+            .records
+            .is_empty());
+    }
+}
+
 #[test]
 fn mutable_scan_budget_is_shared_and_rotates_between_collections() {
     let rt = RedDBRuntime::in_memory().unwrap();
@@ -18,23 +111,7 @@ fn mutable_scan_budget_is_shared_and_rotates_between_collections() {
         .unwrap();
         rt.execute_query(&format!("INSERT INTO {name} (id) VALUES (1), (2)"))
             .unwrap();
-        let manager = rt.db().store().get_collection(name).unwrap();
-        for mut entity in manager.query_all(|_| true) {
-            entity.created_at = 1;
-            if let EntityData::Row(row) = &mut entity.data {
-                if let Some(named) = &mut row.named {
-                    named.insert("created_at".into(), Value::UnsignedInteger(1));
-                }
-                if let Some(schema) = &row.schema {
-                    let index = schema
-                        .iter()
-                        .position(|field| field == "created_at")
-                        .unwrap();
-                    row.columns[index] = Value::UnsignedInteger(1);
-                }
-            }
-            manager.update(entity).unwrap();
-        }
+        expire_rows(&rt, name);
         rt.execute_query(&format!("ALTER COLLECTION {name} SET RETENTION 1 d"))
             .unwrap();
     }

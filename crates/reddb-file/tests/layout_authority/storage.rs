@@ -929,7 +929,7 @@ fn server_does_not_redeclare_native_store_file_contracts() {
     let native_compact: String = impl_file.split_whitespace().collect();
     assert!(
         impl_file.contains("reddb_engine::storage::resident_store::ResidentStore::from_snapshot")
-            && native_compact.contains("self.resident.snapshot_bytes_with_compression("),
+            && native_compact.contains("self.resident.try_snapshot_bytes_with_compression("),
         "native store must use the shared resident snapshot reader and writer"
     );
 

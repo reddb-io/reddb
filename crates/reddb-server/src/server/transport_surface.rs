@@ -140,7 +140,14 @@ fn section<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
 /// across lines (`"a"` / `| "b" => …`).
 fn match_arm_literals(table: &'static str, indent: &str) -> Vec<&'static str> {
     let mut names = Vec::new();
-    for line in table.lines() {
+    // Source inspection precedes cfg expansion. Only include the next
+    // match arm if it is present in the compiled transport.
+    let mut lines = table.lines();
+    while let Some(line) = lines.next() {
+        if !cfg!(target_os = "wasi") && line.trim() == r#"#[cfg(target_os = "wasi")]"# {
+            lines.next();
+            continue;
+        }
         let Some(rest) = line.strip_prefix(indent) else {
             continue;
         };

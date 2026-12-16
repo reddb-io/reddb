@@ -26,12 +26,32 @@ use reddb::{
     OPT_IN_METADATA_JOURNAL_RETENTION,
 };
 
-fn reset_env() {
-    std::env::remove_var("REDDB_META_JSON_SIDECAR");
-    std::env::remove_var("REDDB_SEQN_JOURNAL");
-    std::env::remove_var("REDDB_SEQN_JOURNAL_RETENTION");
-    std::env::remove_var("REDDB_SHM_PROVISION");
-    std::env::remove_var("REDDB_FOLD_DWB_INTO_WAL");
+// Every runtime open can change process-global layout defaults, even in
+// unrelated tests in the same integration binary.
+fn ran_in_clean_process() -> bool {
+    const CHILD: &str = "REDDB_TIER_TEST_CHILD";
+    let thread = std::thread::current();
+    let name = thread.name().expect("named test thread");
+    if std::env::var(CHILD).as_deref() == Ok(name) {
+        return false;
+    }
+    let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+        .args(["--exact", name])
+        .env(CHILD, name)
+        .env_remove("REDDB_META_JSON_SIDECAR")
+        .env_remove("REDDB_SEQN_JOURNAL")
+        .env_remove("REDDB_SEQN_JOURNAL_RETENTION")
+        .env_remove("REDDB_SHM_PROVISION")
+        .env_remove("REDDB_FOLD_DWB_INTO_WAL")
+        .output()
+        .expect("run isolated tier test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{name}: {stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    true
 }
 
 fn open_at_layout(prefix: &str, layout: StorageLayout) -> (RedDBRuntime, support::TempDbFile) {
@@ -43,8 +63,9 @@ fn open_at_layout(prefix: &str, layout: StorageLayout) -> (RedDBRuntime, support
 
 #[test]
 fn minimal_tier_defaults_all_toggles_off() {
-    let _g = crate::config_tier_shared::tier_state_lock();
-    reset_env();
+    if ran_in_clean_process() {
+        return;
+    }
     let (_rt, _path) = open_at_layout("minimal", StorageLayout::Minimal);
 
     assert!(!meta_json_sidecar_enabled(), "meta.json off for Minimal");
@@ -59,8 +80,9 @@ fn minimal_tier_defaults_all_toggles_off() {
 
 #[test]
 fn standard_tier_provisions_shm_only() {
-    let _g = crate::config_tier_shared::tier_state_lock();
-    reset_env();
+    if ran_in_clean_process() {
+        return;
+    }
     let (_rt, _path) = open_at_layout("standard", StorageLayout::Standard);
 
     assert!(!meta_json_sidecar_enabled(), "meta.json off for Standard");
@@ -76,8 +98,9 @@ fn standard_tier_provisions_shm_only() {
 
 #[test]
 fn performance_tier_routes_logs_to_file() {
-    let _g = crate::config_tier_shared::tier_state_lock();
-    reset_env();
+    if ran_in_clean_process() {
+        return;
+    }
     let (_rt, _path) = open_at_layout("performance", StorageLayout::Performance);
 
     assert!(shm_provisioning_enabled(), "-shm ON for Performance");
@@ -97,8 +120,9 @@ fn performance_tier_routes_logs_to_file() {
 
 #[test]
 fn max_tier_enables_all_toggles() {
-    let _g = crate::config_tier_shared::tier_state_lock();
-    reset_env();
+    if ran_in_clean_process() {
+        return;
+    }
     let (_rt, _path) = open_at_layout("max", StorageLayout::Max);
 
     assert!(meta_json_sidecar_enabled(), "meta.json ON for Max");
@@ -119,8 +143,9 @@ fn max_tier_enables_all_toggles() {
 #[test]
 fn layout_overrides_win_over_tier_default() {
     use reddb::LogRoutingOverrides;
-    let _g = crate::config_tier_shared::tier_state_lock();
-    reset_env();
+    if ran_in_clean_process() {
+        return;
+    }
     let guard = support::temp_db_file("overrides");
     let override_dest = LogDestination::Syslog;
     let overrides = LayoutOverrides {

@@ -528,8 +528,17 @@ impl UnifiedStore {
                 }
             }
             let stale: Vec<EntityId> = stale.into_iter().map(|(id, _)| id).collect();
+            let reserved = if collection == "red.storage.metadata"
+                && key == "physical"
+                && publication.is_none()
+                && self.next_entity_id_snapshot() == crate::storage::FIRST_USER_ENTITY_ID
+            {
+                self.boot_metadata_id.swap(0, Ordering::AcqRel)
+            } else {
+                0
+            };
             let entity = UnifiedEntity::new(
-                EntityId::new(0),
+                EntityId::new(reserved),
                 EntityKind::TableRow {
                     table: Arc::from(collection),
                     row_id: 0,

@@ -824,12 +824,13 @@ mod grpc_query_value_tests {
 
     #[test]
     fn grpc_query_enforces_ack_n_commit_policy_fail_closed() {
-        let _env_lock = env_lock().lock().expect("env lock");
-        let _env = EnvGuard::set(&[
+        if crate::ran_with_test_env(&[
             ("RED_PRIMARY_COMMIT_POLICY", "ack_n=1"),
             ("RED_REPLICATION_ACK_TIMEOUT_MS", "20"),
             ("RED_COMMIT_FAIL_ON_TIMEOUT", "false"),
-        ]);
+        ]) {
+            return;
+        }
         let data_path = temp_data_path("grpc_ack_n_timeout");
         cleanup(&data_path);
 
@@ -1103,8 +1104,9 @@ mod grpc_query_value_tests {
 
     #[tokio::test]
     async fn grpc_query_honors_per_request_commit_policy() {
-        let _env_lock = env_lock().lock().expect("env lock");
-        let _env = EnvGuard::set(&[("RED_PRIMARY_COMMIT_POLICY", "ack_n=1")]);
+        if crate::ran_with_test_env(&[("RED_PRIMARY_COMMIT_POLICY", "ack_n=1")]) {
+            return;
+        }
         let runtime = RedDBRuntime::with_options(
             crate::api::RedDBOptions::in_memory()
                 .with_replication(crate::replication::ReplicationConfig::primary()),
@@ -1230,39 +1232,6 @@ mod grpc_query_value_tests {
                 kind: Some(Kind::TextValue("Alice".to_string())),
             },
         ]
-    }
-
-    fn env_lock() -> &'static std::sync::Mutex<()> {
-        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-        LOCK.get_or_init(|| std::sync::Mutex::new(()))
-    }
-
-    struct EnvGuard {
-        previous: Vec<(&'static str, Option<String>)>,
-    }
-
-    impl EnvGuard {
-        fn set(vars: &[(&'static str, &'static str)]) -> Self {
-            let previous = vars
-                .iter()
-                .map(|(key, _)| (*key, std::env::var(key).ok()))
-                .collect();
-            for (key, value) in vars {
-                std::env::set_var(key, value);
-            }
-            Self { previous }
-        }
-    }
-
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            for (key, value) in self.previous.iter().rev() {
-                match value {
-                    Some(value) => std::env::set_var(key, value),
-                    None => std::env::remove_var(key),
-                }
-            }
-        }
     }
 
     fn temp_data_path(name: &str) -> std::path::PathBuf {

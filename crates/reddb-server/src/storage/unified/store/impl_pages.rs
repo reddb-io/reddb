@@ -1708,6 +1708,7 @@ impl UnifiedStore {
             replayed_turbo_inserts: parking_lot::Mutex::new(HashMap::new()),
             replayed_probabilistic_deltas: parking_lot::Mutex::new(Vec::new()),
             result_cache_epoch: Arc::new(result_cache_epoch::ResultCacheEpochState::default()),
+            boot_metadata_id: AtomicU64::new(0),
             snapshot_manager: std::sync::OnceLock::new(),
             checkpoint_compression: std::sync::OnceLock::new(),
             embedded_commit_session: std::sync::OnceLock::new(),
@@ -1963,6 +1964,7 @@ impl UnifiedStore {
             replayed_turbo_inserts: parking_lot::Mutex::new(HashMap::new()),
             replayed_probabilistic_deltas: parking_lot::Mutex::new(Vec::new()),
             result_cache_epoch: Arc::new(result_cache_epoch::ResultCacheEpochState::default()),
+            boot_metadata_id: AtomicU64::new(0),
             snapshot_manager: std::sync::OnceLock::new(),
             checkpoint_compression: std::sync::OnceLock::new(),
             embedded_commit_session: std::sync::OnceLock::new(),
@@ -5284,8 +5286,14 @@ mod checkpoint_work_tests {
         store.persist().expect("checkpoint");
         store.insert_auto("rows", row(2, 2)).expect("append");
         CHECKPOINT_SERIALIZED_ROWS.with(|count| count.set(0));
+        CHECKPOINT_REPUBLISHED.with(|log| log.borrow_mut().clear());
         store.persist().expect("inline append checkpoint");
-        assert_eq!(CHECKPOINT_SERIALIZED_ROWS.with(|count| count.get()), 0);
+        assert_eq!(
+            CHECKPOINT_SERIALIZED_ROWS.with(|count| count.get()),
+            0,
+            "unexpected republish: {:?}",
+            CHECKPOINT_REPUBLISHED.with(|log| log.borrow().clone())
+        );
         store
             .get_collection("rows")
             .expect("rows")

@@ -263,6 +263,30 @@ impl RedDBRuntime {
         pool_config: ConnectionPoolConfig,
         resource_limits: super::resource_limits::ResourceLimits,
     ) -> RedDBResult<Self> {
+        // Native Windows hosts may enter with a 1 MiB stack. Recovery
+        // includes both page replay and runtime catalog reconstruction.
+        #[cfg(windows)]
+        if options
+            .data_path
+            .as_ref()
+            .is_some_and(|path| path.is_file())
+        {
+            return std::thread::Builder::new()
+                .name("reddb-recovery".into())
+                .stack_size(8 * 1024 * 1024)
+                .spawn(move || Self::open_runtime(options, pool_config, resource_limits))
+                .map_err(|error| RedDBError::Internal(format!("start recovery: {error}")))?
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        }
+        Self::open_runtime(options, pool_config, resource_limits)
+    }
+
+    fn open_runtime(
+        options: RedDBOptions,
+        pool_config: ConnectionPoolConfig,
+        resource_limits: super::resource_limits::ResourceLimits,
+    ) -> RedDBResult<Self> {
         options
             .replication
             .validate_failover_profile()
@@ -955,7 +979,7 @@ impl RedDBRuntime {
         {
             let sys = SystemInfo::collect();
             let store = runtime.inner.db.snapshot().store();
-            let _ = store.with_boot_system_info_update(|| {
+            let _ = store.with_non_data_publication(|| {
                 store.with_batched_config_seed(|| {
                     store.set_config_tree(
                         "system",
@@ -1563,13 +1587,7 @@ impl RedDBRuntime {
         // internal entities, so reserving it earlier lets those paths consume
         // the first documented user `rid`. `register_entity_id` only raises
         // the allocator, leaving databases already past the floor untouched.
-        runtime
-            .inner
-            .db.snapshot()
-            .store()
-            .register_entity_id(crate::storage::EntityId::new(
-                crate::storage::FIRST_USER_ENTITY_ID - 1,
-            ));
+        runtime.inner.db.snapshot().store().reserve_user_id_floor();
 
         Ok(runtime)
     }

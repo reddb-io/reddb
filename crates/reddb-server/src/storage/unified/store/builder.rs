@@ -524,7 +524,7 @@ mod tests {
                 .try_set_config_tree("system", &crate::json!({"value": "old", "other": 1}))
                 .unwrap();
             add_duplicate_system_value(&store);
-            let snapshot = store.to_binary_dump_bytes();
+            let snapshot = store.to_binary_dump_bytes().expect("encode test snapshot");
             let initial =
                 crate::storage::EmbeddedRdbArtifact::create_with_snapshot(&path, &snapshot)
                     .unwrap();
@@ -628,7 +628,7 @@ mod tests {
                 store
                     .try_set_config_tree("system", &crate::json!({"value": "old", "other": 1}))
                     .unwrap();
-                let snapshot = store.to_binary_dump_bytes();
+                let snapshot = store.to_binary_dump_bytes().expect("encode test snapshot");
                 crate::storage::EmbeddedRdbArtifact::create_with_snapshot(&path, &snapshot)
                     .unwrap();
                 let mut command = std::process::Command::new(std::env::current_exe().unwrap());

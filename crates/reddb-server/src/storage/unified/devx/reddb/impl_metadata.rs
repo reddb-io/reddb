@@ -1721,13 +1721,20 @@ impl RedDB {
         header.vector_artifact_checksum = vector_artifact_checksum;
         let will_flush_registry = publication != CatalogPublication::WithCheckpoint
             || self.store.has_detached_native_blob_pages();
+        let publish = || self.persist_physical_metadata_record(metadata);
+        let publish_record = || {
+            if publication == CatalogPublication::WithCheckpoint {
+                self.store.with_non_data_publication(publish)
+            } else {
+                publish()
+            }
+        };
         if will_flush_registry {
-            let (res, _) = self.store.with_deferred_paged_registry_flush(|| {
-                self.persist_physical_metadata_record(metadata)
-            });
-            res?;
+            self.store
+                .with_deferred_paged_registry_flush(publish_record)
+                .0?;
         } else {
-            self.persist_physical_metadata_record(metadata)?;
+            publish_record()?;
         }
         self.store.update_physical_file_header(header)?;
         // The checkpoint caller holds the publication fence until persist()

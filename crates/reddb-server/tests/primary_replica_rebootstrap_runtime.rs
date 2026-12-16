@@ -249,8 +249,10 @@ fn runtime_fails_closed_on_ready_rebootstrap_marker_with_missing_pending_file() 
     primary_replica_file::cleanup(&data_path);
 
     {
-        let runtime =
-            RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("runtime");
+        let runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&data_path).with_bounded_disk_residency(false),
+        )
+        .expect("runtime");
         runtime
             .execute_query("INSERT INTO stable_items (id, name) VALUES (1, 'stable')")
             .expect("insert stable row");
@@ -269,7 +271,9 @@ fn runtime_fails_closed_on_ready_rebootstrap_marker_with_missing_pending_file() 
     )
     .expect("write ready marker");
 
-    let err = match RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)) {
+    let err = match RedDBRuntime::with_options(
+        RedDBOptions::persistent(&data_path).with_bounded_disk_residency(false),
+    ) {
         Ok(_) => panic!("missing pending rebootstrap must fail closed"),
         Err(err) => err,
     };
@@ -291,8 +295,10 @@ fn runtime_fails_closed_on_ready_rebootstrap_marker_with_missing_pending_file() 
     let _ = fs::remove_file(reddb_file::layout::rebootstrap_ready_marker_path(
         &data_path,
     ));
-    let reopened =
-        RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("reopen active db");
+    let reopened = RedDBRuntime::with_options(
+        RedDBOptions::persistent(&data_path).with_bounded_disk_residency(false),
+    )
+    .expect("reopen active db");
     let result = reopened
         .execute_query("SELECT id, name FROM stable_items WHERE id = 1")
         .expect("query stable row after failed closed rebootstrap");

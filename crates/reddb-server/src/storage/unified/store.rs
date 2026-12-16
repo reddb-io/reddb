@@ -427,6 +427,9 @@ pub struct UnifiedStore {
     // Zero means result-cache epochs are not active. Once active, user
     // commits advance the epoch in the same durable batch as their data.
     result_cache_epoch: Arc<result_cache_epoch::ResultCacheEpochState>,
+    // A first implicit schema can publish physical metadata before inserting
+    // its row. Use a reserved internal ID rather than the first user ID.
+    boot_metadata_id: AtomicU64,
     /// Serialize vault publication with snapshot capture and WAL truncation.
     /// Physical metadata and native header publication take it too (#2376).
     /// Reentrant because embedded checkpoint calls the snapshot encoder while

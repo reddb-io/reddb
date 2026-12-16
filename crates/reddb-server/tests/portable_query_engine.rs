@@ -554,7 +554,8 @@ fn shared_entity_reads_use_native_persisted_rows_and_timestamps() {
 
     for paged in [false, true] {
         let directory = tempfile::tempdir().expect("temporary entity database");
-        let mut options = RedDBOptions::persistent(directory.path().join("entities.rdb"));
+        let mut options = RedDBOptions::persistent(directory.path().join("entities.rdb"))
+            .with_bounded_disk_residency(false);
         if paged {
             options = options
                 .with_storage_profile(StorageDeployPreset::Serverless.selection())
@@ -742,7 +743,8 @@ fn shared_records_materialize_native_persisted_query_rows() {
 
     for paged in [false, true] {
         let directory = tempfile::tempdir().expect("query record database");
-        let mut options = RedDBOptions::persistent(directory.path().join("records.rdb"));
+        let mut options = RedDBOptions::persistent(directory.path().join("records.rdb"))
+            .with_bounded_disk_residency(false);
         if paged {
             options = options
                 .with_storage_profile(StorageDeployPreset::Serverless.selection())

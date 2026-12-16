@@ -2,6 +2,11 @@
 use super::{write_native_varu32, NativeEntityRecordFrame, ENTITY_RECORD_MAGIC};
 
 impl NativeEntityRecordFrame<'_> {
+    /// Whether the frame uses the plain encoding without a reference vocabulary.
+    pub fn has_plain_header(bytes: &[u8]) -> bool {
+        bytes.starts_with(ENTITY_RECORD_MAGIC)
+    }
+
     /// Framing bytes including any portable reference vocabulary.
     pub fn header_bytes(&self) -> usize {
         let n = self.reference_names.len();

@@ -2880,7 +2880,7 @@ impl UnifiedStore {
                 .expect("WAL-full recovery follows an append attempt"),
         ));
         let started = Instant::now();
-        let snapshot = self.to_binary_dump_bytes();
+        let snapshot = self.to_binary_dump_bytes()?;
         let snapshot_bytes = snapshot.len() as u64;
         let headroom = snapshot_bytes.min(EMBEDDED_WAL_HEADROOM_LIMIT);
         let capacity = if resident_covers_actions {
@@ -4588,7 +4588,7 @@ mod tests {
         store.set_aux_metadata(aux);
         crate::storage::EmbeddedRdbArtifact::create_with_snapshot(
             &path,
-            &store.to_binary_dump_bytes(),
+            &store.to_binary_dump_bytes().expect("encode test snapshot"),
         )
         .expect("snapshot");
         store.config.embedded_wal_path = Some(path.clone());

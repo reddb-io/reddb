@@ -269,7 +269,7 @@ impl RedDBRuntime {
                 write(&store, SOURCE_CODEC, &codec)?;
             }
         }
-        let snapshot = store.basebackup_dump_bytes();
+        let snapshot = store.basebackup_dump_bytes()?;
         let manifest = plan
             .write_basebackup_snapshot_parts(backup, &snapshot, chunk_bytes)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
@@ -339,7 +339,7 @@ impl RedDBRuntime {
                 }),
             );
         }
-        let snapshot = loaded.to_binary_dump_bytes();
+        let snapshot = loaded.to_binary_dump_bytes()?;
         let destination = destination.as_ref();
         if let Some(parent) = destination.parent() {
             std::fs::create_dir_all(parent)?;

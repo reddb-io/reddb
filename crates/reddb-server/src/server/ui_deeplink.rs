@@ -190,6 +190,13 @@ fn canonicalize_file_uri(input: &str, cwd: &Path) -> Result<String, String> {
         return Err("file:// URI has no path".to_string());
     }
 
+    // file:///C:/... has a URI root before the drive prefix. Treating "C:"
+    // as a normal component would turn the result into a drive-relative path.
+    #[cfg(windows)]
+    let path_part = match path_part.as_bytes() {
+        [b'/', drive, b':', b'/', ..] if drive.is_ascii_alphabetic() => &path_part[1..],
+        _ => path_part,
+    };
     let raw = Path::new(path_part);
     // A slash-prefixed URI already specifies the root. Joining it to
     // a Windows cwd would silently prepend the cwd's drive.

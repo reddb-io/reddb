@@ -51,6 +51,7 @@ fn round_trip_restore_replays_full_wal_history() {
     // 1) Open primary, take a base snapshot at LSN 0.
     let primary = RedDB::open(&primary_path).unwrap();
     primary.flush().unwrap();
+    drop(primary); // Archive the closed checkpoint, including on Windows.
     let snapshot_prefix = snapshot_dir.to_string_lossy().to_string();
     let snapshot_key = archive_snapshot(
         &LocalBackend,
@@ -102,7 +103,6 @@ fn round_trip_restore_replays_full_wal_history() {
     // 3) Simulate primary loss — delete the data file. The remote
     //    backend (just a local FS in this test) is the only source of
     //    truth from here on.
-    drop(primary);
     std::fs::remove_file(&primary_path).unwrap();
     assert!(!primary_path.exists());
 

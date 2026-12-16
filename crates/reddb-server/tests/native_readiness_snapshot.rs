@@ -71,3 +71,23 @@ fn supplied_unhealthy_report_is_not_replaced_by_another_health_check() {
         "readiness must use the supplied health state rather than recomputing it"
     );
 }
+
+#[test]
+fn internal_metadata_keeps_large_registries_queryable() {
+    let directory = tempfile::tempdir().unwrap();
+    let options = RedDBOptions::persistent(directory.path().join("primary.rdb"))
+        .with_storage_profile(StorageDeployPreset::PrimaryReplicaProductionHa.selection())
+        .unwrap();
+    let runtime = RedDBRuntime::with_options(options).unwrap();
+    runtime.checkpoint().unwrap();
+    let authority = runtime.physical_authority_status();
+    assert_eq!(authority.preference, "internal_record");
+    assert_eq!(authority.native_registry_complete, Some(false));
+    assert!(!authority.native_bootstrap_ready);
+    assert!(runtime.readiness_for_query());
+    assert!(
+        !NativeUseCases::new(&runtime)
+            .readiness_from_health(&HealthReport::unhealthy("injected fault"))
+            .query
+    );
+}

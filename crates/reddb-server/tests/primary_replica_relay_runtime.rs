@@ -111,7 +111,7 @@ fn replica_relay_manifest_corruption_fails_closed() {
 #[test]
 fn replica_checks_retained_segments_at_promotion_and_recovery() {
     let data_path = primary_replica_file::temp_data_path("relay_history");
-    let mut options = RedDBOptions::persistent(&data_path);
+    let mut options = RedDBOptions::persistent(&data_path).with_bounded_disk_residency(false);
     // Seed the file locally. A replica with no base image must fetch a snapshot.
     let runtime = RedDBRuntime::with_options(options.clone()).expect("open fixture database");
     options.replication =

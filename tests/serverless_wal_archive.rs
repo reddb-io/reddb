@@ -1383,8 +1383,15 @@ fn measure_500mb_archive_lag_and_restore() {
         }
     }
     let load = started.elapsed();
-    std::thread::sleep(ARCHIVE_WINDOW + Duration::from_secs(2));
-    let metrics = a.metrics();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let metrics = loop {
+        let sample = a.metrics();
+        if sample["reddb_serverless_wal_archive_lag_bytes"] == 0.0 {
+            break sample;
+        }
+        assert!(Instant::now() < deadline, "archive did not catch up");
+        std::thread::sleep(Duration::from_millis(200));
+    };
     eprintln!(
         "load: {statements} statements x {rows_per_statement} rows in {load:?}; archive lag max={max_lag:.2}s p50={:.2}s max_bytes={max_lag_bytes}; segments={} archived_bytes={}",
         median(&mut lag_samples),
@@ -1395,9 +1402,22 @@ fn measure_500mb_archive_lag_and_restore() {
     a.kill9();
     wait_lease_expiry(&cluster);
     let boot = Instant::now();
-    let mut b = cluster.boot("b", Some("a"));
+    // The bulk restore replays the entire stream, unlike the small fault fixtures.
+    let mut b = cluster.spawn("b", Some("a"));
+    b.wait_ready(Duration::from_secs(900));
     let restore_wal = boot.elapsed();
     let b_metrics = b.metrics();
+    let count_rows = |node: &Node| {
+        let response = node.query("SELECT COUNT(*) AS n FROM bulk").unwrap();
+        let count = &response["result"]["records"][0]["values"]["n"];
+        assert_eq!(
+            count.as_u64(),
+            Some(statements * rows_per_statement),
+            "{response}"
+        );
+        statements * rows_per_statement
+    };
+    count_rows(&b);
     eprintln!(
         "restore from WAL stream: ready in {restore_wal:?} (download+replay {:.2}s)",
         b_metrics["reddb_serverless_restore_duration_seconds"]
@@ -1429,12 +1449,11 @@ fn measure_500mb_archive_lag_and_restore() {
     .unwrap();
     let generation_bytes = manifest.total_bytes();
     let boot = Instant::now();
-    let c = cluster.boot("c", Some("a"));
+    let mut c = cluster.spawn("c", Some("a"));
+    c.wait_ready(Duration::from_secs(900));
     let restore_generation = boot.elapsed();
     let c_metrics = c.metrics();
-    let count = c.query("SELECT COUNT(*) AS n FROM bulk").unwrap()["result"]["records"][0]
-        ["values"]["n"]
-        .clone();
+    let count = count_rows(&c);
     eprintln!(
         "restore from generation ({generation_bytes} B in {} files): ready in {restore_generation:?} (download {:.2}s); rows={count}",
         manifest.files.len(),
@@ -1450,8 +1469,7 @@ fn median(samples: &mut [f64]) -> f64 {
     samples[samples.len() / 2]
 }
 
-/// The bucket only ever holds objects under the database's serverless root
-/// and the lease prefix; nothing provider-specific is written.
+/// Only the database's archive, credential registry and leases belong in the bucket.
 #[test]
 fn archive_objects_stay_under_the_database_root() {
     let cluster = Cluster::new(30);
@@ -1461,9 +1479,15 @@ fn archive_objects_stay_under_the_database_root() {
     std::thread::sleep(ARCHIVE_WINDOW + Duration::from_secs(2));
     let keys = cluster.s3.keys("");
     let root = format!("{DATABASE_KEY}.serverless/");
+    let registry = format!("{DATABASE_KEY}.credentials.v1/");
     let unexpected: BTreeSet<&String> = keys
         .iter()
-        .filter(|key| !key.starts_with(&root) && !key.starts_with("leases/"))
+        .filter(|key| {
+            let credential = key.strip_prefix(&registry).is_some_and(|owner| {
+                owner.len() == 64 && owner.bytes().all(|byte| byte.is_ascii_hexdigit())
+            });
+            !key.starts_with(&root) && !key.starts_with("leases/") && !credential
+        })
         .collect();
     assert!(unexpected.is_empty(), "{unexpected:?}");
     let head = cluster.head();

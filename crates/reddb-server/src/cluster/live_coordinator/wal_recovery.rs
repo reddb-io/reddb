@@ -128,7 +128,13 @@ fn digests(
         let bytes = UnifiedStore::serialize_entity(&entity, version);
         hash.update(&(bytes.len() as u64).to_le_bytes());
         hash.update(&bytes);
-        hash.update(&serde_json::to_vec(&row.metadata).ok()?);
+        // Empty metadata is omitted by paged checkpoints. Hash the same
+        // logical row on the hot owner and on a reopened mirror.
+        let metadata = row
+            .metadata
+            .as_ref()
+            .filter(|value| !value.as_object().is_some_and(|fields| fields.is_empty()));
+        hash.update(&serde_json::to_vec(&metadata).ok()?);
         if sorted.insert(row.entity_id, hash.finalize()).is_some() {
             return None;
         }
@@ -660,6 +666,11 @@ mod tests {
             image(&[b.clone(), a.clone()])
         );
         let mut row = a.clone();
+        row.metadata = Some(serde_json::json!({}));
+        assert_eq!(image(&[a.clone()]), image(&[row.clone()]));
+        row.metadata = Some(serde_json::json!({"origin": "source"}));
+        assert_ne!(image(&[a.clone()]), image(&[row.clone()]));
+        row.metadata = None;
         let version = reddb_file::STORE_VERSION_CURRENT;
         let mut entity = plain_row(&a, version).unwrap();
         entity.set_xmin(99);

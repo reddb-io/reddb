@@ -318,7 +318,7 @@ async fn causal_cte_waits_for_replica_replay_before_taking_a_snapshot() {
             .expect("write bookmark");
         // Create a local store so opening the follower can start with WAL
         // replay instead of trying to fetch a basebackup from the paused server.
-        let options = RedDBOptions::persistent(replica_path);
+        let options = RedDBOptions::persistent(replica_path).with_bounded_disk_residency(false);
         {
             let empty = RedDBRuntime::with_options(options.clone()).expect("empty replica store");
             empty.flush().expect("persist empty replica store");

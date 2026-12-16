@@ -805,11 +805,7 @@ impl RedDBRuntime {
         self.inner
             .ec_registry
             .load_from_config_store(fresh_db.store().as_ref());
-        fresh_db
-            .store()
-            .register_entity_id(crate::storage::EntityId::new(
-                crate::storage::FIRST_USER_ENTITY_ID - 1,
-            ));
+        fresh_db.store().reserve_user_id_floor();
         self.inner
             .ddl_epoch
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);

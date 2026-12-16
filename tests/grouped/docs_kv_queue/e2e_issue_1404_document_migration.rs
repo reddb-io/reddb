@@ -238,9 +238,14 @@ fn migrates_fixture_store_reversibly_with_indexes_and_count_verification() {
     // Every previously-promoted field has an index after migration.
     let index_store = rt.index_store_ref();
     for field in ["name", "score", "city"] {
+        let index = index_store
+            .find_index_for_column("users", field)
+            .unwrap_or_else(|| panic!("missing index for previously-promoted field {field}"));
+        assert_eq!(index.name, format!("mig_users_{field}"));
+        // A pager-backed B-tree has no second copy in the resident sorted store.
         assert!(
-            index_store.sorted.has_index("users", field),
-            "previously-promoted field `{field}` must be indexed after migration"
+            index_store.entries_indexed(&index).is_none()
+                || index_store.sorted.has_index("users", field)
         );
     }
 

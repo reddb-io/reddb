@@ -67,18 +67,22 @@ impl StoreBlobCacheL2 {
         // Missing control beside data indicates an interrupted pre-transactional
         // prototype or manual damage. This is a rare recovery path; scan once
         // rather than undercounting and escaping the configured quota.
-        let bytes_in_use = control.unwrap_or_else(|| {
-            manager.as_ref().map_or(0, |manager| {
-                let mut total = 0u64;
-                manager.for_each_entity(|entity| {
-                    if let Some((record, _)) = decode_entity_record(entity) {
-                        total = total.saturating_add(record.byte_len);
-                    }
-                    true
-                });
-                total
-            })
-        });
+        let bytes_in_use = if let Some(bytes) = control {
+            bytes
+        } else {
+            let mut total = 0u64;
+            if let Some(manager) = &manager {
+                manager
+                    .try_for_each_entity(usize::MAX, |entity| {
+                        if let Some((record, _)) = decode_entity_record(entity) {
+                            total = total.saturating_add(record.byte_len);
+                        }
+                        true
+                    })
+                    .map_err(store_error)?;
+            }
+            total
+        };
         let data_rows = row_count.saturating_sub(usize::from(control.is_some()));
         Ok(Self {
             store,
@@ -247,7 +251,7 @@ impl StoreBlobCacheL2 {
                         .saturating_sub(reclaimed)
                         .saturating_add(stored_len)
                         > self.bytes_max
-            });
+            })?;
             if ids.is_empty() {
                 return Ok(());
             }
@@ -264,14 +268,17 @@ impl StoreBlobCacheL2 {
         loop {
             let mut ids = Vec::new();
             let mut reclaimed = 0u64;
-            self.visit_records(|id, record| {
-                if predicate(&record) {
-                    ids.push(id);
-                    reclaimed = reclaimed.saturating_add(record.byte_len);
-                }
-                ids.len() < DELETE_BATCH
-            });
-            if ids.is_empty() {
+            if self
+                .visit_records(|id, record| {
+                    if predicate(&record) {
+                        ids.push(id);
+                        reclaimed = reclaimed.saturating_add(record.byte_len);
+                    }
+                    ids.len() < DELETE_BATCH
+                })
+                .is_err()
+                || ids.is_empty()
+            {
                 break;
             }
             let batch_len = ids.len();
@@ -319,16 +326,21 @@ impl StoreBlobCacheL2 {
         Ok((scanned, complete))
     }
 
-    fn visit_records(&self, mut visit: impl FnMut(EntityId, L2Record) -> bool) {
+    fn visit_records(
+        &self,
+        mut visit: impl FnMut(EntityId, L2Record) -> bool,
+    ) -> Result<(), CacheError> {
         let Some(manager) = self.store.get_collection(COLLECTION) else {
-            return;
+            return Ok(());
         };
-        manager.for_each_entity(|entity| {
-            let Some((record, _)) = decode_entity_record(entity) else {
-                return true;
-            };
-            visit(entity.id, record)
-        });
+        manager
+            .try_for_each_entity(usize::MAX, |entity| {
+                let Some((record, _)) = decode_entity_record(entity) else {
+                    return true;
+                };
+                visit(entity.id, record)
+            })
+            .map_err(store_error)
     }
 
     fn add_synopsis_key(&self, namespace: &str, key: &str) {
@@ -382,7 +394,7 @@ impl BlobCacheL2Backend for StoreBlobCacheL2 {
                 reclaimed = reclaimed.saturating_add(record.byte_len);
             }
             ids.len() < DELETE_BATCH
-        });
+        })?;
         let more = ids.len() == DELETE_BATCH;
         let generation_key = generation_key(namespace);
         let previous_generation = find_value(&self.store, &generation_key).map(|(id, _)| id);
@@ -626,8 +638,9 @@ impl BlobCacheL2Backend for StoreBlobCacheL2 {
         self.visit_records(|_, record| {
             found = record.namespace == namespace;
             !found
-        });
-        found
+        })
+        .is_err()
+            || found
     }
 
     fn delete_prefix(&self, namespace: &str, prefix: &str) -> usize {

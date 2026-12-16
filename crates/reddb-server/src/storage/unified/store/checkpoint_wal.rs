@@ -143,7 +143,7 @@ impl CheckpointWalBatch {
                         )
                     })?,
                     checksum: crc32fast::hash(record),
-                    plain_record: record.starts_with(reddb_file::ENTITY_RECORD_MAGIC),
+                    plain_record: reddb_file::NativeEntityRecordFrame::has_plain_header(record),
                 },
             });
             batch.bytes += bytes;

@@ -232,6 +232,25 @@ impl SegmentManager {
         self.try_paged_cursor(None, false, None)
     }
 
+    /// Visit every physical version and its metadata in ID order. The caller
+    /// fences publication so the base and the dirty overlay share one cut.
+    pub fn try_for_each_physical_with_metadata(
+        &self,
+        mut visit: impl FnMut(&UnifiedEntity, Option<Metadata>) -> bool,
+    ) -> Result<(), StoreError> {
+        if let Some(cursor) = self.try_paged_physical_cursor()? {
+            for record in cursor {
+                let (entity, metadata) = record?;
+                if !visit(&entity, metadata) {
+                    break;
+                }
+            }
+        } else {
+            self.for_each_entity_with_metadata_in_id_order(visit);
+        }
+        Ok(())
+    }
+
     /// Freeze only this key's payloads and metadata, retaining other dirty IDs
     /// as masks. Every decoded candidate is checked against the logical key.
     pub fn try_paged_key_entity_cursor(

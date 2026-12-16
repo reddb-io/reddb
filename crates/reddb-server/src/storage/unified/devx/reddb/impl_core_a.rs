@@ -768,6 +768,11 @@ impl RedDB {
             let store = if options.read_only {
                 UnifiedStore::open_read_only_with_config(&path_buf, store_config.clone())?
             } else {
+                if options.create_if_missing && !path_buf.try_exists()? {
+                    if let Some(parent) = path_buf.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                }
                 UnifiedStore::open_with_config(&path_buf, store_config.clone())?
             };
             Some((store, Some(path_buf.clone()), true))
@@ -1170,7 +1175,7 @@ impl RedDB {
         };
         let _publication = self.store.vault_publication_lock.lock();
         let _ = self.ec_consolidate_all();
-        let snapshot = self.store.to_binary_dump_bytes();
+        let snapshot = self.store.to_binary_dump_bytes()?;
         let _ = crate::storage::EmbeddedRdbArtifact::compact_snapshot(path, &snapshot)?;
         Ok(true)
     }
@@ -1181,7 +1186,7 @@ impl RedDB {
         reason: &'static str,
     ) -> crate::RedDBResult<()> {
         let started = std::time::Instant::now();
-        let snapshot = self.store.to_binary_dump_bytes();
+        let snapshot = self.store.to_binary_dump_bytes()?;
         let serialized = std::time::Instant::now();
         let published = crate::storage::EmbeddedRdbArtifact::write_snapshot(path, &snapshot)?;
         tracing::debug!(
@@ -1948,7 +1953,13 @@ impl RedDB {
         let query_allowed = if self.options.mode == StorageMode::Persistent && !embedded_single_file
         {
             let authority = self.physical_authority_status();
-            (authority.native_bootstrap_ready || authority.sidecar_loaded_from.is_some())
+            // The native registry is sampled. A database that outgrows it can
+            // still recover from its complete, in-sync internal metadata record.
+            let internal_ready = authority.preference == "internal_record"
+                && authority.native_header_repair_policy.as_deref() == Some("in_sync");
+            (internal_ready
+                || authority.native_bootstrap_ready
+                || authority.sidecar_loaded_from.is_some())
                 && report.allows_serving_traffic()
         } else {
             report.allows_serving_traffic()

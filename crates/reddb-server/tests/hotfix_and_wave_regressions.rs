@@ -2026,6 +2026,7 @@ fn wave6_embedded_copy_overflow_csv_bulk_delete_and_compact_reopen() {
     let dir = tempfile::tempdir().expect("tempdir");
     let db_path = dir.path().join("wave6_embedded_copy.rdb");
     let opts = RedDBOptions::persistent(&db_path)
+        .with_bounded_disk_residency(false)
         .with_storage_profile(StorageDeployPreset::Embedded.selection())
         .expect("embedded profile")
         .with_durability_mode(DurabilityMode::WalDurableGrouped)
