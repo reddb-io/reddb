@@ -10,7 +10,7 @@ pub(super) struct RepairSlots {
 }
 
 impl RepairSlots {
-    pub(super) async fn run<T, F: Future<Output = ()>>(
+    pub(super) async fn run<T: Clone, F: Future<Output = ()>>(
         &self,
         repairs: Vec<T>,
         full_cluster: bool,
@@ -41,7 +41,19 @@ impl RepairSlots {
             // A priority queue alone starts background copies as soon as the
             // last urgent repair is dequeued, while its publication is in flight.
             if !full_cluster {
+                let blocked: Vec<_> = queue.lock().iter().filter(|r| urgent(r)).cloned().collect();
                 tokio::join!(worker(true), worker(true), worker(true), worker(true));
+                // The owner still has to observe the new catalog and commit
+                // the waiting batch. Yield only background work, at most one
+                // reconciliation interval, even if a remote hint goes stale.
+                if !queue.lock().is_empty() {
+                    let _ = tokio::time::timeout(Duration::from_millis(250), async {
+                        while blocked.iter().any(urgent) && !queue.lock().iter().any(urgent) {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await;
+                }
             }
             // In a degraded cluster reserve the extra two slots for work
             // blocking actual writes. Never boost unrelated background copies.
@@ -156,6 +168,32 @@ mod tests {
         let mut ids = started.lock();
         ids.sort_unstable();
         assert_eq!(*ids, [2, 5, 6, 9, 11]);
+    }
+
+    #[tokio::test]
+    async fn degraded_cluster_gives_the_unblocked_batch_time_to_ack() {
+        let slots = RepairSlots::default();
+        let waiting = &AtomicBool::new(true);
+        let started = &Mutex::new(Vec::new());
+        let run = slots.run(
+            vec![2, 5],
+            false,
+            |&id| id == 5 && waiting.load(Ordering::Relaxed),
+            |id| {
+                started.lock().push(id);
+                std::future::ready(())
+            },
+        );
+        tokio::pin!(run);
+        tokio::select! {
+            biased;
+            _ = &mut run => panic!("background copy started before the batch could resume"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(*started.lock(), [5]);
+        waiting.store(false, Ordering::Relaxed);
+        run.await;
+        assert_eq!(*started.lock(), [5, 2]);
     }
 
     #[tokio::test]

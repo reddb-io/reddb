@@ -3261,6 +3261,7 @@ impl LiveClusterCoordinator {
 
         // Reserve work before issuing RPCs. An existing mirror can be the
         // only remaining quorum partner if another owner dies during rejoin.
+        #[derive(Clone)]
         enum Repair {
             Add(Vec<NodeIdentity>),
             CatchUp {
