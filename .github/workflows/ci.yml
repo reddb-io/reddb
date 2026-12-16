@@ -3,6 +3,11 @@ name: CI
 on:
   workflow_dispatch:
     inputs:
+      component:
+        description: Run just one component instead of the CI suite
+        type: choice
+        default: none
+        options: [none, browser, drivers, images]
       server_libc:
         description: Compare glibc and musl server images only on native Linux VMs
         type: boolean
@@ -101,7 +106,7 @@ jobs:
 
   # Lightweight selector keeps disabled platforms from allocating runners.
   platforms:
-    if: ${{ !inputs.server_libc }}
+    if: ${{ !inputs.server_libc && (inputs.component == 'none' || inputs.preview_platforms) }}
     name: Select platforms
     runs-on: ubuntu-24.04
     timeout-minutes: 3
@@ -174,12 +179,20 @@ jobs:
   browser:
     needs: gate
     if: inputs.full_ci && needs.gate.outputs.run_heavy == 'true'
-    uses: ./.github/workflows/browser-release.yml
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: ./.github/actions/browser-release
 
   nano:
     needs: platforms
     if: ${{ !inputs.preview_platforms && (inputs.nano_only || inputs.full_ci) && needs.platforms.outputs.linux_x64 == 'true' }}
-    uses: ./.github/workflows/nano-release.yml
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: ./.github/actions/nano-release
 
   serialization-lint:
     # Issue #180 / ADR 0010 — grep-based preflight that flags new
@@ -1330,3 +1343,34 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: cargo package --workspace
         run: cargo package --workspace --allow-dirty --no-verify
+
+  standalone-browser:
+    if: inputs.component == 'browser' && !inputs.server_libc && !inputs.preview_platforms
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: ./.github/actions/browser-release
+
+  standalone-drivers:
+    if: inputs.component == 'drivers' && !inputs.server_libc && !inputs.preview_platforms
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      RED_BIN: ${{ github.workspace }}/target/debug/red
+      REDDB_BINARY_PATH: ${{ github.workspace }}/target/debug/red
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: ./.github/actions/driver-release-tests
+
+  standalone-images:
+    if: inputs.component == 'images' && !inputs.server_libc && !inputs.preview_platforms
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/check-images
