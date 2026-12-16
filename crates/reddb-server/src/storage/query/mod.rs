@@ -30,16 +30,14 @@
 //!
 //! # Example
 //!
-//! ```ignore
-//! use reddb::storage::query::{Query, Filter, OrderBy, Direction};
+//! ```rust
+//! use reddb_server::storage::query::{Filter, OrderBy};
+//! use reddb_types::Value;
 //!
-//! let query = Query::select("users")
-//!     .filter(Filter::eq("status", "active"))
-//!     .filter(Filter::gt("age", 18))
-//!     .order_by("created_at", Direction::Desc)
-//!     .limit(10);
-//!
-//! let results = executor.execute(&query)?;
+//! let status = Filter::eq("status", Value::text("active"));
+//! let age = Filter::gt("age", Value::Integer(18));
+//! let filter = Filter::and(vec![status, age]);
+//! let order = OrderBy::new().desc("created_at");
 //! ```
 
 pub mod analyze_cmd;

@@ -282,6 +282,15 @@ fn invoker_execute_does_not_elevate_body_permissions() {
 
 #[test]
 fn invalid_persisted_catalog_refuses_runtime_open() {
+    assert_catalog_rejected(Some(Value::text("not-json")));
+}
+
+#[test]
+fn missing_catalog_value_does_not_revive_an_older_definition() {
+    assert_catalog_rejected(None);
+}
+
+fn assert_catalog_rejected(value: Option<Value>) {
     use reddb::storage::{EntityData, EntityId, EntityKind, RowData, UnifiedEntity};
     use std::sync::Arc;
     let directory = tempfile::tempdir().expect("directory");
@@ -305,11 +314,11 @@ fn invalid_persisted_catalog_refuses_runtime_open() {
                         columns: Vec::new(),
                         schema: None,
                         named: Some(Box::new(
-                            [
-                                ("key".to_string(), Value::text("rql.function_catalog")),
-                                ("value".to_string(), Value::text("not-json")),
-                            ]
-                            .into_iter()
+                            std::iter::once((
+                                "key".to_string(),
+                                Value::text("rql.function_catalog"),
+                            ))
+                            .chain(value.map(|v| ("value".to_string(), v)))
                             .collect(),
                         )),
                     }),
@@ -481,7 +490,10 @@ fn failed_catalog_flush_blocks_function_operations_until_reopen() {
     let path = directory.path().join("functions.rdb");
     let retained = directory.path().join("retained.rdb");
     {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("open");
+        let runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
+        )
+        .expect("open");
         define(&runtime, "answer() RETURNS INTEGER EFFECT PURE", "SELECT 1");
         // Force a real publication/rename error on this test's own artifact.
         std::fs::rename(&path, &retained).expect("retain test artifact");
@@ -500,8 +512,10 @@ fn failed_catalog_flush_blocks_function_operations_until_reopen() {
             .to_string()
             .contains("indeterminate"));
     }
-    let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path))
-        .expect("reopen reconciles catalog");
+    let runtime = RedDBRuntime::with_options(
+        RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
+    )
+    .expect("reopen reconciles catalog");
     assert!(
         matches!(scalar(&runtime, "CALL answer()"), Value::Integer(1 | 2)),
         "failed DDL may recover either complete catalog"

@@ -152,6 +152,19 @@ pub(crate) fn table_row_index_fields(
     Vec::new()
 }
 
+// Preserve the caller's thread-local context when it has the usual Rust
+// worker stack or larger. Windows also allows 1 MiB host threads.
+#[cfg(windows)]
+fn recovery_needs_larger_stack() -> bool {
+    let (mut low, mut high) = (0, 0);
+    // SAFETY: both outputs point to distinct live usize values. Windows
+    // writes the calling thread's stack bounds synchronously.
+    unsafe {
+        windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits(&mut low, &mut high);
+    }
+    high.saturating_sub(low) < 2 * 1024 * 1024
+}
+
 impl RedDBRuntime {
     /// Open a process-local database without a data or WAL file.
     pub fn memory_only() -> RedDBResult<Self> {
@@ -263,6 +276,28 @@ impl RedDBRuntime {
         pool_config: ConnectionPoolConfig,
         resource_limits: super::resource_limits::ResourceLimits,
     ) -> RedDBResult<Self> {
+        // Native Windows hosts may enter with a 1 MiB stack. Recovery
+        // includes both page replay and runtime catalog reconstruction.
+        #[cfg(windows)]
+        if options.data_path.as_ref().is_some_and(|path| path.is_file())
+            && recovery_needs_larger_stack()
+        {
+            return std::thread::Builder::new()
+                .name("reddb-recovery".into())
+                .stack_size(8 * 1024 * 1024)
+                .spawn(move || Self::open_runtime(options, pool_config, resource_limits))
+                .map_err(|error| RedDBError::Internal(format!("start recovery: {error}")))?
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        }
+        Self::open_runtime(options, pool_config, resource_limits)
+    }
+
+    fn open_runtime(
+        options: RedDBOptions,
+        pool_config: ConnectionPoolConfig,
+        resource_limits: super::resource_limits::ResourceLimits,
+    ) -> RedDBResult<Self> {
         options
             .replication
             .validate_failover_profile()
@@ -298,26 +333,38 @@ impl RedDBRuntime {
         let embedded_single_file = options.storage_profile.deploy_profile
             == crate::storage::DeployProfile::Embedded
             && options.storage_profile.packaging == crate::storage::StoragePackaging::SingleFile;
-        // Claim before opening so boot-time staging (restore, lease hydration)
-        // already lands there. The claim's own lock keeps a second process
-        // from emptying a directory that is still in use.
-        let scratch_dir = match (&options.scratch_dir, &options.data_path) {
-            (Some(dir), Some(data_path)) => Some(
-                reddb_file::host::ScratchDir::claim(dir, data_path, scratch_limit_bytes(dir))
-                    .map_err(|err| {
+        // A must-exist open may hydrate a missing local store from a
+        // replica or remote backup. Let that gate run before creating or
+        // cleaning scratch files when there is no local store yet.
+        let claim_scratch = || -> RedDBResult<_> {
+            Ok(match (&options.scratch_dir, &options.data_path) {
+                (Some(dir), Some(data_path)) => Some(
+                    reddb_file::host::ScratchDir::claim(dir, data_path, scratch_limit_bytes(dir))
+                        .map_err(|err| {
                         RedDBError::InvalidConfig(format!(
                             "scratch directory {}: {err}",
                             dir.display()
                         ))
                     })?,
-            ),
-            (Some(dir), None) => {
-                return Err(RedDBError::InvalidConfig(format!(
-                    "scratch directory {} needs a data path",
-                    dir.display()
-                )))
-            }
-            (None, _) => None,
+                ),
+                (Some(dir), None) => {
+                    return Err(RedDBError::InvalidConfig(format!(
+                        "scratch directory {} needs a data path",
+                        dir.display()
+                    )))
+                }
+                (None, _) => None,
+            })
+        };
+        let defer_scratch = !options.create_if_missing
+            && options.scratch_dir.is_some()
+            && options.data_path.as_deref().is_some_and(|path| {
+                crate::storage::existing_store::probe_existing_store(path).is_err()
+            });
+        let mut scratch_dir = if defer_scratch {
+            None
+        } else {
+            claim_scratch()?
         };
         let mut raw_db = RedDB::open_with_options(&options).map_err(|err| {
             match err.downcast::<crate::storage::StoreError>() {
@@ -325,6 +372,9 @@ impl RedDBRuntime {
                 Err(err) => RedDBError::Internal(err.to_string()),
             }
         })?;
+        if defer_scratch {
+            scratch_dir = claim_scratch()?;
+        }
         let initial_primary = raw_db.replication.take();
         let initial_quorum = raw_db.quorum.take();
         let db = Arc::new(raw_db);
@@ -415,6 +465,16 @@ impl RedDBRuntime {
         let control_event_ledger: Arc<dyn crate::runtime::control_events::ControlEventLedger> =
             Arc::clone(&runtime_ledger)
                 as Arc<dyn crate::runtime::control_events::ControlEventLedger>;
+        // The process-wide layout is for diagnostics. Another database can
+        // replace it between opening the store and constructing these sinks.
+        let (audit_dest, slow_dest) = options
+            .resolve_tiered_layout()
+            .filter(|_| options.mode.is_persistent() && !options.read_only)
+            .map(|(_, paths)| (paths.audit_log_destination, paths.slow_log_destination))
+            .unwrap_or((
+                crate::storage::layout::LogDestination::Stderr,
+                crate::storage::layout::LogDestination::Stderr,
+            ));
         let runtime = Self {
             background_tasks: Some(Arc::new(background_tasks::RuntimeBackgroundTasks::default())),
             inner: Arc::new(RuntimeInner {
@@ -587,23 +647,17 @@ impl RedDBRuntime {
                     // #1375 — single-file embedded mode keeps the data
                     // directory to exactly the `.rdb` artifact, so the audit
                     // log must NOT land as a sibling. Route it to a
-                    // process-unique temp location even when a data path is
+                    // runtime-unique temp location even when a data path is
                     // set; only the non-embedded case uses the data dir.
                     let data_path = if embedded_single_file || options.read_only {
                         reddb_file::host::temp_dir()
                             .join("reddb-embedded-runtime")
-                            .join(format!("audit-{}", reddb_file::host::instance_id()))
+                            .join(format!("audit-{}", crate::crypto::uuid::Uuid::new_v4()))
                     } else {
                         options
                             .data_path
                             .clone()
                             .unwrap_or_else(|| reddb_file::host::temp_dir().join("reddb"))
-                    };
-                    let (audit_dest, _) = crate::api::tier_wiring::current_log_destinations();
-                    let audit_dest = if options.read_only {
-                        crate::storage::layout::LogDestination::Stderr
-                    } else {
-                        audit_dest
                     };
                     if !matches!(audit_dest, crate::storage::layout::LogDestination::File(_))
                         && (embedded_single_file
@@ -715,12 +769,6 @@ impl RedDBRuntime {
                         .ok()
                         .and_then(|s| s.parse::<u8>().ok())
                         .unwrap_or(100);
-                    let (_, slow_dest) = crate::api::tier_wiring::current_log_destinations();
-                    let slow_dest = if options.read_only || !options.mode.is_persistent() {
-                        crate::storage::layout::LogDestination::Stderr
-                    } else {
-                        slow_dest
-                    };
                     crate::telemetry::slow_query_logger::SlowQueryLogger::for_destination(
                         &slow_dest,
                         &fallback_dir,
@@ -942,7 +990,7 @@ impl RedDBRuntime {
         {
             let sys = SystemInfo::collect();
             let store = runtime.inner.db.snapshot().store();
-            let _ = store.with_boot_system_info_update(|| {
+            let _ = store.with_non_data_publication(|| {
                 store.with_batched_config_seed(|| {
                     store.set_config_tree(
                         "system",
@@ -1550,13 +1598,7 @@ impl RedDBRuntime {
         // internal entities, so reserving it earlier lets those paths consume
         // the first documented user `rid`. `register_entity_id` only raises
         // the allocator, leaving databases already past the floor untouched.
-        runtime
-            .inner
-            .db.snapshot()
-            .store()
-            .register_entity_id(crate::storage::EntityId::new(
-                crate::storage::FIRST_USER_ENTITY_ID - 1,
-            ));
+        runtime.inner.db.snapshot().store().reserve_user_id_floor();
 
         Ok(runtime)
     }

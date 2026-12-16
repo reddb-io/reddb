@@ -23,6 +23,7 @@ pub(super) struct WalRowReference {
     pub(super) offset: u64,
     pub(super) length: u32,
     pub(super) checksum: u32,
+    pub(super) plain_record: bool,
 }
 
 pub(super) struct CheckpointWalRow {
@@ -142,6 +143,7 @@ impl CheckpointWalBatch {
                         )
                     })?,
                     checksum: crc32fast::hash(record),
+                    plain_record: reddb_file::NativeEntityRecordFrame::has_plain_header(record),
                 },
             });
             batch.bytes += bytes;

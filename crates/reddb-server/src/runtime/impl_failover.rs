@@ -648,7 +648,7 @@ impl RedDBRuntime {
             }
             #[cfg(windows)]
             {
-                // On Windows, OS byte-range locks on the `.rdb` and `.rdb-uwal`
+                // On Windows, OS byte-range locks on the `.rdb` and its unified WAL
                 // handles prevent `fs::rename` while any `Arc<UnifiedStore>` or
                 // `Arc<RedDB>` remains alive. Detach runtime-owned store clones
                 // and run a deadlock-free exclusive cutover retry loop.
@@ -805,11 +805,7 @@ impl RedDBRuntime {
         self.inner
             .ec_registry
             .load_from_config_store(fresh_db.store().as_ref());
-        fresh_db
-            .store()
-            .register_entity_id(crate::storage::EntityId::new(
-                crate::storage::FIRST_USER_ENTITY_ID - 1,
-            ));
+        fresh_db.store().reserve_user_id_floor();
         self.inner
             .ddl_epoch
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -858,8 +854,10 @@ mod tests {
         // Seed an existing local database file so booting as a replica does
         // not attempt an initial primary snapshot download from 127.0.0.1:1.
         {
-            let seed =
-                RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("seed local db");
+            let seed = RedDBRuntime::with_options(
+                RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
+            )
+            .expect("seed local db");
             seed.checkpoint().expect("seed checkpoint");
         }
         let options = RedDBOptions::persistent(&path)
@@ -919,13 +917,20 @@ mod tests {
             .with_replica_loop_enabled(false);
         let runtime = RedDBRuntime::with_options(options).expect("boot primary");
 
+        let parked = runtime
+            .primary_replication()
+            .unwrap()
+            .commit_waiter
+            .next_park();
         let waiter_rt = runtime.clone();
         let started = std::time::Instant::now();
         let handle = std::thread::spawn(move || {
             waiter_rt.await_replica_acks(999, 1, std::time::Duration::from_secs(30))
         });
 
-        std::thread::sleep(std::time::Duration::from_millis(30));
+        parked
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("commit waiter parked");
         runtime
             .demote_to_replica_in_process("127.0.0.1:1".into(), 2)
             .expect("demote primary");

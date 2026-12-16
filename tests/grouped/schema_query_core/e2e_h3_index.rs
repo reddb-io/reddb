@@ -1958,21 +1958,13 @@ fn spatial_hit_keys(rt: &RedDBRuntime, collection: &str, query: &str) -> HashSet
 
 fn stable_spatial_key(entity: &UnifiedEntity) -> String {
     match &entity.data {
-        EntityData::Row(row) => {
-            if let Some(named) = &row.named {
-                return named
-                    .get("id")
-                    .or_else(|| named.get("name"))
-                    .map(stable_value_key)
-                    .unwrap_or_else(|| format!("row:{}", entity.id.raw()));
-            }
-            if let Some(schema) = &row.schema {
-                if let Some(pos) = schema.iter().position(|name| name == "id") {
-                    return stable_value_key(&row.columns[pos]);
-                }
-            }
-            format!("row:{}", entity.id.raw())
-        }
+        // These queries run against two independent databases. Index
+        // metadata can consume physical IDs in only one of the two.
+        EntityData::Row(row) => row
+            .get_field("id")
+            .or_else(|| row.get_field("name"))
+            .map(stable_value_key)
+            .expect("spatial row has an id or name"),
         EntityData::Node(node) => node
             .properties
             .get("name")

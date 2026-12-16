@@ -220,10 +220,13 @@ impl RedDB {
     /// Start building a graph node
     ///
     /// # Example
-    /// ```ignore
+    /// ```rust
+    /// use reddb_server::storage::RedDB;
+    /// let db = RedDB::new();
     /// let host = db.node("hosts", "Host")
     ///     .property("ip", "192.168.1.1")
     ///     .save()?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn node(&self, collection: impl Into<String>, label: impl Into<String>) -> NodeBuilder {
         NodeBuilder::new(
@@ -238,13 +241,18 @@ impl RedDB {
     /// Start building a graph edge
     ///
     /// # Example
-    /// ```ignore
+    /// ```rust
+    /// use reddb_server::storage::RedDB;
+    /// let db = RedDB::new();
+    /// let host_a = db.node("hosts", "Host").save()?;
+    /// let host_b = db.node("hosts", "Host").save()?;
     /// let edge = db.edge("connections", "CONNECTS_TO")
     ///     .from(host_a)
     ///     .to(host_b)
     ///     .weight(0.95)
     ///     .property("protocol", "TCP")
     ///     .save()?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn edge(&self, collection: impl Into<String>, label: impl Into<String>) -> EdgeBuilder {
         EdgeBuilder::new(
@@ -259,12 +267,16 @@ impl RedDB {
     /// Start building a vector entry
     ///
     /// # Example
-    /// ```ignore
+    /// ```rust
+    /// use reddb_server::storage::RedDB;
+    /// let db = RedDB::new();
+    /// let embedding = vec![0.1, 0.2];
     /// let vec = db.vector("embeddings")
     ///     .dense(embedding)
     ///     .content("Original text content")
     ///     .metadata("source", "document.pdf")
     ///     .save()?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn vector(&self, collection: impl Into<String>) -> VectorBuilder {
         VectorBuilder::new(self.store.clone(), self.preprocessors.clone(), collection)
@@ -273,12 +285,16 @@ impl RedDB {
     /// Start building a table row
     ///
     /// # Example
-    /// ```ignore
+    /// ```rust
+    /// use reddb_types::Value;
+    /// use reddb_server::storage::RedDB;
+    /// let db = RedDB::new();
     /// let row = db.row("scans", vec![
-    ///     ("timestamp", Value::Timestamp(now)),
+    ///     ("timestamp", Value::Timestamp(1_700_000_000)),
     ///     ("target", Value::text("192.168.1.0/24")),
     ///     ("findings", Value::Integer(42)),
     /// ]).save()?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn row(&self, table: impl Into<String>, columns: Vec<(&str, Value)>) -> RowBuilder {
         RowBuilder::new(
@@ -295,12 +311,16 @@ impl RedDB {
     /// field and flattened top-level keys for filtering.
     ///
     /// # Example
-    /// ```ignore
+    /// ```rust
+    /// use reddb_server::json::Value;
+    /// use reddb_server::storage::RedDB;
+    /// let db = RedDB::new();
     /// let doc = db.doc("articles")
-    ///     .field("title", "Hello World")
-    ///     .field("views", 42)
+    ///     .field("title", Value::String("Hello World".into()))
+    ///     .field("views", Value::Integer(42))
     ///     .metadata("source", "web")
     ///     .save()?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn doc(&self, collection: impl Into<String>) -> DocumentBuilder {
         DocumentBuilder::new(self.store.clone(), self.preprocessors.clone(), collection)
@@ -311,10 +331,14 @@ impl RedDB {
     /// KV pairs are stored as table rows with named fields `key` and `value`.
     ///
     /// # Example
-    /// ```ignore
+    /// ```rust
+    /// use reddb_types::Value;
+    /// use reddb_server::storage::RedDB;
+    /// let db = RedDB::new();
     /// let id = db.kv("config", "theme", Value::text("dark"))
     ///     .metadata("updated_by", "admin")
     ///     .save()?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn kv(
         &self,
@@ -1721,13 +1745,20 @@ impl RedDB {
         header.vector_artifact_checksum = vector_artifact_checksum;
         let will_flush_registry = publication != CatalogPublication::WithCheckpoint
             || self.store.has_detached_native_blob_pages();
+        let publish = || self.persist_physical_metadata_record(metadata);
+        let publish_record = || {
+            if publication == CatalogPublication::WithCheckpoint {
+                self.store.with_non_data_publication(publish)
+            } else {
+                publish()
+            }
+        };
         if will_flush_registry {
-            let (res, _) = self.store.with_deferred_paged_registry_flush(|| {
-                self.persist_physical_metadata_record(metadata)
-            });
-            res?;
+            self.store
+                .with_deferred_paged_registry_flush(publish_record)
+                .0?;
         } else {
-            self.persist_physical_metadata_record(metadata)?;
+            publish_record()?;
         }
         self.store.update_physical_file_header(header)?;
         // The checkpoint caller holds the publication fence until persist()

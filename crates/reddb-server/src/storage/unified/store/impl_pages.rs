@@ -1708,6 +1708,7 @@ impl UnifiedStore {
             replayed_turbo_inserts: parking_lot::Mutex::new(HashMap::new()),
             replayed_probabilistic_deltas: parking_lot::Mutex::new(Vec::new()),
             result_cache_epoch: Arc::new(result_cache_epoch::ResultCacheEpochState::default()),
+            boot_metadata_id: AtomicU64::new(0),
             snapshot_manager: std::sync::OnceLock::new(),
             checkpoint_compression: std::sync::OnceLock::new(),
             embedded_commit_session: std::sync::OnceLock::new(),
@@ -1736,11 +1737,12 @@ impl UnifiedStore {
     ///
     /// # Example
     ///
-    /// ```rust,ignore
+    /// ```no_run
+    /// use reddb_server::storage::UnifiedStore;
     /// let store = UnifiedStore::open("security.rdb")?;
     /// store.create_collection("hosts")?;
-    /// // ... operations ...
     /// store.persist()?; // Flush to disk
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         Self::open_with_config(path, UnifiedStoreConfig::default())
@@ -1963,6 +1965,7 @@ impl UnifiedStore {
             replayed_turbo_inserts: parking_lot::Mutex::new(HashMap::new()),
             replayed_probabilistic_deltas: parking_lot::Mutex::new(Vec::new()),
             result_cache_epoch: Arc::new(result_cache_epoch::ResultCacheEpochState::default()),
+            boot_metadata_id: AtomicU64::new(0),
             snapshot_manager: std::sync::OnceLock::new(),
             checkpoint_compression: std::sync::OnceLock::new(),
             embedded_commit_session: std::sync::OnceLock::new(),
@@ -3565,8 +3568,11 @@ impl UnifiedStore {
                 has_unprojected_rows: false,
                 publication_deferral: None,
             };
+            // An empty declared projection still needs a source generation
+            // so reopen can distinguish a proven empty result from a miss.
             if manager.count() == 0
                 && !manager.has_backing()
+                && !self.secondary_index_specs.read().contains_key(name)
                 && btree_indices
                     .get(name)
                     .is_none_or(|tree| tree.root_page_id() == 0)
@@ -5042,6 +5048,7 @@ mod checkpoint_work_tests {
                 .insert_auto("rows", row(id, id as i64))
                 .expect("insert");
         }
+        store.persist().expect("publish assigned row identities");
         let manager = store.get_collection("rows").expect("rows");
         let tree = store
             .btree_indices
@@ -5280,8 +5287,14 @@ mod checkpoint_work_tests {
         store.persist().expect("checkpoint");
         store.insert_auto("rows", row(2, 2)).expect("append");
         CHECKPOINT_SERIALIZED_ROWS.with(|count| count.set(0));
+        CHECKPOINT_REPUBLISHED.with(|log| log.borrow_mut().clear());
         store.persist().expect("inline append checkpoint");
-        assert_eq!(CHECKPOINT_SERIALIZED_ROWS.with(|count| count.get()), 0);
+        assert_eq!(
+            CHECKPOINT_SERIALIZED_ROWS.with(|count| count.get()),
+            0,
+            "unexpected republish: {:?}",
+            CHECKPOINT_REPUBLISHED.with(|log| log.borrow().clone())
+        );
         store
             .get_collection("rows")
             .expect("rows")

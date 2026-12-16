@@ -12,7 +12,7 @@ use crate::server::route_catalog::RouteRequest;
 use crate::storage::cache::blob::{BlobCachePolicy, BlobCachePut, CacheError, CachePresence};
 use crate::storage::cache::sweeper::BlobCacheSweeper;
 #[cfg(test)]
-use base64::{engine::general_purpose::STANDARD, Engine};
+use reddb_types::encoding::base64::Base64;
 
 const BATCH_ITEMS_MAX: usize = 256;
 const BATCH_VALUE_BYTES_MAX: usize = 8 * 1024 * 1024;
@@ -476,7 +476,7 @@ mod tests {
     }
 
     fn put(server: &RedDBServer, namespace: &str, key: &str, bytes: &[u8], token: Option<&str>) {
-        let body = ::serde_json::json!({ "value": STANDARD.encode(bytes), "ttl_ms": 600_000, "tags": ["daily"] }).to_string();
+        let body = ::serde_json::json!({ "value": Base64::Standard.encode(bytes), "ttl_ms": 600_000, "tags": ["daily"] }).to_string();
         value(request(
             server,
             "PUT",
@@ -510,7 +510,7 @@ mod tests {
                 .any(|(name, value)| *name == "Cache-Control" && value == "no-store"));
             assert_eq!(
                 value(response)["value"],
-                STANDARD.encode([0, 255, 128, 13, 10])
+                Base64::Standard.encode([0, 255, 128, 13, 10])
             );
             value(request(
                 &server,
@@ -563,8 +563,8 @@ mod tests {
         let server = server();
         let body = ::serde_json::json!({
             "entries": [
-                { "key": "a", "value": STANDARD.encode(b"one"), "ttl_ms": 60_000 },
-                { "key": "b", "value": STANDARD.encode([0, 255]), "tags": ["batch"] }
+                { "key": "a", "value": Base64::Standard.encode(b"one"), "ttl_ms": 60_000 },
+                { "key": "b", "value": Base64::Standard.encode([0, 255]), "tags": ["batch"] }
             ]
         })
         .to_string();
@@ -589,14 +589,14 @@ mod tests {
         let entries = response["entries"].as_array().expect("batch entries");
         assert_eq!(entries.len(), 3);
         assert_eq!(entries[0]["key"], "a");
-        assert_eq!(entries[0]["value"], STANDARD.encode(b"one"));
+        assert_eq!(entries[0]["value"], Base64::Standard.encode(b"one"));
         assert_eq!(entries[0]["size_bytes"], 3);
         assert!(entries[0]["ttl_ms"]
             .as_i64()
             .is_some_and(|ttl| ttl <= 60_000));
         assert!(entries[0]["expires_at_unix_ms"].as_i64().is_some());
         assert!(entries[1]["value"].is_null());
-        assert_eq!(entries[2]["value"], STANDARD.encode([0, 255]));
+        assert_eq!(entries[2]["value"], Base64::Standard.encode([0, 255]));
     }
 
     #[test]
@@ -621,7 +621,7 @@ mod tests {
             "",
             None,
         ));
-        assert_eq!(expiring["value"], STANDARD.encode(b"secret"));
+        assert_eq!(expiring["value"], Base64::Standard.encode(b"secret"));
         assert!(expiring["ttl_ms"].as_i64().is_some_and(|ttl| ttl <= 25));
 
         assert_eq!(
@@ -823,8 +823,9 @@ mod tests {
                 400
             );
         }
-        let large = ::serde_json::json!({ "value": STANDARD.encode(vec![0; VALUE_BYTES_MAX + 1]) })
-            .to_string();
+        let large =
+            ::serde_json::json!({ "value": Base64::Standard.encode(vec![0; VALUE_BYTES_MAX + 1]) })
+                .to_string();
         assert_eq!(
             request(&server, "PUT", "/cache/ns/reports/large", &large, None).status,
             413
@@ -900,7 +901,7 @@ mod tests {
                 "",
                 Some(&keys[0])
             ))["value"],
-            STANDARD.encode(b"acme")
+            Base64::Standard.encode(b"acme")
         );
         assert_eq!(
             value(request(
@@ -910,7 +911,7 @@ mod tests {
                 "",
                 Some(&keys[1])
             ))["value"],
-            STANDARD.encode(b"globex")
+            Base64::Standard.encode(b"globex")
         );
         assert_eq!(
             value(request(
@@ -920,7 +921,7 @@ mod tests {
                 "",
                 Some(&keys[3])
             ))["value"],
-            STANDARD.encode(b"acme")
+            Base64::Standard.encode(b"acme")
         );
         assert!(matches!(
             request(
@@ -948,7 +949,7 @@ mod tests {
                 "",
                 Some(&keys[1])
             ))["value"],
-            STANDARD.encode(b"globex")
+            Base64::Standard.encode(b"globex")
         );
         let policy = Policy::from_json_str(r#"{"id":"cache-deny","version":1,"statements":[{"effect":"deny","actions":["cache:read","cache:write","cache:invalidate"],"resources":["cache:reports"]}]}"#).expect("cache policy");
         store.put_policy(policy).expect("put policy");

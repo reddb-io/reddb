@@ -329,8 +329,8 @@ type CheckpointCompression = Box<dyn Fn(&str) -> Option<DenseCheckpointRows> + S
 ///
 /// # Example
 ///
-/// ```ignore
-/// use reddb::storage::{Entity, Store};
+/// ```rust
+/// use reddb_server::storage::{EntityId, UnifiedEntity, Store};
 ///
 /// let store = Store::new();
 ///
@@ -338,11 +338,12 @@ type CheckpointCompression = Box<dyn Fn(&str) -> Option<DenseCheckpointRows> + S
 /// store.create_collection("hosts")?;
 ///
 /// // Insert an entity
-/// let entity = Entity::table_row(1, "hosts", 1, vec![]);
+/// let entity = UnifiedEntity::table_row(EntityId::new(1), "hosts", 1, vec![]);
 /// let id = store.insert("hosts", entity)?;
 ///
 /// // Query
-/// let found = store.get("hosts", id);
+/// assert!(store.get("hosts", id).is_some());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub struct UnifiedStore {
     /// Canonical resident state; native fields below retain durability policy.
@@ -427,6 +428,9 @@ pub struct UnifiedStore {
     // Zero means result-cache epochs are not active. Once active, user
     // commits advance the epoch in the same durable batch as their data.
     result_cache_epoch: Arc<result_cache_epoch::ResultCacheEpochState>,
+    // A first implicit schema can publish physical metadata before inserting
+    // its row. Use a reserved internal ID rather than the first user ID.
+    boot_metadata_id: AtomicU64,
     /// Serialize vault publication with snapshot capture and WAL truncation.
     /// Physical metadata and native header publication take it too (#2376).
     /// Reentrant because embedded checkpoint calls the snapshot encoder while

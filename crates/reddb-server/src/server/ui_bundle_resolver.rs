@@ -18,12 +18,12 @@
 //! The [`UiBundleFetcher`] trait makes the network layer injectable for
 //! tests.
 
+use reddb_types::encoding::hex;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use hex;
 use sha2::{Digest, Sha256};
 
 use reddb_file::{

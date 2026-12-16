@@ -32,9 +32,7 @@ pub(crate) use reddb_engine::query::records::{
 /// Write a u64 as decimal digits.
 #[inline(always)]
 pub(crate) fn write_u64(buf: &mut Vec<u8>, n: u64) {
-    let mut b = itoa::Buffer::new();
-    let s = b.format(n);
-    buf.extend_from_slice(s.as_bytes());
+    buf.extend_from_slice(reddb_types::numeric::format_u64(&mut [0; 20], n));
 }
 
 /// Emit `"created_at":X,"updated_at":Y` for an entity, preferring the
@@ -179,16 +177,10 @@ pub(crate) fn write_value_bytes(buf: &mut Vec<u8>, value: &Value) {
         Value::Null => buf.extend_from_slice(b"null"),
         Value::Boolean(true) => buf.extend_from_slice(b"true"),
         Value::Boolean(false) => buf.extend_from_slice(b"false"),
-        Value::Integer(n) => {
-            let mut b = itoa::Buffer::new();
-            let s = b.format(*n);
-            buf.extend_from_slice(s.as_bytes());
+        Value::Integer(n) | Value::Timestamp(n) => {
+            buf.extend_from_slice(reddb_types::numeric::format_i64(&mut [0; 20], *n));
         }
-        Value::UnsignedInteger(n) => {
-            let mut b = itoa::Buffer::new();
-            let s = b.format(*n);
-            buf.extend_from_slice(s.as_bytes());
-        }
+        Value::UnsignedInteger(n) => write_u64(buf, *n),
         Value::Float(f) => {
             if f.is_finite() {
                 // std::fmt gives shortest-round-trip output for f64
@@ -219,11 +211,6 @@ pub(crate) fn write_value_bytes(buf: &mut Vec<u8>, value: &Value) {
             } else {
                 buf.extend_from_slice(b"null");
             }
-        }
-        Value::Timestamp(t) => {
-            let mut b = itoa::Buffer::new();
-            let s = b.format(*t);
-            buf.extend_from_slice(s.as_bytes());
         }
         _ => buf.extend_from_slice(b"null"),
     }

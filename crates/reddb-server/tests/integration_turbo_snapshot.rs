@@ -220,16 +220,15 @@ fn stale_snapshot_includes_newer_persisted_vectors_after_restart() {
         rt.checkpoint().unwrap();
         assert!(!snapshot.exists());
         let manager = rt.db().store().get_collection("turbo_stale").unwrap();
-        let vectors = manager
-            .query_all(|_| true)
-            .into_iter()
-            .filter_map(|entity| match entity.data {
-                reddb_server::storage::EntityData::Vector(data) => {
-                    Some((entity.id.raw(), data.dense.to_vec()))
+        let mut vectors = Vec::new();
+        manager
+            .try_for_each_physical_with_metadata(|entity, _| {
+                if let reddb_server::storage::EntityData::Vector(data) = &entity.data {
+                    vectors.push((entity.id.raw(), data.dense.to_vec()));
                 }
-                _ => None,
+                true
             })
-            .collect::<Vec<_>>();
+            .expect("read checkpointed vectors");
         std::fs::create_dir_all(snapshot.parent().unwrap()).unwrap();
         reddb_file::write_turboquant_snapshot(&snapshot, 8, 0x7155_8807_FED4_2913, 0, &vectors)
             .unwrap();

@@ -5,6 +5,7 @@ use super::{
     RemoteBackend,
 };
 use crate::crypto;
+use reddb_types::encoding::hex;
 use std::fs;
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};

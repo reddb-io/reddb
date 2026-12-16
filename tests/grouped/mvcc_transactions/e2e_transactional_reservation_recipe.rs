@@ -169,23 +169,15 @@ fn store_commit_batches(wal_path: &Path) -> Vec<Vec<Vec<u8>>> {
 }
 
 fn commit_batch_span_containing(wal_path: &Path, needle: &str) -> (u64, u64) {
-    let records = WalReader::open(wal_path)
-        .expect("wal opens")
-        .iter()
-        .collect::<std::io::Result<Vec<_>>>()
-        .expect("wal records decode");
-    let index = records
-        .iter()
-        .position(|(_, record)| {
-            matches!(record, WalRecord::TxCommitBatch { actions, .. } if batch_contains_text(actions, needle))
-        })
-        .unwrap_or_else(|| panic!("missing commit batch containing {needle}"));
-    let start = records[index].0;
-    let end = records
-        .get(index + 1)
-        .map(|(lsn, _)| *lsn)
-        .unwrap_or_else(|| std::fs::metadata(wal_path).expect("wal metadata").len());
-    (start, end)
+    let mut records = WalReader::open(wal_path).expect("wal opens").iter();
+    while let Some(record) = records.next() {
+        let (start, record) = record.expect("wal records decode");
+        if matches!(record, WalRecord::TxCommitBatch { ref actions, .. } if batch_contains_text(actions, needle))
+        {
+            return (start, records.next_record_lsn());
+        }
+    }
+    panic!("missing commit batch containing {needle}")
 }
 
 fn action_contains_text(action: &[u8], needle: &str) -> bool {

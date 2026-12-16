@@ -24,27 +24,6 @@ use tonic::transport::Endpoint;
 
 use support::prometheus::get;
 
-fn pick_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
-    port
-}
-
-async fn wait_for_port(port: u16) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while tokio::time::Instant::now() < deadline {
-        if tokio::net::TcpStream::connect(("127.0.0.1", port))
-            .await
-            .is_ok()
-        {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("gRPC server never came up on port {port}");
-}
-
 async fn connect_client(port: u16) -> RedDbClient<tonic::transport::Channel> {
     let endpoint = Endpoint::from_shared(format!("http://127.0.0.1:{port}"))
         .unwrap()
@@ -122,8 +101,9 @@ async fn flow_control_throttles_on_in_quorum_lag_and_releases_on_recovery() {
     )
     .expect("runtime");
 
-    // Small soft target so a few inserts push the lagging replica past it.
-    runtime.write_gate().flow_control().configure_soft_target(2);
+    // Setup must admit the whole fixture even when admission refreshes
+    // between statements. Exercise the small limit against a fixed lag.
+    runtime.write_gate().flow_control().configure_soft_target(1024);
 
     let store = Arc::new(AuthStore::new(AuthConfig {
         enabled: true,
@@ -136,7 +116,8 @@ async fn flow_control_throttles_on_in_quorum_lag_and_releases_on_recovery() {
         .unwrap();
     install_replication_policy(&store, "replica_a");
 
-    let port = pick_port();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
     let server = RedDBGrpcServer::with_options(
         runtime.clone(),
         GrpcServerOptions {
@@ -146,9 +127,8 @@ async fn flow_control_throttles_on_in_quorum_lag_and_releases_on_recovery() {
         store,
     );
     let handle = tokio::spawn(async move {
-        let _ = server.serve().await;
+        server.serve_on(listener).await.expect("serve gRPC");
     });
-    wait_for_port(port).await;
     let mut client = connect_client(port).await;
 
     // Register replica_a (in-quorum) at LSN 0.
@@ -164,8 +144,9 @@ async fn flow_control_throttles_on_in_quorum_lag_and_releases_on_recovery() {
     let (_, metrics) = get(runtime.clone(), "/metrics");
     assert_eq!(
         metric_value(&metrics, "reddb_replication_flow_control_soft_target_lsn "),
-        2
+        1024
     );
+    assert!(!runtime.write_gate().is_flow_throttled());
 
     // Advance the primary LSN well past the soft target while replica_a
     // stays behind (it has not acked the new LSNs).
@@ -178,7 +159,12 @@ async fn flow_control_throttles_on_in_quorum_lag_and_releases_on_recovery() {
     }
 
     // Scrape refreshes flow control from the live registry → throttled.
+    runtime.write_gate().flow_control().configure_soft_target(2);
     let (status, metrics) = get(runtime.clone(), "/metrics");
+    assert_eq!(
+        metric_value(&metrics, "reddb_replication_flow_control_soft_target_lsn "),
+        2
+    );
     assert_eq!(status, 200, "unexpected /metrics response: {metrics}");
     assert_eq!(
         metric_value(&metrics, "reddb_replication_flow_control_throttled "),

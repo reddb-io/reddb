@@ -34,6 +34,7 @@ use super::{
     RemoteBackend,
 };
 use crate::crypto;
+use reddb_types::encoding::hex;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;

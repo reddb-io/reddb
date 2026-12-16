@@ -33,7 +33,6 @@ reddb-file = { workspace = true }
 reddb-crypto = { workspace = true }
 aes-gcm = "0.11"
 blake3 = "1"
-base64 = "0.22"
 # SIMD/PCLMULQDQ CRC32 (IEEE 802.3 polynomial) for WAL/page record
 # checksums (issue #883 / PRD #882). Runtime CPU feature detection
 # selects the pclmulqdq path with a table-based scalar fallback —
@@ -42,11 +41,9 @@ base64 = "0.22"
 # flate2; promoted here to a direct dependency.
 crc32fast = "1.5"
 hmac = "0.13"
-itoa = "1"
 zstd = { version = "0.14.3", default-features = false }
 lz4_flex = { version = "0.14", default-features = false, features = ["std"] }
 sha2 = "0.11"
-hex = "0.4"
 # Ed25519 signature verification for Signed Writes (issue #520 / #522).
 # Used by `storage::signed_writes` to validate that an INSERT's
 # `signature` column was produced by a key in the collection's
@@ -96,7 +93,6 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
 # explicit and survives if tonic ever drops it.
 http = "1"
 bytes = "1"
-strsim = "0.11"
 lru = "0.18"
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
@@ -255,7 +251,7 @@ http = "1"
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_JobObjects", "Win32_System_ProcessStatus", "Win32_System_Threading"] }

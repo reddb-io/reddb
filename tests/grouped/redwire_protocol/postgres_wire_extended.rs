@@ -210,7 +210,7 @@ async fn postgres_extended_execute_with_max_rows_suspends_portal() {
     write_frontend_frame(
         &mut stream,
         b'P',
-        parse_body("cursor_stmt", "SELECT id FROM pg_ext_cursor_items", &[]),
+        parse_body("cursor_stmt", "SELECT id FROM pg_ext_cursor_items ORDER BY id", &[]),
     )
     .await;
     write_frontend_frame(
@@ -219,6 +219,7 @@ async fn postgres_extended_execute_with_max_rows_suspends_portal() {
         bind_body("cursor", "cursor_stmt", &[], &[], &[]),
     )
     .await;
+    write_frontend_frame(&mut stream, b'D', describe_body(b'P', "cursor")).await;
     write_frontend_frame(&mut stream, b'E', execute_body("cursor", 2)).await;
     write_frontend_frame(&mut stream, b'E', execute_body("cursor", 0)).await;
     write_frontend_frame(&mut stream, b'S', Vec::new()).await;
@@ -240,13 +241,14 @@ async fn postgres_extended_execute_with_max_rows_suspends_portal() {
         decode_data_row(&frames[6].1)[0].as_deref(),
         Some(b"3".as_slice())
     );
-    assert_eq!(decode_command_complete(&frames[7].1), "SELECT 3");
+    // CommandComplete counts the rows returned by the final Execute.
+    assert_eq!(decode_command_complete(&frames[7].1), "SELECT 1");
 
     write_frontend_frame(&mut stream, b'X', Vec::new()).await;
 }
 
 #[tokio::test]
-async fn postgres_extended_execute_emits_row_description_without_describe() {
+async fn postgres_extended_execute_omits_row_description_without_describe() {
     let (addr, _server) = start_server().await;
     let mut stream = TcpStream::connect(addr).await.expect("connect pg wire");
 
@@ -271,9 +273,10 @@ async fn postgres_extended_execute_emits_row_description_without_describe() {
     let frames = read_until_ready(&mut stream).await;
     assert_eq!(
         frames.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(),
-        b"12TDCZ"
+        b"12DCZ"
     );
-    let cells = decode_data_row(&frames[3].1);
+    let cells = decode_data_row(&frames[2].1);
+    assert_eq!(decode_command_complete(&frames[3].1), "SELECT 1");
     assert_eq!(cells[0].as_deref(), Some(b"42".as_slice()));
 
     write_frontend_frame(&mut stream, b'X', Vec::new()).await;
@@ -324,21 +327,34 @@ async fn postgres_extended_repeated_execute_reuses_prepared_shape() {
         ),
     )
     .await;
+    write_frontend_frame(&mut stream, b'D', describe_body(b'P', "repeated_portal")).await;
     write_frontend_frame(&mut stream, b'E', execute_body("repeated_portal", 0)).await;
+    // The same portal is exhausted. A fresh Bind reuses the statement.
     write_frontend_frame(&mut stream, b'E', execute_body("repeated_portal", 0)).await;
+    write_frontend_frame(
+        &mut stream,
+        b'B',
+        bind_body("next_portal", "repeated_stmt", &[0], &[Some(b"42".as_slice())], &[]),
+    )
+    .await;
+    write_frontend_frame(&mut stream, b'D', describe_body(b'P', "next_portal")).await;
+    write_frontend_frame(&mut stream, b'E', execute_body("next_portal", 0)).await;
     write_frontend_frame(&mut stream, b'S', Vec::new()).await;
 
     let frames = read_until_ready(&mut stream).await;
     assert_eq!(
         frames.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(),
-        b"12TDCTDCZ"
+        b"12TDCC2TDCZ"
     );
     assert_eq!(
         decode_data_row(&frames[3].1)[0].as_deref(),
         Some(b"42".as_slice())
     );
+    assert_eq!(decode_command_complete(&frames[4].1), "SELECT 1");
+    assert_eq!(decode_command_complete(&frames[5].1), "SELECT 0");
+    assert_eq!(decode_command_complete(&frames[9].1), "SELECT 1");
     assert_eq!(
-        decode_data_row(&frames[6].1)[0].as_deref(),
+        decode_data_row(&frames[8].1)[0].as_deref(),
         Some(b"42".as_slice())
     );
 
@@ -361,6 +377,11 @@ async fn postgres_extended_execute_rejects_stale_ddl_epoch() {
     .await;
     read_until_ready(&mut stream).await;
 
+    // Sync closes implicit transactions and their portals. Keep this
+    // portal alive until another connection changes the schema.
+    write_frontend_frame(&mut stream, b'Q', query_body("BEGIN")).await;
+    let begun = read_until_ready(&mut stream).await;
+    assert_eq!(begun.last().unwrap().1, b"T");
     write_frontend_frame(
         &mut stream,
         b'P',
@@ -393,13 +414,18 @@ async fn postgres_extended_execute_rejects_stale_ddl_epoch() {
         b"12Z"
     );
 
+    let mut ddl = TcpStream::connect(addr).await.expect("connect DDL session");
+    write_startup(&mut ddl).await;
+    read_until_ready(&mut ddl).await;
     write_frontend_frame(
-        &mut stream,
+        &mut ddl,
         b'Q',
         query_body("CREATE INDEX pg_ext_epoch_id ON pg_ext_epoch (id) USING HASH"),
     )
     .await;
-    read_until_ready(&mut stream).await;
+    let created = read_until_ready(&mut ddl).await;
+    assert_eq!(created.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(), b"CZ");
+    write_frontend_frame(&mut ddl, b'X', Vec::new()).await;
 
     write_frontend_frame(&mut stream, b'E', execute_body("epoch_portal", 0)).await;
     write_frontend_frame(&mut stream, b'S', Vec::new()).await;

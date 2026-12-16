@@ -700,11 +700,7 @@ enum RowItemKind {
 
 fn row_item_kind(entity: &crate::storage::UnifiedEntity) -> Option<RowItemKind> {
     let row = entity.data.as_row()?;
-    let is_kv = row.named.as_ref().is_some_and(|named| {
-        (named.len() == 2 && named.contains_key("key") && named.contains_key("value"))
-            || (named.len() == 1 && (named.contains_key("key") || named.contains_key("value")))
-    });
-    if is_kv {
+    if row.has_kv_shape() {
         return Some(RowItemKind::Kv);
     }
     let is_document = row

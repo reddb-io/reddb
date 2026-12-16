@@ -4,6 +4,7 @@ use crate::json::{from_slice as json_from_slice, Map, Value as JsonValue};
 use crate::storage::query::unified::{
     GraphPath, MatchedEdge, MatchedNode, UnifiedRecord, VectorSearchResult,
 };
+use reddb_types::encoding::hex;
 use reddb_types::Value;
 const MAX_JSON_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
 

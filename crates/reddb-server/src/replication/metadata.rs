@@ -1,5 +1,6 @@
 //! Durable replication control records share the database WAL/checkpoint fence.
 use crate::storage::unified::UnifiedStore;
+use reddb_types::encoding::hex;
 use std::io;
 
 // The portable dump has its own version. A replica converted back to pages

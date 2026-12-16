@@ -332,7 +332,10 @@ fn replica_update_and_delete_survive_wal_only_recovery_with_indexes() {
     let directory = tempfile::tempdir().expect("fixture");
     let path = directory.path().join("replica.rdb");
     let primary = RedDBRuntime::in_memory().expect("primary");
-    let replica = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("replica");
+    let replica = RedDBRuntime::with_options(
+        RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
+    )
+    .expect("replica");
     for runtime in [&primary, &replica] {
         runtime
             .execute_query("CREATE TABLE replay_rows (id INT, status TEXT)")

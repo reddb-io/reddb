@@ -329,7 +329,7 @@ async fn wait_opened_then_post_open_push_is_delivered() {
     // exist at open time. The producer is this (single) thread; if the
     // session held a blocking OS thread for the wait, this push could
     // not run and the read below would hit its timeout.
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    wait_for_waiters(&server.runtime, "", "jobs", 1).await;
     server
         .runtime
         .execute_query("QUEUE PUSH jobs 'hello-live'")
@@ -752,7 +752,7 @@ async fn wait_cancelled_records_prometheus_counter() {
     let open = queue_wait_open_with(66, 13, "jobs", "c1", 1, 5000);
     write_frame(&mut client, &open).await;
 
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    wait_for_waiters(&server.runtime, "", "jobs", 1).await;
     server.runtime.queue_wait_registry().cancel_all();
 
     let err = read_frame(&mut client).await;
@@ -815,7 +815,7 @@ async fn wake_all_waiters_record_prometheus_counters() {
     )
     .await;
 
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    wait_for_waiters(&server.runtime, "", "jobs", 2).await;
     server
         .runtime
         .execute_query("QUEUE PUSH jobs 'first-live'")
@@ -936,9 +936,9 @@ async fn server_shutdown_mid_wait_emits_distinct_cancellation_error() {
     let open = queue_wait_open_with(91, 4, "jobs", "c1", 1, 5000);
     write_frame(&mut client, &open).await;
 
-    // Give the session time to register its waiter and park, then drive
+    // Wait for the session to register its waiter, then drive
     // the shutdown drain through the registry.
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    wait_for_waiters(&server.runtime, "", "jobs", 1).await;
     server.runtime.queue_wait_registry().cancel_all();
 
     let frame = read_frame(&mut client).await;

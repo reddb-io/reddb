@@ -95,7 +95,9 @@ pub struct WalIterator {
 }
 
 impl WalIterator {
-    pub(crate) fn next_record_lsn(&self) -> u64 {
+    /// Byte offset following the last complete record. V4 preallocated
+    /// zeroes are not part of the logical WAL.
+    pub fn next_record_lsn(&self) -> u64 {
         self.position
     }
 

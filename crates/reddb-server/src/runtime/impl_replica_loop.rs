@@ -811,7 +811,12 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("causal_condvar.rdb");
         // Seed an existing local database so replica boot skips initial network snapshot.
-        drop(RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("seed db"));
+        drop(
+            RedDBRuntime::with_options(
+                RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
+            )
+            .expect("seed db"),
+        );
         let mut options = RedDBOptions::persistent(&path).with_replication(
             crate::replication::ReplicationConfig::replica("http://127.0.0.1:1"),
         );
@@ -853,7 +858,12 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("replica_clean_drop.rdb");
         // Seed an existing local database so replica boot spawns the background loop directly.
-        drop(RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("seed db"));
+        drop(
+            RedDBRuntime::with_options(
+                RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
+            )
+            .expect("seed db"),
+        );
         let options = RedDBOptions::persistent(&path).with_replication(
             crate::replication::ReplicationConfig::replica("http://127.0.0.1:1"),
         );

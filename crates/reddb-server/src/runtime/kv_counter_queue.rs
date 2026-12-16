@@ -29,6 +29,11 @@ mod tests {
 
     #[test]
     fn replicated_counter_queue_flushes_at_eight_and_returns_each_receipt() {
+        assert_counter_receipts::<8>();
+        assert_counter_receipts::<{ reddb_file::PrimaryReplicaFilePlan::WAL_APPEND_BATCH_LIMIT }>();
+    }
+
+    fn assert_counter_receipts<const LIMIT: usize>() {
         let runtime = RedDBRuntime::with_options(
             crate::RedDBOptions::in_memory()
                 .with_replication(crate::replication::ReplicationConfig::primary()),
@@ -46,7 +51,7 @@ mod tests {
                 let receipt =
                     crate::runtime::transactional_replication::CommitReceiptScope::begin(&rt);
                 let mut head = 0;
-                let value = replicated_increment(&rt, &row, || {
+                let value = replicated_increment_with_limit::<LIMIT>(&rt, &row, || {
                     head = rt.primary_logical_head_lsn();
                     KvAtomicOps::new(&rt).incr_locked(CollectionModel::Kv, "counts", "hot", 1, None)
                 })
@@ -70,7 +75,7 @@ mod tests {
         for (index, (value, lsn, head)) in results.into_iter().enumerate() {
             assert_eq!(value, index as i64 + 1);
             assert_eq!(lsn, base + index as u64 + 1);
-            assert_eq!(head, if index < 8 { base } else { base + 8 });
+            assert_eq!(head, base + ((index / LIMIT) * LIMIT) as u64);
         }
         assert_eq!(runtime.primary_logical_head_lsn(), base + 9);
     }
@@ -118,8 +123,11 @@ mod tests {
     #[test]
     fn contended_increments_keep_each_result_and_watch_event_and_rollback_together() {
         let dir = tempfile::tempdir().expect("database directory");
-        let options = crate::RedDBOptions::persistent(dir.path().join("rate.rdb"));
+        // The counter queue groups requests only on the embedded WAL path.
+        let options = crate::RedDBOptions::persistent(dir.path().join("rate.rdb"))
+            .with_bounded_disk_residency(false);
         let runtime = RedDBRuntime::with_options(options.clone()).expect("open");
+        assert!(runtime.db().store().config().embedded_wal_path.is_some());
         runtime
             .execute_query("CREATE KV rate")
             .expect("create rate");
@@ -232,6 +240,16 @@ pub(super) fn replicated_increment(
     row: &RmwRowLock,
     mutate: impl FnOnce() -> RedDBResult<i64>,
 ) -> RedDBResult<i64> {
+    replicated_increment_with_limit::<{ reddb_file::PrimaryReplicaFilePlan::WAL_APPEND_BATCH_LIMIT }>(
+        runtime, row, mutate,
+    )
+}
+
+fn replicated_increment_with_limit<const LIMIT: usize>(
+    runtime: &RedDBRuntime,
+    row: &RmwRowLock,
+    mutate: impl FnOnce() -> RedDBResult<i64>,
+) -> RedDBResult<i64> {
     use super::transactional_replication::CommitReceiptScope;
     use std::sync::atomic::Ordering;
 
@@ -248,7 +266,7 @@ pub(super) fn replicated_increment(
     drop(receipt);
     let projected = if result.is_ok()
         && lsn.is_some()
-        && pending.len() + 1 < reddb_file::PrimaryReplicaFilePlan::WAL_APPEND_BATCH_LIMIT
+        && pending.len() + 1 < LIMIT
         && waiters.entering.load(Ordering::Relaxed) > 0
     {
         let (send, receive) = mpsc::channel();

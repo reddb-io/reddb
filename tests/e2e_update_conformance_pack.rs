@@ -680,12 +680,16 @@ fn document_nested_set_rejects_reserved_top_level() {
         r#"INSERT INTO body_reserved_docs DOCUMENT VALUES ({"name":"doc","keep":"me"})"#,
     );
 
+    exec(
+        &rt,
+        "UPDATE body_reserved_docs SET kind = 'custom' WHERE name = 'doc'",
+    );
     let error = err_string(
         &rt,
-        "UPDATE body_reserved_docs SET kind = 'nope' WHERE name = 'doc'",
+        "UPDATE body_reserved_docs SET rkind = 'nope' WHERE name = 'doc'",
     );
     assert!(
-        error.contains("reserved") && error.contains("kind"),
+        error.contains("reserved") && error.contains("rkind"),
         "reserved top-level SET must be rejected with the ADR 0066 error, got: {error}"
     );
 
@@ -696,8 +700,9 @@ fn document_nested_set_rejects_reserved_top_level() {
     );
     let body = json_field(only_record(&with_body), "body");
     assert_eq!(body["keep"].as_str(), Some("me"));
+    assert_eq!(body["kind"].as_str(), Some("custom"));
     assert!(
-        body.get("kind").is_none(),
+        body.get("rkind").is_none(),
         "reserved field must not have been written, got {body:?}"
     );
 }

@@ -827,12 +827,16 @@ impl KvBuilder {
 /// - Flattened top-level keys from the body as additional named fields for filtering
 ///
 /// # Example
-/// ```ignore
+/// ```rust
+/// use reddb_server::json::Value;
+/// use reddb_server::storage::RedDB;
+/// let db = RedDB::new();
 /// let doc = db.doc("articles")
-///     .field("title", "First Post")
-///     .field("views", 42)
+///     .field("title", Value::String("First Post".into()))
+///     .field("views", Value::Integer(42))
 ///     .metadata("source", "web")
 ///     .save()?;
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub struct DocumentBuilder {
     store: Arc<UnifiedStore>,

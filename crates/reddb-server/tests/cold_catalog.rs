@@ -217,6 +217,13 @@ fn cold_catalog_propagates_corruption_instead_of_reporting_an_empty_collection()
             "{view}: {error}"
         );
     }
+    let fenced = runtime
+        .execute_query("SELECT * FROM red.collections")
+        .expect_err("restoring bytes alone must not clear a failed proof");
+    assert!(
+        fenced.to_string().contains("proof mutation failed"),
+        "{fenced}"
+    );
     // Restoring bytes cannot clear a failed generation proof in a live tree.
     // Reopen the prepared file through the default path and verify the catalog.
     drop(manager);

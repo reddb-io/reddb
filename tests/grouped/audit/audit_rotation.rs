@@ -63,7 +63,9 @@ fn rotates_at_threshold_and_compresses() {
 fn query_reads_across_rotated_files() {
     let dir = temp_dir("rot-query");
     let path = dir.join(".audit.log");
-    let logger = AuditLogger::with_max_bytes(path.clone(), 1024);
+    // Exercise rotation without overflowing the default 16-archive retention
+    // window. The pruning contract has its own dedicated test.
+    let logger = AuditLogger::with_max_bytes(path.clone(), 4096);
 
     // Drop enough events to force at least one rotation.
     for _ in 0..50 {
@@ -91,6 +93,13 @@ fn query_reads_across_rotated_files() {
         );
     }
     assert!(logger.wait_idle(Duration::from_secs(3)));
+
+    let archives = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "zst"))
+        .count();
+    assert!(archives >= 2, "query must span multiple archives");
 
     let q = AuditQuery {
         principal: Some("alice".to_string()),

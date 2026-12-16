@@ -61,7 +61,9 @@ fn sealed_time_window_prunes_hypertable_after_reopen() {
     assert_eq!(selected(&rt), before);
     for (where_sql, expected) in [
         (&predicate, [2, 8, 1]),
-        (&format!("({predicate}) OR seq = 1"), [3, 0, 12]),
+        // The OR disables pruning. Each of the three hour blocks must
+        // decompress exactly once, even though it contains four rows.
+        (&format!("({predicate}) OR seq = 1"), [3, 0, 3]),
     ] {
         let result = rt
             .execute_query(&format!(

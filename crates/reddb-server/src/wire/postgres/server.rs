@@ -1011,8 +1011,8 @@ fn prepare_statement(
         None
     } else {
         pg_insert_columns(runtime, query)
-        .or_else(|| pg_declared_table_star(runtime, query))
-        .or_else(|| pg_qualified_wildcards(runtime, query))
+            .or_else(|| pg_declared_table_star(runtime, query))
+            .or_else(|| pg_qualified_wildcards(runtime, query))
     };
     let query = expanded.as_deref().unwrap_or(query);
     let (inferred_param_type_oids, sql) = if query.contains("::") {
@@ -4169,10 +4169,7 @@ mod tests {
             .split(',')
             .find_map(|attr| attr.strip_prefix("r="))
             .unwrap();
-        let proof = {
-            use base64::Engine;
-            base64::engine::general_purpose::STANDARD.encode([0u8; 32])
-        };
+        let proof = reddb_types::encoding::base64_encode(&[0; 32]);
         let last = format!("c=biws,r={nonce},p={proof}");
         write_frontend_frame(&mut client_io, b'p', last.into_bytes()).await;
         let (tag, body) = read_backend_frame(&mut client_io).await;

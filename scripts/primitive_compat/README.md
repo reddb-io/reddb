@@ -1,0 +1,69 @@
+# Shared primitive compatibility
+
+The database owns the production code. This independent Cargo workspace builds the same source files in release mode and uses the four upstream crates only as test references. Its manifest pins exact versions and its lockfile records checksums. No test reference belongs in the main workspace dependency list.
+
+Run the comparison and boundary tests from the repository root.
+
+```sh
+cargo test --release --locked --manifest-path scripts/primitive_compat/Cargo.toml
+```
+
+Quick checks run this command on changes to these tests, the lockfile and the corresponding production modules. The independent module tests run on every PR. Dependabot checks the reference versions weekly and groups updates in a single PR. Updates never rewrite production code.
+
+- `compat.rs` compares bytes, malformed inputs, partial writes, numeric output and Unicode distances to the original libraries.
+- `limits.rs` tests fixed contracts independently of upstream changes. It covers all Unicode scalar values via JSON UTF-16 escapes, lone surrogates, invalid UTF-8, storage of raw UTF-16 bytes, typed integer boundaries and nesting limits.
+- [Upstream regression tests](upstream/README.md) exercise the production routines with fixed expectations from the releases we replaced. Their cases remain fixed even when Dependabot updates the reference crates.
+- `make test-fast` also runs two database targets. Run `cargo test --locked -p reddb-io-types --test legacy_row` for byte compatibility with a 63-column row written by the pre-change codec. Run `cargo test --locked -p reddb-io-server --test primitive_wire_compat` for PostgreSQL, RedWire, replication, a database from 1.46.0 and checkpoint/reopen tests.
+
+## Replaying differential fuzzing
+
+Every Quick checks run uses its GitHub run ID as a new seed. Replay a run locally by replacing 3408 in both commands. The original fixed vectors and exhaustive comparisons still run independently.
+
+```sh
+python scripts/primitive_compat/fuzz_json.py --seed 3408 --cases 5000
+PRIMITIVE_FUZZ_SEED=3408 cargo test --release --locked --manifest-path scripts/primitive_compat/Cargo.toml --test compat differential_mutations
+```
+
+Python generates nested JSON, Unicode escapes, malformed bytes and decimal boundaries, then mutates each document. Both production parsers must agree with Python's standard JSON decoder on acceptance and preserve values through serialization. The reference rejects duplicate keys, non-finite literals and lone surrogates. It compares numbers with Decimal and requires unchanged text for exponents outside Decimal's range. RQL literals and time-series tags have separate compatibility rules. Promote a failing input to a fixed regression before changing production code.
+
+The Rust test compares randomized bytes, mutated encodings, integer widths and Unicode distances with the four pinned upstream libraries. The fuzzing jobs use the independent test workspace and introduce no server dependencies.
+
+For storage compatibility, `primitive_wire_compat` opens copies of a 1.46.0 database and terminates a child after one committed and one pending transaction. It verifies the legacy UUID text, native UUID, wide integer, Unicode and NULL after recovery and after another checkpoint under strict and grouped WAL durability. The `legacy_pager_v117` target verifies that the unsupported 1.17.0 format is refused without any file changes.
+
+## Coverage and bug fixes
+
+Run the same checks as CI with Python 3.10+ and the pinned Rust toolchain.
+
+```sh
+rustup toolchain install 1.95.0 --profile minimal --component llvm-tools-preview
+python -B scripts/primitive_compat/test_coverage.py
+rustup run 1.95.0 python scripts/primitive_compat/check_coverage.py
+```
+
+Each file must reach **98% lines, 98% LLVM regions and 100% functions**. This includes the four replacement modules and both JSON modules. A missing file or empty counter fails. Regions record executable spans and do not prove every branch combination. Add new replacement sources to SOURCES and the workflow path filter.
+
+The coverage run builds the optimized comparison, boundary, Base64 table and regression targets. It uses a fresh profile directory and counts only production files. The private Base64 const builders also run at runtime against all symbols and lanes. The full upstream vectors run separately. No instrumentation ships with RedDB.
+
+For each fix, first reproduce the failure with a fixed expected result, then keep the test alongside the fix. Include the failing input and test name in the PR. Never update expected bytes solely to accept changed output.
+
+| Failure | Permanent checks |
+| --- | --- |
+| Wide integer digits rounded or clamped | compat.rs compares JSON to itoa. regressions.rs checks both writers, usize and limited buffers. |
+| Typed integer truncation, wrapping or saturation | limits.rs checks every width boundary. regressions.rs checks the float on each side of the signed and unsigned limits and invalid nested elements. |
+| Nonzero tiny numbers read as integer zero | regressions.rs distinguishes exponent underflow from true zero. |
+| Raw control characters accepted inside keys or strings | regressions.rs rejects all 32 control bytes. limits.rs checks the escaped forms for every Unicode scalar. |
+| Scientific integer rounding and subnormal decimal drift | regressions.rs checks both writers and typed reads against exact decimal strings. |
+| Duplicate keys with different spellings | regressions.rs rejects equal decoded keys in external JSON, including surrogate pairs, and preserves distinct Unicode sequences. |
+| Existing RQL literals and series tags rejected by stricter parsing | json_literal_table.rs checks exact bytes after normalization. integration_queue_timeseries.rs checks last-write-wins series identity. regressions.rs confines these exceptions to the intended inputs. |
+| Non-finite output and malformed decimal strings | regressions.rs checks error returns for compact, pretty, byte and bounded output. |
+| Narrowing a vector coordinate to infinity or zero | regressions.rs and primitive_wire_compat.rs check float boundaries and valid subnormals. |
+| Invalid Base64 in query parameters | primitive_wire_compat.rs distinguishes strict typed parameters from the legacy document fallback. |
+| Metadata references losing digits and tiny fractions becoming integers | application/entity.rs checks the patch representation and both storage conversions. |
+| Repeated validation of the remaining UTF-8 input | limits.rs parses a 336 KiB mixed string and checks both exact output and a coarse timeout for quadratic growth. |
+| Missing gzip negotiation after the runtime upgrade | crates/reddb-server/tests/grpc_compression_smoke.rs checks identity, gzip and zstd. |
+
+## Historical bytes
+
+The historical row came from the type registry examples plus boundary values in `crates/reddb-types/tests/legacy_row.rs`. We compiled the original `crates/reddb-types/src` from aedc001ce with jiff 0.2.41 and zstd 0.14.3 and saved `original_row().to_bytes()`. Do not regenerate the fixture with the current implementation to resolve a mismatch.
+
+If an update changes behavior, identify the smallest differing input and add it to the fixed tests before deciding whether RedDB should follow the change. An upstream API rename may only require adapting the comparison code. Passing these tests does not measure performance or establish that all upstream fixes apply. For speed comparisons, use `cargo bench -p reddb-io-types --bench primitives` on the same hardware and toolchain across revisions.

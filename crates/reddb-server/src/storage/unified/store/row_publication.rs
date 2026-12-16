@@ -521,7 +521,11 @@ impl UnifiedStore {
                         )));
                     }
                     let metadata = self.try_get_metadata(collection, id, usize::MAX)?;
-                    before.push((collection.clone(), id, update.previous.clone(), metadata));
+                    // The staged predecessor already carries the writer's
+                    // deletion xid. Undo must restore the validated live xmax.
+                    let mut preimage = update.previous.clone();
+                    preimage.set_xmax(update.previous_xmax);
+                    before.push((collection.clone(), id, preimage, metadata));
                     continue;
                 }
                 let entity = self

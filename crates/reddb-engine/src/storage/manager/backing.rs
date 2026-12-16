@@ -232,6 +232,25 @@ impl SegmentManager {
         self.try_paged_cursor(None, false, None)
     }
 
+    /// Visit every physical version and its metadata in ID order. The caller
+    /// fences publication so the base and the dirty overlay share one cut.
+    pub fn try_for_each_physical_with_metadata(
+        &self,
+        mut visit: impl FnMut(&UnifiedEntity, Option<Metadata>) -> bool,
+    ) -> Result<(), StoreError> {
+        if let Some(cursor) = self.try_paged_physical_cursor()? {
+            for record in cursor {
+                let (entity, metadata) = record?;
+                if !visit(&entity, metadata) {
+                    break;
+                }
+            }
+        } else {
+            self.for_each_entity_with_metadata_in_id_order(visit);
+        }
+        Ok(())
+    }
+
     /// Freeze only this key's payloads and metadata, retaining other dirty IDs
     /// as masks. Every decoded candidate is checked against the logical key.
     pub fn try_paged_key_entity_cursor(
@@ -1268,8 +1287,9 @@ impl SegmentManager {
         let mut retained_bytes = 0_usize;
         let mut items = Vec::new();
         let mut error = None;
-        self.try_scan_for_each(snapshot, limit_bytes, |entity| {
-            if !predicate(entity) {
+        let backing_guard = self.backing.read();
+        let mut capture = |mut entity: std::borrow::Cow<'_, UnifiedEntity>| {
+            if !Self::scan_entity_visible(snapshot, &entity) || !predicate(&entity) {
                 return true;
             }
             let position = visible;
@@ -1278,7 +1298,7 @@ impl SegmentManager {
                 return true;
             }
             let required_bytes =
-                retained_bytes.saturating_add(crate::storage::memory_size::entity_bytes(entity));
+                retained_bytes.saturating_add(crate::storage::memory_size::entity_bytes(&entity));
             if required_bytes > limit_bytes {
                 error = Some(StoreError::ReadLimitExceeded {
                     required_bytes,
@@ -1287,9 +1307,19 @@ impl SegmentManager {
                 return false;
             }
             retained_bytes = required_bytes;
-            items.push(entity.clone());
+            // Match physical paging: only base rows use the recovered
+            // layout, while live overlays retain their original fields.
+            if let std::borrow::Cow::Owned(entity) = &mut entity {
+                self.restore_recovery_row_layout(entity, None);
+            }
+            items.push(entity.into_owned());
             true
-        })?;
+        };
+        if let Some(backing) = backing_guard.as_ref() {
+            self.try_for_each_backed_entity(backing, limit_bytes, 0, None, &mut capture)?;
+        } else {
+            self.for_each_entity_in_id_order(|entity| capture(std::borrow::Cow::Borrowed(entity)));
+        }
         if let Some(error) = error {
             return Err(error);
         }

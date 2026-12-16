@@ -191,6 +191,7 @@ fn mix(v: &mut [u64; 16], a: usize, b: usize, c: usize, d: usize, x: u64, y: u64
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reddb_types::encoding::hex;
 
     #[test]
     fn test_blake2b_empty() {

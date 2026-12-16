@@ -132,8 +132,10 @@ fn the_promoted_embedded_profile_keeps_everything_in_one_file() {
     let path = dir.path().join("data.rdb");
 
     {
-        let runtime =
-            RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("open runtime");
+        let runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
+        )
+        .expect("open runtime");
         runtime
             .execute_query("CREATE TABLE t (id INT)")
             .expect("create table");

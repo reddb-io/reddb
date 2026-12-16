@@ -32,6 +32,29 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: '22'
+      - name: Test shared Rust primitives without workspace dependencies
+        working-directory: crates/reddb-types/src
+        run: |
+          for source in encoding/base64.rs encoding/hex.rs numeric.rs text.rs; do
+            rustc +stable --edition=2021 --test "$source" -o "$RUNNER_TEMP/primitive-tests"
+            "$RUNNER_TEMP/primitive-tests"
+          done
+      - name: Differential fuzzing of the six shared modules
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: |
+          python scripts/primitive_compat/fuzz_json.py --seed "$GITHUB_RUN_ID"
+          PRIMITIVE_FUZZ_SEED="$GITHUB_RUN_ID" cargo test --release --locked \
+            --manifest-path scripts/primitive_compat/Cargo.toml --test compat differential_mutations
+      - name: Compare shared primitives and enforce coverage per source file
+        run: |
+          if ! git diff --quiet HEAD^ HEAD -- scripts/primitive_compat .github/workflows/quick-checks.yml \
+            crates/reddb-types/src/{encoding,encoding.rs,numeric.rs,serde_json.rs,text.rs,utils/json.rs}; then
+            cargo +stable test --release --locked --manifest-path scripts/primitive_compat/Cargo.toml
+            rustup toolchain install 1.95.0 --profile minimal --component llvm-tools-preview
+            python -B scripts/primitive_compat/test_coverage.py
+            rustup run 1.95.0 python scripts/primitive_compat/check_coverage.py
+          fi
       - name: Check Docker packaging and manifest handling offline
         run: |
           node --test --test-name-pattern 'Docker|container release|release images keep' scripts/release_tooling_contract.test.mjs

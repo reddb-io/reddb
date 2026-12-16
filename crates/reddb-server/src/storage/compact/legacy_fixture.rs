@@ -2,6 +2,14 @@
 //! fixture generation, never a downgrade path for an existing database.
 use super::*;
 
+// Modern leaf dictionaries require a newer reader. A pre-proof fixture
+// must contain the old records themselves, including in retired trees.
+fn legacy_record(bytes: &[u8], version: u32) -> Result<Vec<u8>> {
+    use reddb_engine::storage::metadata_codec::{deserialize_entity_record, serialize_entity_record};
+    let (entity, metadata) = deserialize_entity_record(bytes, version)?;
+    Ok(serialize_entity_record(&entity, metadata.as_ref(), version))
+}
+
 pub(crate) fn rewrite(source_path: &Path, destination: &Path) -> Result<()> {
     ensure(
         !destination.exists(),
@@ -20,15 +28,22 @@ pub(crate) fn rewrite(source_path: &Path, destination: &Path) -> Result<()> {
     let mut roots = BTreeMap::new();
     let mut repairs = 0;
     let mut proofs = f::page_proof::CatalogProofs::new();
+    let version = catalog.header.format_version;
     for root in &catalog.roots {
-        rewrite_tree(
-            &source,
-            &target,
-            root.root_page,
-            &mut roots,
-            &mut repairs,
-            &mut proofs,
-        )?;
+        if root.root_page == 0 {
+            continue;
+        }
+        let original = source.tree(root.root_page)?;
+        let (expected, _) = inventory_tree(&source, &original, true)?;
+        let mut cursor = original.cursor_first()?;
+        let tree = BTree::new(Arc::clone(&target));
+        let mut rows = 0;
+        while let Some((key, value)) = cursor.next_with_budget(32 * 1024 * 1024)? {
+            tree.insert(&key, &legacy_record(&value, version)?)?;
+            rows += 1;
+        }
+        ensure(rows == expected, "incomplete legacy fixture tree")?;
+        roots.insert(root.root_page, tree.root_page_id());
     }
     if let Some(resume) = &catalog.resume {
         for state in resume.collections.values() {
@@ -67,7 +82,7 @@ pub(crate) fn rewrite(source_path: &Path, destination: &Path) -> Result<()> {
         let key = record.key.clone();
         let value = record.rewrite(document)?;
         let tree = BTree::with_root(Arc::clone(&target), roots[&root]);
-        tree.upsert(&key, &value)?;
+        tree.upsert(&key, &legacy_record(&value, version)?)?;
         roots.insert(root, tree.root_page_id());
     }
     // Keep a genuine detached legacy tree in the durable retirement ledger,
@@ -81,7 +96,7 @@ pub(crate) fn rewrite(source_path: &Path, destination: &Path) -> Result<()> {
     let retired = BTree::new(Arc::clone(&target));
     let mut cursor = original.cursor_first()?;
     while let Some((key, value)) = cursor.next_with_budget(1024 * 1024)? {
-        retired.insert(&key, &value)?;
+        retired.insert(&key, &legacy_record(&value, version)?)?;
     }
     let mut data = catalog.encode_with_proofs(&roots, None)?;
     let mut pos = f::METADATA_HEADER_BYTES;

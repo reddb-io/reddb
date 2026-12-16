@@ -234,8 +234,9 @@ const SCRUB_COLUMNS: [&str; 15] = [
     "duration_ms",
 ];
 
-fn persistent_runtime_at(path: &Path) -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("persistent runtime")
+fn embedded_runtime_at(path: &Path) -> RedDBRuntime {
+    RedDBRuntime::with_options(RedDBOptions::persistent(path).with_bounded_disk_residency(false))
+        .expect("embedded runtime")
 }
 
 fn file_snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
@@ -251,7 +252,14 @@ fn file_snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
                     .strip_prefix(base)
                     .expect("relative path")
                     .to_path_buf();
-                out.insert(relative, fs::read(&path).expect("read store file"));
+                // Windows can deny reads of the empty writer lock while
+                // the database is open. Keep its name and length in the snapshot.
+                let bytes = if metadata.len() == 0 {
+                    Vec::new()
+                } else {
+                    fs::read(&path).expect("read store file")
+                };
+                out.insert(relative, bytes);
             }
         }
     }
@@ -790,14 +798,22 @@ fn show_stats_returns_model_specific_metric_sets() {
     exec(&rt, "QUEUE READ jobs CONSUMER worker1 COUNT 1");
 
     exec(&rt, "CREATE TIMESERIES cpu_metrics RETENTION 7 d");
-    exec(
-        &rt,
-        "INSERT INTO cpu_metrics (metric, value, tags, timestamp) VALUES ('cpu.idle', 94.8, {host: 'srv1'}, 1704067200000000000)",
-    );
-    exec(
-        &rt,
-        "INSERT INTO cpu_metrics (metric, value, tags, timestamp) VALUES ('cpu.busy', 5.2, {host: 'srv1'}, 1704067201000000000)",
-    );
+    let oldest = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64
+        - 2_000_000_000;
+    for (metric, value, timestamp) in [
+        ("cpu.idle", 94.8, oldest),
+        ("cpu.busy", 5.2, oldest + 1_000_000_000),
+    ] {
+        exec(
+            &rt,
+            &format!(
+                r#"INSERT INTO cpu_metrics (metric, value, tags, timestamp) VALUES ('{metric}', {value}, {{"host": "srv1"}}, {timestamp})"#,
+            ),
+        );
+    }
 
     let (_, all_stats) = query_snapshot(&rt, "SHOW STATS");
     for collection in [
@@ -882,7 +898,7 @@ fn show_stats_returns_model_specific_metric_sets() {
     );
     assert_eq!(
         stat_value(&rt, "cpu_metrics", Value::Null, "oldest_timestamp_ns"),
-        Value::UnsignedInteger(1_704_067_200_000_000_000)
+        Value::UnsignedInteger(oldest)
     );
     assert_eq!(
         stat_value(
@@ -1752,7 +1768,7 @@ fn scrub_healthy_store_returns_summary_and_does_not_mutate_files() {
     cleanup_scope();
     let dir = tempfile::tempdir().expect("tempdir");
     let db_path = dir.path().join("data.rdb");
-    let rt = persistent_runtime_at(&db_path);
+    let rt = embedded_runtime_at(&db_path);
 
     exec(&rt, "CREATE TABLE events (id INT, name TEXT)");
     exec(&rt, "INSERT INTO events (id, name) VALUES (1, 'created')");
@@ -1822,7 +1838,7 @@ fn scrub_reports_corrupt_manifest_finding_without_repairing_store() {
     let dir = tempfile::tempdir().expect("tempdir");
     let db_path = dir.path().join("data.rdb");
     {
-        let rt = persistent_runtime_at(&db_path);
+        let rt = embedded_runtime_at(&db_path);
         exec(&rt, "CREATE TABLE events (id INT, name TEXT)");
         exec(&rt, "INSERT INTO events (id, name) VALUES (1, 'created')");
         rt.checkpoint().expect("checkpoint before corruption");
@@ -1856,9 +1872,11 @@ fn scrub_reports_corrupt_manifest_finding_without_repairing_store() {
     // store (ADR 0038 §2 fail-closed reads). The common pager error cannot
     // distinguish formats, so it advises preserving the files and restoring a
     // verified backup. SQL is unreachable here; scrub uses the offline API.
-    let open_err = reddb::RedDBRuntime::with_options(reddb::RedDBOptions::persistent(&db_path))
-        .err()
-        .expect("a corrupt manifest must fail the open");
+    let open_err = RedDBRuntime::with_options(
+        RedDBOptions::persistent(&db_path).with_bounded_disk_residency(false),
+    )
+    .err()
+    .expect("a corrupt manifest must fail the open");
     let rendered = format!("{open_err:?}");
     assert!(
         rendered.contains("unrecoverable") && rendered.contains("verified backup"),
@@ -1887,7 +1905,7 @@ fn scrub_background_tick_is_bounded_and_visible_in_red_stats() {
     cleanup_scope();
     let dir = tempfile::tempdir().expect("tempdir");
     let db_path = dir.path().join("data.rdb");
-    let rt = persistent_runtime_at(&db_path);
+    let rt = embedded_runtime_at(&db_path);
 
     exec(&rt, "CREATE TABLE events (id INT, name TEXT)");
     for id in 0..8 {

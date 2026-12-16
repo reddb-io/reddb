@@ -78,6 +78,16 @@ snap!(reserved_word_as_column, "SELECT FROM FROM t");
 snap!(reserved_word_as_alias_target, "SELECT a AS WHERE FROM t");
 
 snap!(leading_number_in_ident, "SELECT 1abc FROM t");
+#[test]
+fn separated_numeric_aliases_and_quoted_keywords_still_parse() {
+    for sql in [
+        "SELECT 1 abc FROM t",
+        "SELECT 1 AS abc FROM t",
+        r#"SELECT a, "from" FROM t"#,
+    ] {
+        parser::parse(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+}
 snap!(bare_garbage_punct, "@#$%^&*()_+|}{:?><");
 snap!(unterminated_string, "SELECT 'unterminated FROM t");
 snap!(only_whitespace, "    \n\t  ");

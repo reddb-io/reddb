@@ -15,7 +15,9 @@
 
 use std::sync::Arc;
 
-use reddb_server::runtime::ai::cdc_enrichment::{CdcEnrichmentConsumer, EnrichmentKind};
+use reddb_server::runtime::ai::cdc_enrichment::{
+    CdcEnrichmentConsumer, EnrichmentConfig, EnrichmentKind,
+};
 use reddb_server::runtime::ai::vision::{
     install_local_vision_backend, LocalVisionBackend, VisionDetection, VisionRequest, VisionResult,
 };
@@ -62,9 +64,11 @@ fn write_fixture(tag: &str) -> (std::path::PathBuf, String) {
     // Row data may not name local files unless the operator opts in; this
     // suite is that operator (the fixture lives in a temp dir).
     std::env::set_var("REDDB_AI_VISION_ALLOW_LOCAL_FILES", "1");
-    let path = std::env::temp_dir().join(format!("reddb_vision_{tag}.png"));
+    let path = std::env::temp_dir().join(format!("reddb_vision_{}_{tag}.png", std::process::id()));
     std::fs::write(&path, b"\x89PNG\r\n\x1a\n mock image fixture").expect("write fixture");
-    let uri = format!("file://{}", path.to_str().expect("utf8 path"));
+    // Backslashes inside a SQL string literal introduce escape sequences.
+    let path_text = path.to_str().expect("utf8 path").replace('\\', "/");
+    let uri = format!("file://{}", path_text.replace('\'', "''"));
     (path, uri)
 }
 
@@ -106,10 +110,17 @@ fn vision_detections_are_written_filterable_and_pending_excluded() {
     );
 
     // Drain the CDC stream: fetch image, run vision, attach detections.
-    let mut consumer = CdcEnrichmentConsumer::with_defaults();
+    let mut consumer = CdcEnrichmentConsumer::new(EnrichmentConfig {
+        max_attempts: 1,
+        ..EnrichmentConfig::default()
+    });
     let stats = consumer.tick(&rt, 1_000).expect("tick");
     assert!(stats.ingested >= 1, "the committed row must be ingested");
-    assert!(stats.attached >= 1, "vision enrichment must attach");
+    assert!(
+        stats.attached >= 1,
+        "vision enrichment must attach: {:?}",
+        consumer.dead_letters()
+    );
     assert_eq!(
         consumer.pending_len(),
         0,
@@ -191,9 +202,16 @@ fn vision_image_embedding_is_queryable_via_vector_search() {
         "no image embedding exists while the row is pending"
     );
 
-    let mut consumer = CdcEnrichmentConsumer::with_defaults();
+    let mut consumer = CdcEnrichmentConsumer::new(EnrichmentConfig {
+        max_attempts: 1,
+        ..EnrichmentConfig::default()
+    });
     let stats = consumer.tick(&rt, 1_000).expect("tick");
-    assert!(stats.attached >= 1, "vision enrichment must attach");
+    assert!(
+        stats.attached >= 1,
+        "vision enrichment must attach: {:?}",
+        consumer.dead_letters()
+    );
 
     // Optional image-embedding output: queryable via the existing vector
     // search once the policy requested it.

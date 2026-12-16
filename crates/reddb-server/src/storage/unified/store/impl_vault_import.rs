@@ -138,19 +138,24 @@ impl<'a> VaultImportReader<'a> {
 
     fn validate_entity(&mut self, format_version: u32) -> Result<(), StoreError> {
         self.variable(64)?;
-        if self.byte()? != 0 {
-            return Err(vault_import_error("vault dump requires table rows"));
+        // Paged RER2 rows may intern the table name and the column names
+        // independently. Match the entity codec and bound each expansion.
+        match self.byte()? {
+            0 => self.bytes_variable()?,
+            6 => self.reference_name()?,
+            _ => return Err(vault_import_error("vault dump requires table rows")),
         }
-        self.bytes_variable()?;
         self.variable(64)?;
         let data_type = self.byte()?;
-        if !matches!(data_type, 0 | 6) {
+        if !matches!(data_type, 0 | 6 | 7) {
             return Err(vault_import_error("vault dump requires rows"));
         }
         let field_count = self.count_variable()?;
         for _ in 0..field_count {
-            if data_type == 6 {
-                self.bytes_variable()?;
+            match data_type {
+                6 => self.bytes_variable()?,
+                7 => self.reference_name()?,
+                _ => {}
             }
             self.validate_value(0)?;
         }
@@ -185,7 +190,33 @@ impl<'a> VaultImportReader<'a> {
             self.variable(64)?; // xmin
             self.variable(64)?; // xmax
         }
+        if format_version >= reddb_file::STORE_VERSION_V14 {
+            // A versioned dump must carry the provenance flag even when
+            // the row does not belong to a branch. The entity decoder
+            // checks the ordering and validity of the deletion stamps.
+            match self.byte()? {
+                0 => {}
+                1 => {
+                    self.variable(64)?; // origin
+                    for _ in 0..self.count_variable()? {
+                        self.variable(64)?; // epoch
+                        self.variable(64)?; // xid
+                    }
+                }
+                _ => return Err(vault_import_error("invalid branch provenance flag")),
+            }
+        }
         self.finish()
+    }
+
+    fn reference_name(&mut self) -> Result<(), StoreError> {
+        let mut offset = 0;
+        let name = reddb_file::native_value::NativeReader::new(self.remaining, &mut offset)
+            .with_reference_names(self.reference_names)
+            .reference_name()
+            .map_err(|_| vault_import_error("invalid reference name offset"))?;
+        self.take(offset)?;
+        self.charge_expansion(name.len())
     }
 
     fn charge_expansion(&mut self, bytes: usize) -> Result<(), StoreError> {
@@ -258,12 +289,7 @@ impl<'a> VaultImportReader<'a> {
                 self.take(9)?;
             }
             tag @ 0xd0..=0xd5 => {
-                let mut offset = self.size_variable()?;
-                let name =
-                    reddb_file::native_value::NativeReader::new(self.reference_names, &mut offset)
-                        .bytes()
-                        .map_err(|_| vault_import_error("invalid reference name offset"))?;
-                self.charge_expansion(name.len())?;
+                self.reference_name()?;
                 if tag & 1 == 0 {
                     self.take(8)?;
                 } else {
@@ -402,12 +428,23 @@ mod tests {
                 MetadataValue::String("backup".into()),
             )]))]),
         )]));
-        for format_version in [STORE_VERSION_V8, STORE_VERSION_V9, STORE_VERSION_CURRENT] {
+        for (format_version, branched) in [
+            (STORE_VERSION_V8, false),
+            (STORE_VERSION_V9, false),
+            (STORE_VERSION_CURRENT, false),
+            (STORE_VERSION_CURRENT, true),
+        ] {
+            if branched {
+                entity.set_branch_origin(3);
+                entity.set_branch_xmax(4, 101);
+                entity.set_branch_xmax(5, 102);
+            }
             let bytes =
                 UnifiedStore::serialize_entity_record(&entity, Some(&metadata), format_version);
             let (decoded, metadata) =
                 UnifiedStore::deserialize_vault_entity_record(&bytes, format_version)
                     .expect("valid versioned native record");
+            assert_eq!(decoded.branch_version(), entity.branch_version());
             assert_eq!(
                 UnifiedStore::serialize_entity_record(&decoded, metadata.as_ref(), format_version),
                 bytes,
@@ -416,9 +453,10 @@ mod tests {
                 .expect("frame")
                 .expect("native frame");
             for size in 0..frame.entity.len() {
-                let truncated = reddb_file::encode_native_entity_record_frame(
+                let truncated = reddb_file::native_store::encode_native_record_with_names(
                     &frame.entity[..size],
                     Some(frame.metadata),
+                    frame.reference_names,
                 );
                 assert!(
                     UnifiedStore::deserialize_vault_entity_record(&truncated, format_version)

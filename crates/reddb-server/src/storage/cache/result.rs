@@ -13,23 +13,21 @@
 //!
 //! # Example
 //!
-//! ```ignore
-//! use storage::cache::result::{ResultCache, CacheKey, CachePolicy};
+//! ```rust
+//! use std::time::Duration;
+//! use reddb_server::storage::cache::result::{ResultCache, CacheKey, CachePolicy};
 //!
 //! let mut cache = ResultCache::new(100_000_000); // 100MB max
 //!
 //! let key = CacheKey::new("attack_paths")
 //!     .param("from", "external")
 //!     .param("to", "database");
-//!
-//! if let Some(result) = cache.get(&key) {
-//!     return result;
-//! }
-//!
-//! let result = expensive_query();
-//! cache.insert(key, result.clone(), CachePolicy::default()
+//! assert!(cache.get(&key).is_none());
+//! let result = b"cached result".to_vec();
+//! cache.insert(key.clone(), result.clone(), CachePolicy::default()
 //!     .ttl(Duration::from_secs(300))
 //!     .depends_on(&["hosts", "vulnerabilities"]));
+//! assert_eq!(cache.get(&key).unwrap(), result);
 //! ```
 
 use std::collections::{HashMap, HashSet};

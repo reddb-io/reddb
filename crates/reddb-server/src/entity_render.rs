@@ -8,7 +8,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use crate::json::{to_string as json_to_string, Map, Value as JsonValue};
-use crate::storage::{EntityData, EntityKind, RowData, UnifiedEntity};
+use crate::storage::{EntityData, EntityKind, UnifiedEntity};
 use reddb_types::Value;
 
 pub(crate) fn compact_entity_json(entity: &UnifiedEntity) -> JsonValue {
@@ -117,7 +117,7 @@ fn append_compact_entity_fields(object: &mut Map<String, JsonValue>, data: &Enti
 
 fn entity_type(entity: &UnifiedEntity) -> &'static str {
     match (&entity.kind, &entity.data) {
-        (EntityKind::TableRow { .. }, EntityData::Row(row)) if row_is_kv(row) => "kv",
+        (EntityKind::TableRow { .. }, EntityData::Row(row)) if row.has_kv_shape() => "kv",
         (EntityKind::TableRow { .. }, EntityData::Row(_)) => "table",
         (EntityKind::GraphNode(_), EntityData::Node(_)) => "graph_node",
         (EntityKind::GraphEdge(_), EntityData::Edge(_)) => "graph_edge",
@@ -131,7 +131,7 @@ fn entity_capabilities(entity: &UnifiedEntity) -> Vec<String> {
     let capabilities: BTreeSet<String> = match (&entity.kind, &entity.data) {
         (EntityKind::TableRow { .. }, EntityData::Row(row)) => {
             let mut values = BTreeSet::from(["table".to_string(), "structured".to_string()]);
-            if row_is_kv(row) {
+            if row.has_kv_shape() {
                 values.insert("kv".to_string());
             }
             let is_document_like = row
@@ -169,20 +169,6 @@ fn entity_capabilities(entity: &UnifiedEntity) -> Vec<String> {
 
 fn documentish_value(value: &Value) -> bool {
     matches!(value, Value::Json(_) | Value::Blob(_))
-}
-
-fn row_is_kv(row: &RowData) -> bool {
-    let Some(named) = row.named.as_ref() else {
-        return false;
-    };
-
-    if named.len() == 2 {
-        named.contains_key("key") && named.contains_key("value")
-    } else if named.len() == 1 {
-        named.contains_key("key") || named.contains_key("value")
-    } else {
-        false
-    }
 }
 
 pub(crate) fn named_fields_json(named: &HashMap<String, Value>) -> Map<String, JsonValue> {

@@ -32,6 +32,7 @@
 //! indistinguishable from a missing one, so idle buckets are dropped on a
 //! periodic sweep, and the map is capped at `max_tracked_keys` per scope.
 
+use reddb_types::encoding::hex;
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::net::{IpAddr, Ipv6Addr};

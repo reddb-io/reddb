@@ -43,12 +43,21 @@ pub(super) struct FunctionCatalog {
 
 impl FunctionCatalog {
     pub fn load(db: &RedDB) -> RedDBResult<Self> {
-        let Some(manager) = db.store().get_collection("red.config") else {
+        let store = db.store();
+        let Some(manager) = store.get_collection("red.config") else {
             return Ok(Self::default());
         };
-        let latest = manager.query_all(|entity| {
-            matches!(&entity.data, EntityData::Row(row) if matches!(row.get_field("key"), Some(Value::Text(key)) if key.as_ref() == REGISTRY_KEY))
-        }).into_iter().max_by_key(|entity| entity.id.raw());
+        // A malformed newest record must not silently revive an older definition.
+        let mut latest: Option<UnifiedEntity> = None;
+        {
+            let _publication = store.vault_publication_lock.lock();
+            manager.try_for_each_key_entity(REGISTRY_KEY, |entity| {
+                if latest.as_ref().is_none_or(|current| current.id < entity.id) {
+                    latest = Some(entity.clone());
+                }
+                true
+            })?;
+        }
         let Some(latest) = latest else {
             return Ok(Self::default());
         };

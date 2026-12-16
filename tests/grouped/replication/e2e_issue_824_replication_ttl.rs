@@ -120,7 +120,10 @@ fn lagging_replica_filters_expired_row_before_delete_arrives() {
     assert_eq!(insert_records.len(), 1, "expected one insert record");
 
     {
-        let replica = RedDB::open(&replica_path).expect("open replica storage");
+        let replica = RedDB::open_with_options(
+            &RedDBOptions::persistent(&replica_path).with_bounded_disk_residency(false),
+        )
+        .expect("open replica storage");
         replay(&replica, insert_records);
         replica.flush().expect("flush replica");
     }
@@ -159,7 +162,10 @@ fn replica_hypertable_expiry_sweep_is_read_only_noop() {
     let path = temp_path("hypertable-replica");
 
     {
-        let seed = RedDB::open(&path).expect("seed replica path");
+        let seed = RedDB::open_with_options(
+            &RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
+        )
+        .expect("seed replica path");
         seed.flush().expect("flush seed");
     }
 

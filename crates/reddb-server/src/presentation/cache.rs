@@ -3,7 +3,7 @@ use crate::json::Value as JsonValue;
 use crate::serde_json::JsonDecode;
 use crate::storage::cache::blob::{BlobCachePolicy, L1Admission};
 use crate::storage::cache::BlobCacheHit;
-use base64::{engine::general_purpose::STANDARD, Engine};
+use reddb_types::encoding::base64::Base64;
 
 pub(crate) const VALUE_BYTES_MAX: usize = 1024 * 1024;
 pub(crate) const KEY_BYTES_MAX: usize = 4096;
@@ -152,7 +152,7 @@ fn cache_hit_json_at(key: &str, hit: &BlobCacheHit, now_ms: u64) -> JsonValue {
     let [expires_at, ttl_ms, version] = cache_hit_numbers(hit, now_ms);
     crate::json!({
         "key": key,
-        "value": STANDARD.encode(hit.value()),
+        "value": Base64::Standard.encode(hit.value()),
         "size_bytes": hit.value().len(),
         "expires_at_unix_ms": expires_at,
         "ttl_ms": ttl_ms,
@@ -192,7 +192,7 @@ fn write_cache_hit(
     ttl_ms.write_compact_to(out)?;
     out.push_str(r#","value":""#);
     // The standard Base64 alphabet contains no JSON escape characters.
-    STANDARD.encode_string(hit.value(), out);
+    Base64::Standard.append(hit.value(), out);
     out.push_str(r#"","version":"#);
     version.write_compact_to(out)?;
     out.push('}');
@@ -249,9 +249,9 @@ pub(crate) fn decode_blob(value: &str) -> Result<Vec<u8>, (u16, &'static str)> {
     if value.len() > VALUE_BYTES_MAX.div_ceil(3) * 4 {
         return Err((413, "cache value is too large"));
     }
-    let bytes = STANDARD
+    let bytes = Base64::Standard
         .decode(value)
-        .map_err(|_| (400, "cache value must be standard base64"))?;
+        .ok_or((400, "cache value must be standard base64"))?;
     if bytes.len() > VALUE_BYTES_MAX {
         return Err((413, "cache value is too large"));
     }

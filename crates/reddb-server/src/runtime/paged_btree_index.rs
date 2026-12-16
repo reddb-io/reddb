@@ -9,6 +9,7 @@ use crate::storage::unified::store::secondary_index::{
 use crate::storage::{EntityData, EntityId, EntityKind, StoreError, UnifiedEntity};
 use reddb_engine::storage::ordered_secondary_key::encode_ordered_key;
 use reddb_rql::ast::{CompareOp, FieldRef, Filter, OrderByClause};
+use reddb_types::encoding::hex;
 use reddb_types::{value_to_canonical_key, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -2360,7 +2361,10 @@ mod tests {
     fn embedded_conversion_replays_committed_wal_before_publishing() {
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("embedded.rdb");
-        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&source)).unwrap();
+        let runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&source).with_bounded_disk_residency(false),
+        )
+        .unwrap();
         runtime
             .execute_query("CREATE TABLE events (id INTEGER, uid UUID)")
             .unwrap();
@@ -2967,6 +2971,9 @@ mod tests {
         let (_directory, runtime, _options) = fixture();
         let store = runtime.db().store();
         let manager = store.get_collection("ordered_rows").expect("collection");
+        // A resident scan holds a segment lock instead of a paged cursor.
+        // Check the fixture before stopping the reader inside its callback.
+        assert!(manager.has_backing(), "the walk must use the on-disk base");
         let mut ids = Vec::new();
         manager
             .try_for_each_entity(usize::MAX, |entity| {
@@ -2986,7 +2993,9 @@ mod tests {
                     if !reported {
                         reported = true;
                         walking.send(()).expect("walk started");
-                        finished.recv().expect("walk released");
+                        finished
+                            .recv_timeout(Duration::from_secs(30))
+                            .expect("walk released");
                     }
                     true
                 })

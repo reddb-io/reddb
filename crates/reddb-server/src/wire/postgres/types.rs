@@ -12,6 +12,7 @@
 pub(super) use super::arrays::pg_array_oid;
 use crate::runtime::query_request::ParamValue;
 use reddb_types::coerce::trim_integer_whitespace;
+use reddb_types::encoding::hex;
 use reddb_types::Value;
 
 /// A subset of PG type OIDs that cover every case we need to encode.
@@ -378,10 +379,10 @@ pub(super) fn append_text(out: &mut Vec<u8>, value: &Value) -> Option<()> {
         Value::Null => return None,
         Value::Boolean(b) => out.push(if *b { b't' } else { b'f' }),
         Value::Integer(n) | Value::BigInt(n) => {
-            out.extend_from_slice(itoa::Buffer::new().format(*n).as_bytes())
+            out.extend_from_slice(reddb_types::numeric::format_i64(&mut [0; 20], *n))
         }
         Value::UnsignedInteger(n) => {
-            out.extend_from_slice(itoa::Buffer::new().format(*n).as_bytes())
+            out.extend_from_slice(reddb_types::numeric::format_u64(&mut [0; 20], *n))
         }
         Value::Float(f) if f.is_infinite() => {
             if f.is_sign_negative() {
@@ -408,9 +409,7 @@ pub(super) fn append_text(out: &mut Vec<u8>, value: &Value) -> Option<()> {
         Value::Blob(b) => {
             // PG bytea text format: `\xHEX...`. Two chars per byte.
             out.extend_from_slice(b"\\x");
-            let start = out.len();
-            out.resize(start + 2 * b.len(), 0);
-            hex::encode_to_slice(b, &mut out[start..]).expect("two hex digits per byte");
+            hex::append(b, out);
         }
         Value::Json(bytes) => out.extend_from_slice(bytes),
         Value::Timestamp(_) | Value::TimestampMs(_) => {

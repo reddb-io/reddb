@@ -25,8 +25,8 @@
 //!
 //! # Example
 //!
-//! ```ignore
-//! use storage::cache::spill::{SpillManager, SpillConfig};
+//! ```rust
+//! use reddb_server::storage::cache::spill::{SpillManager, SpillConfig};
 //!
 //! let config = SpillConfig::new()
 //!     .max_memory(512 * 1024 * 1024)  // 512MB
@@ -44,15 +44,16 @@
 //! // Check if spill needed
 //! if let Some(segments) = manager.needs_spill() {
 //!     for seg in segments {
-//!         let data = get_segment_data(&seg);
+//!         let data = b"segment data".to_vec();
 //!         manager.spill(&seg, &data)?;
 //!     }
 //! }
 //!
 //! // Reload spilled data
 //! if let Some(data) = manager.reload("hosts")? {
-//!     restore_segment("hosts", &data);
+//!     assert_eq!(data, b"segment data");
 //! }
+//! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
 use std::collections::{HashMap, HashSet, VecDeque};

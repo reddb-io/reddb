@@ -292,7 +292,7 @@ mod tests {
                 .write_keyed_row("keys", row("retry"), None, Some(previous))
                 .is_err());
             let reloaded = UnifiedStore::load_from_bytes_with_config(
-                &store.to_binary_dump_bytes(),
+                &store.to_binary_dump_bytes().expect("encode test snapshot"),
                 UnifiedStoreConfig::default(),
             )
             .expect("reload restored image");
@@ -332,7 +332,7 @@ mod tests {
             .is_err());
         assert!(crate::storage::EmbeddedRdbArtifact::write_snapshot(
             &path,
-            &store.to_binary_dump_bytes()
+            &store.to_binary_dump_bytes().expect("encode test snapshot")
         )
         .is_err());
         let open = crate::storage::EmbeddedRdbArtifact::open(&path).expect("durable outcome");

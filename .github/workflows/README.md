@@ -10,7 +10,7 @@ is scheduled.
 | PR feedback and issue routing | `quick-checks.yml`, `red-issues-needs-triage.yml` |
 | Published image checks | `check-images.yml` after each image publication or by manual dispatch |
 | Manual cross-platform CI | `ci.yml` (use `full_ci=true` for the full suite) |
-| Versioning and publishing | `changesets.yml`, `release.yml`, `release-candidate.yml`, `grpc-runtime-release.yml` |
+| Versioning and publishing | `changesets.yml`, `release.yml`, `release-candidate.yml` |
 | Deploy the verified release site | `docs.yml` |
 | Shared builds and release tests | `browser-release.yml`, `driver-release-tests.yml`, `nano-release.yml` |
 

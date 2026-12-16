@@ -36,6 +36,10 @@ use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+// The cooldown key is per connection but the emission counter is process-wide.
+// Serialize the counter observations and the commands that can increment it.
+static EMISSION_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Hand out a unique connection id per test so each test owns its
 /// own cooldown slot in the process-wide `LAST_EMIT` map and the
 /// per-(conn, queue) cooldown assertions don't smear across the
@@ -133,6 +137,7 @@ fn ack_legacy_tuple_only_succeeds_and_emits_deprecation() {
     let (message_id, _delivery_id) =
         enqueue_and_deliver(&rt, "q_tuple", "workers", "worker1", "job-1");
 
+    let _guard = EMISSION_GUARD.lock().unwrap_or_else(|e| e.into_inner());
     let before = TUPLE_DEPRECATION_EMITS.load(Ordering::Relaxed);
     let res = rt
         .execute_query(&format!("QUEUE ACK q_tuple GROUP workers '{message_id}'"))
@@ -170,6 +175,7 @@ fn ack_delivery_id_only_succeeds_and_does_not_emit_deprecation() {
     let (_message_id, delivery_id) =
         enqueue_and_deliver(&rt, "q_did", "workers", "worker1", "job-1");
 
+    let _guard = EMISSION_GUARD.lock().unwrap_or_else(|e| e.into_inner());
     let before = TUPLE_DEPRECATION_EMITS.load(Ordering::Relaxed);
     rt.execute_query(&format!(
         "QUEUE ACK q_did WITH delivery_id = '{delivery_id}'"
@@ -261,6 +267,7 @@ fn nack_legacy_tuple_only_succeeds_and_emits_deprecation() {
     exec(&rt, "QUEUE GROUP CREATE q_nack_tuple workers");
     let (message_id, _) = enqueue_and_deliver(&rt, "q_nack_tuple", "workers", "worker1", "job-1");
 
+    let _guard = EMISSION_GUARD.lock().unwrap_or_else(|e| e.into_inner());
     let before = TUPLE_DEPRECATION_EMITS.load(Ordering::Relaxed);
     rt.execute_query(&format!(
         "QUEUE NACK q_nack_tuple GROUP workers '{message_id}'"
@@ -286,6 +293,7 @@ fn nack_delivery_id_only_succeeds_and_does_not_emit_deprecation() {
     let (_message_id, delivery_id) =
         enqueue_and_deliver(&rt, "q_nack_did", "workers", "worker1", "job-1");
 
+    let _guard = EMISSION_GUARD.lock().unwrap_or_else(|e| e.into_inner());
     let before = TUPLE_DEPRECATION_EMITS.load(Ordering::Relaxed);
     rt.execute_query(&format!(
         "QUEUE NACK q_nack_did WITH delivery_id = '{delivery_id}'"

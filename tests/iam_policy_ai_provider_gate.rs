@@ -155,9 +155,9 @@ fn ask_gate_records_planner_audit_event_on_deny() {
     let _ = as_user("alice", Role::Admin, || {
         rt.execute_query("ASK 'what is going on' USING openai")
     });
-    rt.audit_log().wait_idle(std::time::Duration::from_secs(2));
+    assert!(rt.audit_log().wait_idle(std::time::Duration::from_secs(2)));
 
-    let body = std::fs::read_to_string(rt.audit_log().path()).unwrap_or_default();
+    let body = std::fs::read_to_string(rt.audit_log().path()).expect("read flushed audit log");
     assert!(
         body.contains("ai.provider.gate"),
         "expected ai.provider.gate audit event; audit:\n{body}"

@@ -222,7 +222,7 @@ fn insert_rows(runtime: &reddb::RedDBRuntime, collection: &str, rows: &[Json]) -
             },
             EntityData::Row(RowData {
                 columns: Vec::new(),
-                named: Some(decode_fields(row)?),
+                named: Some(Box::new(decode_fields(row)?)),
                 schema: None,
             }),
         );
@@ -270,7 +270,8 @@ fn import(input: &Json, destination: &Path, certificate: &str) -> Result<()> {
     fs::create_dir(destination)?;
     let path = destination.join("data.rdb");
     let runtime = paged_runtime(&path)?;
-    insert_rows(&runtime, "red_config", rows(input, "config")?)?;
+    // The legacy export names red_config, but new stores read only red.config.
+    insert_rows(&runtime, "red.config", rows(input, "config")?)?;
     // SQL correctly keeps this collection read-only. Only this offline tool,
     // with a new destination and a validated source, uses the storage API.
     insert_rows(
@@ -393,6 +394,10 @@ mod tests {
             .load(&pager)?
             .ok_or("restored Vault")?;
         assert_eq!(canonical_vault(&state)?, canonical_vault(&restored)?);
+        assert!(
+            reopened.db().store().get_collection("red_config").is_none(),
+            "an import must not recreate the retired config collection"
+        );
         assert_eq!(
             reopened.db().store().get_config("fixture.integer"),
             Some(reddb_types::Value::Integer(1699999999999999999))

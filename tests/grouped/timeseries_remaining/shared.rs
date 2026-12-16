@@ -1,34 +1,24 @@
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::process::Command;
 
-fn metrics_env_mutex() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
-
-pub fn metrics_env_lock() -> MutexGuard<'static, ()> {
-    metrics_env_mutex()
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-}
-
-pub struct EnvGuard {
-    key: &'static str,
-    previous: Option<String>,
-}
-
-impl EnvGuard {
-    pub fn set(key: &'static str, value: &str) -> Self {
-        let previous = std::env::var(key).ok();
-        std::env::set_var(key, value);
-        Self { key, previous }
+/// A process-wide series limit also affects unrelated remote writes. Only the
+/// child running this exact test may inherit the override.
+pub fn with_metrics_budget(limit: &str, check: fn()) {
+    const KEY: &str = "REDDB_METRICS_MAX_SERIES_PER_METRIC";
+    if std::env::var(KEY).as_deref() == Ok(limit) {
+        check();
+        return;
     }
-}
-
-impl Drop for EnvGuard {
-    fn drop(&mut self) {
-        match &self.previous {
-            Some(value) => std::env::set_var(self.key, value),
-            None => std::env::remove_var(self.key),
-        }
-    }
+    let thread = std::thread::current();
+    let name = thread.name().expect("named test thread");
+    let output = Command::new(std::env::current_exe().expect("test executable"))
+        .args(["--exact", name, "--nocapture"])
+        .env(KEY, limit)
+        .output()
+        .expect("run isolated metrics test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{name} with {KEY}={limit} failed: {stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

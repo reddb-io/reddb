@@ -6,8 +6,8 @@ use super::execution_context::{
 };
 use super::{RedDBRuntime, RuntimeQueryResult, RuntimeResultCacheEntry};
 use crate::RedDBResult;
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use reddb_rql::ast::{Expr, FieldRef, Filter, TableQuery};
+use reddb_types::encoding::base64::Base64;
 use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
 use std::time::Instant;
@@ -142,7 +142,7 @@ pub(super) fn authorized(
         );
         let digest = Sha256::digest(format!("{:?}", (identity, sql, filter)).as_bytes());
         Some((
-            format!("\0rest-table-v1:{}", URL_SAFE_NO_PAD.encode(digest)),
+            format!("\0rest-table-v1:{}", Base64::UrlSafeNoPad.encode(digest)),
             s.epoch,
             s.revision,
         ))

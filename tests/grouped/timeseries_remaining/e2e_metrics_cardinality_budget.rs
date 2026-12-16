@@ -43,11 +43,10 @@ fn prom_query(rt: &RedDBRuntime, promql: &str) -> JsonValue {
 
 #[test]
 fn cardinality_budget_partially_accepts_and_persists_series_registry() {
-    let _lock = crate::timeseries_remaining_shared::metrics_env_lock();
-    let _budget = crate::timeseries_remaining_shared::EnvGuard::set(
-        "REDDB_METRICS_MAX_SERIES_PER_METRIC",
-        "2",
-    );
+    crate::timeseries_remaining_shared::with_metrics_budget("2", check_series_registry);
+}
+
+fn check_series_registry() {
     let path = PersistentDbPath::new("metrics_cardinality_budget");
     let rt = path.open_runtime();
     exec(&rt, "CREATE METRICS sre RETENTION 30 d");

@@ -794,7 +794,10 @@ impl StatementExecutionFrame {
             // arithmetic expression can retain the operator in its AST. The
             // lexical binds contain only the magnitude. Cache the parsed SQL
             // by exact text when an operator minus survives normalization.
-            if shape.contains('-') {
+            // A JSON object or array is a single AST literal. Its inner
+            // numbers and strings are separate lexical binds, even when
+            // the counts happen to match. Reuse only the exact SQL here.
+            if shape.contains(['-', '{', '[']) {
                 (query.to_owned(), Vec::new())
             } else {
                 (shape, binds)

@@ -62,6 +62,7 @@
 //! Expired entries are swept. When a map is full, inactive entries go first,
 //! then those with the fewest failures, then the oldest.
 
+use reddb_types::encoding::hex;
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 use std::net::{IpAddr, Ipv6Addr};

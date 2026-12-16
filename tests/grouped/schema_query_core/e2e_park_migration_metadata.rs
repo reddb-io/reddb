@@ -39,6 +39,12 @@ fn park_migration_implicit_index_survives_reopen_without_another_insert() {
     {
         let runtime = RedDBRuntime::with_options(options.clone()).unwrap();
         runtime
+            .execute_query("CREATE TABLE ordinary_data (id INT, value TEXT)")
+            .unwrap();
+        runtime
+            .execute_query("INSERT INTO ordinary_data (id, value) VALUES (8, 'ordinary')")
+            .unwrap();
+        runtime
             .execute_query("CREATE TABLE transfer_data (id INT PRIMARY KEY, value TEXT)")
             .unwrap();
         runtime
@@ -46,14 +52,27 @@ fn park_migration_implicit_index_survives_reopen_without_another_insert() {
             .unwrap();
     }
     let reopened = RedDBRuntime::with_options(options).unwrap();
-    let indices = reopened
-        .execute_query("SELECT * FROM red.indices WHERE collection = 'transfer_data'")
-        .unwrap();
-    assert!(indices
-        .result
-        .records
-        .iter()
-        .any(|record| record.get("name") == Some(&Value::text("idx_id"))));
+    // Declared primary keys already have a unique index. A plain id
+    // column uses the separate implicit non-unique hash index.
+    for (table, name) in [
+        ("transfer_data", "__pk_idx_transfer_data"),
+        ("ordinary_data", "idx_id"),
+    ] {
+        let indices = reopened
+            .execute_query(&format!(
+                "SELECT * FROM red.indices WHERE collection = '{table}'"
+            ))
+            .unwrap();
+        assert!(
+            indices
+                .result
+                .records
+                .iter()
+                .any(|record| record.get("name") == Some(&Value::text(name))),
+            "{table}: {:?}",
+            indices.result.records
+        );
+    }
     let rows = reopened
         .execute_query("SELECT value FROM transfer_data WHERE id = 7")
         .unwrap();

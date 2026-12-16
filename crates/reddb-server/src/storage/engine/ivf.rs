@@ -13,21 +13,15 @@
 //!
 //! # Example
 //!
-//! ```ignore
-//! let mut ivf = IvfIndex::new(IvfConfig {
-//!     n_lists: 100,      // Number of clusters
-//!     n_probes: 10,      // Clusters to search
-//!     dimension: 384,
-//! });
+//! ```rust
+//! use reddb_server::storage::engine::ivf::{IvfConfig, IvfIndex};
 //!
-//! // Train on sample vectors
-//! ivf.train(&training_vectors);
-//!
-//! // Add vectors
-//! ivf.add_batch(&vectors);
-//!
-//! // Search
-//! let results = ivf.search(&query, 10);
+//! let mut ivf = IvfIndex::new(IvfConfig::new(2, 2).with_probes(2));
+//! let vectors = vec![vec![1.0, 0.0], vec![0.0, 1.0], vec![0.9, 0.1], vec![0.1, 0.9]];
+//! ivf.train(&vectors);
+//! ivf.add_batch(vectors);
+//! let results = ivf.search(&[1.0, 0.0], 2);
+//! assert_eq!(results.len(), 2);
 //! ```
 
 use std::collections::HashMap;

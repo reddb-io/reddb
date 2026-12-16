@@ -40,7 +40,7 @@ mod tests {
     #[test]
     fn native_key_candidates_have_stable_fingerprints_and_identity_order() {
         assert_eq!(
-            hex::encode(fingerprint("key")),
+            reddb_types::encoding::hex::encode(fingerprint("key")),
             "2c70e12b7a0646f92279f427c7b38e7334d8e5389cff167a1dc30e73f826b683"
         );
         let fingerprint = fingerprint("key");
