@@ -129,6 +129,10 @@ pub fn moderate_local(model: &str, text: String) -> RedDBResult<ModerationOutcom
 mod tests {
     use super::*;
 
+    // The backend is process-wide. Serialize the whole fixture, including
+    // cleanup, so the missing-backend test cannot clear a live installation.
+    static BACKEND_TEST: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
     struct AllowAll;
     impl LocalModerationBackend for AllowAll {
         fn moderate(&self, _request: &ModerationRequest) -> RedDBResult<ModerationOutcome> {
@@ -138,6 +142,7 @@ mod tests {
 
     #[test]
     fn missing_backend_is_feature_disabled_error() {
+        let _guard = BACKEND_TEST.lock();
         clear_local_moderation_backend_for_tests();
         let err = moderate_local("m", "hello".to_string()).expect_err("no backend");
         assert!(matches!(err, RedDBError::FeatureNotEnabled(_)));
@@ -145,10 +150,15 @@ mod tests {
 
     #[test]
     fn installed_backend_drives_outcome() {
+        let _guard = BACKEND_TEST.lock();
         install_local_moderation_backend(Arc::new(AllowAll));
-        let outcome = moderate_local("m", "hello".to_string()).expect("allowed");
-        assert_eq!(outcome, ModerationOutcome::Allow);
+        let outcome = moderate_local("m", "hello".to_string());
         clear_local_moderation_backend_for_tests();
+        assert_eq!(outcome.expect("allowed"), ModerationOutcome::Allow);
+        assert!(matches!(
+            moderate_local("m", "hello".to_string()),
+            Err(RedDBError::FeatureNotEnabled(_))
+        ));
     }
 
     #[test]
