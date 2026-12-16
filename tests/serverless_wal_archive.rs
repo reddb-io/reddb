@@ -846,14 +846,24 @@ fn wait_lease_expiry(cluster: &Cluster) {
 /// generations, checkpoint truncation, and segment GC happen mid-run.
 #[test]
 fn kill9_during_writes_restores_an_exact_committed_prefix() {
-    let cluster = Cluster::new(3).with_env("RED_SERVERLESS_GENERATION_WAL_BYTES", "65536");
+    // Refresh runs at one third of the lease. Leave room for a full archive
+    // window even just before refresh. The takeover drill uses a short lease.
+    let cluster = Cluster::new(10).with_env("RED_SERVERLESS_GENERATION_WAL_BYTES", "65536");
     let a = Arc::new(cluster.boot("a", None));
     a.create_ledger();
     let stop = Arc::new(AtomicBool::new(false));
     let log = Arc::new(AckLog::default());
+    // A scheduler stall longer than the old three-second lease used to fence
+    // the writer before the DDL reached the bucket. Count the first batch
+    // against the same recovery bound as every subsequent acknowledgement.
+    a.insert_batch(0, "w").expect("seed committed batch");
+    log.acks.lock().unwrap().push((0, Instant::now()));
+    a.signal("STOP");
+    std::thread::sleep(ARCHIVE_WINDOW);
+    a.signal("CONT");
     let writer = start_writer(
         Arc::clone(&a),
-        0,
+        1,
         Duration::from_millis(20),
         Arc::clone(&stop),
         Arc::clone(&log),
@@ -869,6 +879,12 @@ fn kill9_during_writes_restores_an_exact_committed_prefix() {
     let mut a = writer_join_owned(a);
     a.kill9();
     let acks = log.acks.lock().unwrap().clone();
+    assert!(
+        writer_active && acks.len() > 1,
+        "writer did not stay active through SIGKILL ({} acks): {}",
+        acks.len(),
+        a.stderr()
+    );
     let generations = cluster.s3.puts(|key| key.ends_with("MANIFEST.json")).len();
     assert!(generations >= 2, "mid-run generations were published");
 
@@ -897,11 +913,6 @@ fn kill9_during_writes_restores_an_exact_committed_prefix() {
         lost_window <= RPO + ONE_BATCH_ALLOWANCE,
         "lost {lost_window:?} of acknowledged writes; bound is {:?}, writer_active={writer_active}\n{}",
         RPO + ONE_BATCH_ALLOWANCE,
-        a.stderr()
-    );
-    assert!(
-        writer_active,
-        "writer stopped before SIGKILL: {}",
         a.stderr()
     );
     // The restored node keeps writing and archiving under its own epoch.
