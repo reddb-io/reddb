@@ -1,14 +1,8 @@
 {
   "comment": [
-    "Single source of truth for the status-check contexts required to merge to",
-    "`main` (issue #975 / ADR 0059). These contexts are produced by ci.yml on a",
-    "normal PR. ci.yml is path-filtered (paths-ignore: **.md, docs/**, CHANGELOG**,",
-    "LICENSE**), so a docs-only PR skips ci.yml and none of these contexts ever",
-    "report -> the PR is BLOCKED forever (issue #1307). ci-docs.yml is the shim",
-    "that re-reports every one of these contexts as success on docs-only PRs so the",
-    "gate stays satisfiable without lifting branch protection.",
-    "scripts/ci-docs-shim-contract.test.mjs keeps this list, ci.yml, and",
-    "ci-docs.yml in lock-step."
+    "Historical contexts from ADR 0059. The manual ci.yml workflow still",
+    "produces these names. scripts/ci-contract.test.mjs verifies them.",
+    "Quick checks is the automatic PR workflow, including docs-only changes."
   ],
   "required_contexts": [
     "gate",

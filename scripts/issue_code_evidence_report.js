@@ -583,16 +583,6 @@ function main() {
         },
         {
           type: "manual_current_code_match",
-          path: ".github/workflows/drill-nightly.yml",
-          line: 39,
-          kind: "ci",
-          matched_term: "make drill-nightly",
-          snippet: "run: make drill-nightly",
-          term_score: 8,
-          term_sources: ["github_issue_body", "manual_audit"],
-        },
-        {
-          type: "manual_current_code_match",
           path: "Makefile",
           line: 74,
           kind: "build",
@@ -1654,7 +1644,7 @@ function main() {
         outcome: "confirmed",
         placeholder: false,
         reason:
-          "Parser fuzz scheduling is evidenced by fuzz/fuzz_targets/sql_parser.rs, fuzz/fuzz_targets/migration_parser.rs, fuzz/fuzz_targets/conn_string_parser.rs, .github/workflows/parser-fuzz-nightly.yml, and CI fuzz build wiring.",
+          "Local parser fuzzing is evidenced by fuzz/fuzz_targets/sql_parser.rs, fuzz/fuzz_targets/migration_parser.rs, fuzz/fuzz_targets/conn_string_parser.rs, the fuzz-parsers target in scripts/local-checks.mk, and CI fuzz build wiring.",
         superseded_by: [],
         reopened_as: [],
         split_into: [],
@@ -1665,7 +1655,7 @@ function main() {
         outcome: "confirmed",
         placeholder: false,
         reason:
-          "Lexer/table parser coverage uplift is evidenced by parser coverage workflow LCOV parsing in .github/workflows/parser-coverage.yml plus lexer/table-targeted conformance cases and parser property tests.",
+          "Lexer/table parser coverage uplift is evidenced by the coverage-parser target in scripts/local-checks.mk plus lexer/table-targeted conformance cases and parser property tests.",
         superseded_by: [],
         reopened_as: [],
         split_into: [],

@@ -148,5 +148,5 @@ python3 -B -m unittest discover -s bench/lab -p test_lab.py -v
 ```
 
 For cache internals and Redis comparisons see [Blob Cache](../blob-cache).
-The existing [performance gate](../../.github/workflows/perf-gate.yml)
+The existing [performance gate](../../scripts/perf_gate.py)
 covers structural engine invariants separately.

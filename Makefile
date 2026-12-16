@@ -8,6 +8,7 @@ LOCAL_GRPC_BINARY := $(PWD)/target/release/reddb-grpc
 # Default target
 help:
 	@echo "RedDB - Makefile"
+	@echo "  See .github/workflows/README.md for local coverage, fuzzing and benchmarks."
 	@echo ""
 	@echo "Core:"
 	@echo "  make build         - Build debug version"
@@ -386,3 +387,5 @@ perf-bench:
 	wait $$RED_PID 2>/dev/null || true; \
 	trap - EXIT INT TERM; \
 	echo "OK: $(PERF_OUT_DIR)/insert_sequential.svg"
+
+include scripts/local-checks.mk

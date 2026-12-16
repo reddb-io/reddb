@@ -11,7 +11,7 @@ exercise seeded storage faults now, then grow the simulator surface over time.
 make test-dst-storage
 ```
 
-To reproduce a specific failing interleaving from CI:
+To reproduce a specific failing interleaving:
 
 ```bash
 SEED=<n> make test-dst-storage
@@ -122,12 +122,10 @@ hydrate, and promote stages leave either the pre-crash state or the completed
 state, never a manifest that silently points at a missing or half-hydrated
 artifact.
 
-## CI Signal
+## Reporting failures
 
-`.github/workflows/dst-nightly.yml` runs this lane as the `Storage fault
-recovery` job. The job uploads `dst-storage-fault-report` with the captured test
-log on every run. On failure it opens a `release-blocker` issue with the
-workflow link and reproduction checklist.
+Save the failing seed and the output of `make test-dst-storage` with the
+tested commit when filing a recovery issue.
 
 This is intentionally narrower than a full deterministic cluster simulator. It
 keeps the first gate cheap and reproducible while covering the storage

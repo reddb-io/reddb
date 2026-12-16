@@ -20,7 +20,7 @@ def rust_strings(text: str) -> list[str]:
 def lexer_keywords() -> list[str]:
     text = LEXER.read_text()
     match = re.search(
-        r"match value\.to_uppercase\(\)\.as_str\(\) \{(?P<body>.*?)_\s*=>\s*Token::Ident",
+        r"let token = match upper \{(?P<body>.*?)_\s*=>\s*return Ok\(TokenRef::Ident",
         text,
         re.S,
     )
@@ -30,10 +30,10 @@ def lexer_keywords() -> list[str]:
 
 
 def top_level_sql_commands() -> list[str]:
-    text = SQL.read_text()
+    text = SQL.read_text().split("pub fn parse_sql_command(", 1)[-1]
     matches = list(
         re.finditer(
-            r"other\s*=>\s*Err\(ParseError::expected\(\s*vec!\[(?P<body>.*?)\],\s*other,",
+            r"other\s*=>\s*Err\(ParseError::expected\(\s*vec!\[(?P<body>[^\]]*)\],\s*&?other,",
             text,
             re.S,
         )
