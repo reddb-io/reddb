@@ -184,7 +184,7 @@ impl LiveClusterCoordinator {
                     && r.compressed_archive_replicas().is_empty()
                     && matches!(
                         r.role_of(&self.local_identity),
-                        RangeRole::Owner | RangeRole::NoCopy
+                        RangeRole::Owner | RangeRole::Replica | RangeRole::NoCopy
                     )
             })
             .take(4)
@@ -248,7 +248,11 @@ impl LiveClusterCoordinator {
         {
             return None;
         }
-        if range.owner() == &self.local_identity {
+        // A surviving hot mirror may become owner in the next term. It may
+        // populate the cache now, but only the owner can consume the proof.
+        if range.owner() == &self.local_identity
+            || (preparing && range.role_of(&self.local_identity) == RangeRole::Replica)
+        {
             if self.range_install_incomplete(&wire.collection, wire.range_id)
                 || state
                     .as_ref()
@@ -269,6 +273,31 @@ mod tests {
     use super::super::super::tests::two_mirrored_ranges;
     use super::*;
     use crate::storage::{Metadata, MetadataValue};
+
+    #[test]
+    fn surviving_hot_mirror_prepares_without_owner_authority() {
+        let rt = RedDBRuntime::in_memory().unwrap();
+        rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
+            .unwrap();
+        rt.execute_query(r#"INSERT INTO "kv" (id) VALUES (2),(3),(6),(12)"#)
+            .unwrap();
+        let (peer, lower, _) = two_mirrored_ranges(rt.clone());
+        assert!(peer.runtime.set(rt).is_ok());
+        let range = lower.update_replicas([peer.local_identity.clone()]);
+        let wire = WireRangeOwnership::from_range(&range);
+        peer.apply_catalog_event(ClusterCatalogEvent::UpdateRange {
+            range: wire.clone(),
+        });
+        let before = peer.range_watermarks.read().clone();
+        peer.prepare_election_ranges(peer.supervisor.current_term());
+        assert!(peer.mirror_base.lock().is_some());
+        assert_eq!(*peer.range_watermarks.read(), before);
+        assert!(peer.range_hashes(&range, &wire, false).is_none());
+        peer.snapshot_installs
+            .begin(None, "kv", 0, wire.slot_end)
+            .unwrap();
+        assert!(peer.range_hashes(&range, &wire, true).is_none());
+    }
 
     #[test]
     fn election_preparation_neither_admits_nor_certifies_a_changed_image() {
