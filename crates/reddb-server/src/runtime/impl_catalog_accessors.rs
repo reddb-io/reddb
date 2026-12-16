@@ -293,6 +293,7 @@ impl RedDBRuntime {
         self.inner
             .checkpoint_projection_stats
             .record_checkpoint(checkpoint_lsn, started.elapsed().as_millis() as u64);
+        self.revalidate_sealed_projections();
         checkpoint_phase(started, "complete");
         Ok(())
     }

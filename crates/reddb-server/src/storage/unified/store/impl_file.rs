@@ -99,22 +99,35 @@ impl UnifiedStore {
     }
 
     pub(crate) fn to_binary_dump_bytes(&self) -> Vec<u8> {
-        self.encode_binary_dump(|| self.set_format_version(STORE_VERSION_CURRENT))
+        self.snapshot_with_catalog(None)
+    }
+
+    pub(crate) fn snapshot_with_catalog(&self, catalog: Option<&[u8]>) -> Vec<u8> {
+        self.encode_binary_dump(catalog, || self.set_format_version(STORE_VERSION_CURRENT))
     }
 
     pub(crate) fn basebackup_dump_bytes(&self) -> Vec<u8> {
         // A backup has its own format header. Exporting it must not change the
         // codec of the live pager or the stream already sent to other replicas.
-        self.encode_binary_dump(|| {})
+        self.encode_binary_dump(None, || {})
     }
 
-    fn encode_binary_dump(&self, before_footer: impl FnOnce()) -> Vec<u8> {
+    fn encode_binary_dump(&self, catalog: Option<&[u8]>, before_footer: impl FnOnce()) -> Vec<u8> {
         let _vault_guard = self.vault_publication_lock.lock();
         let pending_vault_versions = self.pending_vault_versions.read();
         let (_, excluded) = self.snapshot_manager.get().map_or_else(
             || (0, Default::default()),
             |manager| manager.checkpoint_excluded_state(),
         );
+        if let Some(catalog) = catalog {
+            return self.resident.snapshot_bytes_with_aux(
+                &pending_vault_versions,
+                &excluded,
+                |name| self.dense_checkpoint_rows(name),
+                Some(catalog),
+                before_footer,
+            );
+        }
         self.resident.snapshot_bytes_with_compression(
             &pending_vault_versions,
             &excluded,

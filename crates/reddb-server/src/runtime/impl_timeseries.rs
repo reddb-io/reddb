@@ -344,6 +344,8 @@ impl RedDBRuntime {
         .then(|| SqlProjection {
             source: Arc::downgrade(&manager),
             revisions: manager.checkpoint_revisions(),
+            backing_revision: None,
+            writer_range: None,
             time_column: time_col.clone(),
             rows: 0,
             sum_exact: true,
@@ -383,7 +385,7 @@ impl RedDBRuntime {
                     proof.rows += 1;
                     proof.sum_exact = proof.sum_exact && value.is_some_and(|v| sum.include(v));
                 }
-            });
+            })?;
             let columnar_enabled = analytical.as_ref().is_some_and(|cfg| cfg.columnar);
             if columnar_enabled && points.len() < self.inner.columnar_projection_size_floor_rows {
                 proof = None;
@@ -447,6 +449,52 @@ impl RedDBRuntime {
                 .map_err(|e| RedDBError::Internal(e.to_string()))?;
         }
         Ok(outcome)
+    }
+
+    /// A checkpoint can replace the resident segments with an immutable
+    /// backing. At boot the WAL can have changed rows since the block was
+    /// written. Neither page locations nor row counts alone prove equivalence.
+    pub(super) fn revalidate_sealed_projections(&self) {
+        let db = self.db();
+        let registry = db.hypertables();
+        for spec in registry.list() {
+            let name = &spec.name;
+            if spec.default_ttl_ns.is_some()
+                || !db.collection_contract(name).is_some_and(|c| {
+                    c.append_only && c.analytical_storage.is_some_and(|cfg| cfg.columnar)
+                })
+            {
+                continue;
+            }
+            let Some(manager) = db.store().get_collection(name) else {
+                continue;
+            };
+            let backing = manager.has_backing().then(|| manager.backing_revision());
+            if registry.sql_projection(name).is_some_and(|p| {
+                p.source.ptr_eq(&Arc::downgrade(&manager))
+                    && p.backing_revision == backing
+                    && p.revisions == manager.checkpoint_revisions()
+            }) {
+                continue;
+            }
+            let chunks = registry.show_chunks(name);
+            if chunks.is_empty()
+                || chunks
+                    .iter()
+                    .any(|c| !c.sealed || c.columnar_page.is_none() || c.ttl_override_ns.is_some())
+                || self.vcs_is_versioned(name).unwrap_or(true)
+            {
+                continue;
+            }
+            // Reserve scratch for the source pairs, chunk and codec buffers.
+            let Some(_scratch) = self.try_reserve_query_buffer(manager.count().saturating_mul(128))
+            else {
+                continue;
+            };
+            if let Some(proof) = verified_projection(&registry, &spec, &chunks, &manager) {
+                registry.publish_sql_projection(name, proof);
+            }
+        }
     }
 
     /// Count this hypertable's chunks that were sealed columnar — i.e.
@@ -644,7 +692,7 @@ impl RedDBRuntime {
                             chunk_start,
                             chunk_end,
                             |_, _| {},
-                        )
+                        )?
                         .into_iter()
                         .filter(|(ts, _)| *ts >= start_ns && *ts <= end_ns),
                     );
@@ -1136,30 +1184,122 @@ fn materialize_row_points(
     start: u64,
     end: u64,
     mut observe: impl FnMut(&crate::storage::RowData, Option<f64>),
-) -> Vec<(u64, f64)> {
-    let mut points: Vec<(u64, f64)> = manager
-        .query_all(|entity| {
-            let ts = match &entity.data {
-                EntityData::Row(row) => row.get_field(time_col).and_then(field_as_u64),
-                EntityData::TimeSeries(point) => Some(point.timestamp_ns),
-                _ => None,
-            };
-            ts.is_some_and(|ts| ts >= start && ts < end)
-        })
-        .iter()
-        .filter_map(|entity| match &entity.data {
+) -> RedDBResult<Vec<(u64, f64)>> {
+    let mut points = Vec::new();
+    // The same reconciled base + overlay stream as a SQL scan. query_all
+    // only visits resident segments after a paged checkpoint.
+    manager.try_for_each_entity(usize::MAX, |entity| {
+        match &entity.data {
             EntityData::Row(row) => {
-                let ts = row.get_field(time_col).and_then(field_as_u64)?;
-                let value = row.get_field("value").and_then(field_as_f64);
-                observe(row, value);
-                Some((ts, value.unwrap_or(0.0)))
+                if let Some(ts) = row.get_field(time_col).and_then(field_as_u64) {
+                    if ts >= start && ts < end {
+                        let value = row.get_field("value").and_then(field_as_f64);
+                        observe(row, value);
+                        points.push((ts, value.unwrap_or(0.0)));
+                    }
+                }
             }
-            EntityData::TimeSeries(point) => Some((point.timestamp_ns, point.value)),
-            _ => None,
-        })
-        .collect();
+            EntityData::TimeSeries(point) if (start..end).contains(&point.timestamp_ns) => {
+                points.push((point.timestamp_ns, point.value));
+            }
+            _ => {}
+        }
+        true
+    })?;
     points.sort_by_key(|(ts, _)| *ts);
-    points
+    Ok(points)
+}
+
+/// Verify the exact block (including granule marks) against a stable source
+/// in one pass over the rows. A stale or unreadable projection is optional.
+fn verified_projection(
+    registry: &crate::storage::timeseries::HypertableRegistry,
+    spec: &crate::storage::timeseries::HypertableSpec,
+    chunks: &[crate::storage::timeseries::ChunkMeta],
+    manager: &Arc<crate::storage::unified::SegmentManager>,
+) -> Option<SqlProjection> {
+    let backing_revision = manager.has_backing().then(|| manager.backing_revision());
+    let _pin = if backing_revision.is_some() {
+        Some(manager.clean_backing_cut()?)
+    } else {
+        None
+    };
+    let mut proof = SqlProjection {
+        source: Arc::downgrade(manager),
+        revisions: manager.checkpoint_revisions(),
+        backing_revision,
+        writer_range: None,
+        time_column: spec.time_column.clone(),
+        rows: manager.count() as u64,
+        sum_exact: true,
+        blocks: Vec::with_capacity(chunks.len()),
+    };
+    let mut sum = ExactSumBound {
+        scale: 1.0,
+        units: 0.0,
+    };
+    let mut points = Vec::new();
+    manager
+        .try_for_each_entity(usize::MAX, |entity| {
+            let EntityData::Row(row) = &entity.data else {
+                return false;
+            };
+            let Some(time @ (Value::Integer(_) | Value::BigInt(_))) =
+                row.get_field(&spec.time_column)
+            else {
+                return false;
+            };
+            let Some(ts) = field_as_u64(time) else {
+                return false;
+            };
+            if points.len() as u64 >= proof.rows
+                || !matches!(entity.kind, EntityKind::TableRow { .. })
+                || entity.branch_version().is_some()
+                || !crate::storage::unified::SegmentManager::scan_entity_visible(None, entity)
+                || matches!(row.get_field("body"), Some(Value::Json(_)))
+            {
+                return false;
+            }
+            if entity.xmin != 0 {
+                let (min, max) = proof.writer_range.get_or_insert((entity.xmin, entity.xmin));
+                *min = (*min).min(entity.xmin);
+                *max = (*max).max(entity.xmin);
+            }
+            let value = row.get_field("value").and_then(field_as_f64);
+            proof.sum_exact = proof.sum_exact && value.is_some_and(|v| sum.include(v));
+            points.push((ts, value.unwrap_or_default()));
+            true
+        })
+        .ok()?;
+    if points.is_empty() || points.len() as u64 != proof.rows {
+        return None;
+    }
+    points.sort_by_key(|p| p.0);
+    let mut remaining = points.as_slice();
+    for meta in chunks {
+        let block = registry.shared_block(&meta.id)?;
+        let n = remaining.partition_point(|p| p.0 < meta.end_ns_exclusive);
+        if n == 0 || remaining[0].0 < meta.id.start_ns {
+            return None;
+        }
+        let mut expected = crate::storage::timeseries::TimeSeriesChunk::with_max_points(
+            spec.name.clone(),
+            HashMap::new(),
+            n,
+        );
+        for &(ts, value) in &remaining[..n] {
+            expected.append(ts, value);
+        }
+        if expected.seal_columnar(meta.id.start_ns, 0).ok()? != *block {
+            return None;
+        }
+        proof.blocks.push(Arc::downgrade(&block));
+        remaining = &remaining[n..];
+    }
+    (remaining.is_empty()
+        && manager.checkpoint_revisions() == proof.revisions
+        && manager.has_backing().then(|| manager.backing_revision()) == backing_revision)
+        .then_some(proof)
 }
 
 /// Read a row field as a non-negative `u64` timestamp, accepting the

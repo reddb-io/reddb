@@ -664,6 +664,27 @@ pub fn deserialize_collection_contracts(bytes: &[u8]) -> io::Result<Vec<Collecti
     }
 }
 
+/// The optional hypertable snapshot is derived data, not part of a contract
+/// or its WAL representation. Keep it alongside the canonicalized declaration.
+pub(crate) fn canonicalize_snapshot_contracts(bytes: &[u8]) -> io::Result<Vec<u8>> {
+    const KEY: &[u8] = b"\"rdcc_snapshot\"";
+    if bytes.first() != Some(&b'[') || !bytes.windows(KEY.len()).any(|w| w == KEY) {
+        return canonicalize_collection_contract_blob(bytes);
+    }
+    let contracts = deserialize_collection_contracts(bytes)?;
+    let source = crate::json::from_slice::<JsonValue>(bytes)
+        .map_err(|err| invalid_data(format!("invalid snapshot catalog: {err}")))?;
+    let mut entries = Vec::with_capacity(contracts.len());
+    for (contract, original) in contracts.iter().zip(source.as_array().unwrap_or_default()) {
+        let mut entry = collection_contract_to_json(contract);
+        if let Some(snapshot) = original.get("rdcc_snapshot") {
+            entry["rdcc_snapshot"] = snapshot.clone();
+        }
+        entries.push(entry);
+    }
+    Ok(JsonValue::Array(entries).to_string_compact().into_bytes())
+}
+
 /// Canonicalize the single-file auxiliary contract blob when it is one. The
 /// store-level field predates collection contracts and remains opaque for
 /// non-JSON callers, so unrelated payloads must pass through byte-for-byte.

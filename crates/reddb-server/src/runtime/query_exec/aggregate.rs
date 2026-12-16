@@ -3624,11 +3624,29 @@ fn columnar_range_state(
             _ => return Ok(None),
         }
     }
-    // Count admission rejects branch/SSI readers, own writes, row metadata
-    // and backed collections. Every physical row must be visible to this
-    // snapshot. A late insert, rollback or replacement invalidates the seal.
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
-    if manager
+    if let Some(revision) = proof.backing_revision {
+        // This proof covers a clean immutable base only. Pin its identity
+        // while checking the revision, visibility and absence of an overlay.
+        let store = db.store();
+        let _publication = store.vault_publication_lock.lock();
+        let Some(_pin) = manager.clean_backing_cut() else {
+            return Ok(None);
+        };
+        if manager.backing_revision() != revision
+            || manager.count() as u64 != proof.rows
+            || snapshot.as_ref().is_some_and(|ctx| {
+                ctx.serializable_reader.is_some()
+                    || ctx.branch.is_some()
+                    || !ctx.own_xids.is_empty()
+                    || proof.writer_range.is_some_and(|(lo, hi)| {
+                        !ctx.manager.snapshot_covers_count(&ctx.snapshot, lo, hi)
+                    })
+            })
+        {
+            return Ok(None);
+        }
+    } else if manager
         .resident_row_count(snapshot.as_ref())
         .is_none_or(|scan| scan.resident != 0 || scan.matched != proof.rows)
         || manager.checkpoint_revisions() != proof.revisions

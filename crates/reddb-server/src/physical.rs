@@ -301,3 +301,4 @@ pub use self::shm::{
 
 use self::helpers::*;
 use self::json_codec::*;
+pub(crate) use self::json_codec::{hypertable_from_json, hypertable_to_json};

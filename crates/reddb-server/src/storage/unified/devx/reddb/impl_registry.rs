@@ -5,33 +5,27 @@ impl RedDB {
         &self,
         bytes: &[u8],
     ) -> Result<crate::storage::engine::PageLocation, Box<dyn std::error::Error>> {
-        use crate::storage::engine::PageType;
+        use crate::storage::engine::{Page, PageType};
+        let length = u32::try_from(bytes.len())?;
 
         let store = self.store();
         let Some(pager) = store.pager() else {
-            return Ok(crate::storage::engine::PageLocation::new(
-                0,
-                0,
-                bytes.len() as u32,
-            ));
+            return Ok(crate::storage::engine::PageLocation::new(0, 0, length));
         };
         let content_size = crate::storage::engine::page::CONTENT_SIZE;
         let page_count = bytes.len().max(1).div_ceil(content_size);
-        let mut first_page_id = None;
+        // A PageLocation records a single extent. Individual allocations
+        // from a fragmented freelist need not be adjacent.
+        let first_page_id = if page_count == 1 {
+            pager.allocate_page(PageType::ColumnBlock)?.page_id()
+        } else {
+            pager
+                .reserve_contig_extent(u32::try_from(page_count)?)?
+                .start_page
+        };
         for page_index in 0..page_count {
-            let mut page = pager.allocate_page(PageType::ColumnBlock)?;
-            let page_id = page.page_id();
-            if let Some(first) = first_page_id {
-                let expected = first + page_index as u32;
-                if page_id != expected {
-                    return Err(format!(
-                        "column block page allocation was not contiguous: got {page_id}, expected {expected}"
-                    )
-                    .into());
-                }
-            } else {
-                first_page_id = Some(page_id);
-            }
+            let page_id = first_page_id + page_index as u32;
+            let mut page = Page::new(PageType::ColumnBlock, page_id);
             let start = page_index * content_size;
             let end = (start + content_size).min(bytes.len());
             if start < end {
@@ -40,9 +34,9 @@ impl RedDB {
             pager.write_page_encrypted(page_id, page)?;
         }
         Ok(crate::storage::engine::PageLocation::new(
-            first_page_id.expect("page_count is at least one"),
+            first_page_id,
             0,
-            bytes.len() as u32,
+            length,
         ))
     }
 
@@ -223,6 +217,53 @@ impl RedDB {
         Ok(())
     }
 
+    /// The embedded format has no pager. Carry routing and the derived RDCC
+    /// bytes in an optional field of the snapshot's existing contract array.
+    /// Never publish the block bytes in a catalog mutation or the WAL.
+    pub(super) fn embedded_snapshot_bytes(&self) -> Vec<u8> {
+        use crate::json::Value as Json;
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let _publication = self.store.vault_publication_lock.lock();
+        let registry = self.hypertables();
+        if registry.is_empty() {
+            return self.store.to_binary_dump_bytes();
+        }
+        let mut entries = self
+            .collection_contracts()
+            .iter()
+            .map(reddb_engine::catalog::codec::collection_contract_to_json)
+            .collect::<Vec<_>>();
+        for table in self.hypertable_registry_snapshot() {
+            let Some(entry) = entries
+                .iter_mut()
+                .find(|entry| entry.get("name").and_then(Json::as_str) == Some(&table.name))
+            else {
+                continue;
+            };
+            let mut snapshot = crate::physical::hypertable_to_json(&table);
+            let mut blocks = crate::json::Map::new();
+            for chunk in &table.chunks {
+                if chunk.columnar_page.is_none() {
+                    continue;
+                }
+                let id = crate::storage::timeseries::ChunkId {
+                    hypertable: table.name.clone(),
+                    start_ns: chunk.start_ns,
+                };
+                if let Some(bytes) = registry.shared_block(&id) {
+                    blocks.insert(
+                        chunk.start_ns.to_string(),
+                        Json::String(STANDARD.encode(&*bytes)),
+                    );
+                }
+            }
+            snapshot["blocks"] = Json::Object(blocks);
+            entry["rdcc_snapshot"] = snapshot;
+        }
+        let catalog = Json::Array(entries).to_string_compact();
+        self.store.snapshot_with_catalog(Some(catalog.as_bytes()))
+    }
+
     /// Seed the in-memory contract cache from the store's auxiliary-metadata
     /// blob (single-file artifact). Called on open so a collection's declared
     /// model survives a restart. Does nothing when the blob is absent (older
@@ -233,6 +274,18 @@ impl RedDB {
             return Ok(());
         }
         let contracts = crate::physical::deserialize_collection_contracts(&bytes)?;
+        if let Ok(crate::json::Value::Array(entries)) = crate::json::from_slice(&bytes) {
+            for (contract, entry) in contracts.iter().zip(&entries) {
+                let Some(snapshot) = entry.get("rdcc_snapshot") else {
+                    continue;
+                };
+                if let Ok(table) = crate::physical::hypertable_from_json(snapshot) {
+                    if table.name == contract.name && table.chunk_interval_ns != 0 {
+                        self.restore_hypertable(&table, snapshot.get("blocks"));
+                    }
+                }
+            }
+        }
         let map: std::collections::HashMap<_, _> = contracts
             .into_iter()
             .map(|contract| (contract.name.clone(), std::sync::Arc::new(contract)))
@@ -832,38 +885,56 @@ impl RedDB {
         if metadata.hypertables.is_empty() {
             return;
         }
-        let registry = self.hypertables();
         for hypertable in &metadata.hypertables {
-            let mut spec = crate::storage::timeseries::HypertableSpec::new(
-                hypertable.name.clone(),
-                hypertable.time_column.clone(),
-                hypertable.chunk_interval_ns,
-            );
-            if let Some(ttl) = hypertable.default_ttl_ns {
-                spec = spec.with_ttl_ns(ttl);
-            }
-            registry.register(spec);
-            for chunk in &hypertable.chunks {
-                let meta = crate::storage::timeseries::ChunkMeta {
-                    id: crate::storage::timeseries::ChunkId {
-                        hypertable: hypertable.name.clone(),
-                        start_ns: chunk.start_ns,
-                    },
-                    end_ns_exclusive: chunk.end_ns_exclusive,
-                    row_count: chunk.row_count,
-                    min_ts_ns: chunk.min_ts_ns,
-                    max_ts_ns: chunk.max_ts_ns,
-                    sealed: chunk.sealed,
-                    ttl_override_ns: chunk.ttl_override_ns,
-                    columnar_page: chunk.columnar_page,
+            self.restore_hypertable(hypertable, None);
+        }
+    }
+
+    fn restore_hypertable(
+        &self,
+        hypertable: &crate::physical::PhysicalHypertable,
+        inline: Option<&crate::json::Value>,
+    ) {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let registry = self.hypertables();
+        let mut spec = crate::storage::timeseries::HypertableSpec::new(
+            hypertable.name.clone(),
+            hypertable.time_column.clone(),
+            hypertable.chunk_interval_ns,
+        );
+        if let Some(ttl) = hypertable.default_ttl_ns {
+            spec = spec.with_ttl_ns(ttl);
+        }
+        registry.register(spec);
+        for chunk in &hypertable.chunks {
+            let meta = crate::storage::timeseries::ChunkMeta {
+                id: crate::storage::timeseries::ChunkId {
+                    hypertable: hypertable.name.clone(),
+                    start_ns: chunk.start_ns,
+                },
+                end_ns_exclusive: chunk.end_ns_exclusive,
+                row_count: chunk.row_count,
+                min_ts_ns: chunk.min_ts_ns,
+                max_ts_ns: chunk.max_ts_ns,
+                sealed: chunk.sealed,
+                ttl_override_ns: chunk.ttl_override_ns,
+                columnar_page: chunk.columnar_page,
+            };
+            let id = meta.id.clone();
+            let columnar_page = meta.columnar_page;
+            registry.restore_chunk(meta);
+            if let Some(loc) = columnar_page {
+                let bytes = if loc.page_id == 0 {
+                    inline
+                        .and_then(|blocks| blocks.get(&chunk.start_ns.to_string()))
+                        .and_then(|text| text.as_str())
+                        .and_then(|text| STANDARD.decode(text).ok())
+                        .filter(|bytes| bytes.len() == loc.length as usize)
+                } else {
+                    self.read_column_block_page(loc).ok().flatten()
                 };
-                let id = meta.id.clone();
-                let columnar_page = meta.columnar_page;
-                registry.restore_chunk(meta);
-                if let Some(loc) = columnar_page {
-                    if let Ok(Some(bytes)) = self.read_column_block_page(loc) {
-                        registry.restore_columnar_block(&id, bytes);
-                    }
+                if let Some(bytes) = bytes {
+                    registry.restore_columnar_block(&id, bytes);
                 }
             }
         }

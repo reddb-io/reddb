@@ -87,16 +87,13 @@ fn persistent_sql_range_latency() {
     let bytes = path.metadata().unwrap().len();
     assert!(bytes > 0);
     let chunks = rt.db().hypertables().show_chunks("cpu");
-    // Without a pager, the single-file profile stores rows and the derived
-    // block may be unavailable after reopening. Page zero is a sentinel.
+    // Page zero identifies a block stored inline with the embedded snapshot.
     let page = chunks
         .first()
         .and_then(|c| c.columnar_page)
         .map_or(0, |loc| loc.page_id);
-    if !single_file {
-        assert_eq!(chunks.len(), 1);
-        assert_ne!(page, 0);
-    }
+    assert_eq!(chunks.len(), 1);
+    assert_eq!(page == 0, single_file);
     println!(
         "phase,{phase},{},{bytes},{page},{open_ns}",
         std::process::id()
@@ -110,20 +107,16 @@ fn persistent_sql_range_latency() {
         Some(&Value::Integer(50_000))
     );
     // A page location alone does not establish coverage of the SQL source.
-    let Some(scan) = rt.columnar_chunk_range_scan("cpu", 0, 0, u64::MAX) else {
-        assert!(single_file && phase == "restart" && page == 0);
-        println!("coverage,{phase},{single_file},,");
-        return;
-    };
+    let scan = rt
+        .columnar_chunk_range_scan("cpu", 0, 0, u64::MAX)
+        .expect("read persisted RDCC");
     let points = &scan.points;
     let wide = points
         .iter()
         .filter(|p| (5_000..=119_999).contains(&p.timestamp_ns))
         .count();
     println!("coverage,{phase},{single_file},{},{wide}", points.len());
-    if single_file {
-        assert_eq!((points.len(), wide), (50_000, 40_000));
-    }
+    assert_eq!((points.len(), wide), (50_000, 40_000));
 }
 
 fn measure_ranges(rt: &RedDBRuntime, diagnostics: bool) {
@@ -190,6 +183,61 @@ fn measure_ranges(rt: &RedDBRuntime, diagnostics: bool) {
     assert_eq!(hits, rt.result_cache_metrics().0);
 }
 
+#[test]
+fn paged_seal_includes_the_base_and_overlay_and_survives_reopening() {
+    persistent_aggregates(false);
+}
+
+#[test]
+fn single_file_restores_the_sealed_block_and_rejects_stale_coverage() {
+    persistent_aggregates(true);
+}
+
+fn persistent_aggregates(single_file: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ranges.rdb");
+    let open = || {
+        let opts = if single_file {
+            RedDBOptions::embedded_single_file(&path).unwrap()
+        } else {
+            RedDBOptions::persistent(&path)
+        };
+        let rt = RedDBRuntime::with_options(opts).unwrap();
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .unwrap();
+        rt
+    };
+    {
+        let rt = open();
+        rt.execute_query("CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '1h'")
+            .unwrap();
+        rt.execute_query("INSERT INTO cpu (ts, value) VALUES (1,10),(2,20),(3,30),(4,40)")
+            .unwrap();
+        rt.checkpoint().unwrap();
+        rt.execute_query("INSERT INTO cpu (ts, value) VALUES (5,50),(6,60),(7,70),(8,80)")
+            .unwrap();
+        assert_eq!(rt.seal_hypertable_chunks("cpu").unwrap(), 1);
+        rt.checkpoint().unwrap();
+        check_count(&rt, "ts BETWEEN 2 AND 7", 6, true);
+        check_pair(&rt, "ts BETWEEN 2 AND 7", 6, Value::Integer(270));
+    }
+    {
+        let rt = open();
+        let block = rt.columnar_chunk_range_scan("cpu", 0, 0, u64::MAX).unwrap();
+        assert_eq!(block.points.len(), 8);
+        check_count(&rt, "ts BETWEEN 2 AND 7", 6, true);
+        check_pair(&rt, "ts BETWEEN 2 AND 7", 6, Value::Integer(270));
+        check_count(&rt, "ts >= 1 AND value < 50", 4, false);
+        rt.execute_query("INSERT INTO cpu (ts, value) VALUES (3,99)")
+            .unwrap();
+        check_count(&rt, "ts BETWEEN 2 AND 7", 7, false);
+        rt.checkpoint().unwrap();
+    }
+    let rt = open();
+    check_count(&rt, "ts BETWEEN 2 AND 7", 7, false);
+    check_pair(&rt, "ts BETWEEN 2 AND 7", 7, Value::Integer(369));
+}
+
 // A filtered columnar COUNT visits no row entities, even for an empty range.
 fn check_count(rt: &RedDBRuntime, predicate: &str, expected: i64, columnar: bool) {
     let sql = format!("SELECT COUNT(*) AS n FROM cpu WHERE {predicate}");
@@ -204,10 +252,11 @@ fn check_count(rt: &RedDBRuntime, predicate: &str, expected: i64, columnar: bool
     let scan = metrics.count_scan.expect("observed count");
     assert_eq!(scan.matched, expected as u64);
     assert_eq!(
-        scan.resident == 0,
+        scan.resident + scan.decoded == 0,
         columnar,
-        "{sql} visited {} rows",
-        scan.resident
+        "{sql} visited {} resident and {} decoded rows",
+        scan.resident,
+        scan.decoded
     );
 }
 

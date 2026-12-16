@@ -265,6 +265,8 @@ struct RegistryInner {
 pub(crate) struct SqlProjection {
     pub source: std::sync::Weak<crate::storage::unified::SegmentManager>,
     pub revisions: Vec<(u64, u64)>,
+    pub backing_revision: Option<u64>,
+    pub writer_range: Option<(u64, u64)>,
     pub time_column: String,
     pub rows: u64,
     pub sum_exact: bool,
@@ -606,6 +608,10 @@ impl HypertableRegistry {
     /// for row-sealed chunks or chunks whose durable page could not be
     /// rehydrated.
     pub fn columnar_block(&self, id: &ChunkId) -> Option<Vec<u8>> {
+        self.shared_block(id).map(|bytes| bytes.as_ref().clone())
+    }
+
+    pub(crate) fn shared_block(&self, id: &ChunkId) -> Option<Arc<Vec<u8>>> {
         let guard = match self.inner.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
@@ -613,7 +619,7 @@ impl HypertableRegistry {
         guard
             .columnar_blocks
             .get(&(id.hypertable.clone(), id.start_ns))
-            .map(|bytes| bytes.as_ref().clone())
+            .cloned()
     }
 
     /// Total row count across every chunk of `hypertable`. Used by
