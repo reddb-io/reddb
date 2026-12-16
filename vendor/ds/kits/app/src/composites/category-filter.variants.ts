@@ -24,6 +24,14 @@ export const categoryFilter = tv({
     indicator: "ms-auto inline-flex shrink-0 text-ink-muted group-aria-expanded/facet:rotate-180",
   },
   variants: {
+    grouped: {
+      true: {
+        trigger: "text-eyebrow uppercase text-ink-muted hover:text-foreground focus-visible:text-foreground",
+        count: "ms-auto tracking-normal",
+        indicator: "not-first:ms-[var(--reddb-spatial-gap-sm)]",
+        list: "w-auto ms-[var(--reddb-spatial-gap-sm)] border-s border-muted ps-[var(--reddb-spatial-inset-sm)]",
+      },
+    },
     collapsible: {
       true: {
         root: "gap-0 border-t border-muted py-[var(--reddb-spatial-gap-sm)]",

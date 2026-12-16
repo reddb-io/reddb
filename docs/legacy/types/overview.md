@@ -11,17 +11,17 @@ The goal is simple: keep common data easy, and make domain data first-class.
 
 Use these for most business entities:
 
-- Numbers: `Integer`, `UnsignedInteger`, `Float`, `Decimal`, `BigInt`
+- Numbers: `Integer`, `UnsignedInteger`, `Float`, `Decimal`, `DecimalText`, `BigInt`
 - Text and binary: `Text`, `Blob`, `Json`
 - Booleans and identifiers: `Boolean`, `Uuid`
-- Time fields: `Timestamp`, `TimestampMs`, `Date`, `Time`, `Duration`
-- General collections: `Array`, `Enum`
+- Time fields: `Timestamp`, `TimestampMs`, `Date`, `Time`, `Duration`, `Cron`
+- Grouped values and choices include `Array`, `Vector` and `Enum`
 
 Example schema using only standard types:
 
 ```sql
 CREATE TABLE users (
-  id UnsignedInteger NOT NULL,
+  id UINT NOT NULL,
   name Text NOT NULL,
   email Text,
   active Boolean DEFAULT true,
@@ -61,7 +61,7 @@ When a field has domain semantics, switch from plain `Text` to a native type.
 
 ### Security-native
 
-- `Secret` — transparently encrypted with AES-256-GCM using the vault's master key. Reads return `***` when the vault is sealed and the plaintext only when unsealed.
+- `Secret` — transparently encrypted with AES-256-GCM using the vault's master key. Ordinary query results mask the value as `***`.
 - `Password` — stored as an argon2id hash. Never round-tripped as plaintext; compare with `VERIFY_PASSWORD(column, 'candidate')`.
 
 ### Cross-model references
@@ -127,7 +127,9 @@ Earlier writers could store text in columns declared as `UUID`, `MACADDR`,
 these types, recreate their schema and indexes in a fresh database and reload
 through the new writer before serving traffic. Resolve invalid literals and
 values that become duplicates after normalization during the reload.
-Opening an old file does not convert its existing rows or index keys.
+
+> [!WARNING]
+> Opening an old file does not convert its existing rows or index keys.
 
 For example, a UUID field occupies 17 bytes in a native row (a one-byte tag
 and 16 bytes of data). A short `TEXT` field holding the same 36-character UUID

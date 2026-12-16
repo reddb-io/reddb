@@ -21,7 +21,7 @@ export const sidebarRail = tv({
     // A label longer than the rail hyphenates (in the document's language)
     // and stops at two lines; the item's accessible name and tooltip carry
     // it in full (ADR 0053).
-    label: "order-last line-clamp-2 max-w-full whitespace-normal hyphens-auto wrap-break-word text-center text-caption leading-tight",
+    label: "order-last line-clamp-2 max-w-full whitespace-normal hyphens-auto wrap-break-word text-balance text-center text-caption leading-tight",
     divider: "mb-[var(--reddb-spatial-gap-md)]",
     list: "m-0 flex w-full list-none flex-col items-center gap-[var(--reddb-spatial-gap-md)] p-0",
     // The selected destination wears the shared selection language: neutral

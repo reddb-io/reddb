@@ -34,7 +34,7 @@
     open = $bindable(false),
     disabled = false,
     variant = "secondary",
-    size = "md",
+    size,
     side = "bottom",
     align = "start",
     sideOffset = 8,

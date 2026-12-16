@@ -1,7 +1,8 @@
 <h1>Server and read replicas</h1>
 <p class="lead">A server owns the database files and accepts queries from clients. A standalone server is enough for one shared database. With replication, send writes to a primary and distribute eligible reads to followers.</p>
 <h2 id="container">Try the container</h2>
-<p>For a local exercise, the following command runs the {{serverVersion}} image on an isolated container network with a named volume. The development flag skips authentication. Run the client inside the container using <code>docker exec</code>. Port 55055 is its gRPC listener.</p>
+<p>For a local exercise, the following command runs the {{serverVersion}} image on an isolated container network with a named volume. Port 55055 is its gRPC listener.</p>
+<aside data-note="warning" title="Keep this container isolated"><p>The <code>--dev</code> flag skips authentication. Keep <code>--network none</code> for this exercise and run the client inside the container with <code>docker exec</code>.</p></aside>
 <pre><code>docker run -d --name reddb-guide --network none -v reddb-guide-data:/data ghcr.io/reddb-io/reddb:{{serverVersion}} server --dev
 docker exec reddb-guide /usr/local/bin/red connect --query "SELECT 'LIS' AS airport_code" 127.0.0.1:55055
 docker stop reddb-guide</code></pre>
@@ -18,4 +19,4 @@ docker stop reddb-guide</code></pre>
 <pre><code>red connect --query "CREATE TABLE airports (code TEXT)" 127.0.0.1:55055
 red connect --query "INSERT INTO airports (code) VALUES ('LIS')" 127.0.0.1:55055
 red connect --query "SELECT code FROM airports" 127.0.0.1:55056</code></pre>
-<p>Check the follower at <code>http://127.0.0.1:5001/replication/status</code>. A read replica can lag a committed write; use the primary when a read must observe a write just made. In separate containers, the upstream address must resolve to the primary from the replica’s network. The repository example uses <code>http://primary:55055</code> and mounts distinct named volumes. <a href="https://github.com/reddb-io/reddb/blob/v{{serverVersion}}/examples/docker-compose.replica.yml">Primary and replica Compose topology</a>.</p>
+<p>Check the follower at <code>http://127.0.0.1:5001/replication/status</code>. A replica can lag a committed write. <strong data-emphasis="underline">Read from the primary</strong> when you need to see a write immediately. In separate containers, the upstream address must resolve to the primary from the replica’s network. The repository example uses <code>http://primary:55055</code> and mounts distinct named volumes. <a href="https://github.com/reddb-io/reddb/blob/v{{serverVersion}}/examples/docker-compose.replica.yml">Primary and replica Compose topology</a>.</p>

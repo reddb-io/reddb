@@ -235,7 +235,7 @@
   });
 
   const displayText = $derived(inlineEditReadValue(value, inputType, emptyLabel, control === "select" ? options ?? [] : undefined, unavailableMessage));
-  const editorSize = $derived(presentation === "text" ? "sm" : "md");
+  const editorSize = $derived(!formControlled && presentation === "text" ? "sm" : "md");
   const needsColumnWrapper = $derived(layout === "row" || Boolean(description));
 </script>
 

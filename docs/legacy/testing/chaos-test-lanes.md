@@ -46,19 +46,12 @@ Storage faults also support seed reproduction:
 SEED=<n> make test-dst-storage
 ```
 
-## Nightly And Heavy Lanes
+## Heavy tests
 
-The ignored replication DST sweep is heavier and is wired to the nightly DST
-workflow:
-
-```bash
-make test-dst-sweep
-```
-
-To exercise the scheduled workflow manually from GitHub:
+Run the ignored replication DST sweep and storage fault tests locally.
 
 ```bash
-gh workflow run dst-nightly.yml
+make test-dst-sweep test-dst-storage
 ```
 
 The full CI chaos jobs, including the Floci S3 backend chaos lane, run only on
@@ -91,7 +84,7 @@ The harness records `history.jsonl`, `schedule.json`, per-node logs, and
 
 `make test-storage-apocalypse` runs the non-ignored native checkpoint/replay
 crash matrix, repeated allocator reuse and storage plateau regressions, and
-transaction/snapshot regressions. The dedicated `Storage recovery and growth`
-workflow runs it on storage PRs and daily, together with `make test-dst-storage`.
+transaction/snapshot regressions. For fault injection and process recovery also run
+`make test-dst-storage test-memory-regressions test-native-recovery`.
 See [the failure-to-test map](storage-growth-regressions.md) for exact scenarios,
 space allowances and qualification limits.

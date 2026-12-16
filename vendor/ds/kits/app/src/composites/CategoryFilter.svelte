@@ -16,6 +16,7 @@
 
   let {
     legend,
+    grouped = false,
     collapsible = false,
     defaultCollapsed = false,
     options,
@@ -28,7 +29,7 @@
     onvaluechange,
     ...rest
   }: Props = $props();
-  const styles = $derived(categoryFilter({ collapsible }));
+  const styles = $derived(categoryFilter({ collapsible, grouped }));
   const listId = $props.id();
   let collapsed = $state(untrack(() => defaultCollapsed));
 

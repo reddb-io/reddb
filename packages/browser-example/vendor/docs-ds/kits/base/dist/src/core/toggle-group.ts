@@ -32,6 +32,19 @@ export interface ToggleGroupContract {
 
 export { enabledChoiceValue as toggleGroupValue } from "./choices";
 
+/** Keep the entire focused segment visible without scrolling its ancestors. */
+export function revealToggle(list: HTMLElement, index: number): void {
+  const button = list.querySelectorAll<HTMLButtonElement>("button")[index];
+  if (!button) return;
+  button.focus();
+  const frame = list.getBoundingClientRect();
+  const bounds = button.getBoundingClientRect();
+  const start = frame.left + list.clientLeft;
+  const end = start + list.clientWidth;
+  if (bounds.left < start) list.scrollLeft += bounds.left - start;
+  else if (bounds.right > end) list.scrollLeft += bounds.right - end;
+}
+
 /** Roving selection skips disabled options, wraps, and respects inline direction. */
 export function toggleGroupTarget(options: readonly ToggleGroupOption[], current: number, key: string, rtl = false): number | undefined {
   const enabled = options.map((option, index) => ({ option, index })).filter(({ option }) => !option.disabled);

@@ -1,4 +1,4 @@
-// Keep the on-demand CI and docs-shim context names aligned with ADR 0059.
+// Keep the on-demand CI context names aligned with ADR 0059.
 // Quick checks run automatically; compilation and broader release-adjacent
 // validation remain explicitly requested.
 
@@ -12,7 +12,6 @@ const read = (rel) => fs.readFileSync(path.join(repoRoot, rel), "utf8").replace(
 
 const MANIFEST = ".github/required-status-checks.json";
 const CI = ".github/workflows/ci.yml";
-const SHIM = ".github/workflows/ci-docs.yml";
 
 // Job-level `name:` lines are indented exactly four spaces (jobs: 0, job-key: 2,
 // name: 4). Step names sit deeper (>=6) and the workflow name at 0, so this
@@ -48,18 +47,6 @@ test("manifest matches the 25 required contexts recorded in ADR 0059", () => {
   assert.equal(required.length, 25);
 });
 
-test("the docs shim re-produces every required context (and nothing extra)", () => {
-  const shimContexts = new Set(jobNames(read(SHIM)));
-  for (const ctx of required) {
-    assert.ok(shimContexts.has(ctx), `ci-docs.yml is missing required context: ${ctx}`);
-  }
-  // The shim must not claim contexts outside the required set — a stray green
-  // job named like a real one could mask a genuine failure on a mixed PR.
-  for (const ctx of shimContexts) {
-    assert.ok(required.includes(ctx), `ci-docs.yml emits a non-required context: ${ctx}`);
-  }
-});
-
 test("every required context is actually produced by ci.yml (manifest reflects reality)", () => {
   const ci = read(CI);
   const ciNames = jobNames(ci);
@@ -81,16 +68,11 @@ test("every required context is actually produced by ci.yml (manifest reflects r
   }
 });
 
-test("core CI and the docs shim are manual while quick checks stay automatic", () => {
+test("core CI is manual while quick checks stay automatic", () => {
   const ciTriggers = read(CI).match(/^on:\n([\s\S]*?)(?=^[^\s#])/m)?.[1];
   assert.ok(ciTriggers, `${CI} must define triggers`);
   assert.match(ciTriggers, /^  workflow_dispatch:/m);
   assert.doesNotMatch(ciTriggers, /^  (merge_group|push|pull_request|schedule):/m);
-
-  const shimTriggers = read(SHIM).match(/^on:\n([\s\S]*?)(?=^[^\s#])/m)?.[1];
-  assert.ok(shimTriggers, `${SHIM} must define triggers`);
-  assert.match(shimTriggers, /^  workflow_dispatch:/m);
-  assert.doesNotMatch(shimTriggers, /^  (pull_request|push|merge_group|schedule):/m);
 
   const quick = read(".github/workflows/quick-checks.yml");
   for (const event of ["pull_request", "push", "merge_group"]) {
@@ -114,10 +96,13 @@ test("platform selection precedes the explicit manual gate", () => {
   assert.doesNotMatch(gate, /actions\/checkout|merge_group|pull_request/);
 });
 
-test("every on-demand CI job remains guarded by the explicit manual gate", () => {
+test("CI jobs require the manual gate or an explicit Nano build", () => {
   const jobs = jobBlocks(read(CI));
   jobs.delete("gate");
   jobs.delete("platforms");
+  // Nano can run independently of the full suite via the nano_only input.
+  assert.match(jobs.get("nano"), /!inputs\.preview_platforms && \(inputs\.nano_only \|\| inputs\.full_ci\)/);
+  jobs.delete("nano");
   assert.ok(jobs.size > 0);
   for (const [jobId, block] of jobs) {
     assert.ok(block.includes("needs.gate.outputs.run_heavy == 'true'"),

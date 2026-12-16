@@ -97,6 +97,7 @@ use crate::replication::supervisor::{ForwardQueryError, SupervisorNode, Supervis
 use crate::replication::CommitPolicy;
 use crate::runtime::{RedDBRuntime, RuntimeQueryResult};
 use crate::storage::query::unified::{UnifiedRecord, UnifiedResult};
+use crate::storage::unified::store::RangeCursor;
 use crate::storage::{EntityId, UnifiedStore};
 
 mod batch_insert;
@@ -1189,6 +1190,15 @@ impl LiveClusterCoordinator {
                 if !self.range_install_incomplete(&wire.collection, wire.range_id) {
                     let mirror = self.range_mirror_state(&wire.collection, wire.range_id);
                     mirror.state.lock().resume_epoch = Some(wire.ownership_epoch);
+                    let position = runtime
+                        .db()
+                        .store()
+                        .range_cursor(&wire.collection, wire.range_id)
+                        .ok()
+                        .flatten();
+                    tracing::info!(target: "reddb::cluster", collection = %wire.collection,
+                        range_id = wire.range_id, epoch = wire.ownership_epoch, ?position,
+                        "mirror range position recovered");
                 }
                 self.snapshot_installs.begin(
                     None,
@@ -8400,9 +8410,16 @@ impl LiveClusterCoordinator {
                 };
             }
             // A crash after clearing the fence must replay the entire base.
-            let finish = db
-                .store()
-                .sync_control_metadata()
+            // The fence outlives the position the owner vouches for here.
+            let store = db.store();
+            let certified = RangeCursor {
+                epoch: req.ownership_epoch,
+                term: req.term,
+                lsn: watermark,
+            };
+            let finish = store
+                .stage_range_cursor(&req.collection, req.range_id, Some(certified))
+                .and_then(|()| store.sync_control_metadata())
                 .map_err(|err| err.to_string())
                 .and_then(|()| {
                     self.snapshot_installs.finish(
@@ -8461,12 +8478,10 @@ impl LiveClusterCoordinator {
             }
             let progressed = if !ready_batch.is_empty() {
                 let max_rec_term = ready_batch.iter().map(|r| r.term).max().unwrap_or(0);
-                match state.applier.apply_fenced_batch(
-                    &db,
-                    &ready_batch,
-                    ApplyMode::Replica,
-                    Some(&authority),
-                ) {
+                match state
+                    .applier
+                    .apply_range_batch(&db, &ready_batch, &authority)
+                {
                     Ok(_) => {
                         if req.ownership_epoch > state.last_epoch {
                             state.applied_tail.clear();

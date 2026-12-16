@@ -237,8 +237,8 @@ jobs:
         run: node --test scripts/deployment_mode_matrix_contract.test.mjs
       - name: Installer checksum contract test
         run: node --test scripts/install_script_contract.test.mjs
-      - name: Docs-shim ⇔ required-checks ⇔ ci.yml lock-step (#1307)
-        run: node --test scripts/ci-docs-shim-contract.test.mjs
+      - name: Verify CI contexts and manual gates
+        run: node --test scripts/ci-contract.test.mjs
 
   driver-wire-conformance:
     # Issue #2162 — the SDK helper contract must traverse RedWire on every PR.
@@ -1203,8 +1203,7 @@ jobs:
         run: cargo test --locked --lib
 
   fuzz-parsers:
-    # On-demand bounded smoke window (cost policy above); the long
-    # exploration window lives in parser-fuzz-nightly.yml.
+    # Run the longer exploration locally with make fuzz-parsers.
     name: Fuzz Parsers
     needs:
       - gate

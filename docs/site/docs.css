@@ -69,15 +69,10 @@ body[data-density="comfortable"] { --bar: 2rem; }
 article { overflow-wrap: anywhere; }
 .moved-section:not(:target) { display: none; }
 .moved-section:target { scroll-margin-top: calc(var(--top) + 1rem); }
-h1, h2, h3, p, figure, pre { margin: 0; }
+:where(h1, h2, h3, p, figure, pre) { margin: 0; }
 h1 { margin: .25rem 0 1.1rem; font-size: clamp(2.5rem, 4.2vw, 4.8rem); font-weight: 600; line-height: 1.05; letter-spacing: -.06em; }
 h2 { margin: 2.4rem 0 .7rem; font-size: 1.58rem; line-height: 1.2; letter-spacing: -.04em; }
 h3 { margin: 1.5rem 0 .4rem; }
-article p { margin: .8rem 0; }
-.reader article strong { font-weight: var(--reddb-font-weight-bold); color: var(--ink); }
-.reader article mark { background: var(--reddb-color-feedback-warning-surface); color: var(--ink); }
-.reader article :is(p, li) a { color: var(--ink); text-decoration: underline; }
-.reader article :is(p, li) a:hover { text-decoration-thickness: .15em; }
 .reader-pair:has(.type-index) > .reader-prose { grid-column: 1 / -1; max-width: none; }
 .type-index { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 25rem), 1fr)); gap: var(--reddb-spatial-layout-gap-md); }
 .type-index h3 { margin-top: 0; }
@@ -87,7 +82,7 @@ article p { margin: .8rem 0; }
 .lead, article h1 + p { max-width: 60ch; font-size: 1.13rem; color: var(--muted); line-height: 1.55; }
 article :is(h1,h2,h3,h4,h5,h6)[id] { scroll-margin-top: calc(var(--top) + 1rem); }
 code, pre, kbd, samp { font-family: var(--mono); }
-article :not(pre) > code { border-radius: .2em; background: var(--subtle); padding: .1em .24em; font-size: .86em; }
+.reader-examples :not(pre) > code { border-radius: .2em; background: var(--subtle); padding: .1em .24em; font-size: .86em; }
 pre { overflow: auto; }
 .reading pre { font-size: var(--reddb-font-size-xs); padding: .375rem .625rem; }
 .reader-examples > pre, pre:has(> .language-sql):not(.example pre), .example { border-radius: .6rem; background: var(--reddb-color-neutral-900); color: var(--reddb-color-neutral-50); }
@@ -108,7 +103,6 @@ pre { overflow: auto; }
 .reference-list { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,15rem),1fr)); column-gap: 1.25rem; border-top: 1px solid var(--line); }
 .reference-list a { position: relative; display: block; border-bottom: 1px solid var(--line); padding: .9rem 2rem .9rem 0; text-decoration: none; }
 .reference-list a::after { content: '→'; position: absolute; right: .2rem; top: 50%; transform: translateY(-50%); color: var(--accent); }
-.companion { color: var(--muted); font-size: .9rem; }
 footer { font-size: .85rem; }
 .recaptcha-disclosure { display: none; }
 body:has(.grecaptcha-badge) .recaptcha-disclosure { display: inline; }
@@ -133,7 +127,10 @@ th { background: var(--subtle); }
 .section-picker { display: none; }
 .reader main { container-type: inline-size; }
 .reader-prose, .reader-examples { min-width: 0; }
-.reader-tip { padding: 1rem; background: var(--subtle); border-inline-start: 3px solid var(--accent); }
+@container (width < 49rem) {
+  .reader-prose + .reader-examples { margin-block-start: var(--reddb-spatial-layout-gap-sm); }
+  .reader-examples:has(> aside:last-child) { margin-block-end: var(--reddb-spatial-layout-gap-sm); }
+}
 @container (min-width: 49rem) {
   .reading { display: grid; --tracks: minmax(0, 1fr) minmax(16rem, 38%); --gutter: clamp(1rem, 2.5cqi, 3rem); grid-template-columns: var(--tracks); column-gap: var(--gutter); max-width: none; padding-inline: clamp(1.25rem, 2.5vw, 3rem); }
   .reading > .breadcrumb { grid-area: 1 / 1; }

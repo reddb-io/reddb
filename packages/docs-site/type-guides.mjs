@@ -43,7 +43,7 @@ export const typeGuides = {
   secrets: {
     task: 'Decide what a reader can recover',
     why: 'A service may need to recover an API token to call a provider. A login only needs to check a candidate. Use <strong>SECRET</strong> for the token and <strong>PASSWORD</strong> for verification. This keeps reversible credentials out of the login table.',
-    try: 'The browser query masks every meeting point except LIS with <mark>***</mark>. This changes only the displayed result. For actual credential storage, run the server examples below and compare a matching and a different candidate with VERIFY_PASSWORD.',
+    try: 'The browser query masks every meeting point except LIS with <mark>***</mark>. This changes only the displayed result. Try VERIFY_PASSWORD below with two candidates in a scratch database. The SECRET example requires a server with a vault key.',
   },
   validation: {
     task: 'Catch a mismatched country code at import',

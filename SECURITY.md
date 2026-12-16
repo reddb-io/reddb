@@ -56,6 +56,6 @@ Pointers for a focused review:
 - Storage and durability: `crates/reddb-file`, `crates/reddb-server/src/storage`.
 - Auth and tokens: `crates/reddb-server/src/auth` (vault in `auth/vault.rs`).
 - Network surface: `crates/reddb-server/src/server`, `crates/reddb-server/src/grpc`, `crates/reddb-server/src/wire`.
-- Dependency policy: `Cargo.lock` is committed; `cargo audit` runs in CI.
+- Dependency policy: `Cargo.lock` is committed; run `make audit` locally to check all four lockfiles.
 
 For a longer write-up — encryption, backups, isolation, compliance roadmap — see https://reddb.io/security.

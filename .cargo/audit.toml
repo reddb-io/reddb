@@ -1,7 +1,6 @@
 # `cargo audit` configuration.
 #
-# SECURITY.md tells auditors to run `cargo audit` and states that it runs in
-# CI; `.github/workflows/security-audit.yml` is what makes that true. Every
+# Run `make audit` to check all four lockfiles with cargo-audit. Every
 # entry below is an advisory we have assessed and accepted, with the reason
 # and the condition that would make us revisit it. Nothing is ignored to make
 # the build quiet.

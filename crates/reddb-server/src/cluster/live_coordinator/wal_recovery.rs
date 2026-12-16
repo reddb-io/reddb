@@ -658,6 +658,15 @@ impl LiveClusterCoordinator {
             return None;
         }
         let verified = Instant::now();
+        // The owner vouches for this image. Record it before lifting the fence.
+        let certified = RangeCursor {
+            epoch: req.ownership_epoch,
+            term: req.term,
+            lsn: req.target_lsn,
+        };
+        store
+            .stage_range_cursor(&req.collection, req.range_id, Some(certified))
+            .ok()?;
         store.sync_control_metadata().ok()?;
         let catalog = self.catalog.read();
         current(&catalog, recheck)?;

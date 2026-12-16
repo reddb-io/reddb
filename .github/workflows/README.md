@@ -1,17 +1,56 @@
-# Workflow cost policy
+# GitHub Actions and local checks
 
-Requested by the maintainer on 2026-11-11: keep automatic CI small and make
-expensive validation optional. `quick-checks.yml` is the only automatic quality
-workflow. It checks changed whitespace, workflow syntax, root/workspace
-manifests and this trigger policy on one standard Ubuntu runner, with a
-three-minute limit. It does not compile products or run full test suites.
+Only `quick-checks.yml` runs automatically on PRs, merge groups and pushes to
+main or develop. It checks manifests, workflow policy, version consistency and
+small fixtures on one Ubuntu runner with a three-minute limit. No validation
+is scheduled.
 
-Integration/browser tests, coverage, benchmarks, cross-platform matrices and
-operational deployments are available through `workflow_dispatch`. They are
-not required PR statuses. Recurring validation and watcher schedules are off.
-Existing issue/comment routing remains available; releases only react to
-intentional version tags, release events or an explicit manual action.
-Artifact source/version/checksum and publication checks stay with publication.
+| Purpose | Workflows |
+| --- | --- |
+| PR feedback and issue routing | `quick-checks.yml`, `red-issues-needs-triage.yml` |
+| Manual cross-platform CI | `ci.yml` (use `full_ci=true` for the full suite) |
+| Versioning and publishing | `changesets.yml`, `release.yml`, `release-candidate.yml`, `grpc-runtime-release.yml` |
+| Deploy the verified release site | `docs.yml` |
+| Shared builds and release tests | `browser-release.yml`, `driver-release-tests.yml`, `nano-release.yml` |
+
+## Local checks
+
+Run these commands from the repository root with GNU Make and a Unix shell.
+Use `make -n <target>` to inspect a command. Recipes live in the
+[Makefile](../../Makefile) and [local checks](../../scripts/local-checks.mk).
+Use the repository Rust toolchain and protoc 28.3 for server builds. Local
+checks report failures directly and do not create GitHub issues or upload
+artifacts. Keep reports with the revision you tested.
+
+| Check | Command |
+| --- | --- |
+| Dependency updates, including the Python lockfile | `make check-deps` |
+| Rust advisories across four lockfiles | `make audit` (cargo-audit 0.22) |
+| 90% line coverage per crate | `make coverage-crypto coverage-file coverage-types coverage-wire coverage-rql` |
+| Advisory parser coverage | `make coverage-parser` writes `target/parser.lcov` |
+| [Parser fuzzing](../../fuzz/README.md) | `make fuzz-parsers FUZZ_SECONDS=60` (default 2700 seconds per target) |
+| Backup and restore, fault injection | `make drill-nightly`, `make test-dst-sweep test-dst-storage` |
+| Recovery and storage growth | `make -k test-storage-apocalypse test-memory-regressions test-dst-storage test-native-recovery` |
+| [TLA+ models](../../specs/tla/README.md) | `make check-tla` (JDK 17 and pinned `tools/tla2tools.jar`) |
+| SQL reference, Park migration, gRPC compatibility | `make check-sql-reference`, `make test-park`, `make test-grpc` |
+| PostgreSQL clients and NetBird | `make test-pgwire` or `make test-pgwire-compare` for the differential suites (Docker and Python cryptography) |
+| Native engine, browser, example, JS/WASM codecs | `make test-browser-native`, `make test-browser`, `make test-browser-example`, `make test-client-codecs` |
+| KV and query harness tests and captured checksums | `make check-benchmarks` |
+| KV samples against disposable Redis, columnar reads | `make bench-kv` (Docker and free port 5000), `make bench-columnar` |
+| Performance and space | `make perf-gate` or [compare two builds](../../docs/legacy/perf/paired-comparison.md) |
+| Bootstrap importer and optimized runtime qualifier | `make operator-bootstrap`, `make runtime-qualification` (clean Linux x86_64 GNU checkout) |
+
+Coverage requires `rustup component add llvm-tools-preview` and
+`cargo install cargo-llvm-cov --locked`. Run coverage commands sequentially.
+
+Browser and codec checks use Node 22, pnpm 9.15, the Rust `wasm32-unknown-unknown`
+target and wasm-bindgen CLI 0.2.120. Interop also uses Dart 3.13.7 and .NET 8.
+Install dependencies once before running the relevant checks.
+
+```sh
+pnpm install --frozen-lockfile --ignore-scripts --filter @reddb-io/browser-example... --filter @reddb-io/browser
+pnpm --filter @reddb-io/browser exec playwright install --with-deps chromium firefox webkit
+```
 
 ## Standard public runners
 
@@ -20,10 +59,8 @@ CI, stable/RC builds and publication use standard GitHub-hosted runners:
 The ARM64 release leg remains native. Platform switches below retain their
 existing defaults; this migration does not enable additional targets.
 
-The paid `blacksmith-testbox.yml` is only an explicit hardware-comparison tool;
-it requires a manually created Testbox session and is never called by CI or
-release. The quick policy rejects Blacksmith labels in other workflows,
-including labels embedded in JSON platform matrices.
+Quick checks reject paid Blacksmith runner labels, including those in JSON
+platform matrices.
 
 Validate the actual stable release build path without publication:
 
@@ -39,61 +76,7 @@ and the non-blocking artifact-size report still execute. Normal tag/manual relea
 retain their publication conditions. Rust compilation uses two concurrent jobs
 on standard runners; the native runner capacity is recorded in job summaries.
 
-## Run an optional workflow
-
-In GitHub Actions, select its workflow, choose **Run workflow**, then select
-the branch and inputs. From the CLI:
-
-```sh
-gh workflow run <file.yml> --repo reddb-io/reddb --ref main
-```
-
-A workflow using `workflow_call` is a component of its parent operation.
-Run the parent rather than dispatching a component without its required inputs.
-Manual deployment and publication commands retain their existing environment,
-identity and version requirements; this policy does not publish anything itself.
-
-## Available workflows
-
-| File | Events |
-| --- | --- |
-| `blacksmith-testbox.yml` | workflow_dispatch |
-| `browser-example.yml` | workflow_dispatch |
-| `browser-release.yml` | workflow_call, workflow_dispatch |
-| `browser.yml` | workflow_dispatch |
-| `changesets.yml` | workflow_dispatch |
-| `ci-docs.yml` | workflow_dispatch |
-| `ci.yml` | workflow_dispatch |
-| `client-codecs.yml` | workflow_dispatch |
-| `columnar-read-bench.yml` | workflow_dispatch |
-| `crypto-coverage.yml` | workflow_dispatch |
-| `dependabot.yml` | workflow_dispatch |
-| `docs.yml` | workflow_dispatch |
-| `drill-nightly.yml` | workflow_dispatch |
-| `dst-nightly.yml` | workflow_dispatch |
-| `file-coverage.yml` | workflow_dispatch |
-| `grpc-runtime-checks.yml` | workflow_dispatch |
-| `grpc-runtime-release.yml` | workflow_dispatch |
-| `kv-bench.yml` | workflow_dispatch |
-| `kv-compare-tests.yml` | workflow_dispatch |
-| `operator-bootstrap-import.yml` | workflow_dispatch |
-| `park-migration-regressions.yml` | workflow_dispatch |
-| `parser-coverage.yml` | workflow_dispatch |
-| `parser-fuzz-nightly.yml` | workflow_dispatch |
-| `pgwire-clients.yml` | workflow_dispatch |
-| `query-read-paths.yml` | workflow_dispatch |
-| `red-issues-needs-triage.yml` | issues |
-| `release-candidate.yml` | workflow_dispatch |
-| `release.yml` | push, workflow_dispatch |
-| `rql-coverage.yml` | workflow_dispatch |
-| `rs-afk-attempt.yml` | workflow_dispatch |
-| `runtime-qualification-artifact.yml` | workflow_dispatch |
-| `security-audit.yml` | workflow_dispatch |
-| `sql-reference.yml` | workflow_dispatch |
-| `storage-apocalypse.yml` | workflow_dispatch |
-| `tla-check.yml` | workflow_dispatch |
-| `types-coverage.yml` | workflow_dispatch |
-| `wire-coverage.yml` | workflow_dispatch |
+## Release components
 
 Full CI and stable releases run `browser-release.yml` to test the packed
 Browser engines in Chromium, Firefox and WebKit and the in-memory SDK on
@@ -103,8 +86,6 @@ native members to verify offline conflict resolution. The stable release builds 
 documentation with that same tarball before publishing. The Pages deployment
 on `main` verifies the site archive against `SHA256SUMS` and deploys it without
 rebuilding. The release waits for the deployment result.
-The extended browser and interoperability suites remain in `browser.yml`.
-Compatibility runtime behavior checks run in `grpc-runtime-checks.yml`.
 
 Full CI and stable releases also call `nano-release.yml`. To exercise just
 the MCU host tests and the Nano ESP32 cross-build, dispatch `ci.yml` with
@@ -138,7 +119,7 @@ The lightweight `Select platforms` job filters matrices before platform runners
 are allocated. Disabled platforms create no build/test runner. All native
 platforms can be disabled; jobs that require their artifacts then skip. Portable
 web packages and platform-independent orchestration keep their existing behavior. The
-the automatic Quick checks lane remains separate from manual release-adjacent
+automatic Quick checks lane remains separate from manual release-adjacent
 jobs.
 
 Example (change only future runs):

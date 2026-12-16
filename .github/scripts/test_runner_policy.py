@@ -43,14 +43,12 @@ class RunnerPolicy(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn('standard GitHub-hosted runners', result.stderr)
 
-    def test_testbox_exception_requires_a_manual_session(self):
-        workflow = yaml.safe_load((ROOT / '.github/workflows/blacksmith-testbox.yml').read_text())
-        self.assertEqual(self.check_workflow(workflow, 'blacksmith-testbox.yml').returncode, 0)
-        events = workflow.get('on', workflow.get(True))
-        events['workflow_dispatch']['inputs']['testbox_id']['required'] = False
+    def test_testbox_filename_no_longer_allows_paid_runners(self):
+        workflow = {'on': {'workflow_dispatch': {'inputs': {'testbox_id': {'required': True}}}},
+                    'jobs': {'build': {'runs-on': 'blacksmith-2vcpu-ubuntu-2404'}}}
         result = self.check_workflow(workflow, 'blacksmith-testbox.yml')
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn('explicit manual session', result.stderr)
+        self.assertIn('standard GitHub-hosted runners', result.stderr)
 
     def plan(self, build_only, channel='stable', version=''):
         step = next(s for s in RELEASE['jobs']['plan']['steps'] if s.get('id') == 'plan')

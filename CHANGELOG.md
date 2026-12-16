@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.61.0
+
+### Minor Changes
+
+- [#3425](https://github.com/reddb-io/reddb/pull/3425) [`5262f61`](https://github.com/reddb-io/reddb/commit/5262f61ddf07cb248fbf5302369c5733f53e8cce) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Buffered HTTP and HTTPS requests now share a bounded worker pool and wait in the same execution queue as other server protocols. Workers take requests directly when available, preserving the reserved slot for latency-sensitive operations. Enable `reddb::http::query=trace` to inspect query timing without logging SQL text in these events. Under heavy cache traffic, short SQL queries can see higher p99 latency. Storage formats and wire protocols are unchanged.
+
+## 1.60.6
+
+### Patch Changes
+
+- [#3421](https://github.com/reddb-io/reddb/pull/3421) [`1272234`](https://github.com/reddb-io/reddb/commit/1272234b9489deef6220298d39ee06796393101e) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Keep new C ABI and embedded Python databases self-contained after close. These drivers can still open databases created with disk paging. The engine default for new standalone local stores remains automatic paging.
+
 ## 1.60.5
 
 ### Patch Changes
