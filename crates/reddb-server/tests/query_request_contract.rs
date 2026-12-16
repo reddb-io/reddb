@@ -3,40 +3,7 @@ use reddb_server::runtime::query_request::{
 };
 use reddb_server::{json, replication::CommitPolicy, RedDBRuntime};
 use reddb_types::Value;
-use std::sync::{Mutex, OnceLock};
-
-fn env_lock() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-}
-
-struct EnvGuard {
-    key: &'static str,
-    previous: Option<String>,
-}
-
-impl EnvGuard {
-    fn set(key: &'static str, value: &str) -> Self {
-        let previous = std::env::var(key).ok();
-        // SAFETY: this integration-test binary serializes all environment
-        // mutation through `env_lock`, and restores each value on drop.
-        unsafe { std::env::set_var(key, value) };
-        Self { key, previous }
-    }
-}
-
-impl Drop for EnvGuard {
-    fn drop(&mut self) {
-        // SAFETY: see `EnvGuard::set`; the same lock is held until this guard drops.
-        unsafe {
-            if let Some(previous) = &self.previous {
-                std::env::set_var(self.key, previous);
-            } else {
-                std::env::remove_var(self.key);
-            }
-        }
-    }
-}
+use std::time::Duration;
 
 #[test]
 fn request_decodes_every_adr_0015_parameter_variant() {
@@ -250,8 +217,37 @@ fn prepared_registry_evicts_the_oldest_entry_at_capacity() {
 
 #[test]
 fn request_commit_policy_uses_global_default_and_honors_override() {
-    let _env = env_lock().lock().expect("environment lock");
-    let _global_policy = EnvGuard::set("RED_PRIMARY_COMMIT_POLICY", "ack_n=1");
+    // Other tests in this binary also open runtimes and read the global policy.
+    const CHILD: &str = "REDDB_COMMIT_POLICY_TEST_CHILD";
+    let measure = std::env::var_os("REDDB_TEST_WALL_BUDGETS").is_some();
+    if std::env::var_os(CHILD).is_none() {
+        let thread = std::thread::current();
+        let name = thread.name().expect("named test thread");
+        let mut child =
+            std::process::Command::new(std::env::current_exe().expect("test executable"));
+        child
+            .args(["--exact", name])
+            .env(CHILD, "1")
+            .env("RED_PRIMARY_COMMIT_POLICY", "ack_n=1")
+            .env_remove("RED_REPLICATION_ACK_TIMEOUT_MS");
+        // Measure with the actual server default. Under contention, keep a
+        // deadlock watchdog while still requiring a real, durable ACK.
+        if !measure {
+            child.env("RED_REPLICATION_ACK_TIMEOUT_MS", "300000");
+        }
+        let output = child.output().expect("run isolated commit policy test");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{name}: {stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    assert_eq!(
+        std::env::var("RED_PRIMARY_COMMIT_POLICY").as_deref(),
+        Ok("ack_n=1")
+    );
     let runtime = RedDBRuntime::with_options(
         reddb_server::RedDBOptions::in_memory()
             .with_replication(reddb_server::replication::ReplicationConfig::primary()),
@@ -263,31 +259,43 @@ fn request_commit_policy_uses_global_default_and_honors_override() {
     let registry = PreparedRegistry::new();
     let executor = QueryRequestExecutor::new(&runtime, &registry);
 
+    let primary = runtime.primary_replication().expect("primary");
+    let before = primary.current_logical_lsn();
+    let (reached, timed_out, _, _) = runtime.commit_waiter_metrics_snapshot();
     std::thread::scope(|scope| {
-        scope.spawn(|| {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-            loop {
-                let lsn = runtime.primary_logical_head_lsn();
-                if lsn > 0 {
-                    runtime
-                        .ack_primary_replica_lsn_and_prune("replica-a", lsn, lsn, 0, 0)
-                        .expect("durable ACK");
-                    break;
-                }
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "write did not publish"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-        });
-        executor
-            .execute(QueryRequest::sql(
+        let write = scope.spawn(|| {
+            executor.execute(QueryRequest::sql(
                 "INSERT INTO request_commit_policy (id) VALUES ($1)",
                 vec![ParamValue::Int64(1)],
             ))
+        });
+        // Observe the INSERT's own publication, even if it preceded the wait.
+        // Never acknowledge a previous statement or poll the head on a timer.
+        let publication_limit = if measure {
+            Duration::from_secs(10)
+        } else {
+            Duration::from_secs(300)
+        };
+        assert!(
+            primary.wait_for_logical_lsn_after(before, publication_limit),
+            "write did not publish"
+        );
+        let lsn = primary.current_logical_lsn();
+        assert!(lsn > before);
+        runtime
+            .ack_primary_replica_lsn_and_prune("replica-a", lsn, lsn, 0, 0)
+            .expect("durable ACK");
+        write
+            .join()
+            .expect("writer")
             .expect("omitted policy waits for the server default");
+        assert_eq!(
+            runtime.commit_waiter_snapshot(),
+            [("replica-a".to_string(), lsn)]
+        );
     });
+    let (after, timeouts, _, _) = runtime.commit_waiter_metrics_snapshot();
+    assert_eq!((after, timeouts), (reached + 1, timed_out));
 
     let error = executor
         .execute(

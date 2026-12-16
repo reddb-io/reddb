@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Run on a controlled host, after the concurrent suite. Build before measuring
+# so a late linker cannot compete with a timed test. Never retry a failed run.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+cases=(
+  storage::cache::sweeper::tests::concurrent_reads_never_block_during_sweep
+  storage::unified::store::checkpoint_delta::reader_deferral_tests::a_scan_that_never_ends_is_deferred_within_bounds_and_the_wal_stops_growing
+  request_commit_policy_uses_global_default_and_honors_override
+  e2e_comment_clustering::e2e_comments_embedding_cluster_label_and_writeback
+  e2e_ml_classify::embed_returns_null_without_provider_config
+  integration_vector_query_text::test_vector_search_with_text_source_uses_runtime_embeddings
+)
+cargo_test=(./scripts/cargo-fast.sh test --workspace --locked --lib --test query_request_contract --test grouped_ai_search)
+"${cargo_test[@]}" --no-run
+
+export REDDB_TEST_WALL_BUDGETS=1
+log=$(mktemp)
+trap 'rm -f "$log"' EXIT
+"${cargo_test[@]}" -- --test-threads=1 --format pretty --exact "${cases[@]}" | tee "$log"
+
+# A renamed test otherwise silently runs zero cases with --exact.
+for name in "${cases[@]}"; do
+  if ! grep -Fq "test $name ... ok" "$log"; then
+    echo "Missing successful latency check: $name" >&2
+    exit 1
+  fi
+done

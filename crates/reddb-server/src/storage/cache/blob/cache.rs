@@ -35,6 +35,7 @@ use super::super::promotion_pool::{
 #[cfg(test)]
 thread_local! {
     static PROMOTION_DECODED_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static SWEEP_LOCKED_HOOK: std::cell::Cell<Option<Box<dyn FnOnce(usize)>>> = const { std::cell::Cell::new(None) };
     static PUT_PREPARED_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     pub(super) static EFFECTIVE_EXPIRY_COMPUTE_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -1474,6 +1475,10 @@ impl BlobCache {
             }
             let shard_index = (first_shard + offset) % shard_count;
             let mut shard = self.shards[shard_index].write();
+            #[cfg(test)]
+            if let Some(locked) = SWEEP_LOCKED_HOOK.take() {
+                locked(shard_index);
+            }
             let sweep = shard.sweep_expired(
                 now_ms,
                 hard_entries_limit - outcome.entries_scanned,

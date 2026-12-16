@@ -243,15 +243,17 @@ fn checkpoint_kill_point(point: &str) {
     }
 }
 
-/// Something a test runs inside the next checkpoint, once every collection is
-/// written and before any base is locked for installation.
+// Like the deferral observations, a hook belongs only to the checkpoint
+// initiated on this test thread. Concurrent stores must not consume it.
 #[cfg(test)]
-static CHECKPOINT_HOOK: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>> =
-    parking_lot::Mutex::new(None);
+thread_local! {
+    static CHECKPOINT_HOOK: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
 
+/// Run after the collections are written, before locking bases for installation.
 #[cfg(test)]
-pub(crate) fn set_checkpoint_hook(hook: impl FnOnce() + Send + 'static) {
-    *CHECKPOINT_HOOK.lock() = Some(Box::new(hook));
+pub(crate) fn set_checkpoint_hook(hook: impl FnOnce() + 'static) {
+    assert!(CHECKPOINT_HOOK.replace(Some(Box::new(hook))).is_none());
 }
 
 impl UnifiedStore {
@@ -265,8 +267,7 @@ impl UnifiedStore {
 
 #[cfg(test)]
 fn run_checkpoint_hook() {
-    let hook = CHECKPOINT_HOOK.lock().take();
-    if let Some(hook) = hook {
+    if let Some(hook) = CHECKPOINT_HOOK.take() {
         hook();
     }
 }

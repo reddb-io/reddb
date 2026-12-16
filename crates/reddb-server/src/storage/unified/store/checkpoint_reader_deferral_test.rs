@@ -333,6 +333,7 @@ fn check_invariants_on(
 /// Statements that insert one row at a time into `ratings` and `side` and
 /// record the longest any of them waited.
 struct Writers {
+    progress: mpsc::Receiver<()>,
     stop: Arc<AtomicBool>,
     inserted: Arc<AtomicU64>,
     thread: std::thread::JoinHandle<Duration>,
@@ -343,6 +344,7 @@ impl Writers {
         let runtime = runtime.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let inserted = Arc::new(AtomicU64::new(0));
+        let (notify, progress) = mpsc::sync_channel(1);
         let thread = {
             let stop = Arc::clone(&stop);
             let inserted = Arc::clone(&inserted);
@@ -360,6 +362,8 @@ impl Writers {
                         longest = longest.max(started.elapsed());
                     }
                     inserted.fetch_add(1, Ordering::AcqRel);
+                    // Coalesce notifications without ever blocking the writer.
+                    let _ = notify.try_send(());
                     id += 1;
                     std::thread::sleep(Duration::from_millis(2));
                 }
@@ -368,12 +372,20 @@ impl Writers {
         };
         // Let them reach their steady pace before the checkpoint.
         while inserted.load(Ordering::Acquire) < 5 {
-            std::thread::sleep(Duration::from_millis(5));
+            progress.recv().expect("writer stopped during startup");
         }
         Self {
+            progress,
             stop,
             inserted,
             thread,
+        }
+    }
+
+    fn wait_for_progress(&self) {
+        let before = self.inserted.load(Ordering::Acquire);
+        while self.inserted.load(Ordering::Acquire) == before {
+            self.progress.recv().expect("concurrent writer stopped");
         }
     }
 
@@ -536,11 +548,7 @@ fn a_checkpoint_defers_a_table_a_scan_holds_and_writers_do_not_wait_for_it() {
         .expect("checkpoint");
     let checkpoint = started.elapsed();
     deadline.step("write while the deferred table is still pinned");
-    let at_checkpoint = writers.inserted.load(Ordering::Acquire);
-    while writers.inserted.load(Ordering::Acquire) == at_checkpoint {
-        assert!(!writers.thread.is_finished(), "concurrent writer stopped");
-        std::thread::sleep(Duration::from_millis(2));
-    }
+    writers.wait_for_progress();
     let (inserted_during, longest_wait) = writers.stop();
     eprintln!(
         "checkpoint with a scan held: {checkpoint:?}, longest statement wait {longest_wait:?}"
@@ -707,12 +715,24 @@ fn a_scan_that_never_ends_is_deferred_within_bounds_and_the_wal_stops_growing() 
         deadline.step(format!("writers before checkpoint {checkpoint}"));
         let writers = Writers::start(&runtime, ROWS + inserted);
         deadline.step(format!("checkpoint {checkpoint}"));
+        let due = runtime.db().store().deferral_due();
+        assert_eq!(due, checkpoint > 3);
+        let wait = if due {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_millis(50)
+        };
+        assert_eq!(super::deferrable_backing_wait(due), wait);
         let started = Instant::now();
         runtime
             .checkpoint_deferring_read_collections()
             .map(|deferred| deferred.expect("deferral available"))
             .expect("checkpoint");
         let took = started.elapsed();
+        deadline.step(format!(
+            "write after checkpoint {checkpoint} with the scan still pinned"
+        ));
+        writers.wait_for_progress();
         let (written, longest_wait) = writers.stop();
         inserted += written;
         eprintln!(
@@ -727,13 +747,18 @@ fn a_scan_that_never_ends_is_deferred_within_bounds_and_the_wal_stops_growing() 
         } else {
             Duration::from_millis(2_500)
         };
-        assert!(took < bound, "checkpoint {checkpoint} took {took:?}");
-        assert!(
-            longest_wait < bound,
-            "checkpoint {checkpoint}: a statement waited {longest_wait:?}"
-        );
+        if std::env::var_os("REDDB_TEST_WALL_BUDGETS").is_some() {
+            assert!(took < bound, "checkpoint {checkpoint} took {took:?}");
+            assert!(
+                longest_wait < bound,
+                "checkpoint {checkpoint}: a statement waited {longest_wait:?}"
+            );
+        }
         let stats = runtime.db().store().checkpoint_deferral_stats();
         assert_eq!(stats.deferrals_total, checkpoint);
+        assert_eq!(stats.deferred_collections, 1);
+        assert_eq!(stats.forced_publications_total, 0);
+        assert!(stats.retained_wal_bytes > 0);
         wal_bytes.push(stats.retained_wal_bytes);
     }
     assert!(
@@ -742,24 +767,20 @@ fn a_scan_that_never_ends_is_deferred_within_bounds_and_the_wal_stops_growing() 
     );
     assert_eq!(state(&runtime), expected(inserted));
 
-    // The WAL reaches its bound: the next checkpoint defers nothing and cuts
-    // it. As before deferral, it waits for the scan to install what it
-    // publishes; this scan ends a little later.
+    // Force the fallback while the scan still holds the base. Release it
+    // only after the copy has been made, just before installation.
     set_reader_deferral_wal_bytes_max_for_test(*wal_bytes.last().unwrap());
-    let release = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(1_500));
-        scan.release();
-    });
+    set_checkpoint_hook(move || scan.release());
     deadline.step("checkpoint at the WAL bound");
     runtime
         .checkpoint_deferring_read_collections()
         .map(|deferred| deferred.expect("deferral available"))
         .expect("checkpoint at the bound");
     set_reader_deferral_wal_bytes_max_for_test(0);
-    release.join().expect("release thread");
     assert!(of_ratings(take_deferred_collections()).is_empty());
-    take_republished_collections();
+    assert_eq!(of_ratings(take_republished_collections()).len(), 1);
     let stats = runtime.db().store().checkpoint_deferral_stats();
+    assert_eq!(stats.forced_publications_total, 1);
     assert_eq!(stats.deferred_collections, 0);
     assert_eq!(
         stats.retained_wal_bytes, 0,

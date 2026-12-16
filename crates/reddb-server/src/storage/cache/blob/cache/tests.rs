@@ -14,6 +14,47 @@ fn small_cache(bytes: usize) -> BlobCache {
     )
 }
 
+/// A real sweep holds one shard exclusively. A read of another shard must
+/// return its bytes *before* the sweep can release that lock.
+#[test]
+fn sweep_lets_other_shards_serve_hits_while_its_write_lock_is_held() {
+    use std::sync::mpsc;
+
+    let cache = BlobCache::new(BlobCacheConfig::default().with_shard_count(4));
+    for i in 0..64u8 {
+        cache
+            .put("ns", &i.to_string(), BlobCachePut::new(vec![i]))
+            .unwrap();
+    }
+    let (locked, acquired) = mpsc::channel();
+    let (resume, released) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let sweeping = &cache;
+        scope.spawn(move || {
+            SWEEP_LOCKED_HOOK.set(Some(Box::new(move |index| {
+                locked.send(index).unwrap();
+                released
+                    .recv_timeout(Duration::from_secs(30))
+                    .expect("other shards stalled behind the sweep");
+            })));
+            sweeping.sweep_expired_l1(None, None)
+        });
+        let held = acquired.recv().expect("sweep locked a shard");
+        let mut seen = [false; 4];
+        for i in 0..64u8 {
+            let key = i.to_string();
+            let shard = cache.shard_index_parts("ns", &key);
+            if shard != held {
+                assert_eq!(cache.get("ns", &key).expect("live key").value(), &[i]);
+                seen[shard] = true;
+            }
+        }
+        assert!(!seen[held]);
+        assert_eq!(seen.iter().filter(|&&hit| hit).count(), 3);
+        resume.send(()).expect("sweep still holds its shard");
+    });
+}
+
 #[test]
 fn adaptive_targets_bound_l1_reclamation_and_preserve_the_configured_limit() {
     let cache = small_cache(1024 * 1024);

@@ -7,13 +7,12 @@ use reddb::runtime::ai::local_embedding::{
 use reddb::storage::query::UnifiedRecord;
 use reddb::{RedDBResult, RedDBRuntime};
 use reddb_types::Value;
-use std::collections::BTreeMap;
 use std::io::Write;
 use std::net::TcpListener;
 use std::sync::Arc;
 use std::thread;
 
-use super::support::{backend_lock, env_lock};
+use super::support::{backend_lock, with_provider_process};
 
 fn rt() -> RedDBRuntime {
     RedDBRuntime::in_memory().expect("failed to create in-memory runtime")
@@ -30,42 +29,6 @@ fn text(record: &UnifiedRecord, column: &str) -> String {
     match record.get(column) {
         Some(Value::Text(value)) => value.to_string(),
         other => panic!("expected text value for {column}, got {other:?}"),
-    }
-}
-
-struct EnvGuard {
-    saved: Vec<(&'static str, Option<String>)>,
-}
-
-impl EnvGuard {
-    fn set(vars: &[(&'static str, String)]) -> Self {
-        let mut saved = Vec::new();
-        let mut dedup = BTreeMap::new();
-        for (key, value) in vars {
-            dedup.insert(*key, value.clone());
-        }
-        for (key, value) in dedup {
-            saved.push((key, std::env::var(key).ok()));
-            unsafe {
-                std::env::set_var(key, value);
-            }
-        }
-        Self { saved }
-    }
-}
-
-impl Drop for EnvGuard {
-    fn drop(&mut self) {
-        for (key, value) in self.saved.drain(..).rev() {
-            match value {
-                Some(value) => unsafe {
-                    std::env::set_var(key, value);
-                },
-                None => unsafe {
-                    std::env::remove_var(key);
-                },
-            }
-        }
     }
 }
 
@@ -103,18 +66,13 @@ fn spawn_mock_embedding_server(embedding: &[f32]) -> (String, thread::JoinHandle
 
 #[test]
 fn test_vector_search_with_text_source_uses_runtime_embeddings() {
-    let _env_lock = env_lock().lock().expect("env lock should be available");
-    let (api_base, server) = spawn_mock_embedding_server(&[1.0, 0.0]);
-    let _env = EnvGuard::set(&[
-        ("REDDB_AI_PROVIDER", "openai".to_string()),
-        ("REDDB_OPENAI_API_BASE", api_base),
-        ("REDDB_OPENAI_API_KEY", "test-key".to_string()),
-        (
-            "REDDB_OPENAI_EMBEDDING_MODEL",
-            "text-embedding-3-small".to_string(),
-        ),
-    ]);
+    with_provider_process(
+        Some(|| spawn_mock_embedding_server(&[1.0, 0.0])),
+        check_vector_search,
+    );
+}
 
+fn check_vector_search() {
     let rt = rt();
 
     exec(
@@ -134,10 +92,6 @@ fn test_vector_search_with_text_source_uses_runtime_embeddings() {
     assert_eq!(result.result.records.len(), 1);
     assert_eq!(text(&result.result.records[0], "content"), "match-a");
     assert_eq!(text(&result.result.records[0], "red_entity_type"), "vector");
-
-    server
-        .join()
-        .expect("mock server thread should exit cleanly");
 }
 
 #[test]
