@@ -25,7 +25,7 @@ impl RangeCursor {
     pub(super) fn encode(self) -> String {
         let position = format!("{}:{}:{}", self.epoch, self.term, self.lsn);
         match self.tail {
-            Some(tail) => format!("{position}:{}", hex::encode(tail)),
+            Some(tail) => format!("{position}:{}", blake3::Hash::from(tail).to_hex()),
             None => position,
         }
     }
@@ -35,11 +35,7 @@ impl RangeCursor {
         let mut number = || parts.next()?.parse::<u64>().ok();
         let (epoch, term, lsn) = (number()?, number()?, number()?);
         let tail = match parts.next() {
-            Some(tail) => {
-                let mut bytes = [0; 32];
-                hex::decode_to_slice(tail, &mut bytes).ok()?;
-                Some(bytes)
-            }
+            Some(tail) => Some(*blake3::Hash::from_hex(tail).ok()?.as_bytes()),
             None => None,
         };
         parts.next().is_none().then_some(Self {
@@ -74,6 +70,8 @@ mod tests {
             );
         }
         let hashed = cursor(42).encode();
+        assert_eq!(hashed, format!("3:7:42:{}", "2a".repeat(32)));
+        assert_eq!(RangeCursor::decode(&hashed.replace('a', "x")), None);
         for text in ["", "3:7", "3:7:41:0", "3:7:41:", "3:7:-1", "3:x:41"] {
             assert_eq!(RangeCursor::decode(text), None, "{text}");
         }
