@@ -18,14 +18,19 @@ impl RepairSlots {
         transfer: impl Fn(T) -> F,
     ) {
         let queue = Mutex::new(repairs);
-        let worker = || async {
+        let (queue, urgent, transfer) = (&queue, &urgent, &transfer);
+        let worker = |urgent_only: bool| async move {
             loop {
                 let next = {
                     let mut queue = queue.lock();
                     if queue.is_empty() {
                         break;
                     }
-                    let index = queue.iter().position(&urgent).unwrap_or(0);
+                    let index = match queue.iter().position(urgent) {
+                        Some(index) => index,
+                        None if urgent_only => break,
+                        None => 0,
+                    };
                     queue.remove(index)
                 };
                 transfer(next).await;
@@ -33,11 +38,14 @@ impl RepairSlots {
         };
         let (done, mut finished) = oneshot::channel::<()>();
         let background = async {
-            if full_cluster {
-                tokio::join!(worker(), worker(), worker(), worker());
-            } else {
-                tokio::join!(worker(), worker());
-            }
+            // In a degraded cluster reserve the extra two slots for work
+            // blocking actual writes. Never boost unrelated background copies.
+            tokio::join!(
+                worker(false),
+                worker(false),
+                worker(!full_cluster),
+                worker(!full_cluster)
+            );
             drop(done);
         };
         // Only one transfer can lend its slot. The urgent transfer runs to
@@ -54,7 +62,7 @@ impl RepairSlots {
                     let mut queue = queue.lock();
                     queue
                         .iter()
-                        .position(&urgent)
+                        .position(urgent)
                         .map(|index| queue.remove(index))
                 };
                 if let Some(next) = next {
@@ -85,6 +93,32 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::sync::Barrier;
+
+    #[tokio::test]
+    async fn degraded_cluster_uses_spare_slots_only_for_blocked_writes() {
+        for (urgent, expected) in [(0, 2), (4, 4)] {
+            let slots = RepairSlots::default();
+            let started = &Mutex::new(Vec::new());
+            let run = slots.run(
+                vec![0, 1, 2, 3, 4, 5],
+                false,
+                |&id| id >= 6 - urgent,
+                |id| async move {
+                    started.lock().push(id);
+                    std::future::pending::<()>().await;
+                },
+            );
+            tokio::pin!(run);
+            tokio::select! {
+                biased;
+                _ = &mut run => panic!("transfers should still be in flight"),
+                _ = std::future::ready(()) => {}
+            }
+            let ids = started.lock();
+            assert_eq!(ids.len(), expected);
+            assert!(ids.iter().all(|&id| urgent == 0 || id >= 6 - urgent));
+        }
+    }
 
     #[tokio::test]
     async fn blocked_wal_gets_a_turn_before_both_transfers_finish() {
