@@ -364,6 +364,57 @@ mod tests {
     }
 
     #[test]
+    fn chaos_live_set_rotating_partition_preserves_votes_and_committed_watermark() {
+        let members = vec![
+            Member::data_voting("a"),
+            Member::data_voting("b"),
+            Member::data_voting("c"),
+        ];
+        let stores = shared_vote_stores(&members);
+        let mut net = InProcessReplicationNetwork::new(178, NetworkFaults::reliable());
+        let elect = |net: &mut _, candidate: &str, term, lsn, peer_watermark| {
+            // A disconnected candidate can believe its own stale log is complete.
+            let req = candidate_request(candidate, term, lsn, lsn);
+            let mut tx = NetworkElectionTransport::new(
+                net,
+                members.clone(),
+                stores.clone(),
+                candidate.to_owned(),
+                peer_watermark,
+            );
+            let result = ElectionCoordinator::run(&req, &mut tx, Duration::from_secs(1));
+            assert_eq!(tx.promoted_term.is_some(), result.is_elected());
+            result
+        };
+        let minority = ElectionOutcome::ProbeFailed { votes: 1, needed: 2 };
+        net.partition("a", "b");
+        net.partition("a", "c");
+        assert_eq!(elect(&mut net, "a", 4, 100, 100), minority);
+        assert!(matches!(
+            elect(&mut net, "b", 4, 100, 100),
+            ElectionOutcome::Elected { term: 5, .. }
+        ));
+        let vote = stores["c"].load().unwrap();
+        assert_eq!(vote.voted_for.as_deref(), Some("b"));
+
+        // A-C now form a majority. C cannot vote twice in term 5. After
+        // B-C have committed 101, A must also catch up before winning term 6.
+        net.partition("b", "c");
+        net.heal("a", "c");
+        assert_eq!(elect(&mut net, "a", 4, 100, 100), minority);
+        assert_eq!(elect(&mut net, "a", 5, 100, 101), minority);
+        assert_eq!(stores["c"].load().unwrap(), vote);
+        assert!(matches!(
+            elect(&mut net, "a", 5, 101, 101),
+            ElectionOutcome::Elected { term: 6, .. }
+        ));
+        net.partition("a", "c");
+        net.heal("b", "c");
+        assert_eq!(elect(&mut net, "b", 5, 101, 101), minority);
+        assert_eq!(stores["c"].load().unwrap().voted_for.as_deref(), Some("a"));
+    }
+
+    #[test]
     fn partitioned_elections_do_not_split_brain_or_lose_committed_writes() {
         let committed_watermark = 100;
         let committed_writes: BTreeSet<u64> = (1..=committed_watermark).collect();
