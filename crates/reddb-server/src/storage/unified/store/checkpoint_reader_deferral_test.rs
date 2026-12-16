@@ -2363,6 +2363,19 @@ fn a_reader_of_two_tables_does_not_deadlock_a_copy_that_cannot_be_deferred() {
     );
 }
 
+thread_local! {
+    static READER_WAITS: std::cell::RefCell<Option<Vec<(super::ReaderWaits, Duration)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn record_reader_wait(budget: super::ReaderWaits, wait: Duration) {
+    READER_WAITS.with_borrow_mut(|trace| {
+        if let Some(waits) = trace {
+            waits.push((budget, wait));
+        }
+    });
+}
+
 /// Once deferral is due, each wait for a reader with the writers held is a
 /// second; one per held table took a checkpoint with many held tables past
 /// the 30 s an HTTP handler has. All of them come out of one budget, and the
@@ -2430,6 +2443,7 @@ fn a_due_checkpoint_waits_for_many_held_tables_within_one_budget() {
         change(round);
     }
     assert!(runtime.db().store().deferral_due(), "deferral must be due");
+    READER_WAITS.set(Some(Vec::new()));
     let started = Instant::now();
     let deferred = runtime
         .checkpoint_deferring_read_collections()
@@ -2438,12 +2452,27 @@ fn a_due_checkpoint_waits_for_many_held_tables_within_one_budget() {
     let took = started.elapsed();
     eprintln!("due checkpoint: {took:?}, deferred {deferred:?}");
     assert_eq!(deferred.len(), TABLES, "{deferred:?}");
-    // A second for each of the six tables without the budget; three in all
-    // with it, on top of the work the earlier checkpoints took.
-    assert!(
-        took < work + Duration::from_millis(3_800),
-        "the due checkpoint took {took:?} with {TABLES} held tables, the earlier ones {work:?}"
-    );
+    // Check the actual deadline shared by the six tables even when the host
+    // suspends this process in the middle of the checkpoint.
+    let waits = READER_WAITS.take().unwrap();
+    assert!(waits.len() >= TABLES, "{waits:?}");
+    let deadline = waits[0].0.until;
+    let total = Duration::from_secs(3);
+    assert!((started + total..=started + took + total).contains(&deadline));
+    let mut remaining = Duration::from_secs(1);
+    for (budget, wait) in waits {
+        assert_eq!(budget.until, deadline);
+        assert_eq!(budget.step, Duration::from_secs(1));
+        assert!(wait <= remaining);
+        remaining = wait;
+    }
+    assert_eq!(remaining, Duration::ZERO);
+    if std::env::var_os("REDDB_TEST_WALL_BUDGETS").is_some() {
+        assert!(
+            took < work + Duration::from_millis(3_800),
+            "the due checkpoint took {took:?} with {TABLES} held tables, the earlier ones {work:?}"
+        );
+    }
     for scan in scans {
         scan.release();
     }

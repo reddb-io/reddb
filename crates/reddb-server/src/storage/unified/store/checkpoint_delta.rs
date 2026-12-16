@@ -261,10 +261,13 @@ impl ReaderWaits {
 
     /// The next wait: a step, or what is left of the total (zero: one try).
     pub(super) fn next(&self) -> std::time::Duration {
-        self.step.min(
+        let wait = self.step.min(
             self.until
                 .saturating_duration_since(std::time::Instant::now()),
-        )
+        );
+        #[cfg(test)]
+        reader_deferral_tests::record_reader_wait(*self, wait);
+        wait
     }
 }
 

@@ -7,6 +7,7 @@ cd "$(dirname "$0")/.."
 cases=(
   storage::manager::tests::a_delta_outwaits_a_scan_of_a_large_base_but_not_of_a_small_one
   storage::cache::sweeper::tests::concurrent_reads_never_block_during_sweep
+  storage::unified::store::checkpoint_delta::reader_deferral_tests::a_due_checkpoint_waits_for_many_held_tables_within_one_budget
   storage::unified::store::checkpoint_delta::reader_deferral_tests::a_scan_that_never_ends_is_deferred_within_bounds_and_the_wal_stops_growing
   request_commit_policy_uses_global_default_and_honors_override
   multiple_waiters_single_delivery_uses_normal_arbitration
