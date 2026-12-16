@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use reddb_server::runtime::lease_loop::{
     prepare_lease_loop_if_required, start_prepared_lease_loop, LeaseBootPlan,
 };
-use reddb_server::storage::backend::LocalBackend;
+use reddb_server::storage::backend::{LocalBackend, RemoteBackend};
 use reddb_server::storage::profile::StorageDeployPreset;
 use reddb_server::{RedDBOptions, RedDBRuntime};
 
@@ -33,7 +33,16 @@ fn rows(runtime: &RedDBRuntime) -> usize {
         .len()
 }
 
-fn wait_archived(runtime: &RedDBRuntime) {
+fn wait_archived(runtime: &RedDBRuntime, remote_key: &str) {
+    // Capture happens off the commit path. Empty queues and equal LSNs
+    // can still describe the state before any of the five inserts.
+    const MARKER: &str = "after_takeover_inserts_42fb9b6e";
+    runtime
+        .execute_query(&format!(
+            "INSERT INTO archive_fence (tag) VALUES ('{MARKER}')"
+        ))
+        .expect("mark the end of the first batch");
+    let prefix = reddb_file::serverless_wal_prefix(remote_key);
     let archive = runtime
         .serverless_wal_archive()
         .expect("generation mode")
@@ -41,7 +50,20 @@ fn wait_archived(runtime: &RedDBRuntime) {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let status = archive.status();
-        if status.lag_bytes == 0 && status.last_archived_lsn >= status.captured_lsn {
+        if status.lag_bytes == 0
+            && status.last_archived_lsn >= status.captured_lsn
+            && LocalBackend
+                .list(&prefix)
+                .expect("list WAL")
+                .iter()
+                .any(|key| {
+                    key.ends_with(".seg")
+                        && std::fs::read(key)
+                            .expect("read archived segment")
+                            .windows(MARKER.len())
+                            .any(|part| part == MARKER.as_bytes())
+                })
+        {
             return;
         }
         assert!(Instant::now() < deadline, "archive never caught up");
@@ -74,11 +96,13 @@ fn successor_refuses_to_claim_over_wal_flushed_after_its_restore() {
     start_prepared_lease_loop(&a, plan).expect("first writer claims");
     a.execute_query("CREATE TABLE takeover_rows (id INT)")
         .expect("create");
+    a.execute_query("CREATE TABLE archive_fence (tag TEXT)")
+        .expect("create archive fence");
     for id in 1..=5 {
         a.execute_query(&format!("INSERT INTO takeover_rows (id) VALUES ({id})"))
             .expect("insert");
     }
-    wait_archived(&a);
+    wait_archived(&a, &remote_key);
 
     // The successor restores while A still holds the lease.
     let (b, plan_b) = boot(&root.path().join("b"), &remote_key);

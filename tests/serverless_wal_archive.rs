@@ -447,6 +447,10 @@ impl Cluster {
     /// Boot a node. `cert_from` copies the vault certificate of an earlier
     /// node, as the cloud pod restores it from its secret backup.
     fn spawn(&self, name: &str, cert_from: Option<&str>) -> Node {
+        self.spawn_with_args(name, cert_from, &[])
+    }
+
+    fn spawn_with_args(&self, name: &str, cert_from: Option<&str>, args: &[&str]) -> Node {
         let dir = self.node_dir(name);
         std::fs::create_dir_all(dir.join("tmp")).unwrap();
         if let Some(source) = cert_from {
@@ -479,6 +483,7 @@ impl Cluster {
             .arg("--bootstrap-cert-out")
             .arg(&cert)
             .arg("--no-log-file")
+            .args(args)
             .env("REDDB_CERTIFICATE_FILE", &cert)
             .env("RED_LEASE_REQUIRED", "true")
             .env("RED_LEASE_TTL_SECS", self.lease_ttl_secs.to_string())
@@ -854,13 +859,15 @@ fn kill9_during_writes_restores_an_exact_committed_prefix() {
         Arc::clone(&log),
     );
     std::thread::sleep(Duration::from_secs(14));
-    // Kill while the writer is mid-statement; the writer thread still holds
-    // a handle, so signal the process directly.
+    // This is a mid-write crash drill. A lease lost or a writer stopped
+    // before the kill would exercise a different failure mode.
+    let writer_active = !writer.is_finished();
     let killed_at = Instant::now();
     a.signal("KILL");
     stop.store(true, Ordering::Release);
-    let _ = writer.join();
-    writer_join_owned(a).kill9();
+    writer.join().expect("writer panicked");
+    let mut a = writer_join_owned(a);
+    a.kill9();
     let acks = log.acks.lock().unwrap().clone();
     let generations = cluster.s3.puts(|key| key.ends_with("MANIFEST.json")).len();
     assert!(generations >= 2, "mid-run generations were published");
@@ -888,8 +895,14 @@ fn kill9_during_writes_restores_an_exact_committed_prefix() {
     );
     assert!(
         lost_window <= RPO + ONE_BATCH_ALLOWANCE,
-        "lost {lost_window:?} of acknowledged writes; bound is {:?}",
-        RPO + ONE_BATCH_ALLOWANCE
+        "lost {lost_window:?} of acknowledged writes; bound is {:?}, writer_active={writer_active}\n{}",
+        RPO + ONE_BATCH_ALLOWANCE,
+        a.stderr()
+    );
+    assert!(
+        writer_active,
+        "writer stopped before SIGKILL: {}",
+        a.stderr()
     );
     // The restored node keeps writing and archiving under its own epoch.
     b.insert_batch(restored, "after-restore")
@@ -1436,9 +1449,7 @@ fn restore_bulk(statements: u64) {
     let boot = Instant::now();
     // Allow the checkpoint handler to upload the full store within the
     // same budget as the bulk HTTP client.
-    let cluster = cluster.with_env("REDDB_HTTP_HANDLER_TIMEOUT_MS", "900000");
-    // The bulk restore replays the entire stream, unlike the small fault fixtures.
-    let mut b = cluster.spawn("b", Some("a"));
+    let mut b = cluster.spawn_with_args("b", Some("a"), &["--http-handler-timeout-ms", "900000"]);
     b.wait_ready(Duration::from_secs(900));
     let restore_wal = boot.elapsed();
     let b_metrics = b.metrics();
@@ -1512,6 +1523,15 @@ fn archive_objects_stay_under_the_database_root() {
     a.create_ledger();
     a.insert_batch(0, "x").unwrap();
     std::thread::sleep(ARCHIVE_WINDOW + Duration::from_secs(2));
+    let support = reddb_file::support_dir_for(&cluster.node_dir("a").join("data.rdb"));
+    let scratch = support.join(reddb_file::host::SCRATCH_DIR_NAME);
+    std::fs::create_dir_all(&scratch).unwrap();
+    std::fs::write(
+        scratch.join("reddb-lease-wal-segment-canary.json"),
+        b"temporary",
+    )
+    .unwrap();
+    a.checkpoint();
     let keys = cluster.s3.keys("");
     let root = format!("{DATABASE_KEY}.serverless/");
     let registry = format!("{DATABASE_KEY}.credentials.v1/");
@@ -1527,8 +1547,15 @@ fn archive_objects_stay_under_the_database_root() {
     assert!(unexpected.is_empty(), "{unexpected:?}");
     let head = cluster.head();
     assert_eq!(head["format_version"], 2, "{head}");
-    assert!(cluster
+    let bytes = cluster
         .s3
         .read(head["generation_manifest_key"].as_str().unwrap())
-        .is_some());
+        .expect("published manifest");
+    let manifest = reddb_file::decode_serverless_generation_manifest_json(&bytes).unwrap();
+    assert!(
+        !manifest.files.iter().any(|file| file
+            .relative_path
+            .contains("reddb-lease-wal-segment-canary")),
+        "a generation must never contain the writer's scratch files"
+    );
 }
