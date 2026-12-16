@@ -1039,8 +1039,6 @@ pub struct LiveClusterCoordinator {
     /// CDC delta capture and monotonic per-range LSN assignment never race on
     /// the same range while different ranges run 100% concurrently.
     range_write_locks: Mutex<HashMap<(String, u64), Arc<Mutex<RangeWriteState>>>>,
-    /// Serialize placement proposals after per-range snapshot transfers.
-    mirror_rebalance: tokio::sync::Mutex<()>,
     /// Monotonic per-range LSN generator for ranges owned by this node.
     range_lsn_counters: Mutex<HashMap<(String, u64), u64>>,
     /// Per-range hot-mirror applier + reorder buffer for inbound `ReplicateRangeBatch`.
@@ -1135,7 +1133,6 @@ impl LiveClusterCoordinator {
             apply_cp_lock: Mutex::new(()),
             active_writes: Arc::new(AtomicU64::new(0)),
             range_write_locks: Mutex::new(HashMap::new()),
-            mirror_rebalance: tokio::sync::Mutex::new(()),
             range_lsn_counters: Mutex::new(HashMap::new()),
             range_mirrors: Default::default(),
             snapshot_installs: Default::default(),
