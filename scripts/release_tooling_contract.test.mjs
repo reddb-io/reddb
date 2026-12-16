@@ -60,7 +60,7 @@ test("Nano ESP32 firmware ships the canonical version from the locked project", 
     const entry = entries.find(block => block.includes(`name = "${name}"`));
     assert.equal(entry?.match(/^version = "(.+)"$/m)?.[1], version, name);
   }
-  const workflow = read(".github/workflows/nano-release.yml");
+  const workflow = read(".github/actions/nano-release/action.yml");
   assert.ok(workflow.includes(`working-directory: ${dir}`));
   assert.match(workflow, /cargo \+esp build --locked --release/);
   assert.match(workflow, /--chip esp32s3 --partition-table partitions\.csv/);
@@ -283,7 +283,7 @@ test("verify-release-assets gates every npm publish on the binary contract (#418
 
 test("npm platform packages publish before cli/sdk and no package runs an install script", () => {
   const workflow = read(".github/workflows/release.yml");
-  const rc = read(".github/workflows/release-candidate.yml");
+  const rc = workflowJob(workflow, "rc-publish-npm");
 
   assert.match(workflow, /publish-npm-platforms:[\s\S]*?needs: \[plan, publish-github, verify-release-assets\]/);
   for (const job of ["publish-npm", "publish-js-driver"]) {
@@ -345,11 +345,11 @@ test("the shared embedded ABI is loaded, packaged and release-blocking", () => {
   assert.match(runbook, /shared embedded ABI archive/);
 });
 
-test("release workflows publish aggregate checksum manifests for installers", () => {
-  const releaseWorkflow = read(".github/workflows/release.yml");
-  const rcWorkflow = read(".github/workflows/release-candidate.yml");
+test("stable and RC releases publish aggregate checksum manifests for installers", () => {
+  const release = read(".github/workflows/release.yml");
 
-  for (const workflow of [releaseWorkflow, rcWorkflow]) {
+  for (const name of ["publish-github", "rc-publish-github"]) {
+    const workflow = workflowJob(release, name);
     assert.match(workflow, /name: Generate checksum manifest/);
     assert.match(workflow, new RegExp(`uses: ${actionRef("anchore/sbom-action/download-syft", "v0.24.3")}`));
     assert.match(workflow, /syft-version: v1\.46\.0/);

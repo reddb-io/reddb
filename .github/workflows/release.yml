@@ -6,18 +6,20 @@ on:
   workflow_dispatch:
     inputs:
       channel:
-        description: Release channel
+        description: Release channel (rc publishes Linux and npm, staging pushes a candidate image)
         required: true
         default: stable
         type: choice
         options:
           - stable
           - next
+          - rc
+          - staging
       version:
         description: Optional version for stable (e.g. 0.1.2)
         required: false
       publish_cargo:
-        description: Publish crates to crates.io from GitHub Actions
+        description: Publish crates to crates.io (stable or next only)
         required: false
         default: true
         type: boolean
@@ -49,11 +51,12 @@ env:
   ENABLE_LINUX_ARMV7: ${{ vars.ENABLE_LINUX_ARMV7 || 'false' }}
   ENABLE_LINUX_X86: ${{ vars.ENABLE_LINUX_X86 || 'false' }}
 concurrency:
-  group: release-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
+  group: release-${{ (inputs.channel == 'rc' || inputs.channel == 'staging') && 'candidate' || github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ (inputs.channel == 'rc' || inputs.channel == 'staging') && !inputs.preview_platforms && !inputs.build_only }}
 
 jobs:
   platforms:
+    if: github.event_name == 'push' || inputs.channel == 'stable' || inputs.channel == 'next' || inputs.preview_platforms || inputs.build_only
     name: Select platforms
     runs-on: ubuntu-24.04
     timeout-minutes: 3
@@ -644,25 +647,47 @@ jobs:
     needs: plan
     if: ${{ !inputs.preview_platforms && needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable' }}
     permissions: {contents: read}
-    uses: ./.github/workflows/driver-release-tests.yml
-    with:
-      version: ${{ needs.plan.outputs.package_version }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      RED_BIN: ${{ github.workspace }}/target/debug/red
+      REDDB_BINARY_PATH: ${{ github.workspace }}/target/debug/red
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: ./.github/actions/driver-release-tests
+        with:
+          version: ${{ needs.plan.outputs.package_version }}
 
   browser:
     needs: plan
     if: ${{ !inputs.preview_platforms && needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable' }}
     permissions: {contents: read}
-    uses: ./.github/workflows/browser-release.yml
-    with:
-      version: ${{ needs.plan.outputs.package_version }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: ./.github/actions/browser-release
+        with:
+          version: ${{ needs.plan.outputs.package_version }}
 
   nano:
     needs: plan
     if: ${{ !inputs.preview_platforms && needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable' }}
     permissions: {contents: read}
-    uses: ./.github/workflows/nano-release.yml
-    with:
-      version: ${{ needs.plan.outputs.package_version }}
+    # Firmware is advisory only for stable release builds.
+    continue-on-error: true
+    outputs:
+      artifact: ${{ steps.firmware.outputs.artifact }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - id: firmware
+        uses: ./.github/actions/nano-release
+        with:
+          version: ${{ needs.plan.outputs.package_version }}
 
   documentation:
     name: Build and test the release site and playground
@@ -1653,15 +1678,29 @@ jobs:
 
   check-server-image:
     needs: publish-docker
-    uses: ./.github/workflows/check-images.yml
-    with:
-      image: ghcr.io/${{ github.repository }}@${{ needs.publish-docker.outputs.digest }}
+    permissions: {contents: read}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/check-images
+        with:
+          image: ghcr.io/${{ github.repository }}@${{ needs.publish-docker.outputs.digest }}
 
   check-client-image:
     needs: publish-client-image
-    uses: ./.github/workflows/check-images.yml
-    with:
-      image: ghcr.io/${{ github.repository }}-client@${{ needs.publish-client-image.outputs.digest }}
+    permissions: {contents: read}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/check-images
+        with:
+          image: ghcr.io/${{ github.repository }}-client@${{ needs.publish-client-image.outputs.digest }}
 
   # ===========================================================================
   # publish-python — Build and upload reddb wheels to PyPI.
@@ -1727,3 +1766,362 @@ jobs:
           args: --skip-existing dist/*
         env:
           MATURIN_PYPI_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
+
+  # Manual candidate channels run independently of the stable/next platform matrix.
+  # RC builds publish to GitHub and npm only. Stable releases handle crates.io.
+  rc-plan:
+    permissions: {contents: read}
+    name: Plan release candidate
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' && inputs.channel == 'rc' && !inputs.preview_platforms && !inputs.build_only && github.actor != 'dependabot[bot]'
+    outputs:
+      should_skip: ${{ steps.plan.outputs.should_skip }}
+      rc_version: ${{ steps.plan.outputs.rc_version }}
+      rc_tag: ${{ steps.plan.outputs.rc_tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Compute release candidate version
+        id: plan
+        env:
+          HEAD_COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          set -euo pipefail
+          COMMIT_MSG="${HEAD_COMMIT_MESSAGE:-}"
+          SHOULD_SKIP=false
+
+          # Skip release-bot commits and explicit [skip rc] marker.
+          if [[ "$COMMIT_MSG" =~ ^chore:\ release ]] \
+            || [[ "$COMMIT_MSG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+            || [[ "$COMMIT_MSG" == *"[skip rc]"* ]]; then
+            SHOULD_SKIP=true
+          fi
+
+          BASE_VERSION=$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)
+          RC_VERSION="${BASE_VERSION}-rc.${GITHUB_RUN_NUMBER}"
+          RC_TAG="v${RC_VERSION}"
+
+          echo "should_skip=${SHOULD_SKIP}" >> "$GITHUB_OUTPUT"
+          echo "rc_version=${RC_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "rc_tag=${RC_TAG}" >> "$GITHUB_OUTPUT"
+
+  rc-build-linux:
+    permissions: {contents: read}
+    name: Build Linux x86_64
+    needs: [rc-plan]
+    if: needs.rc-plan.outputs.should_skip != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+      - uses: ./.github/actions/install-protoc
+        with:
+          version: '28.3'
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '22'
+
+      - name: Sync RC version across all manifests
+        run: |
+          RC_VERSION="${{ needs.rc-plan.outputs.rc_version }}"
+          node -e "const fs=require('fs');const p=JSON.parse(fs.readFileSync('package.json','utf8'));p.version='${RC_VERSION}';fs.writeFileSync('package.json',JSON.stringify(p,null,2)+'\n')"
+          node scripts/sync-version.js
+          bash scripts/check-versions.sh
+
+      - name: Patch workspace dep version requirements for RC
+        # Cargo does not match pre-release versions against range requirements like "^1.0".
+        # Pin every internal workspace dep to the exact RC version so generate-lockfile resolves.
+        run: |
+          RC_VERSION="${{ needs.rc-plan.outputs.rc_version }}"
+          sed -i -E "s/(package = \"reddb-io-[^\"]+\", version = \")[^\"]+(\")/\1=${RC_VERSION}\2/" Cargo.toml
+
+      - name: Regenerate lockfile after version sync
+        run: cargo generate-lockfile
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: rc-linux-x86_64
+          cache-on-failure: "true"
+
+      - name: Build (release-fast)
+        env:
+          SCCACHE_GHA_ENABLED: "true"
+          RUSTC_WRAPPER: sccache
+        run: |
+          cargo build --profile release-fast --bin red
+          cargo build --profile release-fast --bin red_client -p reddb-io-client --no-default-features
+
+      - name: Strip
+        run: |
+          strip target/release-fast/red
+          strip target/release-fast/red_client
+
+      - name: Package
+        run: |
+          cp target/release-fast/red red-linux-x86_64
+          cp target/release-fast/red_client red_client-linux-x86_64
+          shasum -a 256 red-linux-x86_64 > red-linux-x86_64.sha256
+          shasum -a 256 red_client-linux-x86_64 > red_client-linux-x86_64.sha256
+
+      - name: Smoke test
+        run: |
+          ./red-linux-x86_64 version
+          set +e; ./red_client-linux-x86_64; rc=$?; set -e
+          [[ "$rc" == "1" ]] || { echo "red_client smoke: expected exit 1, got $rc"; exit 1; }
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: linux-x86_64
+          path: |
+            red-linux-x86_64
+            red-linux-x86_64.sha256
+            red_client-linux-x86_64
+            red_client-linux-x86_64.sha256
+
+      - name: Show sccache stats
+        if: always()
+        run: sccache --show-stats || true
+
+  rc-publish-github:
+    name: GitHub Pre-release
+    needs: [rc-plan, rc-build-linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Install Syft
+        id: syft
+        uses: anchore/sbom-action/download-syft@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        with:
+          syft-version: v1.46.0
+
+      - name: Generate source SBOMs
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.rc-plan.outputs.rc_tag }}
+          SYFT: ${{ steps.syft.outputs.cmd }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-sbom
+          VERSION="${RELEASE_TAG#v}"
+          syft_args=(
+            scan dir:.
+            --exclude './.git/**'
+            --exclude './release/**'
+            --exclude './release-sbom/**'
+            --source-name RedDB
+            --source-version "${VERSION}"
+          )
+          "${SYFT}" "${syft_args[@]}" -o spdx-json > "release-sbom/red-${RELEASE_TAG}.spdx.json"
+          "${SYFT}" "${syft_args[@]}" -o cyclonedx-json > "release-sbom/red-${RELEASE_TAG}.cyclonedx.json"
+          test -s "release-sbom/red-${RELEASE_TAG}.spdx.json"
+          test -s "release-sbom/red-${RELEASE_TAG}.cyclonedx.json"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: release
+          merge-multiple: true
+
+      - name: Add SBOMs to release assets
+        run: cp release-sbom/* release/
+
+      - name: Generate checksum manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          (
+            cd release
+            find . -maxdepth 1 -type f \( -name 'red-*' -o -name 'red_client-*' \) ! -name '*.sha256' -print0 \
+              | sort -z \
+              | xargs -0 sha256sum \
+              | sed 's#  \./#  #'
+          ) > release/checksums.txt
+          test -s release/checksums.txt
+          cp release/checksums.txt release/SHA256SUMS
+          echo "---- checksums.txt ----"
+          cat release/checksums.txt
+
+      - name: Attest release candidate artifacts
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-checksums: release/SHA256SUMS
+
+      - name: Create pre-release
+        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3
+        with:
+          tag_name: ${{ needs.rc-plan.outputs.rc_tag }}
+          name: RedDB ${{ needs.rc-plan.outputs.rc_tag }}
+          prerelease: true
+          body: |
+            Release candidate built from `${{ github.sha }}` with `--profile release-fast`.
+
+            **Not for production use.** Linux x86_64 binary only.
+
+            ```bash
+            # Server + embedded engine
+            curl -fsSLO https://github.com/${{ github.repository }}/releases/download/${{ needs.rc-plan.outputs.rc_tag }}/red-linux-x86_64
+            chmod +x red-linux-x86_64
+
+            # Thin remote-only client
+            curl -fsSLO https://github.com/${{ github.repository }}/releases/download/${{ needs.rc-plan.outputs.rc_tag }}/red_client-linux-x86_64
+            chmod +x red_client-linux-x86_64
+
+            # Verify downloaded binaries against the aggregate checksum manifest.
+            curl -fsSL https://github.com/${{ github.repository }}/releases/download/${{ needs.rc-plan.outputs.rc_tag }}/SHA256SUMS -o SHA256SUMS
+            grep -E '  (red|red_client)-linux-x86_64$' SHA256SUMS | sha256sum -c -
+            ```
+          files: release/*
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+  rc-publish-npm:
+    permissions: {contents: read}
+    name: Publish npm packages @rc
+    needs: [rc-plan, rc-publish-github]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '22'
+          registry-url: 'https://registry.npmjs.org'
+      - name: Enable pnpm
+        run: corepack enable
+
+      - name: Sync RC version across all manifests
+        run: |
+          RC_VERSION="${{ needs.rc-plan.outputs.rc_version }}"
+          node -e "const fs=require('fs');const p=JSON.parse(fs.readFileSync('package.json','utf8'));p.version='${RC_VERSION}';fs.writeFileSync('package.json',JSON.stringify(p,null,2)+'\n')"
+          node scripts/sync-version.js
+          bash scripts/check-versions.sh
+
+      - name: Build platform packages from RC release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/assets"
+          gh release download "${{ needs.rc-plan.outputs.rc_tag }}" --repo "$GITHUB_REPOSITORY" \
+            --dir "$RUNNER_TEMP/assets" --pattern 'red-*' --pattern SHA256SUMS
+          # RCs only build linux-x86_64, hence --allow-missing.
+          node scripts/npm-platform-packages.mjs build --allow-missing \
+            --version "${{ needs.rc-plan.outputs.rc_version }}" --assets "$RUNNER_TEMP/assets" \
+            --out "$RUNNER_TEMP/platform-packages" | tee "$RUNNER_TEMP/platform-dirs.txt"
+          node scripts/npm-platform-packages.mjs inject \
+            --version "${{ needs.rc-plan.outputs.rc_version }}" package.json drivers/js/package.json
+
+      - name: Publish all public packages
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [[ -z "${NODE_AUTH_TOKEN:-}" ]]; then
+            echo "::warning::NPM_TOKEN not set — skipping npm @rc publish."
+            exit 0
+          fi
+          # Platform packages first: cli/sdk list them as optionalDependencies.
+          while read -r dir; do
+            echo "==> publishing ${dir}"
+            pnpm publish "${dir}" --tag rc --access public --no-git-checks
+          done < "$RUNNER_TEMP/platform-dirs.txt"
+          for PKG_DIR in . drivers/js drivers/js-client drivers/bun; do
+            echo "==> publishing ${PKG_DIR}"
+            pnpm publish --filter "./${PKG_DIR}" --tag rc --access public --no-git-checks
+          done
+
+  staging-image:
+    name: Build STG candidate image
+    if: github.event_name == 'workflow_dispatch' && inputs.channel == 'staging' && !inputs.preview_platforms && !inputs.build_only
+    outputs:
+      digest: ${{ steps.image.outputs.digest }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    env:
+      CARGO_BUILD_JOBS: 2
+      IMAGE: ghcr.io/${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+      - uses: ./.github/actions/install-protoc
+        with:
+          version: '28.3'
+      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: stg-candidate-linux-x86_64
+          cache-on-failure: 'true'
+      - name: Build and identify candidate binary
+        run: |
+          set -euo pipefail
+          cargo build --locked --profile release-fast --bin red
+          strip target/release-fast/red
+          mkdir -p docker-bin/amd64 staging-candidate
+          cp target/release-fast/red docker-bin/amd64/red
+          target/release-fast/red --version
+          sha256sum docker-bin/amd64/red > staging-candidate/binary.sha256
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        id: image
+        with:
+          context: .
+          file: docker/Dockerfile.release
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.IMAGE }}:stg-${{ github.sha }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            io.reddb.qualification.environment=stg
+          provenance: mode=max
+          sbom: true
+      - uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+      - name: Sign and record immutable artifact
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          set -euo pipefail
+          cosign sign --yes "${IMAGE}@${DIGEST}"
+          docker run --rm "${IMAGE}@${DIGEST}" --version
+          python3 - <<'PYRECEIPT'
+          import json, os, pathlib
+          checksum = pathlib.Path('staging-candidate/binary.sha256').read_text().split()[0]
+          receipt = {'sourceCommit': os.environ['GITHUB_SHA'],
+                     'image': os.environ['IMAGE'] + '@' + os.environ['DIGEST'],
+                     'binarySha256': checksum, 'environment': 'stg',
+                     'workflowRun': os.environ['GITHUB_RUN_ID'],
+                     'releaseQualified': False}
+          pathlib.Path('staging-candidate/receipt.json').write_text(json.dumps(receipt, indent=2) + '\n')
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as output:
+              output.write('STG candidate: `' + receipt['image'] + '`\n')
+          PYRECEIPT
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: staging-candidate-${{ github.sha }}
+          path: staging-candidate/
+
+  check-staging-image:
+    needs: staging-image
+    permissions: {contents: read}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/check-images
+        with:
+          image: ghcr.io/${{ github.repository }}@${{ needs.staging-image.outputs.digest }}

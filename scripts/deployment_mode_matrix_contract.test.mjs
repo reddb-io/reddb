@@ -51,7 +51,7 @@ test("CI and release both enforce the four-mode contract", () => {
   assert.match(ci, /cargo test --locked -p reddb-io-ffi/);
   const native = read(".github/actions/test-native-drivers/action.yml");
   assert.match(ci, /uses: \.\/\.github\/actions\/test-native-drivers/);
-  assert.match(release, /uses: \.\/\.github\/workflows\/driver-release-tests\.yml/);
+  assert.match(release, /uses: \.\/\.github\/actions\/driver-release-tests/);
   assert.match(native, /Go embedded single-file journey[\s\S]*TestEmbeddedNativeABI/);
   assert.match(native, /\.NET embedded single-file journey[\s\S]*EmbeddedTests/);
   assert.match(native, /Java embedded single-file journey[\s\S]*dev\.reddb\.EmbeddedTest/);
@@ -66,7 +66,7 @@ test("CI and release both enforce the four-mode contract", () => {
 
 test("only the release workflow can tolerate the Java embedded smoke failing", () => {
   const ci = read(".github/workflows/ci.yml");
-  const drivers = read(".github/workflows/driver-release-tests.yml");
+  const drivers = read(".github/actions/driver-release-tests/action.yml");
   const native = read(".github/actions/test-native-drivers/action.yml");
   assert.doesNotMatch(ci, /java-optional:/);
   assert.match(drivers, /uses: \.\/\.github\/actions\/test-native-drivers\s+with:\s+java-optional: 'true'/);

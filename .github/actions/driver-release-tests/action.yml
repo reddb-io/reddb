@@ -1,0 +1,85 @@
+name: Driver release tests
+description: Build and test the native and remote drivers
+inputs:
+  version:
+    description: Release version. Leave empty to use the checked-out manifests.
+    required: false
+    default: ''
+runs:
+  using: composite
+  steps:
+    - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+    - uses: ./.github/actions/install-protoc
+      with:
+        version: '28.3'
+    - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      with:
+        node-version: '22'
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+      with:
+        python-version: '3.12'
+    - name: Match the release plan before building drivers
+      if: inputs.version != ''
+      env:
+        VERSION: ${{ inputs.version }}
+      shell: bash
+      run: |
+        node -e "const fs=require('node:fs');const p=require('./package.json');p.version=process.env.VERSION;fs.writeFileSync('package.json', JSON.stringify(p, null, 2) + '\n')"
+        node scripts/sync-version.js
+        bash scripts/check-versions.sh
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      with:
+        workspaces: |
+          . -> target
+          drivers/python -> target
+    - name: Build test engine and native driver ABI
+      shell: bash
+      run: |
+        cargo build --locked --bin red
+        cargo test --locked -p reddb-io-ffi
+        cargo build --locked -p reddb-io-ffi
+    - uses: ./.github/actions/test-native-drivers
+      with:
+        java-optional: 'true'
+        ffi-library: ${{ github.workspace }}/target/debug/libreddb_ffi.so
+    - name: Verify PGWire and RedWire parameter and session parity
+      shell: bash
+      run: |
+        node --test tests/pgwire_clients/params.test.mjs
+        cargo test --locked -p reddb-io-server --lib -- pgwire_parity redwire_parity
+    - name: Rust and JavaScript remote driver tests
+      shell: bash
+      run: |
+        cargo test --locked -p reddb-io-client --features redwire --test conformance redwire
+        npm test --prefix drivers/js-client
+    - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+      with:
+        bun-version: '1.4.1'
+    - name: Install Bun workspace dependencies
+      shell: bash
+      run: |
+        corepack enable
+        pnpm install --frozen-lockfile --ignore-scripts --filter @reddb-io/client-bun...
+        test drivers/bun/node_modules/@reddb-io/client -ef drivers/js-client
+    - name: Bun driver tests
+      working-directory: drivers/bun
+      shell: bash
+      run: bun run test
+    - name: Build and test the Python wheel
+      working-directory: drivers/python
+      shell: bash
+      run: |
+        python -m venv "$RUNNER_TEMP/driver-venv"
+        source "$RUNNER_TEMP/driver-venv/bin/activate"
+        python -m pip install 'maturin>=1,<2' pytest
+        cargo check --locked --no-default-features
+        maturin build --locked --compatibility linux --out "$RUNNER_TEMP/python-wheel"
+        python -m pip install "$RUNNER_TEMP"/python-wheel/*.whl
+        python -m pytest -q tests/test_smoke.py
+    - name: Python asyncio driver tests
+      working-directory: drivers/python-asyncio
+      shell: bash
+      run: |
+        source "$RUNNER_TEMP/driver-venv/bin/activate"
+        python -m pip install '.[test]'
+        python -m pytest -q
