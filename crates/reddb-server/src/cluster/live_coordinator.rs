@@ -1975,7 +1975,7 @@ impl LiveClusterCoordinator {
         &self,
         payload: &[u8],
     ) -> Result<Option<tokio::sync::MutexGuard<'_, ()>>, String> {
-        use ClusterCatalogEvent::{EstablishCollection, SetTieringPolicy};
+        use ClusterCatalogEvent::{EstablishCollection, SetTieringPolicy, UpdateRange};
         let proposal = match serde_json::from_slice::<ClusterCatalogEvent>(payload) {
             Ok(ClusterCatalogEvent::RegisterPeers { .. }) if self.supervisor.inventory_id().is_some() => {
                 return Err("managed clusters require individual admission".into());
@@ -1984,11 +1984,25 @@ impl LiveClusterCoordinator {
                 self.check_inventory_peer(&peer)?;
                 return Ok(None);
             }
-            Ok(event @ (SetTieringPolicy { .. } | EstablishCollection { .. })) => event,
+            Ok(
+                event @ (SetTieringPolicy { .. } | EstablishCollection { .. } | UpdateRange { .. }),
+            ) => event,
             _ => return Ok(None),
         };
         let guard = self.placement_proposal.lock().await;
         self.sync_from_supervisor_log();
+        // A rebalance can arrive from a former leader while this leader
+        // is replacing the target's rows. Keep the guard through commit.
+        if let UpdateRange { range } = proposal {
+            if self.active_backfills.lock().contains(&(
+                range.owner_id,
+                range.collection,
+                range.range_id,
+            )) {
+                return Err("cannot transfer ownership to an active backfill target".into());
+            }
+            return Ok(Some(guard));
+        }
         let members = self.peers.read().values().filter(|p| !p.is_witness).count();
         match proposal {
             SetTieringPolicy { policy } => {
@@ -2912,12 +2926,13 @@ impl LiveClusterCoordinator {
     /// a full fenced range snapshot of `(collection, range_id)` to `target_node_id`.
     async fn backfill_range_from_source(
         self: &Arc<Self>,
-        collection: &str,
-        range_id: u64,
-        source_node_id: &str,
+        expected: &RangeOwnership,
         target_node_id: &str,
         fill_version: Option<u64>,
     ) -> RedDBResult<(u64, u64)> {
+        let collection = expected.collection().as_str();
+        let range_id = expected.range_id().value();
+        let source_node_id = node_id_from_identity(expected.owner());
         let target_peer = self.peer_info(target_node_id).ok_or_else(|| {
             RedDBError::InvalidOperation(format!("unknown backfill target `{target_node_id}`"))
         })?;
@@ -2930,6 +2945,20 @@ impl LiveClusterCoordinator {
                 self.active.lock().remove(&self.key);
             }
         }
+        // If a transfer won the race, never reset the new owner's rows.
+        // Serialize only the reservation, never the copy or a nested proposal.
+        let placement = self.placement_proposal.lock().await;
+        self.sync_from_supervisor_log();
+        if self
+            .catalog
+            .read()
+            .range(expected.collection(), expected.range_id())
+            != Some(expected)
+        {
+            return Err(RedDBError::InvalidOperation(format!(
+                "placement changed before backfill of {collection}/{range_id}"
+            )));
+        }
         let key = (target_node_id.to_owned(), collection.to_owned(), range_id);
         if !self.active_backfills.lock().insert(key.clone()) {
             return Err(RedDBError::InvalidOperation(format!(
@@ -2940,6 +2969,7 @@ impl LiveClusterCoordinator {
             active: &self.active_backfills,
             key,
         };
+        drop(placement);
         let req = ClusterBackfillRangeRequest {
             collection: collection.to_string(),
             range_id,
@@ -2965,7 +2995,7 @@ impl LiveClusterCoordinator {
                 )
                 .await;
         }
-        let source_peer = self.peer_info(source_node_id).ok_or_else(|| {
+        let source_peer = self.peer_info(&source_node_id).ok_or_else(|| {
             RedDBError::InvalidOperation(format!("unknown backfill source `{source_node_id}`"))
         })?;
         let reply = self
@@ -3275,7 +3305,7 @@ impl LiveClusterCoordinator {
                         < range.placement().replication_factor())
                     .then(|| range.version().value());
                 let result = self
-                    .backfill_range_from_source(collection, *rid, &owner, replica, fill_version)
+                    .backfill_range_from_source(&range, replica, fill_version)
                     .await;
                 self.lag_first_seen.lock().remove(&key);
                 if let Err(error) = result {
@@ -5091,7 +5121,7 @@ impl LiveClusterCoordinator {
             });
         if !proven {
             let _ = self
-                .backfill_range_from_source(collection, range_id, &old_owner_id, new_owner_id, None)
+                .backfill_range_from_source(&range, new_owner_id, None)
                 .await?;
         }
 
@@ -12823,6 +12853,64 @@ mod tests {
             let row = reopened.get("kv", EntityId::new(id)).unwrap();
             assert_eq!(row.data.as_row().unwrap().columns[1], payload);
         }
+    }
+
+    #[tokio::test]
+    async fn ownership_proposal_cannot_publish_an_active_backfill_target() {
+        let (peer, lower, upper) = two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
+        let transfer = |range: &RangeOwnership| {
+            let next = range.transfer_to(
+                node_identity_for_id("node-3"),
+                [peer.local_identity.clone()],
+            );
+            serde_json::to_vec(&ClusterCatalogEvent::UpdateRange {
+                range: WireRangeOwnership::from_range(&next),
+            })
+            .unwrap()
+        };
+        let key = ("node-3".to_string(), "kv".to_string(), 0);
+        peer.active_backfills.lock().insert(key.clone());
+        let payload = transfer(&lower);
+        assert!(peer.guard_placement_proposal(&payload).await.is_err());
+        assert!(peer
+            .guard_placement_proposal(&transfer(&upper))
+            .await
+            .is_ok());
+        peer.active_backfills.lock().remove(&key);
+        assert!(peer
+            .guard_placement_proposal(&payload)
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn queued_backfill_rechecks_placement_after_an_ownership_commit() {
+        let (peer, lower, _) = two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
+        let next = lower.transfer_to(
+            node_identity_for_id("node-3"),
+            [peer.local_identity.clone()],
+        );
+        let event = ClusterCatalogEvent::UpdateRange {
+            range: WireRangeOwnership::from_range(&next),
+        };
+        let guard = peer
+            .guard_placement_proposal(&serde_json::to_vec(&event).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let copy = peer.backfill_range_from_source(&lower, "node-3", None);
+        tokio::pin!(copy);
+        tokio::select! {
+            biased;
+            result = &mut copy => panic!("backfill bypassed placement guard: {result:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
+        peer.apply_catalog_event(event);
+        drop(guard);
+        let err = copy.await.unwrap_err();
+        assert!(err.to_string().contains("placement changed"), "{err}");
+        assert!(peer.active_backfills.lock().is_empty());
     }
 
     #[test]
