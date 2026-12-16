@@ -1136,7 +1136,11 @@ fn metadata_publication_memory_does_not_copy_large_unrelated_payloads() {
             .with_storage_profile(crate::StorageDeployPreset::Serverless.selection())
             .expect("paged profile")
             .with_memory_budget(32 * 1024 * 1024);
-        let runtime = RedDBRuntime::with_options(options).expect("runtime");
+        // The counter is thread-local. Keep both stores on the same explicit
+        // checkpoint schedule so background maintenance cannot take part of
+        // either publication off the measured thread.
+        let mut runtime = RedDBRuntime::with_options(options).expect("runtime");
+        runtime.stop_background_tasks_for_test();
         runtime
             .execute_query("CREATE TABLE source (id INTEGER, payload BLOB)")
             .expect("source");
