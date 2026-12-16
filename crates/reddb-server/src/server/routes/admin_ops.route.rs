@@ -593,10 +593,15 @@ pub(crate) fn register(registry: &mut RouteRegistry) {
                 "/v1/topology",
                 client_topology,
             ),
-            RouteEntry::new(
+            RouteEntry::with_aliases(
                 "client.cluster.topology",
                 RouteMethod::Get,
                 "/cluster/topology",
+                &[RouteAlias::canonical(
+                    RouteMethod::Get,
+                    "/v1/cluster/topology",
+                    "canonical v1 cluster path",
+                )],
                 client_cluster_topology,
             ),
         ],
