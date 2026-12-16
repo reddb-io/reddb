@@ -83,8 +83,8 @@ test("core CI is manual while quick checks stay automatic", () => {
 test("platform selection precedes the explicit manual gate", () => {
   const ci = read(CI);
   const jobs = jobBlocks(ci);
-  assert.deepEqual([...jobs.keys()].slice(0, 2), ["platforms", "gate"]);
   const platforms = jobs.get("platforms");
+  assert.ok(platforms.includes("!inputs.server_libc && (inputs.component == 'none' || inputs.preview_platforms)"));
   assert.match(platforms, /^    timeout-minutes: 3$/m);
   assert.match(platforms, /^    permissions: \{\}$/m);
   assert.doesNotMatch(platforms, /actions\/checkout/);
@@ -96,8 +96,16 @@ test("platform selection precedes the explicit manual gate", () => {
   assert.doesNotMatch(gate, /actions\/checkout|merge_group|pull_request/);
 });
 
-test("CI jobs require the manual gate or an explicit Nano build", () => {
+test("CI jobs require the manual gate or an explicit standalone selection", () => {
   const jobs = jobBlocks(read(CI));
+  assert.match(jobs.get("server-libc"), /^    if: inputs\.server_libc$/m);
+  jobs.delete("server-libc");
+  for (const component of ["browser", "drivers", "images"]) {
+    const id = "standalone-" + component;
+    const condition = "if: inputs.component == '" + component + "' && !inputs.server_libc && !inputs.preview_platforms";
+    assert.ok(jobs.get(id).includes(condition), id);
+    jobs.delete(id);
+  }
   jobs.delete("gate");
   jobs.delete("platforms");
   // Nano can run independently of the full suite via the nano_only input.

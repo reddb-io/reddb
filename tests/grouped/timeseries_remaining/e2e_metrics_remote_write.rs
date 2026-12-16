@@ -213,8 +213,10 @@ fn prometheus_remote_write_retries_original_replica_commit() {
 
     let primary = open_primary();
     let replica_path = support::temp_db_file("metrics-ack-replica");
-    let replica = RedDBRuntime::with_options(RedDBOptions::persistent(&*replica_path))
-        .expect("replica store");
+    let replica = RedDBRuntime::with_options(
+        RedDBOptions::persistent(&*replica_path).with_bounded_disk_residency(false),
+    )
+    .expect("replica store");
     replica
         .db()
         .save_collection_contract(

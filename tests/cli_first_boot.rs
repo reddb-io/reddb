@@ -364,15 +364,17 @@ fn first_boot_cloud_intent_creates_vault_then_idempotent_reboot() {
         !stderr.contains("vault requires a paged database"),
         "first boot must NOT abort at the vault gate.\nstderr:\n{stderr}"
     );
-    // Verify durable creation while the writer is alive. Killing the child
-    // first cannot flush pages that have not yet been published.
+    // Windows byte-range locks prevent even a header read while the
+    // writer owns the file. Reap it after readiness, before verification.
+    #[cfg(windows)]
+    drop(server);
     // The paged vault was created in place (operational-directory layout).
     assert!(
         wait_for_paged_vault(&db_path),
         "expected paged vault created in place ({} lacks the page-0/superblock magic).\nstderr:\n{stderr}",
         db_path.display()
     );
-    // Stop and reap so Windows releases the DB file before the cold restart.
+    #[cfg(not(windows))]
     drop(server);
 
     // ---- Idempotent re-boot against the now-existing paged vault. ----
@@ -1125,7 +1127,9 @@ impl CloudBoot {
         );
         args.extend(["--bootstrap-cert-out", cert_s, "--no-log-file"]);
         args.extend_from_slice(extra);
-        let mut all_envs = vec![("REDDB_CERTIFICATE_FILE", cert_s)];
+        // The assertions below distinguish provisioning from reopen by
+        // the info-level preset event, independent of the parent's log level.
+        let mut all_envs = vec![("REDDB_CERTIFICATE_FILE", cert_s), ("RUST_LOG", "info")];
         all_envs.extend_from_slice(envs);
         spawn_server_with_envs(&args, &self.root.join(stderr_name), &all_envs)
     }

@@ -3,7 +3,10 @@ use reddb_types::Value;
 use std::{env, fs, path::Path, time::Instant};
 fn open(p: &Path) -> RedDBRuntime {
     if env::var_os("BENCH_EMBEDDED").is_some() {
-        return RedDBRuntime::with_options(RedDBOptions::persistent(p)).expect("embedded open");
+        return RedDBRuntime::with_options(
+            RedDBOptions::persistent(p).with_bounded_disk_residency(false),
+        )
+        .expect("embedded open");
     }
     RedDBRuntime::with_options(
         RedDBOptions::persistent(p)
@@ -187,7 +190,12 @@ fn compact_native_storage_benchmark() {
 fn embedded_checkpoint_restores_shared_names_and_large_integers() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("embedded.rdb");
-    let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+    let open = || {
+        RedDBRuntime::with_options(
+            RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
+        )
+        .unwrap()
+    };
     let db = open();
     db.execute_query("CREATE TABLE links (r ROWREF,v VECTORREF,d DOCREF,a ARRAY)")
         .unwrap();

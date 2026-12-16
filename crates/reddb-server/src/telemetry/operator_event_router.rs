@@ -35,7 +35,7 @@ const KNOWN_HANDLERS: &[&str] = &[
 fn closest_match(input: &str, candidates: &[&str]) -> Option<String> {
     candidates
         .iter()
-        .map(|c| (*c, strsim::levenshtein(input, c)))
+        .map(|c| (*c, reddb_types::text::levenshtein(input, c)))
         .min_by_key(|(_, d)| *d)
         .filter(|(_, d)| *d <= 4)
         .map(|(c, _)| c.to_string())

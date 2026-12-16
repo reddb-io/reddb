@@ -230,12 +230,15 @@ fn handle_stream(
 }
 
 #[derive(Debug)]
-struct HttpRequest {
+pub(crate) struct HttpRequest {
     path: String,
-    body: Vec<u8>,
+    pub(crate) body: Vec<u8>,
 }
 
-fn read_request(stream: &mut TcpStream) -> Option<HttpRequest> {
+pub(crate) fn read_request(stream: &mut TcpStream) -> Option<HttpRequest> {
+    // Accepted sockets can inherit the nonblocking listener's mode on Windows.
+    // Wait for both the headers and the body, even if they arrive separately.
+    stream.set_nonblocking(false).ok()?;
     stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -264,15 +267,14 @@ fn read_request(stream: &mut TcpStream) -> Option<HttpRequest> {
     while buffer.len().saturating_sub(body_start) < content_len {
         let read = stream.read(&mut chunk).ok()?;
         if read == 0 {
-            break;
+            return None;
         }
         buffer.extend_from_slice(&chunk[..read]);
     }
 
-    let available = buffer.len().saturating_sub(body_start).min(content_len);
     Some(HttpRequest {
         path,
-        body: buffer[body_start..body_start + available].to_vec(),
+        body: buffer[body_start..body_start + content_len].to_vec(),
     })
 }
 

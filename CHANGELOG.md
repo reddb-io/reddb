@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.61.1
+
+### Patch Changes
+
+- [#3429](https://github.com/reddb-io/reddb/pull/3429) [`d0965ee`](https://github.com/reddb-io/reddb/commit/d0965eed8fcefd2ef205adbde7e7cfaf0a268d75) Thanks [@filipeforattini](https://github.com/filipeforattini)! - `GET /cluster/topology` is now also served at the canonical `/v1/cluster/topology` path. The existing path keeps working. Storage formats and wire protocols are unchanged.
+
+- [#3432](https://github.com/reddb-io/reddb/pull/3432) [`0ec04be`](https://github.com/reddb-io/reddb/commit/0ec04be03f47da7a38ab74d30a1450da20e839d3) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Cluster hot mirrors now record the applied position of each range in the same WAL group as the batch that reached it, in the new system collection `red.cluster.range_cursor`. Nothing reads the position to make a decision yet. Wire protocols are unchanged.
+
+- [#3430](https://github.com/reddb-io/reddb/pull/3430) [`5431996`](https://github.com/reddb-io/reddb/commit/5431996f084760cb8e836f14be1914d34ef4f2b5) Thanks [@filipeforattini](https://github.com/filipeforattini)! - A restarted cluster hot mirror can resume from the owner's logical WAL again. The content check compared a row without metadata against the same row with an empty metadata map and always failed, so every resume fell back to a full range snapshot. Storage formats and wire protocols are unchanged.
+
 ## 1.61.0
 
 ### Minor Changes

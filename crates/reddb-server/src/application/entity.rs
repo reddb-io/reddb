@@ -375,13 +375,10 @@ pub(crate) fn json_to_storage_value(value: &JsonValue) -> RedDBResult<Value> {
         JsonValue::Null => Ok(Value::Null),
         JsonValue::Bool(value) => Ok(Value::Boolean(*value)),
         JsonValue::Integer(value) => Ok(Value::Integer(*value)),
-        JsonValue::Number(value) => {
-            if value.fract().abs() < f64::EPSILON {
-                Ok(Value::Integer(*value as i64))
-            } else {
-                Ok(Value::Float(*value))
-            }
-        }
+        JsonValue::Number(n) => Ok(match value.as_i64() {
+            Some(i) if n.fract() == 0.0 => Value::Integer(i),
+            _ => Value::Float(*n),
+        }),
         JsonValue::Decimal(value) => Ok(Value::DecimalText(value.clone())),
         JsonValue::String(value) => Ok(Value::text(value.clone())),
         JsonValue::Array(_) | JsonValue::Object(_) => json_to_vec(value)
@@ -395,13 +392,10 @@ pub(crate) fn json_to_metadata_value(value: &JsonValue) -> RedDBResult<MetadataV
         JsonValue::Null => Ok(MetadataValue::Null),
         JsonValue::Bool(value) => Ok(MetadataValue::Bool(*value)),
         JsonValue::Integer(value) => Ok(MetadataValue::Int(*value)),
-        JsonValue::Number(value) => {
-            if value.fract().abs() < f64::EPSILON {
-                Ok(MetadataValue::Int(*value as i64))
-            } else {
-                Ok(MetadataValue::Float(*value))
-            }
-        }
+        JsonValue::Number(n) => Ok(match value.as_i64() {
+            Some(i) if n.fract() == 0.0 => MetadataValue::Int(i),
+            _ => MetadataValue::Float(*n),
+        }),
         JsonValue::Decimal(value) => Ok(MetadataValue::String(value.clone())),
         JsonValue::String(value) => Ok(MetadataValue::String(value.clone())),
         JsonValue::Array(values) => {
@@ -533,7 +527,7 @@ pub(crate) fn apply_patch_operations_to_vector_fields(
                 );
                 object.insert(
                     "dimension".to_string(),
-                    JsonValue::Number(sparse.dimension as f64),
+                    crate::json::to_value(&sparse.dimension),
                 );
                 JsonValue::Object(object)
             }),
@@ -627,7 +621,7 @@ fn metadata_value_to_json(value: &MetadataValue) -> JsonValue {
     match value {
         MetadataValue::Null => JsonValue::Null,
         MetadataValue::Bool(value) => JsonValue::Bool(*value),
-        MetadataValue::Int(value) => JsonValue::Number(*value as f64),
+        MetadataValue::Int(value) => crate::json::to_value(value),
         MetadataValue::Float(value) => JsonValue::Number(*value),
         MetadataValue::String(value) => JsonValue::String(value.clone()),
         MetadataValue::Bytes(value) => {
@@ -656,7 +650,7 @@ fn metadata_value_to_json(value: &MetadataValue) -> JsonValue {
                 .map(|(key, value)| (key.clone(), metadata_value_to_json(value)))
                 .collect(),
         ),
-        MetadataValue::Timestamp(value) => JsonValue::Number(*value as f64),
+        MetadataValue::Timestamp(value) => crate::json::to_value(value),
         MetadataValue::Geo { lat, lon } => {
             let mut object = Map::new();
             object.insert(
@@ -697,7 +691,7 @@ fn metadata_value_to_json(value: &MetadataValue) -> JsonValue {
                 "collection".to_string(),
                 JsonValue::String(collection.to_string()),
             );
-            object.insert("id".to_string(), JsonValue::Number(id as f64));
+            object.insert("id".to_string(), crate::json::to_value(&id));
             JsonValue::Object(object)
         }
         MetadataValue::References(values) => {
@@ -725,13 +719,10 @@ fn metadata_value_from_json(value: &JsonValue) -> RedDBResult<MetadataValue> {
         JsonValue::Null => Ok(MetadataValue::Null),
         JsonValue::Bool(value) => Ok(MetadataValue::Bool(*value)),
         JsonValue::Integer(value) => Ok(MetadataValue::Int(*value)),
-        JsonValue::Number(value) => {
-            if value.fract().abs() < f64::EPSILON {
-                Ok(MetadataValue::Int(*value as i64))
-            } else {
-                Ok(MetadataValue::Float(*value))
-            }
-        }
+        JsonValue::Number(n) => Ok(match value.as_i64() {
+            Some(i) if n.fract() == 0.0 => MetadataValue::Int(i),
+            _ => MetadataValue::Float(*n),
+        }),
         JsonValue::Decimal(value) => Ok(MetadataValue::String(value.clone())),
         JsonValue::String(value) => Ok(MetadataValue::String(value.clone())),
         JsonValue::Array(values) => {
@@ -755,11 +746,12 @@ fn metadata_value_from_json(value: &JsonValue) -> RedDBResult<MetadataValue> {
                             })?;
                         let mut out = Vec::with_capacity(values.len());
                         for value in values {
-                            let value = value.as_i64().ok_or_else(|| {
-                                RedDBError::Query(
-                                    "metadata bytes must contain integer values".to_string(),
-                                )
-                            })?;
+                            let value =
+                                crate::json::from_value::<i64>(value.clone()).map_err(|_| {
+                                    RedDBError::Query(
+                                        "metadata bytes must contain integer values".to_string(),
+                                    )
+                                })?;
                             if !(0..=255).contains(&value) {
                                 return Err(RedDBError::Query(
                                     "metadata bytes must contain values between 0 and 255"
@@ -869,25 +861,8 @@ fn parse_metadata_reference_value(value: &JsonValue) -> RedDBResult<RefTarget> {
 }
 
 fn parse_patch_u64_value(value: &JsonValue, field: &str) -> RedDBResult<u64> {
-    let Some(value) = value.as_f64() else {
-        return Err(RedDBError::Query(format!(
-            "field '{field}' must be a number"
-        )));
-    };
-    if value.is_sign_negative() {
-        return Err(RedDBError::Query(format!(
-            "field '{field}' cannot be negative"
-        )));
-    }
-    if value.fract().abs() > f64::EPSILON {
-        return Err(RedDBError::Query(format!(
-            "field '{field}' must be an integer"
-        )));
-    }
-    if value > u64::MAX as f64 {
-        return Err(RedDBError::Query(format!("field '{field}' is too large")));
-    }
-    Ok(value as u64)
+    crate::json::from_value(value.clone())
+        .map_err(|_| RedDBError::Query(format!("field '{field}' must be an unsigned integer")))
 }
 
 fn parse_patch_f32_vector(value: &JsonValue, field: &str) -> RedDBResult<Vec<f32>> {
@@ -896,10 +871,12 @@ fn parse_patch_f32_vector(value: &JsonValue, field: &str) -> RedDBResult<Vec<f32
         .ok_or_else(|| RedDBError::Query(format!("field '{field}' must be an array")))?;
     let mut out = Vec::with_capacity(values.len());
     for value in values {
-        let number = value.as_f64().ok_or_else(|| {
-            RedDBError::Query(format!("field '{field}' must contain only numbers"))
+        let number = value.as_f32().ok_or_else(|| {
+            RedDBError::Query(format!(
+                "field '{field}' must contain only numbers in f32 range"
+            ))
         })?;
-        out.push(number as f32);
+        out.push(number);
     }
     if out.is_empty() {
         return Err(RedDBError::Query(format!(
@@ -915,20 +892,10 @@ fn parse_sparse_index_array(value: &JsonValue, field: &str) -> RedDBResult<Vec<u
         .ok_or_else(|| RedDBError::Query(format!("field '{field}' must be an array")))?;
     let mut out = Vec::with_capacity(values.len());
     for value in values {
-        let value = value.as_f64().ok_or_else(|| {
-            RedDBError::Query(format!("field '{field}' must contain only integers"))
+        let index = crate::json::from_value::<u32>(value.clone()).map_err(|_| {
+            RedDBError::Query(format!("field '{field}' must contain only u32 values"))
         })?;
-        if value.is_sign_negative() || value.fract().abs() > f64::EPSILON {
-            return Err(RedDBError::Query(format!(
-                "field '{field}' must contain only u32 values"
-            )));
-        }
-        if value > u32::MAX as f64 {
-            return Err(RedDBError::Query(format!(
-                "field '{field}' value is too large"
-            )));
-        }
-        out.push(value as u32);
+        out.push(index);
     }
     Ok(out)
 }
@@ -958,20 +925,10 @@ fn parse_sparse_vector_value(value: &JsonValue) -> RedDBResult<Option<SparseVect
                     "sparse indices and values lengths must match".to_string(),
                 ));
             }
-            let dimension = match object.get("dimension").and_then(JsonValue::as_f64) {
-                Some(value) => {
-                    if value.is_sign_negative() || value.fract().abs() > f64::EPSILON {
-                        return Err(RedDBError::Query(
-                            "sparse dimension must be a non-negative integer".to_string(),
-                        ));
-                    }
-                    if value > usize::MAX as f64 {
-                        return Err(RedDBError::Query(
-                            "sparse dimension is too large".to_string(),
-                        ));
-                    }
-                    value as usize
-                }
+            let dimension = match object.get("dimension") {
+                Some(value) => crate::json::from_value::<usize>(value.clone()).map_err(|_| {
+                    RedDBError::Query("sparse dimension must be a non-negative integer".to_string())
+                })?,
                 None => indices
                     .iter()
                     .max()
@@ -1155,5 +1112,47 @@ mod damage_vector_tests {
         let mut touched: Vec<&str> = dv.touched_columns();
         touched.sort();
         assert_eq!(touched, vec!["a", "gone", "new"]);
+    }
+}
+
+#[cfg(test)]
+mod json_boundary_tests {
+    use super::*;
+
+    #[test]
+    fn patch_reference_ids_never_travel_through_f64() {
+        for id in [9_007_199_254_740_993, i64::MAX as u64, u64::MAX] {
+            let reference = MetadataValue::Reference(RefTarget::table("t".to_string(), id));
+            let encoded = metadata_value_to_json(&reference).to_string();
+            let doc = crate::json::from_str::<JsonValue>(&encoded).unwrap();
+            assert_eq!(doc["id"].as_u64(), Some(id));
+            assert_eq!(metadata_value_from_json(&doc).unwrap(), reference);
+        }
+        let int = MetadataValue::Int(i64::MAX);
+        assert_eq!(metadata_value_to_json(&int).as_i64(), Some(i64::MAX));
+        for input in ["18446744073709551616", "0.5", "-1", "1e-20"] {
+            let v = crate::json::from_str(input).unwrap();
+            assert!(parse_patch_u64_value(&v, "id").is_err());
+        }
+    }
+
+    #[test]
+    fn floats_survive_ingestion_and_invalid_coordinates_are_rejected() {
+        for n in [1e-20, 2f64.powi(63)] {
+            let v = JsonValue::Number(n);
+            assert_eq!(json_to_storage_value(&v).unwrap(), Value::Float(n));
+            assert_eq!(json_to_metadata_value(&v).unwrap(), MetadataValue::Float(n));
+            assert_eq!(
+                metadata_value_from_json(&v).unwrap(),
+                MetadataValue::Float(n)
+            );
+        }
+        for input in ["[1e-50]", "[1e39]"] {
+            let v = crate::json::from_str(input).unwrap();
+            assert!(parse_patch_f32_vector(&v, "dense").is_err());
+            assert!(parse_sparse_index_array(&v, "indices").is_err());
+        }
+        let bytes = crate::json::from_str(r#"{"__redb_type":"bytes","value":[42.5]}"#).unwrap();
+        assert!(metadata_value_from_json(&bytes).is_err());
     }
 }

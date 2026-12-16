@@ -47,8 +47,10 @@ fn replica_rejects_sql_ddl_and_dml_on_every_surface() {
 
     // 1. Boot a standalone primary, create a table, insert one row.
     {
-        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&primary_path))
-            .expect("primary open");
+        let rt = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&primary_path).with_bounded_disk_residency(false),
+        )
+        .expect("primary open");
         rt.execute_query("CREATE TABLE accounts (id INT, name TEXT)")
             .expect("primary CREATE TABLE");
         rt.execute_query("INSERT INTO accounts (id, name) VALUES (1, 'alice')")
@@ -58,6 +60,7 @@ fn replica_rejects_sql_ddl_and_dml_on_every_surface() {
     // 2. Re-open the same data directory under a replica config. Public
     //    mutation surfaces must reject; reads must still work.
     let opts = RedDBOptions::persistent(&primary_path)
+        .with_bounded_disk_residency(false)
         .with_replication(ReplicationConfig::replica("http://primary:55055"));
     let rt = RedDBRuntime::with_options(opts).expect("replica open");
 
@@ -187,12 +190,16 @@ fn replica_internal_apply_path_remains_privileged() {
 
     let path = support::temp_db_file("replica-privileged");
     {
-        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("primary open");
+        let rt = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
+        )
+        .expect("primary open");
         rt.execute_query("CREATE TABLE shipped (id INT, payload TEXT)")
             .expect("primary CREATE TABLE");
     }
 
     let opts = RedDBOptions::persistent(&path)
+        .with_bounded_disk_residency(false)
         .with_replication(ReplicationConfig::replica("http://primary:55055"));
     let rt = RedDBRuntime::with_options(opts).expect("replica open");
 

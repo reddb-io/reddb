@@ -29,7 +29,8 @@
 ///
 /// # Example
 ///
-/// ```ignore
+/// ```rust
+/// use reddb_engine::storage::crc32::crc32;
 /// let checksum = crc32(b"hello world");
 /// assert_eq!(checksum, 0x0D4A1185);
 /// ```

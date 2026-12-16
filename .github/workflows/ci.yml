@@ -3,6 +3,15 @@ name: CI
 on:
   workflow_dispatch:
     inputs:
+      component:
+        description: Run just one component instead of the CI suite
+        type: choice
+        default: none
+        options: [none, browser, drivers, images]
+      server_libc:
+        description: Compare glibc and musl server images only on native Linux VMs
+        type: boolean
+        default: false
       nano_only:
         description: Run only the Nano ESP32 firmware and MCU recovery checks
         type: boolean
@@ -47,8 +56,57 @@ env:
   ENABLE_LINUX_ARMV7: ${{ vars.ENABLE_LINUX_ARMV7 || 'false' }}
   ENABLE_LINUX_X86: ${{ vars.ENABLE_LINUX_X86 || 'false' }}
 jobs:
+  server-libc:
+    name: Server runtime (${{ matrix.os }}, replica ${{ matrix.replica }})
+    if: inputs.server_libc
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        replica: [1, 2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Stage verified release binaries and build native images
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=v$(node -p "require('./package.json').version")
+          cpu=$(uname -m)
+          case "$cpu" in
+            x86_64) arch=amd64 ;;
+            aarch64) arch=arm64 ;;
+            *) exit 1 ;;
+          esac
+          mkdir -p "docker-bin/$arch" results
+          lscpu > results/cpu.txt
+          for suffix in '' -static; do
+            file="red-linux-$cpu$suffix"
+            gh release download "$version" -p "$file"
+            digest=$(gh release view "$version" --json assets --jq ".assets[] | select(.name==\"$file\") | .digest")
+            echo "${digest#sha256:}  $file" | tee -a results/SHA256SUMS | sha256sum -c -
+            mv "$file" "docker-bin/$arch/red$suffix"
+          done
+          echo "$version" > results/version.txt
+          docker build -f docker/Dockerfile.release -t reddb:gnu .
+          docker build -f docker/Dockerfile.musl -t reddb:musl .
+      - name: Measure throughput, latency, CPU, RSS and recovery
+        run: |
+          set -eo pipefail
+          python3 bench/lab/server_libc.py | tee results/samples.jsonl
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: server-libc-${{ matrix.os }}-${{ matrix.replica }}
+          path: results/
+
   # Lightweight selector keeps disabled platforms from allocating runners.
   platforms:
+    if: ${{ !inputs.server_libc && (inputs.component == 'none' || inputs.preview_platforms) }}
     name: Select platforms
     runs-on: ubuntu-24.04
     timeout-minutes: 3
@@ -121,12 +179,20 @@ jobs:
   browser:
     needs: gate
     if: inputs.full_ci && needs.gate.outputs.run_heavy == 'true'
-    uses: ./.github/workflows/browser-release.yml
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: ./.github/actions/browser-release
 
   nano:
     needs: platforms
     if: ${{ !inputs.preview_platforms && (inputs.nano_only || inputs.full_ci) && needs.platforms.outputs.linux_x64 == 'true' }}
-    uses: ./.github/workflows/nano-release.yml
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: ./.github/actions/nano-release
 
   serialization-lint:
     # Issue #180 / ADR 0010 — grep-based preflight that flags new
@@ -1277,3 +1343,34 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: cargo package --workspace
         run: cargo package --workspace --allow-dirty --no-verify
+
+  standalone-browser:
+    if: inputs.component == 'browser' && !inputs.server_libc && !inputs.preview_platforms
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: ./.github/actions/browser-release
+
+  standalone-drivers:
+    if: inputs.component == 'drivers' && !inputs.server_libc && !inputs.preview_platforms
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      RED_BIN: ${{ github.workspace }}/target/debug/red
+      REDDB_BINARY_PATH: ${{ github.workspace }}/target/debug/red
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: ./.github/actions/driver-release-tests
+
+  standalone-images:
+    if: inputs.component == 'images' && !inputs.server_libc && !inputs.preview_platforms
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/check-images

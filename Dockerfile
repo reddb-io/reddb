@@ -7,7 +7,7 @@
 # Stage 2: distroless glibc runtime with non-root user
 # ============================================================================
 
-FROM rust:1.99-slim-bookworm AS builder
+FROM rust:1.99-slim-bookworm@sha256:f2c004e3d2d8b547e8cf7ffbc29205385f4e71d23e53e4e383065db5e9f822cd AS builder
 
 ARG DEBIAN_FRONTEND=noninteractive
 ARG REDDB_CARGO_FEATURES=""
@@ -17,33 +17,30 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
+ARG TARGETARCH
+ENV CARGO_HOME=/usr/local/cargo
 
-# Copy manifests first for layer caching
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
 COPY docs/legacy/spec/ docs/legacy/spec/
-
-# Fetch dependencies before copying source so registry/git downloads stay cached
-# without producing a dummy `red` binary in target/release.
-RUN cargo fetch --locked
-
-# Copy full source and build for real
 COPY src/ src/
 
-# Bookworm's loader supports packed ELF relative relocations on x86-64.
-# opt-level=s keeps hot-loop vectorization fast while avoiding aggressive
-# monomorphization bloat, keeping the source-built image comfortably below the
-# Artifact Size Gate ceiling (GHCR release builds still use opt-level=3).
-RUN CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-Wl,-z,pack-relative-relocs" \
+# Cargo uses mtimes for local packages. Refresh inputs on cache misses so
+# switching to an older checkout cannot reuse stale workspace binaries.
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/app/target,id=reddb-server-${TARGETARCH},sharing=locked \
+    find crates src docs/legacy/spec -type f -exec touch {} + \
+    && CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-Wl,-z,pack-relative-relocs" \
     CARGO_PROFILE_RELEASE_OPT_LEVEL=s \
     cargo build --release --locked --bin red ${REDDB_CARGO_FEATURES:+--features ${REDDB_CARGO_FEATURES}} \
-    && strip /app/target/release/red \
+    && strip -o /red /app/target/release/red \
     && mkdir -p /image/data/red /image/etc/reddb \
     && touch /image/data/red/.keep /image/etc/reddb/.keep
 
-FROM gcr.io/distroless/cc-debian12:nonroot AS runtime
+FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS runtime
 
-COPY --from=builder --chown=nonroot:nonroot /app/target/release/red /usr/local/bin/red
+COPY --from=builder --chown=0:0 --chmod=0555 /red /usr/local/bin/red
 COPY --from=builder --chown=nonroot:nonroot /image/data /data
 COPY --from=builder --chown=nonroot:nonroot /image/etc/reddb /etc/reddb
 

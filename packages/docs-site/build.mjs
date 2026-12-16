@@ -90,9 +90,9 @@ function example(id, [name, sql, trips] = examples[id]) {
   const action = Object.hasOwn(graphActions, id) ? ` data-graph="${graphActions[id]}"` : ''
   const native = id === 'coordinates' ? 'Load airport map' : id === 'fareHistory' ? 'Load daily quotes' : ''
   const buttons = trips ? trips.map(([label, from, to]) =>
-    `<button data-run data-from="${escape(from)}" data-to="${escape(to)}" disabled>▷ &nbsp; ${escape(label)}</button>`).join('')
-    : '<button data-run disabled>▷ &nbsp; ' + (native ? 'Run in drawer' : 'Run example') + '</button>'
-  return `<figure class="example" data-example="${id}"${action}><figcaption><span><i aria-hidden="true">›_</i> ${escape(name)}</span><small>SQL</small></figcaption><pre><code class="language-sql">${escape(sql)}</code></pre><div>${id === 'distance' ? '' : '<span>RedDB · WebAssembly</span>'}${native ? '<button data-native-load disabled>' + native + '</button>' : ''}${buttons}</div></figure>`
+    `<button class="${controls.primary}" data-run data-from="${escape(from)}" data-to="${escape(to)}" disabled>▷ &nbsp; ${escape(label)}</button>`).join('')
+    : '<button class="' + controls.primary + '" data-run disabled>▷ &nbsp; ' + (native ? 'Run in drawer' : 'Run example') + '</button>'
+  return `<figure class="example" data-example="${id}"${action}><figcaption><span><i aria-hidden="true">›_</i> ${escape(name)}</span><small>SQL</small></figcaption><pre><code class="language-sql">${escape(sql)}</code></pre><div data-color-scheme="dark">${id === 'distance' ? '' : '<span>RedDB · WebAssembly</span>'}${native ? '<button class="' + controls.button + '" data-native-load disabled>' + native + '</button>' : ''}${buttons}</div></figure>`
     + (native ? `<div data-native-values="${id}"></div>` : '')
 }
 
@@ -107,7 +107,8 @@ const searchConfig = docsearch.every(Boolean)
   ? `data-app-id="${escape(docsearch[0])}" data-search-key="${escape(docsearch[1])}" data-index="${escape(docsearch[2])}"` : ''
 
 const hero = await renderDocsHero({ getStarted: './' + pagePath('getting-started') + '/', signup })
-const { editorial } = hero
+const { editorial, sidebarHeading, controls } = hero
+const navGroup = (title, links) => '<div class="nav-group"><h3 class="' + sidebarHeading + '">' + escape(title) + '</h3>' + links + '</div>'
 const alertTones = { NOTE: 'neutral', TIP: 'success', IMPORTANT: 'info', WARNING: 'warning', CAUTION: 'danger' }
 
 for (const page of pages) {
@@ -118,19 +119,20 @@ for (const page of pages) {
   const link = item => `<a href="${href(item.path)}"${item.path === page.path ? ' aria-current="page"' : ''}>${escape(item.title)}</a>`
   const list = family => pages.filter(item => item.family === family).map(link).join('')
   const peers = pages.filter(item => item.file && item.section === page.section && item.path)
-  let nav = section ? '<div class="nav-group"><h3>' + section.label + '</h3>' + peers.map(link).join('') + '</div>' : ''
+  let nav = section ? navGroup(section.label, peers.map(link).join('')) : ''
   if (page.section === 'types') {
     for (const [label, slugs] of Object.entries(typeGroups)) {
-      nav += '<div class="nav-group"><h3>' + label + '</h3>' + slugs.map(slug => link(typePages.get(slug))).join('') + '</div>'
+      nav += navGroup(label, slugs.map(slug => link(typePages.get(slug))).join(''))
     }
   } else if (page.section === 'engine') {
     for (const [family, title] of Object.entries({ graph: 'Graph', vectors: 'Vectors' })) {
-      nav += '<div class="nav-group"><h3>' + title + '</h3>' + list(family) + '</div>'
+      nav += navGroup(title, list(family))
     }
   }
   let article
   if (page.file) {
     article = (await readFile(resolve(docs, 'pages', page.file + '.html'), 'utf8'))
+      .replace(/{{control:(\w+)}}/g, (_, role) => controls[role])
       .replaceAll('{{browserVersion}}', escape(browserVersion))
       .replaceAll('{{serverVersion}}', serverVersion)
       .replace(/{{page:([\w/-]+)}}/g, (_, id) => href(pagePath(id)))
@@ -144,9 +146,9 @@ for (const page of pages) {
         (_, cite, title, html) => editorial({ kind: 'quote', cite, title, html }))
       .replace(/{{example:(\w+)}}/g, (_, id) => example(id))
       .replace(/{{list:(\w+)}}/g, (_, f) => '<div class="reference-list">' + list(f) + '</div>')
-      .replace(/{{icon:([\w-]+)}}/g, (_, path) => icon(sections.find(s => s.id === path).icon))
     if (page.file === 'home') {
       article = article.replace('{{hero}}', () => hero.html)
+        .replace('{{guideCards}}', () => hero.guideCards(sections.map(item => ({ ...item, href: href(pagePath(item.entry)) }))))
       await mkdir(output, { recursive: true })
       await writeFile(resolve(output, 'hero.css'), hero.css)
       await writeFile(resolve(output, 'appearance.css'), hero.appearance)
@@ -218,12 +220,16 @@ for (const page of pages) {
   const anchors = [...article.matchAll(/<h2 id="([^"]+)">([\s\S]*?)<\/h2>/g)].map(([, id, title]) =>
     '<a href="#' + id + '">' + title.replace(/<[^>]+>/g, '') + '</a>')
   if (page.file === 'collection-models') {
-    nav += '<div class="nav-group"><h3>Choose a model</h3>' + anchors.join('') + '</div>'
+    nav += navGroup('Choose a model', anchors.join(''))
   }
   const toc = anchors.length ? '<details class="article-toc"><summary>On this page</summary><nav aria-label="On this page">'
     + anchors.join('') + '</nav></details>' : ''
-  const readerParts = { root, article: page.path ? readerColumns(article, editorial) : article, footerNotices, section: section?.label, rail, nav, toc, archiveTree: archive.replace('/blob/', '/tree/') }
-  const values = { signup, title: escape(page.title + (page.path ? ' · RedDB Docs' : '')), root, description: escape(page.summary),
+  const breadcrumbs = section && hero.breadcrumbs([
+    { id: 'docs', label: 'Docs', href: root },
+    { id: section.id, label: section.label, href: href(pagePath(section.entry)), current: page.path === pagePath(section.entry) },
+  ])
+  const readerParts = { root, breadcrumbs, article: page.path ? readerColumns(article, editorial) : article, footerNotices, rail, nav, toc, archiveTree: archive.replace('/blob/', '/tree/') }
+  const values = { signup, skipLink: hero.skipLink, primary: controls.primary, title: escape(page.title + (page.path ? ' · RedDB Docs' : '')), root, description: escape(page.summary),
     content: page.path ? reader.replace(/{{(\w+)}}/g, (_, key) => readerParts[key]) : article,
     pageClass: page.section === 'introduction' ? 'reader guide' : page.path ? 'reader' : 'landing',
     density: page.path ? 'comfortable' : 'spacious', searchConfig,

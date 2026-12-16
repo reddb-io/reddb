@@ -117,8 +117,9 @@ fn adr_0018_documents_phase_grouping_a_b_c() {
 
 #[test]
 fn phase_a_performance_routes_logs_into_red_subdir() {
-    let _g = crate::config_tier_shared::tier_state_lock();
-    reset_env();
+    if crate::config_tier_shared::ran_in_clean_process() {
+        return;
+    }
     let _rt = open_at_layout("phaseA_perf", StorageLayout::Performance);
 
     let (audit, slow) = tier_wiring::current_log_destinations();
@@ -138,8 +139,9 @@ fn phase_a_performance_routes_logs_into_red_subdir() {
 
 #[test]
 fn phase_a_max_routes_logs_into_red_subdir() {
-    let _g = crate::config_tier_shared::tier_state_lock();
-    reset_env();
+    if crate::config_tier_shared::ran_in_clean_process() {
+        return;
+    }
     let _rt = open_at_layout("phaseA_max", StorageLayout::Max);
 
     let (audit, slow) = tier_wiring::current_log_destinations();
@@ -152,8 +154,9 @@ fn phase_a_max_routes_logs_into_red_subdir() {
 
 #[test]
 fn phase_a_minimal_and_standard_keep_stderr() {
-    let _g = crate::config_tier_shared::tier_state_lock();
-    reset_env();
+    if crate::config_tier_shared::ran_in_clean_process() {
+        return;
+    }
     let _rt = open_at_layout("phaseA_min", StorageLayout::Minimal);
     let (audit_min, slow_min) = tier_wiring::current_log_destinations();
     assert_eq!(audit_min, LogDestination::Stderr);
@@ -181,8 +184,9 @@ fn phase_a_minimal_and_standard_keep_stderr() {
 
 #[test]
 fn phase_b_shm_promoted_to_standard() {
-    let _g = crate::config_tier_shared::tier_state_lock();
-    reset_env();
+    if crate::config_tier_shared::ran_in_clean_process() {
+        return;
+    }
     let _rt = open_at_layout("phaseB_shm_std", StorageLayout::Standard);
     assert!(
         shm_provisioning_enabled(),
@@ -192,9 +196,9 @@ fn phase_b_shm_promoted_to_standard() {
 
 #[test]
 fn phase_b_fold_dwb_into_wal_remains_max_only() {
-    let _g = crate::config_tier_shared::tier_state_lock();
-
-    reset_env();
+    if crate::config_tier_shared::ran_in_clean_process() {
+        return;
+    }
     let _rt_std = open_at_layout("phaseB_fdw_std", StorageLayout::Standard);
     assert!(
         !fold_dwb_into_wal_enabled(),
@@ -211,8 +215,9 @@ fn phase_b_fold_dwb_into_wal_remains_max_only() {
 
 #[test]
 fn meta_json_and_seqn_journal_remain_max_only() {
-    let _g = crate::config_tier_shared::tier_state_lock();
-    reset_env();
+    if crate::config_tier_shared::ran_in_clean_process() {
+        return;
+    }
     let _rt_std = open_at_layout("aux_std", StorageLayout::Standard);
     assert!(!meta_json_sidecar_enabled());
     assert!(!seqn_journal_enabled());
@@ -265,8 +270,9 @@ fn phase_c_embed_catalog_in_datafile_not_yet_introduced() {
 #[test]
 fn promoted_phase_a_log_routing_override_remains_available() {
     use reddb::{LayoutOverrides, LogRoutingOverrides};
-    let _g = crate::config_tier_shared::tier_state_lock();
-    reset_env();
+    if crate::config_tier_shared::ran_in_clean_process() {
+        return;
+    }
 
     let override_dest = LogDestination::Syslog;
     let overrides = LayoutOverrides {

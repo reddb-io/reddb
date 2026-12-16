@@ -9,15 +9,15 @@
 //!
 //! # Example
 //!
-//! ```ignore
-//! let hybrid = HybridSearch::new(&hnsw_index, &sparse_index);
-//! let results = hybrid
-//!     .query("CVE remote code execution")
-//!     .with_vector(&query_embedding)
-//!     .with_alpha(0.7)  // 70% dense, 30% sparse
-//!     .filter(|meta| meta.get("severity") == Some(&"critical".into()))
-//!     .top_k(10)
-//!     .execute();
+//! ```rust
+//! use reddb_server::storage::engine::hybrid::HybridSearch;
+//!
+//! fn search(hybrid: &HybridSearch<'_>, query_embedding: Vec<f32>) {
+//!     let results = hybrid.query()
+//!         .with_both(query_embedding, "database replication")
+//!         .top_k(10)
+//!         .execute();
+//! }
 //! ```
 
 use std::collections::{HashMap, HashSet};

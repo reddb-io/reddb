@@ -86,6 +86,14 @@ fn dedup_expiry_backlog_is_bounded_and_does_not_extend_the_window() {
         )
         .expect("dedup row");
     }
+    // One nanosecond on either side of the boundary, before cleanup.
+    let lookup = |now| {
+        crate::runtime::impl_queue::find_queue_dedup(&store, "jobs", "key-200", now)
+            .expect("lookup before cleanup")
+    };
+    assert_eq!(lookup(99), Some(EntityId::new(200)));
+    assert_eq!(lookup(100), None);
+    assert_eq!(lookup(101), None);
     assert_eq!(
         crate::runtime::impl_queue::reclaim_expired_queue_dedup(&store, "jobs", 100)
             .expect("first bounded cleanup"),

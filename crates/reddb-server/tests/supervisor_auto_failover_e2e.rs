@@ -44,7 +44,7 @@ fn bind_free_tcp() -> (TcpListener, String) {
     (listener, format!("http://127.0.0.1:{}", addr.port()))
 }
 
-fn fast_supervisor_config(
+fn supervisor_config(
     node_id: &str,
     advertise_addr: &str,
     peers: Vec<SupervisorPeer>,
@@ -55,14 +55,11 @@ fn fast_supervisor_config(
         peers,
         FailoverProfile::AGGRESSIVE,
     )
-    .with_timings(
-        40,   // heartbeat_interval_ms
-        240,  // election_timeout_base_ms
-        60,   // election_timeout_jitter_ms
-        1600, // lease_window_ms
-        1200, // lease_safety_margin_ms
-    )
 }
+
+// Use the shipped profile so disk setup does not consume a synthetic sub-second lease.
+const FAILOVER_DEADLINE: Duration =
+    Duration::from_millis(2 * FailoverProfile::AGGRESSIVE.lease_window_ms);
 
 struct LiveDataNode {
     runtime: RedDBRuntime,
@@ -71,6 +68,16 @@ struct LiveDataNode {
 }
 
 impl LiveDataNode {
+    async fn wait_for_quorum(&self) {
+        let deadline = Instant::now() + FAILOVER_DEADLINE;
+        // All three-node fixtures have three voters, including the primary.
+        while self.supervisor.broadcast_heartbeat_once().await < 2 {
+            assert!(Instant::now() < deadline, "no quorum at startup");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(self.supervisor.handle_status().lease_valid);
+    }
+
     fn kill(self) {
         self.supervisor.stop();
         self.server_task.abort();
@@ -215,7 +222,7 @@ async fn two_data_plus_witness_auto_failover_zero_ack_n_loss_and_benchmark() {
     // 1. Boot Witness (ZERO RedDBRuntime, ZERO .rdb file)
     let witness = spawn_witness(
         &witness_dir,
-        fast_supervisor_config("node-witness", &witness_addr, peers.clone()),
+        supervisor_config("node-witness", &witness_addr, peers.clone()),
         witness_tcp,
     )
     .await;
@@ -224,7 +231,7 @@ async fn two_data_plus_witness_auto_failover_zero_ack_n_loss_and_benchmark() {
     let primary = spawn_data_node(
         RedDBOptions::persistent(&primary_path)
             .with_replication(ReplicationConfig::primary().with_quorum(QuorumConfig::sync(1))),
-        fast_supervisor_config("node-primary", &primary_addr, peers.clone()),
+        supervisor_config("node-primary", &primary_addr, peers.clone()),
         primary_tcp,
     )
     .await;
@@ -233,10 +240,12 @@ async fn two_data_plus_witness_auto_failover_zero_ack_n_loss_and_benchmark() {
     let replica = spawn_data_node(
         RedDBOptions::persistent(&replica_path)
             .with_replication(ReplicationConfig::replica(&primary_addr)),
-        fast_supervisor_config("node-replica", &replica_addr, peers.clone()),
+        supervisor_config("node-replica", &replica_addr, peers.clone()),
         replica_tcp,
     )
     .await;
+
+    primary.wait_for_quorum().await;
 
     // 4. Write schema + 50 committed rows (ack_n=1 sync quorum!)
     primary
@@ -279,7 +288,7 @@ async fn two_data_plus_witness_auto_failover_zero_ack_n_loss_and_benchmark() {
     let t_kill = Instant::now();
     primary.kill();
 
-    let elect_deadline = Instant::now() + Duration::from_secs(5);
+    let elect_deadline = Instant::now() + FAILOVER_DEADLINE;
     while !matches!(replica.runtime.replication_role(), ReplicationRole::Primary) {
         assert!(
             Instant::now() < elect_deadline,
@@ -380,22 +389,24 @@ async fn three_data_nodes_failover_repoints_surviving_replica_and_fences_revived
 
     let n1 = spawn_data_node(
         RedDBOptions::persistent(&n1_path).with_replication(ReplicationConfig::primary()),
-        fast_supervisor_config("node-1", &n1_addr, peers.clone()),
+        supervisor_config("node-1", &n1_addr, peers.clone()),
         n1_tcp,
     )
     .await;
     let n2 = spawn_data_node(
         RedDBOptions::persistent(&n2_path).with_replication(ReplicationConfig::replica(&n1_addr)),
-        fast_supervisor_config("node-2", &n2_addr, peers.clone()),
+        supervisor_config("node-2", &n2_addr, peers.clone()),
         n2_tcp,
     )
     .await;
     let n3 = spawn_data_node(
         RedDBOptions::persistent(&n3_path).with_replication(ReplicationConfig::replica(&n1_addr)),
-        fast_supervisor_config("node-3", &n3_addr, peers.clone()),
+        supervisor_config("node-3", &n3_addr, peers.clone()),
         n3_tcp,
     )
     .await;
+
+    n1.wait_for_quorum().await;
 
     // Replicate 10 initial rows to both replicas.
     n1.runtime
@@ -416,7 +427,7 @@ async fn three_data_nodes_failover_repoints_surviving_replica_and_fences_revived
     n1.kill();
 
     // Wait for either node-2 or node-3 to win election automatically.
-    let deadline = Instant::now() + Duration::from_secs(6);
+    let deadline = Instant::now() + FAILOVER_DEADLINE;
     let winner_is_n2 = loop {
         if matches!(n2.runtime.replication_role(), ReplicationRole::Primary) {
             break true;
@@ -470,7 +481,7 @@ async fn three_data_nodes_failover_repoints_surviving_replica_and_fences_revived
     ];
     let revived_n1 = spawn_data_node(
         RedDBOptions::persistent(&n1_path).with_replication(ReplicationConfig::primary()),
-        fast_supervisor_config("node-1", &revived_addr, revived_peers),
+        supervisor_config("node-1", &revived_addr, revived_peers),
         revived_tcp,
     )
     .await;
@@ -520,13 +531,7 @@ async fn partitioned_primary_self_fences_writes_after_lease_safety_margin() {
         SupervisorPeer::data("dead-peer-1", "http://127.0.0.1:1"),
         SupervisorPeer::witness("dead-witness", "http://127.0.0.1:2"),
     ];
-    let cfg = SupervisorConfig::from_failover_profile(
-        "node-primary",
-        &primary_addr,
-        peers,
-        FailoverProfile::AGGRESSIVE,
-    )
-    .with_timings(30, 150, 50, 400, 220);
+    let cfg = supervisor_config("node-primary", &primary_addr, peers);
 
     let primary = spawn_data_node(
         RedDBOptions::persistent(&primary_path).with_replication(ReplicationConfig::primary()),
@@ -540,27 +545,23 @@ async fn partitioned_primary_self_fences_writes_after_lease_safety_margin() {
         .execute_query("CREATE TABLE fence_test (id INT)")
         .expect("initial write succeeds within initial lease window");
 
-    // Wait beyond `lease_safety_margin_ms` (220ms) with zero reachable quorum.
-    let fence_deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        if primary
-            .runtime
-            .execute_query("INSERT INTO fence_test (id) VALUES (1)")
-            .is_err()
-        {
-            break;
-        }
+    // Observe the lease transition before testing the write gate.
+    let fence_deadline = Instant::now() + FAILOVER_DEADLINE;
+    while primary.supervisor.handle_status().lease_valid {
         assert!(
             Instant::now() < fence_deadline,
-            "partitioned primary failed to self-fence writes after losing quorum"
+            "partitioned primary retained its lease without quorum"
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 
-    let status = primary.supervisor.handle_status();
+    let err = primary
+        .runtime
+        .execute_query("INSERT INTO fence_test (id) VALUES (1)")
+        .expect_err("partitioned primary must self-fence writes");
     assert!(
-        !status.lease_valid,
-        "fenced primary must report lease_valid=false"
+        matches!(err, reddb_server::RedDBError::ReadOnly(_)),
+        "{err}"
     );
     primary.kill();
 }
@@ -585,22 +586,24 @@ async fn coordinated_switchover_control_plane_log_signals_and_shared_secret_auth
 
     let witness = spawn_witness(
         &w_dir,
-        fast_supervisor_config("node-w", &w_addr, peers.clone()).with_shared_secret(secret),
+        supervisor_config("node-w", &w_addr, peers.clone()).with_shared_secret(secret),
         w_tcp,
     )
     .await;
     let node_a = spawn_data_node(
         RedDBOptions::persistent(&p_path).with_replication(ReplicationConfig::primary()),
-        fast_supervisor_config("node-a", &p_addr, peers.clone()).with_shared_secret(secret),
+        supervisor_config("node-a", &p_addr, peers.clone()).with_shared_secret(secret),
         p_tcp,
     )
     .await;
     let node_b = spawn_data_node(
         RedDBOptions::persistent(&r_path).with_replication(ReplicationConfig::replica(&p_addr)),
-        fast_supervisor_config("node-b", &r_addr, peers.clone()).with_shared_secret(secret),
+        supervisor_config("node-b", &r_addr, peers.clone()).with_shared_secret(secret),
         r_tcp,
     )
     .await;
+
+    node_a.wait_for_quorum().await;
 
     // 1. Unauthenticated supervisor RPC MUST fail closed with PERMISSION_DENIED!
     let mut unauth_client = RedDbSupervisorClient::connect(w_addr.clone())

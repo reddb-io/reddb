@@ -137,7 +137,12 @@ impl QueueWaitRegistry {
     pub fn snapshot(&self, scope: &str, queue: &str) -> Snapshot {
         let slot = self.slot(scope, queue);
         let gen = *slot.state.lock();
-        Snapshot { slot, gen }
+        Snapshot {
+            slot,
+            gen,
+            #[cfg(test)]
+            parked: None,
+        }
     }
 
     /// Park on the snapshot's slot until the generation moves past
@@ -146,6 +151,8 @@ impl QueueWaitRegistry {
         if self.is_cancelled() {
             return WaitOutcome::Cancelled;
         }
+        #[cfg(test)]
+        let mut parked = snapshot.parked.as_ref();
         let mut guard = snapshot.slot.state.lock();
         loop {
             if self.is_cancelled() {
@@ -159,6 +166,12 @@ impl QueueWaitRegistry {
                 return WaitOutcome::Timeout;
             }
             let remaining = deadline - now;
+            // Signal once under the lock. notify() can only take the lock
+            // after wait_for atomically releases it and parks the waiter.
+            #[cfg(test)]
+            if let Some(ready) = parked.take() {
+                ready.send(()).unwrap();
+            }
             let result = snapshot.slot.cond.wait_for(&mut guard, remaining);
             if self.is_cancelled() {
                 return WaitOutcome::Cancelled;
@@ -213,6 +226,8 @@ impl QueueWaitRegistry {
 pub struct Snapshot {
     slot: Arc<Slot>,
     gen: u64,
+    #[cfg(test)]
+    parked: Option<std::sync::mpsc::Sender<()>>,
 }
 
 /// Async analogue of [`Snapshot`] for the RedWire session edge (issue
@@ -362,25 +377,24 @@ mod tests {
         // async park awaits the wake head on this task.
         let reg = Arc::new(QueueWaitRegistry::new());
 
+        let (tx, rx) = std::sync::mpsc::channel();
         let sync_reg = reg.clone();
         let sync_park = tokio::task::spawn_blocking(move || {
-            let snap = sync_reg.snapshot("t", "q");
+            let mut snap = sync_reg.snapshot("t", "q");
+            snap.parked = Some(tx);
             sync_reg.wait_until(&snap, Instant::now() + Duration::from_secs(5))
         });
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("sync waiter parked");
 
-        let async_waiter = reg.async_waiter("t", "q");
-        let async_reg = reg.clone();
-        let async_park = tokio::spawn(async move {
-            async_reg
-                .wait_until_async(&async_waiter, Instant::now() + Duration::from_secs(5))
-                .await
-        });
-
-        // Give both waiters time to park before the single notify.
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        reg.notify("t", "q");
-
-        assert_eq!(async_park.await.unwrap(), WaitOutcome::Woken);
+        // Poll the async wait to Pending before notifying both waiters.
+        let waiter = reg.async_waiter("t", "q");
+        let (outcome, ()) = tokio::join!(
+            biased;
+            reg.wait_until_async(&waiter, Instant::now() + Duration::from_secs(5)),
+            async { reg.notify("t", "q") }
+        );
+        assert_eq!(outcome, WaitOutcome::Woken);
         assert_eq!(sync_park.await.unwrap(), WaitOutcome::Woken);
     }
 
@@ -439,42 +453,47 @@ mod tests {
         // not stranded until the original wait deadline.
         let reg = Arc::new(QueueWaitRegistry::new());
         let reg_task = reg.clone();
+        let (ready, registered) = tokio::sync::oneshot::channel();
         let park = tokio::spawn(async move {
             let waiter = reg_task.async_waiter("t", "q");
+            ready.send(()).unwrap();
             reg_task
                 .wait_until_async(&waiter, Instant::now() + Duration::from_secs(30))
                 .await
         });
-        // Let the task register its waiter and park.
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        registered.await.expect("async waiter registered");
         assert_eq!(reg.live_waiters("t", "q"), 1, "waiter should be parked");
-
-        // Abort mid-wait (the connection-close analogue) and confirm the
-        // slot reference is released well before the 30s deadline.
         park.abort();
-        let mut released = false;
-        for _ in 0..200 {
-            if reg.live_waiters("t", "q") == 0 {
-                released = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(released, "aborted waiter must drop its slot reference");
+        let result = tokio::time::timeout(Duration::from_secs(2), park)
+            .await
+            .expect("aborted waiter stopped");
+        assert!(result.unwrap_err().is_cancelled());
+        assert_eq!(
+            reg.live_waiters("t", "q"),
+            0,
+            "aborted waiter must release its slot"
+        );
     }
 
     #[test]
     fn wake_all_releases_every_parked_waiter() {
         let reg = Arc::new(QueueWaitRegistry::new());
         let mut handles = Vec::new();
-        for _ in 0..5 {
+        const WAITERS: usize = 5;
+        let (tx, rx) = std::sync::mpsc::channel();
+        for _ in 0..WAITERS {
             let reg = reg.clone();
+            let tx = tx.clone();
             handles.push(thread::spawn(move || {
-                let snap = reg.snapshot("default", "q");
+                let mut snap = reg.snapshot("default", "q");
+                snap.parked = Some(tx);
                 reg.wait_until(&snap, Instant::now() + Duration::from_secs(2))
             }));
         }
-        thread::sleep(Duration::from_millis(80));
+        for _ in 0..WAITERS {
+            rx.recv_timeout(Duration::from_secs(2))
+                .expect("waiter parked");
+        }
         reg.notify("default", "q");
         for h in handles {
             assert_eq!(h.join().unwrap(), WaitOutcome::Woken);

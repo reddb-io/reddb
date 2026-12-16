@@ -2059,6 +2059,8 @@ pub mod resource_limits;
 pub(crate) mod rest_read_cache;
 mod result_cache_runtime;
 pub(crate) mod retention_filter;
+#[cfg(test)]
+mod retention_sweep_recovery;
 pub(crate) mod retention_sweeper;
 mod rls_catalog;
 pub(crate) mod rls_injection;

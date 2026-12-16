@@ -174,6 +174,35 @@ mod tests {
     }
 
     #[test]
+    fn explicit_retention_rechecks_each_locked_candidate_in_a_mixed_batch() {
+        let runtime = crate::RedDBRuntime::in_memory().unwrap();
+        let event = super::current_unix_ms() as u64 + 3_600_000;
+        for sql in [
+            "CREATE TABLE deadlines (id INT, at_ms TIMESTAMPMS NOT NULL)".to_string(),
+            format!(
+                "INSERT INTO deadlines (id, at_ms) VALUES (1, {}), (2, {event}), (3, {})",
+                event - 1,
+                event + 1
+            ),
+            "ALTER COLLECTION deadlines SET RETENTION 1500 ms ON at_ms".to_string(),
+        ] {
+            runtime.execute_query(&sql).unwrap();
+        }
+        runtime.sweep_retention_tick_at(1024, event + 1_500);
+        // Read without the logical filter to verify the physical deletion.
+        runtime
+            .execute_query("ALTER COLLECTION deadlines UNSET RETENTION")
+            .unwrap();
+        let rows = runtime
+            .execute_query("SELECT id FROM deadlines")
+            .unwrap()
+            .result
+            .records;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get("id"), Some(&Value::Integer(3)));
+    }
+
+    #[test]
     fn per_row_ttl_sweeps_at_the_projected_deadline() {
         let runtime = crate::RedDBRuntime::in_memory().unwrap();
         runtime

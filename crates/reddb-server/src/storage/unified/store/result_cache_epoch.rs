@@ -5,7 +5,7 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 thread_local! {
-    static BOOT_SYSTEM_INFO_UPDATE: Cell<bool> = const { Cell::new(false) };
+    static NON_DATA_PUBLICATION: Cell<bool> = const { Cell::new(false) };
 }
 
 const CACHE_COLLECTION: &str = "red.cache.blob_l2";
@@ -183,16 +183,16 @@ impl UnifiedStore {
         *self.result_cache_epoch.on_pending.lock() = hook;
     }
 
-    // Boot-only process telemetry changes on every restart but cannot affect
-    // persisted user-table results. System-collection results are not saved.
-    pub(crate) fn with_boot_system_info_update<T>(&self, f: impl FnOnce() -> T) -> T {
+    // Boot telemetry and checkpoint bookkeeping cannot change user-table
+    // results. Never include a schema change or a user write in this scope.
+    pub(crate) fn with_non_data_publication<T>(&self, f: impl FnOnce() -> T) -> T {
         struct Reset(bool);
         impl Drop for Reset {
             fn drop(&mut self) {
-                BOOT_SYSTEM_INFO_UPDATE.with(|flag| flag.set(self.0));
+                NON_DATA_PUBLICATION.with(|flag| flag.set(self.0));
             }
         }
-        let previous = BOOT_SYSTEM_INFO_UPDATE.with(|flag| flag.replace(true));
+        let previous = NON_DATA_PUBLICATION.with(|flag| flag.replace(true));
         let _reset = Reset(previous);
         f()
     }
@@ -488,7 +488,7 @@ impl UnifiedStore {
     ) -> Result<Option<ResultCacheEpochGuard>, StoreError> {
         let state = &self.result_cache_epoch;
         let epoch = state.epoch.load(Ordering::SeqCst);
-        if BOOT_SYSTEM_INFO_UPDATE.with(Cell::get)
+        if NON_DATA_PUBLICATION.with(Cell::get)
             || epoch == 0
             || !actions.iter().any(|action| match action {
                 StoreWalAction::CreateCollection { name }
@@ -731,7 +731,7 @@ mod tests {
     fn boot_system_telemetry_does_not_advance_data_epoch() {
         let store = UnifiedStore::new();
         assert_eq!(store.ensure_result_cache_epoch().expect("initial epoch"), 1);
-        store.with_boot_system_info_update(|| {
+        store.with_non_data_publication(|| {
             store
                 .try_set_config_tree("system", &crate::json!({"pid": 7}))
                 .expect("boot telemetry");

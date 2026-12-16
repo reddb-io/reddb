@@ -3,6 +3,7 @@ use reddb_file::{
     append_only_segment_chunk_checksums, encode_append_only_segment, AppendOnlySegmentCodec,
     AppendOnlySegmentRow, OpenMode, StdVfs, Vfs,
 };
+use reddb_types::encoding::hex;
 
 fn read_in_steps(
     codec: AppendOnlySegmentCodec,

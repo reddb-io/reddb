@@ -15,6 +15,7 @@
 //! All kernels share the same semantic steps post-write:
 //! context index → secondary indexes → CDC → one `invalidate_result_cache`.
 
+use reddb_types::encoding::hex;
 use std::collections::HashMap;
 use std::sync::Arc;
 

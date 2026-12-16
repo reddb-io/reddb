@@ -7,6 +7,99 @@ use reddb_engine::storage::collection_read::{CollectionCursor, PagedCollection};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+fn expire_rows(rt: &RedDBRuntime, name: &str) {
+    let manager = rt.db().store().get_collection(name).unwrap();
+    for mut entity in manager.query_all(|_| true) {
+        entity.created_at = 1;
+        if let EntityData::Row(row) = &mut entity.data {
+            if let Some(named) = &mut row.named {
+                named.insert("created_at".into(), Value::UnsignedInteger(1));
+            }
+            if let Some(schema) = &row.schema {
+                let index = schema
+                    .iter()
+                    .position(|field| field == "created_at")
+                    .unwrap();
+                row.columns[index] = Value::UnsignedInteger(1);
+            }
+        }
+        manager.update(entity).unwrap();
+    }
+}
+
+#[test]
+fn mutable_retention_ties_are_bounded_and_resume_after_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("retention.rdb");
+    {
+        let mut rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        rt.stop_background_tasks_for_test();
+        rt.execute_query("CREATE TABLE events (id INTEGER) WITH timestamps = true")
+            .unwrap();
+        rt.execute_query("INSERT INTO events (id) VALUES (1), (2), (3), (4), (5)")
+            .unwrap();
+        expire_rows(&rt, "events");
+        rt.flush().unwrap();
+        rt.execute_query("ALTER COLLECTION events SET RETENTION 1 s")
+            .unwrap();
+        rt.sweep_retention_tick(2);
+        rt.execute_query("ALTER COLLECTION events UNSET RETENTION")
+            .unwrap();
+        let rows = rt.execute_query("SELECT id FROM events").unwrap();
+        assert_eq!(
+            rows.result.records.len(),
+            3,
+            "one tick removes exactly two tied rows"
+        );
+        rt.execute_query("ALTER COLLECTION events SET RETENTION 1 s")
+            .unwrap();
+    }
+    {
+        let mut rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        rt.stop_background_tasks_for_test();
+        let mut previous = 3;
+        for _ in 0..10 {
+            rt.sweep_retention_tick(2);
+            rt.execute_query("ALTER COLLECTION events UNSET RETENTION")
+                .unwrap();
+            let remaining = rt
+                .execute_query("SELECT id FROM events")
+                .unwrap()
+                .result
+                .records
+                .len();
+            assert!(remaining <= previous && previous - remaining <= 2);
+            previous = remaining;
+            if remaining <= 1 {
+                break;
+            }
+            rt.execute_query("ALTER COLLECTION events SET RETENTION 1 s")
+                .unwrap();
+        }
+        assert_eq!(
+            previous, 1,
+            "the cursor eventually passes old versions after boot"
+        );
+        rt.execute_query("ALTER COLLECTION events SET RETENTION 1 s")
+            .unwrap();
+    }
+    {
+        let mut rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        rt.stop_background_tasks_for_test();
+        for _ in 0..10 {
+            rt.sweep_retention_tick(2);
+        }
+        rt.execute_query("ALTER COLLECTION events UNSET RETENTION")
+            .unwrap();
+        assert!(rt
+            .execute_query("SELECT id FROM events")
+            .unwrap()
+            .result
+            .records
+            .is_empty());
+    }
+}
+
 #[test]
 fn mutable_scan_budget_is_shared_and_rotates_between_collections() {
     let rt = RedDBRuntime::in_memory().unwrap();
@@ -18,23 +111,7 @@ fn mutable_scan_budget_is_shared_and_rotates_between_collections() {
         .unwrap();
         rt.execute_query(&format!("INSERT INTO {name} (id) VALUES (1), (2)"))
             .unwrap();
-        let manager = rt.db().store().get_collection(name).unwrap();
-        for mut entity in manager.query_all(|_| true) {
-            entity.created_at = 1;
-            if let EntityData::Row(row) = &mut entity.data {
-                if let Some(named) = &mut row.named {
-                    named.insert("created_at".into(), Value::UnsignedInteger(1));
-                }
-                if let Some(schema) = &row.schema {
-                    let index = schema
-                        .iter()
-                        .position(|field| field == "created_at")
-                        .unwrap();
-                    row.columns[index] = Value::UnsignedInteger(1);
-                }
-            }
-            manager.update(entity).unwrap();
-        }
+        expire_rows(&rt, name);
         rt.execute_query(&format!("ALTER COLLECTION {name} SET RETENTION 1 d"))
             .unwrap();
     }
@@ -855,7 +932,9 @@ fn cold_open_rebuilds_incomplete_legacy_runtime_indexes_before_queries() {
     );
 
     {
-        let runtime = open();
+        let mut runtime = open();
+        // Only this thread has the simulated legacy codec. Drive promotion here.
+        runtime.stop_background_tasks_for_test();
         let status = runtime
             .index_statuses()
             .into_iter()
@@ -919,7 +998,6 @@ fn cold_open_rebuilds_incomplete_legacy_runtime_indexes_before_queries() {
 
         // Refill both cache paths after DML invalidation. The v2 artifact
         // supplies the real false miss seen by the control-plane query.
-        std::thread::sleep(std::time::Duration::from_millis(1_100));
         for query in [LITERAL_QUERY, L2_QUERY] {
             let result = runtime.execute_query(query).expect("cache legacy miss");
             assert!(result.result.records.is_empty(), "{query}");
@@ -937,6 +1015,11 @@ fn cold_open_rebuilds_incomplete_legacy_runtime_indexes_before_queries() {
             "legacy miss must be cached before the lifecycle gate closes"
         );
 
+        // The quiet period begins at insertion. Advance just this fixture's
+        // deadline and drive one promotion per entry without a wall-clock race.
+        runtime.inner.result_blob_entries.write().5 = Some(std::time::Instant::now());
+        runtime.promote_volatile_result_cache_entry();
+        runtime.promote_volatile_result_cache_entry();
         // Keep the literal in volatile L1 and evict the second query only from
         // the process map, leaving its encoded Blob Cache entry in L2.
         {
@@ -981,12 +1064,20 @@ fn cold_open_rebuilds_incomplete_legacy_runtime_indexes_before_queries() {
     drop(legacy);
 
     let runtime = open();
+    // Optional projections must not serve stale misses while waiting for
+    // their first checkpoint. Exercise both paths on either side of it.
+    for query in [LITERAL_QUERY, L2_QUERY] {
+        let result = runtime.execute_query(query).expect("read before rebuild");
+        assert_eq!(result.result.records.len(), 1, "{query}");
+    }
+    runtime.checkpoint().expect("publish optional indexes");
+    runtime.invalidate_result_cache();
     assert!(
         runtime
             .verify_persisted_indexes("database_engine_rollouts")
             .expect("verify rebuilt indexes")
             .is_empty(),
-        "cold open must rebuild both ordered and equality artifacts"
+        "first checkpoint must rebuild both ordered and equality artifacts"
     );
     let range = runtime
         .execute_query(
@@ -1263,7 +1354,9 @@ fn unique_indexes_survive_process_death_during_private_rebuild() {
     const CHILD_HOOK: &str = "REDDB_TEST_EXIT_DURING_UNIQUE_INDEX_REBUILD";
     const CRASH_EXIT: i32 = 215;
     let options = |path: std::path::PathBuf| {
-        RedDBOptions::persistent(path).with_memory_budget(128 * 1024 * 1024)
+        RedDBOptions::persistent(path)
+            .with_bounded_disk_residency(false)
+            .with_memory_budget(128 * 1024 * 1024)
     };
     let open = |path| RedDBRuntime::with_options(options(path)).expect("open runtime");
 
@@ -4938,6 +5031,7 @@ fn cold_dml_delete_events_abort_with_the_source() {
             let directory = tempfile::tempdir().expect("event fixture directory");
             let options = || {
                 let options = RedDBOptions::persistent(directory.path().join("models.rdb"))
+                    .with_bounded_disk_residency(false)
                     .with_memory_budget(128 * 1024 * 1024);
                 if paged {
                     options
@@ -5049,6 +5143,7 @@ fn cold_dml_delete_events_abort_with_the_source() {
             runtime
                 .checkpoint()
                 .expect("checkpoint committed DELETE and outbox");
+            drop(queue);
             drop(runtime);
             let reopened =
                 RedDBRuntime::with_options(options()).expect("reopen real event rollback fixture");

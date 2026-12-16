@@ -4,6 +4,7 @@
 //! owns runtime policy: appending after writes, syncing acknowledged records,
 //! serving replica pulls, and pruning once slots make records removable.
 
+use reddb_types::encoding::hex;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};

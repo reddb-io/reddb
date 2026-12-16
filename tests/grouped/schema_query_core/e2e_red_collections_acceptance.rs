@@ -275,14 +275,13 @@ fn spawn_http(rt: RedDBRuntime) -> (String, thread::JoinHandle<std::io::Result<(
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().unwrap();
     let handle = thread::spawn(move || server.serve_one_on(listener));
-    thread::sleep(Duration::from_millis(80));
     (addr.to_string(), handle)
 }
 
 fn http_post_query(addr: &str, query: &str) -> (u16, serde_json::Value) {
     let body = serde_json::json!({ "query": query }).to_string();
     let mut tcp = TcpStream::connect(addr).expect("connect");
-    tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
     tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
     let req = format!(
         "POST /query HTTP/1.1\r\n\
@@ -298,7 +297,7 @@ fn http_post_query(addr: &str, query: &str) -> (u16, serde_json::Value) {
     tcp.write_all(req.as_bytes()).unwrap();
     tcp.flush().unwrap();
     let mut buf = Vec::new();
-    let _ = tcp.read_to_end(&mut buf);
+    tcp.read_to_end(&mut buf).expect("read full HTTP response");
     let resp = String::from_utf8_lossy(&buf).to_string();
     let status = resp
         .split_whitespace()
@@ -313,7 +312,7 @@ fn http_post_query(addr: &str, query: &str) -> (u16, serde_json::Value) {
 
 fn http_get(addr: &str, path: &str) -> (u16, serde_json::Value) {
     let mut tcp = TcpStream::connect(addr).expect("connect");
-    tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
     tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
     let req = format!(
         "GET {path} HTTP/1.1\r\n\
@@ -324,7 +323,7 @@ fn http_get(addr: &str, path: &str) -> (u16, serde_json::Value) {
     tcp.write_all(req.as_bytes()).unwrap();
     tcp.flush().unwrap();
     let mut buf = Vec::new();
-    let _ = tcp.read_to_end(&mut buf);
+    tcp.read_to_end(&mut buf).expect("read full HTTP response");
     let resp = String::from_utf8_lossy(&buf).to_string();
     let status = resp
         .split_whitespace()

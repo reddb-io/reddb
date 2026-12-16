@@ -391,6 +391,7 @@ fn interrupted_first_count_preserves_committed_rows() {
     const CRASH_POINT: &str = "REDDB_FIRST_COUNT_CRASH_POINT";
     let query = "SELECT COUNT(*) AS n FROM events WHERE id > 0";
     if let Some(path) = std::env::var_os(CHILD_PATH) {
+        std::env::set_var("REDDB_EMBEDDED_RDB_CRASH_AT", "disarmed");
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(path)).unwrap();
         std::env::set_var(
             "REDDB_EMBEDDED_RDB_CRASH_AT",
@@ -556,6 +557,7 @@ fn collection_count_recovers_at_wal_publication() {
     const CHILD: &str = "REDDB_COUNT_COMMIT_FILE";
     const POINT: &str = "REDDB_COUNT_COMMIT_POINT";
     if let Some(path) = std::env::var_os(CHILD) {
+        std::env::set_var("REDDB_EMBEDDED_RDB_CRASH_AT", "disarmed");
         let rt = RedDBRuntime::with_options(RedDBOptions::persistent(path)).unwrap();
         let point = std::env::var(POINT).unwrap();
         let transaction = matches!(point.as_str(), "before_commit" | "after_commit");

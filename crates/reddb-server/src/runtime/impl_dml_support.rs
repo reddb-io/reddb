@@ -559,7 +559,7 @@ pub(super) fn parse_timeseries_tags(
 pub(super) fn parse_timeseries_tags_json(
     bytes: &[u8],
 ) -> RedDBResult<std::collections::HashMap<String, String>> {
-    let json: crate::json::Value = crate::json::from_slice(bytes)
+    let json = reddb_types::serde_json::from_timeseries_tags_slice(bytes)
         .map_err(|err| RedDBError::Query(format!("timeseries tags must be valid JSON: {err}")))?;
 
     let object = match json {

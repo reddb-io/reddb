@@ -838,7 +838,10 @@ fn graph_checkpoint_excludes_uncommitted_insert_and_update_after_recovery() {
     let directory = tempfile::tempdir().expect("directory");
     let path = directory.path().join("graph-live.rdb");
     let copy = directory.path().join("graph-copy.rdb");
-    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("runtime");
+    let rt = RedDBRuntime::with_options(
+        RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
+    )
+    .expect("runtime");
     set_current_connection_id(70022);
     rt.execute_query("CREATE GRAPH graph_checkpoint_pending")
         .unwrap();
@@ -908,7 +911,10 @@ fn graph_checkpoint_does_not_recover_references_to_uncommitted_native_edge() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("graph-refs-live.rdb");
     let copy = directory.path().join("graph-refs-copy.rdb");
-    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+    let rt = RedDBRuntime::with_options(
+        RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
+    )
+    .unwrap();
     set_current_connection_id(70026);
     rt.execute_query("CREATE GRAPH graph_pending_refs").unwrap();
     vcs(&rt).set_versioned("graph_pending_refs", true).unwrap();
@@ -981,7 +987,10 @@ fn graph_native_autocommit_edge_recovers_from_wal_before_checkpoint() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("graph-wal-live.rdb");
     let copy = directory.path().join("graph-wal-copy.rdb");
-    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+    let rt = RedDBRuntime::with_options(
+        RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
+    )
+    .unwrap();
     set_current_connection_id(70027);
     rt.execute_query("CREATE GRAPH graph_wal_edge").unwrap();
     vcs(&rt).set_versioned("graph_wal_edge", true).unwrap();

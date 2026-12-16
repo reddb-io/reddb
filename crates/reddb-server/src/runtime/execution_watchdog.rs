@@ -45,6 +45,8 @@ pub(crate) struct ExecutionWatchdog {
     /// Executions declared overdue. Touched only when one times out and when
     /// an unready probe asks what is stuck, never on the request path.
     overdue: Arc<Mutex<Vec<Weak<ExecutionTicket>>>>,
+    #[cfg(test)]
+    parked_checks: Arc<AtomicUsize>,
 }
 
 /// One execution that outlived its deadline and is still running.
@@ -66,7 +68,14 @@ impl ExecutionWatchdog {
             origin_label: std::sync::Mutex::new(None),
             this: this.clone(),
             overdue: Arc::clone(&self.overdue),
+            #[cfg(test)]
+            parked_checks: Arc::clone(&self.parked_checks),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn parked_checks(&self) -> usize {
+        self.parked_checks.load(Ordering::Acquire)
     }
 
     pub(crate) fn is_ready(&self) -> bool {
@@ -130,6 +139,8 @@ pub(crate) struct ExecutionTicket {
     origin_label: std::sync::Mutex<Option<String>>,
     this: Weak<ExecutionTicket>,
     overdue: Arc<Mutex<Vec<Weak<ExecutionTicket>>>>,
+    #[cfg(test)]
+    parked_checks: Arc<AtomicUsize>,
 }
 
 fn phase(word: u64) -> u64 {
@@ -255,7 +266,11 @@ impl ExecutionTicket {
             let word = self.state.load(Ordering::Acquire);
             match phase(word) {
                 TIMED_OUT | COMPLETED => return DeadlineCheck::Settled,
-                PARKED => return DeadlineCheck::Parked,
+                PARKED => {
+                    #[cfg(test)]
+                    self.parked_checks.fetch_add(1, Ordering::Release);
+                    return DeadlineCheck::Parked;
+                }
                 _ => {}
             }
             let span_start = Duration::from_micros(word >> SPAN_SHIFT);

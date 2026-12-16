@@ -15,6 +15,7 @@ use reddb_rql::ast::CreateColumnDef;
 use reddb_rql::ast::{
     CreateVcsRefQuery, DropForkQuery, DropVcsRefQuery, ForkStoreQuery, VcsRefKind,
 };
+use reddb_types::encoding::hex;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 fn vault_master_key_ref(collection: &str) -> String {

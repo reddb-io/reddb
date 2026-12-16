@@ -414,30 +414,17 @@ fn ask_without_grounding_yields_clear_limitation() {
 
 #[test]
 fn unsupported_sql_function_resolves_deterministically() {
-    // No env vars, no mock stub. An unknown function must be resolved by
-    // the deterministic evaluator (currently: returns Null), never by
-    // routing the call to an LLM. The contract is "engine handles it" —
-    // either by error or by a deterministic Null overflow — never by
-    // invoking AI. Pins the no-fabrication boundary.
+    // Unknown SQL functions fail during binding, before any provider call.
     let rt = open_rt();
     seed_multi_model(&rt);
-
-    let result = rt
+    let error = rt
         .execute_query("SELECT BOGUS_NONEXISTENT_FN(id) AS x FROM incidents")
-        .expect("engine must produce a deterministic result without AI");
-
-    // Either every row's `x` is Null (current behavior — silent eval
-    // failure) or the engine surfaces a structured error. Both are
-    // deterministic. Routing to an LLM would not be.
-    for record in &result.result.records {
-        if let Some(overflow) = record.overflow().as_ref() {
-            assert!(
-                overflow.get("x").is_some_and(|v| v.is_null()),
-                "expected Null overflow for unknown function, got {overflow:?}"
-            );
-        }
-    }
-    assert_eq!(result.engine, "runtime-table");
+        .expect_err("unknown function must fail in the engine");
+    assert!(matches!(
+        error,
+        reddb::RedDBError::Query(message)
+            if message == "function bogus_nonexistent_fn does not exist"
+    ));
 }
 
 // ---------------------------------------------------------------------------

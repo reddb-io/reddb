@@ -2862,6 +2862,85 @@ impl RuntimeEntityPort for RedDBRuntime {
     }
 
     fn patch_entity(&self, input: PatchEntityInput) -> RedDBResult<CreateEntityOutput> {
+        self.patch_entity_inner(input, None)
+    }
+
+    fn delete_entity(&self, input: DeleteEntityInput) -> RedDBResult<DeleteEntityOutput> {
+        self.delete_entity_inner(input, None)
+    }
+}
+
+impl RedDBRuntime {
+    /// Only the review worker can resolve a pending row. Public mutations
+    /// continue to use the normal read gate, including quarantine.
+    pub(crate) fn apply_moderation_decision(
+        &self,
+        collection: &str,
+        reviewed: &crate::storage::UnifiedEntity,
+        marker: Option<JsonValue>,
+    ) -> RedDBResult<()> {
+        let id = reviewed.logical_id();
+        let collection = collection.to_owned();
+        if let Some(payload) = marker {
+            self.patch_entity_inner(
+                PatchEntityInput {
+                    collection,
+                    id,
+                    payload,
+                    operations: Vec::new(),
+                },
+                Some(reviewed),
+            )?;
+        } else {
+            self.delete_entity_inner(DeleteEntityInput { collection, id }, Some(reviewed))?;
+        }
+        Ok(())
+    }
+
+    fn mutation_target(
+        &self,
+        collection: &str,
+        id: crate::storage::EntityId,
+        action: reddb_rql::ast::PolicyAction,
+        reviewed: Option<&crate::storage::UnifiedEntity>,
+    ) -> RedDBResult<Option<crate::storage::UnifiedEntity>> {
+        use reddb_engine::storage::visibility::{
+            MODERATION_STATUS_FIELD, MODERATION_STATUS_PENDING,
+        };
+        use reddb_engine::transaction::read::{entity_visibility_check, record_serializable_read};
+        let Some(reviewed) = reviewed else {
+            return self.get_collection_entity_for_action(collection, id, action);
+        };
+        // The provider may have completed after a concurrent replacement.
+        // Never apply its decision to another version or to a rejected row.
+        let (snapshot, _retention) = self.native_read_snapshot()?;
+        let store = self.db().store();
+        let current = store
+            .get_table_row_by_logical_id(collection, id)
+            .filter(|row| {
+                row.id == reviewed.id
+                    && row.xmin == reviewed.xmin
+                    && row.xmax == 0
+                    && row.sequence_id == reviewed.sequence_id
+                    && row.data == reviewed.data
+                    && matches!(
+                        row.data.as_row().and_then(|data| data.get_field(MODERATION_STATUS_FIELD)),
+                        Some(Value::Text(status)) if status.as_ref() == MODERATION_STATUS_PENDING
+                    )
+                    && entity_visibility_check(&snapshot, row)
+            });
+        if let Some(row) = &current {
+            record_serializable_read(&snapshot, row);
+        }
+        // Both mutation paths still check the action's RLS policy below.
+        Ok(current)
+    }
+
+    fn patch_entity_inner(
+        &self,
+        input: PatchEntityInput,
+        reviewed: Option<&crate::storage::UnifiedEntity>,
+    ) -> RedDBResult<CreateEntityOutput> {
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         let _indexed_mutation = self
             .index_store_ref()
@@ -2896,10 +2975,11 @@ impl RuntimeEntityPort for RedDBRuntime {
         };
         let (snapshot, _retention) = self.native_read_snapshot()?;
         let _snapshot = crate::runtime::impl_core::CurrentSnapshotGuard::install(snapshot);
-        let Some(entity) = self.get_collection_entity_for_action(
+        let Some(entity) = self.mutation_target(
             &collection,
             id,
             reddb_rql::ast::PolicyAction::Update,
+            reviewed,
         )?
         else {
             return Err(crate::RedDBError::NotFound(format!(
@@ -2921,7 +3001,11 @@ impl RuntimeEntityPort for RedDBRuntime {
         self.apply_loaded_patch_entity(collection, entity, payload, operations, topology_guard)
     }
 
-    fn delete_entity(&self, input: DeleteEntityInput) -> RedDBResult<DeleteEntityOutput> {
+    fn delete_entity_inner(
+        &self,
+        input: DeleteEntityInput,
+        reviewed: Option<&crate::storage::UnifiedEntity>,
+    ) -> RedDBResult<DeleteEntityOutput> {
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         let _indexed_mutation = self
             .index_store_ref()
@@ -2947,10 +3031,11 @@ impl RuntimeEntityPort for RedDBRuntime {
         // entity is already gone, the delete below is a no-op anyway.
         let (snapshot, _retention) = self.native_read_snapshot()?;
         let _snapshot = crate::runtime::impl_core::CurrentSnapshotGuard::install(snapshot);
-        let Some(entity) = self.get_collection_entity_for_action(
+        let Some(entity) = self.mutation_target(
             &input.collection,
             input.id,
             reddb_rql::ast::PolicyAction::Delete,
+            reviewed,
         )?
         else {
             return Ok(DeleteEntityOutput {

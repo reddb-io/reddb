@@ -939,39 +939,6 @@ mod tests {
         .expect("failed to create primary runtime")
     }
 
-    fn env_lock() -> &'static std::sync::Mutex<()> {
-        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-        LOCK.get_or_init(|| std::sync::Mutex::new(()))
-    }
-
-    struct EnvGuard {
-        previous: Vec<(&'static str, Option<String>)>,
-    }
-
-    impl EnvGuard {
-        fn set(vars: &[(&'static str, &'static str)]) -> Self {
-            let previous = vars
-                .iter()
-                .map(|(key, _)| (*key, std::env::var(key).ok()))
-                .collect();
-            for (key, value) in vars {
-                std::env::set_var(key, value);
-            }
-            Self { previous }
-        }
-    }
-
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            for (key, value) in self.previous.iter().rev() {
-                match value {
-                    Some(value) => std::env::set_var(key, value),
-                    None => std::env::remove_var(key),
-                }
-            }
-        }
-    }
-
     fn temp_data_path(name: &str) -> std::path::PathBuf {
         let suffix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1120,12 +1087,13 @@ mod tests {
 
     #[test]
     fn execute_prepared_insert_enforces_ack_n_commit_policy_fail_closed() {
-        let _env_lock = env_lock().lock().expect("env lock");
-        let _env = EnvGuard::set(&[
+        if crate::ran_with_test_env(&[
             ("RED_PRIMARY_COMMIT_POLICY", "ack_n=1"),
             ("RED_REPLICATION_ACK_TIMEOUT_MS", "20"),
             ("RED_COMMIT_FAIL_ON_TIMEOUT", "false"),
-        ]);
+        ]) {
+            return;
+        }
         let data_path = temp_data_path("wire_prepared_ack_n_timeout");
         cleanup(&data_path);
         let runtime = create_primary_runtime(&data_path);
@@ -1288,12 +1256,13 @@ mod tests {
     /// on the frame, that resolution is the server floor.
     #[test]
     fn binary_listener_write_enforces_resolved_request_commit_policy() {
-        let _env_lock = env_lock().lock().expect("env lock");
-        let _env = EnvGuard::set(&[
+        if crate::ran_with_test_env(&[
             ("RED_PRIMARY_COMMIT_POLICY", "ack_n=1"),
             ("RED_REPLICATION_ACK_TIMEOUT_MS", "20"),
             ("RED_COMMIT_FAIL_ON_TIMEOUT", "false"),
-        ]);
+        ]) {
+            return;
+        }
         let data_path = temp_data_path("wire_query_request_commit_policy");
         cleanup(&data_path);
         let runtime = create_primary_runtime(&data_path);
@@ -1858,12 +1827,13 @@ mod tests {
 
     #[test]
     fn binary_bulk_enforces_ack_n_commit_policy_fail_closed() {
-        let _env_lock = env_lock().lock().expect("env lock");
-        let _env = EnvGuard::set(&[
+        if crate::ran_with_test_env(&[
             ("RED_PRIMARY_COMMIT_POLICY", "ack_n=1"),
             ("RED_REPLICATION_ACK_TIMEOUT_MS", "20"),
             ("RED_COMMIT_FAIL_ON_TIMEOUT", "false"),
-        ]);
+        ]) {
+            return;
+        }
         let data_path = temp_data_path("wire_binary_bulk_ack_n_timeout");
         cleanup(&data_path);
         let runtime = create_primary_runtime(&data_path);
@@ -1894,12 +1864,13 @@ mod tests {
 
     #[test]
     fn prevalidated_binary_bulk_enforces_ack_n_commit_policy_fail_closed() {
-        let _env_lock = env_lock().lock().expect("env lock");
-        let _env = EnvGuard::set(&[
+        if crate::ran_with_test_env(&[
             ("RED_PRIMARY_COMMIT_POLICY", "ack_n=1"),
             ("RED_REPLICATION_ACK_TIMEOUT_MS", "20"),
             ("RED_COMMIT_FAIL_ON_TIMEOUT", "false"),
-        ]);
+        ]) {
+            return;
+        }
         let data_path = temp_data_path("wire_prevalidated_bulk_ack_n_timeout");
         cleanup(&data_path);
         let runtime = create_primary_runtime(&data_path);

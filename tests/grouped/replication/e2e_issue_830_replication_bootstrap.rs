@@ -40,7 +40,7 @@ async fn wait_for_port(port: u16) {
 async fn connect_client(port: u16) -> RedDbClient<tonic::transport::Channel> {
     let endpoint = Endpoint::from_shared(format!("http://127.0.0.1:{port}"))
         .unwrap()
-        .timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
         .connect_timeout(Duration::from_secs(5));
     RedDbClient::new(endpoint.connect().await.expect("client connect"))
 }

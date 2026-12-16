@@ -1,6 +1,6 @@
 [package]
 name = "reddb-io-engine"
-version = "1.61.0"
+version = "1.61.1"
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
@@ -22,7 +22,6 @@ reddb-file = { package = "reddb-io-file", path = "../reddb-file", version = "1.0
 reddb-crypto = { workspace = true, optional = true }
 zeroize = "1"
 crc32fast = "1.4"
-hex = "0.4"
 parking_lot = "0.12"
 regex = "1"
 

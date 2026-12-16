@@ -204,3 +204,27 @@ pub use crate::server::{RedDBServer, ServerOptions, ServerReplicationState};
 pub use reddb_file::{TimelineHistory, TimelineId};
 
 pub use crate::storage::*;
+
+/// Process-wide environment must be set before any runtime or worker starts.
+#[cfg(all(test, not(target_family = "wasm")))]
+fn ran_with_test_env(vars: &[(&str, &str)]) -> bool {
+    const CHILD: &str = "REDDB_ISOLATED_ENV_TEST";
+    let thread = std::thread::current();
+    let name = thread.name().expect("named test thread");
+    if std::env::var(CHILD).as_deref() == Ok(name) {
+        return false;
+    }
+    let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+        .args(["--exact", name])
+        .env(CHILD, name)
+        .envs(vars.iter().copied())
+        .output()
+        .expect("run isolated environment test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{name}: {stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    true
+}

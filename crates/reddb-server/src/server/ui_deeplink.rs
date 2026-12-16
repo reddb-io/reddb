@@ -190,8 +190,17 @@ fn canonicalize_file_uri(input: &str, cwd: &Path) -> Result<String, String> {
         return Err("file:// URI has no path".to_string());
     }
 
+    // file:///C:/... has a URI root before the drive prefix. Treating "C:"
+    // as a normal component would turn the result into a drive-relative path.
+    #[cfg(windows)]
+    let path_part = match path_part.as_bytes() {
+        [b'/', drive, b':', b'/', ..] if drive.is_ascii_alphabetic() => &path_part[1..],
+        _ => path_part,
+    };
     let raw = Path::new(path_part);
-    let absolute = if raw.is_absolute() {
+    // A slash-prefixed URI already specifies the root. Joining it to
+    // a Windows cwd would silently prepend the cwd's drive.
+    let absolute = if raw.has_root() {
         raw.to_path_buf()
     } else {
         cwd.join(raw)
@@ -211,7 +220,13 @@ fn canonicalize_file_uri(input: &str, cwd: &Path) -> Result<String, String> {
     let rendered = normalized
         .to_str()
         .ok_or_else(|| "resolved path is not valid UTF-8".to_string())?;
-    Ok(format!("file://{rendered}"))
+    #[cfg(windows)]
+    let rendered = rendered.replace('\\', "/");
+    if rendered.starts_with('/') {
+        Ok(format!("file://{rendered}"))
+    } else {
+        Ok(format!("file:///{rendered}"))
+    }
 }
 
 /// The production [`DeepLinkEnv`]: probes the OS for the `redui://` handler and
@@ -394,6 +409,19 @@ mod tests {
             canonicalize_target_uri("file:///abs/data.rdb", cwd).unwrap(),
             "file:///abs/data.rdb"
         );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn canonicalize_windows_drive_round_trips_through_the_wire_parser() {
+        let cwd = Path::new(r"C:\work\project");
+        let uri = canonicalize_target_uri(r"..\db\data.rdb", cwd).unwrap();
+        assert_eq!(uri, "file:///C:/work/db/data.rdb");
+        assert_eq!(canonicalize_target_uri(&uri, cwd).unwrap(), uri);
+        let reddb_wire::ConnectionTarget::File { path } = reddb_wire::parse(&uri).unwrap() else {
+            panic!("local file expected");
+        };
+        assert_eq!(path, Path::new(r"C:\work\db\data.rdb"));
     }
 
     #[test]

@@ -58,6 +58,23 @@ fn seed_documents(rt: &RedDBRuntime, collection: &str) {
     }
 }
 
+#[test]
+fn repeated_document_inserts_keep_single_scalar_values_inside_their_containers() {
+    let rt = runtime();
+    rt.execute_query("CREATE DOCUMENT cached_docs").unwrap();
+    for score in [10, 20, 10] {
+        rt.execute_query(&format!(
+            r#"INSERT INTO cached_docs DOCUMENT VALUES ({{"score":{score}}})"#
+        ))
+        .expect("one JSON field is not a scalar bind");
+    }
+    let page = rt
+        .execute_query("SELECT SUM(body.score) AS total FROM cached_docs")
+        .unwrap();
+    assert_eq!(page.result.records.len(), 1);
+    assert_eq!(first_numeric_for(&page.result.records[0], &["total"]), 40.0);
+}
+
 // Bullet 1: each aggregate produces the expected result over a doc collection.
 // COUNT(*) over the whole collection.
 #[test]

@@ -1697,11 +1697,11 @@ fn multi_trunk_recovery_reuses_every_page_without_growing() {
         .page_count()
         .expect("valid multi-trunk recovery fixture");
     let baseline = initial
-        .with_file(|file| file.durable.borrow().clone())
+        .with_file(|file| file.durable.take())
         .expect("valid multi-trunk recovery fixture");
     drop(initial);
-    for damaged_copy in 0..PAGED_SUPERBLOCK_SLOT_COUNT {
-        let mut image = baseline.clone();
+    let original_len = baseline.len();
+    let recover = |damaged_copy: usize, mut image: Vec<u8>| {
         for cycle in 0..3 {
             let store = open(Some(image));
             let recovered: Vec<_> = ids.iter().copied().collect();
@@ -1717,7 +1717,7 @@ fn multi_trunk_recovery_reuses_every_page_without_growing() {
             // The free-page counter excludes the trunk pages themselves.
             // The allocation-ID oracle below must recover those pages too.
             image = store
-                .with_file(|file| file.durable.borrow().clone())
+                .with_file(|file| file.durable.take())
                 .expect("valid multi-trunk recovery fixture");
             drop(store);
             image[damaged_copy * PAGED_SUPERBLOCK_SLOT_SIZE + 64] ^= 1;
@@ -1765,11 +1765,11 @@ fn multi_trunk_recovery_reuses_every_page_without_growing() {
             );
             store.sync().expect("valid multi-trunk recovery fixture");
             image = store
-                .with_file(|file| file.durable.borrow().clone())
+                .with_file(|file| file.durable.take())
                 .expect("valid multi-trunk recovery fixture");
             assert_eq!(
                 image.len(),
-                baseline.len(),
+                original_len,
                 "file grew in reuse cycle {cycle}"
             );
             drop(store);
@@ -1796,8 +1796,23 @@ fn multi_trunk_recovery_reuses_every_page_without_growing() {
                 );
             }
             image = store
-                .with_file(|file| file.durable.borrow().clone())
+                .with_file(|file| file.durable.take())
                 .expect("valid multi-trunk recovery fixture");
+        }
+    };
+    // Each fallback starts from the same immutable image. Reuse cycles within
+    // one fallback must still run in order, each reopening the previous image.
+    if std::thread::available_parallelism().is_ok_and(|n| n.get() > 1) {
+        std::thread::scope(|scope| {
+            for damaged_copy in 0..PAGED_SUPERBLOCK_SLOT_COUNT {
+                let image = baseline.clone();
+                scope.spawn(move || recover(damaged_copy, image));
+            }
+            drop(baseline);
+        });
+    } else {
+        for damaged_copy in 0..PAGED_SUPERBLOCK_SLOT_COUNT {
+            recover(damaged_copy, baseline.clone());
         }
     }
 }

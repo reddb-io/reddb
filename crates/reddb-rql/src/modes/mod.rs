@@ -9,14 +9,14 @@
 //! - Natural: Natural language queries
 //!
 //! # Example
-//! ```ignore
+//! ```rust
 //! use reddb_rql::modes::{detect_mode, QueryMode, parse_multi};
 //!
 //! let query = "g.V().has('name', 'alice').out('knows')";
 //! let mode = detect_mode(query);
 //! assert_eq!(mode, QueryMode::Gremlin);
 //!
-//! let result = parse_multi(query)?;
+//! let result = parse_multi(query).unwrap();
 //! ```
 
 pub mod detect;

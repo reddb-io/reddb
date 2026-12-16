@@ -8,10 +8,42 @@ is scheduled.
 | Purpose | Workflows |
 | --- | --- |
 | PR feedback and issue routing | `quick-checks.yml`, `red-issues-needs-triage.yml` |
-| Manual cross-platform CI | `ci.yml` (use `full_ci=true` for the full suite) |
-| Versioning and publishing | `changesets.yml`, `release.yml`, `release-candidate.yml`, `grpc-runtime-release.yml` |
+| Manual cross-platform CI and individual component checks | `ci.yml` |
+| Versioning and publishing | `changesets.yml`, `release.yml` |
 | Deploy the verified release site | `docs.yml` |
-| Shared builds and release tests | `browser-release.yml`, `driver-release-tests.yml`, `nano-release.yml` |
+
+## Manual checks
+
+Choose `CI` and leave `component` set to `none` for normal CI. Use
+`full_ci=true` for the full suite. For a single check, use one of the
+following commands with the other inputs at their defaults.
+
+```sh
+gh workflow run ci.yml -f component=browser
+gh workflow run ci.yml -f component=drivers
+gh workflow run ci.yml -f component=images
+gh workflow run ci.yml -f nano_only=true
+```
+
+## Release channels
+
+Tag pushes still use the stable release path. Manual `stable` and `next`
+dispatches retain their version and registry controls. Only `stable` accepts
+`build_only=true`. Use `preview_platforms=true` to inspect platform selection
+without publishing anything.
+
+The two manual candidate modes publish artifacts. Both ignore `version` and
+`publish_cargo` and run independently of the stable platform matrix.
+
+| Command | Published output |
+| --- | --- |
+| `gh workflow run release.yml -f channel=rc` | Linux x86_64 GitHub pre-release and npm packages tagged `rc`. The version uses the manifest version and the Release run number. No crates.io upload. |
+| `gh workflow run release.yml -f channel=staging` | Signed Linux amd64 server image tagged `stg-<commit>` in GHCR and a qualification receipt. No GitHub release or npm publish. |
+
+Published server, client and staging images are checked by digest. The
+[image check](../actions/check-images/action.yml), [driver tests](../actions/driver-release-tests/action.yml),
+[Browser build](../actions/browser-release/action.yml) and [Nano firmware build](../actions/nano-release/action.yml)
+run as composite actions inside their parent jobs.
 
 ## Local checks
 
@@ -72,13 +104,13 @@ gh workflow run release.yml --repo reddb-io/reddb --ref <branch> \
 `build_only` defaults to the checked-out version and skips every publishing
 job plus public-release asset verification. Binary builds, native smoke tests,
 checksums, driver tests, the Browser package, the site with its playground
-and the non-blocking artifact-size report still execute. Normal tag/manual releases
+and the non-blocking binary size report still execute. Normal tag/manual releases
 retain their publication conditions. Rust compilation uses two concurrent jobs
 on standard runners; the native runner capacity is recorded in job summaries.
 
 ## Release components
 
-Full CI and stable releases run `browser-release.yml` to test the packed
+Full CI and stable releases run the Browser action to test the packed
 Browser engines in Chromium, Firefox and WebKit and the in-memory SDK on
 Node.js, Bun and Deno. A local workerd test checks the precompiled module.
 Stable releases with Linux x64 enabled use the packed engine and three
@@ -87,7 +119,7 @@ documentation with that same tarball before publishing. The Pages deployment
 on `main` verifies the site archive against `SHA256SUMS` and deploys it without
 rebuilding. The release waits for the deployment result.
 
-Full CI and stable releases also call `nano-release.yml`. To exercise just
+Full CI and stable releases also call the Nano action. To exercise just
 the MCU host tests and the Nano ESP32 cross-build, dispatch `ci.yml` with
 `nano_only=true`. The stable release builds firmware in parallel. The optional
 `publish-nano` job attaches the archive and its own `.sha256` file after the

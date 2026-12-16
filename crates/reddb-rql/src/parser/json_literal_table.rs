@@ -354,6 +354,18 @@ fn raw_newline_in_string_documented_lenient() {
 }
 
 #[test]
+fn legacy_literal_is_canonical_before_storage_and_external_json_stays_strict() {
+    let raw = "{\"nested\":{\"x\":0,\"\\u0078\":1},\"text\":\"a\r\nb\"}";
+    let sql = format!("INSERT INTO t (body) VALUES ({raw})");
+    let Value::Json(bytes) = parse_first_value(&sql) else {
+        panic!("expected a JSON literal");
+    };
+    assert_eq!(bytes, br#"{"nested":{"x":1},"text":"a\r\nb"}"#);
+    assert!(reddb_types::utils::json::parse_json(raw).is_err());
+    assert!(reddb_types::utils::json::parse_json(std::str::from_utf8(&bytes).unwrap()).is_ok());
+}
+
+#[test]
 fn err_trailing_chars_after_object() {
     // `{...}xyz` — trailing junk after the literal becomes garbage tokens
     // for the SQL grammar, which then errors at the ` ) ` it expects.

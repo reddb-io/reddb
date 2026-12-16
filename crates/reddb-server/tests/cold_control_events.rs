@@ -275,6 +275,18 @@ fn cold_audit_does_not_hide_corrupt_backing_pages() {
     let error = result.expect_err("corruption must not look like an empty ledger");
     assert!(error.to_string().to_lowercase().contains("page"), "{error}");
     assert_no_query_buffers(&runtime);
+    let fenced = runtime
+        .execute_query("SELECT * FROM red.control_events")
+        .expect_err("restoring bytes alone must not clear a failed proof");
+    assert!(
+        fenced.to_string().contains("proof mutation failed"),
+        "{fenced}"
+    );
+    let options = runtime.db().options().clone();
+    drop(pager);
+    drop(manager);
+    drop(runtime);
+    let runtime = RedDBRuntime::with_options(options).expect("reopen after repair");
     assert_eq!(
         runtime
             .execute_query("SELECT * FROM red.control_events")

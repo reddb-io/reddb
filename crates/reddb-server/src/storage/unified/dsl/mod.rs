@@ -12,9 +12,10 @@
 //!
 //! # Examples
 //!
-//! ```ignore
-//! use reddb::storage::dsl::*;
-//!
+//! ```rust
+//! use reddb_server::storage::{Query as Q, RefType, Store};
+//! let store = std::sync::Arc::new(Store::new());
+//! let embedding = vec![0.1, 0.2];
 //! // Vector similarity + metadata filter
 //! let results = Q::similar_to(&embedding, 10)
 //!     .in_collection("vulnerabilities")
@@ -26,15 +27,15 @@
 //! let paths = Q::from_node("web-server-1")
 //!     .traverse("CONNECTS_TO")
 //!     .depth(3)
-//!     .ranked_by(&attack_vector_embedding)
+//!     .ranked_by(&embedding)
 //!     .execute(&store)?;
 //!
-//! // Combined: find similar CVEs, expand to affected hosts
-//! let context = Q::similar_to(&cve_embedding, 5)
+//! // Follow typed references from the vector matches.
+//! let context = Q::similar_to(&embedding, 5)
 //!     .expand_via(RefType::VectorToNode)
 //!     .expand_via(RefType::NodeToRow)
-//!     .with_weights(vector: 0.6, graph: 0.3, table: 0.1)
 //!     .execute(&store)?;
+//! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
 mod builders;
@@ -70,18 +71,21 @@ use super::entity::{EntityId, RefType};
 ///
 /// # Examples
 ///
-/// ```ignore
+/// ```rust
+/// use reddb_server::storage::Query as Q;
+///
+/// let embedding = vec![0.1, 0.2];
 /// // Vector similarity search
-/// Q::similar_to(&embedding, 10)
+/// Q::similar_to(&embedding, 10);
 ///
 /// // Start from a graph node
-/// Q::from_node("node-label")
+/// Q::from_node("node-label");
 ///
 /// // Filter table rows
-/// Q::table("hosts").where_("status").equals("active")
+/// Q::table("hosts").where_("status").equals("active");
 ///
 /// // Full collection scan
-/// Q::all_in("vulnerabilities")
+/// Q::all_in("vulnerabilities");
 /// ```
 pub struct Q;
 
@@ -133,11 +137,14 @@ impl Q {
     /// document fields support path-based filtering through the table query DSL.
     ///
     /// # Example
-    /// ```ignore
+    /// ```rust
+    /// use reddb_server::storage::{Query as Q, Store};
+    /// let store = std::sync::Arc::new(Store::new());
     /// let results = Q::document("articles")
     ///     .where_("title").equals("Hello World")
     ///     .limit(10)
     ///     .execute(&store)?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn document(collection: impl Into<String>) -> TableQueryBuilder {
         TableQueryBuilder::new(collection)
@@ -146,7 +153,10 @@ impl Q {
     /// Key-Value operations on a collection
     ///
     /// # Examples
-    /// ```ignore
+    /// ```rust
+    /// use reddb_types::Value;
+    /// use reddb_server::storage::{Query as Q, Store};
+    /// let store = std::sync::Arc::new(Store::new());
     /// // Get a value
     /// let result = Q::kv("config").get("theme").execute(&store)?;
     ///
@@ -158,6 +168,7 @@ impl Q {
     ///
     /// // List all KV pairs
     /// let result = Q::kv("config").list().execute(&store)?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn kv(collection: impl Into<String>) -> KvQueryBuilder {
         KvQueryBuilder::new(collection)
@@ -173,13 +184,18 @@ impl Q {
     /// Efficiently chains queries across Vector → Graph → Table (or any order).
     ///
     /// # Example
-    /// ```ignore
+    /// ```rust
+    /// use reddb_server::storage::{Query as Q, Store};
+    /// let store = std::sync::Arc::new(Store::new());
     /// // Find CVEs similar to vector, traverse to affected hosts, get host records
+    /// let cve_embedding = vec![0.1, 0.2];
     /// let results = Q::cross_modal()
     ///     .start_vector(&cve_embedding, 10)
     ///     .traverse("AFFECTS", 2)
     ///     .join_table("hosts")
+    ///     .with_weights(0.6, 0.3, 0.1)
     ///     .execute(&store)?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn cross_modal() -> ThreeWayJoinBuilder {
         ThreeWayJoinBuilder::new()

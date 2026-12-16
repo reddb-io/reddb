@@ -2,7 +2,8 @@
   declare const __FLIGHT_SAMPLE_SIZE__: { downloadMB: number; storageMB: number }
 </script>
 <script lang="ts">
-  import { Heading } from '@reddb-io/design-system/base'
+  import { label, select } from '@reddb-io/design-system/base/recipes'
+  import { Checkbox, Heading, Progress } from '@reddb-io/design-system/base'
   import Input from '../vendor/docs-ds/kits/base/dist/src/Input.svelte'
   import Drawer from '../vendor/docs-ds/kits/base/dist/src/Drawer.svelte'
   import Button from '../vendor/docs-ds/kits/base/dist/src/Button.svelte'
@@ -103,7 +104,7 @@
       <div class="explorer-setup">
         <div class="connection-progress">
           <p role="status">{progress.label}</p>
-          <progress aria-label={progress.label} max="1" value={progress.fraction}></progress>
+          <Progress label={progress.label} max={1} value={progress.fraction} summary={false} />
         </div>
       </div>
     {:else if setup}
@@ -123,7 +124,7 @@
     <div class="tools-row">
       <Button variant="secondary" disabled={busy} onclick={browse}>{collections ? 'Refresh collections' : 'Browse collections'}</Button>
       {#if collections?.length}
-        <label>Collection <select aria-label="Collection" disabled={busy} value={collections?.some(item => item.name === title) ? title : ''} onchange={e => { preferredView = 'auto'; inspect(e.currentTarget.value) }}>
+        <label class={label()}>Collection <select class={select({ size: 'sm', class: 'w-auto max-w-full' })} aria-label="Collection" disabled={busy} value={collections?.some(item => item.name === title) ? title : ''} onchange={e => { preferredView = 'auto'; inspect(e.currentTarget.value) }}>
           <option value="" disabled>Choose a collection</option>
           {#each models as model}
             <optgroup label={'Model · ' + model}>
@@ -136,24 +137,24 @@
       {#if !result?.transaction}<Button variant="ghost" icon="pencil" disabled={busy} onclick={edit}>Edit SQL</Button>{/if}
     </div>
     {#if flight && cityCount}
-      <label class="city-search">Find a city or airport
+      <label class={label({ class: 'city-search' })}>Find a city or airport
         <Input size="sm" type="search" bind:value={cityFilter} placeholder="City, country or airport code" />
         <span>{cityCount.toLocaleString('en-US')} cities</span>
       </label>
       {#if cityFilter.trim() && !matches.length}<p role="status">No matching city or airport.</p>{/if}
       <div class="tools-row" role="group" aria-label="Flight itinerary">
-        <label>From <select aria-label="Departure city" value={source} disabled={busy} onchange={e => { source = e.currentTarget.value; rerun() }}>
+        <label class={label()}>From <select class={select({ size: 'sm', class: 'w-auto max-w-full' })} aria-label="Departure city" value={source} disabled={busy} onchange={e => { source = e.currentTarget.value; rerun() }}>
           {#each cityOptions as city}<option value={city}>{city}</option>{/each}
         </select></label>
-        <label>To <select aria-label="Arrival city" value={target} disabled={busy} onchange={e => { target = e.currentTarget.value; rerun() }}>
+        <label class={label()}>To <select class={select({ size: 'sm', class: 'w-auto max-w-full' })} aria-label="Arrival city" value={target} disabled={busy} onchange={e => { target = e.currentTarget.value; rerun() }}>
           {#each cityOptions as city}<option value={city}>{city}</option>{/each}
         </select></label>
-        <label>Optimize for <select aria-label="Route criterion" value={mode} disabled={busy} onchange={e => { mode = e.currentTarget.value; rerun() }}>
+        <label class={label()}>Optimize for <select class={select({ size: 'sm', class: 'w-auto max-w-full' })} aria-label="Route criterion" value={mode} disabled={busy} onchange={e => { mode = e.currentTarget.value; rerun() }}>
           <option value="flight-stops">Fewest connections</option><option value="flight-fare">Lowest fare</option>
         </select></label>
       </div>
     {:else if mode === 'bfs'}
-      <div class="tools-row"><label>From <input bind:value={source}></label><label>To <input bind:value={target}></label>
+      <div class="tools-row"><label class={label()}>From <Input size="sm" bind:value={source} /></label><label class={label()}>To <Input size="sm" bind:value={target} /></label>
         <Button variant="secondary" disabled={busy} onclick={rerun}>Find path</Button></div>
     {/if}
     </section>
@@ -167,14 +168,14 @@
       {#if result.series || result.points}<DocsNativeValues {result} inspect={inspectNative}/>{/if}
       {#if result.nativeType}
         <section class="visualization" aria-label={'Native ' + result.nativeType + ' value'}>
-          <div class="view-toolbar"><h3>{result.nativeType}</h3></div>
+          <div class="view-toolbar"><Heading level={3}>{result.nativeType}</Heading></div>
           {#if result.nativeType === 'TIMESERIES' && result.rows.length}<pre class="json-document"><code>{JSON.stringify(Object.fromEntries(result.columns.map((key, i) => [key, result.rows[0][i]])), null, 2)}</code></pre>
           {:else if singleCell !== undefined}<pre class="json-document"><code>{json ?? String(singleCell)}</code></pre>
           {:else}<p class="tool-message">This record is no longer in the local database.</p>{/if}
         </section>
       {:else if !flight || result.rows.length}
       <section class="visualization" aria-label={labels[view] + ' visualization'}>
-      <div class="tools-row view-toolbar"><h3>{headings[view]}</h3>
+      <div class="tools-row view-toolbar"><Heading level={3}>{headings[view]}</Heading>
       {#if edges || json || result.collectionView}
         <Button variant="secondary" aria-pressed={view === 'table'} onclick={() => preferredView = 'table'}>Table view</Button>
       {/if}
@@ -185,7 +186,7 @@
       {/if}
       {#if edges}
         <Button variant="secondary" aria-pressed={view === 'graph'} onclick={() => preferredView = 'graph'}>Graph view</Button>
-        {#if result.path && view === 'graph' && mode !== 'route-lab'}<label><input type="checkbox" bind:checked={pathOnly} style="width:auto"> Route only</label>{/if}
+        {#if result.path && view === 'graph' && mode !== 'route-lab'}<Checkbox label="Route only" bind:checked={pathOnly} />{/if}
       {/if}</div>
       {#if view === 'documents' || view === 'kv'}
         {#key result}<DocsCollectionValues {result} {view}/>{/key}

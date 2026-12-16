@@ -271,7 +271,7 @@ fn vector_checkpoint_options(path: &std::path::Path, paged: bool) -> RedDBOption
             .with_storage_profile(reddb::StorageDeployPreset::Serverless.selection())
             .expect("paged profile")
     } else {
-        options
+        options.with_bounded_disk_residency(false)
     }
 }
 

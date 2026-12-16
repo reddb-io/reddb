@@ -1,0 +1,44 @@
+# Independent reference implementations for compatibility tests only.
+# Keep these out of the server, drivers and workspace dependency graph.
+[workspace]
+
+[package]
+name = "primitive-compat"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "lib.rs"
+test = false
+doctest = false
+
+[[test]]
+name = "compat"
+path = "compat.rs"
+
+[[test]]
+name = "limits"
+path = "limits.rs"
+
+[[test]]
+name = "upstream"
+path = "upstream/main.rs"
+
+[[test]]
+name = "base64_tables"
+path = "../../crates/reddb-types/src/encoding/base64.rs"
+
+[[test]]
+name = "regressions"
+path = "regressions.rs"
+
+[[example]]
+name = "json_probe"
+path = "json_probe.rs"
+
+[dev-dependencies]
+base64 = "=0.22.1"
+hex = "=0.4.3"
+itoa = "=1.0.18"
+strsim = "=0.11.1"

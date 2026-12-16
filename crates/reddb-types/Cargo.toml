@@ -1,6 +1,6 @@
 [package]
 name = "reddb-io-types"
-version = "1.61.0"
+version = "1.61.1"
 edition.workspace = true
 authors.workspace = true
 description = "RedDB logical type system: the neutral keystone vocabulary — Value, DataType, SqlTypeName, TypeModifier, TypeCategory, ValueError, Row — depended on by every authority crate and depending on none."
@@ -30,6 +30,10 @@ criterion = { version = "0.8", features = ["html_reports"] }
 
 [[bench]]
 name = "array_display_bench"
+harness = false
+
+[[bench]]
+name = "primitives"
 harness = false
 
 [lints]

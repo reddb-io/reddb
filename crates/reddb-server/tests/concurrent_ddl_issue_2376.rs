@@ -129,6 +129,10 @@ fn replay_round(round: u32) {
     let db_path = dir.path().join("data.rdb");
     {
         let runtime = open_paged(&db_path);
+        assert_eq!(
+            runtime.lock_manager().config().default_timeout,
+            ROUND_DEADLINE
+        );
         let errors = replay_concurrently(&runtime);
         assert!(
             errors.is_empty(),
@@ -149,6 +153,25 @@ fn replay_round(round: u32) {
 
 #[test]
 fn concurrent_migration_replay_keeps_system_trees_and_ddl_healthy() {
+    // The round watchdog bounds the whole replay, including catalog waits.
+    // Only this child gets that budget. The separate timeout test below
+    // exercises the normal lock deadline and checks that rejection is atomic.
+    const KEY: &str = "REDDB_CONCURRENCY_LOCKING_DEADLOCK_TIMEOUT_MS";
+    let budget = ROUND_DEADLINE.as_millis().to_string();
+    if std::env::var(KEY).as_ref() != Ok(&budget) {
+        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args(["--exact", std::thread::current().name().expect("test name")])
+            .env(KEY, budget)
+            .output()
+            .expect("run concurrent migrations");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
     // Two rounds make the regression near-certain to surface. A torn tree
     // can also send the rebuild into an endless leaf walk (the server
     // "wedge" in #2376), so each round runs under a watchdog.

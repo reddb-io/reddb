@@ -68,36 +68,58 @@ fn append_only_retention_deletes_expired_rows_without_external_segments() {
         ))
         .unwrap();
     runtime.flush().expect("live row checkpoint");
-    let manager = runtime.db().store().get_collection("events").unwrap();
+    // Physical counts include MVCC tombstones until compaction. Scan without
+    // the SQL retention filter to prove that the sweeper deleted the row.
+    let live_ids = |rt: &RedDBRuntime| {
+        let mut ids = Vec::new();
+        rt.db()
+            .store()
+            .get_collection("events")
+            .unwrap()
+            .try_scan_for_each(None, usize::MAX, |entity| {
+                ids.push(
+                    entity
+                        .data
+                        .as_row()
+                        .unwrap()
+                        .get_field("id")
+                        .unwrap()
+                        .clone(),
+                );
+                true
+            })
+            .unwrap();
+        ids
+    };
     // A tick deliberately yields when a background checkpoint owns the
     // publication fence. Retry bounded work instead of assuming immediate entry.
     for _ in 0..100 {
         runtime.sweep_retention_tick(1000);
-        if manager.count() == 1 {
+        if live_ids(&runtime) == [Value::Integer(2)] {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    assert_eq!(manager.count(), 1);
+    assert_eq!(live_ids(&runtime), [Value::Integer(2)]);
     assert!(runtime.execute_query("DELETE FROM events").is_err());
-    let result = runtime.execute_query("SELECT rows_swept_total, segments_retired_total FROM red.retention WHERE name = 'events'").unwrap();
+    let result = runtime.execute_query("SELECT rows_swept_total, segments_retired_total, expired_row_count_estimate FROM red.retention WHERE name = 'events'").unwrap();
     let row = &result.result.records[0];
     assert_eq!(
         row.get("rows_swept_total"),
         Some(&Value::UnsignedInteger(1))
     );
     assert_eq!(
+        row.get("expired_row_count_estimate"),
+        Some(&Value::UnsignedInteger(0))
+    );
+    assert_eq!(
         row.get("segments_retired_total"),
         Some(&Value::UnsignedInteger(0))
     );
     runtime.flush().unwrap();
-    drop(manager);
     drop(runtime);
     let cold = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
-    assert_eq!(
-        cold.db().store().get_collection("events").unwrap().count(),
-        1
-    );
+    assert_eq!(live_ids(&cold), [Value::Integer(2)]);
     assert_eq!(
         cold.execute_query("SELECT id FROM events")
             .unwrap()

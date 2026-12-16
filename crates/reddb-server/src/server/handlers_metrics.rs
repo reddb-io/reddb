@@ -6,6 +6,7 @@ use crate::runtime::batch_insert::{
 };
 use crate::storage::timeseries::retention::DownsamplePolicy;
 use prost::Message;
+use reddb_types::encoding::hex;
 use std::collections::{HashMap, HashSet};
 
 // Prometheus Remote Write uses this exact NaN payload as a staleness marker.

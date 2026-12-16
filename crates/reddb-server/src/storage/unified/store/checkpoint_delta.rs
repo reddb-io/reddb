@@ -1203,6 +1203,18 @@ impl UnifiedStore {
                 .get(&key, usize::MAX)
                 .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
             let metadata = manager.get_metadata(id);
+            let cached = retained.rows.get(&(collection.to_owned(), id));
+            let reference = retained.references.get(collection, id);
+            // RER1 omits the reference vocabulary. Both plain and paged
+            // writers can produce it, with different encodings of the body.
+            let plain_record = reference.map_or_else(
+                || {
+                    cached.is_some_and(|bytes| {
+                        reddb_file::NativeEntityRecordFrame::has_plain_header(bytes)
+                    })
+                },
+                |proof| proof.plain_record,
+            );
             let mut defer = false;
             let row = manager.get_with(id, |entity| {
                 if current.pending_vault.contains(&id)
@@ -1211,8 +1223,15 @@ impl UnifiedStore {
                     defer = true;
                     return None;
                 }
-                let raw =
-                    Self::serialize_entity_record(entity, metadata.as_ref(), self.format_version());
+                let raw = if plain_record {
+                    reddb_engine::storage::metadata_codec::serialize_entity_record(
+                        entity,
+                        metadata.as_ref(),
+                        self.format_version(),
+                    )
+                } else {
+                    Self::serialize_entity_record(entity, metadata.as_ref(), self.format_version())
+                };
                 let normalize_branch = entity.branch_version().is_some_and(|branch| {
                     branch
                         .deletions
@@ -1236,7 +1255,7 @@ impl UnifiedStore {
                         self.format_version(),
                         compression,
                     ))
-                } else if compression.is_some() {
+                } else if plain_record || compression.is_some() {
                     let encoded = serialize_paged_entity_record_with_compression(
                         entity,
                         metadata.as_ref(),
@@ -1247,7 +1266,10 @@ impl UnifiedStore {
                 } else {
                     None
                 };
-                Some((raw, projected))
+                // Only an unmodified paged image may serve as an alternate
+                // WAL proof. Never accept a normalized or compressed projection.
+                let paged_proof = plain_record && !defer && compression.is_none();
+                Some((raw, projected, paged_proof))
             });
             if defer {
                 deferred.push(id);
@@ -1258,7 +1280,7 @@ impl UnifiedStore {
                 }
                 continue;
             };
-            let Some((raw, projected)) = row else {
+            let Some((raw, projected, paged_proof)) = row else {
                 if existing.is_some() {
                     return declined("a removed row is still published");
                 }
@@ -1267,21 +1289,23 @@ impl UnifiedStore {
             if existing.as_ref() == Some(projected.as_ref().unwrap_or(&raw)) {
                 continue;
             }
-            let source = if retained.rows.get(&(collection.to_owned(), id)) == Some(&raw) {
-                SparseCheckpointValue::Cached
-            } else if let (Some(commit), Some(reference)) =
-                (&self.commit, retained.references.get(collection, id))
-            {
-                if !commit
-                    .checkpoint_row_matches(reference, &raw)
-                    .map_err(StoreError::Io)?
-                {
-                    return declined("a changed row differs from its WAL record");
-                }
-                SparseCheckpointValue::Wal(reference)
-            } else {
-                return declined("a changed row has no retained WAL record");
-            };
+            let alternative = projected.as_ref().filter(|_| paged_proof);
+            let source =
+                if cached == Some(&raw) || alternative.is_some_and(|bytes| cached == Some(bytes)) {
+                    SparseCheckpointValue::Cached
+                } else if let (Some(commit), Some(reference)) = (&self.commit, reference) {
+                    if !commit.checkpoint_row_matches(reference, &raw)?
+                        && !match alternative {
+                            Some(bytes) => commit.checkpoint_row_matches(reference, bytes)?,
+                            None => false,
+                        }
+                    {
+                        return declined("a changed row differs from its WAL record");
+                    }
+                    SparseCheckpointValue::Wal(reference)
+                } else {
+                    return declined("a changed row has no retained WAL record");
+                };
             let source = if let Some(projected) = projected {
                 projected_bytes = projected_bytes.saturating_add(projected.capacity());
                 if projected_bytes > 8 * 1024 * 1024 {

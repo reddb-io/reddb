@@ -21,12 +21,22 @@ impl ResidentStore {
         pending_versions: &HashSet<EntityId>,
         excluded_xids: &HashSet<u64>,
     ) -> HashSet<EntityId> {
+        self.try_excluded_graph_ids(pending_versions, excluded_xids, false)
+            .expect("resident projection does not read pages")
+    }
+
+    fn try_excluded_graph_ids(
+        &self,
+        pending_versions: &HashSet<EntityId>,
+        excluded_xids: &HashSet<u64>,
+        include_backing: bool,
+    ) -> Result<HashSet<EntityId>, StoreError> {
         let mut hidden = HashSet::new();
         if pending_versions.is_empty() && excluded_xids.is_empty() {
-            return hidden;
+            return Ok(hidden);
         }
         for manager in self.collections.read().values() {
-            manager.for_each_entity(|entity| {
+            let mut visit = |entity: &UnifiedEntity| {
                 if matches!(entity.data, EntityData::Node(_) | EntityData::Edge(_))
                     && (pending_versions.contains(&entity.id)
                         || excluded_xids.contains(&entity.xmin))
@@ -34,9 +44,14 @@ impl ResidentStore {
                     hidden.insert(entity.id);
                 }
                 true
-            });
+            };
+            if include_backing && manager.has_backing() {
+                manager.try_for_each_physical_with_metadata(|entity, _| visit(entity))?;
+            } else {
+                manager.for_each_entity(visit);
+            }
         }
-        hidden
+        Ok(hidden)
     }
 
     /// Return a complete recovery target only after decoding succeeds. Hosts
@@ -248,21 +263,47 @@ impl ResidentStore {
         select: impl Fn(&str) -> Option<super::metadata_codec::DenseCheckpointRows>,
         before_footer: impl FnOnce(),
     ) -> Vec<u8> {
-        self.snapshot_bytes_with_aux(pending_versions, excluded_xids, select, None, before_footer)
+        self.try_snapshot_bytes_with_compression(
+            pending_versions,
+            excluded_xids,
+            select,
+            before_footer,
+        )
+        .expect("resident snapshots have no fallible page reads")
+    }
+
+    /// Hosts with disk-backed collections must propagate read errors before
+    /// publishing the snapshot or changing its advertised format.
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn try_snapshot_bytes_with_compression(
+        &self,
+        pending_versions: &HashSet<EntityId>,
+        excluded_xids: &HashSet<u64>,
+        select: impl Fn(&str) -> Option<super::metadata_codec::DenseCheckpointRows>,
+        before_footer: impl FnOnce(),
+    ) -> Result<Vec<u8>, StoreError> {
+        self.try_snapshot_bytes_with_aux(
+            pending_versions,
+            excluded_xids,
+            select,
+            None,
+            before_footer,
+        )
     }
 
     /// Include optional snapshot-only metadata without mutating the live WAL catalog.
     #[allow(clippy::cast_possible_truncation)]
-    pub fn snapshot_bytes_with_aux(
+    pub fn try_snapshot_bytes_with_aux(
         &self,
         pending_versions: &HashSet<EntityId>,
         excluded_xids: &HashSet<u64>,
         select: impl Fn(&str) -> Option<super::metadata_codec::DenseCheckpointRows>,
         auxiliary: Option<&[u8]>,
         before_footer: impl FnOnce(),
-    ) -> Vec<u8> {
+    ) -> Result<Vec<u8>, StoreError> {
         let mut buf = Vec::new();
-        let hidden_graph_ids = self.snapshot_excluded_graph_ids(pending_versions, excluded_xids);
+        let hidden_graph_ids =
+            self.try_excluded_graph_ids(pending_versions, excluded_xids, true)?;
 
         // Version 9 includes explicit table-row logical identity plus MVCC
         // xmin/xmax alongside the V7 metadata envelope.
@@ -288,7 +329,7 @@ impl ResidentStore {
             let schema = manager.column_schema();
             let mut records = Vec::new();
             let mut count = 0u32;
-            manager.for_each_entity_with_metadata_in_id_order(|entity, metadata| {
+            manager.try_for_each_physical_with_metadata(|entity, metadata| {
                 if pending_versions.contains(&entity.id) || excluded_xids.contains(&entity.xmin) {
                     return true;
                 }
@@ -334,7 +375,7 @@ impl ResidentStore {
                 names.write_record(&mut records, &record);
                 count += 1;
                 true
-            });
+            })?;
             reddb_file::encode_native_dump_collection_header(&mut buf, name, count);
             buf.extend_from_slice(&records);
             if let Some(signature) = signature {
@@ -404,7 +445,7 @@ impl ResidentStore {
         buf[..8].copy_from_slice(&reddb_file::encode_native_store_header(envelope));
         let mut buf = reddb_file::compress_native_store_snapshot_if_smaller(buf, envelope);
         reddb_file::append_native_store_crc32_footer(&mut buf);
-        buf
+        Ok(buf)
     }
 }
 

@@ -220,9 +220,9 @@ impl RedDB {
     /// The embedded format has no pager. Carry routing and the derived RDCC
     /// bytes in an optional field of the snapshot's existing contract array.
     /// Never publish the block bytes in a catalog mutation or the WAL.
-    pub(super) fn embedded_snapshot_bytes(&self) -> Vec<u8> {
+    pub(super) fn embedded_snapshot_bytes(&self) -> Result<Vec<u8>, crate::storage::StoreError> {
         use crate::json::Value as Json;
-        use base64::{engine::general_purpose::STANDARD, Engine};
+        use reddb_types::encoding::base64::Base64;
         let _publication = self.store.vault_publication_lock.lock();
         let registry = self.hypertables();
         if registry.is_empty() {
@@ -259,7 +259,7 @@ impl RedDB {
                 if let Some(bytes) = registry.shared_block(&id) {
                     blocks.insert(
                         chunk.start_ns.to_string(),
-                        Json::String(STANDARD.encode(&*bytes)),
+                        Json::String(Base64::Standard.encode(&*bytes)),
                     );
                 }
             }
@@ -901,7 +901,7 @@ impl RedDB {
         hypertable: &crate::physical::PhysicalHypertable,
         inline: Option<&crate::json::Value>,
     ) {
-        use base64::{engine::general_purpose::STANDARD, Engine};
+        use reddb_types::encoding::base64::Base64;
         let registry = self.hypertables();
         let mut spec = crate::storage::timeseries::HypertableSpec::new(
             hypertable.name.clone(),
@@ -934,7 +934,7 @@ impl RedDB {
                     inline
                         .and_then(|blocks| blocks.get(&chunk.start_ns.to_string()))
                         .and_then(|text| text.as_str())
-                        .and_then(|text| STANDARD.decode(text).ok())
+                        .and_then(|text| Base64::Standard.decode(text))
                         .filter(|bytes| bytes.len() == loc.length as usize)
                 } else {
                     self.read_column_block_page(loc).ok().flatten()

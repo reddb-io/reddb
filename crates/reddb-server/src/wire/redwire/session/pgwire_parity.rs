@@ -3,6 +3,7 @@
 use super::param_to_request_value;
 use crate::runtime::query_request::ParamValue;
 use crate::wire::postgres::types::{pg_param_to_param_value, PgOid};
+use reddb_types::encoding::hex;
 use reddb_wire::query_with_params::{
     decode_query_with_params_request, encode_query_with_params, ParamValue as Native,
 };

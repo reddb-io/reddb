@@ -27,9 +27,10 @@
 //!
 //! Same key/value shape as the original cache so callers don't change:
 //!
-//! ```ignore
+//! ```rust
+//! use reddb_engine::storage::entity::UnifiedEntity;
 //! type Key   = u64;                    // EntityId::raw()
-//! type Value = (String, UnifiedEntity);// (collection, entity)
+//! type Value = (String, UnifiedEntity); // (collection, entity)
 //! ```
 
 #![allow(clippy::len_without_is_empty)] // Retain the native cache API.

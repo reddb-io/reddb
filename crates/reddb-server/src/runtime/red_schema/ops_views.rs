@@ -264,7 +264,7 @@ pub(super) fn retention_snapshot(
         .map(|d| d.as_millis())
         .unwrap_or(0);
 
-    Ok(snapshot
+    snapshot
         .collections
         .into_iter()
         .filter(|collection| {
@@ -293,7 +293,7 @@ pub(super) fn retention_snapshot(
             let mut oldest_ts: Option<i64> = None;
             let mut expired_count: u64 = 0;
             if let Some(manager) = store.get_collection(&collection.name) {
-                manager.for_each_entity(|entity| {
+                manager.try_scan_for_each(None, usize::MAX, |entity| {
                     let ts = match ts_column.as_deref() {
                         Some("created_at") => i64::try_from(entity.created_at)
                             .ok()
@@ -320,7 +320,7 @@ pub(super) fn retention_snapshot(
                         }
                     }
                     true
-                });
+                })?;
             }
 
             let retention_value = retention_ms
@@ -336,7 +336,7 @@ pub(super) fn retention_snapshot(
             } else {
                 Value::TimestampMs(sweeper_state.last_sweep_at_ms as i64)
             };
-            UnifiedRecord::with_schema(
+            Ok(UnifiedRecord::with_schema(
                 Arc::clone(&schema),
                 vec![
                     Value::text(collection.name),
@@ -351,9 +351,9 @@ pub(super) fn retention_snapshot(
                     Value::UnsignedInteger(sweeper_state.ttl_pending_estimate),
                     Value::UnsignedInteger(sweeper_state.ttl_last_sweep_duration_ms),
                 ],
-            )
+            ))
         })
-        .collect())
+        .collect()
 }
 pub(super) fn materialized_views_snapshot(runtime: &RedDBRuntime) -> Vec<UnifiedRecord> {
     let schema = Arc::new(

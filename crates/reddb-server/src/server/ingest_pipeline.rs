@@ -250,10 +250,9 @@ fn json_to_value(v: &JsonValue) -> Value {
             // Preserve integer-ness when the number has no fraction —
             // downstream codecs pick T64 / Delta on i64 columns and
             // would lose compression if we widened everything to f64.
-            if n.fract() == 0.0 && n.abs() <= i64::MAX as f64 {
-                Value::Integer(*n as i64)
-            } else {
-                Value::Float(*n)
+            match v.as_i64() {
+                Some(integer) if n.fract() == 0.0 => Value::Integer(integer),
+                _ => Value::Float(*n),
             }
         }
         JsonValue::Decimal(n) => Value::DecimalText(n.clone()),
@@ -273,8 +272,8 @@ fn json_to_value(v: &JsonValue) -> Value {
 ///
 /// Typical flow:
 ///
-/// ```ignore
-/// # use reddb::server::ingest_pipeline::IngestSession;
+/// ```rust
+/// # use reddb_server::server::ingest_pipeline::IngestSession;
 /// let mut session = IngestSession::new();
 /// let rows1 = session.feed(b"{\"ts\":1,\"msg\":\"a\"}\n{\"ts\":");
 /// assert_eq!(rows1.rows.len(), 1);
@@ -393,6 +392,19 @@ pub fn ack_payload(accepted: usize, rejected: usize, failures: &[(usize, String)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_ingest_does_not_clamp_at_two_to_the_63rd() {
+        let upper = 2f64.powi(63);
+        assert_eq!(
+            json_to_value(&JsonValue::Number(upper)),
+            Value::Float(upper)
+        );
+        assert_eq!(
+            json_to_value(&JsonValue::Number(-upper)),
+            Value::Integer(i64::MIN)
+        );
+    }
 
     fn val_text(v: &Value) -> Option<&str> {
         match v {

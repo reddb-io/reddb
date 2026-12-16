@@ -24,7 +24,9 @@
 //!
 //! # Usage
 //!
-//! ```rust,ignore
+//! ```no_run
+//! use reddb_server::storage::{Store, import::csv::*};
+//! let mut store = Store::new();
 //! let importer = CsvImporter::new(CsvConfig {
 //!     collection: "users".to_string(),
 //!     has_header: true,
@@ -32,6 +34,7 @@
 //!     ..Default::default()
 //! });
 //! let stats = importer.import_file("users.csv", &mut store)?;
+//! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
 use crate::storage::Store;

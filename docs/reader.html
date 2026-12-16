@@ -1,12 +1,11 @@
 <nav class="rail" aria-label="Documentation sections">{{rail}}</nav>
 <nav class="sidebar" id="sidebar" aria-label="Documentation menu">
-  <strong>Contents</strong>
   <div class="section-picker" aria-label="All sections">{{rail}}</div>
   {{nav}}
 </nav>
 <main id="content" tabindex="-1">
   <div class="reading">
-    <div class="breadcrumb"><span>Docs</span><span aria-hidden="true">/</span>{{section}}</div>
+    {{breadcrumbs}}
     {{toc}}
     <article>{{article}}</article>
     <footer><a href="{{root}}llms.txt">Documentation for agents ↗</a><a href="{{root}}browser/">Full browser playground ↗</a><a href="{{archiveTree}}">Documentation archive ↗</a>{{footerNotices}}</footer>

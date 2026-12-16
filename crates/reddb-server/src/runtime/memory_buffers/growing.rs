@@ -229,7 +229,8 @@ mod tests {
 
     #[test]
     fn callback_growth_does_not_wait_for_storage_sampler_mutex() {
-        let runtime = runtime();
+        let mut runtime = runtime();
+        runtime.stop_background_tasks_for_test();
         let mut buffer = GrowingQueryBuffer::new(&runtime, 8192);
         let reservations = runtime.inner.memory_reservations.lock();
         let samples = reservations.samples;

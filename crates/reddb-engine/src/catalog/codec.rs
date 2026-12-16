@@ -1,5 +1,6 @@
 //! Runtime contract mappings; reddb-file owns persisted JSON and table bytes.
 use super::*;
+use reddb_types::encoding::hex;
 use reddb_types::json::Value as JsonValue;
 use std::io;
 

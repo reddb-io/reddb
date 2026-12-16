@@ -225,7 +225,6 @@ impl Pager {
         // when the already-open data file is proven to live on a filesystem
         // with atomic CoW page writes. Unknown and non-CoW filesystems fail
         // closed by keeping the in-file DWB zone enabled.
-        let fold_dwb = crate::physical::fold_dwb_into_wal_enabled();
         if exists {
             if let Some(sidecar) =
                 reddb_file::layout::retired::first_present_phase3_dwb_sidecar(&path)
@@ -233,7 +232,7 @@ impl Pager {
                 return Err(PagerError::LegacySidecarStore { sidecar });
             }
         }
-        if !config.double_write && !config.read_only && !fold_dwb {
+        if !config.double_write && !config.read_only {
             let skip_dwb_on_cow =
                 Self::cow_filesystem_has_atomic_page_writes(&path, &file.0).is_some();
             if !skip_dwb_on_cow {
@@ -245,7 +244,10 @@ impl Pager {
                 config.double_write = true;
             }
         }
-        let dwb_enabled = config.double_write && !config.read_only && !fold_dwb;
+        // A WAL full-page image cannot publish the generation of an in-file
+        // recovery frame. Keep the pager's protection independent of the WAL
+        // policy, including for Max and when another runtime changes tiers.
+        let dwb_enabled = config.double_write && !config.read_only;
 
         let core = SharedPager::open_owned(
             file,

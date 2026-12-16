@@ -19,10 +19,10 @@
     <div><strong>ESP32-S3</strong><small>16 MiB flash · 8 MiB PSRAM</small></div>
   </div>
   <div class="nano-controls">
-    <label for="nano-version">Firmware version</label>
-    <select id="nano-version" disabled><option>Checking releases…</option></select>
+    <label class="{{control:label}}" for="nano-version">Firmware version</label>
+    <select class="{{control:select}}" id="nano-version" disabled><option>Checking releases…</option></select>
     <label class="nano-confirm"><input id="nano-erase" type="checkbox" disabled> I have a Nano ESP32 and agree to erase its entire flash.</label>
-    <button id="nano-install" type="button" disabled>Install RedDB</button>
+    <button class="{{control:primary}}" id="nano-install" type="button" disabled>Install RedDB</button>
     <progress aria-label="Installation progress" max="100" hidden></progress>
     <div id="nano-status" role="status" aria-live="polite">Waiting for the installer.</div>
     <noscript>Enable JavaScript to install over USB.</noscript>

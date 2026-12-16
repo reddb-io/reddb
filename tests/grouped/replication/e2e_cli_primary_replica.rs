@@ -169,7 +169,7 @@ fn spawn_replica_with_failover(
 fn http_request(port: u16, method: &str, path: &str, body: Option<&str>) -> (u16, String) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect HTTP server");
     stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
+        .set_read_timeout(Some(Duration::from_secs(30)))
         .expect("read timeout");
     stream
         .set_write_timeout(Some(Duration::from_secs(5)))

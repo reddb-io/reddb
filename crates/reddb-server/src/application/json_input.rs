@@ -59,8 +59,5 @@ pub(crate) fn json_usize_field(payload: &JsonValue, field: &str) -> Option<usize
 }
 
 pub(crate) fn json_f32_field(payload: &JsonValue, field: &str) -> Option<f32> {
-    payload
-        .get(field)
-        .and_then(JsonValue::as_f64)
-        .map(|value| value as f32)
+    payload.get(field).and_then(JsonValue::as_f32)
 }

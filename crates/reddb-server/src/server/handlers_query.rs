@@ -3928,10 +3928,9 @@ mod tests {
     #[test]
     fn http_query_ask_stream_socket_flushes_provider_tokens_before_completion() {
         let _guard = ASK_ENV_LOCK.lock().expect("env lock");
-        let stub = StreamingOpenAiStub::start_delayed(
-            vec!["streamed ", "answer"],
-            Duration::from_millis(250),
-        );
+        // The provider cannot finish until the client has observed the first token.
+        let (resume, paused) = std::sync::mpsc::channel();
+        let stub = StreamingOpenAiStub::start_with_gate(vec!["streamed ", "answer"], Some(paused));
         let _api_base =
             EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
         let _api_key = EnvVarGuard::unset("REDDB_OPENAI_API_KEY");
@@ -3956,7 +3955,7 @@ mod tests {
         client.write_all(request.as_bytes()).expect("write request");
         client.shutdown(Shutdown::Write).expect("shutdown request");
         client
-            .set_read_timeout(Some(Duration::from_secs(2)))
+            .set_read_timeout(Some(Duration::from_secs(15)))
             .expect("set read timeout");
 
         let mut response = String::new();
@@ -3972,6 +3971,7 @@ mod tests {
         );
         assert!(!response.contains("event: validation\n"), "{response}");
 
+        resume.send(()).expect("release second provider token");
         client.read_to_string(&mut response).expect("read response");
         handle.join().expect("server thread");
 
@@ -4361,16 +4361,12 @@ mod tests {
 
     impl StreamingOpenAiStub {
         fn start(chunks: Vec<&'static str>) -> Self {
-            Self::start_with_delay(chunks, None)
+            Self::start_with_gate(chunks, None)
         }
 
-        fn start_delayed(chunks: Vec<&'static str>, delay_between_chunks: Duration) -> Self {
-            Self::start_with_delay(chunks, Some(delay_between_chunks))
-        }
-
-        fn start_with_delay(
+        fn start_with_gate(
             chunks: Vec<&'static str>,
-            delay_between_chunks: Option<Duration>,
+            gate: Option<std::sync::mpsc::Receiver<()>>,
         ) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").expect("stub bind");
             listener
@@ -4387,11 +4383,7 @@ mod tests {
                         Ok((mut stream, _)) => {
                             read_stub_request(&mut stream);
                             server_requests.fetch_add(1, Ordering::Relaxed);
-                            write_openai_streaming_response(
-                                &mut stream,
-                                &chunks,
-                                delay_between_chunks,
-                            );
+                            write_openai_streaming_response(&mut stream, &chunks, gate.as_ref());
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(1));
@@ -4447,15 +4439,15 @@ mod tests {
     fn write_openai_streaming_response(
         stream: &mut TcpStream,
         chunks: &[&str],
-        delay_between_chunks: Option<Duration>,
+        gate: Option<&std::sync::mpsc::Receiver<()>>,
     ) {
-        if let Some(delay) = delay_between_chunks {
+        if let Some(gate) = gate {
             stream
                 .write_all(
                     b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n",
                 )
                 .expect("write stub streaming headers");
-            for chunk in chunks {
+            for (index, chunk) in chunks.iter().enumerate() {
                 let escaped = chunk.replace('\\', "\\\\").replace('"', "\\\"");
                 let frame = format!(
                     r#"data: {{"model":"test-model","choices":[{{"delta":{{"content":"{escaped}"}},"finish_reason":null}}]}}"#
@@ -4465,7 +4457,10 @@ mod tests {
                     .and_then(|_| stream.write_all(b"\n\n"))
                     .and_then(|_| stream.flush())
                     .expect("write delayed provider chunk");
-                thread::sleep(delay);
+                if index == 0 {
+                    gate.recv_timeout(Duration::from_secs(15))
+                        .expect("client received first token");
+                }
             }
             let usage = format!(
                 r#"data: {{"model":"test-model","choices":[{{"delta":{{}},"finish_reason":"stop"}}],"usage":{{"prompt_tokens":12,"completion_tokens":{},"total_tokens":{}}}}}"#,

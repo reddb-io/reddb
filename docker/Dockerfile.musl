@@ -1,57 +1,25 @@
-# PLAN.md Phase 7.2 — static-musl Dockerfile.
-#
-# Produces a `scratch`-based image carrying nothing but the static
-# `red` binary plus tini and CA bundle. Output image is < 30 MB and
-# runs on every Linux distro (no glibc dependency, no shared libs).
-#
-# Build:
-#   docker buildx build -f docker/Dockerfile.musl -t reddb:musl .
-#
-# Run with secret-file mounts (no shell available — the binary itself
-# resolves *_FILE env vars; see src/auth/vault.rs and Agent #2's
-# REDDB_CERTIFICATE_FILE wiring):
-#
-#   docker run --rm -p 5000:5000 -v reddb-data:/data \
-#     -v ./cert.txt:/run/secrets/reddb_certificate:ro \
-#     -e REDDB_CERTIFICATE_FILE=/run/secrets/reddb_certificate \
-#     -e RED_BACKEND=fs -e RED_FS_PATH=/backups \
-#     reddb:musl
+# syntax=docker/dockerfile:1
 
-FROM rust:1.96-alpine AS build
-RUN apk add --no-cache musl-dev openssl-dev pkgconfig protoc protobuf-dev
-WORKDIR /src
-COPY Cargo.toml Cargo.lock ./
-COPY proto ./proto
-COPY src ./src
-COPY benches ./benches
-COPY tests ./tests
-RUN rustup target add x86_64-unknown-linux-musl
-ENV RUSTFLAGS="-C target-feature=+crt-static"
-RUN cargo build \
-        --profile release-static \
-        --bin red \
-        --target x86_64-unknown-linux-musl
+# Experimental only. Stage red-linux-{x86_64,aarch64}-static from the release
+# as docker-bin/{amd64,arm64}/red-static before building from the repo root.
+# Keep runtime settings identical to Dockerfile.release for paired benchmarks.
 
-# Pure static — alpine carries CA certs + tini for orchestrator-friendly
-# signal forwarding. Switch the FROM to `scratch` and drop the apk line
-# if you don't need TLS at the engine and rely on the orchestrator's
-# init/PID-1 (k8s, Nomad, ECS all forward SIGTERM correctly without tini).
-FROM alpine:3.24
+FROM busybox:1.38@sha256:850f8d5ddea5167d5818f023fbbf809d9dcffc9d3c844e597e26b27b401ab7d5 AS layout
 
-# Match the non-root reddb user used by the debian-slim image so chart
-# and example manifests work uniformly across both image variants.
-RUN apk add --no-cache ca-certificates tini \
-    && addgroup -S -g 10001 reddb \
-    && adduser -S -u 10001 -G reddb -H -s /sbin/nologin reddb \
-    && install -d -o 10001 -g 10001 -m 0750 /data /data/red \
-    && install -d -o 10001 -g 10001 -m 0750 /etc/reddb \
-    && install -d -o 10001 -g 10001 -m 0750 /run/secrets
+RUN mkdir -p /data/red /etc/reddb
 
-COPY --from=build --chown=10001:10001 /src/target/x86_64-unknown-linux-musl/release-static/red /usr/local/bin/red
+FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5 AS runtime
 
-USER 10001:10001
+ARG TARGETARCH
+
+COPY --chown=0:0 --chmod=0555 docker-bin/${TARGETARCH}/red-static /usr/local/bin/red
+COPY --from=layout --chown=nonroot:nonroot /data /data
+COPY --from=layout --chown=nonroot:nonroot /etc/reddb /etc/reddb
+
 WORKDIR /data
 VOLUME /data
+VOLUME /etc/reddb
+
 EXPOSE 5050 55055 5000 55555
 
 ENV REDDB_DATA_PATH=/data/red/database.rdb
@@ -61,26 +29,18 @@ ENV REDDB_HTTP_BIND_ADDR=0.0.0.0:5000
 ENV REDDB_VAULT=true
 ENV REDDB_BOOTSTRAP_PRESET=production
 # First boot fails closed until REDDB_USERNAME, REDDB_PASSWORD, and
-# REDDB_VAULT_PASSPHRASE are supplied through mounted *_FILE secrets. The
-# resulting vault is persisted in /data and reopened after restart.
+# REDDB_VAULT_PASSPHRASE are supplied (prefer their *_FILE forms). Auth state
+# then lives in the mounted database and survives container restarts.
 # Certificate-backed bootstrap instead requires REDDB_BOOTSTRAP_CERT_OUT and
 # the resulting certificate must be supplied through REDDB_CERTIFICATE_FILE.
 ENV REDDB_AUTH=true
 ENV REDDB_REQUIRE_AUTH=true
-ENV REDDB_CONFIG_FILE=/etc/reddb/config.json
+ENV RUST_MIN_STACK=8388608
 
-# === Secrets via file mounts ====================================================
-# This image has NO shell. Agent #2's binary-side *_FILE env-var expansion
-# (REDDB_CERTIFICATE_FILE, REDDB_PASSWORD_FILE, REDDB_ROOT_TOKEN_FILE) is
-# the only path. Mount the secret as a file and pass *_FILE pointing at
-# it. NEVER bake the cert into the image.
-# See examples/docker-compose.vault.yml.
-# ===============================================================================
+USER nonroot:nonroot
 
-HEALTHCHECK --interval=10s --timeout=2s --start-period=5s --retries=3 \
-    CMD wget -qO- http://127.0.0.1:5000/health/live >/dev/null 2>&1 || exit 1
+HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \
+    CMD ["/usr/local/bin/red", "health", "--http", "--bind", "127.0.0.1:5000"]
 
-# tini reaps zombies and forwards SIGTERM cleanly to the engine. The binary's
-# own signal handler runs graceful shutdown (flush + checkpoint + final backup).
-ENTRYPOINT ["/sbin/tini", "--", "/usr/local/bin/red"]
+ENTRYPOINT ["/usr/local/bin/red"]
 CMD ["server"]
