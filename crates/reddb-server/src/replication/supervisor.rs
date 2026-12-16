@@ -1423,7 +1423,7 @@ impl SupervisorNode {
                     e.index != i as u64 + 1
                         || u8::try_from(e.kind)
                             .ok()
-                            .and_then(DurableControlPlaneKind::from_u8)
+                            .and_then(|kind| DurableControlPlaneKind::from_u8(kind).ok())
                             .is_none()
                 }));
         if req.term < local_term || !self.is_voter(&req.leader_id) || behind {
@@ -2089,7 +2089,10 @@ impl SupervisorNode {
                         let deadline =
                             now + Duration::from_millis(self.config.lease_safety_margin_ms);
                         {
-                            let _ballot = self.inventory_id.as_ref().map(|_| self.managed_ballot.lock());
+                            let _ballot = self
+                                .inventory_id
+                                .as_ref()
+                                .map(|_| self.managed_ballot.lock());
                             if self.current_term() != round_term || !self.is_control_leader() {
                                 continue;
                             }
@@ -2435,7 +2438,9 @@ impl SupervisorNode {
             leader_addr: self.config.advertise_addr.clone(),
             term,
             commit_watermark: watermark,
-            lease_duration_ms: if activating || (self.inventory_id.is_some() && !self.has_valid_cluster_lease()) {
+            lease_duration_ms: if activating
+                || (self.inventory_id.is_some() && !self.has_valid_cluster_lease())
+            {
                 0
             } else {
                 self.config.lease_window_ms
@@ -2535,7 +2540,10 @@ impl SupervisorNode {
                         let deadline = Instant::now()
                             + Duration::from_millis(self.config.lease_safety_margin_ms);
                         if self.config.mode == SupervisorMode::ShardedCluster {
-                            let _ballot = self.inventory_id.as_ref().map(|_| self.managed_ballot.lock());
+                            let _ballot = self
+                                .inventory_id
+                                .as_ref()
+                                .map(|_| self.managed_ballot.lock());
                             if self.inventory_id.is_some()
                                 && (self.current_term() != term || !self.is_control_leader())
                             {
@@ -2621,7 +2629,8 @@ impl SupervisorNode {
             );
             let mut tx = GrpcElectionTransport::new(node, handle, timeout);
             let result = ElectionCoordinator::run(&req, &mut tx, timeout);
-            if result.is_elected() && tx.node.inventory_id.is_some() && !tx.node.is_control_leader() {
+            if result.is_elected() && tx.node.inventory_id.is_some() && !tx.node.is_control_leader()
+            {
                 return ElectionOutcome::NotElectable;
             }
             result
@@ -3360,11 +3369,17 @@ impl ElectionTransport for GrpcElectionTransport {
             // commit notification. Commit this term's marker before granting
             // a lease so that the inherited catalog is materialized first.
             if self.node.inventory_id.is_some()
-                && !self.handle.block_on(self.node.confirm_control_leadership(&marker))
+                && !self
+                    .handle
+                    .block_on(self.node.confirm_control_leadership(&marker))
             {
                 return;
             }
-            let _ballot = self.node.inventory_id.as_ref().map(|_| self.node.managed_ballot.lock());
+            let _ballot = self
+                .node
+                .inventory_id
+                .as_ref()
+                .map(|_| self.node.managed_ballot.lock());
             if self.node.current_term() != new_term || self.node.is_stopped() {
                 return;
             }
@@ -3875,8 +3890,8 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = format!("http://{}", listener.local_addr().unwrap());
         let node = |id: &str| {
-            let rt = RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join(id)))
-                .unwrap();
+            let rt =
+                RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join(id))).unwrap();
             let peers = vec![
                 SupervisorPeer::data("a", "http://127.0.0.1:1"),
                 SupervisorPeer::data("b", addr.clone()),
@@ -3981,12 +3996,14 @@ mod tests {
             payload: vec![2],
         });
         assert!(!voter.handle_heartbeat(gap).accepted);
-        heartbeat.control_plane_entries.push(SupervisorControlPlaneEntry {
-            index: 1,
-            term: 1,
-            kind: kind.as_u8().into(),
-            payload: vec![1],
-        });
+        heartbeat
+            .control_plane_entries
+            .push(SupervisorControlPlaneEntry {
+                index: 1,
+                term: 1,
+                kind: kind.as_u8().into(),
+                payload: vec![1],
+            });
         heartbeat
             .control_plane_entries
             .push(SupervisorControlPlaneEntry {
