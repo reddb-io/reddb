@@ -582,6 +582,10 @@ pub(crate) fn intern_timeseries_series(
         .get_collection(TIMESERIES_SERIES_COLLECTION)
         .ok_or_else(|| RedDBError::Internal("timeseries series dictionary missing".to_string()))?;
 
+    // Local inserts and mirror replay on different ranges share this dictionary.
+    // Keep ID allocation and the tag index update in one critical section.
+    let constraint = manager.row_constraint_lock();
+    let _guard = constraint.lock();
     let rows = manager.query_all(|entity| {
         entity
             .data
@@ -1335,6 +1339,41 @@ fn current_unix_ms() -> u128 {
 #[cfg(test)]
 mod hydration_tests {
     use super::*;
+
+    #[test]
+    fn concurrent_series_ids_keep_their_tags_and_index_membership() {
+        let store = crate::storage::UnifiedStore::new();
+        let start = std::sync::Barrier::new(8);
+        let ids = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for i in 0..8 {
+                let (store, start) = (&store, &start);
+                handles.push(scope.spawn(move || {
+                    let tags = HashMap::from([
+                        ("region".to_string(), "south".to_string()),
+                        ("host".to_string(), (i % 4).to_string()),
+                    ]);
+                    start.wait();
+                    let id = intern_timeseries_series(store, "cpu", "busy", &tags).unwrap();
+                    (id, tags)
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let mut distinct = HashSet::new();
+        for (id, tags) in ids {
+            assert_eq!(resolve_timeseries_series_tags(&store, "cpu", id), Some(tags));
+            distinct.insert(id);
+        }
+        assert_eq!(distinct.len(), 4);
+        assert_eq!(
+            lookup_timeseries_tag_index(&store, "cpu", "region", &["south".into()]),
+            Some(distinct)
+        );
+    }
 
     #[test]
     fn ordinary_rows_borrow_and_interned_timeseries_tags_are_hydrated() {
