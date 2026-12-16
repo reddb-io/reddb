@@ -15,7 +15,9 @@ use crate::storage::unified::column_block::{
     read_column_block, read_column_block_frame_filtered, write_column_block, ColumnBlockError,
     ColumnInput,
 };
-use crate::storage::unified::segment_codec::{decode_bytes, ColumnSemantics};
+use crate::storage::unified::segment_codec::{
+    decode_bytes, numeric_residuals, ColumnCodec, ColumnSemantics,
+};
 use reddb_types::types::DataType;
 
 /// Stable column id of the timestamp column within a v1 columnar chunk.
@@ -570,8 +572,7 @@ pub fn count_column_block_range(
     start_ns: u64,
     end_ns: u64,
 ) -> Result<usize, ColumnBlockError> {
-    Ok(select_column_block_range(bytes, start_ns, end_ns)?
-        .map_or(0, |selection| selection.rows.len()))
+    Ok(aggregate_column_block_range(bytes, start_ns, end_ns, false)?.0)
 }
 
 /// Sum values in timestamp order over the inclusive time window of a block
@@ -581,36 +582,19 @@ pub fn sum_column_block_range(
     start_ns: u64,
     end_ns: u64,
 ) -> Result<Option<f64>, ColumnBlockError> {
-    let Some(selection) = select_column_block_range(bytes, start_ns, end_ns)? else {
-        return Ok(None);
-    };
-    let values = decode_bytes(selection.value_stream)?;
-    let (values, remainder) = values.as_chunks::<8>();
-    if !remainder.is_empty() || values.len() != selection.row_count {
-        return Err(ColumnBlockError::BadDirectory);
-    }
-    Ok(Some(
-        values[selection.rows]
-            .iter()
-            .map(|&bytes| f64::from_le_bytes(bytes))
-            .sum(),
-    ))
+    Ok(aggregate_column_block_range(bytes, start_ns, end_ns, true)?.1)
 }
 
-struct ColumnBlockSelection<'a> {
-    rows: Range<usize>,
-    row_count: usize,
-    value_stream: &'a [u8],
-}
-
-fn select_column_block_range(
+/// COUNT and SUM share the frame validation and the timestamp pass.
+pub(crate) fn aggregate_column_block_range(
     bytes: &[u8],
     start_ns: u64,
     end_ns: u64,
-) -> Result<Option<ColumnBlockSelection<'_>>, ColumnBlockError> {
+    need_sum: bool,
+) -> Result<(usize, Option<f64>), ColumnBlockError> {
     let frame = reddb_file::decode_column_block_frame(bytes)?;
     if start_ns > end_ns || range_without_matching_granules(&frame, start_ns, end_ns).is_some() {
-        return Ok(None);
+        return Ok((0, None));
     }
     let timestamps = frame
         .columns
@@ -629,21 +613,75 @@ fn select_column_block_range(
         })
         .ok_or(ColumnBlockError::BadDirectory)?;
 
-    let timestamps = decode_bytes(timestamps.stream)?;
-    let (timestamps, remainder) = timestamps.as_chunks::<8>();
-    if !remainder.is_empty() || timestamps.len() as u64 != frame.row_count {
+    let count = usize::try_from(frame.row_count).map_err(|_| ColumnBlockError::BadDirectory)?;
+    let rows = timestamp_rows(timestamps.stream, count, start_ns, end_ns)?;
+    if rows.is_empty() || !need_sum {
+        return Ok((rows.len(), None));
+    }
+    let sum = if let Some(payload) = numeric_residuals(values.stream, ColumnCodec::Xor, count)? {
+        // XOR is prefix dependent. Reconstruct the prefix but add only the
+        // selected values, in order, without writing a second column buffer.
+        let mut bits = 0;
+        payload[4..].as_chunks::<8>().0[..rows.end]
+            .iter()
+            .map(|&word| {
+                bits ^= u64::from_le_bytes(word);
+                f64::from_bits(bits)
+            })
+            .skip(rows.start)
+            .sum()
+    } else {
+        let data = decode_bytes(values.stream)?;
+        let (words, remainder) = data.as_chunks::<8>();
+        if !remainder.is_empty() || words.len() != count {
+            return Err(ColumnBlockError::BadDirectory);
+        }
+        words[rows.clone()]
+            .iter()
+            .map(|&word| f64::from_le_bytes(word))
+            .sum()
+    };
+    Ok((rows.len(), Some(sum)))
+}
+
+fn timestamp_rows(
+    stream: &[u8],
+    count: usize,
+    start_ns: u64,
+    end_ns: u64,
+) -> Result<Range<usize>, ColumnBlockError> {
+    if let Some(payload) = numeric_residuals(stream, ColumnCodec::DoubleDelta, count)? {
+        // The first word is absolute, the second a delta, the rest delta
+        // differences. Arithmetic on the wire is modulo 2^64.
+        let mut timestamp = 0u64;
+        let mut delta = 0u64;
+        let mut start = 0;
+        let mut end = 0;
+        for (index, &word) in payload[4..].as_chunks::<8>().0.iter().enumerate() {
+            let value = u64::from_le_bytes(word);
+            if index == 0 {
+                timestamp = value;
+            } else {
+                delta = delta.wrapping_add(value);
+                timestamp = timestamp.wrapping_add(delta);
+            }
+            // Sealing sorts timestamps. Include duplicates at both ends.
+            if timestamp > end_ns {
+                break;
+            }
+            start += usize::from(timestamp < start_ns);
+            end += 1;
+        }
+        return Ok(start..end);
+    }
+    let data = decode_bytes(stream)?;
+    let (timestamps, remainder) = data.as_chunks::<8>();
+    if !remainder.is_empty() || timestamps.len() != count {
         return Err(ColumnBlockError::BadDirectory);
     }
-
-    // The seal sorts the timestamp column and applies the same permutation to
-    // values. Keep duplicates at both inclusive endpoints.
     let start = timestamps.partition_point(|&bytes| u64::from_le_bytes(bytes) < start_ns);
     let end = timestamps.partition_point(|&bytes| u64::from_le_bytes(bytes) <= end_ns);
-    Ok((start < end).then_some(ColumnBlockSelection {
-        rows: start..end,
-        row_count: timestamps.len(),
-        value_stream: values.stream,
-    }))
+    Ok(start..end)
 }
 
 // Only prune without decoding when a complete timestamp index proves every

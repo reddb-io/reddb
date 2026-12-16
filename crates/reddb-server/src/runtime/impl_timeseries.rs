@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::*;
+use crate::storage::timeseries::hypertable::SqlProjection;
 use crate::storage::timeseries::DEFAULT_TIMESERIES_CHUNK_INTERVAL_NS;
 
 const TIMESERIES_META_COLLECTION: &str = "red.timeseries.meta";
@@ -11,6 +12,35 @@ const TIMESERIES_SERIES_COLLECTION: &str = "red.timeseries.series";
 const TIMESERIES_TAG_INDEX_COLLECTION: &str = "red.timeseries.tag_index";
 const TIMESERIES_MAX_SERIES_GLOBAL_CONFIG: &str = "storage.time_series.max_series_per_collection";
 const DEFAULT_TIMESERIES_MAX_SERIES_PER_COLLECTION: usize = 1_000_000;
+
+/// Sorting a block can reorder additions. Prove that every subset sum is
+/// exact by bounding the absolute sum in common power-of-two units.
+struct ExactSumBound {
+    scale: f64,
+    units: f64,
+}
+
+impl ExactSumBound {
+    fn include(&mut self, value: f64) -> bool {
+        if !value.is_finite() {
+            return false;
+        }
+        let mut scaled = value.abs() * self.scale;
+        while scaled.fract() != 0.0 {
+            if self.scale >= (1u64 << 53) as f64 {
+                return false;
+            }
+            self.scale *= 2.0;
+            scaled *= 2.0;
+            self.units *= 2.0;
+        }
+        if scaled > (1u64 << 53) as f64 - self.units {
+            return false;
+        }
+        self.units += scaled;
+        true
+    }
+}
 
 #[derive(Default)]
 struct SealHypertableChunksOutcome {
@@ -298,6 +328,31 @@ impl RedDBRuntime {
             chunks.iter().map(|meta| meta.id.start_ns).max()
         };
 
+        // A projection can replace a SQL scan only if the entire resident
+        // collection is sealed in one stable pass over disjoint windows.
+        let mut proof = (analytical.as_ref().is_some_and(|cfg| cfg.columnar)
+            && !manager.has_backing()
+            && chunks.len() <= max_chunks
+            && chunks.iter().all(|meta| {
+                !meta.sealed
+                    && meta.ttl_override_ns.is_none()
+                    && Some(meta.id.start_ns) != tail_chunk_start
+            })
+            && chunks
+                .windows(2)
+                .all(|pair| pair[0].end_ns_exclusive <= pair[1].id.start_ns))
+        .then(|| SqlProjection {
+            source: Arc::downgrade(&manager),
+            revisions: manager.checkpoint_revisions(),
+            time_column: time_col.clone(),
+            rows: 0,
+            sum_exact: true,
+            blocks: Vec::with_capacity(chunks.len()),
+        });
+        let mut sum = ExactSumBound {
+            scale: 1.0,
+            units: 0.0,
+        };
         let mut outcome = SealHypertableChunksOutcome::default();
         let mut changed = false;
         for meta in chunks {
@@ -316,9 +371,22 @@ impl RedDBRuntime {
             // Materialise (ts, value) for rows whose time-column value
             // lands in this chunk's `[start, end)` window — the same
             // entity/row reader the read-bridge serves row chunks from.
-            let points = materialize_row_points(&manager, &time_col, start, end);
+            let points = materialize_row_points(&manager, &time_col, start, end, |row, value| {
+                if !matches!(
+                    row.get_field(&time_col),
+                    Some(Value::Integer(_) | Value::BigInt(_))
+                ) || matches!(row.get_field("body"), Some(Value::Json(_)))
+                {
+                    proof = None;
+                }
+                if let Some(proof) = &mut proof {
+                    proof.rows += 1;
+                    proof.sum_exact = proof.sum_exact && value.is_some_and(|v| sum.include(v));
+                }
+            });
             let columnar_enabled = analytical.as_ref().is_some_and(|cfg| cfg.columnar);
             if columnar_enabled && points.len() < self.inner.columnar_projection_size_floor_rows {
+                proof = None;
                 continue;
             }
 
@@ -348,7 +416,11 @@ impl RedDBRuntime {
                         .map_err(|err| {
                             RedDBError::Internal(format!("columnar page write failed: {err}"))
                         })?;
-                    registry.seal_chunk_columnar(&meta.id, page, bytes);
+                    let bytes = Arc::new(bytes);
+                    if let Some(proof) = &mut proof {
+                        proof.blocks.push(Arc::downgrade(&bytes));
+                    }
+                    registry.seal_shared_block(&meta.id, page, bytes);
                     outcome.columnar_chunks_sealed += 1;
                     outcome.chunks_sealed += 1;
                     changed = true;
@@ -358,6 +430,14 @@ impl RedDBRuntime {
                     outcome.chunks_sealed += 1;
                     changed = true;
                 }
+            }
+        }
+        if let Some(proof) = proof {
+            if proof.rows > 0
+                && proof.rows == manager.count() as u64
+                && proof.revisions == manager.checkpoint_revisions()
+            {
+                registry.publish_sql_projection(collection, proof);
             }
         }
         if changed {
@@ -558,9 +638,15 @@ impl RedDBRuntime {
                     let chunk_start = meta.id.start_ns;
                     let chunk_end = meta.end_ns_exclusive;
                     out.extend(
-                        materialize_row_points(&manager, &time_col, chunk_start, chunk_end)
-                            .into_iter()
-                            .filter(|(ts, _)| *ts >= start_ns && *ts <= end_ns),
+                        materialize_row_points(
+                            &manager,
+                            &time_col,
+                            chunk_start,
+                            chunk_end,
+                            |_, _| {},
+                        )
+                        .into_iter()
+                        .filter(|(ts, _)| *ts >= start_ns && *ts <= end_ns),
                     );
                 }
             }
@@ -1049,6 +1135,7 @@ fn materialize_row_points(
     time_col: &str,
     start: u64,
     end: u64,
+    mut observe: impl FnMut(&crate::storage::RowData, Option<f64>),
 ) -> Vec<(u64, f64)> {
     let mut points: Vec<(u64, f64)> = manager
         .query_all(|entity| {
@@ -1063,8 +1150,9 @@ fn materialize_row_points(
         .filter_map(|entity| match &entity.data {
             EntityData::Row(row) => {
                 let ts = row.get_field(time_col).and_then(field_as_u64)?;
-                let value = row.get_field("value").and_then(field_as_f64).unwrap_or(0.0);
-                Some((ts, value))
+                let value = row.get_field("value").and_then(field_as_f64);
+                observe(row, value);
+                Some((ts, value.unwrap_or(0.0)))
             }
             EntityData::TimeSeries(point) => Some((point.timestamp_ns, point.value)),
             _ => None,

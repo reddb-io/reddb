@@ -517,6 +517,14 @@ fn aggregate_rows(
     let declared_schema = contract
         .as_ref()
         .is_some_and(|contract| !contract.declared_columns.is_empty());
+    let columnar = declared_table
+        && contract.as_ref().is_some_and(|contract| {
+            contract.append_only
+                && contract
+                    .analytical_storage
+                    .as_ref()
+                    .is_some_and(|cfg| cfg.columnar)
+        });
     if let Some(contract) = contract {
         for column in &contract.declared_columns {
             if column.data_type.eq_ignore_ascii_case("secret") {
@@ -768,9 +776,8 @@ fn aggregate_rows(
                 if base_function_name(name) == "COUNT" && projection_is_count_star(args))
             });
     // An empty scan admits zero groups; the result builder emits its scalar zero row.
-    let finish_count = |count: Option<u64>, sensitivity_source: Option<&UnifiedRecord>| {
-        let mut state = SlottedAggState::new(&agg_plan);
-        state.count = count.unwrap_or(0);
+    let finish_scalar = |state: Option<&SlottedAggState>,
+                         sensitivity_source: Option<&UnifiedRecord>| {
         finish_aggregate_results_with_host(
             &NativeAggregateResultHost::new(db, exists),
             AggregateResultContext {
@@ -780,14 +787,19 @@ fn aggregate_rows(
                 slots: &agg_plan,
                 sensitivity_source,
             },
-            count
-                .map(|_| AggregateGroupRef {
+            state
+                .map(|state| AggregateGroupRef {
                     group_values: &[],
-                    state: &state,
+                    state,
                 })
                 .into_iter(),
         )
         .map(Some)
+    };
+    let finish_count = |count: Option<u64>, sensitivity_source: Option<&UnifiedRecord>| {
+        let mut state = SlottedAggState::new(&agg_plan);
+        state.count = count.unwrap_or(0);
+        finish_scalar(count.map(|_| &state), sensitivity_source)
     };
 
     let count_projection_has_no_expiry = !db.collection_has_timed_visibility(table_name);
@@ -816,6 +828,37 @@ fn aggregate_rows(
         {
             crate::runtime::query_budget::charge(0)?;
             return finish_count(Some(count), None);
+        }
+    }
+
+    if columnar
+        && !has_group_by
+        && !sensitive_query
+        && indexed.is_none()
+        && count_projection_has_no_expiry
+        && runtime_plan.hidden_aggregates.is_empty()
+        && effective_table_having_filter(query).is_none()
+        && query.order_by.is_empty()
+        && query.expand.is_none()
+        && !crate::runtime::function_budget::stored_function_active()
+    {
+        if let Some(state) = columnar_range_state(
+            db,
+            query,
+            &manager,
+            effective_filter.as_ref(),
+            &effective_projections,
+            &agg_plan,
+        )? {
+            if scalar_count {
+                reddb_engine::storage::scan_metrics::record_count(
+                    reddb_engine::storage::scan_metrics::CountScan {
+                        matched: state.count,
+                        ..Default::default()
+                    },
+                );
+            }
+            return finish_scalar((state.count != 0).then_some(&state), None);
         }
     }
 
@@ -3513,6 +3556,105 @@ pub(crate) fn is_scalar_count_query(query: &TableQuery) -> bool {
     effective_table_group_by_exprs(query).is_empty()
         && matches!(effective_table_projections(query).as_slice(),
         [Projection::Function(name, args)] if base_function_name(name) == "COUNT" && projection_is_count_star(args))
+}
+
+// The pruning helper returns a superset for OR and !=. A reduction cannot
+// recheck individual rows, so only admit intersections of exact intervals.
+fn exact_time_predicate(filter: &Filter) -> bool {
+    match filter {
+        Filter::And(left, right) => exact_time_predicate(left) && exact_time_predicate(right),
+        Filter::Between { .. } => true,
+        Filter::Compare { op, .. } => *op != reddb_rql::ast::CompareOp::Ne,
+        _ => false,
+    }
+}
+
+fn columnar_range_state(
+    db: &RedDB,
+    query: &TableQuery,
+    manager: &std::sync::Arc<crate::storage::unified::SegmentManager>,
+    filter: Option<&Filter>,
+    projections: &[Projection],
+    plan: &CompiledAggPlan,
+) -> RedDBResult<Option<SlottedAggState>> {
+    use crate::storage::timeseries::chunk::aggregate_column_block_range;
+
+    let registry = db.hypertables();
+    let Some(proof) = registry.sql_projection(&query.table) else {
+        return Ok(None);
+    };
+    let Some(spec) = registry.get(&query.table) else {
+        return Ok(None);
+    };
+    if spec.time_column != proof.time_column
+        || spec.default_ttl_ns.is_some()
+        || !proof.source.ptr_eq(&std::sync::Arc::downgrade(manager))
+    {
+        return Ok(None);
+    }
+    let (start, end) = match filter {
+        None => (0, u64::MAX),
+        Some(filter) if exact_time_predicate(filter) => {
+            let Some(bounds) = super::helpers::sealed_time_filter(&spec, query, filter) else {
+                return Ok(None);
+            };
+            (bounds.start_ns, bounds.end_ns)
+        }
+        _ => return Ok(None),
+    };
+    let mut need_sum = false;
+    for projection in projections {
+        let Projection::Function(name, args) = projection else {
+            return Ok(None);
+        };
+        match base_function_name(name) {
+            "COUNT" if projection_is_count_star(args) => {}
+            "SUM" if proof.sum_exact => {
+                let Some((FieldRef::TableColumn { table, column }, _)) =
+                    projection_simple_field_arg(args)
+                else {
+                    return Ok(None);
+                };
+                let alias = query.alias.as_deref().unwrap_or(&query.table);
+                if column != "value" || (!table.is_empty() && table != alias) {
+                    return Ok(None);
+                }
+                need_sum = true;
+            }
+            _ => return Ok(None),
+        }
+    }
+    // Count admission rejects branch/SSI readers, own writes, row metadata
+    // and backed collections. Every physical row must be visible to this
+    // snapshot. A late insert, rollback or replacement invalidates the seal.
+    let snapshot = crate::runtime::impl_core::capture_current_snapshot();
+    if manager
+        .resident_row_count(snapshot.as_ref())
+        .is_none_or(|scan| scan.resident != 0 || scan.matched != proof.rows)
+        || manager.checkpoint_revisions() != proof.revisions
+    {
+        return Ok(None);
+    }
+    let mut state = SlottedAggState::new(plan);
+    let mut sum = 0.0;
+    for block in &proof.blocks {
+        let Some(bytes) = block.upgrade() else {
+            return Ok(None);
+        };
+        crate::runtime::query_budget::charge(0)?;
+        let Ok((count, partial)) = aggregate_column_block_range(&bytes, start, end, need_sum)
+        else {
+            return Ok(None);
+        };
+        state.count += count as u64;
+        sum += partial.unwrap_or_default();
+    }
+    crate::runtime::query_budget::charge(0)?;
+    if need_sum {
+        state.sums.fill(sum);
+        state.sum_agg_counts.fill(state.count);
+    }
+    Ok(Some(state))
 }
 
 fn projection_is_count_star(args: &[Projection]) -> bool {
