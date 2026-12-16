@@ -550,6 +550,7 @@ mod tests {
 
     #[test]
     fn split_insert_keeps_the_model_and_selected_values() {
+        let runtime = RedDBRuntime::in_memory().unwrap();
         for sql in [
             "INSERT INTO items (id) VALUES (1),(2)",
             r#"INSERT INTO "my graph" NODE (label,node_type) VALUES ('one','pet'),('O''Neil\\n','pet')"#,
@@ -559,7 +560,7 @@ mod tests {
             r#"INSERT INTO docs DOCUMENT VALUES ({"id":1}),({"id":2,"name":"dog"})"#,
         ] {
             let (statement, parsed) =
-                classify_cluster_query_with_expr(sql, &[], None, |_| "id".into(), |_| None);
+                classify_cluster_query_with_expr(&runtime, sql, &[], None, |_| "id".into(), |_| None);
             let Some(QueryExpr::Insert(original)) = parsed else {
                 panic!("expected an insert for {sql}");
             };

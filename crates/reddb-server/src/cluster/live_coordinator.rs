@@ -1352,16 +1352,21 @@ impl LiveClusterCoordinator {
             .get(collection)
             .cloned()
             .unwrap_or_else(|| "id".to_string());
-        // Older KV placements advertised "id" but inserts already routed
-        // by the first field (key). Never infer KV from a table's columns.
-        if column == "id"
-            && self.runtime.get().is_some_and(|rt| {
-                rt.db()
-                    .collection_contract_arc(collection)
-                    .is_some_and(|c| c.declared_model == crate::catalog::CollectionModel::Kv)
-            })
-        {
-            return "key".into();
+        // Older native placements advertised "id". Never infer a native
+        // model from an ordinary table's column names.
+        if column == "id" {
+            use crate::catalog::CollectionModel;
+            if let Some(contract) = self
+                .runtime
+                .get()
+                .and_then(|rt| rt.db().collection_contract_arc(collection))
+            {
+                match contract.declared_model {
+                    CollectionModel::Kv => return "key".into(),
+                    CollectionModel::Graph => return "label".into(),
+                    _ => {}
+                }
+            }
         }
         column
     }
@@ -1695,7 +1700,6 @@ impl LiveClusterCoordinator {
         self.sync_from_supervisor_log();
         let catalog = self.catalog.read();
         let peers_map = self.peers.read();
-        let shard_cols = self.shard_columns.read();
         let snapshot = catalog.topology_snapshot();
 
         let peers: Vec<ClusterPeerEndpoint> = peers_map
@@ -1753,10 +1757,7 @@ impl LiveClusterCoordinator {
                     .collect(),
                 ownership_epoch: range.epoch().value(),
                 catalog_version: range.version().value(),
-                shard_column: shard_cols
-                    .get(coll_name)
-                    .cloned()
-                    .unwrap_or_else(|| "id".to_string()),
+                shard_column: self.shard_column_for(coll_name),
             });
         }
 
@@ -5514,6 +5515,7 @@ impl LiveClusterCoordinator {
         let in_transaction = runtime.current_xid().is_some();
 
         let (classified, parsed_expr) = classify_cluster_query_with_expr(
+            runtime,
             sql,
             params,
             preparsed_expr,
@@ -6710,10 +6712,13 @@ impl LiveClusterCoordinator {
         };
 
         if is_count_star {
-            let mut total = extract_count_star(&local_result).unwrap_or(0);
+            let mut total = checked_count_star(&local_result)?;
             for reply in remote_replies {
                 let leg = decode_forward_reply_to_runtime_result(sql, reply)?;
-                total = total.saturating_add(extract_count_star(&leg).unwrap_or(0));
+                total = total
+                    .checked_add(checked_count_star(&leg)?)
+                    .filter(|n| *n <= i64::MAX as u64)
+                    .ok_or_else(|| RedDBError::Query(SCATTER_UNAVAILABLE.into()))?;
             }
             return Ok(build_count_star_result(sql, total));
         }
@@ -9273,6 +9278,7 @@ enum ClusterStatement {
 }
 
 fn classify_cluster_query_with_expr<F, B>(
+    runtime: &RedDBRuntime,
     sql: &str,
     params: &[Value],
     preparsed_expr: Option<&QueryExpr>,
@@ -9414,7 +9420,7 @@ where
             }
         }
         QueryExpr::Insert(ins) => {
-            classify_insert(ins.clone(), &shard_col_lookup, &time_bucket_lookup)
+            classify_insert(runtime, ins.clone(), &shard_col_lookup, &time_bucket_lookup)
         }
         QueryExpr::Update(upd) => {
             if is_system_collection(&upd.table) {
@@ -9497,6 +9503,7 @@ where
 }
 
 fn classify_insert<F, B>(
+    runtime: &RedDBRuntime,
     ins: InsertQuery,
     shard_col_lookup: &F,
     time_bucket_lookup: &B,
@@ -9510,14 +9517,18 @@ where
     }
     let shard_col = shard_col_lookup(&ins.table);
     let time_bucket_ns = time_bucket_lookup(&ins.table);
-    let col_idx = if ins.columns.is_empty() {
-        0usize
-    } else {
-        ins.columns
-            .iter()
-            .position(|c| c.eq_ignore_ascii_case(&shard_col))
-            .unwrap_or(0)
-    };
+    let column = |name: &str| ins.columns.iter().position(|c| c.eq_ignore_ascii_case(name));
+    let col_idx = column(&shard_col)
+        .or_else(|| {
+            if !shard_col.eq_ignore_ascii_case("metric") {
+                return None;
+            }
+            let event = column("event_name")?;
+            let contract = runtime.db().collection_contract_arc(&ins.table)?;
+            (contract.declared_model == crate::catalog::CollectionModel::TimeSeries)
+                .then_some(event)
+        })
+        .unwrap_or(0);
 
     let rows: Vec<Vec<Value>> = if !ins.values.is_empty() {
         ins.values
@@ -10407,7 +10418,7 @@ fn decode_forward_reply_to_runtime_result(
     };
 
     let mut unified = UnifiedResult::empty();
-    if !reply.rows_json.is_empty() {
+    {
         let env: ForwardRows = serde_json::from_slice(&reply.rows_json)
             .map_err(|_| RedDBError::Query(SCATTER_UNAVAILABLE.into()))?;
         unified.columns = env.columns;
@@ -10565,16 +10576,24 @@ fn evict_range_if_unowned_impl(
     }
 }
 
+fn checked_count_star(res: &RuntimeQueryResult) -> RedDBResult<u64> {
+    extract_count_star(res).ok_or_else(|| RedDBError::Query(SCATTER_UNAVAILABLE.into()))
+}
+
 fn extract_count_star(res: &RuntimeQueryResult) -> Option<u64> {
-    let first = res.result.records.first()?;
-    for (_k, v) in first.iter_fields() {
-        match v {
-            Value::Integer(i) | Value::BigInt(i) if *i >= 0 => return Some(*i as u64),
-            Value::UnsignedInteger(u) => return Some(*u),
-            _ => {}
-        }
+    let [row] = res.result.records.as_slice() else {
+        return None;
+    };
+    let mut fields = row.iter_fields();
+    let (_, value) = fields.next()?;
+    if fields.next().is_some() {
+        return None;
     }
-    None
+    match value {
+        Value::Integer(i) | Value::BigInt(i) if *i >= 0 => Some(*i as u64),
+        Value::UnsignedInteger(u) if *u <= i64::MAX as u64 => Some(*u),
+        _ => None,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -11791,14 +11810,20 @@ mod tests {
             collection,
             shard_column,
             ..
-        } = classify_cluster_query_with_expr(ddl, &[], None, |_| "id".into(), |_| None).0
+        } = classify_cluster_query_with_expr(&runtime, ddl, &[], None, |_| "id".into(), |_| None).0
         else {
             panic!("local DDL for {ddl}");
         };
         assert_eq!(shard_column, expected);
-        let ClusterStatement::SingleKeyOp { shard_key, .. } =
-            classify_cluster_query_with_expr(insert, &[], None, |_| shard_column.clone(), |_| None)
-                .0
+        let ClusterStatement::SingleKeyOp { shard_key, .. } = classify_cluster_query_with_expr(
+            &runtime,
+            insert,
+            &[],
+            None,
+            |_| shard_column.clone(),
+            |_| None,
+        )
+        .0
         else {
             panic!("not a single-key write for {insert}");
         };
@@ -11862,6 +11887,36 @@ mod tests {
         check_native_route("CREATE TIMESERIES latency",
             "INSERT INTO latency (metric,value,timestamp) VALUES ('request_ms',20,1796601600000000000)",
             "metric");
+    }
+
+    #[test]
+    fn analytics_inserts_route_by_event_name_when_metric_is_omitted() {
+        check_native_route(
+            "CREATE TIMESERIES latency",
+            "INSERT INTO latency (value,event_name,timestamp) VALUES (1,'checkout',1796601600000000000)",
+            "metric",
+        );
+    }
+
+    #[test]
+    fn legacy_native_topology_advertises_the_actual_routing_key() {
+        for (ddl, key) in [
+            (r#"CREATE KV "kv""#, "key"),
+            (r#"CREATE GRAPH "kv""#, "label"),
+            (
+                r#"CREATE TABLE "kv" (id INT PRIMARY KEY, label TEXT)"#,
+                "id",
+            ),
+        ] {
+            let rt = RedDBRuntime::in_memory().unwrap();
+            rt.execute_query(ddl).unwrap();
+            let (coord, _, _) = two_mirrored_ranges(rt.clone());
+            assert!(coord.runtime.set(rt).is_ok());
+            let topology = coord.build_topology_reply("kv");
+            assert_eq!(topology.ranges.len(), 2);
+            assert!(topology.ranges.iter().all(|r| r.shard_column == key));
+            assert_eq!(coord.shard_column_for("kv"), key);
+        }
     }
 
     #[tokio::test]
@@ -12259,7 +12314,21 @@ mod tests {
             encode_runtime_result_to_forward_reply(build_count_star_result("", 1)).unwrap();
         assert!(!String::from_utf8_lossy(&reply.rows_json).contains("unsigned"));
         reply.rows_json = br#"{"columns":["count"],"rows":[{"count":1},null]}"#.to_vec();
+        assert!(decode_forward_reply_to_runtime_result("", reply.clone()).is_err());
+        reply.rows_json.clear();
         assert!(decode_forward_reply_to_runtime_result("", reply).is_err());
+    }
+
+    #[test]
+    fn count_rejects_missing_or_ambiguous_partial_results() {
+        let mut result = build_count_star_result("", 0);
+        assert_eq!(checked_count_star(&result).unwrap(), 0);
+        result.result.push(result.result.records[0].clone());
+        assert!(checked_count_star(&result).is_err());
+        result.result.records.clear();
+        let reply = encode_runtime_result_to_forward_reply(result).unwrap();
+        let empty = decode_forward_reply_to_runtime_result("", reply).unwrap();
+        assert!(checked_count_star(&empty).is_err());
     }
 
     #[test]
