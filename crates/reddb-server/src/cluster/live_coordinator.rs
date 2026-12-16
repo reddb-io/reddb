@@ -2674,6 +2674,13 @@ impl LiveClusterCoordinator {
                 self.config.node_id
             )));
         }
+        // A delayed backfill can reach the former owner after it became a
+        // mirror. Never stamp the new owner's authority onto a reset of itself.
+        if node_id_from_identity(range.owner()) == target_node_id {
+            return Err(RedDBError::InvalidOperation(format!(
+                "cannot backfill the current owner of {collection}/{range_id}"
+            )));
+        }
         self.stream_snapshot(&range, target_node_id, target_grpc_addr, false)
             .await
     }
@@ -12882,6 +12889,36 @@ mod tests {
             .await
             .unwrap()
             .is_some());
+    }
+
+    #[tokio::test]
+    async fn delayed_backfill_rpc_cannot_reset_the_new_owner() {
+        let (peer, lower, _) = two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
+        let prior = lower.transfer_to(
+            peer.local_identity.clone(),
+            [node_identity_for_id("node-3")],
+        );
+        peer.apply_catalog_event(ClusterCatalogEvent::UpdateRange {
+            range: WireRangeOwnership::from_range(&prior),
+        });
+        let request = ClusterBackfillRangeRequest {
+            collection: "kv".into(),
+            range_id: 0,
+            target_node_id: "node-3".into(),
+            target_grpc_addr: "127.0.0.1:0".into(),
+            ..Default::default()
+        };
+        let promoted = prior.transfer_to(
+            node_identity_for_id("node-3"),
+            [peer.local_identity.clone()],
+        );
+        peer.apply_catalog_event(ClusterCatalogEvent::UpdateRange {
+            range: WireRangeOwnership::from_range(&promoted),
+        });
+        let reply = peer.handle_backfill_range(request).await;
+        assert!(!reply.ok);
+        assert!(reply.error.contains("current owner"), "{}", reply.error);
+        assert_eq!(reply.records_sent, 0);
     }
 
     #[tokio::test]
