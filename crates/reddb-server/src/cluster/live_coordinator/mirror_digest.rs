@@ -13,6 +13,16 @@ pub(in crate::cluster::live_coordinator) struct MirrorBase {
     slots: BTreeMap<EntityId, (u16, Option<blake3::Hash>)>,
 }
 
+impl MirrorBase {
+    fn same_source(&self, other: &Self) -> bool {
+        self.collection.ptr_eq(&other.collection)
+            && self.backing == other.backing
+            && self.schema == other.schema
+            && self.shard == other.shard
+            && self.bucket == other.bucket
+    }
+}
+
 impl LiveClusterCoordinator {
     pub(super) fn mirror_digest(
         &self,
@@ -89,13 +99,7 @@ impl LiveClusterCoordinator {
             slots: BTreeMap::new(),
         };
         let cached = self.mirror_base.lock().clone();
-        let previous = cached.as_ref().filter(|old| {
-            old.collection.ptr_eq(&next.collection)
-                && old.backing == next.backing
-                && old.schema == next.schema
-                && old.shard == next.shard
-                && old.bucket == next.bucket
-        });
+        let previous = cached.as_ref().filter(|old| old.same_source(&next));
         let unchanged = previous.and_then(|old| {
             let changes = coll.checkpoint_mutations_since(&old.revisions)?;
             Some((&old.slots, changes.into_iter().collect::<BTreeSet<_>>()))
@@ -167,8 +171,28 @@ impl LiveClusterCoordinator {
         {
             return None;
         }
-        *self.mirror_base.lock() = Some(Arc::new(next));
+        self.publish_mirror_base(next, cached.as_ref());
         Some(sorted)
+    }
+
+    fn publish_mirror_base(&self, mut next: MirrorBase, scanned: Option<&Arc<MirrorBase>>) {
+        let mut shared = self.mirror_base.lock();
+        // Concurrent range scans can finish in either order. Carry forward
+        // only hashes from the same physical image, never rows or slot IDs.
+        if let Some(other) = shared.as_ref().filter(|other| {
+            !scanned.is_some_and(|base| Arc::ptr_eq(other, base))
+                && other.revisions == next.revisions
+                && other.same_source(&next)
+        }) {
+            for (id, (slot, hash)) in &mut next.slots {
+                if let Some((old_slot, old_hash)) = other.slots.get(id) {
+                    if hash.is_none() && *old_slot == *slot {
+                        *hash = *old_hash;
+                    }
+                }
+            }
+        }
+        *shared = Some(Arc::new(next));
     }
 
     // Speculate only on a bounded, plain table. A prepared hash is never
@@ -260,8 +284,24 @@ impl LiveClusterCoordinator {
             {
                 return None;
             }
-        } else if !preparing || state.as_ref()?.resume_epoch != Some(wire.ownership_epoch) {
-            return None;
+        } else {
+            // A leader can die between durable installation and admission.
+            // Warm the cache for the next owner's proof, without ever using
+            // an unassigned copy as a source or a promotion candidate.
+            let state = state.as_ref()?;
+            if !preparing || range.role_of(&self.local_identity) != RangeRole::NoCopy {
+                return None;
+            }
+            if state.resume_epoch != Some(wire.ownership_epoch)
+                && (state.resume_epoch.is_some()
+                    || state.last_epoch != wire.ownership_epoch
+                    || state.applier.last_applied_lsn() == 0
+                    || !state.pending.is_empty()
+                    || !matches!(state.snapshot, SnapshotInstall::Idle)
+                    || self.range_install_incomplete(&wire.collection, wire.range_id))
+            {
+                return None;
+            }
         }
         let lsn = self.local_range_applied_lsn(&wire.collection, wire.range_id);
         Some((lsn, self.indexed_hashes(runtime, &coll, wire)?))
@@ -273,6 +313,40 @@ mod tests {
     use super::super::super::tests::two_mirrored_ranges;
     use super::*;
     use crate::storage::{Metadata, MetadataValue};
+
+    #[test]
+    fn election_prepares_a_finished_copy_without_admitting_it() {
+        let rt = RedDBRuntime::in_memory().unwrap();
+        rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
+            .unwrap();
+        rt.execute_query(r#"INSERT INTO "kv" (id) VALUES (2),(3),(6),(12)"#)
+            .unwrap();
+        let (peer, lower, _) = two_mirrored_ranges(rt.clone());
+        assert!(peer.runtime.set(rt).is_ok());
+        let range = lower.update_replicas([node_identity_for_id("node-3")]);
+        peer.catalog.write().apply_update(range.clone()).unwrap();
+        let wire = WireRangeOwnership::from_range(&range);
+        let mirror = peer.range_mirror_state("kv", 0);
+        let prepare = || peer.range_hashes(&range, &wire, true);
+        assert!(prepare().is_none());
+        {
+            let mut state = mirror.state.lock();
+            state.last_epoch = wire.ownership_epoch;
+            state.applier.set_snapshot_watermark(1, 7);
+        }
+        let before = peer.range_watermarks.read().clone();
+        assert_eq!(prepare().unwrap().1.len(), 2);
+        assert_eq!(*peer.range_watermarks.read(), before);
+        assert!(peer.promotion_watermark(&range, "node-1").is_none());
+        assert!(peer.range_hashes(&range, &wire, false).is_none());
+        mirror.state.lock().last_epoch += 1;
+        assert!(prepare().is_none());
+        mirror.state.lock().last_epoch = wire.ownership_epoch;
+        peer.snapshot_installs
+            .begin(None, "kv", 0, wire.slot_end)
+            .unwrap();
+        assert!(prepare().is_none());
+    }
 
     #[test]
     fn surviving_hot_mirror_prepares_without_owner_authority() {
@@ -351,6 +425,49 @@ mod tests {
         assert!(peer.range_hashes(&range, &wire, false).is_none());
         assert!(peer.range_install_incomplete("kv", 0));
         assert!(peer.range_hashes(&lower, &wire, false).is_none());
+    }
+
+    #[test]
+    fn concurrent_range_scans_preserve_only_same_image_hashes() {
+        let rt = RedDBRuntime::in_memory().unwrap();
+        rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
+            .unwrap();
+        rt.execute_query(r#"INSERT INTO "kv" (id) VALUES (2),(3),(6),(12)"#)
+            .unwrap();
+        let (peer, lower, upper) = two_mirrored_ranges(rt.clone());
+        let coll = rt.db().store().get_collection("kv").unwrap();
+        let scan = |range: &RangeOwnership| {
+            peer.indexed_hashes(&rt, &coll, &WireRangeOwnership::from_range(range))
+                .unwrap()
+        };
+        // Both scans start cold. Publish the lower result after the upper.
+        let lower_hashes = scan(&lower);
+        let late = Arc::try_unwrap(peer.mirror_base.lock().take().unwrap())
+            .ok()
+            .unwrap();
+        let upper_hashes = scan(&upper);
+        assert_eq!((lower_hashes.len(), upper_hashes.len()), (2, 2));
+        peer.publish_mirror_base(late, None);
+        let count = || {
+            let shared = peer.mirror_base.lock();
+            let slots = &shared.as_ref().unwrap().slots;
+            slots.values().filter(|(_, h)| h.is_some()).count()
+        };
+        assert_eq!(count(), 4);
+
+        // An unrelated publication must never resurrect an older row hash.
+        let old = peer.mirror_base.lock().take().unwrap();
+        let id = EntityId::new(*lower_hashes.first_key_value().unwrap().0);
+        let mut metadata = Metadata::new();
+        metadata.set("rank", MetadataValue::Int(42));
+        rt.db().store().set_metadata("kv", id, metadata).unwrap();
+        scan(&upper);
+        let newer = Arc::try_unwrap(peer.mirror_base.lock().replace(old).unwrap())
+            .ok()
+            .unwrap();
+        peer.publish_mirror_base(newer, None);
+        assert_eq!(count(), 2);
+        assert_ne!(scan(&lower), lower_hashes);
     }
 
     #[test]
