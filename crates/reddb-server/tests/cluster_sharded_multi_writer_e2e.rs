@@ -1320,7 +1320,17 @@ async fn cross_range_write_transaction_rejected_explicitly() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn rf3_quorum_and_async_one_converge_all_three_mirrors_without_lsn_gaps() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 12).await;
+    // This checks replication across 240 durable writes with stable owners.
+    // Use the shipped lease profile, as in the range repair test.
+    let profile = FailoverProfile::AGGRESSIVE;
+    let nodes = boot_three_node_cluster_with_lease(
+        dir.path(),
+        CommitPolicy::Quorum,
+        12,
+        profile.lease_window_ms,
+        profile.lease_safety_margin_ms(),
+    )
+    .await;
 
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
@@ -1333,14 +1343,15 @@ async fn rf3_quorum_and_async_one_converge_all_three_mirrors_without_lsn_gaps() 
     .await
     .expect("join create");
 
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline {
-        if nodes
-            .iter()
-            .all(|n| n.coordinator.catalog_snapshot().range_count() == 12)
-        {
-            break;
-        }
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !nodes.iter().all(|node| {
+        node.coordinator.catalog_snapshot().range_count() == 12
+            && node.supervisor.has_valid_cluster_lease()
+    }) {
+        assert!(
+            Instant::now() < deadline,
+            "all three nodes must have the 12 ranges and a valid lease before writes"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
