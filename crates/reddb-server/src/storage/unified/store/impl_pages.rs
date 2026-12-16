@@ -1737,11 +1737,12 @@ impl UnifiedStore {
     ///
     /// # Example
     ///
-    /// ```rust,ignore
+    /// ```no_run
+    /// use reddb_server::storage::UnifiedStore;
     /// let store = UnifiedStore::open("security.rdb")?;
     /// store.create_collection("hosts")?;
-    /// // ... operations ...
     /// store.persist()?; // Flush to disk
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         Self::open_with_config(path, UnifiedStoreConfig::default())

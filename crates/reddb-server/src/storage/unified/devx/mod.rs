@@ -13,33 +13,28 @@
 //!
 //! # Quick Start
 //!
-//! ```ignore
-//! use reddb::storage::RedDB;
+//! ```rust
+//! use reddb_server::storage::RedDB;
 //!
 //! let db = RedDB::new();
-//!
-//! // Create a host (graph node) with metadata pointing to a table row
+//! let embedding = vec![0.1, 0.2];
 //! let host = db.node("hosts", "Host")
 //!     .property("ip", "192.168.1.1")
 //!     .property("os", "Linux")
-//!     .metadata("scan_result", db.table_ref("scans", scan_id))
-//!     .embedding("description", vec![0.1, 0.2, ...])
+//!     .embedding("description", embedding.clone())
 //!     .save()?;
-//!
-//! // Create a service connected to the host
 //! let service = db.node("services", "Service")
 //!     .property("port", 443)
 //!     .property("name", "https")
-//!     .link_from(host, "RUNS")
 //!     .save()?;
-//!
-//! // Query: Find hosts similar to a description, filter by OS, expand services
+//! db.edge("connections", "RUNS").from(host).to(service).save()?;
 //! let results = db.query()
 //!     .similar_to(embedding, 0.8)
 //!     .where_prop("os", "Linux")
 //!     .expand("RUNS", 1)
 //!     .limit(10)
 //!     .execute()?;
+//! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
 mod batch;

@@ -14,16 +14,19 @@
 //!
 //! # Example
 //!
-//! ```ignore
-//! use reddb::storage::query::{parse, UnifiedExecutor, UnifiedResult};
+//! ```rust
+//! use reddb_server::storage::{
+//!     engine::{GraphStore, GraphTableIndex},
+//!     query::unified::UnifiedExecutor,
+//! };
+//! use std::sync::Arc;
 //!
-//! let query = parse("FROM hosts h JOIN GRAPH (h)-[:HAS_SERVICE]->(s) RETURN h.ip, s.port")?;
-//! let executor = UnifiedExecutor::new(table_store, graph_store, index);
-//! let result = executor.execute(&query)?;
-//!
-//! for record in result.records {
-//!     println!("{:?}", record);
-//! }
+//! let graph = Arc::new(GraphStore::new());
+//! let index = Arc::new(GraphTableIndex::new());
+//! let executor = UnifiedExecutor::new(graph, index);
+//! let query = reddb_rql::parse("MATCH (h:Host)-[:HAS_SERVICE]->(s) RETURN h.ip, s.port").unwrap();
+//! let result = executor.execute(&query.query).unwrap();
+//! assert!(result.records.is_empty());
 //! ```
 
 mod executor;

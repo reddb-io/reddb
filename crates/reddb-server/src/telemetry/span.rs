@@ -6,10 +6,10 @@
 //! graph.
 //!
 //! Usage:
-//! ```ignore
-//! use reddb::telemetry::span;
-//! let _g = span::query_span(query).entered();
-//! // subsequent tracing::info!/warn!/error! carry conn_id+xid+tenant
+//! ```rust
+//! use reddb_server::telemetry::span;
+//! let _g = span::query_span("SELECT 1").entered();
+//! // Events emitted here inherit the query span.
 //! ```
 
 use tracing::Span;

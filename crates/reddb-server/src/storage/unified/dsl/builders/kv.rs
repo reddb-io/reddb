@@ -18,7 +18,9 @@ use super::super::types::{MatchComponents, QueryResult, ScoredMatch};
 ///
 /// # Examples
 ///
-/// ```ignore
+/// ```rust
+/// use reddb_server::storage::{Query as Q, Store};
+/// let store = std::sync::Arc::new(Store::new());
 /// // Get a single value
 /// let result = Q::kv("config").get("theme").execute(&store)?;
 ///
@@ -27,6 +29,7 @@ use super::super::types::{MatchComponents, QueryResult, ScoredMatch};
 ///
 /// // Filtered scan
 /// let result = Q::kv("config").where_("value").equals("dark").execute(&store)?;
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 #[derive(Debug, Clone)]
 pub struct KvQueryBuilder {

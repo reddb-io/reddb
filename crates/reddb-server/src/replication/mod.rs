@@ -10,7 +10,8 @@
 //!
 //! # Usage
 //!
-//! ```ignore
+//! ```rust
+//! use reddb_server::{RedDBOptions, replication::ReplicationConfig};
 //! // Primary
 //! let options = RedDBOptions::persistent("./primary-data")
 //!     .with_replication(ReplicationConfig::primary());

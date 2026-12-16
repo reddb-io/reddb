@@ -12,19 +12,21 @@
 //!
 //! # Example
 //!
-//! ```ignore
+//! ```rust
+//! use reddb_server::storage::cache::aggregates::{AggValue, AggregationCache};
+//! use std::collections::HashMap;
+//!
 //! let mut agg = AggregationCache::new();
-//!
-//! // Register tables to track
 //! agg.register_table("hosts", &["status", "os_family", "criticality"]);
-//!
-//! // Update on inserts
+//! let row = HashMap::from([
+//!     ("status".into(), AggValue::String("active".into())),
+//!     ("os_family".into(), AggValue::String("Linux".into())),
+//!     ("criticality".into(), AggValue::Number(3.0)),
+//! ]);
 //! agg.on_insert("hosts", &row);
-//!
-//! // Fast aggregation queries
-//! let count = agg.count("hosts", Some("status = 'active'")); // O(1)
-//! let avg = agg.avg("hosts", "criticality"); // O(1)
-//! let distinct = agg.distinct_count("hosts", "os_family"); // O(1)
+//! assert_eq!(agg.count("hosts"), Some(1));
+//! assert_eq!(agg.avg("hosts", "criticality"), Some(3.0));
+//! assert_eq!(agg.distinct_count("hosts", "os_family"), Some(1));
 //! ```
 
 use std::collections::{HashMap, HashSet};

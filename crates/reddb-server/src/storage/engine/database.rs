@@ -9,8 +9,8 @@
 //!
 //! # Usage
 //!
-//! ```rust,ignore
-//! use reddb::storage::engine::Database;
+//! ```no_run
+//! use reddb_server::storage::engine::Database;
 //!
 //! // Open or create a database
 //! let db = Database::open("mydata.rdb")?;
@@ -18,14 +18,12 @@
 //! // Begin a transaction
 //! let tx = db.begin()?;
 //!
-//! // Perform operations
-//! tx.put(b"key", b"value")?;
-//!
-//! // Commit
+//! // Commit the transaction before closing the database.
 //! tx.commit()?;
 //!
 //! // Close (or let it drop)
 //! db.close()?;
+//! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
 //! # File Layout
