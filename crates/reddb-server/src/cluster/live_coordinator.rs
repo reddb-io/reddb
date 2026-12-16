@@ -45,8 +45,8 @@ use reddb_grpc_proto::supervisor::{
     RangeWatermark,
 };
 use reddb_rql::ast::{
-    BinOp, CompareOp, Expr, Filter, InsertQuery, KvCommand, Projection, QueryExpr, SelectItem,
-    TableQuery,
+    BinOp, CompareOp, Expr, Filter, InsertEntityType, InsertQuery, KvCommand, Projection, QueryExpr,
+    SelectItem, TableQuery,
 };
 use reddb_rql::modes::{parse_multi, QueryMode};
 use reddb_types::Value;
@@ -5676,6 +5676,7 @@ impl LiveClusterCoordinator {
             }
             ClusterStatement::MultiRowInsert {
                 collection,
+                entity_type,
                 rows,
                 columns,
                 shard_keys,
@@ -5785,6 +5786,7 @@ impl LiveClusterCoordinator {
                 let total_affected = self.insert_groups(
                     &coll_id,
                     &shard_keys,
+                    entity_type,
                     &columns,
                     &rows,
                     grouped,
@@ -9131,6 +9133,7 @@ enum ClusterStatement {
     },
     MultiRowInsert {
         collection: String,
+        entity_type: InsertEntityType,
         columns: Vec<String>,
         rows: Vec<Vec<Value>>,
         shard_keys: Vec<Vec<u8>>,
@@ -9415,6 +9418,7 @@ where
     } else {
         ClusterStatement::MultiRowInsert {
             collection: ins.table,
+            entity_type: ins.entity_type,
             columns: ins.columns,
             rows,
             shard_keys,
@@ -9881,20 +9885,30 @@ pub fn slot_for_key(key: &str) -> HashSlot {
 
 fn build_sub_insert_sql(
     table: &str,
+    entity_type: InsertEntityType,
     columns: &[String],
     rows: &[Vec<Value>],
     indices: &[usize],
 ) -> String {
     let mut sql = String::with_capacity(64 + indices.len() * 48);
     sql.push_str("INSERT INTO ");
-    sql.push_str(table);
-    if !columns.is_empty() {
+    sql.push_str(&reddb_rql::renderer::render_identifier(table));
+    sql.push_str(match entity_type {
+        InsertEntityType::Row => "",
+        InsertEntityType::Node => " NODE",
+        InsertEntityType::Edge => " EDGE",
+        InsertEntityType::Vector => " VECTOR",
+        InsertEntityType::Document => " DOCUMENT",
+        InsertEntityType::Kv => " KV",
+    });
+    // The parser synthesizes "body" for DOCUMENT but rejects an explicit list.
+    if entity_type != InsertEntityType::Document && !columns.is_empty() {
         sql.push_str(" (");
         for (i, c) in columns.iter().enumerate() {
             if i > 0 {
                 sql.push_str(", ");
             }
-            sql.push_str(c);
+            sql.push_str(&reddb_rql::renderer::render_identifier(c));
         }
         sql.push(')');
     }
@@ -9921,7 +9935,21 @@ fn format_sql_literal(val: &Value) -> String {
         Value::Boolean(b) => if *b { "TRUE".to_string() } else { "FALSE".to_string() },
         Value::Integer(i) | Value::BigInt(i) | Value::Duration(i) => i.to_string(),
         Value::UnsignedInteger(u) => u.to_string(),
-        Value::Float(f) => f.to_string(),
+        Value::Float(_) => reddb_rql::renderer::render_value_sql(val),
+        Value::Json(bytes) if serde_json::from_slice::<serde::de::IgnoredAny>(bytes).is_ok() => {
+            reddb_rql::renderer::render_value_sql(val)
+        }
+        Value::Array(items) => {
+            let values: Vec<_> = items.iter().map(format_sql_literal).collect();
+            format!("[{}]", values.join(", "))
+        }
+        Value::Vector(items) => {
+            let values: Vec<_> = items.iter().map(f32::to_string).collect();
+            format!("[{}]", values.join(", "))
+        }
+        Value::Text(s) if s.contains('\\') => {
+            format!("'{}'", s.replace('\\', "\\\\").replace('\'', "''"))
+        }
         Value::Text(s) => format!("'{}'", s.replace('\'', "''")),
         Value::DecimalText(s) => s.clone(),
         Value::Timestamp(t) | Value::TimestampMs(t) => t.to_string(),

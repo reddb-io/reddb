@@ -1,6 +1,6 @@
 //! Multi-range SQL inserts. A successful sub-batch is never sent twice.
 use super::*;
-use reddb_rql::ast::{InsertEntityType, OnConflictAction};
+use reddb_rql::ast::OnConflictAction;
 use std::cell::RefCell;
 
 type BatchGroups = BTreeMap<(NodeIdentity, RangeId, OwnershipEpoch), Vec<usize>>;
@@ -345,6 +345,7 @@ impl LiveClusterCoordinator {
         self: &Arc<Self>,
         coll: &CollectionId,
         keys: &[Vec<u8>],
+        entity_type: InsertEntityType,
         columns: &[String],
         rows: &[Vec<Value>],
         mut groups: BatchGroups,
@@ -406,7 +407,8 @@ impl LiveClusterCoordinator {
                 let mut set = JoinSet::new();
                 let keyed = conflict.is_some();
                 for ((owner, range_id, epoch), indices) in groups {
-                    let mut sql = build_sub_insert_sql(coll.as_str(), columns, rows, &indices);
+                    let mut sql =
+                        build_sub_insert_sql(coll.as_str(), entity_type, columns, rows, &indices);
                     if let Some(key) = conflict {
                         sql.push_str(" ON CONFLICT (\"");
                         sql.push_str(&key.replace('"', "\"\""));
@@ -545,6 +547,42 @@ fn retryable(err: &RedDBError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_insert_keeps_the_model_and_selected_values() {
+        for sql in [
+            "INSERT INTO items (id) VALUES (1),(2)",
+            r#"INSERT INTO "my graph" NODE (label,node_type) VALUES ('one','pet'),('O''Neil\\n','pet')"#,
+            "INSERT INTO network EDGE (label,from,to,weight) VALUES ('a',1,2,0.5),('b',2,1,1.0)",
+            "INSERT INTO items KV (key,value) VALUES ('a','first'),('b','second')",
+            "INSERT INTO items VECTOR (dense,content) VALUES ([1,2],'a'),([2.0,0.5],'b')",
+            r#"INSERT INTO docs DOCUMENT VALUES ({"id":1}),({"id":2,"name":"dog"})"#,
+        ] {
+            let (statement, parsed) =
+                classify_cluster_query_with_expr(sql, &[], None, |_| "id".into(), |_| None);
+            let Some(QueryExpr::Insert(original)) = parsed else {
+                panic!("expected an insert for {sql}");
+            };
+            let ClusterStatement::MultiRowInsert {
+                collection,
+                entity_type,
+                columns,
+                rows,
+                ..
+            } = statement
+            else {
+                panic!("expected a batch for {sql}");
+            };
+            let part = build_sub_insert_sql(&collection, entity_type, &columns, &rows, &[1]);
+            let QueryExpr::Insert(insert) = parse_multi(&part).unwrap() else {
+                panic!("expected an insert for {part}");
+            };
+            assert_eq!(insert.table, original.table);
+            assert_eq!(insert.entity_type, original.entity_type);
+            assert_eq!(insert.columns, original.columns);
+            assert_eq!(insert.values, [original.values[1].clone()]);
+        }
+    }
 
     #[test]
     fn keyed_batch_reserves_a_mirror_wait_without_reopening_admission() {
