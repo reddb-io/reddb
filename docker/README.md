@@ -2,7 +2,9 @@
 
 The default server stays on glibc. GHCR packages the GNU server and the static
 musl client from the same release matrix. The client retains its command path
-and arguments. The musl server is for local qualification only.
+and arguments. The musl server is experimental. See the
+[paired v1.61.1 benchmarks](../bench/results/server-libc-1.61.1/README.md)
+for results and manual rerun instructions.
 
 ## Compare release builds
 
