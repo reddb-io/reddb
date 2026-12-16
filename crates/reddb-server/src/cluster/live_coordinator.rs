@@ -45,8 +45,8 @@ use reddb_grpc_proto::supervisor::{
     RangeWatermark,
 };
 use reddb_rql::ast::{
-    BinOp, CompareOp, Expr, Filter, InsertEntityType, InsertQuery, KvCommand, Projection, QueryExpr,
-    SelectItem, TableQuery,
+    BinOp, CompareOp, Expr, Filter, InsertEntityType, InsertQuery, KvCommand, Projection,
+    QueryExpr, SelectItem, TableQuery,
 };
 use reddb_rql::modes::{parse_multi, QueryMode};
 use reddb_types::Value;
@@ -1346,11 +1346,24 @@ impl LiveClusterCoordinator {
     }
 
     pub fn shard_column_for(&self, collection: &str) -> String {
-        self.shard_columns
+        let column = self
+            .shard_columns
             .read()
             .get(collection)
             .cloned()
-            .unwrap_or_else(|| "id".to_string())
+            .unwrap_or_else(|| "id".to_string());
+        // Older KV placements advertised "id" but inserts already routed
+        // by the first field (key). Never infer KV from a table's columns.
+        if column == "id"
+            && self.runtime.get().is_some_and(|rt| {
+                rt.db()
+                    .collection_contract_arc(collection)
+                    .is_some_and(|c| c.declared_model == crate::catalog::CollectionModel::Kv)
+            })
+        {
+            return "key".into();
+        }
+        column
     }
 
     pub fn time_bucket_ns_for(&self, collection: &str) -> Option<u64> {
@@ -6416,9 +6429,14 @@ impl LiveClusterCoordinator {
                 )?;
                 encode_partial_agg_result(sql, spec, &partials)
             } else {
-                let raw = if let Some(mut tq) = parsed_tq
-                    .clone()
-                    .filter(|q| q.limit.is_some() || q.offset.is_some())
+                let source = scatter_shard_field(&shard_col);
+                let mut local = parsed_tq.clone();
+                let hidden = local
+                    .as_mut()
+                    .and_then(|tq| project_shard_field(tq, source));
+                let key = hidden.as_deref().unwrap_or(source);
+                let mut raw = if let Some(mut tq) =
+                    local.filter(|q| hidden.is_some() || q.limit.is_some() || q.offset.is_some())
                 {
                     // Strip local LIMIT/OFFSET before filtering out RF=3 hot-mirror
                     // rows so surviving owned rows are never prematurely truncated.
@@ -6437,21 +6455,31 @@ impl LiveClusterCoordinator {
                             SelectItem::Expr {
                                 expr: Expr::Column { field, .. },
                                 alias: None,
-                            } => field_ref_matches(field, &shard_col),
+                            } => field_ref_matches(field, source),
                             _ => false,
                         })
                     });
-                    if !projects_key
-                        || raw
-                            .result
-                            .records
-                            .iter()
-                            .any(|r| r.get(&shard_col).is_none())
+                    if hidden.is_some()
+                        || !projects_key
+                        || raw.result.records.iter().any(|r| r.get(key).is_none())
                     {
                         return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
                     }
                 }
-                self.filter_result_to_owned_ranges(raw, coll_id, &shard_col, time_bucket_ns)
+                self.filter_result_to_owned_ranges(
+                    &mut raw,
+                    coll_id,
+                    &shard_col,
+                    key,
+                    time_bucket_ns,
+                )?;
+                if let Some(hidden) = hidden {
+                    raw.result.columns.retain(|c| c != &hidden);
+                    for row in &mut raw.result.records {
+                        row.remove_column(&hidden);
+                    }
+                }
+                raw
             };
             check_owned_ranges()?;
             self.check_read_generation(coll_name, generation)?;
@@ -6781,7 +6809,8 @@ impl LiveClusterCoordinator {
                 needed_cols.push(name.to_string());
             }
         };
-        push_unique(shard_col);
+        let source = scatter_shard_field(shard_col);
+        push_unique(source);
         for g in &spec.group_cols {
             push_unique(g);
         }
@@ -6824,7 +6853,10 @@ impl LiveClusterCoordinator {
         let mut groups: BTreeMap<Vec<OrdGroupValue>, Vec<PartialAggState>> = BTreeMap::new();
 
         for rec in &raw.result.records {
-            let owned = match rec.get(shard_col) {
+            let owned = match rec.get(source) {
+                Some(val) if shard_col == DOCUMENT_SHARD_COLUMN => catalog
+                    .route_shard_key(coll_id, &native_document_key(val))
+                    .is_some_and(|r| r.role_of(&self.local_identity) == RangeRole::Owner),
                 Some(val) => {
                     if let Some(ref mut hf) = owned_filter {
                         hf.is_value_owned(val)
@@ -6904,6 +6936,19 @@ impl LiveClusterCoordinator {
             return false;
         }
         if let Some(tq) = tq {
+            // These direct predicate/aggregate scans only handle plain rows.
+            if db.collection_contract_arc(coll).is_some_and(|contract| {
+                use crate::catalog::CollectionModel;
+                matches!(
+                    contract.declared_model,
+                    CollectionModel::Document
+                        | CollectionModel::Graph
+                        | CollectionModel::Vector
+                        | CollectionModel::TimeSeries
+                )
+            }) {
+                return false;
+            }
             if tq.distinct
                 || !tq.distinct_on.is_empty()
                 || tq.as_of.is_some()
@@ -7147,7 +7192,8 @@ impl LiveClusterCoordinator {
             if owned_filter.spans.is_empty() {
                 return Ok(0);
             }
-            if coll.scheduled_metadata_expiry_count() == 0
+            if shard_col != DOCUMENT_SHARD_COLUMN
+                && coll.scheduled_metadata_expiry_count() == 0
                 && self.can_use_direct_storage_scan(runtime, coll_id, None)
             {
                 let mut count = 0u64;
@@ -7229,12 +7275,13 @@ impl LiveClusterCoordinator {
         )? {
             return Ok(direct_count);
         }
-        tq.columns = vec![Projection::Column(shard_col.to_string())];
+        let source = scatter_shard_field(shard_col);
+        tq.columns = vec![Projection::Column(source.to_string())];
         tq.select_items = vec![SelectItem::Expr {
             expr: Expr::Column {
                 field: reddb_rql::ast::FieldRef::TableColumn {
                     table: coll_id.as_str().to_string(),
-                    column: shard_col.to_string(),
+                    column: source.to_string(),
                 },
                 span: reddb_rql::ast::Span::default(),
             },
@@ -7247,7 +7294,10 @@ impl LiveClusterCoordinator {
         let catalog = self.catalog.read();
         let mut count = 0u64;
         for rec in &raw.result.records {
-            let owned = match rec.get(shard_col) {
+            let owned = match rec.get(source) {
+                Some(val) if shard_col == DOCUMENT_SHARD_COLUMN => catalog
+                    .route_shard_key(coll_id, &native_document_key(val))
+                    .is_some_and(|r| r.role_of(&self.local_identity) == RangeRole::Owner),
                 Some(val) => {
                     if let Some(ref mut hf) = owned_filter {
                         hf.is_value_owned(val)
@@ -7350,23 +7400,39 @@ impl LiveClusterCoordinator {
 
     fn filter_result_to_owned_ranges(
         &self,
-        mut result: RuntimeQueryResult,
+        result: &mut RuntimeQueryResult,
         coll_id: &CollectionId,
         shard_col: &str,
+        key: &str,
         time_bucket_ns: Option<u64>,
-    ) -> RuntimeQueryResult {
+    ) -> RedDBResult<()> {
+        let optional_content = shard_col == "content"
+            && self
+                .runtime_ref()?
+                .db()
+                .collection_contract_arc(coll_id.as_str())
+                .is_some_and(|c| c.declared_model == crate::catalog::CollectionModel::Vector);
         let catalog = self.catalog.read();
+        let mut missing = false;
         result.result.records.retain(|rec| {
-            let Some(val) = rec.get(shard_col) else {
-                return true;
+            let Some(val) = rec.get(key).or(optional_content.then_some(&Value::Null)) else {
+                missing = true;
+                return false;
             };
-            let key_bytes = value_to_shard_key_bytes_bucketed(val, time_bucket_ns);
+            let key_bytes = if shard_col == DOCUMENT_SHARD_COLUMN {
+                native_document_key(val)
+            } else {
+                value_to_shard_key_bytes_bucketed(val, time_bucket_ns)
+            };
             catalog
                 .route_shard_key(coll_id, &key_bytes)
                 .is_some_and(|r| r.role_of(&self.local_identity) == RangeRole::Owner)
         });
+        if missing {
+            return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
+        }
         result.result.pre_serialized_json = None;
-        result
+        Ok(())
     }
 
     async fn broadcast_ddl_and_place(
@@ -9241,24 +9307,27 @@ where
             if is_system_collection(&ct.name) {
                 ClusterStatement::LocalOnly
             } else {
-                let shard_col = ct
-                    .partition_by
-                    .as_ref()
-                    .map(|p| p.column.clone())
-                    .or_else(|| {
-                        ct.columns
-                            .iter()
-                            .find(|c| c.primary_key)
-                            .map(|c| c.name.clone())
-                    })
-                    .or_else(|| {
-                        ct.unique_constraints
-                            .iter()
-                            .find(|u| u.primary_key)
-                            .and_then(|u| u.columns.first().cloned())
-                    })
-                    .or_else(|| ct.columns.first().map(|c| c.name.clone()))
-                    .unwrap_or_else(|| "id".to_string());
+                use crate::catalog::CollectionModel;
+                let shard_col = match ct.collection_model {
+                    CollectionModel::Kv => Some("key".into()),
+                    CollectionModel::Graph => Some("label".into()),
+                    CollectionModel::Document => Some(DOCUMENT_SHARD_COLUMN.into()),
+                    _ => ct.partition_by.as_ref().map(|p| p.column.clone()),
+                }
+                .or_else(|| {
+                    ct.columns
+                        .iter()
+                        .find(|c| c.primary_key)
+                        .map(|c| c.name.clone())
+                })
+                .or_else(|| {
+                    ct.unique_constraints
+                        .iter()
+                        .find(|u| u.primary_key)
+                        .and_then(|u| u.columns.first().cloned())
+                })
+                .or_else(|| ct.columns.first().map(|c| c.name.clone()))
+                .unwrap_or_else(|| "id".to_string());
                 ClusterStatement::Ddl {
                     collection: ct.name.clone(),
                     shard_column: shard_col,
@@ -9320,13 +9389,25 @@ where
                 }
             }
         }
+        QueryExpr::CreateVector(cv) if !is_system_collection(&cv.name) => ClusterStatement::Ddl {
+            collection: cv.name.clone(),
+            shard_column: "content".into(),
+            time_bucket_ns: None,
+            is_create: true,
+        },
         QueryExpr::CreateCollection(cc) => {
             if is_system_collection(&cc.name) {
                 ClusterStatement::LocalOnly
             } else {
                 ClusterStatement::Ddl {
                     collection: cc.name.clone(),
-                    shard_column: "id".to_string(),
+                    shard_column: match cc.kind.as_str() {
+                        "graph" => "label",
+                        "document" => DOCUMENT_SHARD_COLUMN,
+                        "vector.turbo" => "content",
+                        _ => "id",
+                    }
+                    .into(),
                     time_bucket_ns: None,
                     is_create: true,
                 }
@@ -9461,6 +9542,18 @@ where
     let shard_keys: Vec<Vec<u8>> = rows
         .iter()
         .filter_map(|row| {
+            if shard_col == DOCUMENT_SHARD_COLUMN {
+                return row.first().map(native_document_key);
+            }
+            if ins.entity_type == InsertEntityType::Vector
+                && shard_col == "content"
+                && !ins
+                    .columns
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case("content"))
+            {
+                return Some(value_to_shard_key_bytes(&Value::Null));
+            }
             row.get(col_idx)
                 .map(|v| value_to_shard_key_bytes_bucketed(v, time_bucket_ns))
         })
@@ -9618,6 +9711,69 @@ fn extract_equality_key_from_where(
         return extract_eq_from_filter(f, shard_col, time_bucket_ns);
     }
     None
+}
+
+fn scatter_shard_field(shard: &str) -> &str {
+    if shard == DOCUMENT_SHARD_COLUMN {
+        "body"
+    } else {
+        shard
+    }
+}
+
+// Resolve the real shard key in the same scan and snapshot as the user's
+// projection. Never infer ownership from an unrelated value aliased as the key.
+fn project_shard_field(tq: &mut TableQuery, source: &str) -> Option<String> {
+    if tq.distinct
+        || !tq.distinct_on.is_empty()
+        || !tq.group_by.is_empty()
+        || !tq.group_by_exprs.is_empty()
+        || tq.sessionize.is_some()
+    {
+        return None;
+    }
+    let projections = reddb_rql::sql_lowering::effective_table_projections(tq);
+    let mut present = false;
+    let mut shadowed = false;
+    for projection in &projections {
+        match projection {
+            Projection::All => present = true,
+            Projection::Column(name) => present |= name == source,
+            Projection::Field(field, None) => present |= field_ref_matches(field, source),
+            Projection::Alias(_, alias) | Projection::Field(_, Some(alias)) => {
+                shadowed |= alias == source;
+            }
+            _ => return None,
+        }
+    }
+    if present && !shadowed {
+        return None;
+    }
+    let mut hidden = "__reddb_shard_key".to_string();
+    while projections.iter().any(|p| match p {
+        Projection::Column(name)
+        | Projection::Alias(_, name)
+        | Projection::Field(_, Some(name)) => name == &hidden,
+        Projection::Field(field, None) => field_ref_matches(field, &hidden),
+        _ => false,
+    }) {
+        hidden.push('_');
+    }
+    if !tq.select_items.is_empty() {
+        tq.select_items.push(SelectItem::Expr {
+            expr: Expr::Column {
+                field: reddb_rql::ast::FieldRef::TableColumn {
+                    table: tq.alias.clone().unwrap_or_else(|| tq.table.clone()),
+                    column: source.to_string(),
+                },
+                span: reddb_rql::ast::Span::default(),
+            },
+            alias: Some(hidden.clone()),
+        });
+    }
+    tq.columns
+        .push(Projection::Alias(source.to_string(), hidden.clone()));
+    Some(hidden)
 }
 
 fn field_ref_matches(field: &reddb_rql::ast::FieldRef, shard_col: &str) -> bool {
@@ -9877,12 +10033,31 @@ fn metrics_shard_key(tenant: &str, namespace: &str) -> Vec<u8> {
     format!("{}:{tenant}{namespace}", tenant.len()).into_bytes()
 }
 
+// Internal placement selector, distinct from a relational column named "body".
+// An anonymous document must keep the same slot even if its payload is edited
+// or the storage codec changes. Its physical entity ID is allocated after routing.
+const DOCUMENT_SHARD_COLUMN: &str = "__reddb_document_id";
+
+fn native_document_key(value: &Value) -> Vec<u8> {
+    if let crate::json::Value::Object(fields) = value.to_json() {
+        if let Some(id) = fields.get("id") {
+            return id.to_string().into_bytes();
+        }
+    }
+    value_to_shard_key_bytes(&Value::Null)
+}
+
 fn extract_entity_shard_key_for_collection(
     entity: &crate::storage::UnifiedEntity,
     shard_col: &str,
     time_bucket_ns: Option<u64>,
 ) -> Option<Vec<u8>> {
     match &entity.data {
+        crate::storage::EntityData::Row(row) if shard_col == DOCUMENT_SHARD_COLUMN => {
+            row_field_ci(row, "body")
+                .or_else(|| row.columns.first())
+                .map(native_document_key)
+        }
         crate::storage::EntityData::Row(row) => {
             if let Some(named) = &row.named {
                 if let Some(val) = named
@@ -9912,6 +10087,29 @@ fn extract_entity_shard_key_for_collection(
                 _ => Some(entity.id.raw().to_be_bytes().to_vec()),
             }
         }
+        crate::storage::EntityData::TimeSeries(point) => {
+            if shard_col.eq_ignore_ascii_case("metric") {
+                return Some(point.metric.as_bytes().to_vec());
+            }
+            point
+                .fields
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(shard_col))
+                .map(|(_, value)| value_to_shard_key_bytes_bucketed(value, time_bucket_ns))
+                .or_else(|| Some(entity.id.raw().to_be_bytes().to_vec()))
+        }
+        crate::storage::EntityData::Node(_) | crate::storage::EntityData::Edge(_)
+            if shard_col == "label" =>
+        {
+            Some(entity.kind.collection().as_bytes().to_vec())
+        }
+        crate::storage::EntityData::Vector(vector) if shard_col == "content" => Some(
+            vector
+                .content
+                .as_deref()
+                .map(|s| s.as_bytes().to_vec())
+                .unwrap_or_else(|| value_to_shard_key_bytes(&Value::Null)),
+        ),
         crate::storage::EntityData::Node(node) => node
             .properties
             .iter()
@@ -11574,34 +11772,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn forwarded_native_rows_keep_nested_json_and_unsigned_time() {
-        let mut result = build_count_star_result("", 1);
-        let row = &mut result.result.records[0];
-        let time = Value::UnsignedInteger(1_796_602_200_000_000_000);
-        let body = Value::Json(br#"{"visits":[1,2]}"#.to_vec());
-        row.set("timestamp", time.clone());
-        row.set("body", body.clone());
-        row.set("visits", Value::Json(b"[1,2]".to_vec()));
-        let reply = encode_runtime_result_to_forward_reply(result).unwrap();
-        let decoded = decode_forward_reply_to_runtime_result("", reply).unwrap();
-        let row = &decoded.result.records[0];
-        assert_eq!(row.get("timestamp"), Some(&time));
-        assert_eq!(row.get("count"), Some(&Value::Integer(1)));
-        assert_eq!(row.get("body").unwrap().to_json(), body.to_json());
-        assert_eq!(row.get("visits").unwrap().to_json().to_string(), "[1,2]");
-    }
-
-    #[test]
-    fn damaged_forwarding_never_looks_like_an_empty_or_partial_result() {
-        assert!(decode_values_json(b"[1,").is_err());
-        let mut reply =
-            encode_runtime_result_to_forward_reply(build_count_star_result("", 1)).unwrap();
-        assert!(!String::from_utf8_lossy(&reply.rows_json).contains("unsigned"));
-        reply.rows_json = br#"{"columns":["count"],"rows":[{"count":1},null]}"#.to_vec();
-        assert!(decode_forward_reply_to_runtime_result("", reply).is_err());
-    }
-
-    #[test]
     fn replicated_mutations_need_matching_wal_coverage() {
         for (affected, captured) in [(1, 0), (12, 4)] {
             assert!(matches!(
@@ -11612,6 +11782,86 @@ mod tests {
         check_replication_coverage(1, 0, 0, 0).unwrap();
         check_replication_coverage(1, 12, 12, 12).unwrap();
         check_replication_coverage(0, 1, 0, 0).unwrap();
+    }
+
+    fn check_native_route(ddl: &str, insert: &str, expected: &str) {
+        let runtime = RedDBRuntime::in_memory().unwrap();
+        runtime.execute_query(ddl).unwrap();
+        let ClusterStatement::Ddl {
+            collection,
+            shard_column,
+            ..
+        } = classify_cluster_query_with_expr(ddl, &[], None, |_| "id".into(), |_| None).0
+        else {
+            panic!("local DDL for {ddl}");
+        };
+        assert_eq!(shard_column, expected);
+        let ClusterStatement::SingleKeyOp { shard_key, .. } =
+            classify_cluster_query_with_expr(insert, &[], None, |_| shard_column.clone(), |_| None)
+                .0
+        else {
+            panic!("not a single-key write for {insert}");
+        };
+        runtime.execute_query(insert).unwrap();
+        let store = runtime.db().store();
+        let coll = store.get_collection(&collection).unwrap();
+        let mut keys = Vec::new();
+        coll.scan_for_each(None, |entity| {
+            keys.push(
+                extract_entity_shard_key_for_collection(entity, &shard_column, None).unwrap(),
+            );
+            true
+        });
+        assert_eq!(keys, [shard_key], "routing and WAL differ for {insert}");
+    }
+
+    #[test]
+    fn native_kv_uses_key_even_when_value_is_first() {
+        check_native_route(
+            "CREATE KV receipts",
+            "INSERT INTO receipts KV (value,key) VALUES ('paid','order-7')",
+            "key",
+        );
+    }
+
+    #[test]
+    fn native_graph_routes_by_the_persisted_node_label() {
+        check_native_route(
+            "CREATE GRAPH links",
+            "INSERT INTO links NODE (node_type,label) VALUES ('pet','pet1')",
+            "label",
+        );
+    }
+
+    #[test]
+    fn native_vector_ddl_and_writes_reach_the_same_range() {
+        check_native_route(
+            "CREATE VECTOR products DIM 4 METRIC cosine",
+            "INSERT INTO products VECTOR (dense,content) VALUES ([2,2,2,2],'sku-1')",
+            "content",
+        );
+        check_native_route(
+            "CREATE VECTOR products DIM 4 METRIC cosine",
+            "INSERT INTO products VECTOR (dense) VALUES ([2,2,2,2])",
+            "content",
+        );
+    }
+
+    #[test]
+    fn native_document_key_survives_storage_encoding() {
+        for insert in [
+            r#"INSERT INTO pets DOCUMENT VALUES ({"name":"Luna","id":7})"#,
+            r#"INSERT INTO pets DOCUMENT VALUES ({"name":"Bia","vaccines":[1,2]})"#,
+        ] {
+            check_native_route("CREATE DOCUMENT pets", insert, DOCUMENT_SHARD_COLUMN);
+        }
+    }
+
+    #[test]
+    fn native_timeseries_routes_by_metric_before_and_after_storage() {
+        check_native_route("CREATE TIMESERIES latency",
+            "INSERT INTO latency (metric,value,timestamp) VALUES ('request_ms',20,1796601600000000000)",
+            "metric");
     }
 
     #[tokio::test]
@@ -11982,6 +12232,98 @@ mod tests {
         *peer.catalog.write() = ingress.catalog_snapshot();
         assert_eq!(extract_count_star(&count().unwrap()), Some(0));
         task.abort();
+    }
+
+    #[test]
+    fn forwarded_native_rows_keep_nested_json_and_unsigned_time() {
+        let mut result = build_count_star_result("", 1);
+        let row = &mut result.result.records[0];
+        let time = Value::UnsignedInteger(1_796_602_200_000_000_000);
+        let body = Value::Json(br#"{"visits":[1,2]}"#.to_vec());
+        row.set("timestamp", time.clone());
+        row.set("body", body.clone());
+        row.set("visits", Value::Json(b"[1,2]".to_vec()));
+        let reply = encode_runtime_result_to_forward_reply(result).unwrap();
+        let decoded = decode_forward_reply_to_runtime_result("", reply).unwrap();
+        let row = &decoded.result.records[0];
+        assert_eq!(row.get("timestamp"), Some(&time));
+        assert_eq!(row.get("count"), Some(&Value::Integer(1)));
+        assert_eq!(row.get("body").unwrap().to_json(), body.to_json());
+        assert_eq!(row.get("visits").unwrap().to_json().to_string(), "[1,2]");
+    }
+
+    #[test]
+    fn damaged_forwarding_never_looks_like_an_empty_or_partial_result() {
+        assert!(decode_values_json(b"[1,").is_err());
+        let mut reply =
+            encode_runtime_result_to_forward_reply(build_count_star_result("", 1)).unwrap();
+        assert!(!String::from_utf8_lossy(&reply.rows_json).contains("unsigned"));
+        reply.rows_json = br#"{"columns":["count"],"rows":[{"count":1},null]}"#.to_vec();
+        assert!(decode_forward_reply_to_runtime_result("", reply).is_err());
+    }
+
+    #[test]
+    fn scatter_kv_uses_the_real_key_even_when_omitted_or_shadowed() {
+        let rt = RedDBRuntime::in_memory().unwrap();
+        rt.execute_query(r#"CREATE KV "kv""#).unwrap();
+        let key_in = |lower: bool| {
+            (0..100)
+                .map(|n| format!("pedido{n}"))
+                .find(|s| (hash_shard_key_to_slot(s.as_bytes()).value() < 8192) == lower)
+                .unwrap()
+        };
+        let owned = key_in(true);
+        let mirrored = key_in(false);
+        for (key, value) in [(&owned, &mirrored), (&mirrored, &owned)] {
+            rt.execute_query(&format!(
+                r#"INSERT INTO "kv" KV (key,value) VALUES ('{key}','{value}')"#
+            ))
+            .unwrap();
+        }
+        // The older placement advertises "id". Only the lower half belongs to us.
+        let (coord, lower, _) = two_mirrored_ranges(rt.clone());
+        assert!(coord.runtime.set(rt).is_ok());
+        coord.apply_catalog_event(ClusterCatalogEvent::FailoverRanges {
+            ranges: vec![WireRangeOwnership::from_range(&lower.transfer_to(
+                coord.local_identity.clone(),
+                [node_identity_for_id("node-3")],
+            ))],
+        });
+        let read = |sql: &str| {
+            coord
+                .intercept_query(sql, &[], None, 0, true)
+                .unwrap_or_else(|err| panic!("{sql}: {err}"))
+                .unwrap_or_else(|| panic!("expected a scatter leg for {sql}"))
+        };
+        let count = read(r#"SELECT COUNT(*) FROM "kv""#);
+        assert_eq!(extract_count_star(&count), Some(1));
+        let all = read(r#"SELECT * FROM "kv""#);
+        assert_eq!(all.result.records.len(), 1);
+        assert_eq!(
+            all.result.records[0].get("key"),
+            Some(&Value::text(owned.as_str()))
+        );
+        for (projection, field) in [
+            (r#""value""#, "value"),
+            (r#""value" AS "key""#, "key"),
+            (r#""value" AS "__reddb_shard_key""#, "__reddb_shard_key"),
+        ] {
+            let result = read(&format!(r#"SELECT {projection} FROM "kv" LIMIT 1"#));
+            assert_eq!(result.result.records.len(), 1);
+            let record = &result.result.records[0];
+            assert_eq!(record.get(field), Some(&Value::text(mirrored.as_str())));
+            assert!(record.iter_fields().all(|(name, _)| {
+                !name.starts_with("__reddb_shard_key") || name.as_ref() == field
+            }));
+            assert!(result
+                .result
+                .columns
+                .iter()
+                .all(|name| { !name.starts_with("__reddb_shard_key") || name == field }));
+            if field != "key" {
+                assert!(record.get("key").is_none());
+            }
+        }
     }
 
     #[test]
