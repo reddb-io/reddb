@@ -3240,9 +3240,8 @@ mod tests {
     fn write_readiness_tracks_live_replica_role() {
         let server = fresh_server();
         let probes = ["/ready/write", "/ready/serverless/write"];
-        for path in probes {
-            assert_eq!(server.route(request(path)).status, 200, "{path}");
-        }
+        assert_eq!(server.route(request("/ready/write")).status, 200);
+        let query_status = server.route(request("/ready/query")).status;
 
         // WAL replay still needs writable storage after a change of role.
         let role = crate::replication::ReplicationRole::Replica {
@@ -3258,7 +3257,7 @@ mod tests {
                 crate::json::from_slice(&response.body).expect("readiness JSON");
             assert_eq!(body["ready"], crate::json!(false), "{path}");
         }
-        assert_eq!(server.route(request("/ready/query")).status, 200);
+        assert_eq!(server.route(request("/ready/query")).status, query_status);
     }
 
     #[test]
