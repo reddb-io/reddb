@@ -107,7 +107,8 @@ const searchConfig = docsearch.every(Boolean)
   ? `data-app-id="${escape(docsearch[0])}" data-search-key="${escape(docsearch[1])}" data-index="${escape(docsearch[2])}"` : ''
 
 const hero = await renderDocsHero({ getStarted: './' + pagePath('getting-started') + '/', signup })
-const { editorial } = hero
+const { editorial, sidebarHeading } = hero
+const navGroup = (title, links) => '<div class="nav-group"><h3 class="' + sidebarHeading + '">' + escape(title) + '</h3>' + links + '</div>'
 const alertTones = { NOTE: 'neutral', TIP: 'success', IMPORTANT: 'info', WARNING: 'warning', CAUTION: 'danger' }
 
 for (const page of pages) {
@@ -118,14 +119,14 @@ for (const page of pages) {
   const link = item => `<a href="${href(item.path)}"${item.path === page.path ? ' aria-current="page"' : ''}>${escape(item.title)}</a>`
   const list = family => pages.filter(item => item.family === family).map(link).join('')
   const peers = pages.filter(item => item.file && item.section === page.section && item.path)
-  let nav = section ? '<div class="nav-group"><h3>' + section.label + '</h3>' + peers.map(link).join('') + '</div>' : ''
+  let nav = section ? navGroup(section.label, peers.map(link).join('')) : ''
   if (page.section === 'types') {
     for (const [label, slugs] of Object.entries(typeGroups)) {
-      nav += '<div class="nav-group"><h3>' + label + '</h3>' + slugs.map(slug => link(typePages.get(slug))).join('') + '</div>'
+      nav += navGroup(label, slugs.map(slug => link(typePages.get(slug))).join(''))
     }
   } else if (page.section === 'engine') {
     for (const [family, title] of Object.entries({ graph: 'Graph', vectors: 'Vectors' })) {
-      nav += '<div class="nav-group"><h3>' + title + '</h3>' + list(family) + '</div>'
+      nav += navGroup(title, list(family))
     }
   }
   let article
@@ -218,7 +219,7 @@ for (const page of pages) {
   const anchors = [...article.matchAll(/<h2 id="([^"]+)">([\s\S]*?)<\/h2>/g)].map(([, id, title]) =>
     '<a href="#' + id + '">' + title.replace(/<[^>]+>/g, '') + '</a>')
   if (page.file === 'collection-models') {
-    nav += '<div class="nav-group"><h3>Choose a model</h3>' + anchors.join('') + '</div>'
+    nav += navGroup('Choose a model', anchors.join(''))
   }
   const toc = anchors.length ? '<details class="article-toc"><summary>On this page</summary><nav aria-label="On this page">'
     + anchors.join('') + '</nav></details>' : ''

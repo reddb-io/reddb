@@ -1547,7 +1547,7 @@ test('Getting started leads from the hero to the browser example and local setup
     await hero.getByRole('link', { name: /Get started/i }).click()
     await page.getByRole('heading', { name: 'Getting started', level: 1 }).waitFor()
     const sidebar = page.locator('#sidebar')
-    const guide = sidebar.getByRole('navigation', { name: 'Introduction', exact: true })
+    const guide = sidebar.getByRole('list', { name: 'Introduction', exact: true })
     const toggle = page.locator('.article-toc summary')
     await toggle.click()
     const topics = page.getByRole('navigation', { name: 'On this page' })
@@ -1570,7 +1570,7 @@ test('Getting started leads from the hero to the browser example and local setup
     await closeExplorer(page)
     const rail = page.locator('[data-sidebar-rail]')
     await rail.getByRole('link', { name: 'Drivers' }).click()
-    const drivers = sidebar.getByRole('navigation', { name: 'Drivers', exact: true })
+    const drivers = sidebar.getByRole('list', { name: 'Drivers', exact: true })
     await drivers.getByRole('link', { name: 'PostgreSQL connections' }).click()
     assert.equal(await drivers.locator('[aria-current="page"]').innerText(), 'PostgreSQL connections')
     await rail.getByRole('link', { name: 'Introduction' }).click()
@@ -1780,6 +1780,31 @@ test('documentation preferences survive links and reloads and keep the landing t
     await page.emulateMedia({ colorScheme: 'dark' })
     await page.locator('body[data-color-scheme="dark"]').waitFor()
     assert.equal(await titleColor(), dark)
+  } finally { await page.close() }
+})
+
+test('native sidebar groups the current page and the links within a guide', async () => {
+  const page = await browser.newPage()
+  try {
+    await page.goto(url + 'guide/collection-models/')
+    const menu = page.locator('#sidebar [data-sidebar-navigation]')
+    await menu.waitFor()
+    const lists = menu.getByRole('list')
+    assert.deepEqual(await lists.evaluateAll(nodes => nodes.map(node => node.getAttribute('aria-label'))),
+      ['Collections', 'Choose a model'])
+    assert.equal(await menu.locator('[aria-current="page"]').count(), 1)
+    assert.equal(await menu.locator('h3').count(), 0)
+    await lists.last().locator('a[href="#graph"]').click()
+    await page.waitForURL(url + 'guide/collection-models/#graph')
+    await page.goto(url + 'types/network/')
+    await menu.waitFor()
+    assert.equal(await lists.count(), 5)
+    const domain = menu.getByRole('list', { name: 'Domain types' })
+    assert.equal(await domain.locator('[aria-current="page"]').innerText(), 'Network Types')
+    await menu.getByRole('list', { name: 'Values and units' }).getByRole('link', { name: 'Temporal Types' }).click()
+    await page.waitForURL(url + 'types/temporal/')
+    await menu.waitFor()
+    assert.equal(await menu.locator('[aria-current="page"]').innerText(), 'Temporal Types')
   } finally { await page.close() }
 })
 

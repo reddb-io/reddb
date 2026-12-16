@@ -53,8 +53,8 @@ div.rail { display: grid; grid-template-rows: minmax(0, 1fr); width: max-content
 .sidebar { position: sticky; top: var(--top); height: calc(100dvh - var(--top) - var(--bar)); overflow-y: auto; overscroll-behavior: contain; }
 .sidebar:not(.native-panel) { grid-column: 2; width: var(--sidebar); border-right: 1px solid var(--line); padding: 1.25rem 1rem; background: var(--subtle); }
 .native-panel { width: max-content; overflow: visible; z-index: 4; }
-.nav-group { margin-top: 1.3rem; }
-.nav-group h3 { margin: 0 0 .4rem; font: 600 .69rem var(--mono); text-transform: uppercase; color: var(--muted); letter-spacing: .045em; }
+.nav-group + .nav-group { margin-top: var(--reddb-spatial-inset-sm); }
+.nav-group h3 { margin-top: 0; }
 .nav-group a { display: block; padding: .36rem .6rem; border-radius: .25rem; font-size: .87rem; text-decoration: none; }
 .nav-group a[aria-current] { color: var(--accent); background: var(--reddb-color-state-selected); font-weight: 600; }
 .reader.guide { --sidebar: 16rem; }

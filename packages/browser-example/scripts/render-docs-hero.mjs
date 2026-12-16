@@ -14,11 +14,12 @@ export async function renderDocsHero(props) {
   try {
     const { default: Hero } = await server.ssrLoadModule('/src/DocsHero.svelte')
     const { default: Editorial } = await server.ssrLoadModule('/src/DocsEditorial.svelte')
+    const { sidebarNavigation } = await server.ssrLoadModule('@reddb-io/design-system/app/recipes')
     const { render } = await server.ssrLoadModule('svelte/server')
     const { default: css } = await server.ssrLoadModule('/src/docs-hero.css?inline')
     const { default: appearance } = await server.ssrLoadModule('/src/docs-appearance.css?inline')
     const editorial = props => render(Editorial, { props }).body
-    return { html: render(Hero, { props }).body, css, appearance, editorial }
+    return { html: render(Hero, { props }).body, css, appearance, editorial, sidebarHeading: sidebarNavigation().heading() }
   } finally {
     await server.close()
   }
