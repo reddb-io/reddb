@@ -1987,6 +1987,8 @@ impl SupervisorNode {
         let mut current_election_timeout = self.next_election_timeout();
         let mut retry_after = Instant::now();
         let mut predecessor: Option<(String, Instant, Instant)> = None;
+        let mut prepared_contact = None;
+        let mut preparation: Option<tokio::task::JoinHandle<()>> = None;
 
         while !self.shutdown.load(Ordering::Acquire) {
             let started = Instant::now();
@@ -2047,7 +2049,7 @@ impl SupervisorNode {
                     }
                 } else {
                     predecessor = None;
-                    let election = {
+                    let (election, prepare) = {
                         let tracker = self.tracker.lock();
                         let contact = tracker.last_leader_contact;
                         let remaining = current_election_timeout
@@ -2057,10 +2059,30 @@ impl SupervisorNode {
                             // Polling only on heartbeat ticks collapses nearby campaign slots.
                             tick = tick.min(remaining);
                         }
-                        remaining
-                            .is_zero()
-                            .then(|| (tracker.leader_id.clone(), contact))
+                        let prepare = !remaining.is_zero()
+                            && tracker.leader_id.is_some()
+                            && started.saturating_duration_since(contact) >= interval * 2
+                            && prepared_contact != Some(contact);
+                        (
+                            remaining
+                                .is_zero()
+                                .then(|| (tracker.leader_id.clone(), contact)),
+                            prepare.then_some(contact),
+                        )
                     };
+                    if let Some(contact) = prepare {
+                        if self.inventory_id().is_some()
+                            && preparation.as_ref().is_none_or(|job| job.is_finished())
+                        {
+                            prepared_contact = Some(contact);
+                            if let Some(coord) = self.cluster_coordinator() {
+                                let term = self.current_term();
+                                preparation = Some(tokio::task::spawn_blocking(move || {
+                                    coord.prepare_election_ranges(term);
+                                }));
+                            }
+                        }
+                    }
                     if let Some((previous, contact)) = election {
                         let campaign = Instant::now();
                         let outcome = self.run_election_round().await;

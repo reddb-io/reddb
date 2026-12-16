@@ -68,6 +68,17 @@ impl LiveClusterCoordinator {
         coll: &Arc<SegmentManager>,
         wire: &WireRangeOwnership,
     ) -> Option<(u64, Vec<u8>)> {
+        let sorted = self.indexed_hashes(runtime, coll, wire)?;
+        let count = sorted.len() as u64;
+        Some((count, fold_hashes(sorted, &BTreeSet::new())?.0))
+    }
+
+    fn indexed_hashes(
+        &self,
+        runtime: &RedDBRuntime,
+        coll: &Arc<SegmentManager>,
+        wire: &WireRangeOwnership,
+    ) -> Option<BTreeMap<u64, blake3::Hash>> {
         let mut next = MirrorBase {
             collection: Arc::downgrade(coll),
             backing: coll.backing_revision(),
@@ -157,8 +168,99 @@ impl LiveClusterCoordinator {
             return None;
         }
         *self.mirror_base.lock() = Some(Arc::new(next));
-        let count = sorted.len() as u64;
-        Some((count, fold_hashes(sorted, &BTreeSet::new())?.0))
+        Some(sorted)
+    }
+
+    // Speculate only on a bounded, plain table. A prepared hash is never
+    // promotion evidence. The normal physical scan rechecks each ID after
+    // the election, including deletions, mutations and backing changes.
+    pub(crate) fn prepare_election_ranges(&self, term: u64) {
+        let ranges: Vec<_> = self
+            .catalog
+            .read()
+            .entries()
+            .filter(|r| {
+                r.hot_mirror_replicas().len() + 1 < r.placement().replication_factor()
+                    && r.compressed_archive_replicas().is_empty()
+                    && matches!(
+                        r.role_of(&self.local_identity),
+                        RangeRole::Owner | RangeRole::NoCopy
+                    )
+            })
+            .take(4)
+            .cloned()
+            .collect();
+        for range in ranges {
+            if self.supervisor.is_stopped() || self.supervisor.current_term() != term {
+                break;
+            }
+            let wire = WireRangeOwnership::from_range(&range);
+            let start = Instant::now();
+            if let Some((_, hashes)) = self.range_hashes(&range, &wire, true) {
+                tracing::info!(target: "reddb::cluster", range_id = wire.range_id,
+                    rows = hashes.len(), elapsed_ms = start.elapsed().as_millis() as u64,
+                    "prepared election range hashes");
+            }
+        }
+    }
+
+    pub(in crate::cluster::live_coordinator) fn range_hashes(
+        &self,
+        range: &RangeOwnership,
+        wire: &WireRangeOwnership,
+        preparing: bool,
+    ) -> Option<(u64, BTreeMap<u64, blake3::Hash>)> {
+        let runtime = self.runtime_ref().ok()?;
+        let store = runtime.db().store();
+        let coll = store.get_collection(&wire.collection)?;
+        if coll.count() > MAX_RECORDS as usize
+            || !(reddb_file::STORE_VERSION_V11..=reddb_file::STORE_VERSION_V14)
+                .contains(&store.format_version())
+        {
+            return None;
+        }
+        if !preparing
+            && !self.mirror_base.lock().as_ref().is_some_and(|base| {
+                base.collection.ptr_eq(&Arc::downgrade(&coll))
+                    && base.slots.values().any(|(slot, h)| {
+                        h.is_some() && (wire.slot_start..wire.slot_end).contains(slot)
+                    })
+            })
+        {
+            return None;
+        }
+        let lock = self.range_write_lock(&wire.collection, wire.range_id);
+        let _guard = lock.try_lock()?;
+        let mirror = self
+            .range_mirrors
+            .lock()
+            .get(&(wire.collection.clone(), wire.range_id))
+            .cloned();
+        let state = match &mirror {
+            Some(m) => Some(m.state.try_lock()?),
+            None => None,
+        };
+        if self
+            .catalog
+            .read()
+            .range(range.collection(), range.range_id())
+            != Some(range)
+        {
+            return None;
+        }
+        if range.owner() == &self.local_identity {
+            if self.range_install_incomplete(&wire.collection, wire.range_id)
+                || state
+                    .as_ref()
+                    .is_some_and(|s| !matches!(s.snapshot, SnapshotInstall::Idle))
+            {
+                return None;
+            }
+        } else if !preparing || state.as_ref()?.resume_epoch != Some(wire.ownership_epoch) {
+            return None;
+        }
+        let lsn = self.local_range_applied_lsn(&wire.collection, wire.range_id);
+        Some((lsn, self.indexed_hashes(runtime, &coll, wire)?))
     }
 }
 
@@ -167,6 +269,60 @@ mod tests {
     use super::super::super::tests::two_mirrored_ranges;
     use super::*;
     use crate::storage::{Metadata, MetadataValue};
+
+    #[test]
+    fn election_preparation_neither_admits_nor_certifies_a_changed_image() {
+        let rt = RedDBRuntime::in_memory().unwrap();
+        rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
+            .unwrap();
+        rt.execute_query(r#"INSERT INTO "kv" (id) VALUES (2),(3),(6),(12)"#)
+            .unwrap();
+        let (peer, lower, _) = two_mirrored_ranges(rt.clone());
+        assert!(peer.runtime.set(rt.clone()).is_ok());
+        let promoted = lower.transfer_to(
+            peer.local_identity.clone(),
+            [node_identity_for_id("node-3")],
+        );
+        let wire = WireRangeOwnership::from_range(&promoted);
+        let range = wire.to_range_ownership().unwrap();
+        peer.apply_catalog_event(ClusterCatalogEvent::FailoverRanges {
+            ranges: vec![wire.clone()],
+        });
+        let store = rt.db().store();
+        let before = peer.range_watermarks.read().clone();
+        let term = peer.supervisor.current_term();
+        peer.prepare_election_ranges(term.saturating_add(1));
+        assert!(peer.mirror_base.lock().is_none());
+        peer.prepare_election_ranges(term);
+        assert_eq!(*peer.range_watermarks.read(), before);
+        assert_eq!(
+            peer.catalog
+                .read()
+                .range(range.collection(), range.range_id()),
+            Some(&range)
+        );
+        let (_, prepared) = peer.range_hashes(&range, &wire, false).unwrap();
+        let (&id, &hash) = prepared.first_key_value().unwrap();
+        let mut metadata = Metadata::new();
+        metadata.set("rank", MetadataValue::Int(42));
+        store
+            .set_metadata("kv", EntityId::new(id), metadata)
+            .unwrap();
+        let (_, refreshed) = peer.range_hashes(&range, &wire, false).unwrap();
+        assert_ne!(refreshed[&id], hash);
+        let rows = peer.snapshot_rows(&store, &wire, 2).unwrap();
+        let omitted = BTreeSet::from([id]);
+        assert_eq!(
+            fold_hashes(refreshed, &omitted),
+            digests(&rt, &rows, &omitted)
+        );
+        peer.snapshot_installs
+            .begin(None, "kv", 0, wire.slot_end)
+            .unwrap();
+        assert!(peer.range_hashes(&range, &wire, false).is_none());
+        assert!(peer.range_install_incomplete("kv", 0));
+        assert!(peer.range_hashes(&lower, &wire, false).is_none());
+    }
 
     #[test]
     fn paged_digest_rechecks_replacements_removals_and_checkpoint_publication() {

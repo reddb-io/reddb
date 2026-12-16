@@ -16,6 +16,11 @@ const CACHE_BATCHES: usize = 4096;
 const MAX_SUFFIX: usize = 4 * 1024 * 1024;
 const MAX_RECORDS: u64 = 4096;
 
+pub(super) enum WalBase<'a> {
+    Rows(&'a [ChangeRecord]),
+    Verified(&'a RangeOwnership, BTreeMap<u64, blake3::Hash>),
+}
+
 // A concurrent write is not a gap in the retained WAL. The fallback
 // snapshot would wait for this same lock. Let the writer finish, then
 // check placement and LSN under the lock before choosing either path.
@@ -505,7 +510,7 @@ impl LiveClusterCoordinator {
         addr: &str,
         term: u64,
         target_lsn: u64,
-        snapshot: &[ChangeRecord],
+        snapshot: WalBase<'_>,
     ) -> Option<u64> {
         let mut req = ClusterRangeWalRequest {
             collection: wire.collection.clone(),
@@ -527,7 +532,11 @@ impl LiveClusterCoordinator {
         if probe.digest.len() != 32 || probe.applied {
             return None;
         }
-        let missing = (snapshot.len() as u64).checked_sub(probe.rows)?;
+        let count = match &snapshot {
+            WalBase::Rows(rows) => rows.len(),
+            WalBase::Verified(_, hashes) => hashes.len(),
+        } as u64;
+        let missing = count.checked_sub(probe.rows)?;
         let suffix = self.recovery_wal.lock().suffix(&mut req, missing).or_else(|| {
             tracing::debug!(target: "reddb::cluster", range_id = req.range_id, missing, "mirror WAL suffix unavailable");
             None
@@ -543,11 +552,18 @@ impl LiveClusterCoordinator {
             &parts,
             DEFAULT_CHANGE_BATCH_COMPRESS_THRESHOLD,
         );
-        let ids = owner_suffix(&mut req, snapshot, suffix.predecessor_lsn).or_else(|| {
-            tracing::debug!(target: "reddb::cluster", range_id = req.range_id, missing, "mirror WAL suffix ineligible");
-            None
-        })?;
-        let (base, expected) = digests(self.runtime_ref().ok()?, snapshot, &ids)?;
+        let (ids, (base, expected)) = match snapshot {
+            WalBase::Rows(rows) => {
+                let ids = owner_suffix(&mut req, rows, suffix.predecessor_lsn)?;
+                let hashes = digests(self.runtime_ref().ok()?, rows, &ids)?;
+                (ids, hashes)
+            }
+            WalBase::Verified(range, hashes) => {
+                let ids = self.prove_position_suffix(range, &mut req, suffix.predecessor_lsn)?;
+                let digests = fold_hashes(hashes, &ids)?;
+                (ids, digests)
+            }
+        };
         if ids.len() as u64 != missing || base != probe.digest {
             tracing::debug!(target: "reddb::cluster", range_id = req.range_id, missing, "mirror WAL base mismatch");
             return None;
@@ -574,8 +590,7 @@ impl LiveClusterCoordinator {
             .send_recover_range_wal_rpc(addr, req, timeout)
             .await
             .ok()?;
-        (reply.applied && reply.digest == expected && reply.rows == snapshot.len() as u64)
-            .then_some(missing)
+        (reply.applied && reply.digest == expected && reply.rows == count).then_some(missing)
     }
 
     /// Resume a restarted mirror from the position it recorded with its last
@@ -670,7 +685,7 @@ impl LiveClusterCoordinator {
         range: &RangeOwnership,
         req: &mut ClusterRangeWalRequest,
         predecessor_lsn: u64,
-    ) -> Option<()> {
+    ) -> Option<BTreeSet<u64>> {
         let (_, ids) = checked_suffix(req, predecessor_lsn)?;
         let runtime = self.runtime_ref().ok()?;
         let manager = runtime.snapshot_manager();
@@ -716,8 +731,7 @@ impl LiveClusterCoordinator {
         }
         drop(catalog);
         drop(guard);
-        owner_suffix(req, &images, predecessor_lsn)?;
-        Some(())
+        owner_suffix(req, &images, predecessor_lsn)
     }
 
     // Only fresh plain rows of this range may enter through a WAL suffix.

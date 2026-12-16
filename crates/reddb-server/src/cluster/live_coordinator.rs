@@ -2870,6 +2870,35 @@ impl LiveClusterCoordinator {
             }
         }
 
+        // Recheck any work prepared during leader silence before recapturing
+        // the range. A cached proof never substitutes for either WAL digest.
+        if filling_vacancy
+            && range.owner() == &self.local_identity
+            && self.supervisor.has_valid_cluster_lease()
+        {
+            let check = || self.range_hashes(range, &wire_cur, false);
+            let prepared = if tokio::runtime::Handle::try_current()
+                .is_ok_and(|rt| rt.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+            {
+                tokio::task::block_in_place(check)
+            } else {
+                check()
+            };
+            if let Some((lsn, hashes)) = prepared {
+                let base = wal_recovery::WalBase::Verified(range, hashes);
+                if lsn > 0 {
+                    if let Some(sent) = self
+                        .try_range_wal(&wire_cur, target_grpc_addr, term, lsn, base)
+                        .await
+                    {
+                        tracing::info!(target: "reddb::cluster", %collection, range_id, target_node_id,
+                            lsn, sent, "mirror resumed from verified election hashes");
+                        return Ok((sent, lsn));
+                    }
+                }
+            }
+        }
+
         // Briefly hold the per-range write lock ONLY to capture an atomic
         // `(snapshot_lsn, entities)` view so subsequent live writes strictly
         // follow `snapshot_lsn + 1` with zero gaps and zero stalls on peers!
@@ -2922,7 +2951,13 @@ impl LiveClusterCoordinator {
             && self.supervisor.has_valid_cluster_lease()
         {
             if let Some(sent) = self
-                .try_range_wal(&wire_cur, target_grpc_addr, term, snapshot_lsn, &snapshot_records)
+                .try_range_wal(
+                    &wire_cur,
+                    target_grpc_addr,
+                    term,
+                    snapshot_lsn,
+                    wal_recovery::WalBase::Rows(&snapshot_records),
+                )
                 .await
             {
                 tracing::info!(target: "reddb::cluster", %collection, range_id, target_node_id,
