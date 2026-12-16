@@ -1,7 +1,7 @@
 """Exercise the release scanner without a Docker daemon or registry."""
 import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import check_images
 
@@ -17,7 +17,7 @@ class PublishedImages(unittest.TestCase):
         with patch.object(check_images, "docker") as docker, patch("subprocess.run") as scan, \
                 patch("builtins.print") as output, patch.dict("os.environ", {}, clear=True):
             docker.side_effect = [json.dumps(index)] + [manifest, "", "2097152"] * 2
-            scan.side_effect = [unittest.mock.Mock(returncode=1), unittest.mock.Mock(returncode=0)]
+            scan.side_effect = [Mock(returncode=1), Mock(returncode=0)]
             self.assertEqual(check_images.check(["ghcr.io/org/db@sha256:index"]), 1)
             self.assertEqual([c.args[0][-1] for c in scan.call_args_list],
                              ["ghcr.io/org/db@sha256:a", "ghcr.io/org/db@sha256:b"])

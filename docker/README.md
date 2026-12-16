@@ -41,7 +41,7 @@ Without arguments, the command checks both stable `latest` tags. The manual
 There is no schedule. After publication, Actions checks the exact signed index
 digest. A failing scan does not roll back published tags.
 
-The summary lists the sum of compressed layer sizes for a cold pull and the
+The release also measures the actual x86_64 static server artifact in `artifact-sizes.md`.\nThe summary lists the sum of compressed layer sizes for a cold pull and the
 local Docker Engine size for each Linux manifest. Neither measures incremental
 bandwidth when layers are shared. The local size warning defaults to 100 MiB
 and honors `IMAGE_LIMIT_MIB`. The local `make image-size` target measures a

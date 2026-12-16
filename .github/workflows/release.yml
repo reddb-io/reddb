@@ -556,6 +556,20 @@ jobs:
           shasum -a 256 "${PACKAGE}.tar.gz" > "${PACKAGE}.tar.gz.sha256" 2>/dev/null || \
             certutil -hashfile "${PACKAGE}.tar.gz" SHA256 > "${PACKAGE}.tar.gz.sha256"
 
+      - name: Verify static client linkage for distroless
+        if: endsWith(matrix.target, '-linux-musl')
+        shell: bash
+        run: |
+          asset="red_client-${{ matrix.asset_name }}"
+          headers=$(readelf --program-headers --dynamic "$asset")
+          if grep -Eq 'INTERP|NEEDED' <<< "$headers"; then
+            echo "$asset requires a dynamic loader or shared libraries" >&2
+            exit 1
+          fi
+          if [[ "${{ matrix.target }}" == x86_64-* ]]; then
+            "./$asset" --help
+          fi
+
       - name: Verify portability (musl x86_64 — static, runs anywhere)
         # x86_64-musl runs on this x86_64 runner, so assert the portability
         # guarantee directly: no glibc dependency (fully static) + smoke runs.
@@ -606,29 +620,20 @@ jobs:
     needs:
       - plan
       - platforms
+      - build
     runs-on: ubuntu-24.04
     permissions: {contents: read}
     if: |-
       ${{ !inputs.preview_platforms && (needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable') && needs.platforms.outputs.linux_x64 == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Sync release version
-        run: |
-          VERSION="${{ needs.plan.outputs.package_version }}"
-          node -e "const fs=require('fs');const p=require('./package.json');p.version='${VERSION}';fs.writeFileSync('package.json', JSON.stringify(p, null, 2) + '\n')"
-          node scripts/sync-version.js
-          bash scripts/check-versions.sh
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-      - uses: ./.github/actions/install-protoc
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          version: '28.3'
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: release-artifact-size-rust-1.91.0
-          cache-on-failure: "true"
-      - name: Measure static binary size
+          name: linux-x86_64-static
+          path: release
+      - name: Measure the release matrix binary
         continue-on-error: true
-        run: make binary-size
+        run: bash scripts/artifact-size.sh binary release/red-linux-x86_64-static
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:

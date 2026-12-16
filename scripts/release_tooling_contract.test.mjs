@@ -155,6 +155,7 @@ test("red_client container release contract uses the thin client Dockerfile and 
   assert.match(dockerfile, /FROM gcr\.io\/distroless\/static-debian13:nonroot@sha256:[a-f0-9]{64} AS runtime/);
   assert.match(dockerfile, /ENTRYPOINT \["\/red_client"\]/);
   assert.match(releaseWorkflow, /publish-client-image:/);
+  assert.match(releaseWorkflow, /readelf --program-headers --dynamic/);
   assert.match(releaseWorkflow, /file: docker\/Dockerfile\.client\.release/);
   assert.match(releaseWorkflow, /ghcr\.io\/\$\{\{ github\.repository \}\}-client/);
   assert.match(adr, /ghcr\.io\/reddb-io\/reddb-client:<version>/);
@@ -209,6 +210,7 @@ test("Docker release images publish from GitHub Actions under reddb-io GHCR only
     assert.ok(publishDocker.includes('/red-linux-' + cpu + ' docker-bin/'));
   }
   assert.doesNotMatch(releaseWorkflow, /run: make artifact-size/);
+  assert.ok(releaseWorkflow.includes("scripts/artifact-size.sh binary release/red-linux-x86_64-static"));
   for (const job of ["publish-docker", "publish-client-image"]) {
     assert.ok(releaseWorkflow.includes("@" + "${{ needs." + job + ".outputs.digest }}"));
   }

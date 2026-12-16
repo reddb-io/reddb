@@ -15,18 +15,23 @@ def docker(*args):
 
 def platforms(image):
     index = json.loads(docker("buildx", "imagetools", "inspect", "--raw", image))
-    repo = image.split("@")[0].rsplit(":", 1)[0]
+    path, _, digest = image.partition("@")
+    repo = path if digest else path.rsplit(":", 1)[0]
     # BuildKit also emits unknown/unknown attestation descriptors.
-    targets = [(m["platform"]["architecture"], repo + "@" + m["digest"])
-               for m in index["manifests"] if m.get("platform", {}).get("os") == "linux"]
+    targets = [
+        (m["platform"]["architecture"], repo + "@" + m["digest"])
+        for m in index["manifests"] if m.get("platform", {}).get("os") == "linux"
+    ]
     if not targets:
         raise ValueError(f"No Linux images in {image}")
     return targets
 
 
 def check(images):
-    rows = ["| Image | Platform | Compressed layers (MiB) | Docker inspect (MiB) |",
-            "| --- | --- | ---: | ---: |"]
+    rows = [
+        "| Image | Platform | Compressed layers (MiB) | Docker inspect (MiB) |",
+        "| --- | --- | ---: | ---: |",
+    ]
     targets = []
     for image in images:
         for arch, ref in platforms(image):
@@ -51,7 +56,8 @@ def check(images):
         print(f"Scanning {ref} ({platform})", flush=True)
         result = subprocess.run([
             "docker", "run", "--rm", "-v", "reddb-trivy-cache:/root/.cache/trivy",
-            TRIVY, "image", "--image-src", "remote", "--platform", platform, "--no-progress",
+            TRIVY, "image", "--timeout", "15m", "--image-src", "remote", "--platform", platform,
+            "--cache-backend", "memory", "--no-progress",
             "--scanners", "vuln", "--severity", "HIGH,CRITICAL", "--exit-code", "1", ref,
         ])
         failed |= result.returncode != 0
