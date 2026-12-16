@@ -38,6 +38,11 @@ impl RepairSlots {
         };
         let (done, mut finished) = oneshot::channel::<()>();
         let background = async {
+            // A priority queue alone starts background copies as soon as the
+            // last urgent repair is dequeued, while its publication is in flight.
+            if !full_cluster {
+                tokio::join!(worker(true), worker(true), worker(true), worker(true));
+            }
             // In a degraded cluster reserve the extra two slots for work
             // blocking actual writes. Never boost unrelated background copies.
             tokio::join!(
@@ -118,6 +123,39 @@ mod tests {
             assert_eq!(ids.len(), expected);
             assert!(ids.iter().all(|&id| urgent == 0 || id >= 6 - urgent));
         }
+    }
+
+    #[tokio::test]
+    async fn degraded_cluster_drains_blocking_repairs_before_background_copies() {
+        let slots = RepairSlots::default();
+        let started = &Mutex::new(Vec::new());
+        let release = &tokio::sync::Notify::new();
+        let run = slots.run(
+            vec![2, 5, 6, 9, 11],
+            false,
+            |&id| matches!(id, 5 | 9 | 11),
+            |id| async move {
+                started.lock().push(id);
+                if id == 5 {
+                    release.notified().await;
+                }
+            },
+        );
+        tokio::pin!(run);
+        tokio::select! {
+            biased;
+            _ = &mut run => panic!("range 5 is still awaiting publication"),
+            _ = std::future::ready(()) => {}
+        }
+        // The fast repairs finished, but range 5 still blocks the batch.
+        assert_eq!(*started.lock(), [5, 9, 11]);
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .unwrap();
+        let mut ids = started.lock();
+        ids.sort_unstable();
+        assert_eq!(*ids, [2, 5, 6, 9, 11]);
     }
 
     #[tokio::test]
