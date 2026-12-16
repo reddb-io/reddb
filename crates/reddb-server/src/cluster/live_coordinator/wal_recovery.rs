@@ -840,7 +840,7 @@ mod tests {
         assert!(wal.suffix(&mut req, 1).is_some());
         for lsn in 5..=CACHE_BATCHES as u64 + 5 {
             let rows = [mirror_row(lsn, 1)];
-            wal.retain(&rows, Arc::new(encode_change_record_fragments(&rows)));
+            wal.retain(&rows, Arc::new(encode_change_record_fragments(&rows)), false);
         }
         assert_eq!(wal.batches.len(), CACHE_BATCHES);
         assert!(wal.suffix(&mut req, 1).is_none());
