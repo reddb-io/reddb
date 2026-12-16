@@ -6140,25 +6140,24 @@ mod tests {
     fn api_keys_are_hashed_at_rest_and_expire() {
         let store = AuthStore::new(test_config());
         store.create_user("erin", "pw", Role::Write).unwrap();
+        let owner = UserId::from_parts(None, "erin");
         let key = store
-            .create_api_key_in_tenant_expiring(None, "erin", "ci", Role::Read, Some(now_ms() + 60))
+            .create_api_key_in_tenant_expiring(None, "erin", "ci", Role::Read, Some(u128::MAX))
             .unwrap();
         assert!(key.key.starts_with("rk_"));
 
-        let stored = store
-            .users
-            .read()
-            .unwrap()
-            .get(&UserId::from_parts(None, "erin"))
-            .unwrap()
-            .api_keys[0]
-            .clone();
+        let stored = store.users.read().unwrap()[&owner].api_keys[0].clone();
+        assert_eq!(stored.expires_at, Some(u128::MAX));
         assert!(stored.key.starts_with("rkh_"), "{}", stored.key);
         assert_ne!(stored.key, key.key, "the secret must not be stored");
         assert_eq!(stored.key, api_key_credential_id(&key.key));
 
         assert!(store.validate_token(&key.key).is_some());
-        std::thread::sleep(std::time::Duration::from_millis(80));
+        // Expire the same stored key without racing the wall clock.
+        {
+            let mut users = store.users.write().unwrap();
+            users.get_mut(&owner).unwrap().api_keys[0].expires_at = Some(0);
+        }
         assert!(
             store.validate_token(&key.key).is_none(),
             "an expired key must not validate"
