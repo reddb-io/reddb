@@ -756,7 +756,15 @@ fn maintain_timeseries_tag_index(
                 ids.sort_unstable();
                 set_row_field(row, "series_ids", series_ids_value(&ids));
                 manager
-                    .update(entity)
+                    .update(entity.clone())
+                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                // The segment update alone disappears on crash. Capture the
+                // expanded posting list in the same WAL as the new series.
+                store
+                    .persist_entity_refs_to_pager_wal_only(
+                        TIMESERIES_TAG_INDEX_COLLECTION,
+                        &[&entity],
+                    )
                     .map_err(|err| RedDBError::Internal(err.to_string()))?;
             }
             continue;
@@ -1338,6 +1346,29 @@ fn current_unix_ms() -> u128 {
 #[cfg(test)]
 mod hydration_tests {
     use super::*;
+
+    #[test]
+    fn shared_tag_keeps_all_series_after_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shared-tags.rdb");
+        let open = || RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).unwrap();
+        {
+            let runtime = open();
+            runtime.execute_query("CREATE TIMESERIES latency").unwrap();
+            runtime
+                .execute_query(
+                    r#"INSERT INTO latency (metric,value,tags,timestamp) VALUES
+                       ('cpu',1,{"host":"a"},1796601600000000000),
+                       ('io',2,{"host":"a"},1796601601000000000)"#,
+                )
+                .unwrap();
+        }
+        let runtime = open();
+        let rows = runtime
+            .execute_query("SELECT value FROM latency WHERE tags.host = 'a'")
+            .unwrap();
+        assert_eq!(rows.result.records.len(), 2);
+    }
 
     #[test]
     fn concurrent_series_ids_keep_their_tags_and_index_membership() {
