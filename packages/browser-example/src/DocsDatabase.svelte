@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { FileInput } from '@reddb-io/design-system/base'
+  import { label, select } from '@reddb-io/design-system/base/recipes'
   import Button from '../vendor/docs-ds/kits/base/dist/src/Button.svelte'
   import AlertDialog from '../vendor/docs-ds/kits/base/dist/src/AlertDialog.svelte'
   import { version as browserVersion } from '@reddb-io/browser/package.json'
@@ -8,7 +10,7 @@
   } = $props()
   let name = $state(engine.databaseName()), names = $state<string[]>([])
   let message = $state(''), error = $state(''), deleting = $state(false)
-  let upload: HTMLInputElement
+  let upload = $state<FileList | null>(null)
   let stats = $state<ReturnType<typeof engine.databaseStats>>()
   async function refresh() {
     names = await engine.files()
@@ -52,18 +54,17 @@
   </dl>
   <div class="tools-row">
     {#if !name}<Button disabled={busy} onclick={openExplorer}>Open Data Explorer</Button>{/if}
-    {#if names.length}<label>Database <select value={name} disabled={busy} onchange={e => { const selected = e.currentTarget.value; if (selected) void action(() => engine.selectFile(selected), 'Database opened.', true) }}>
+    {#if names.length}<label class={label()}>Database <select class={select({ size: 'sm', class: 'w-auto max-w-full' })} value={name} disabled={busy} onchange={e => { const selected = e.currentTarget.value; if (selected) void action(() => engine.selectFile(selected), 'Database opened.', true) }}>
       <option value="" disabled>Select a file</option>{#each names as file}<option value={file}>{file}</option>{/each}
     </select></label>{/if}
     <Button variant="secondary" disabled={busy || !name} onclick={() => action(download, 'Backup downloaded.')}>Download backup</Button>
     <Button variant="secondary" icon="trash" disabled={busy || !name} onclick={() => deleting = true}>Delete database</Button>
   </div>
-  <label>Restore backup as a new database
-    <input type="file" accept=".rdb" bind:this={upload} disabled={busy} onchange={() => {
-      const file = upload.files?.[0]; upload.value = ''
-      if (file) void action(() => engine.restore(file), 'Backup restored as a separate database.', true)
-    }}>
-  </label>
+  <FileInput label="Restore backup as a new database" accept=".rdb" bind:files={upload} disabled={busy} onfileschange={files => {
+    const file = files?.[0]
+    upload = null
+    if (file) void action(() => engine.restore(file), 'Backup restored as a separate database.', true)
+  }} />
   {#if message}<p role="status">{message}</p>{/if}
   {#if error}<p class="tool-error" role="alert">{error}</p>{/if}
   <AlertDialog bind:open={deleting} title="Delete local database?" description={'Permanently remove ' + name + '.rdb from this browser and clear ' + (names.length === 1 ? 'this tab’s query history.' : 'its queries from this tab’s history.')} confirmLabel="Delete file" onconfirm={() => action(() => engine.deleteFile(name), 'Database deleted.', true, name)}/>

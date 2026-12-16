@@ -1301,8 +1301,11 @@ test('a missing remembered file requires confirmation, retries a failed download
     const blocked = new Promise(resolve => { release = resolve })
     await page.route('**/flight-sample*.gz', async route => { await blocked; await route.continue() }, { times: 1 })
     await create.click()
-    try { await page.getByRole('progressbar', { name: 'Downloading the airport sample…' }).waitFor() }
-    finally { release() }
+    try {
+      const progress = page.getByRole('progressbar', { name: 'Downloading the airport sample…' })
+      await progress.waitFor()
+      assert.equal(await progress.getAttribute('aria-valuemax'), '1')
+    } finally { release() }
     const collection = page.getByLabel('Collection', { exact: true })
     await collection.waitFor()
     const installed = await files()
@@ -1661,6 +1664,7 @@ test('the reCAPTCHA badge moves to an inline disclosure when a widget is present
 test('landing links enter the reader without requiring JavaScript', async () => {
   const page = await browser.newPage({ javaScriptEnabled: false, viewport: { width: 1440, height: 900 } })
   await page.goto(url)
+  assert.equal(await page.locator('[data-grid-list] a [data-card]').count(), 8)
   const links = page.locator('main a[href^="./"]:visible')
   const paths = await links.evaluateAll(nodes => nodes.map(node => node.getAttribute('href')))
   assert.deepEqual([...new Set(paths)], ['./guide/getting-started/', './guide/collection-models/', './types/', './reference/', './engine/', './guide/drivers/', './deployment/', './lab/'])
@@ -1783,6 +1787,24 @@ test('documentation preferences survive links and reloads and keep the landing t
   } finally { await page.close() }
 })
 
+test('keyboard users can skip navigation and follow the section trail before JavaScript loads', async () => {
+  const page = await browser.newPage({ javaScriptEnabled: false })
+  try {
+    await page.goto(url + 'types/network/')
+    await page.keyboard.press('Tab')
+    assert.equal(await page.locator('[data-skip-link]:focus').count(), 1)
+    assert.equal(await page.locator('[data-explore]').isVisible(), false)
+    await page.keyboard.press('Enter')
+    await page.waitForURL(url + 'types/network/#content')
+    assert.equal(await page.locator('main:focus').count(), 1)
+    const trail = page.getByRole('navigation', { name: 'Breadcrumbs' })
+    await trail.getByRole('link', { name: 'Types' }).click()
+    await page.waitForURL(url + 'types/')
+    await trail.getByRole('link', { name: 'Docs' }).click()
+    await page.waitForURL(url)
+  } finally { await page.close() }
+})
+
 test('native sidebar groups the current page and the links within a guide', async () => {
   const page = await browser.newPage()
   try {
@@ -1814,7 +1836,9 @@ test('reader uses the native panel disclosure, resize keys and quick preferences
     await page.goto(url + 'guide/getting-started/')
     const toggle = page.locator('[data-sidebar-toggle]')
     await toggle.waitFor()
-    assert.equal(await page.locator('.breadcrumb button').count(), 0)
+    const trail = page.getByRole('navigation', { name: 'Breadcrumbs' })
+    assert.equal(await trail.locator('[aria-current="page"]').innerText(), 'Introduction')
+    assert.equal(await trail.getByRole('button').count(), 0)
     const panel = page.locator('[data-sidebar-dock]')
     const rail = page.locator('[data-sidebar-rail]')
     const initialRail = await rail.boundingBox()
@@ -2224,6 +2248,7 @@ test('download, restore into a copy, cancel and confirm deletion of only the cho
   const upload = page.getByLabel('Restore backup as a new database')
   await upload.setInputFiles({ name: 'invalid.rdb', mimeType: 'application/octet-stream', buffer: Buffer.from('invalid') })
   await page.locator('.db-tools [role=alert]').waitFor()
+  assert.equal(await upload.inputValue(), '')
   assert.equal(await database.inputValue(), original)
   await upload.setInputFiles(file)
   await page.getByText('Backup restored as a separate database.').waitFor()

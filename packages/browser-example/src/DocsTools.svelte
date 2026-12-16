@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { Input } from '@reddb-io/design-system/base'
+  import { label, select } from '@reddb-io/design-system/base/recipes'
   import { onMount, tick, type ComponentProps } from 'svelte'
   import { List, Terminal } from '@lucide/svelte'
   import BottomNavigation from '../vendor/docs-ds/kits/app/dist/src/composites/BottomNavigation.svelte'
@@ -419,7 +421,7 @@
 </script>
 
 {#snippet outcomeFilter()}
-  <label>Status <select bind:value={outcome}>
+  <label class={label()}>Status <select class={select({ size: 'sm', class: 'w-auto max-w-full' })} bind:value={outcome}>
     <option value="all">All queries</option><option value="OK">Successful</option><option value="Error">Failed</option>
   </select></label>
 {/snippet}
@@ -440,7 +442,7 @@
           <div class="cloud-ask tools-form">
             {#if connected}
               <form class="tools-row" onsubmit={event => { event.preventDefault(); void ask() }}>
-                <input aria-label="Ask RedDB" placeholder="Ask about your local sample" bind:value={question} disabled={busy} maxlength="2000" />
+                <Input size="sm" aria-label="Ask RedDB" placeholder="Ask about your local sample" bind:value={question} disabled={busy} maxlength={2000} />
                 <Button type="submit" size="sm" disabled={busy || !question.trim()}>Ask RedDB</Button>
                 <Button type="button" variant="secondary" size="sm" disabled={busy} onclick={() => disconnect()}>Disconnect AI</Button>
               </form>

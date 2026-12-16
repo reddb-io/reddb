@@ -14,7 +14,7 @@
 @source '../../../vendor/ds/kits/base/src/{Carousel,Card,Link,Callout,Disclosure}.svelte';
 @source '../../../vendor/ds/kits/base/src/{carousel,card,link,editorial,disclosure}.variants.ts';
 @source '../../../vendor/ds/kits/base/src/{Input,Field,Textarea,CodeBlock,ToggleGroup}.svelte';
-@source '../../../vendor/ds/kits/base/src/{input,field,textarea,code-block,toggle-group}*.ts';
+@source '../../../vendor/ds/kits/base/src/{input,field,textarea,code-block,toggle-group,select,checkbox,progress,meter,label,file-input}*.ts';
 @source '../../../vendor/ds/kits/base/src/heading.variants.ts';
 @source '../../../vendor/ds/kits/app/src/composites/sidebar-*.variants.ts';
 @source '../../../vendor/ds/kits/app/src/composites/Sidebar*.svelte';
@@ -57,16 +57,12 @@
 .console-controls { padding: var(--gap) var(--inset); background: var(--surface); font: .73rem var(--mono); }
 .console-controls > button { margin-left: auto; }
 .tools-row { display: flex; align-items: center; flex-wrap: wrap; gap: var(--gap) var(--inset); }
-.tools-row label, .db-tools label { display: inline-flex; align-items: center; flex-wrap: wrap; gap: var(--gap); }
-.tools-row input, .tools-row select, .db-tools select { min-height: var(--reddb-spatial-target-min); padding-inline: .35rem; border: 1px solid var(--edge); background: var(--reddb-color-elevation-base-surface); border-radius: .2rem; max-width: 100%; }
-.tools-row input { width: 8rem; }
+.tools-row > label { max-width: 100%; display: inline-flex; align-items: center; flex-wrap: wrap; gap: var(--gap); }
 .cloud-ask { overflow: auto; flex-shrink: 0; max-height: 65%; overflow-wrap: anywhere; }
 .cloud-ask .tools-row input { flex: 1 1 12rem; }
 .cloud-ask p, .cloud-ask details { margin-top: var(--gap); }
 .cloud-ask summary { cursor: pointer; }
 .cloud-ask pre { white-space: pre-wrap; }
-.panel-space :is(select, .tools-row input) { color: var(--reddb-color-foreground); background: var(--reddb-color-elevation-sunken-surface); }
-.panel-space .tool-error { color: var(--reddb-color-feedback-danger-foreground); }
 .tools-form { padding: var(--gap) var(--inset); }
 .tools-form :has(> [data-code-highlight]) { min-height: 0; }
 .tools-form > .tools-row { margin-top: .25rem; }
@@ -77,24 +73,20 @@
 .query-history ::highlight(docs-sql-type), .tools-form [data-token-kind="type"] { color: #9fcaff; }
 .query-history ::highlight(docs-sql-comment), .tools-form [data-token-kind="comment"] { color: #a7b2c3; }
 .db-stats { display: flex; flex-wrap: wrap; gap: .5rem 1.5rem; margin: 0; padding-bottom: .5rem; border-bottom: 1px solid var(--edge); }
-.db-stats dt { color: #b6bdca; }
+.db-stats dt { color: var(--reddb-color-ink-muted); }
 .db-stats dd { margin: 0; font: 600 .8rem/1.5 var(--mono); }
 [data-consent-banner] { position: fixed; z-index: 8; left: 1rem; bottom: calc(max(var(--dock, 0px), var(--bar, 2rem)) + .5rem); width: min(25rem, calc(100vw - 2rem)); }
 .db-tools { display: grid; align-content: start; gap: var(--inset); padding: var(--inset); }
-.db-tools h3, .view-toolbar h3 { font-weight: 650; }
-.db-tools input[type=file] { max-width: 100%; }
 dialog.explorer { width: min(100%, var(--docs-explorer-width, 38rem)); max-width: 100%; }
 dialog.explorer.wide { width: 100%; }
 .explorer-setup { display: grid; place-items: center; min-height: 100%; padding: 1.25rem; }
 .explorer-setup > * { max-width: 26rem; }
-.connection-progress { width: 100%; text-align: center; }
-.connection-progress progress { width: 100%; margin-top: .65rem; accent-color: var(--reddb-color-red-700); }
+.connection-progress { display: grid; gap: var(--gap); width: 100%; text-align: center; }
 .drawer-title h2 { flex: 1; }
 .explorer-controls { display: grid; gap: var(--gap); padding: var(--inset); background: var(--surface); }
 .city-search { display: flex; flex-wrap: wrap; align-items: center; gap: var(--gap) var(--inset); }
 .city-search input { flex: 1 1 10rem; min-width: 0; }
 .city-search span { color: var(--reddb-color-ink-muted); }
-.explorer-controls .tools-row label { max-width: 100%; }
 .result-summary { margin: var(--inset); font: .75rem/1.4 var(--mono); overflow-wrap: anywhere; }
 /* The chart's document-level LayerChart styles cannot cross the explorer's shadow root. */
 [data-chart-kind="time-series"] .lc-path { fill: none; }
@@ -107,8 +99,7 @@ dialog .visualization { margin-inline: var(--inset); }
 .view-toolbar { padding: var(--gap) var(--inset); background: var(--surface); }
 .view-toolbar h3 { margin-right: auto; }
 .tool-error, .tool-message { padding: var(--inset); }
-.tool-error { color: var(--reddb-color-red-700); overflow-wrap: anywhere; }
-@media (pointer: coarse) { .tools-row input, .tools-row select, .db-tools select { font-size: 1rem; } }
+.tool-error { color: var(--reddb-color-feedback-danger-foreground); overflow-wrap: anywhere; }
 .docs-dock { display: none; }
 @media (max-width: 48rem) {
   .has-dock .panel-space.collapsed { visibility: hidden; }
