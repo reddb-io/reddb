@@ -82,15 +82,14 @@ fn http_post_json(agent: &ureq::Agent, url: &str, payload: &JsonValue) -> JsonVa
         .header("content-type", "application/json")
         .send(body);
 
-    let body = match response {
-        Ok(mut resp) => {
-            assert_eq!(resp.status().as_u16(), 200, "{url}");
-            resp.body_mut()
-                .read_to_string()
-                .expect("response body should read")
-        }
-        Err(err) => panic!("http request failed: {url}\nerror: {err}"),
-    };
+    let mut response =
+        response.unwrap_or_else(|err| panic!("http request failed: {url}\nerror: {err}"));
+    let status = response.status().as_u16();
+    let body = response
+        .body_mut()
+        .read_to_string()
+        .expect("response body should read");
+    assert_eq!(status, 200, "{url}: {body}");
     from_str(&body).expect("response should be valid json")
 }
 
@@ -392,15 +391,17 @@ fn check_comment_pipeline() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("local HTTP listener");
     let http_base = format!("http://{}", listener.local_addr().unwrap());
     let server = RedDBServer::new(rt.clone_runtime());
-    let edge = thread::spawn(move || server.serve_one_on(listener));
-    // The isolated performance run enforces the original request deadline.
-    // During concurrent functional runs only guard against a hung process.
-    let request_limit = if std::env::var_os("REDDB_TEST_WALL_BUDGETS").is_some() {
-        Duration::from_secs(15)
+    // Use the normal server deadline and original client budget when measuring.
+    // In the concurrent suite both ends use only a deadlock watchdog.
+    let (server, request_limit) = if std::env::var_os("REDDB_TEST_WALL_BUDGETS").is_some() {
+        (server, Duration::from_secs(15))
     } else {
-        Duration::from_secs(300)
+        let watchdog = Duration::from_secs(300);
+        (server.with_handler_timeout(watchdog), watchdog)
     };
+    let edge = thread::spawn(move || server.serve_one_on(listener));
     let agent: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
         .timeout_global(Some(request_limit))
         .build()
         .into();
