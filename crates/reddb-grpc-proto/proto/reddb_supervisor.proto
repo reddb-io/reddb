@@ -333,12 +333,18 @@ message ClusterRangeWalRequest {
   bytes target_digest = 11;
   // Framed RDCB batch for the WAL suffix.
   bytes wal = 12;
+  // Resume from the mirror's durable position and skip both content digests.
+  // base_digest then carries the payload hash of the record at base_lsn.
+  bool by_position = 13;
 }
 
 message ClusterRangeWalReply {
   uint64 rows = 1;
   bytes digest = 2;
   bool applied = 3;
+  // Probe reply for by_position: the last record this mirror applied.
+  uint64 position_lsn = 4;
+  bytes position_hash = 5;
 }
 
 message ClusterDdlSyncRequest {

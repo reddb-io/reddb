@@ -978,6 +978,7 @@ impl LogicalChangeApplier {
                         epoch,
                         term: last_rec.term,
                         lsn: last_rec.lsn,
+                        tail: Some(range_position_hash(last_rec)),
                     });
                     store
                         .stage_range_cursor(&last_rec.collection, range_id, cursor)
@@ -1779,6 +1780,14 @@ impl LogicalChangeApplier {
             }
         }
     }
+}
+
+// A range position must also distinguish metadata, entity kind and the other
+// wire fields omitted by the original idempotency hash.
+pub(crate) fn range_position_hash(record: &ChangeRecord) -> [u8; 32] {
+    let bytes =
+        reddb_wire::replication::encode_change_record_fragments(std::slice::from_ref(record));
+    *blake3::hash(&bytes).as_bytes()
 }
 
 fn record_payload_hash(record: &ChangeRecord) -> [u8; 32] {
@@ -2803,6 +2812,7 @@ mod tests {
                 epoch: 3,
                 term: 2,
                 lsn: 3,
+                tail: Some(range_position_hash(&stamped(3))),
             };
             assert_eq!(position(&db), Some(reached));
             db.store()

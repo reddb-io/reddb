@@ -1,6 +1,7 @@
-//! Resume a returning hot mirror from the owner's bounded logical WAL. Physical
-//! WAL recovery restores rows, but not the per-range cursor. A row count only
-//! selects a candidate suffix. Both the base and final images must match.
+//! Resume a returning hot mirror from the owner's bounded logical WAL.
+//! A durable mirror cursor can resume only from a matching retained record.
+//! Without that proof a row count only selects a candidate suffix. Both the
+//! base and final images must match.
 use super::*;
 use prost::Message;
 use reddb_grpc_proto::supervisor::{ClusterRangeWalReply, ClusterRangeWalRequest};
@@ -20,6 +21,9 @@ struct Batch {
     last: u64,
     records: u64,
     inserts: u64,
+    // Payload hash of the record at `last`. A mirror stores the same hash
+    // with its position, which ties that position to this retained record.
+    tail: [u8; 32],
     fragments: Arc<Vec<u8>>,
     from_replica: bool,
 }
@@ -43,6 +47,16 @@ pub(super) struct RecoveryWal {
 }
 
 impl RecoveryWal {
+    pub(super) fn forget_range(&mut self, collection: &str, range: u64) {
+        self.batches.retain(|batch| {
+            if batch.range == range && batch.collection == collection {
+                self.bytes -= batch.bytes();
+                return false;
+            }
+            true
+        });
+    }
+
     fn retain(&mut self, records: &[ChangeRecord], fragments: Arc<Vec<u8>>, from_replica: bool) {
         let Some(last) = records.last() else { return };
         let Some(range) = last.range_id else { return };
@@ -58,6 +72,7 @@ impl RecoveryWal {
                 .iter()
                 .filter(|r| r.operation == ChangeOperation::Insert)
                 .count() as u64,
+            tail: crate::replication::logical::range_position_hash(last),
             fragments,
             from_replica,
         };
@@ -104,6 +119,43 @@ impl RecoveryWal {
             suffix.fragments.push(Arc::clone(&b.fragments));
         }
         (needed == 0).then_some(suffix)
+    }
+
+    // The batches of one range after the record at `from`, newest first.
+    // `None` unless this owner still retains that exact record and every
+    // batch between it and the target.
+    fn since(
+        &self,
+        req: &ClusterRangeWalRequest,
+        from: u64,
+        tail: &[u8],
+    ) -> Option<Vec<Arc<Vec<u8>>>> {
+        if req.target_lsn.checked_sub(from)? > MAX_RECORDS {
+            return None;
+        }
+        let mut suffix = Vec::new();
+        let mut bytes = 0;
+        let mut next = req.target_lsn;
+        for b in self.batches.iter().rev() {
+            if b.range != req.range_id || b.collection != req.collection || b.last > req.target_lsn
+            {
+                continue;
+            }
+            // A predecessor tail or overlapping history needs the content proof.
+            if b.from_replica || b.last != next {
+                return None;
+            }
+            if next == from {
+                return (b.tail.as_slice() == tail).then_some(suffix);
+            }
+            bytes += b.fragments.len();
+            next = b.last.checked_sub(b.records)?;
+            if bytes > MAX_SUFFIX || next < from {
+                return None;
+            }
+            suffix.push(Arc::clone(&b.fragments));
+        }
+        None
     }
 }
 
@@ -483,6 +535,154 @@ impl LiveClusterCoordinator {
             .then_some(missing)
     }
 
+    /// Resume a restarted mirror from the position it recorded with its last
+    /// batch. Neither side reads the range. `None` leaves the digest path.
+    pub(super) async fn try_range_position(
+        &self,
+        range: &RangeOwnership,
+        addr: &str,
+        term: u64,
+    ) -> Option<(u64, u64)> {
+        let wire = WireRangeOwnership::from_range(range);
+        let mut req = ClusterRangeWalRequest {
+            collection: wire.collection.clone(),
+            range_id: wire.range_id,
+            term,
+            ownership_epoch: wire.ownership_epoch,
+            owner_id: wire.owner_id.clone(),
+            slot_start: wire.slot_start.into(),
+            slot_end: wire.slot_end.into(),
+            target_lsn: self.local_range_applied_lsn(&wire.collection, wire.range_id),
+            by_position: true,
+            ..Default::default()
+        };
+        let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
+        let probe = self
+            .supervisor
+            .send_recover_range_wal_rpc(addr, req.clone(), timeout)
+            .await
+            .ok()?;
+        if probe.applied || probe.position_lsn == 0 || probe.position_hash.len() != 32 {
+            return None;
+        }
+        let suffix = {
+            // Fix the target under the range write lock, as a capture does.
+            // Later writes reach the mirror through the live shippers.
+            let lock = self.range_write_lock(&wire.collection, wire.range_id);
+            let _guard = lock.try_lock()?;
+            if self
+                .catalog
+                .read()
+                .range(range.collection(), range.range_id())
+                != Some(range)
+                || self.range_install_incomplete(&wire.collection, wire.range_id)
+            {
+                return None;
+            }
+            req.target_lsn = self.local_range_applied_lsn(&wire.collection, wire.range_id);
+            self.recovery_wal
+                .lock()
+                .since(&req, probe.position_lsn, &probe.position_hash)?
+        };
+        req.base_lsn = probe.position_lsn;
+        req.base_digest = probe.position_hash;
+        let sent = req.target_lsn - req.base_lsn;
+        if sent > 0 {
+            let parts: Vec<_> = suffix.iter().rev().map(|b| b.as_slice()).collect();
+            req.wal = frame_change_record_fragments(
+                sent as u32,
+                &parts,
+                DEFAULT_CHANGE_BATCH_COMPRESS_THRESHOLD,
+            );
+        }
+        if req.encoded_len() > crate::transport::grpc_max_message_bytes()
+            || !self.supervisor.has_valid_cluster_lease()
+            || self.supervisor.current_term() != term
+        {
+            return None;
+        }
+        let target = req.target_lsn;
+        let reply = self
+            .supervisor
+            .send_recover_range_wal_rpc(addr, req, timeout)
+            .await
+            .ok()?;
+        (reply.applied && reply.rows == sent).then_some((sent, target))
+    }
+
+    // Only fresh plain rows of this range may enter through a WAL suffix.
+    fn fresh_range_rows(
+        &self,
+        store: &UnifiedStore,
+        wire: &WireRangeOwnership,
+        records: &[ChangeRecord],
+    ) -> Option<()> {
+        let shard = self.shard_column_for(&wire.collection);
+        let bucket = self.time_bucket_ns_for(&wire.collection);
+        for r in records {
+            let entity = plain_row(r, reddb_file::STORE_VERSION_CURRENT)?;
+            // An update can supersede an older physical version with the
+            // same logical ID. Do not touch any pre-existing version here.
+            if r.operation == ChangeOperation::Update {
+                let mut exists = false;
+                store
+                    .try_for_each_table_row_version(&wire.collection, entity.id, |_| {
+                        exists = true;
+                        false
+                    })
+                    .ok()?;
+                if exists {
+                    return None;
+                }
+            }
+            let key = extract_entity_shard_key_for_collection(&entity, &shard, bucket)?;
+            let slot = hash_shard_key_to_slot(&key).value();
+            if !(wire.slot_start..wire.slot_end).contains(&slot)
+                || store
+                    .try_get(&wire.collection, entity.id, usize::MAX)
+                    .ok()?
+                    .is_some()
+            {
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    // The mirror now holds the range through `req.target_lsn`. Lift its fence
+    // and let waiting live batches continue from there.
+    fn admit_resumed(
+        &self,
+        req: &ClusterRangeWalRequest,
+        wire: &WireRangeOwnership,
+        path: &Path,
+        mirror: &RangeMirror,
+        state: &mut RangeMirrorState,
+        recheck: bool,
+    ) -> Option<()> {
+        if !recheck {
+            self.snapshot_installs
+                .finish(Some(path), &req.collection, req.range_id, wire.slot_end)
+                .ok()?;
+        }
+        state
+            .applier
+            .set_snapshot_watermark(req.term, req.target_lsn);
+        state.last_term = req.term;
+        state.last_epoch = req.ownership_epoch;
+        state.applied_tail.clear();
+        state.snapshot = SnapshotInstall::Idle;
+        self.record_local_range_watermark(
+            &req.collection,
+            req.range_id,
+            req.term,
+            req.target_lsn,
+            req.ownership_epoch,
+        );
+        mirror.applied_cv.notify_all();
+        Some(())
+    }
+
     pub(crate) fn handle_recover_range_wal(
         &self,
         req: ClusterRangeWalRequest,
@@ -510,7 +710,7 @@ impl LiveClusterCoordinator {
             let wire = WireRangeOwnership::from_range(range);
             let eligible = match range.role_of(&self.local_identity) {
                 RangeRole::Replica => !recheck,
-                RangeRole::NoCopy => {
+                RangeRole::NoCopy if !req.by_position => {
                     let copies = range.hot_mirror_replicas().len() + 1;
                     let rf = range.placement().replication_factor();
                     (copies + 1 == rf || (recheck && copies < rf))
@@ -572,6 +772,75 @@ impl LiveClusterCoordinator {
         let path = db.options().data_path.as_deref()?;
         let store = db.store();
         let _local = LocalExecGuard::enter();
+        store.get_collection(&req.collection)?;
+        if req.by_position {
+            // The owner matches this position against its own retained WAL.
+            // That holds only for a mirror within the owner's current epoch.
+            let held = store.range_cursor(&req.collection, req.range_id).ok()??;
+            let tail = held.tail?;
+            if recheck
+                || held.term != req.term
+                || held.lsn == 0
+                || held.lsn > req.target_lsn
+                || held.epoch != req.ownership_epoch
+            {
+                return None;
+            }
+            if req.base_digest.is_empty() {
+                return Some(ClusterRangeWalReply {
+                    position_lsn: held.lsn,
+                    position_hash: tail.to_vec(),
+                    ..Default::default()
+                });
+            }
+            if req.base_digest != tail || req.base_lsn != held.lsn {
+                return None;
+            }
+            let records = if req.target_lsn == req.base_lsn && req.wal.is_empty() {
+                Vec::new()
+            } else {
+                decode_suffix(req)?.0
+            };
+            self.fresh_range_rows(&store, &wire, &records)?;
+            let authority = RangeAuthority {
+                range_id: req.range_id,
+                min_term: req.term,
+                min_ownership_epoch: req.ownership_epoch,
+            };
+            let still_assigned = |catalog: &ShardOwnershipCatalog| {
+                current(catalog, false).as_ref() == Some(&wire)
+                    && self
+                        .range_mirrors
+                        .lock()
+                        .get(&(req.collection.clone(), req.range_id))
+                        .is_some_and(|active| Arc::ptr_eq(active, &mirror))
+            };
+            if !still_assigned(&self.catalog.read()) {
+                return None;
+            }
+            state.resume_epoch = None;
+            if !records.is_empty() {
+                // A failed apply or interrupted publication must keep the range
+                // fenced. Never wait for storage under the catalog lock.
+                state.snapshot = SnapshotInstall::NeedsReset;
+                self.snapshot_installs
+                    .begin(Some(path), &req.collection, req.range_id, wire.slot_end)
+                    .ok()?;
+                LogicalChangeApplier::new(req.base_lsn)
+                    .apply_range_batch(&db, &records, &authority)
+                    .ok()?;
+            }
+            let catalog = self.catalog.read();
+            if !still_assigned(&catalog) {
+                return None;
+            }
+            self.admit_resumed(req, &wire, path, &mirror, &mut state, false)?;
+            return Some(ClusterRangeWalReply {
+                rows: records.len() as u64,
+                applied: true,
+                ..Default::default()
+            });
+        }
         let scan = || self.mirror_digest(runtime, &store, &wire, req.term);
         let locked = Instant::now();
         let (rows, base) = scan()?;
@@ -584,7 +853,7 @@ impl LiveClusterCoordinator {
             return Some(ClusterRangeWalReply {
                 rows,
                 digest: base,
-                applied: false,
+                ..Default::default()
             });
         }
         if req.base_digest != base || req.target_digest.len() != 32 {
@@ -594,35 +863,7 @@ impl LiveClusterCoordinator {
         if recheck && (!records.is_empty() || req.target_digest != base) {
             return None;
         }
-        let shard = self.shard_column_for(&req.collection);
-        let bucket = self.time_bucket_ns_for(&req.collection);
-        for r in &records {
-            let entity = plain_row(r, reddb_file::STORE_VERSION_CURRENT)?;
-            // An update can supersede an older physical version with the
-            // same logical ID. Do not touch any pre-existing version here.
-            if r.operation == ChangeOperation::Update {
-                let mut exists = false;
-                store
-                    .try_for_each_table_row_version(&req.collection, entity.id, |_| {
-                        exists = true;
-                        false
-                    })
-                    .ok()?;
-                if exists {
-                    return None;
-                }
-            }
-            let key = extract_entity_shard_key_for_collection(&entity, &shard, bucket)?;
-            let slot = hash_shard_key_to_slot(&key).value();
-            if !(wire.slot_start..wire.slot_end).contains(&slot)
-                || store
-                    .try_get(&req.collection, entity.id, usize::MAX)
-                    .ok()?
-                    .is_some()
-            {
-                return None;
-            }
-        }
+        self.fresh_range_rows(&store, &wire, &records)?;
         let authority = RangeAuthority {
             range_id: req.range_id,
             min_term: req.term,
@@ -663,6 +904,7 @@ impl LiveClusterCoordinator {
             epoch: req.ownership_epoch,
             term: req.term,
             lsn: req.target_lsn,
+            tail: None,
         };
         store
             .stage_range_cursor(&req.collection, req.range_id, Some(certified))
@@ -670,28 +912,10 @@ impl LiveClusterCoordinator {
         store.sync_control_metadata().ok()?;
         let catalog = self.catalog.read();
         current(&catalog, recheck)?;
-        if !recheck {
-            self.snapshot_installs
-                .finish(Some(path), &req.collection, req.range_id, wire.slot_end)
-                .ok()?;
-        } else if self.range_install_incomplete(&req.collection, req.range_id) {
+        if recheck && self.range_install_incomplete(&req.collection, req.range_id) {
             return None;
         }
-        state
-            .applier
-            .set_snapshot_watermark(req.term, req.target_lsn);
-        state.last_term = req.term;
-        state.last_epoch = req.ownership_epoch;
-        state.applied_tail.clear();
-        state.snapshot = SnapshotInstall::Idle;
-        self.record_local_range_watermark(
-            &req.collection,
-            req.range_id,
-            req.term,
-            req.target_lsn,
-            req.ownership_epoch,
-        );
-        mirror.applied_cv.notify_all();
+        self.admit_resumed(req, &wire, path, &mirror, &mut state, recheck)?;
         tracing::info!(target: "reddb::cluster", range_id=req.range_id, lock_ms, scan_ms,
             prepare_ms=applying.duration_since(scanned).as_millis() as u64,
             apply_ms=applied.duration_since(applying).as_millis() as u64,
@@ -701,6 +925,7 @@ impl LiveClusterCoordinator {
             rows: final_rows,
             digest: final_digest,
             applied: true,
+            ..Default::default()
         })
     }
 }
@@ -937,6 +1162,165 @@ mod tests {
         images[0].entity_bytes = replay.entity_bytes;
         assert!(owner_suffix(&mut req, &images, 0).is_none());
         assert!(decode_suffix(&req).is_none());
+    }
+
+    #[test]
+    fn position_suffix_needs_the_retained_record_and_every_batch_after_it() {
+        use crate::replication::logical::range_position_hash;
+        let source: Vec<_> = (0..=5).map(|id| mirror_row(id, 1)).collect();
+        let retained = |batches: &[&[u64]]| {
+            let mut wal = RecoveryWal::default();
+            for lsns in batches {
+                let rows: Vec<_> = lsns
+                    .iter()
+                    .map(|lsn| source[*lsn as usize].clone())
+                    .collect();
+                wal.retain(
+                    &rows,
+                    Arc::new(encode_change_record_fragments(&rows)),
+                    false,
+                );
+            }
+            wal
+        };
+        let hash = |lsn: usize| range_position_hash(&source[lsn]);
+        let to = |target_lsn| ClusterRangeWalRequest {
+            target_lsn,
+            ..probe()
+        };
+        let wal = retained(&[&[1, 2], &[3], &[4, 5]]);
+        // A mirror already at the target needs no record.
+        assert_eq!(wal.since(&to(5), 5, &hash(5)).unwrap().len(), 0);
+        assert_eq!(wal.since(&to(5), 2, &hash(2)).unwrap().len(), 2);
+        let mut different = source[2].clone();
+        different.metadata = Some(ChangeRecordJsonValue::String("other".into()));
+        assert!(wal
+            .since(&to(5), 2, &range_position_hash(&different))
+            .is_none());
+        // Inside a batch, another record at that LSN, a record this owner
+        // no longer retains, and a mirror ahead of the owner.
+        assert!(wal.since(&to(5), 4, &hash(4)).is_none());
+        assert!(wal.since(&to(5), 3, &hash(2)).is_none());
+        assert!(wal.since(&to(5), 0, &[0; 32]).is_none());
+        assert!(wal.since(&to(3), 5, &hash(5)).is_none());
+        // A batch written while no mirror was attached is never retained.
+        let gapped = retained(&[&[1], &[3]]);
+        assert!(gapped.since(&to(3), 1, &hash(1)).is_none());
+        assert_eq!(gapped.since(&to(3), 3, &hash(3)).unwrap().len(), 0);
+        let mut predecessor = retained(&[&[1], &[2]]);
+        predecessor.batches.front_mut().unwrap().from_replica = true;
+        assert!(predecessor.since(&to(2), 1, &hash(1)).is_none());
+        let overlap = retained(&[&[1], &[2, 3], &[3, 4]]);
+        assert!(overlap.since(&to(4), 1, &hash(1)).is_none());
+        let mut reset = wal;
+        reset.forget_range("other", 0);
+        assert!(reset.since(&to(5), 2, &hash(2)).is_some());
+        reset.forget_range("kv", 0);
+        assert!(reset.since(&to(5), 2, &hash(2)).is_none());
+        assert_eq!(reset.bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn restarted_mirror_resumes_from_its_recorded_position() {
+        use crate::replication::logical::range_position_hash;
+        let dir = tempfile::tempdir().unwrap();
+        let rows: Vec<_> = (1..100u64)
+            .filter(|id| {
+                hash_shard_key_to_slot(&value_to_shard_key_bytes(&Value::Integer(*id as i64)))
+                    .value()
+                    < 8192
+            })
+            .take(3)
+            .zip(1..)
+            .map(|(id, lsn)| {
+                let mut row = mirror_row(id, 1);
+                row.lsn = lsn;
+                row
+            })
+            .collect();
+        let authority = RangeAuthority {
+            range_id: 0,
+            min_term: 1,
+            min_ownership_epoch: 1,
+        };
+        let held = range_position_hash(&rows[0]);
+        // The owner is either two records ahead or exactly where the mirror is.
+        for target in [3, 1] {
+            let path = dir.path().join(format!("position-{target}.rdb"));
+            let open =
+                || RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).unwrap();
+            {
+                let rt = open();
+                rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
+                    .unwrap();
+                LogicalChangeApplier::new(0)
+                    .apply_range_batch(&rt.db(), &rows[..1], &authority)
+                    .unwrap();
+                rt.checkpoint().unwrap();
+            }
+            let rt = open();
+            let (peer, lower, _) = two_mirrored_ranges(rt.clone());
+            assert_eq!(lower.epoch().value(), 1);
+            peer.applied_cp_index.store(1, Ordering::Release);
+            peer.attach_runtime(rt.clone(), tokio::runtime::Handle::current())
+                .unwrap();
+            peer.supervisor.persist_self_vote_and_term(1).unwrap();
+            let position = ClusterRangeWalRequest {
+                by_position: true,
+                target_lsn: target,
+                ..probe()
+            };
+            let probed = peer.handle_recover_range_wal(position.clone());
+            assert_eq!(probed.position_lsn, 1);
+            assert_eq!(probed.position_hash, held);
+            assert!(!probed.applied && probed.digest.is_empty());
+
+            let suffix = &rows[1..target as usize];
+            let resume = ClusterRangeWalRequest {
+                base_lsn: 1,
+                base_digest: held.to_vec(),
+                wal: if suffix.is_empty() {
+                    Vec::new()
+                } else {
+                    encode_change_batch_binary(suffix)
+                },
+                ..position.clone()
+            };
+            // Another record at that LSN is not this mirror's history, and
+            // neither is a base beyond the position it recorded.
+            let foreign = ClusterRangeWalRequest {
+                base_digest: vec![7; 32],
+                ..resume.clone()
+            };
+            let ahead = ClusterRangeWalRequest {
+                base_lsn: 2,
+                ..resume.clone()
+            };
+            for rejected in [foreign, ahead] {
+                assert!(!peer.handle_recover_range_wal(rejected).applied);
+            }
+            assert!(peer.range_install_incomplete("kv", 0));
+            assert_eq!(peer.local_range_applied_lsn("kv", 0), 0);
+
+            let reply = peer.handle_recover_range_wal(resume);
+            assert!(reply.applied);
+            assert_eq!(reply.rows, suffix.len() as u64);
+            assert!(!peer.range_install_incomplete("kv", 0));
+            assert_eq!(peer.local_range_applied_lsn("kv", 0), target);
+            let store = rt.db().store();
+            for row in &rows[..target as usize] {
+                assert!(store.get("kv", EntityId::new(row.entity_id)).is_some());
+            }
+            let reached = store.range_cursor("kv", 0).unwrap().unwrap();
+            let tail = range_position_hash(&rows[target as usize - 1]);
+            assert_eq!(
+                (reached.epoch, reached.term, reached.lsn, reached.tail),
+                (1, 1, target, Some(tail))
+            );
+            // A mirror that is live again answers no further position probe.
+            let again = peer.handle_recover_range_wal(position);
+            assert!(again.position_hash.is_empty());
+        }
     }
 
     #[test]

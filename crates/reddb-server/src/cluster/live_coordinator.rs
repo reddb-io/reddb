@@ -2564,10 +2564,13 @@ impl LiveClusterCoordinator {
     fn evict_range_slot_rows(
         &self,
         collection: &str,
+        range_id: u64,
         slot_start: u16,
         slot_end: u16,
     ) -> RedDBResult<usize> {
         let runtime = self.runtime_ref()?;
+        // A reset replaces the history even if the replacement reuses the LSN.
+        self.recovery_wal.lock().forget_range(collection, range_id);
         let shard_col = self.shard_column_for(collection);
         let time_bucket = self.time_bucket_ns_for(collection);
         let db = runtime.db();
@@ -2592,6 +2595,11 @@ impl LiveClusterCoordinator {
             return Ok(0);
         }
         let _guard = LocalExecGuard::enter();
+        // These rows leave outside the range WAL stream. Forget the positions
+        // first, so a crash in between cannot leave one that overstates them.
+        store
+            .stage_range_cursor(collection, range_id, None)
+            .map_err(|err| RedDBError::Internal(format!("reset {collection} position: {err}")))?;
         store
             .delete_batch(collection, &to_delete)
             .map(|deleted| deleted.len())
@@ -2625,19 +2633,45 @@ impl LiveClusterCoordinator {
         let Ok(coll_id) = CollectionId::new(collection) else {
             return 0;
         };
+        let lock = self.range_write_lock(collection, range_id);
+        let _write = lock.lock();
+        let mirror = self.range_mirror_state(collection, range_id);
+        let mut state = mirror.state.lock();
         let bounds = {
             let catalog = self.catalog.read();
-            catalog
-                .range(&coll_id, RangeId::new(range_id))
-                .map(|r| {
-                    let wire = WireRangeOwnership::from_range(r);
-                    (wire.slot_start, wire.slot_end)
-                })
+            catalog.range(&coll_id, RangeId::new(range_id)).map(|r| {
+                let wire = WireRangeOwnership::from_range(r);
+                (
+                    wire.slot_start,
+                    wire.slot_end,
+                    r.role_of(&self.local_identity),
+                )
+            })
         };
         match bounds {
-            Some((slot_start, slot_end)) => {
+            Some((slot_start, slot_end, role)) => {
+                if role == RangeRole::Replica {
+                    let Ok(runtime) = self.runtime_ref() else {
+                        return 0;
+                    };
+                    let db = runtime.db();
+                    if self
+                        .snapshot_installs
+                        .begin(
+                            db.options().data_path.as_deref(),
+                            collection,
+                            range_id,
+                            slot_end,
+                        )
+                        .is_err()
+                    {
+                        return 0;
+                    }
+                    state.resume_epoch = None;
+                    state.snapshot = SnapshotInstall::NeedsReset;
+                }
                 let removed = self
-                    .evict_range_slot_rows(collection, slot_start, slot_end)
+                    .evict_range_slot_rows(collection, range_id, slot_start, slot_end)
                     .unwrap_or(0);
                 tracing::info!(target: "reddb::cluster", %collection, range_id,
                     rows = removed, "quarantined local range rows");
@@ -2800,6 +2834,19 @@ impl LiveClusterCoordinator {
         let runtime = self.runtime_ref()?;
         let term = self.supervisor.current_term().max(1);
         let cur_epoch = range.epoch().value();
+
+        // A restarted mirror that recorded its position needs no capture.
+        if range.owner() == &self.local_identity
+            && range.role_of(&node_identity_for_id(target_node_id)) == RangeRole::Replica
+            && self.supervisor.has_valid_cluster_lease()
+        {
+            if let Some((sent, lsn)) = self.try_range_position(range, target_grpc_addr, term).await
+            {
+                tracing::info!(target: "reddb::cluster", %collection, range_id, target_node_id,
+                    lsn, sent, "mirror resumed from its durable position");
+                return Ok((sent, lsn));
+            }
+        }
 
         // Briefly hold the per-range write lock ONLY to capture an atomic
         // `(snapshot_lsn, entities)` view so subsequent live writes strictly
@@ -8410,7 +8457,12 @@ impl LiveClusterCoordinator {
                 state.last_epoch = req.ownership_epoch;
                 state.last_term = req.term;
                 if let Some((slot_start, slot_end)) = range_slots {
-                    match self.evict_range_slot_rows(&req.collection, slot_start, slot_end) {
+                    match self.evict_range_slot_rows(
+                        &req.collection,
+                        req.range_id,
+                        slot_start,
+                        slot_end,
+                    ) {
                         Ok(removed) => tracing::info!(target: "reddb::cluster",
                             collection = %req.collection, range_id = req.range_id, term = req.term,
                             epoch = req.ownership_epoch, owner = %req.owner_id, watermark,
@@ -8463,6 +8515,7 @@ impl LiveClusterCoordinator {
                 epoch: req.ownership_epoch,
                 term: req.term,
                 lsn: watermark,
+                tail: None,
             };
             let finish = store
                 .stage_range_cursor(&req.collection, req.range_id, Some(certified))
@@ -10127,6 +10180,13 @@ fn evict_range_if_unowned_impl(
         return 0;
     }
     let _guard = LocalExecGuard::enter();
+    // As in `evict_range_slot_rows`, the positions go before the rows.
+    if store
+        .stage_range_cursor(collection, wire.range_id, None)
+        .is_err()
+    {
+        return 0;
+    }
     match store.delete_batch(collection, &to_delete) {
         Ok(deleted) => {
             let n = deleted.len();
@@ -12244,11 +12304,26 @@ mod tests {
             let rows = peer.snapshot_rows(&rt.db().store(), &wire, 1).unwrap();
             assert_eq!(rows.len(), n);
         }
-        let removed = peer.evict_range_slot_rows("kv", 0, 8192).unwrap();
+        let store = rt.db().store();
+        let held = RangeCursor {
+            epoch: 1,
+            term: 1,
+            lsn: 4,
+            tail: Some([4; 32]),
+        };
+        for name in ["kv", "other"] {
+            store.stage_range_cursor(name, 0, Some(held)).unwrap();
+            store.stage_range_cursor(name, 1, Some(held)).unwrap();
+        }
+        let removed = peer.evict_range_slot_rows("kv", 0, 0, 8192).unwrap();
         assert_eq!(removed, expected);
+        // The rows left outside the range WAL, so their position is void.
+        assert_eq!(store.range_cursor("kv", 0).unwrap(), None);
+        assert_eq!(store.range_cursor("other", 0).unwrap(), Some(held));
+        assert_eq!(store.range_cursor("kv", 1).unwrap(), Some(held));
         assert_eq!(count(), 4 - expected);
         assert_eq!(
-            peer.evict_range_slot_rows("kv", 8192, 16384).unwrap(),
+            peer.evict_range_slot_rows("kv", 1, 8192, 16384).unwrap(),
             4 - expected
         );
         assert_eq!(count(), 0);

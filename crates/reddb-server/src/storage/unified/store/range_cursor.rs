@@ -12,6 +12,9 @@ pub(crate) struct RangeCursor {
     pub(crate) epoch: u64,
     pub(crate) term: u64,
     pub(crate) lsn: u64,
+    /// Payload hash of that record. Absent when the owner vouched for a whole
+    /// image, because then this node applied no record at `lsn`.
+    pub(crate) tail: Option<[u8; 32]>,
 }
 
 impl RangeCursor {
@@ -20,17 +23,31 @@ impl RangeCursor {
     }
 
     pub(super) fn encode(self) -> String {
-        format!("{}:{}:{}", self.epoch, self.term, self.lsn)
+        let position = format!("{}:{}:{}", self.epoch, self.term, self.lsn);
+        match self.tail {
+            Some(tail) => format!("{position}:{}", hex::encode(tail)),
+            None => position,
+        }
     }
 
     pub(super) fn decode(text: &str) -> Option<Self> {
-        let mut parts = text.split(':').map(str::parse::<u64>);
-        let cursor = Self {
-            epoch: parts.next()?.ok()?,
-            term: parts.next()?.ok()?,
-            lsn: parts.next()?.ok()?,
+        let mut parts = text.split(':');
+        let mut number = || parts.next()?.parse::<u64>().ok();
+        let (epoch, term, lsn) = (number()?, number()?, number()?);
+        let tail = match parts.next() {
+            Some(tail) => {
+                let mut bytes = [0; 32];
+                hex::decode_to_slice(tail, &mut bytes).ok()?;
+                Some(bytes)
+            }
+            None => None,
         };
-        parts.next().is_none().then_some(cursor)
+        parts.next().is_none().then_some(Self {
+            epoch,
+            term,
+            lsn,
+            tail,
+        })
     }
 }
 
@@ -44,15 +61,24 @@ mod tests {
             epoch: 3,
             term: 7,
             lsn,
+            tail: (lsn % 2 == 0).then_some([lsn as u8; 32]),
         }
     }
 
     #[test]
-    fn decode_accepts_only_three_unsigned_fields() {
-        assert_eq!(RangeCursor::decode(&cursor(41).encode()), Some(cursor(41)));
-        for text in ["", "3:7", "3:7:41:0", "3:7:-1", "3:x:41"] {
+    fn cursor_accepts_legacy_positions_and_rejects_invalid_hashes() {
+        for lsn in [41, 42] {
+            assert_eq!(
+                RangeCursor::decode(&cursor(lsn).encode()),
+                Some(cursor(lsn))
+            );
+        }
+        let hashed = cursor(42).encode();
+        for text in ["", "3:7", "3:7:41:0", "3:7:41:", "3:7:-1", "3:x:41"] {
             assert_eq!(RangeCursor::decode(text), None, "{text}");
         }
+        assert_eq!(RangeCursor::decode(&format!("{hashed}:0")), None);
+        assert_eq!(RangeCursor::decode(&hashed[..hashed.len() - 2]), None);
     }
 
     #[test]
