@@ -1495,6 +1495,15 @@ mod tests {
         peer.apply_catalog_event(ClusterCatalogEvent::FailoverRanges {
             ranges: vec![wire.clone()],
         });
+        // Catalog replay canonicalizes slot zero to RangeBound::Min. Use
+        // the installed placement, just as a repair scheduled after replay does.
+        let promoted = wire.to_range_ownership().unwrap();
+        assert_eq!(
+            peer.catalog
+                .read()
+                .range(promoted.collection(), promoted.range_id()),
+            Some(&promoted)
+        );
         let store = runtime.db().store();
         let records = peer.snapshot_rows(&store, &wire, 1).unwrap();
         assert_eq!(records.len(), 2);
