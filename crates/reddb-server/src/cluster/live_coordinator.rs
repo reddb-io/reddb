@@ -1043,6 +1043,7 @@ pub struct LiveClusterCoordinator {
     range_mirrors: Arc<RangeMirrors>,
     snapshot_installs: snapshot_installs::SnapshotInstalls,
     recovery_wal: Mutex<wal_recovery::RecoveryWal>,
+    mirror_base: Mutex<Option<Arc<wal_recovery::MirrorBase>>>,
     /// Ordered, coalescing hot-mirror shippers keyed by `(collection, range_id, peer_addr)`
     /// shared by BOTH `QUORUM`/`AckN`/`RemoteWal` and `CommitPolicy::Local`.
     mirror_shippers:
@@ -1135,6 +1136,7 @@ impl LiveClusterCoordinator {
             range_mirrors: Default::default(),
             snapshot_installs: Default::default(),
             recovery_wal: Default::default(),
+            mirror_base: Default::default(),
             mirror_shippers: Mutex::new(HashMap::new()),
             range_watermarks: RwLock::new(HashMap::new()),
             txn_targets: Mutex::new(HashMap::new()),

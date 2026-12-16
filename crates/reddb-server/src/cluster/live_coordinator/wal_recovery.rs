@@ -9,6 +9,7 @@ use reddb_wire::replication::ChangeRecordJsonValue;
 
 #[path = "mirror_digest.rs"]
 mod mirror_digest;
+pub(super) use mirror_digest::MirrorBase;
 
 const CACHE_BYTES: usize = 32 * 1024 * 1024;
 const CACHE_BATCHES: usize = 4096;
@@ -202,31 +203,47 @@ fn digest_entities<M: std::borrow::Borrow<Option<ChangeRecordJsonValue>>>(
     rows: impl Iterator<Item = Option<(crate::storage::UnifiedEntity, M)>>,
     inserted: &BTreeSet<u64>,
 ) -> Option<(Vec<u8>, Vec<u8>)> {
-    let manager = runtime.snapshot_manager();
     let mut sorted = BTreeMap::new();
     let mut bytes = Vec::new();
     for row in rows {
-        let (mut entity, metadata) = row?;
-        if manager.is_active(entity.xmin) || manager.is_aborted(entity.xmin) {
-            return None;
-        }
-        entity.set_xmin(0);
-        entity.sequence_id = 0;
-        let mut hash = blake3::Hasher::new();
-        bytes.clear();
-        UnifiedStore::write_entity_binary(&mut bytes, &entity, reddb_file::STORE_VERSION_CURRENT);
-        hash.update(&(bytes.len() as u64).to_le_bytes());
-        hash.update(&bytes);
-        bytes.clear();
-        // The paged record codec omits an empty metadata map. Hash the same
-        // image on a resident owner and a reopened mirror without changing CDC.
-        let metadata = meaningful_metadata(metadata.borrow());
-        serde_json::to_writer(&mut bytes, &metadata).ok()?;
-        hash.update(&bytes);
-        if sorted.insert(entity.id.raw(), hash.finalize()).is_some() {
+        let (entity, metadata) = row?;
+        let id = entity.id.raw();
+        let hash = row_hash(runtime, entity, metadata.borrow(), &mut bytes)?;
+        if sorted.insert(id, hash).is_some() {
             return None;
         }
     }
+    fold_hashes(sorted, inserted)
+}
+
+fn row_hash(
+    runtime: &RedDBRuntime,
+    mut entity: crate::storage::UnifiedEntity,
+    metadata: &Option<ChangeRecordJsonValue>,
+    bytes: &mut Vec<u8>,
+) -> Option<blake3::Hash> {
+    let manager = runtime.snapshot_manager();
+    if manager.is_active(entity.xmin) || manager.is_aborted(entity.xmin) {
+        return None;
+    }
+    entity.set_xmin(0);
+    entity.sequence_id = 0;
+    let mut hash = blake3::Hasher::new();
+    bytes.clear();
+    UnifiedStore::write_entity_binary(bytes, &entity, reddb_file::STORE_VERSION_CURRENT);
+    hash.update(&(bytes.len() as u64).to_le_bytes());
+    hash.update(bytes);
+    bytes.clear();
+    // The paged record codec omits an empty metadata map.
+    serde_json::to_writer(&mut *bytes, &meaningful_metadata(metadata)).ok()?;
+    hash.update(bytes);
+    Some(hash.finalize())
+}
+
+fn fold_hashes(
+    sorted: BTreeMap<u64, blake3::Hash>,
+    inserted: &BTreeSet<u64>,
+) -> Option<(Vec<u8>, Vec<u8>)> {
     if !inserted.iter().all(|id| sorted.contains_key(id)) {
         return None;
     }

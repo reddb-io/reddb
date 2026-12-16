@@ -1,4 +1,17 @@
 use super::*;
+use crate::storage::SegmentManager;
+
+// One bounded index per coordinator. Never pin the paged source: an extra
+// strong or weak reference would block an in-place checkpoint.
+pub(in crate::cluster::live_coordinator) struct MirrorBase {
+    collection: std::sync::Weak<SegmentManager>,
+    backing: u64,
+    revisions: Vec<(u64, u64)>,
+    schema: Option<Arc<Vec<String>>>,
+    shard: String,
+    bucket: Option<u64>,
+    slots: BTreeMap<EntityId, (u16, Option<blake3::Hash>)>,
+}
 
 impl LiveClusterCoordinator {
     pub(super) fn mirror_digest(
@@ -21,6 +34,12 @@ impl LiveClusterCoordinator {
             ));
         }
 
+        if coll.count() <= MAX_RECORDS as usize {
+            if let Some(proof) = self.indexed_digest(runtime, &coll, wire) {
+                return Some(proof);
+            }
+        }
+
         // Keep owned copies until the scan releases its locks. Text shares its
         // backing storage and only the normalized image needs serialization.
         let mut rows = Vec::new();
@@ -39,6 +58,108 @@ impl LiveClusterCoordinator {
         let (digest, _) = digest_entities(runtime, entities, &BTreeSet::new())?;
         Some((count, digest))
     }
+
+    // The ordered physical scan still merges removals and replacements on
+    // every pass. Only skip decoding a payload if both the base generation
+    // and the segment journals prove that exact ID has not changed.
+    fn indexed_digest(
+        &self,
+        runtime: &RedDBRuntime,
+        coll: &Arc<SegmentManager>,
+        wire: &WireRangeOwnership,
+    ) -> Option<(u64, Vec<u8>)> {
+        let mut next = MirrorBase {
+            collection: Arc::downgrade(coll),
+            backing: coll.backing_revision(),
+            revisions: coll.checkpoint_revisions(),
+            schema: coll.column_schema(),
+            shard: self.shard_column_for(&wire.collection),
+            bucket: self.time_bucket_ns_for(&wire.collection),
+            slots: BTreeMap::new(),
+        };
+        let cached = self.mirror_base.lock().clone();
+        let previous = cached.as_ref().filter(|old| {
+            old.collection.ptr_eq(&next.collection)
+                && old.backing == next.backing
+                && old.schema == next.schema
+                && old.shard == next.shard
+                && old.bucket == next.bucket
+        });
+        let unchanged = previous.and_then(|old| {
+            let changes = coll.checkpoint_mutations_since(&old.revisions)?;
+            Some((&old.slots, changes.into_iter().collect::<BTreeSet<_>>()))
+        });
+        let lookup = |id| {
+            let (slots, dirty) = unchanged.as_ref()?;
+            if dirty.contains(&id) {
+                return None;
+            }
+            slots.get(&id).copied()
+        };
+        let bounds = wire.slot_start..wire.slot_end;
+        let mut rows = Vec::new();
+        let mut sorted = BTreeMap::new();
+        let mut valid = true;
+        coll.try_for_each_entity_with_projection(
+            usize::MAX,
+            |id| lookup(id).is_some_and(|(slot, hash)| !bounds.contains(&slot) || hash.is_some()),
+            |id, entity| {
+                let item = if let Some(entity) = entity {
+                    if !SegmentManager::scan_entity_visible(None, entity) {
+                        return true;
+                    }
+                    let Some(key) =
+                        extract_entity_shard_key_for_collection(entity, &next.shard, next.bucket)
+                    else {
+                        return true;
+                    };
+                    let slot = hash_shard_key_to_slot(&key).value();
+                    if bounds.contains(&slot) {
+                        rows.push(entity.clone());
+                    }
+                    (slot, None)
+                } else {
+                    let Some((slot, hash)) = lookup(id) else {
+                        valid = false;
+                        return false;
+                    };
+                    if let Some(hash) = hash.filter(|_| bounds.contains(&slot)) {
+                        sorted.insert(id.raw(), hash);
+                    }
+                    (slot, hash)
+                };
+                valid = next.slots.len() < MAX_RECORDS as usize
+                    && next.slots.insert(id, item).is_none();
+                valid
+            },
+        )
+        .ok()?;
+        if !valid {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        for entity in rows {
+            if !plain_entity(&entity, &wire.collection)
+                || !matches!(&entity.data, crate::storage::EntityData::Row(_))
+            {
+                return None;
+            }
+            let id = entity.id;
+            let metadata = Self::snapshot_metadata(coll, id).ok()?;
+            let hash = row_hash(runtime, entity, &metadata, &mut bytes)?;
+            sorted.insert(id.raw(), hash);
+            next.slots.get_mut(&id)?.1 = Some(hash);
+        }
+        if next.backing != coll.backing_revision()
+            || next.revisions != coll.checkpoint_revisions()
+            || next.schema != coll.column_schema()
+        {
+            return None;
+        }
+        *self.mirror_base.lock() = Some(Arc::new(next));
+        let count = sorted.len() as u64;
+        Some((count, fold_hashes(sorted, &BTreeSet::new())?.0))
+    }
 }
 
 #[cfg(test)]
@@ -46,6 +167,56 @@ mod tests {
     use super::super::super::tests::two_mirrored_ranges;
     use super::*;
     use crate::storage::{Metadata, MetadataValue};
+
+    #[test]
+    fn paged_digest_rechecks_replacements_removals_and_checkpoint_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("proof.rdb");
+        let open = || {
+            RedDBRuntime::with_options(
+                crate::RedDBOptions::persistent(&path).with_bounded_disk_residency(true),
+            )
+            .unwrap()
+        };
+        {
+            let rt = open();
+            rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
+                .unwrap();
+            rt.execute_query(r#"INSERT INTO "kv" (id) VALUES (2),(3),(6),(12)"#)
+                .unwrap();
+            rt.checkpoint().unwrap();
+        }
+        let rt = open();
+        let (peer, lower, upper) = two_mirrored_ranges(rt.clone());
+        let store = rt.db().store();
+        let coll = store.get_collection("kv").unwrap();
+        assert!(coll.has_backing());
+        let check = |range: &RangeOwnership| {
+            let wire = WireRangeOwnership::from_range(range);
+            let rows = peer.snapshot_rows(&store, &wire, 1).unwrap();
+            let digest = digests(&rt, &rows, &BTreeSet::new()).unwrap().0;
+            let actual = peer.indexed_digest(&rt, &coll, &wire).unwrap();
+            assert_eq!(actual, (rows.len() as u64, digest));
+            rows
+        };
+        let rows = check(&lower);
+        assert_eq!(rows.len(), 2);
+        check(&upper);
+        check(&lower);
+        let mut metadata = Metadata::new();
+        metadata.set("rank", MetadataValue::Int(9));
+        store
+            .set_metadata("kv", EntityId::new(rows[0].entity_id), metadata)
+            .unwrap();
+        check(&lower);
+        assert!(store
+            .delete("kv", EntityId::new(rows[1].entity_id))
+            .unwrap());
+        assert_eq!(check(&lower).len(), 1);
+        rt.checkpoint().unwrap();
+        check(&lower);
+        check(&upper);
+    }
 
     #[test]
     fn mirror_digest_matches_snapshot_with_metadata_and_large_text() {
