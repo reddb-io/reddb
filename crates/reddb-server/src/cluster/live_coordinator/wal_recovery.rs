@@ -16,6 +16,22 @@ const CACHE_BATCHES: usize = 4096;
 const MAX_SUFFIX: usize = 4 * 1024 * 1024;
 const MAX_RECORDS: u64 = 4096;
 
+// A concurrent write is not a gap in the retained WAL. The fallback
+// snapshot would wait for this same lock. Let the writer finish, then
+// check placement and LSN under the lock before choosing either path.
+fn position_guard(lock: &Mutex<RangeWriteState>) -> parking_lot::MutexGuard<'_, RangeWriteState> {
+    if let Some(guard) = lock.try_lock() {
+        return guard;
+    }
+    if tokio::runtime::Handle::try_current()
+        .is_ok_and(|rt| rt.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
+        tokio::task::block_in_place(|| lock.lock())
+    } else {
+        lock.lock()
+    }
+}
+
 struct Batch {
     collection: String,
     range: u64,
@@ -597,7 +613,7 @@ impl LiveClusterCoordinator {
             // Fix the target under the range write lock, as a capture does.
             // Later writes reach the mirror through the live shippers.
             let lock = self.range_write_lock(&wire.collection, wire.range_id);
-            let _guard = lock.try_lock()?;
+            let _guard = position_guard(&lock);
             if self
                 .catalog
                 .read()
@@ -661,7 +677,7 @@ impl LiveClusterCoordinator {
         let store = runtime.db().store();
         let coll = store.get_collection(&req.collection)?;
         let lock = self.range_write_lock(&req.collection, req.range_id);
-        let guard = lock.try_lock()?;
+        let guard = position_guard(&lock);
         let catalog = self.catalog.read();
         if catalog.range(range.collection(), range.range_id()) != Some(range)
             || range.owner() != &self.local_identity
@@ -1496,8 +1512,14 @@ mod tests {
         assert!(peer.prove_position_suffix(&promoted, &mut req, 2).is_none());
         peer.record_local_range_watermark("kv", 0, 2, 2, 2);
         let mut valid = req.clone();
-        peer.prove_position_suffix(&promoted, &mut valid, 2)
-            .unwrap();
+        let lock = peer.range_write_lock("kv", 0);
+        std::thread::scope(|scope| {
+            let writer = lock.lock();
+            let attempt = scope.spawn(|| peer.prove_position_suffix(&promoted, &mut valid, 2));
+            std::thread::sleep(Duration::from_millis(20));
+            drop(writer);
+            attempt.join().unwrap().unwrap();
+        });
         let (issued, _) = decode_suffix(&valid).unwrap();
         assert_eq!(issued[0].entity_bytes, records[1].entity_bytes);
         let mut metadata = crate::storage::Metadata::new();
