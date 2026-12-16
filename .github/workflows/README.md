@@ -8,6 +8,7 @@ is scheduled.
 | Purpose | Workflows |
 | --- | --- |
 | PR feedback and issue routing | `quick-checks.yml`, `red-issues-needs-triage.yml` |
+| Published image checks | `check-images.yml` after each image publication or by manual dispatch |
 | Manual cross-platform CI | `ci.yml` (use `full_ci=true` for the full suite) |
 | Versioning and publishing | `changesets.yml`, `release.yml`, `release-candidate.yml` |
 | Deploy the verified release site | `docs.yml` |
@@ -72,7 +73,7 @@ gh workflow run release.yml --repo reddb-io/reddb --ref <branch> \
 `build_only` defaults to the checked-out version and skips every publishing
 job plus public-release asset verification. Binary builds, native smoke tests,
 checksums, driver tests, the Browser package, the site with its playground
-and the non-blocking artifact-size report still execute. Normal tag/manual releases
+and the non-blocking binary size report still execute. Normal tag/manual releases
 retain their publication conditions. Rust compilation uses two concurrent jobs
 on standard runners; the native runner capacity is recorded in job summaries.
 

@@ -55,6 +55,10 @@ jobs:
             python -B scripts/primitive_compat/test_coverage.py
             rustup run 1.95.0 python scripts/primitive_compat/check_coverage.py
           fi
+      - name: Check Docker packaging and manifest handling offline
+        run: |
+          node --test --test-name-pattern 'Docker|container release|release images keep' scripts/release_tooling_contract.test.mjs
+          python -m unittest discover -s scripts -p test_check_images.py
       - name: Verify npm platform executable packaging
         run: node --test scripts/npm-platform-packages.test.mjs
       - name: Check PostgreSQL field fixtures against the RedWire JS encoder
