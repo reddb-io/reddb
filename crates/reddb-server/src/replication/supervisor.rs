@@ -989,10 +989,10 @@ impl SupervisorNode {
                 ..
             } => {
                 let existing = last_vote_store.load().map_err(|err| err.to_string())?;
-                if existing.term > new_term {
+                let current = existing.term.max(runtime.current_replication_term());
+                if current > new_term {
                     return Err(format!(
-                        "cannot self-vote for stale term {new_term} (persisted term {})",
-                        existing.term
+                        "cannot self-vote for stale term {new_term} (persisted term {current})"
                     ));
                 }
                 if existing.term == new_term
@@ -1171,6 +1171,16 @@ impl SupervisorNode {
                 voter_id: self.config.node_id.clone(),
                 voter_term: self.current_term(),
                 refusal_reason: "leader_alive".into(),
+                ..Default::default()
+            };
+        }
+        // A heartbeat can advance the durable term without changing our last vote.
+        let voter_term = self.current_term();
+        if req.term < voter_term {
+            return SupervisorVoteReply {
+                voter_id: self.config.node_id.clone(),
+                voter_term,
+                refusal_reason: "stale_term".into(),
                 ..Default::default()
             };
         }
@@ -3488,6 +3498,58 @@ mod tests {
         assert!(!vote("c", 3, false).granted);
         node.tracker.lock().cluster_lease_deadline = None;
         assert!(vote("c", 3, false).granted);
+    }
+
+    #[test]
+    fn managed_voter_rejects_terms_behind_heartbeat_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || {
+            let runtime =
+                RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join("vote.rdb")))
+                    .unwrap();
+            let cfg = SupervisorConfig::from_failover_profile(
+                "a",
+                "http://a:5001",
+                ["a", "b", "c"]
+                    .map(|id| SupervisorPeer::data(id, format!("http://{id}:5001")))
+                    .into(),
+                FailoverProfile::AGGRESSIVE,
+            )
+            .with_mode(SupervisorMode::ShardedCluster);
+            SupervisorNode::new_data_with_inventory(runtime, cfg, Some("abc".into()))
+        };
+        let vote = |term, dry_run| SupervisorVoteRequest {
+            candidate_id: "b".into(),
+            term,
+            dry_run,
+            ..Default::default()
+        };
+        let node = open();
+        assert!(node.handle_request_vote(vote(2, false)).granted);
+        let heartbeat = node.handle_heartbeat(SupervisorHeartbeatRequest {
+            leader_id: "c".into(),
+            term: 7,
+            ..Default::default()
+        });
+        assert!(heartbeat.accepted);
+        drop(node);
+
+        let node = open();
+        assert_eq!(node.current_term(), 7);
+        for dry_run in [true, false] {
+            let reply = node.handle_request_vote(vote(6, dry_run));
+            assert!(!reply.granted, "dry_run={dry_run}");
+            assert_eq!(reply.refusal_reason, "stale_term");
+            assert_eq!(reply.voter_term, 7);
+        }
+        assert!(node.persist_self_vote_and_term(6).is_err());
+        let SupervisorProfileInner::Data { last_vote_store, .. } = &node.profile else {
+            unreachable!()
+        };
+        let last = last_vote_store.load().unwrap();
+        assert_eq!(last.term, 2);
+        assert_eq!(last.voted_for.as_deref(), Some("b"));
+        assert!(node.handle_request_vote(vote(8, true)).granted);
     }
 
     #[tokio::test]
