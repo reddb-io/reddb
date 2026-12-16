@@ -38,6 +38,29 @@ class RunnerPolicy(unittest.TestCase):
         workflow['on']['schedule'][0]['cron'] = '* * * * *'
         self.assertNotEqual(self.check_workflow(workflow, 'ci.yml').returncode, 0)
 
+    def test_company_workers_only_receive_opted_in_main_contracts(self):
+        ci = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text())
+        routes = {name: job['runs-on'] for name, job in ci['jobs'].items()
+                  if 'reddb-public-linux-x64' in job.get('runs-on', '')}
+        self.assertEqual(set(routes), {'contract-matrix', 'docs-matrix'})
+        self.assertNotIn('reddb-public-linux-x64', json.dumps(RELEASE))
+        script = r"""
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+for (const route of Object.values(JSON.parse(require('node:fs').readFileSync(0, 'utf8')))) {
+  const run = (repository, ref, enabled) => vm.runInNewContext(route.slice(3, -2), {
+    github: {repository, ref}, vars: {REDDB_USE_PUBLIC_RUNNERS: enabled},
+  });
+  const repo = 'reddb-io/reddb', main = 'refs/heads/main';
+  assert.equal(run(repo, main, 'true'), 'reddb-public-linux-x64');
+  assert.equal(run(repo, main, ''), 'ubuntu-latest');
+  assert.equal(run('other/reddb', main, 'true'), 'ubuntu-latest');
+  assert.equal(run(repo, 'refs/pull/1/merge', 'true'), 'ubuntu-latest');
+  assert.equal(run(repo, 'refs/tags/v1.2.3', 'true'), 'ubuntu-latest');
+}
+"""
+        subprocess.run(['node', '-e', script], input=json.dumps(routes), text=True, check=True)
+
     def test_parallel_native_builds_and_async_docs(self):
         jobs = RELEASE['jobs']
         self.assertEqual(jobs['build']['needs'], jobs['build-addon']['needs'])

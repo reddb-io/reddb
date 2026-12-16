@@ -130,8 +130,9 @@ Node.js, Bun and Deno. A local workerd test checks the precompiled module.
 Stable releases with Linux x64 enabled use the packed engine and three
 native members to verify offline conflict resolution. The stable release builds the playground and
 documentation with that same tarball before publishing. The Pages deployment
-on `main` verifies the site archive against `SHA256SUMS` and deploys it without
-rebuilding. The release waits for the deployment result.
+on `main` checks the archive against `SHA256SUMS` when the release matches
+the current commit. Otherwise it rebuilds the site from main. The deployment
+reports its own status in Deploy Documentation.
 
 Full CI and stable releases also call the Nano action. To exercise just
 the MCU host tests and the Nano ESP32 cross-build, dispatch `ci.yml` with
