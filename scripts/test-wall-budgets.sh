@@ -9,6 +9,7 @@ cases=(
   storage::unified::store::checkpoint_delta::reader_deferral_tests::a_scan_that_never_ends_is_deferred_within_bounds_and_the_wal_stops_growing
   request_commit_policy_uses_global_default_and_honors_override
   multiple_waiters_single_delivery_uses_normal_arbitration
+  wire::redwire::output_stream::memory_tests::socket_blocked_by_slow_reader_retains_charge_then_drains_on_clean_close
   e2e_comment_clustering::e2e_comments_embedding_cluster_label_and_writeback
   e2e_ml_classify::embed_returns_null_without_provider_config
   integration_vector_query_text::test_vector_search_with_text_source_uses_runtime_embeddings

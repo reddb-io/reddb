@@ -3,6 +3,9 @@ use super::*;
 thread_local! {
     static DEFER_PAGED_REGISTRY_FLUSH: std::cell::Cell<(u32, bool)> =
         const { std::cell::Cell::new((0, false)) };
+    #[cfg(test)]
+    static PROGRESS_READ_WAIT: std::cell::Cell<Option<std::sync::mpsc::Sender<()>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 impl UnifiedStore {
@@ -624,6 +627,11 @@ impl UnifiedStore {
         self.try_get_config(key).ok().flatten()
     }
 
+    #[cfg(test)]
+    pub(crate) fn observe_replication_read_wait(&self, tx: std::sync::mpsc::Sender<()>) {
+        assert!(PROGRESS_READ_WAIT.replace(Some(tx)).is_none());
+    }
+
     pub fn try_get_config(&self, key: &str) -> Result<Option<reddb_types::Value>, StoreError> {
         super::config_keys::validate_config_key(key)?;
         // These keys can be staged together before their durable publication.
@@ -634,7 +642,14 @@ impl UnifiedStore {
                 | "replication.last_seen_primary_lsn"
                 | "replication.last_seen_oldest_lsn"
         )
-        .then(|| self.vault_publication_lock.lock());
+        .then(|| {
+            #[cfg(test)]
+            if let Some(tx) = PROGRESS_READ_WAIT.take() {
+                assert!(self.vault_publication_lock.try_lock().is_none());
+                tx.send(()).expect("report blocked replication read");
+            }
+            self.vault_publication_lock.lock()
+        });
         let Some(manager) = self.get_collection("red.config") else {
             return Ok(None);
         };
