@@ -1,5 +1,6 @@
 //! Host-scoped identity and temporary paths for embedded files and diagnostics.
 
+use reddb_types::encoding::hex;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};

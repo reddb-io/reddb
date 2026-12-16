@@ -6,6 +6,7 @@
 use crate::application::ports::RuntimeEntityPort;
 use crate::catalog::CollectionModel;
 use crate::storage::unified::{Metadata, MetadataValue};
+use reddb_types::encoding::hex;
 
 use super::impl_config_secret::show_secrets_allows_key;
 use super::impl_core::{current_auth_identity, current_connection_id, current_tenant};

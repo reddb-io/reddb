@@ -2,6 +2,7 @@
 use super::*;
 use crate::storage::unified::UnifiedStore;
 use reddb_file::{Vfs, VfsFile};
+use reddb_types::encoding::hex;
 use std::io::{Read, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 

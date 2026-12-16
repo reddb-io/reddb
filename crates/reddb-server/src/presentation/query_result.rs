@@ -19,6 +19,7 @@
 //! reply flattens to plain JSON scalars instead. Neither may drift into
 //! the other.
 
+use reddb_types::encoding::hex;
 use std::fmt::Write;
 
 #[cfg(not(target_family = "wasm"))]

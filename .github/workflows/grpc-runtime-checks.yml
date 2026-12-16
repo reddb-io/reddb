@@ -7,7 +7,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: grpc-runtime-release
+  group: grpc-runtime-checks
   cancel-in-progress: false
 
 env:
@@ -26,9 +26,9 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: '22'
-      - name: Verify versions, provenance and fixed dependency graphs
+      - name: Verify versions and compression dependencies
         run: |
           bash scripts/check-versions.sh
           node --test scripts/release_tooling_contract.test.mjs
       - name: Verify runtime and codec behavior
-        run: cargo test --locked -p reddb-io-tonic --features gzip,zstd,transport -p reddb-io-tonic-prost --lib
+        run: cargo test --locked -p reddb-io-server --test grpc_compression_smoke

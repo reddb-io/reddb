@@ -27,6 +27,7 @@
 
 /// Logical export blob magic. Distinct from the on-disk vault page chain
 /// (`RDVT`/`RDVD`), which is a separate format with its own AAD.
+use reddb_types::encoding::hex;
 pub const VAULT_LOGICAL_EXPORT_MAGIC: &[u8; 4] = b"RDVX";
 
 /// Current logical export envelope version.

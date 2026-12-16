@@ -1,3 +1,4 @@
+use reddb_types::encoding::hex;
 use std::sync::Arc;
 
 use reddb_server::auth::{AuthConfig, AuthStore};

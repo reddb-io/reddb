@@ -365,9 +365,8 @@ impl RedDBGrpcServer {
     }
 
     fn configured_service(runtime: GrpcRuntime) -> GrpcCatalogService {
-        // Advertise zstd + gzip so clients can opt in. Server compresses
-        // outbound replies with zstd; sticking to a single send codec keeps
-        // CPU predictable while still accepting either on inbound.
+        // Explicitly enable both reply codecs to preserve negotiation with
+        // gzip-only clients as well as clients that advertise zstd.
         use tonic::codec::CompressionEncoding;
         let max_message = crate::transport::grpc_max_message_bytes();
         let service = RedDbServer::new(runtime.clone())
@@ -375,7 +374,8 @@ impl RedDBGrpcServer {
             .max_encoding_message_size(max_message)
             .accept_compressed(CompressionEncoding::Zstd)
             .accept_compressed(CompressionEncoding::Gzip)
-            .send_compressed(CompressionEncoding::Zstd);
+            .send_compressed(CompressionEncoding::Zstd)
+            .send_compressed(CompressionEncoding::Gzip);
         GrpcCatalogService::new(service, runtime)
     }
 }

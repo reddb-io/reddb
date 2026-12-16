@@ -73,7 +73,6 @@ identity and version requirements; this policy does not publish anything itself.
 | `dst-nightly.yml` | workflow_dispatch |
 | `file-coverage.yml` | workflow_dispatch |
 | `grpc-runtime-checks.yml` | workflow_dispatch |
-| `grpc-runtime-release.yml` | workflow_dispatch |
 | `kv-bench.yml` | workflow_dispatch |
 | `kv-compare-tests.yml` | workflow_dispatch |
 | `operator-bootstrap-import.yml` | workflow_dispatch |
@@ -104,7 +103,7 @@ documentation with that same tarball before publishing. The Pages deployment
 on `main` verifies the site archive against `SHA256SUMS` and deploys it without
 rebuilding. The release waits for the deployment result.
 The extended browser and interoperability suites remain in `browser.yml`.
-Compatibility runtime behavior checks run in `grpc-runtime-checks.yml`.
+gRPC compression checks run in `grpc-runtime-checks.yml`.
 
 Full CI and stable releases also call `nano-release.yml`. To exercise just
 the MCU host tests and the Nano ESP32 cross-build, dispatch `ci.yml` with

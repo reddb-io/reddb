@@ -32,5 +32,9 @@ criterion = { version = "0.8", features = ["html_reports"] }
 name = "array_display_bench"
 harness = false
 
+[[bench]]
+name = "primitives"
+harness = false
+
 [lints]
 workspace = true

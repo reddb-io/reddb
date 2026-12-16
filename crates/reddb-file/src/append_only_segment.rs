@@ -1,3 +1,4 @@
+use reddb_types::encoding::hex;
 use serde::{Deserialize, Serialize};
 
 use crate::{RdbFileError, RdbFileResult};

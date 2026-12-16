@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use base64::{engine::general_purpose::STANDARD, Engine};
+use reddb_types::encoding::base64::Base64;
 use serde::{Deserialize, Serialize};
 
 use super::chunk::{points_from_column_block, TimeSeriesChunk};
@@ -137,7 +137,8 @@ impl SealedSeriesArchive {
                         .iter()
                         .map(|sample| (sample.entity_id, sample.xmin))
                         .collect(),
-                    column_block: STANDARD.encode(chunk.seal_columnar(blocks.len() as u64, 0)?),
+                    column_block: Base64::Standard
+                        .encode(chunk.seal_columnar(blocks.len() as u64, 0)?),
                 });
             }
         }
@@ -156,7 +157,7 @@ impl SealedSeriesArchive {
     pub fn decode(&self) -> Option<Vec<SealedSample>> {
         let mut samples = Vec::with_capacity(self.sample_count);
         for block in &self.blocks {
-            let bytes = STANDARD.decode(&block.column_block).ok()?;
+            let bytes = Base64::Standard.decode(&block.column_block)?;
             let points = points_from_column_block(&bytes).ok()?;
             if points.len() != block.rows.len() || points.len() > MAX_BLOCK_SAMPLES {
                 return None;

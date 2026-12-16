@@ -1,5 +1,6 @@
 use super::*;
 use crate::api::DurabilityMode;
+use reddb_types::encoding::hex;
 
 #[cfg(test)]
 fn flush_local_only_qualification_phase(started: &std::time::Instant, name: &str) {

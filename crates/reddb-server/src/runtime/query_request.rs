@@ -68,17 +68,8 @@ impl ParamValue {
             JsonValue::Null => Ok(Self::Null),
             JsonValue::Bool(value) => Ok(Self::Bool(*value)),
             JsonValue::Integer(value) => Ok(Self::Int64(*value)),
-            JsonValue::Number(value) => {
-                if value.is_finite()
-                    && value.fract() == 0.0
-                    && *value >= i64::MIN as f64
-                    && *value <= i64::MAX as f64
-                {
-                    Ok(Self::Int64(*value as i64))
-                } else {
-                    Ok(Self::Float64(*value))
-                }
-            }
+            JsonValue::Number(n) if !n.is_finite() => Err("non-finite JSON number".to_string()),
+            JsonValue::Number(n) => Ok(json_i64(value).map_or(Self::Float64(*n), Self::Int64)),
             JsonValue::Decimal(value) => Ok(Self::DecimalText(value.clone())),
             JsonValue::String(value) => Ok(Self::Text(value.clone())),
             JsonValue::Array(items) => {
@@ -96,22 +87,23 @@ impl ParamValue {
                             .iter()
                             .map(|value| {
                                 value
-                                    .as_f64()
-                                    .map(|number| number as f32)
+                                    .as_f32()
                                     .ok_or_else(|| "invalid numeric vector coordinate".to_string())
                             })
                             .collect::<Result<Vec<_>, _>>()?,
                     ))
                 } else {
-                    Ok(Self::Json(crate::json::to_vec(value).unwrap_or_default()))
+                    crate::json::to_vec(value).map(Self::Json)
                 }
             }
             JsonValue::Object(map) => {
                 if map.len() == 1 {
-                    if let Some(JsonValue::String(encoded)) = map.get("$bytes") {
-                        if let Ok(bytes) = decode_base64(encoded) {
-                            return Ok(Self::Bytes(bytes));
-                        }
+                    if let Some(encoded) = map.get("$bytes") {
+                        return encoded
+                            .as_str()
+                            .and_then(|s| reddb_types::encoding::base64::Base64::Standard.decode(s))
+                            .map(Self::Bytes)
+                            .ok_or_else(|| "invalid $bytes base64 envelope".to_string());
                     }
                     if let Some(value) = map.get("$ts") {
                         if let Some(timestamp) = json_i64(value) {
@@ -154,7 +146,7 @@ impl ParamValue {
                         return Ok(Self::DecimalText(value.clone()));
                     }
                 }
-                Ok(Self::Json(crate::json::to_vec(value).unwrap_or_default()))
+                crate::json::to_vec(value).map(Self::Json)
             }
         }
     }
@@ -171,63 +163,9 @@ impl ParamValue {
 fn json_i64(value: &crate::json::Value) -> Option<i64> {
     match value {
         crate::json::Value::Integer(value) => Some(*value),
-        crate::json::Value::Number(value) => {
-            if value.is_finite()
-                && value.fract() == 0.0
-                && *value >= i64::MIN as f64
-                && *value <= i64::MAX as f64
-            {
-                Some(*value as i64)
-            } else {
-                None
-            }
-        }
+        crate::json::Value::Number(n) if n.fract() == 0.0 => value.as_i64(),
         crate::json::Value::String(value) => value.parse::<i64>().ok(),
         _ => None,
-    }
-}
-
-fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
-    let bytes = input.as_bytes();
-    if !bytes.len().is_multiple_of(4) {
-        return Err("base64 length must be a multiple of 4".to_string());
-    }
-    let mut output = Vec::with_capacity(bytes.len() / 4 * 3);
-    for chunk in bytes.chunks_exact(4) {
-        let padding = chunk.iter().rev().take_while(|&&byte| byte == b'=').count();
-        let a = base64_value(chunk[0])?;
-        let b = base64_value(chunk[1])?;
-        let c = if chunk[2] == b'=' {
-            0
-        } else {
-            base64_value(chunk[2])?
-        };
-        let d = if chunk[3] == b'=' {
-            0
-        } else {
-            base64_value(chunk[3])?
-        };
-        let decoded = ((a as u32) << 18) | ((b as u32) << 12) | ((c as u32) << 6) | d as u32;
-        output.push(((decoded >> 16) & 0xff) as u8);
-        if padding < 2 {
-            output.push(((decoded >> 8) & 0xff) as u8);
-        }
-        if padding < 1 {
-            output.push((decoded & 0xff) as u8);
-        }
-    }
-    Ok(output)
-}
-
-fn base64_value(byte: u8) -> Result<u8, String> {
-    match byte {
-        b'A'..=b'Z' => Ok(byte - b'A'),
-        b'a'..=b'z' => Ok(byte - b'a' + 26),
-        b'0'..=b'9' => Ok(byte - b'0' + 52),
-        b'+' => Ok(62),
-        b'/' => Ok(63),
-        b'=' => Ok(0),
-        _ => Err(format!("invalid base64 character: {}", byte as char)),
     }
 }
 
@@ -546,7 +484,10 @@ impl Default for PreparedRegistry {
 
 #[derive(Debug, Clone)]
 enum BoundStatement {
-    Sql { sql: String, params: Vec<Value> },
+    Sql {
+        sql: String,
+        params: Vec<Value>,
+    },
     // Boxed: a bound `QueryExpr` dwarfs the text variant.
     Prepared {
         sql: String,
@@ -600,7 +541,8 @@ impl<'a> QueryRequestExecutor<'a> {
             QuerySource::Sql(sql) => {
                 let kind = commit_statement_kind(&sql, None)?;
                 if kind.0 {
-                    self.runtime.validated_request_commit_policy(commit_policy)?;
+                    self.runtime
+                        .validated_request_commit_policy(commit_policy)?;
                 }
                 (BoundStatement::Sql { sql, params }, kind)
             }
@@ -628,7 +570,8 @@ impl<'a> QueryRequestExecutor<'a> {
                 };
                 let kind = commit_statement_kind(&prepared.sql, Some(&expr))?;
                 if kind.0 {
-                    self.runtime.validated_request_commit_policy(commit_policy)?;
+                    self.runtime
+                        .validated_request_commit_policy(commit_policy)?;
                 }
                 (
                     BoundStatement::Prepared {
