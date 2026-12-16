@@ -134,18 +134,40 @@ impl RedDbSupervisor for GrpcSupervisorService {
         }
         let observe = request.metadata().get("x-reddb-observe").is_some()
             && self.node.inventory_id().is_some();
-        let node = Arc::clone(&self.node);
-        let status = tokio::task::spawn_blocking(move || {
-            let mut status = node.handle_status();
-            if observe {
-                if let Some(coord) = node.cluster_coordinator() {
-                    coord.describe_health(&mut status);
+        // Write preflight needs only the authenticated identity. A full status
+        // reads the durable LSN under the same publication lock as WAL replay.
+        let status = if !observe
+            && self.node.inventory_id().is_some()
+            && request
+                .metadata()
+                .get("x-reddb-inventory-only")
+                .is_some_and(|v| v.as_bytes() == b"1")
+        {
+            self.ensure_running()?;
+            SupervisorStatusReply {
+                node_id: self.node.node_id().to_owned(),
+                profile: if self.node.boots_data_plane() {
+                    "data"
+                } else {
+                    "witness"
                 }
+                .into(),
+                ..Default::default()
             }
-            status
-        })
-        .await
-        .map_err(|_| Status::internal("supervisor status unavailable"))?;
+        } else {
+            let node = Arc::clone(&self.node);
+            tokio::task::spawn_blocking(move || {
+                let mut status = node.handle_status();
+                if observe {
+                    if let Some(coord) = node.cluster_coordinator() {
+                        coord.describe_health(&mut status);
+                    }
+                }
+                status
+            })
+            .await
+            .map_err(|_| Status::internal("supervisor status unavailable"))?
+        };
         let mut response = Response::new(status);
         if let Some(id) = self.node.inventory_id() {
             response.metadata_mut().insert("x-reddb-inventory", id.parse().expect("hex digest"));

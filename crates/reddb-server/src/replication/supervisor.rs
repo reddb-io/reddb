@@ -1596,7 +1596,8 @@ impl SupervisorNode {
         };
 
         let coordinator = self.cluster_coordinator();
-        let _placement = match (kind, coordinator.as_ref()) {
+        let started = Instant::now();
+        let placement = match (kind, coordinator.as_ref()) {
             (DurableControlPlaneKind::OwnershipTransition, Some(coord)) => {
                 match coord.guard_placement_proposal(&req.payload).await {
                     Ok(guard) if guard.is_none() || self.is_control_leader() => guard,
@@ -1659,8 +1660,19 @@ impl SupervisorNode {
             if let Some(coord) = self.cluster_coordinator() {
                 coord.apply_committed_entries(state.commit_index, &state.entries);
             }
+            // Backfills can now reserve unrelated ranges against the committed
+            // catalog while the new index is being announced to followers.
+            drop(placement);
+            let committed = started.elapsed();
             // Send one follow-up heartbeat so followers observe the committed index promptly.
             let _ = self.broadcast_heartbeat_once().await;
+            tracing::debug!(
+                target: "reddb::replication::supervisor",
+                index = entry.index,
+                commit_ms = committed.as_millis() as u64,
+                notify_ms = started.elapsed().saturating_sub(committed).as_millis() as u64,
+                "control plane publication finished"
+            );
             SupervisorControlPlaneReply {
                 committed: true,
                 index: entry.index,
@@ -2954,9 +2966,12 @@ impl SupervisorNode {
             let channel = self.peer_channel(&peer.addr, timeout).await.ok()?;
             let mut client = RedDbSupervisorClient::new(channel);
             let mut request = self.decorate_outbound(Default::default());
-            if observe {
-                request.metadata_mut().insert("x-reddb-observe", "1".parse().ok()?);
-            }
+            let header = if observe {
+                "x-reddb-observe"
+            } else {
+                "x-reddb-inventory-only"
+            };
+            request.metadata_mut().insert(header, "1".parse().ok()?);
             let reply = client.supervisor_status(request).await.ok()?;
             let digest = reply.metadata().get("x-reddb-inventory")?;
             let status = reply.get_ref();
@@ -3474,6 +3489,115 @@ mod tests {
             assert_eq!(reply.peer_watermark, 42);
         }
         assert_eq!(acks, 1);
+    }
+
+    #[tokio::test]
+    async fn committed_placement_unlocks_before_followers_finish_notification() {
+        use crate::cluster::live_coordinator::{ClusterCatalogEvent, ClusterConfig, LiveClusterCoordinator};
+
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        let node = |id: &str, peers| {
+            let rt =
+                RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join(id))).unwrap();
+            let cfg = SupervisorConfig::from_failover_profile(
+                id,
+                addr.clone(),
+                peers,
+                FailoverProfile::AGGRESSIVE,
+            )
+            .with_mode(SupervisorMode::ShardedCluster);
+            SupervisorNode::new_data(rt, cfg)
+        };
+        let leader = node("a", vec![SupervisorPeer::data("b", addr.clone())]);
+        let follower = node("b", vec![SupervisorPeer::data("a", "http://127.0.0.1:1")]);
+        let coord = LiveClusterCoordinator::new(
+            ClusterConfig::new("test", "a", "127.0.0.1:1", "", "", vec![]),
+            Arc::clone(&leader),
+        );
+        let service = crate::grpc::GrpcSupervisorService::new(follower);
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(service.into_server())
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await
+        });
+        let payload =
+            serde_json::to_vec(&ClusterCatalogEvent::FailoverRanges { ranges: vec![] }).unwrap();
+        let proposal = leader.handle_propose_control_plane_entry(SupervisorControlPlaneProposal {
+            kind: DurableControlPlaneKind::OwnershipTransition.as_u8().into(),
+            payload: payload.clone(),
+        });
+        tokio::pin!(proposal);
+        // Pause polling the proposal as soon as its post-commit RPC yields.
+        while leader.control_plane_commit_index() == 0 {
+            tokio::select! {
+                biased;
+                reply = &mut proposal => panic!("expected notification in flight: {reply:?}"),
+                _ = tokio::task::yield_now() => {}
+            }
+        }
+        tokio::select! {
+            biased;
+            guard = coord.guard_placement_proposal(&payload) => assert!(guard.unwrap().is_some()),
+            _ = std::future::ready(()) => panic!("placement still blocked after commit"),
+        }
+        assert!(proposal.await.committed);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn managed_inventory_probe_does_not_wait_for_wal_publication() {
+        let dir = tempfile::tempdir().expect("test directory");
+        let runtime =
+            RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join("probe.rdb")))
+                .expect("open test database");
+        let store = runtime.db().store();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind probe");
+        let addr = format!("http://{}", listener.local_addr().expect("probe address"));
+        let peer = SupervisorPeer::data("a", addr.clone());
+        let cfg = SupervisorConfig::from_failover_profile(
+            "a",
+            addr.clone(),
+            vec![peer.clone()],
+            FailoverProfile::AGGRESSIVE,
+        )
+        .with_mode(SupervisorMode::ShardedCluster);
+        let node = SupervisorNode::new_data_with_inventory(runtime, cfg, Some("abc".into()));
+        let service = crate::grpc::GrpcSupervisorService::new(Arc::clone(&node));
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(service.into_server())
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await
+        });
+        let observed = node
+            .inventory_status(&peer, true)
+            .await
+            .expect("full status");
+        assert_eq!(observed.role, "standalone");
+
+        let (locked, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = tokio::sync::oneshot::channel::<()>();
+        let writer = tokio::task::spawn_blocking(move || {
+            let _publication = store.vault_publication_lock.lock();
+            locked.send(()).expect("signal publication");
+            let _ = wait.blocking_recv();
+        });
+        ready.await.expect("publication lock held");
+        let matched = node.matches_inventory(&peer).await;
+        drop(release);
+        writer.await.expect("release publication");
+        assert!(matched, "inventory probe stalled behind WAL replay");
+        assert!(
+            !node
+                .matches_inventory(&SupervisorPeer::data("b", addr))
+                .await
+        );
+        server.abort();
     }
 
     #[tokio::test]
