@@ -100,7 +100,13 @@ pnpm --filter @reddb-io/browser exec playwright install --with-deps chromium fir
 After the public runner group admits `reddb-io/reddb/.github/workflows/ci.yml@refs/heads/main`,
 set the repository Actions variable `REDDB_USE_PUBLIC_RUNNERS=true` for the
 contract and docs matrix checks on main. Unset it to return to hosted execution.
-The other jobs, including all release builds and publication, use GitHub runners:
+The release site uses a read-only reusable workflow on `main`. Its checkout and
+browser artifact come from the calling release. After the runner group admits
+`release-site.yml@refs/heads/main`, set `RELEASE_WORKERS=qualify` for a manual
+`build_only=true` run on main. Set it to `live` to prioritize the site build
+for Changesets bot dispatches on version tags. Unset it to restore hosted
+execution. Tag pushes, other branches and manual publications stay hosted.
+The remaining release jobs, including publication, use GitHub runners:
 `ubuntu-24.04`, `ubuntu-24.04-arm`, `windows-2025` and `macos-15`.
 The ARM64 release leg remains native. Platform switches below retain their
 existing defaults; this migration does not enable additional targets.
