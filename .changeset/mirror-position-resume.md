@@ -2,4 +2,6 @@
 "@reddb-io/cli": patch
 ---
 
-A restarted cluster hot mirror can now be admitted again from the position it recorded with its last batch. The owner matches that position against the WAL it still retains and sends only the records that follow, so neither node reads the range. The content comparison remains the fallback. The mirror position now also stores the payload hash of its last record, and an eviction of range rows clears it. `ClusterRangeWalRequest` and `ClusterRangeWalReply` gain optional fields.
+Protect a newly installed replica from delayed cleanup while its membership is still being published. Before dispatching a batch, the coordinator now checks the mirrors required for quorum on ranges it owns. Write readiness also excludes read-only replicas.
+
+Restarted mirrors can resume from a durable position when the owner can match the complete last record and supply an uninterrupted WAL history in the same term and ownership epoch. Other cases fall back to content verification or a full snapshot. The cursor accepts older positions without a hash. `ClusterRangeWalRequest` and `ClusterRangeWalReply` gain optional fields.
