@@ -582,10 +582,9 @@ pub(crate) fn intern_timeseries_series(
         .get_collection(TIMESERIES_SERIES_COLLECTION)
         .ok_or_else(|| RedDBError::Internal("timeseries series dictionary missing".to_string()))?;
 
-    // Local inserts and mirror replay on different ranges share this dictionary.
-    // Keep ID allocation and the tag index update in one critical section.
-    let constraint = manager.row_constraint_lock();
-    let _guard = constraint.lock();
+    // Replay already holds this reentrant lock. A separate dictionary lock
+    // would invert the order when a local insert publishes the new series.
+    let _publication = store.vault_publication_lock.lock();
     let rows = manager.query_all(|entity| {
         entity
             .data

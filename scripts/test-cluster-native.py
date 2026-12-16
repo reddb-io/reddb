@@ -18,9 +18,11 @@ import time
 
 def seed(query):
     for ddl in ("KV receipts", "DOCUMENT pets", "GRAPH links",
-                "VECTOR products DIM 4 METRIC cosine", "TIMESERIES latency"):
+                "VECTOR products DIM 4 METRIC cosine", "TIMESERIES latency",
+                "HYPERTABLE orders TIME_COLUMN ts CHUNK_INTERVAL '1d'", "TIMESERIES samples"):
         query("CREATE " + ddl)
     query("INSERT INTO receipts KV (key,value) VALUES ('order-7','paid')")
+    query("INSERT INTO orders (ts,order_id,cents) VALUES (1796601600000000000,7,723)")
     query("""INSERT INTO pets DOCUMENT VALUES ({"pet":1,"name":"Luna","visits":[1,2]})""")
     query("INSERT INTO products VECTOR (dense,content) VALUES ([2,2,2,2],'sku-1')")
     query("INSERT INTO links NODE (label,node_type,code) VALUES ('pet1','pet',1)")
@@ -35,6 +37,7 @@ def verify(query, graph_size):
     cases = [
         ("receipts", "key,value", [("order-7", "paid")]),
         ("receipts", "value", [("paid",)]),
+        ("orders", "order_id,cents", [(7, 723)]),
         ("pets", "pet,name", [(1, "Luna")]),
         ("products", "content", [("sku-1",)]),
         ("links", "label,code", [(f"pet{i}", i) for i in range(1, graph_size + 1)]),
@@ -53,6 +56,9 @@ def verify(query, graph_size):
                 raise AssertionError((sql, actual, expected))
             if any("__reddb_shard_key" in row for row in rows):
                 raise AssertionError(("internal key leaked", sql))
+            if source == "orders" and projection == "*":
+                if rows[0].get("ts") != {"$int": "1796601600000000000"}:
+                    raise AssertionError(("order timestamp", rows))
             if source == "pets" and projection == "*":
                 if rows[0].get("body") != {"pet": 1, "name": "Luna", "visits": [1, 2]}:
                     raise AssertionError(("document payload", rows))
@@ -64,6 +70,27 @@ def verify(query, graph_size):
                     if (row.get("tags") != {"shop": "south"}
                             or row.get("timestamp") != {"$uint": str(ts)}):
                         raise AssertionError(("sample metadata", row))
+
+
+def samples():
+    for i in range(1000):
+        yield f"metric_{i % 13}", i, {"host": f"host_{i % 7}"}, 1796601600000000000 + i * 1000000000
+
+
+def verify_samples(query):
+    counts = query("SELECT COUNT(*) FROM samples")
+    if len(counts) != 1 or list(counts[0].values()) != [1000]:
+        raise AssertionError(("samples count", counts))
+    rows = query("SELECT metric,value,tags,timestamp FROM samples")
+    if len(rows) != 1000:
+        raise AssertionError(("samples cardinality", len(rows)))
+    for row, (metric, value, tags, stamp) in zip(sorted(rows, key=lambda r: r["value"]), samples()):
+        if (row["metric"], row["value"], row["tags"], row["timestamp"]) != (
+                metric, value, tags, {"$uint": str(stamp)}):
+            raise AssertionError(("unexpected sample", value, row))
+    filtered = query("SELECT value FROM samples WHERE tags.host = 'host_5'")
+    if sorted(row["value"] for row in filtered) != list(range(5, 1000, 7)):
+        raise AssertionError(("host_5 membership", len(filtered)))
 
 
 def request(port, path, sql=None):
@@ -157,14 +184,27 @@ def exercise(binary, root):
         for i in range(3):
             verify(query(i), 1)
         query(0)("INSERT INTO links NODE (label,node_type,code) VALUES ('pet2','pet',2),('pet3','pet',3)")
+        points = list(samples())
+        for batch in range(10):
+            values = ",".join(
+                f"('{metric}',{value},{json.dumps(tags)},{stamp})"
+                for metric, value, tags, stamp in points[batch * 100:(batch + 1) * 100]
+            )
+            query(batch % 3)("INSERT INTO samples (metric,value,tags,timestamp) VALUES " + values)
         for i in range(3):
             verify(query(i), 3)
+            verify_samples(query(i))
             print(f"cluster endpoint {i+1} OK", flush=True)
 
     for i in range(3):
         with ExitStack() as standalone:
             wait_ready(i, start(standalone, i, False))
             verify(query(i), 3)
+            verify_samples(query(i))
+            entries = query(i)("SELECT * FROM red.timeseries.series")
+            ids = [row["series_id"] for row in entries if row["collection"] == "samples"]
+            if len(ids) != 91 or len(set(ids)) != 91:
+                raise AssertionError(("invalid local series dictionary", i + 1, len(ids), len(set(ids))))
             print(f"reopened file {i+1} OK", flush=True)
 
 
