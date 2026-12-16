@@ -1034,6 +1034,7 @@ pub struct LiveClusterCoordinator {
     /// Last committed `FileControlPlaneLog` entry index materialized locally.
     applied_cp_index: AtomicU64,
     apply_cp_lock: Mutex<()>,
+    catalog_applied: tokio::sync::Notify,
     active_writes: Arc<AtomicU64>,
     /// Per-range local write serialization lock (`(collection, range_id)`) so
     /// CDC delta capture and monotonic per-range LSN assignment never race on
@@ -1129,6 +1130,7 @@ impl LiveClusterCoordinator {
             forward_coordinator,
             applied_cp_index: AtomicU64::new(0),
             apply_cp_lock: Mutex::new(()),
+            catalog_applied: tokio::sync::Notify::new(),
             active_writes: Arc::new(AtomicU64::new(0)),
             range_write_locks: Mutex::new(HashMap::new()),
             range_lsn_counters: Mutex::new(HashMap::new()),
@@ -1466,6 +1468,9 @@ impl LiveClusterCoordinator {
         }
         self.schedule_evictions(evictions);
         self.applied_cp_index.store(max_applied, Ordering::Release);
+        if max_applied > already {
+            self.catalog_applied.notify_waiters();
+        }
     }
 
     fn apply_catalog_event(&self, event: ClusterCatalogEvent) {
