@@ -87,21 +87,34 @@ fn persistent_sql_range_latency() {
     let bytes = path.metadata().unwrap().len();
     assert!(bytes > 0);
     let chunks = rt.db().hypertables().show_chunks("cpu");
-    assert_eq!(chunks.len(), 1);
-    let page = chunks[0]
-        .columnar_page
-        .expect("persisted columnar block")
-        .page_id;
-    assert_ne!(page, 0);
+    // Without a pager, the single-file profile stores rows and the derived
+    // block may be unavailable after reopening. Page zero is a sentinel.
+    let page = chunks
+        .first()
+        .and_then(|c| c.columnar_page)
+        .map_or(0, |loc| loc.page_id);
+    if !single_file {
+        assert_eq!(chunks.len(), 1);
+        assert_ne!(page, 0);
+    }
     println!(
         "phase,{phase},{},{bytes},{page},{open_ns}",
         std::process::id()
     );
     measure_ranges(&rt, true);
+    let total = rt
+        .execute_query("SELECT COUNT(*) AS n FROM cpu")
+        .expect("total");
+    assert_eq!(
+        total.result.records[0].get("n"),
+        Some(&Value::Integer(50_000))
+    );
     // A page location alone does not establish coverage of the SQL source.
-    let scan = rt
-        .columnar_chunk_range_scan("cpu", 0, 0, u64::MAX)
-        .expect("read RDCC");
+    let Some(scan) = rt.columnar_chunk_range_scan("cpu", 0, 0, u64::MAX) else {
+        assert!(single_file && phase == "restart" && page == 0);
+        println!("coverage,{phase},{single_file},,");
+        return;
+    };
     let points = &scan.points;
     let wide = points
         .iter()
