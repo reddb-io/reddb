@@ -356,7 +356,7 @@ struct SupervisorTracker {
     cluster_lease_deadline: Option<Instant>,
     peers_reachable: u32,
     peer_last_seen: HashMap<String, Instant>,
-    peer_range_watermarks: HashMap<(String, String, u64), (u64, u64, u64)>,
+    peer_range_watermarks: HashMap<(String, String, u64), (u64, u64, u64, bool)>,
     peer_watermark_requested_at: HashMap<String, Instant>,
     election_round: u64,
     commit_watermark_cache: u64,
@@ -389,7 +389,12 @@ impl SupervisorTracker {
             for wm in &reply.peer_range_watermarks {
                 self.peer_range_watermarks.insert(
                     (peer.to_owned(), wm.collection.clone(), wm.range_id),
-                    (wm.applied_term, wm.applied_lsn, wm.applied_epoch),
+                    (
+                        wm.applied_term,
+                        wm.applied_lsn,
+                        wm.applied_epoch,
+                        wm.pending_write,
+                    ),
                 );
             }
         }
@@ -771,8 +776,28 @@ impl SupervisorNode {
             .lock()
             .peer_range_watermarks
             .iter()
-            .map(|(key, &(term, lsn, _))| (key.clone(), (term, lsn)))
+            .map(|(key, &(term, lsn, ..))| (key.clone(), (term, lsn)))
             .collect()
+    }
+
+    // A blocked batch can span an ownership change. This hint only orders
+    // already eligible repairs and is replaced on every accepted heartbeat.
+    pub(crate) fn peer_pending_write(
+        &self,
+        peer: &str,
+        collection: &str,
+        range_id: u64,
+        max_age: Duration,
+    ) -> bool {
+        let tracker = self.tracker.lock();
+        tracker
+            .peer_watermark_requested_at
+            .get(peer)
+            .is_some_and(|t| t.elapsed() <= max_age)
+            && tracker
+                .peer_range_watermarks
+                .get(&(peer.to_owned(), collection.to_owned(), range_id))
+                .is_some_and(|&(_, _, _, pending)| pending)
     }
 
     pub(crate) fn peer_promotion_watermark(
@@ -787,7 +812,7 @@ impl SupervisorNode {
         if tracker.peer_watermark_requested_at.get(peer)?.elapsed() > max_age {
             return None;
         }
-        let &(term, lsn, applied_epoch) = tracker.peer_range_watermarks.get(&(
+        let &(term, lsn, applied_epoch, _) = tracker.peer_range_watermarks.get(&(
             peer.to_owned(),
             collection.to_owned(),
             range_id,
@@ -989,10 +1014,10 @@ impl SupervisorNode {
                 ..
             } => {
                 let existing = last_vote_store.load().map_err(|err| err.to_string())?;
-                if existing.term > new_term {
+                let current = existing.term.max(runtime.current_replication_term());
+                if current > new_term {
                     return Err(format!(
-                        "cannot self-vote for stale term {new_term} (persisted term {})",
-                        existing.term
+                        "cannot self-vote for stale term {new_term} (persisted term {current})"
                     ));
                 }
                 if existing.term == new_term
@@ -1171,6 +1196,16 @@ impl SupervisorNode {
                 voter_id: self.config.node_id.clone(),
                 voter_term: self.current_term(),
                 refusal_reason: "leader_alive".into(),
+                ..Default::default()
+            };
+        }
+        // A heartbeat can advance the durable term without changing our last vote.
+        let voter_term = self.current_term();
+        if req.term < voter_term {
+            return SupervisorVoteReply {
+                voter_id: self.config.node_id.clone(),
+                voter_term,
+                refusal_reason: "stale_term".into(),
                 ..Default::default()
             };
         }
@@ -1561,7 +1596,8 @@ impl SupervisorNode {
         };
 
         let coordinator = self.cluster_coordinator();
-        let _placement = match (kind, coordinator.as_ref()) {
+        let started = Instant::now();
+        let placement = match (kind, coordinator.as_ref()) {
             (DurableControlPlaneKind::OwnershipTransition, Some(coord)) => {
                 match coord.guard_placement_proposal(&req.payload).await {
                     Ok(guard) if guard.is_none() || self.is_control_leader() => guard,
@@ -1599,7 +1635,7 @@ impl SupervisorNode {
         let needed = quorum_threshold(&self.voting_members());
         let mut acks = 0usize;
         for attempt in 0..3 {
-            acks = self.broadcast_heartbeat_once().await;
+            acks = self.broadcast_heartbeat(Some(&entry)).await;
             if acks >= needed {
                 break;
             }
@@ -1607,16 +1643,36 @@ impl SupervisorNode {
                 tokio::time::sleep(Duration::from_millis(30)).await;
             }
         }
-        if acks >= needed {
-            if self.control_log().advance_commit_index(entry.index).is_ok() {
-                self.cached_cp_commit_index
-                    .fetch_max(entry.index, Ordering::AcqRel);
-            }
+        if acks >= needed && self.current_term() == term && self.is_control_leader() {
+            let state = match self.control_log().commit_entry(&entry) {
+                Ok(state) => state,
+                Err(err) => {
+                    return SupervisorControlPlaneReply {
+                        index: entry.index,
+                        term,
+                        error: format!("persist control-plane commit: {err}"),
+                        ..Default::default()
+                    };
+                }
+            };
+            self.cached_cp_commit_index
+                .fetch_max(state.commit_index, Ordering::AcqRel);
             if let Some(coord) = self.cluster_coordinator() {
-                coord.sync_from_control_log(self.control_log());
+                coord.apply_committed_entries(state.commit_index, &state.entries);
             }
+            // Backfills can now reserve unrelated ranges against the committed
+            // catalog while the new index is being announced to followers.
+            drop(placement);
+            let committed = started.elapsed();
             // Send one follow-up heartbeat so followers observe the committed index promptly.
             let _ = self.broadcast_heartbeat_once().await;
+            tracing::debug!(
+                target: "reddb::replication::supervisor",
+                index = entry.index,
+                commit_ms = committed.as_millis() as u64,
+                notify_ms = started.elapsed().saturating_sub(committed).as_millis() as u64,
+                "control plane publication finished"
+            );
             SupervisorControlPlaneReply {
                 committed: true,
                 index: entry.index,
@@ -1630,7 +1686,11 @@ impl SupervisorNode {
                 committed: false,
                 index: entry.index,
                 term,
-                error: format!("quorum unavailable (acks={acks} needed={needed})"),
+                error: if acks < needed {
+                    format!("quorum unavailable (acks={acks} needed={needed})")
+                } else {
+                    "leadership changed during control-plane proposal".into()
+                },
                 leader_id: self.config.node_id.clone(),
                 leader_addr: self.config.advertise_addr.clone(),
             }
@@ -1939,6 +1999,8 @@ impl SupervisorNode {
         let mut current_election_timeout = self.next_election_timeout();
         let mut retry_after = Instant::now();
         let mut predecessor: Option<(String, Instant, Instant)> = None;
+        let mut prepared_contact = None;
+        let mut preparation: Option<tokio::task::JoinHandle<()>> = None;
 
         while !self.shutdown.load(Ordering::Acquire) {
             let started = Instant::now();
@@ -1999,7 +2061,7 @@ impl SupervisorNode {
                     }
                 } else {
                     predecessor = None;
-                    let election = {
+                    let (election, prepare) = {
                         let tracker = self.tracker.lock();
                         let contact = tracker.last_leader_contact;
                         let remaining = current_election_timeout
@@ -2009,12 +2071,43 @@ impl SupervisorNode {
                             // Polling only on heartbeat ticks collapses nearby campaign slots.
                             tick = tick.min(remaining);
                         }
-                        remaining
-                            .is_zero()
-                            .then(|| (tracker.leader_id.clone(), contact))
+                        let prepare = !remaining.is_zero()
+                            && tracker.leader_id.is_some()
+                            && started.saturating_duration_since(contact) >= interval * 2
+                            && prepared_contact != Some(contact);
+                        (
+                            remaining
+                                .is_zero()
+                                .then(|| (tracker.leader_id.clone(), contact)),
+                            prepare.then_some(contact),
+                        )
                     };
+                    if let Some(contact) = prepare {
+                        if self.inventory_id().is_some()
+                            && preparation.as_ref().is_none_or(|job| job.is_finished())
+                        {
+                            prepared_contact = Some(contact);
+                            if let Some(coord) = self.cluster_coordinator() {
+                                let term = self.current_term();
+                                preparation = Some(tokio::task::spawn_blocking(move || {
+                                    coord.prepare_election_ranges(term);
+                                }));
+                            }
+                        }
+                    }
                     if let Some((previous, contact)) = election {
+                        let campaign = Instant::now();
                         let outcome = self.run_election_round().await;
+                        tracing::info!(
+                            target: "reddb::replication::supervisor",
+                            node_id = %self.config.node_id,
+                            previous_leader = ?previous,
+                            silence_ms = campaign.saturating_duration_since(contact).as_millis() as u64,
+                            timeout_ms = current_election_timeout.as_millis() as u64,
+                            round_ms = campaign.elapsed().as_millis() as u64,
+                            ?outcome,
+                            "cluster election round finished"
+                        );
                         match outcome {
                             ElectionOutcome::Elected { term, .. } => {
                                 tracing::info!(
@@ -2209,10 +2302,22 @@ impl SupervisorNode {
     /// Broadcast a `Heartbeat` RPC concurrently to all remote peers and return
     /// total acknowledgments including self (`1 + accepted_peers`).
     pub async fn broadcast_heartbeat_once(self: &Arc<Self>) -> usize {
+        self.broadcast_heartbeat(None).await
+    }
+
+    async fn broadcast_heartbeat(
+        self: &Arc<Self>,
+        proposal: Option<&DurableControlPlaneEntry>,
+    ) -> usize {
         let term = self.current_term();
         let watermark = self.advance_watermark(self.heartbeat_watermark());
         let head_lsn = self.heartbeat_applied_lsn();
         let cp_state = self.control_log().load_state().unwrap_or_default();
+        if proposal.is_some_and(|entry| {
+            entry.term != term || !self.is_control_leader() || !cp_state.entries.contains(entry)
+        }) {
+            return 0;
+        }
         let cp_entries: Vec<SupervisorControlPlaneEntry> = cp_state
             .entries
             .into_iter()
@@ -2312,7 +2417,7 @@ impl SupervisorNode {
                     continue;
                 }
                 reachable += 1;
-                if reply.accepted && self.is_voter(&peer.id) {
+                if self.is_voter(&peer.id) && acknowledges(&reply, proposal) {
                     acks += 1;
                     // Renew the primary/cluster lease the instant majority acks
                     // arrive — never wait for a dead peer's TCP connect timeout
@@ -2377,6 +2482,7 @@ impl SupervisorNode {
         let SupervisorProfileInner::Data { runtime, .. } = &self.profile else {
             return ElectionOutcome::NotElectable;
         };
+        let preparing = Instant::now();
         let req = ElectionRequest {
             candidate: Member::data_voting(&self.config.node_id),
             current_term: self.current_term(),
@@ -2390,7 +2496,16 @@ impl SupervisorNode {
         );
         let handle = tokio::runtime::Handle::current();
         let node = Arc::clone(self);
+        let queued = Instant::now();
         tokio::task::spawn_blocking(move || {
+            tracing::debug!(
+                target: "reddb::replication::supervisor",
+                node_id = %node.config.node_id,
+                term = req.new_term(),
+                prepare_us = queued.duration_since(preparing).as_micros() as u64,
+                queue_us = queued.elapsed().as_micros() as u64,
+                "election candidate ready"
+            );
             let mut tx = GrpcElectionTransport::new(node, handle, timeout);
             ElectionCoordinator::run(&req, &mut tx, timeout)
         })
@@ -2552,10 +2667,24 @@ impl SupervisorNode {
         req: ClusterForwardRequest,
         timeout: Duration,
     ) -> Result<ClusterForwardReply, ForwardQueryError> {
+        self.forward_query_with_budget(addr, req, timeout, || Some(timeout))
+            .await
+    }
+
+    pub(crate) async fn forward_query_with_budget(
+        &self,
+        addr: &str,
+        req: ClusterForwardRequest,
+        connect_timeout: Duration,
+        reply_budget: impl FnOnce() -> Option<Duration>,
+    ) -> Result<ClusterForwardReply, ForwardQueryError> {
         let channel = self
-            .peer_channel(addr, timeout)
+            .peer_channel(addr, connect_timeout)
             .await
             .map_err(ForwardQueryError::Connect)?;
+        let timeout = reply_budget().ok_or_else(|| {
+            ForwardQueryError::Connect("forward admission expired before dispatch".into())
+        })?;
         let mut client = RedDbSupervisorClient::new(channel);
         match tokio::time::timeout(timeout, client.forward_query(self.decorate_outbound(req))).await
         {
@@ -2837,9 +2966,12 @@ impl SupervisorNode {
             let channel = self.peer_channel(&peer.addr, timeout).await.ok()?;
             let mut client = RedDbSupervisorClient::new(channel);
             let mut request = self.decorate_outbound(Default::default());
-            if observe {
-                request.metadata_mut().insert("x-reddb-observe", "1".parse().ok()?);
-            }
+            let header = if observe {
+                "x-reddb-observe"
+            } else {
+                "x-reddb-inventory-only"
+            };
+            request.metadata_mut().insert(header, "1".parse().ok()?);
             let reply = client.supervisor_status(request).await.ok()?;
             let digest = reply.metadata().get("x-reddb-inventory")?;
             let status = reply.get_ref();
@@ -2934,8 +3066,34 @@ impl GrpcElectionTransport {
                 let n = Arc::clone(&node);
                 let r = proto_req.clone();
                 set.spawn(async move {
-                    let decision = match n.send_request_vote_rpc(&peer.addr, r, rpc_timeout).await {
-                        Ok(reply) if reply.granted
+                    let dry_run = r.dry_run;
+                    let sent = Instant::now();
+                    let response = n.send_request_vote_rpc(&peer.addr, r, rpc_timeout).await;
+                    let reason = match &response {
+                        Err(_) => "transport",
+                        Ok(reply) if reply.voter_term > req_term => "newer_term",
+                        Ok(reply) if n.inventory_id.is_some() && reply.voter_id != peer.id => {
+                            "voter_mismatch"
+                        }
+                        Ok(reply) if reply.granted => "granted",
+                        Ok(reply) => match reply.refusal_reason.as_str() {
+                            r @ ("leader_alive" | "already_voted" | "watermark_not_covered"
+                            | "stale_term" | "not_voter") => r,
+                            _ => "other_refusal",
+                        },
+                    };
+                    tracing::debug!(
+                        target: "reddb::replication::supervisor",
+                        node_id = %n.config.node_id,
+                        peer = %peer.id,
+                        term = req_term,
+                        dry_run,
+                        reason,
+                        elapsed_us = sent.elapsed().as_micros() as u64,
+                        "election vote response"
+                    );
+                    let decision = match response {
+                        Ok(reply) if reply.granted && reply.voter_term <= req_term
                             && (n.inventory_id.is_none() || reply.voter_id == peer.id) =>
                         {
                             VoteDecision::Granted
@@ -3241,6 +3399,18 @@ pub fn decode_signal_message(msg: &SupervisorSignalMessage) -> Option<SignalPlan
     }
 }
 
+// A heartbeat can establish liveness even when the peer could not persist
+// the catalog. Only credit a proposal covered by its durable log in this term.
+fn acknowledges(
+    reply: &SupervisorHeartbeatReply,
+    proposal: Option<&DurableControlPlaneEntry>,
+) -> bool {
+    reply.accepted
+        && proposal.is_none_or(|entry| {
+            reply.peer_term == entry.term && reply.peer_control_plane_last_index >= entry.index
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3319,6 +3489,115 @@ mod tests {
             assert_eq!(reply.peer_watermark, 42);
         }
         assert_eq!(acks, 1);
+    }
+
+    #[tokio::test]
+    async fn committed_placement_unlocks_before_followers_finish_notification() {
+        use crate::cluster::live_coordinator::{ClusterCatalogEvent, ClusterConfig, LiveClusterCoordinator};
+
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        let node = |id: &str, peers| {
+            let rt =
+                RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join(id))).unwrap();
+            let cfg = SupervisorConfig::from_failover_profile(
+                id,
+                addr.clone(),
+                peers,
+                FailoverProfile::AGGRESSIVE,
+            )
+            .with_mode(SupervisorMode::ShardedCluster);
+            SupervisorNode::new_data(rt, cfg)
+        };
+        let leader = node("a", vec![SupervisorPeer::data("b", addr.clone())]);
+        let follower = node("b", vec![SupervisorPeer::data("a", "http://127.0.0.1:1")]);
+        let coord = LiveClusterCoordinator::new(
+            ClusterConfig::new("test", "a", "127.0.0.1:1", "", "", vec![]),
+            Arc::clone(&leader),
+        );
+        let service = crate::grpc::GrpcSupervisorService::new(follower);
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(service.into_server())
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await
+        });
+        let payload =
+            serde_json::to_vec(&ClusterCatalogEvent::FailoverRanges { ranges: vec![] }).unwrap();
+        let proposal = leader.handle_propose_control_plane_entry(SupervisorControlPlaneProposal {
+            kind: DurableControlPlaneKind::OwnershipTransition.as_u8().into(),
+            payload: payload.clone(),
+        });
+        tokio::pin!(proposal);
+        // Pause polling the proposal as soon as its post-commit RPC yields.
+        while leader.control_plane_commit_index() == 0 {
+            tokio::select! {
+                biased;
+                reply = &mut proposal => panic!("expected notification in flight: {reply:?}"),
+                _ = tokio::task::yield_now() => {}
+            }
+        }
+        tokio::select! {
+            biased;
+            guard = coord.guard_placement_proposal(&payload) => assert!(guard.unwrap().is_some()),
+            _ = std::future::ready(()) => panic!("placement still blocked after commit"),
+        }
+        assert!(proposal.await.committed);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn managed_inventory_probe_does_not_wait_for_wal_publication() {
+        let dir = tempfile::tempdir().expect("test directory");
+        let runtime =
+            RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join("probe.rdb")))
+                .expect("open test database");
+        let store = runtime.db().store();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind probe");
+        let addr = format!("http://{}", listener.local_addr().expect("probe address"));
+        let peer = SupervisorPeer::data("a", addr.clone());
+        let cfg = SupervisorConfig::from_failover_profile(
+            "a",
+            addr.clone(),
+            vec![peer.clone()],
+            FailoverProfile::AGGRESSIVE,
+        )
+        .with_mode(SupervisorMode::ShardedCluster);
+        let node = SupervisorNode::new_data_with_inventory(runtime, cfg, Some("abc".into()));
+        let service = crate::grpc::GrpcSupervisorService::new(Arc::clone(&node));
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(service.into_server())
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await
+        });
+        let observed = node
+            .inventory_status(&peer, true)
+            .await
+            .expect("full status");
+        assert_eq!(observed.role, "standalone");
+
+        let (locked, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = tokio::sync::oneshot::channel::<()>();
+        let writer = tokio::task::spawn_blocking(move || {
+            let _publication = store.vault_publication_lock.lock();
+            locked.send(()).expect("signal publication");
+            let _ = wait.blocking_recv();
+        });
+        ready.await.expect("publication lock held");
+        let matched = node.matches_inventory(&peer).await;
+        drop(release);
+        writer.await.expect("release publication");
+        assert!(matched, "inventory probe stalled behind WAL replay");
+        assert!(
+            !node
+                .matches_inventory(&SupervisorPeer::data("b", addr))
+                .await
+        );
+        server.abort();
     }
 
     #[tokio::test]
@@ -3439,6 +3718,58 @@ mod tests {
         assert!(vote("c", 3, false).granted);
     }
 
+    #[test]
+    fn managed_voter_rejects_terms_behind_heartbeat_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || {
+            let runtime =
+                RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join("vote.rdb")))
+                    .unwrap();
+            let cfg = SupervisorConfig::from_failover_profile(
+                "a",
+                "http://a:5001",
+                ["a", "b", "c"]
+                    .map(|id| SupervisorPeer::data(id, format!("http://{id}:5001")))
+                    .into(),
+                FailoverProfile::AGGRESSIVE,
+            )
+            .with_mode(SupervisorMode::ShardedCluster);
+            SupervisorNode::new_data_with_inventory(runtime, cfg, Some("abc".into()))
+        };
+        let vote = |term, dry_run| SupervisorVoteRequest {
+            candidate_id: "b".into(),
+            term,
+            dry_run,
+            ..Default::default()
+        };
+        let node = open();
+        assert!(node.handle_request_vote(vote(2, false)).granted);
+        let heartbeat = node.handle_heartbeat(SupervisorHeartbeatRequest {
+            leader_id: "c".into(),
+            term: 7,
+            ..Default::default()
+        });
+        assert!(heartbeat.accepted);
+        drop(node);
+
+        let node = open();
+        assert_eq!(node.current_term(), 7);
+        for dry_run in [true, false] {
+            let reply = node.handle_request_vote(vote(6, dry_run));
+            assert!(!reply.granted, "dry_run={dry_run}");
+            assert_eq!(reply.refusal_reason, "stale_term");
+            assert_eq!(reply.voter_term, 7);
+        }
+        assert!(node.persist_self_vote_and_term(6).is_err());
+        let SupervisorProfileInner::Data { last_vote_store, .. } = &node.profile else {
+            unreachable!()
+        };
+        let last = last_vote_store.load().unwrap();
+        assert_eq!(last.term, 2);
+        assert_eq!(last.voted_for.as_deref(), Some("b"));
+        assert!(node.handle_request_vote(vote(8, true)).granted);
+    }
+
     #[tokio::test]
     async fn leader_failover_credits_only_observed_silence_after_fresh_peer_reports() {
         let dir = tempfile::tempdir().unwrap();
@@ -3494,6 +3825,7 @@ mod tests {
                 applied_epoch: 2,
                 applied_term: 7,
                 applied_lsn: 20,
+                pending_write: true,
             }],
             ..Default::default()
         };
@@ -3504,10 +3836,13 @@ mod tests {
         };
         let proof =
             |epoch| sup.peer_promotion_watermark("b", "kv", 3, epoch, Duration::from_secs(10));
+        let pending = || sup.peer_pending_write("b", "kv", 3, Duration::from_secs(10));
         let now = Instant::now();
         observe(now - Duration::from_secs(11), &reply);
         assert_eq!(proof(2), None);
+        assert!(!pending());
         observe(now - Duration::from_secs(1), &reply);
+        assert!(pending());
         assert_eq!(proof(2), Some((7, 20)));
         assert_eq!(proof(3), None);
         let old = reply.clone();
@@ -3515,6 +3850,7 @@ mod tests {
         observe(now, &reply);
         observe(now - Duration::from_millis(1), &old);
         assert_eq!(proof(2), None);
+        assert!(!pending());
         assert!(sup.peer_range_watermarks().is_empty());
     }
 
@@ -3624,6 +3960,45 @@ mod tests {
         });
         assert!(granted.granted);
         assert_eq!(granted.voted_for, "replica-b");
+    }
+
+    #[test]
+    fn heartbeat_without_persisted_proposal_cannot_supply_catalog_quorum() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = SupervisorConfig::from_failover_profile(
+            "witness-1",
+            "http://127.0.0.1:5003",
+            vec![],
+            FailoverProfile::AGGRESSIVE,
+        );
+        let witness = SupervisorNode::new_witness(dir.path(), cfg).unwrap();
+        let entry = DurableControlPlaneEntry {
+            term: 1,
+            index: 1,
+            kind: DurableControlPlaneKind::OwnershipTransition,
+            payload: vec![42],
+        };
+        let req = SupervisorHeartbeatRequest {
+            leader_id: "primary-1".into(),
+            term: entry.term,
+            control_plane_entries: vec![SupervisorControlPlaneEntry {
+                term: entry.term,
+                index: entry.index,
+                kind: entry.kind.as_u8().into(),
+                payload: entry.payload.clone(),
+            }],
+            ..Default::default()
+        };
+        let path = witness.control_log().path();
+        std::fs::create_dir(path).unwrap();
+        let failed = witness.handle_heartbeat(req.clone());
+        assert!(acknowledges(&failed, None));
+        assert!(!acknowledges(&failed, Some(&entry)));
+        std::fs::remove_dir(path).unwrap();
+        let mut reply = witness.handle_heartbeat(req);
+        assert!(acknowledges(&reply, Some(&entry)));
+        reply.peer_term += 1;
+        assert!(!acknowledges(&reply, Some(&entry)));
     }
 
     #[test]

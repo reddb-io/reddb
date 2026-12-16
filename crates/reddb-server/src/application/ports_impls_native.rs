@@ -20,11 +20,13 @@ impl RuntimeNativePort for RedDBRuntime {
         let (query, write, repair) = database.readiness_flags_from_health(report);
         let (query_serverless, write_serverless, repair_serverless) =
             database.readiness_flags_from_health_serverless(report);
+        // Replica storage accepts WAL replay even when public writes are forbidden.
+        let replica = self.is_replica();
         crate::application::native::RuntimeReadiness {
             query,
             query_serverless,
-            write,
-            write_serverless,
+            write: write && !replica,
+            write_serverless: write_serverless && !replica,
             repair,
             repair_serverless,
         }
