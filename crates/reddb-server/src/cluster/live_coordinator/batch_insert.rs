@@ -160,17 +160,41 @@ pub(super) fn retry_key<'a>(
     Ok(Some(&query.columns[idx]))
 }
 
+// None means no set of currently assigned hot mirrors can supply the ACKs.
+// Probe only indispensable peers on a degraded range, never optional mirrors.
+fn required_probes(range: &RangeOwnership, policy: CommitPolicy) -> Option<&[NodeIdentity]> {
+    let mirrors = range.hot_mirror_replicas();
+    let needed = RangeWriteState::required_acks(range, policy, mirrors.len());
+    if needed > mirrors.len() {
+        return None;
+    }
+    if mirrors.len() + 1 < range.placement().replication_factor() && needed == mirrors.len() {
+        return Some(mirrors);
+    }
+    Some(&[])
+}
+
 impl LiveClusterCoordinator {
-    fn batch_route_changed(&self, coll: &CollectionId, groups: &BatchGroups) -> bool {
-        // A missed hint is harmless. Owners still fence every write by epoch.
-        let Some(catalog) = self.catalog.try_read() else {
-            return false;
-        };
-        groups.keys().any(|(owner, id, epoch)| {
-            catalog
-                .range(coll, *id)
-                .is_none_or(|range| range.owner() != owner || range.epoch() != *epoch)
-        })
+    fn batch_probes(
+        &self,
+        catalog: &ShardOwnershipCatalog,
+        coll: &CollectionId,
+        groups: &BatchGroups,
+        policy: CommitPolicy,
+    ) -> Option<BTreeSet<NodeIdentity>> {
+        let mut peers = BTreeSet::new();
+        for (owner, id, epoch) in groups.keys() {
+            let range = catalog.range(coll, *id)?;
+            if range.owner() != owner || range.epoch() != *epoch {
+                return None;
+            }
+            if owner == &self.local_identity {
+                peers.extend(required_probes(range, policy)?.iter().cloned());
+            } else {
+                peers.insert(owner.clone());
+            }
+        }
+        Some(peers)
     }
 
     pub(super) fn group_insert(
@@ -211,15 +235,10 @@ impl LiveClusterCoordinator {
         let Some(range) = catalog.range(coll, id) else {
             return Vec::new();
         };
-        let mirrors = range.hot_mirror_replicas();
-        if range.owner() != &self.local_identity
-            || range.epoch() != epoch
-            || mirrors.len() + 1 >= range.placement().replication_factor()
-            || RangeWriteState::required_acks(range, policy, mirrors.len()) != mirrors.len()
-        {
+        if range.owner() != &self.local_identity || range.epoch() != epoch {
             return Vec::new();
         }
-        mirrors.to_vec()
+        required_probes(range, policy).unwrap_or_default().to_vec()
     }
 
     pub(super) fn peers_reachable(
@@ -294,12 +313,18 @@ impl LiveClusterCoordinator {
                     };
                     return Err(RedDBError::Query(reason.into()));
                 }
-                // Keep a known outage from splitting a first attempt. A retry
-                // only probes the owners of the remaining fragments.
-                let owners: BTreeSet<_> =
-                    groups.keys().map(|(owner, _, _)| owner.clone()).collect();
-                let stale = || self.batch_route_changed(coll, &groups);
-                if !self.probe_inventory(owners, end, stale)? {
+                // A reachable local owner can still need a failed peer for quorum.
+                // Check before dispatching any fragment. Repair can change the
+                // required peers without changing the owner's epoch.
+                let effective = policy.unwrap_or(self.config.default_commit_policy);
+                let plan = |catalog: &ShardOwnershipCatalog| {
+                    self.batch_probes(catalog, coll, &groups, effective)
+                };
+                let peers = plan(&self.catalog.read());
+                let stale = || self.catalog.try_read().is_some_and(|c| plan(&c) != peers);
+                if peers.is_none()
+                    || !self.probe_inventory(peers.iter().flatten().cloned(), end, stale)?
+                {
                     if !stale() {
                         std::thread::sleep(Duration::from_millis(40));
                     }
@@ -482,6 +507,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn batch_checks_the_last_required_mirror_before_dispatch_and_notices_repair() {
+        let (peer, lower, upper) =
+            super::super::tests::two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
+        let other = node_identity_for_id("node-2");
+        let last = node_identity_for_id("node-3");
+        let healthy = lower.transfer_to(peer.local_identity.clone(), [other.clone(), last.clone()]);
+        let degraded = upper.transfer_to(peer.local_identity.clone(), [last.clone()]);
+        let apply = |range: &RangeOwnership| {
+            peer.apply_catalog_event(ClusterCatalogEvent::UpdateRange {
+                range: WireRangeOwnership::from_range(range),
+            });
+        };
+        apply(&healthy);
+        apply(&degraded);
+        let key = |r: &RangeOwnership| (r.owner().clone(), r.range_id(), r.epoch());
+        let groups = BatchGroups::from([(key(&healthy), vec![0]), (key(&degraded), vec![1])]);
+        let plan =
+            |policy| peer.batch_probes(&peer.catalog.read(), lower.collection(), &groups, policy);
+        let required = plan(CommitPolicy::Quorum);
+        assert_eq!(required, Some(BTreeSet::from([last.clone()])));
+        assert_eq!(plan(CommitPolicy::Local), Some(BTreeSet::new()));
+        assert_eq!(plan(CommitPolicy::AckN(2)), None);
+        assert_eq!(plan(CommitPolicy::RemoteWal), required);
+
+        let restored = degraded.update_replicas([last, other]);
+        apply(&restored);
+        assert_eq!(restored.epoch(), degraded.epoch());
+        assert_eq!(plan(CommitPolicy::Quorum), Some(BTreeSet::new()));
+        let probe = await_inventory(std::future::pending(), || {
+            plan(CommitPolicy::Quorum) != required
+        });
+        assert!(!tokio::time::timeout(Duration::from_secs(1), probe)
+            .await
+            .expect("stop probing the old mirror when repair restores a quorum alternative"));
+
+        apply(&restored.update_replicas([]));
+        assert_eq!(plan(CommitPolicy::Quorum), None);
+        assert_eq!(plan(CommitPolicy::Local), Some(BTreeSet::new()));
+    }
+
+    #[tokio::test]
     async fn obsolete_owner_probe_cannot_admit_a_batch_or_consume_the_write_budget() {
         let (peer, lower, _) =
             super::super::tests::two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
@@ -490,7 +556,9 @@ mod tests {
             (lower.owner().clone(), lower.range_id(), lower.epoch()),
             vec![0],
         )]);
-        let stale = || peer.batch_route_changed(&coll, &groups);
+        let plan = || peer.batch_probes(&peer.catalog.read(), &coll, &groups, CommitPolicy::Quorum);
+        let initial = plan();
+        let stale = || plan() != initial;
         assert!(await_inventory(std::future::ready(true), stale).await);
         assert!(!await_inventory(std::future::ready(false), stale).await);
         // The old endpoint is still live, but it is no longer the owner.
