@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.61.2
+
+### Patch Changes
+
+- [#3449](https://github.com/reddb-io/reddb/pull/3449) [`edac0fa`](https://github.com/reddb-io/reddb/commit/edac0fa91239ae7c8d738cde113af6907988f77b) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Protect a newly installed replica from delayed cleanup while its membership is still being published. Before dispatching a batch, the coordinator now checks the mirrors required for quorum on ranges it owns. Write readiness also excludes read-only replicas.
+
+  Restarted mirrors can resume from a durable position when the owner can match the complete last record and supply an uninterrupted WAL history in the same term and ownership epoch. Other cases fall back to content verification or a full snapshot. The cursor accepts older positions without a hash. `ClusterRangeWalRequest` and `ClusterRangeWalReply` gain optional fields.
+
+  Route native writes and projected reads consistently across replicas, including KV keys and graph nodes. Keep time series tags and filtered counts consistent across concurrent writes, replication and restart. These fixes do not reconstruct missing historical data. Older servers may need to verify a mirror again after a downgrade. `RangeWatermark.pending_write` is additive.
+
+  Pause native time series writes during a rolling cluster upgrade until all nodes send inline tags. A new replica rejects an old sender's node-local series IDs to avoid assigning a different host's tags. For files with potentially incomplete tag indexes, filtered reads check the series dictionary. This may cost more on collections with many distinct series.
+
+  After a cluster election, let blocked writes use up to four repair slots and release the placement lock once the committed catalog is applied locally. Identity probes no longer wait for WAL publication. Quorum, lease and range validation requirements are unchanged.
+
+- [#3433](https://github.com/reddb-io/reddb/pull/3433) [`5aaed62`](https://github.com/reddb-io/reddb/commit/5aaed62010081a0a4fc70e5866d6e04584c190df) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Use upstream Tonic for gRPC with the existing compression formats. Rust integrations that imported types from `reddb-io-tonic` should use `reddb_grpc_proto::tonic` to match the generated client and server. Share hexadecimal, Base64 and decimal formatting across RedDB and count Unicode characters in CLI suggestions.
+
+  The Rust JSON API preserves wide integers and stops clamping large numbers to integer limits. Typed integer decoding rejects fractional and out-of-range values. Escape control characters in JSON strings and keys before sending them. The parser now rejects raw U+0000 through U+001F.
+
+  JSON inputs with repeated keys are rejected after escape decoding. The outer time-series tag map and inline RQL literals retain their existing last-write-wins behavior. Inline RQL literals normalize raw line breaks to escapes before storage. The fallible JSON writers reject non-finite numbers and malformed decimal tokens. The infallible compact and pretty formatters return JSON null for an invalid document. Scientific integers retain their exact digits. Numeric vector coordinates that overflow to infinity or underflow to zero are rejected. Typed `$bytes` query parameters require canonical padded Base64.
+
 ## 1.61.1
 
 ### Patch Changes
