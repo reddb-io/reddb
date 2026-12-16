@@ -753,27 +753,10 @@ jobs:
   documentation:
     name: Build and test the release site and playground
     needs: [plan, browser]
-    runs-on: ubuntu-latest
     permissions: {contents: read}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: ./.github/actions/build-docs
-        with:
-          version: ${{ needs.plan.outputs.package_version }}
-        env:
-          REDDB_DOCS_CLOUD: ${{ vars.REDDB_DOCS_CLOUD_PUBLIC_JSON != '' && '1' || '0' }}
-          DOCSEARCH_APP_ID: ${{ vars.DOCSEARCH_APP_ID }}
-          DOCSEARCH_SEARCH_KEY: ${{ vars.DOCSEARCH_SEARCH_KEY }}
-          DOCSEARCH_INDEX: ${{ vars.DOCSEARCH_INDEX }}
-      - name: Archive the tested site
-        env:
-          VERSION: ${{ needs.plan.outputs.package_version }}
-        run: tar -czf "$RUNNER_TEMP/reddb-docs-$VERSION.tar.gz" -C dist/docs .
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: docs-site
-          path: ${{ runner.temp }}/reddb-docs-${{ needs.plan.outputs.package_version }}.tar.gz
-          if-no-files-found: error
+    uses: reddb-io/reddb/.github/workflows/release-site.yml@main
+    with:
+      version: ${{ needs.plan.outputs.package_version }}
 
   wasm-cluster:
     name: Verify two offline WASM clients against three native members
