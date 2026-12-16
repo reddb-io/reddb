@@ -991,6 +991,64 @@ impl RedDBRuntime {
 }
 
 #[cfg(test)]
+mod vector_tests {
+    use crate::{RedDBOptions, RedDBRuntime};
+
+    #[test]
+    fn vector_analysis_bypasses_a_confirmed_cache_hit() {
+        let directory = tempfile::tempdir().expect("temporary database directory");
+        let mut rt = RedDBRuntime::with_options(
+            RedDBOptions::persistent(directory.path().join("db.rdb"))
+                .with_bounded_disk_residency(false),
+        )
+        .expect("runtime");
+        rt.stop_background_tasks_for_test();
+        rt.execute_query("CREATE VECTOR template DIM 2 METRIC cosine")
+            .expect("vector collection");
+        let db = rt.db();
+        let mut contract = db.collection_contract("template").expect("vector contract");
+        contract.name = "embeddings".to_string();
+        db.store()
+            .create_collection("embeddings")
+            .expect("legacy collection");
+        db.save_collection_contract(contract)
+            .expect("legacy vector contract");
+        rt.execute_query("INSERT INTO embeddings VECTOR (dense) VALUES ([0.8,0.6])")
+            .expect("fractional vector");
+
+        let sql = "VECTOR SEARCH embeddings SIMILAR TO [1.0,0.0] LIMIT 1";
+        let search = || {
+            rt.execute_query(sql)
+                .expect("search")
+                .result
+                .stats
+                .vector
+                .expect("metrics")
+        };
+        // A read must still finish when promotion prevents cache admission.
+        // Initialize the format first, since that step also needs the lock.
+        rt.ensure_result_cache_format().expect("cache format");
+        let promotion = rt.inner.result_blob_promotion.lock();
+        assert!(!search().cache_hit);
+        drop(promotion);
+
+        // The blocked admission left no entry. Require a cold search followed
+        // by a hit, then prove ANALYZE bypasses that same warm entry.
+        assert!(!search().cache_hit);
+        assert!(search().cache_hit);
+        let analyzed = rt
+            .execute_query(&format!("EXPLAIN ANALYZE {sql}"))
+            .expect("fresh analysis");
+        let metrics = analyzed.result.stats.vector.expect("fresh metrics");
+        assert!(!metrics.cache_hit);
+        assert_eq!(metrics.access_path, "vector_exact_scan");
+        assert_eq!(metrics.candidates_examined, 1);
+        assert_eq!(metrics.exact_distance_evaluations, 1);
+        assert_eq!(metrics.rows_returned, 1);
+    }
+}
+
+#[cfg(test)]
 mod crash_tests {
     use crate::{RedDBOptions, RedDBRuntime};
     use std::sync::Arc;

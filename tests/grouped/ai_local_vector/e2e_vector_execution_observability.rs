@@ -51,21 +51,28 @@ fn vector_analysis_executes_instead_of_reusing_cached_measurements() {
             .expect("metrics")
             .cache_hit
     );
-    let second = rt.execute_query(sql).expect("cached search");
-    assert!(
-        second
-            .result
-            .stats
-            .vector
-            .as_ref()
-            .expect("metrics")
-            .cache_hit
-    );
+    // A background publication can prevent cache admission. Check the live
+    // runtime's counters here. The server test controls the promotion lock
+    // and requires a hit on the second uncontended search.
+    let (hits, misses, _) = rt.result_cache_metrics();
+    let second = rt.execute_query(sql).expect("second search");
+    let hit = second
+        .result
+        .stats
+        .vector
+        .as_ref()
+        .expect("metrics")
+        .cache_hit;
+    let (new_hits, new_misses, _) = rt.result_cache_metrics();
+    assert_eq!(new_hits - hits, u64::from(hit));
+    assert_eq!(new_misses - misses, u64::from(!hit));
+    assert_eq!(second.result.records, first.result.records);
     let analyzed = rt
         .execute_query(&format!("EXPLAIN ANALYZE {sql}"))
         .expect("fresh analysis");
     let metrics = analyzed.result.stats.vector.expect("fresh metrics");
     assert!(!metrics.cache_hit);
+    assert_eq!(rt.result_cache_metrics().0, new_hits);
     assert_eq!(metrics.access_path, "vector_exact_scan");
     assert_eq!(metrics.candidates_examined, 1);
     assert_eq!(metrics.exact_distance_evaluations, 1);
