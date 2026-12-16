@@ -10,6 +10,7 @@ use crate::replication::cdc::{
     RangeAdmitError, RangeAuthority,
 };
 use crate::replication::fence::{FenceVerdict, SharedTermStore, TermFence};
+use crate::storage::unified::store::RangeCursor;
 use crate::storage::unified::DeferredStoreWalActions;
 use crate::storage::{EntityId, EntityKind, RedDB, UnifiedStore};
 use reddb_engine::storage::store_wal::StoreWalAction;
@@ -775,14 +776,46 @@ impl LogicalChangeApplier {
         mode: ApplyMode,
         range_fence: Option<&RangeAuthority>,
     ) -> Result<usize, LogicalApplyError> {
-        if records.is_empty() {
+        self.apply_batch(db, records, mode, range_fence, false)
+    }
+
+    /// Apply a hot-mirror batch of one cluster range and commit the position
+    /// it reaches in the same WAL group, so a restart finds both or neither.
+    pub(crate) fn apply_range_batch(
+        &self,
+        db: &RedDB,
+        records: &[ChangeRecord],
+        range: &RangeAuthority,
+    ) -> Result<usize, LogicalApplyError> {
+        self.apply_batch(db, records, ApplyMode::Replica, Some(range), true)
+    }
+
+    fn apply_batch(
+        &self,
+        db: &RedDB,
+        records: &[ChangeRecord],
+        mode: ApplyMode,
+        range_fence: Option<&RangeAuthority>,
+        position: bool,
+    ) -> Result<usize, LogicalApplyError> {
+        let Some(tail) = records.last() else {
             return Ok(0);
-        }
-        if records.len() == 1
-            || records.iter().any(|rec| {
-                rec.operation == ChangeOperation::Transaction || rec.operation.is_catalog_create()
-            })
-        {
+        };
+        let position = range_fence.filter(|_| position).map(|range| range.range_id);
+        let enveloped = records.iter().any(|rec| {
+            rec.operation == ChangeOperation::Transaction || rec.operation.is_catalog_create()
+        });
+        if enveloped || (records.len() == 1 && position.is_none()) {
+            if let Some(range_id) = position {
+                // Each record below commits alone. Forget the position first,
+                // so a crash between two of them cannot leave it stale.
+                db.store()
+                    .stage_range_cursor(&tail.collection, range_id, None)
+                    .map_err(|error| LogicalApplyError::Apply {
+                        lsn: tail.lsn,
+                        source: RedDBError::Internal(error.to_string()),
+                    })?;
+            }
             let mut applied = 0usize;
             for rec in records {
                 if matches!(
@@ -939,6 +972,19 @@ impl LogicalChangeApplier {
                         lsn: rec.lsn,
                         source,
                     })?;
+                }
+                if let Some(range_id) = position {
+                    let cursor = last_rec.ownership_epoch.map(|epoch| RangeCursor {
+                        epoch,
+                        term: last_rec.term,
+                        lsn: last_rec.lsn,
+                    });
+                    store
+                        .stage_range_cursor(&last_rec.collection, range_id, cursor)
+                        .map_err(|error| LogicalApplyError::Apply {
+                            lsn: last_rec.lsn,
+                            source: RedDBError::Internal(error.to_string()),
+                        })?;
                 }
                 Ok(())
             })();
@@ -2718,6 +2764,59 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, LogicalApplyError::Gap { last: 6, next: 8 }));
         assert_eq!(applier.last_applied_lsn(), 5);
+    }
+
+    #[test]
+    fn range_batch_position_survives_a_reopen_and_never_passes_its_rows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("range.rdb");
+        let fence = RangeAuthority {
+            range_id: 4,
+            min_term: 2,
+            min_ownership_epoch: 3,
+        };
+        let stamped = |lsn: u64| {
+            let mut rec = record(lsn, b"row");
+            rec.term = 2;
+            rec.range_id = Some(4);
+            rec.ownership_epoch = Some(3);
+            rec
+        };
+        let position = |db: &RedDB| db.store().range_cursor("users", 4).expect("position");
+        let rows = |db: &RedDB| {
+            (1..=5)
+                .take_while(|lsn| db.store().get("users", EntityId::new(*lsn)).is_some())
+                .count() as u64
+        };
+        {
+            let db = RedDB::open(&path).expect("open db");
+            let applier = LogicalChangeApplier::new(0);
+            assert_eq!(position(&db), None);
+            applier
+                .apply_range_batch(&db, &[stamped(1), stamped(2)], &fence)
+                .expect("batch applies");
+            // A lone record joins a group too. It must not commit on its own.
+            applier
+                .apply_range_batch(&db, &[stamped(3)], &fence)
+                .expect("single record applies");
+            let reached = RangeCursor {
+                epoch: 3,
+                term: 2,
+                lsn: 3,
+            };
+            assert_eq!(position(&db), Some(reached));
+            db.store()
+                .test_fail_deferred_wal_append
+                .store(true, Ordering::Release);
+            applier
+                .apply_range_batch(&db, &[stamped(4), stamped(5)], &fence)
+                .expect_err("injected WAL failure");
+        }
+        let db = RedDB::open(&path).expect("reopen db");
+        let reached = position(&db).expect("durable position");
+        assert_eq!((reached.epoch, reached.term), (3, 2));
+        assert_eq!(reached.lsn, rows(&db));
+        assert!(reached.lsn >= 3, "acknowledged batches must survive");
     }
 
     #[test]

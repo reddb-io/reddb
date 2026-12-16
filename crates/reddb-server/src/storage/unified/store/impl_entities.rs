@@ -444,6 +444,39 @@ impl UnifiedStore {
         self.try_get_key_value("red.storage.forks", key)
     }
 
+    /// Record how far this node has applied one cluster range, or `None` when
+    /// that is about to become unknown. Inside a WAL capture the position
+    /// joins the group of the batch that reached it.
+    pub(crate) fn stage_range_cursor(
+        &self,
+        collection: &str,
+        range_id: u64,
+        cursor: Option<RangeCursor>,
+    ) -> Result<(), StoreError> {
+        self.try_set_key_value_tree(
+            super::range_cursor::RANGE_CURSOR_COLLECTION,
+            &RangeCursor::key(collection, range_id),
+            &crate::serde_json::Value::String(cursor.map(RangeCursor::encode).unwrap_or_default()),
+            None,
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn range_cursor(
+        &self,
+        collection: &str,
+        range_id: u64,
+    ) -> Result<Option<RangeCursor>, StoreError> {
+        let value = self.try_get_key_value(
+            super::range_cursor::RANGE_CURSOR_COLLECTION,
+            &RangeCursor::key(collection, range_id),
+        )?;
+        Ok(match value {
+            Some(reddb_types::Value::Text(text)) => RangeCursor::decode(&text),
+            _ => None,
+        })
+    }
+
     /// Publish replica config keys and an optional relay manifest in one durable write.
     pub(crate) fn publish_replica_control(
         &self,
