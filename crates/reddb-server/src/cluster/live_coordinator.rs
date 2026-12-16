@@ -2283,11 +2283,19 @@ impl LiveClusterCoordinator {
         }
         let mut owner_load = BTreeMap::<NodeIdentity, usize>::new();
         let mut owned_ranges = Vec::new();
+        let mut urgent = Vec::new();
+        let members = self.peers.read().values().filter(|p| !p.is_witness).count();
         for range in scratch.entries() {
             if range.owner() == &dead_identity {
                 owned_ranges.push(range.clone());
             } else {
                 *owner_load.entry(range.owner().clone()).or_default() += 1;
+                if urgent.len() < 2
+                    && self.supervisor.inventory_id().is_some()
+                    && self.urgent_local_vacancy(range, &live_peers, members)
+                {
+                    urgent.push(range.clone());
+                }
             }
         }
 
@@ -2402,6 +2410,9 @@ impl LiveClusterCoordinator {
         let Ok(payload) = serde_json::to_vec(&event) else {
             return 0;
         };
+        for range in urgent {
+            self.start_urgent_fill(range).await;
+        }
         let reply = self
             .supervisor
             .propose_to_leader(DurableControlPlaneKind::OwnershipTransition, payload)
@@ -3438,7 +3449,7 @@ impl LiveClusterCoordinator {
                         return;
                     }
                 }
-                if !valid() {
+                if !valid() || self.active_backfills.lock().contains(&key) {
                     return;
                 }
                 let owner = node_id_from_identity(range.owner());

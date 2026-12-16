@@ -180,6 +180,61 @@ fn next_mirror_move(
 }
 
 impl LiveClusterCoordinator {
+    pub(super) fn urgent_local_vacancy(
+        &self,
+        range: &RangeOwnership,
+        live: &std::collections::HashSet<String>,
+        members: usize,
+    ) -> bool {
+        // Only the returning node can fill this hole. A live mirror, another
+        // eligible target or a changing owner requires the regular planner.
+        members == range.placement().replication_factor()
+            && range.hot_mirror_replicas().len() + 2 == members
+            && range.compressed_archive_replicas().is_empty()
+            && range.role_of(&self.local_identity) == RangeRole::NoCopy
+            && live.contains(&node_id_from_identity(range.owner()))
+            && !range
+                .hot_mirror_replicas()
+                .iter()
+                .any(|id| live.contains(&node_id_from_identity(id)))
+            && self.blocks_batch(range)
+    }
+
+    pub(super) async fn start_urgent_fill(self: &Arc<Self>, range: RangeOwnership) {
+        let coord = Arc::clone(self);
+        let term = self.supervisor.current_term();
+        let mut transfer = Box::pin(async move {
+            if !coord.supervisor.is_control_leader()
+                || coord.supervisor.is_stopped()
+                || coord.supervisor.current_term() != term
+                || !coord.supervisor.has_valid_cluster_lease()
+            {
+                return;
+            }
+            let target = &coord.config.node_id;
+            let result = coord
+                .backfill_range_from_source(&range, target, Some(range.version().value()))
+                .await;
+            let range_id = range.range_id().value();
+            match result {
+                Ok(_) => {
+                    coord.healed_ranges_total.fetch_add(1, Ordering::Relaxed);
+                    tracing::info!(target: "reddb::cluster", range_id,
+                        "urgent mirror restored alongside failover");
+                }
+                Err(error) => tracing::debug!(target: "reddb::cluster", range_id, %error,
+                    "urgent mirror deferred to reconciliation"),
+            }
+        });
+        // Reserve the target under the existing placement guard before the
+        // promotion tries to take it. Never wait for the RPC on this path.
+        tokio::select! {
+            biased;
+            _ = &mut transfer => {}
+            _ = std::future::ready(()) => { tokio::spawn(transfer); }
+        }
+    }
+
     pub(super) async fn rebalance_hot_mirrors(
         self: &Arc<Self>,
         filter: Option<&str>,
@@ -411,6 +466,23 @@ mod tests {
             mirrors.iter().copied().map(node_identity_for_id),
             PlacementMetadata::with_replication_factor(rf),
         )
+    }
+
+    #[test]
+    fn only_an_independent_blocked_vacancy_can_overlap_failover() {
+        let (peer, lower, _) =
+            super::super::tests::two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
+        let vacant = lower.update_replicas([node_identity_for_id("node-3")]);
+        let mut live = std::collections::HashSet::from(["node-2".to_owned()]);
+        assert!(!peer.urgent_local_vacancy(&vacant, &live, 3));
+        peer.blocked_batches.lock().insert(("kv".into(), 0), 1);
+        assert!(peer.urgent_local_vacancy(&vacant, &live, 3));
+        assert!(!peer.urgent_local_vacancy(&lower, &live, 3));
+        assert!(!peer.urgent_local_vacancy(&vacant, &live, 4));
+        live.insert("node-3".to_owned());
+        assert!(!peer.urgent_local_vacancy(&vacant, &live, 3));
+        live.clear();
+        assert!(!peer.urgent_local_vacancy(&vacant, &live, 3));
     }
 
     #[test]
