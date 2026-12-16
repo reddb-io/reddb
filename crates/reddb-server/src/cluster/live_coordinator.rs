@@ -3150,6 +3150,27 @@ impl LiveClusterCoordinator {
         Ok((reply.records_sent, reply.snapshot_lsn))
     }
 
+    // A missing heartbeat can be transient. A local, fenced restart that is
+    // waiting for a WAL probe cannot advance on its own. Skip only the lag
+    // observation delay, leaving the owner's and receiver's checks in place.
+    fn restart_probe_ready(&self, range: &RangeOwnership, replica: &str) -> bool {
+        let collection = range.collection().as_str();
+        let id = range.range_id().value();
+        if replica != self.config.node_id || !self.range_install_incomplete(collection, id) {
+            return false;
+        }
+        let key = (collection.to_owned(), id);
+        let Some(mirror) = self.range_mirrors.lock().get(&key).cloned() else {
+            return false;
+        };
+        let Some(state) = mirror.state.try_lock() else {
+            return false;
+        };
+        state.resume_epoch == Some(range.epoch().value())
+            && state.pending.is_empty()
+            && matches!(state.snapshot, SnapshotInstall::Idle)
+    }
+
     /// Automatic cluster self-healing & rejoin catch-up run periodically by the
     /// Supervisor leader without blocking heartbeats:
     /// 1. **Under-replicated range repair:** if a range has fewer live hot-mirrors
@@ -3362,7 +3383,11 @@ impl LiveClusterCoordinator {
                     self.lag_first_seen.lock().remove(&lag_key);
                     continue;
                 }
-                let grace = active_mirror_stall_grace(rep_lsn, self.config.failover_unreachable_ms);
+                let grace = if reported.is_none() && self.restart_probe_ready(&range, &rep_id) {
+                    Duration::ZERO
+                } else {
+                    active_mirror_stall_grace(rep_lsn, self.config.failover_unreachable_ms)
+                };
                 let not_before = {
                     let mut lag = self.lag_first_seen.lock();
                     let (since, last) = lag.entry(lag_key.clone()).or_insert((now, rep_lsn));
@@ -3375,8 +3400,7 @@ impl LiveClusterCoordinator {
                     };
                     deadline
                 };
-                // A missing watermark can be queued immediately, but never
-                // reset a peer before its normal grace period has elapsed.
+                // Queuing a missing watermark still respects its not_before deadline.
                 if !full && (reported.is_none() || now >= not_before) {
                     repairs.push((
                         lag_key,
@@ -13860,6 +13884,30 @@ mod tests {
         let err = copy.await.unwrap_err();
         assert!(err.to_string().contains("placement changed"), "{err}");
         assert!(peer.active_backfills.lock().is_empty());
+    }
+
+    #[test]
+    fn only_an_idle_fenced_local_restart_can_skip_lag_observation() {
+        let (peer, range, _) = two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
+        let mirror = peer.range_mirror_state("kv", 0);
+        let ready = || peer.restart_probe_ready(&range, "node-1");
+        mirror.state.lock().resume_epoch = Some(range.epoch().value());
+        assert!(!ready());
+        peer.snapshot_installs.begin(None, "kv", 0, 8192).unwrap();
+        assert!(ready());
+        assert!(!peer.restart_probe_ready(&range, "node-3"));
+        assert!(peer.promotion_watermark(&range, "node-1").is_none());
+        {
+            let mut state = mirror.state.lock();
+            assert!(!ready());
+            state.snapshot = SnapshotInstall::NeedsReset;
+        }
+        assert!(!ready());
+        mirror.state.lock().snapshot = SnapshotInstall::Idle;
+        mirror.state.lock().resume_epoch = Some(range.epoch().value() + 1);
+        assert!(!ready());
+        mirror.state.lock().resume_epoch = None;
+        assert!(!ready());
     }
 
     #[test]
