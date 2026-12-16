@@ -819,7 +819,8 @@ pub enum ClusterCatalogEvent {
 }
 
 // A displaced owner may be the sole candidate to fill its former range.
-type Evictions = BTreeMap<(String, u16, u16), Option<WireRangeOwnership>>;
+type Evictions = BTreeMap<(String, u64), (WireRangeOwnership, bool)>;
+type RangeMirrors = Mutex<HashMap<(String, u64), Arc<RangeMirror>>>;
 
 enum SnapshotInstall {
     Idle,
@@ -1039,7 +1040,7 @@ pub struct LiveClusterCoordinator {
     /// Monotonic per-range LSN generator for ranges owned by this node.
     range_lsn_counters: Mutex<HashMap<(String, u64), u64>>,
     /// Per-range hot-mirror applier + reorder buffer for inbound `ReplicateRangeBatch`.
-    range_mirrors: Mutex<HashMap<(String, u64), Arc<RangeMirror>>>,
+    range_mirrors: Arc<RangeMirrors>,
     snapshot_installs: snapshot_installs::SnapshotInstalls,
     recovery_wal: Mutex<wal_recovery::RecoveryWal>,
     /// Ordered, coalescing hot-mirror shippers keyed by `(collection, range_id, peer_addr)`
@@ -1130,7 +1131,7 @@ impl LiveClusterCoordinator {
             range_write_locks: Mutex::new(HashMap::new()),
             mirror_rebalance: tokio::sync::Mutex::new(()),
             range_lsn_counters: Mutex::new(HashMap::new()),
-            range_mirrors: Mutex::new(HashMap::new()),
+            range_mirrors: Default::default(),
             snapshot_installs: Default::default(),
             recovery_wal: Default::default(),
             mirror_shippers: Mutex::new(HashMap::new()),
@@ -1551,7 +1552,6 @@ impl LiveClusterCoordinator {
         failover: bool,
         evictions: &mut Evictions,
     ) {
-        let mut left_ranges = Vec::new();
         let mut resume_epochs = Vec::new();
         {
             let mut catalog = self.catalog.write();
@@ -1576,23 +1576,22 @@ impl LiveClusterCoordinator {
                     if catalog.apply_update(entry).is_err() {
                         continue;
                     }
-                    let slots = (coll_name, range.slot_start, range.slot_end);
+                    let key = (coll_name, rid);
                     if current != RangeRole::NoCopy {
-                        evictions.remove(&slots);
+                        evictions.remove(&key);
                         if let Some(old_epoch) = resume_from {
-                            resume_epochs.push(((slots.0, rid), old_epoch, range.ownership_epoch));
+                            resume_epochs.push((key, old_epoch, range.ownership_epoch));
                         }
                     } else if previous != RangeRole::NoCopy {
-                        left_ranges.push((slots.0.clone(), rid));
+                        // A new mirror created after this transition belongs to
+                        // the next installation, even before catalog admission.
+                        self.range_watermarks.write().remove(&key);
+                        self.range_mirrors.lock().remove(&key);
                         let displaced = failover && previous == RangeRole::Owner;
-                        evictions.insert(slots, displaced.then_some(range));
+                        evictions.insert(key, (range, displaced));
                     }
                 }
             }
-        }
-        for key in left_ranges {
-            self.range_watermarks.write().remove(&key);
-            self.range_mirrors.lock().remove(&key);
         }
         // Carry only an already armed WAL probe across promotion. Never wait
         // for mirror I/O on a heartbeat or clear the incomplete-install fence.
@@ -1610,35 +1609,11 @@ impl LiveClusterCoordinator {
     }
 
     fn schedule_evictions(&self, evictions: Evictions) {
-        for ((coll_name, slot_start, slot_end), displaced) in evictions {
-            if displaced.is_some_and(|wire| self.retain_displaced_base(&wire)) {
+        for (wire, displaced) in evictions.into_values() {
+            if displaced && self.retain_displaced_base(&wire) {
                 continue;
             }
-            // Offload disk-backed eviction off the heartbeat path so
-            // `handle_heartbeat` always responds in < 2ms even on large ranges.
-            if let (Some(handle), Ok(runtime)) = (self.tokio_handle.get(), self.runtime_ref()) {
-                let runtime = runtime.clone();
-                let catalog = Arc::clone(&self.catalog);
-                let local_id = self.local_identity.clone();
-                let shard_col = self.shard_column_for(&coll_name);
-                let time_bucket = self.time_bucket_ns_for(&coll_name);
-                let counter = Arc::clone(&self.evicted_range_rows_total);
-                handle.spawn_blocking(move || {
-                    evict_range_if_unowned_impl(
-                        &runtime,
-                        &catalog,
-                        &local_id,
-                        &coll_name,
-                        &shard_col,
-                        time_bucket,
-                        slot_start,
-                        slot_end,
-                        &counter,
-                    );
-                });
-            } else {
-                self.evict_range_if_unowned(&coll_name, slot_start, slot_end);
-            }
+            self.evict_range_if_unowned(wire, self.tokio_handle.get());
         }
     }
 
@@ -2538,25 +2513,49 @@ impl LiveClusterCoordinator {
         Ok(self.build_topology_reply(""))
     }
 
-    /// Evict local entities in `(collection, slot_start..slot_end)` only if
-    /// their current catalog route on this node is `RangeRole::NoCopy`.
-    fn evict_range_if_unowned(&self, collection: &str, slot_start: u16, slot_end: u16) -> usize {
+    fn evict_range_if_unowned(
+        &self,
+        wire: WireRangeOwnership,
+        background: Option<&tokio::runtime::Handle>,
+    ) -> usize {
         let Ok(runtime) = self.runtime_ref() else {
             return 0;
         };
-        let shard_col = self.shard_column_for(collection);
-        let time_bucket = self.time_bucket_ns_for(collection);
-        evict_range_if_unowned_impl(
-            runtime,
-            &self.catalog,
-            &self.local_identity,
-            collection,
-            &shard_col,
-            time_bucket,
-            slot_start,
-            slot_end,
-            &self.evicted_range_rows_total,
-        )
+        let runtime = runtime.clone();
+        let catalog = Arc::clone(&self.catalog);
+        let local_id = self.local_identity.clone();
+        let shard_col = self.shard_column_for(&wire.collection);
+        let time_bucket = self.time_bucket_ns_for(&wire.collection);
+        let counter = Arc::clone(&self.evicted_range_rows_total);
+        let range_lock = self.range_write_lock(&wire.collection, wire.range_id);
+        let mirrors = Arc::clone(&self.range_mirrors);
+        let evict = move || {
+            // Same lock order as snapshot and WAL installation. Never wait
+            // for an active install while applying a control-log prefix.
+            let Some(_write) = range_lock.try_lock() else {
+                tracing::debug!(target: "reddb::cluster", collection = %wire.collection,
+                    range_id = wire.range_id, "skipped eviction of busy range");
+                return 0;
+            };
+            if mirrors
+                .lock()
+                .contains_key(&(wire.collection.clone(), wire.range_id))
+            {
+                tracing::info!(target: "reddb::cluster", collection = %wire.collection,
+                    range_id = wire.range_id, epoch = wire.ownership_epoch,
+                    "skipped stale eviction after mirror installation started");
+                return 0;
+            }
+            evict_range_if_unowned_impl(
+                &runtime, &catalog, &local_id, &wire, &shard_col, time_bucket, &counter,
+            )
+        };
+        if let Some(handle) = background {
+            handle.spawn_blocking(evict);
+            0
+        } else {
+            evict()
+        }
     }
 
     /// Evict all local entities in `[slot_start, slot_end)` of `collection`
@@ -2603,20 +2602,17 @@ impl LiveClusterCoordinator {
     /// where this node's role is `RangeRole::NoCopy`.
     pub fn evict_unowned_ranges(&self) -> usize {
         self.sync_from_supervisor_log();
-        let targets: Vec<(String, u16, u16)> = {
+        let targets: Vec<_> = {
             let catalog = self.catalog.read();
             catalog
                 .entries()
                 .filter(|r| r.role_of(&self.local_identity) == RangeRole::NoCopy)
-                .map(|r| {
-                    let wire = WireRangeOwnership::from_range(r);
-                    (wire.collection, wire.slot_start, wire.slot_end)
-                })
+                .map(WireRangeOwnership::from_range)
                 .collect()
         };
         let mut total = 0usize;
-        for (coll, s, e) in targets {
-            total += self.evict_range_if_unowned(&coll, s, e);
+        for wire in targets {
+            total += self.evict_range_if_unowned(wire, None);
         }
         total
     }
@@ -2639,9 +2635,14 @@ impl LiveClusterCoordinator {
                 })
         };
         match bounds {
-            Some((slot_start, slot_end)) => self
-                .evict_range_slot_rows(collection, slot_start, slot_end)
-                .unwrap_or(0),
+            Some((slot_start, slot_end)) => {
+                let removed = self
+                    .evict_range_slot_rows(collection, slot_start, slot_end)
+                    .unwrap_or(0);
+                tracing::info!(target: "reddb::cluster", %collection, range_id,
+                    rows = removed, "quarantined local range rows");
+                removed
+            }
             None => 0,
         }
     }
@@ -6106,10 +6107,13 @@ impl LiveClusterCoordinator {
                     // on the new epoch+1 owner never leaves ghost duplicate rows.
                     if !inserted_entity_ids.is_empty() {
                         let _guard = LocalExecGuard::enter();
-                        let _ = runtime
+                        let removed = runtime
                             .db()
                             .store()
                             .delete_batch(&coll_name, &inserted_entity_ids);
+                        tracing::warn!(target: "reddb::cluster", collection = %coll_name,
+                            range_id = range_id.value(), epoch = epoch.value(), lsn = highest_range_lsn,
+                            result = ?removed.as_ref().map(Vec::len), "rolled back fenced range inserts");
                     }
                     self.sync_from_supervisor_log();
                     return Err(RedDBError::ReadOnly(format!(
@@ -8406,13 +8410,17 @@ impl LiveClusterCoordinator {
                 state.last_epoch = req.ownership_epoch;
                 state.last_term = req.term;
                 if let Some((slot_start, slot_end)) = range_slots {
-                    if let Err(err) =
-                        self.evict_range_slot_rows(&req.collection, slot_start, slot_end)
-                    {
-                        return ClusterRangeBatchReply {
-                            error: err.to_string(),
-                            ..Default::default()
-                        };
+                    match self.evict_range_slot_rows(&req.collection, slot_start, slot_end) {
+                        Ok(removed) => tracing::info!(target: "reddb::cluster",
+                            collection = %req.collection, range_id = req.range_id, term = req.term,
+                            epoch = req.ownership_epoch, owner = %req.owner_id, watermark,
+                            rows = removed, incoming = decoded.len(), "reset range rows for snapshot"),
+                        Err(err) => {
+                            return ClusterRangeBatchReply {
+                                error: err.to_string(),
+                                ..Default::default()
+                            };
+                        }
                     }
                 }
             }
@@ -10042,18 +10050,16 @@ fn build_count_star_result(sql: &str, count: u64) -> RuntimeQueryResult {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn evict_range_if_unowned_impl(
     runtime: &RedDBRuntime,
     catalog: &RwLock<ShardOwnershipCatalog>,
     local_identity: &NodeIdentity,
-    collection: &str,
+    wire: &WireRangeOwnership,
     shard_col: &str,
     time_bucket: Option<u64>,
-    slot_start: u16,
-    slot_end: u16,
     counter: &AtomicU64,
 ) -> usize {
+    let collection = wire.collection.as_str();
     let Ok(coll_id) = CollectionId::new(collection) else {
         return 0;
     };
@@ -10066,6 +10072,32 @@ fn evict_range_if_unowned_impl(
     // Keep the placement stable through deletion. A worker queued before a
     // rejoin must not delete the new holder's rows after its scan.
     let cat = catalog.read();
+    let Some(range) = cat.range(&coll_id, RangeId::new(wire.range_id)) else {
+        return 0;
+    };
+    if range.role_of(local_identity) != RangeRole::NoCopy
+        || WireRangeOwnership::from_range(range) != *wire
+    {
+        return 0;
+    }
+    // A crash can erase the in-memory mirror between a successful snapshot
+    // and publication of its membership. Keep that durable image outside
+    // placement until the vacancy is filled. A cursor never grants authority.
+    if range.hot_mirror_replicas().len() + 1 < range.placement().replication_factor() {
+        match store.range_cursor(collection, wire.range_id) {
+            Ok(Some(cursor)) if cursor.epoch >= wire.ownership_epoch => {
+                tracing::info!(target: "reddb::cluster", %collection, range_id = wire.range_id,
+                    ?cursor, "skipped eviction of a staged mirror before admission");
+                return 0;
+            }
+            Err(error) => {
+                tracing::warn!(target: "reddb::cluster", %collection, range_id = wire.range_id,
+                    %error, "cannot verify mirror position before eviction");
+                return 0;
+            }
+            _ => {}
+        }
+    }
     let to_delete: Vec<EntityId> = {
         let mut ids = Vec::new();
         let scan = coll.try_scan_for_each(None, usize::MAX, |entity| {
@@ -10073,7 +10105,7 @@ fn evict_range_if_unowned_impl(
                 extract_entity_shard_key_for_collection(entity, shard_col, time_bucket)
             {
                 let slot = hash_shard_key_to_slot(&ent_key).value();
-                if slot >= slot_start && slot < slot_end {
+                if (wire.slot_start..wire.slot_end).contains(&slot) {
                     let is_no_copy = cat
                         .route_shard_key(&coll_id, &ent_key)
                         .is_some_and(|r| r.role_of(local_identity) == RangeRole::NoCopy);
@@ -10099,9 +10131,16 @@ fn evict_range_if_unowned_impl(
         Ok(deleted) => {
             let n = deleted.len();
             counter.fetch_add(n as u64, Ordering::Relaxed);
+            tracing::info!(target: "reddb::cluster", %collection, range_id = wire.range_id,
+                epoch = wire.ownership_epoch, version = wire.catalog_version,
+                owner = %wire.owner_id, rows = n, "evicted unowned range rows");
             n
         }
-        Err(_) => 0,
+        Err(error) => {
+            tracing::warn!(target: "reddb::cluster", %collection, range_id = wire.range_id,
+                %error, "failed to evict unowned range rows");
+            0
+        }
     }
 }
 
@@ -11960,6 +11999,86 @@ mod tests {
         assert!(image(&lower).is_empty());
         assert_eq!(image(&upper), before_upper);
         assert_eq!(peer.evicted_range_rows_total(), before_lower.len() as u64);
+    }
+
+    #[test]
+    fn delayed_eviction_preserves_staged_snapshot_before_admission_and_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("staged.rdb");
+        for restart in [false, true] {
+            let rt = RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).unwrap();
+            if !restart {
+                rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
+                    .unwrap();
+            }
+            let (peer, lower, _) = two_mirrored_ranges(rt.clone());
+            assert!(peer.runtime.set(rt.clone()).is_ok());
+            // Two successive owner losses leave the range on node-2 alone.
+            let prior = lower.transfer_to(peer.local_identity.clone(), [lower.owner().clone()]);
+            peer.apply_catalog_event(ClusterCatalogEvent::FailoverRanges {
+                ranges: vec![WireRangeOwnership::from_range(&prior)],
+            });
+            let vacant = prior.transfer_to(lower.owner().clone(), []);
+            let wire = WireRangeOwnership::from_range(&vacant);
+            let mut delayed = Evictions::new();
+            peer.apply_catalog_change(
+                ClusterCatalogEvent::FailoverRanges {
+                    ranges: vec![wire.clone()],
+                },
+                &mut delayed,
+            );
+            assert_eq!(delayed.len(), 1);
+            let epoch = wire.ownership_epoch;
+            if !restart {
+                let mut rows = Vec::new();
+                for id in 1..=1024 {
+                    let key = value_to_shard_key_bytes(&Value::Integer(id));
+                    if hash_shard_key_to_slot(&key).value() < wire.slot_end {
+                        let mut row = mirror_row(id as u64, epoch);
+                        row.lsn = rows.len() as u64 + 1;
+                        rows.push(row);
+                        if rows.len() == 19 {
+                            break;
+                        }
+                    }
+                }
+                assert_eq!(rows.len(), 19);
+                let ack = peer.handle_replicate_range_batch(ClusterRangeBatchRequest {
+                    owner_id: wire.owner_id.clone(),
+                    is_range_snapshot: true,
+                    reset_range_before_apply: true,
+                    snapshot_final: true,
+                    snapshot_watermark_lsn: 21,
+                    ..mirror_batch(&rows, epoch)
+                });
+                assert!(ack.accepted, "{}", ack.error);
+            }
+            // The copying RPC succeeded, but placement still says NoCopy.
+            let count = || {
+                peer.snapshot_rows(&rt.db().store(), &wire, epoch)
+                    .unwrap()
+                    .len()
+            };
+            assert_eq!(count(), 19);
+            peer.schedule_evictions(delayed);
+            assert_eq!(count(), 19);
+            assert_eq!(peer.evicted_range_rows_total(), 0);
+            assert!(peer.promotion_watermark(&vacant, "node-1").is_none());
+            if restart {
+                let joined = vacant.update_replicas([peer.local_identity.clone()]);
+                let replaced = joined.update_replicas([
+                    node_identity_for_id("node-3"),
+                    node_identity_for_id("node-4"),
+                ]);
+                for range in [joined, replaced] {
+                    peer.apply_catalog_event(ClusterCatalogEvent::UpdateRange {
+                        range: WireRangeOwnership::from_range(&range),
+                    });
+                }
+                assert_eq!(count(), 0, "a subsequent replacement can reclaim the rows");
+                assert_eq!(peer.evicted_range_rows_total(), 19);
+            }
+        }
     }
 
     #[test]
