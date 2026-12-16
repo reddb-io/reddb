@@ -152,13 +152,36 @@ test("red_client container release contract uses the thin client Dockerfile and 
   const adr = read(".red/adr/0004-red-client-container-image.md");
 
   assert.match(dockerfile, /--bin red_client -p reddb-io-client\s+--no-default-features/);
-  assert.match(dockerfile, /FROM gcr\.io\/distroless\/static-debian12:nonroot AS runtime/);
+  assert.match(dockerfile, /FROM gcr\.io\/distroless\/static-debian13:nonroot@sha256:[a-f0-9]{64} AS runtime/);
   assert.match(dockerfile, /ENTRYPOINT \["\/red_client"\]/);
   assert.match(releaseWorkflow, /publish-client-image:/);
+  assert.match(releaseWorkflow, /readelf --program-headers --dynamic/);
   assert.match(releaseWorkflow, /file: docker\/Dockerfile\.client\.release/);
   assert.match(releaseWorkflow, /ghcr\.io\/\$\{\{ github\.repository \}\}-client/);
   assert.match(adr, /ghcr\.io\/reddb-io\/reddb-client:<version>/);
   assert.match(adr, /Target size: < 10 MB/);
+});
+
+test("release images keep executable ownership separate from writable state", () => {
+  for (const name of ["Dockerfile", "Dockerfile.client", "docker/Dockerfile.release",
+    "docker/Dockerfile.client.release", "docker/Dockerfile.musl"]) {
+    const file = read(name);
+    for (const line of file.match(/^FROM .+$/gm)) {
+      assert.match(line, /@sha256:[a-f0-9]{64}( |$)/, name);
+    }
+    assert.match(file, /^COPY .*--chown=0:0 --chmod=0555 .*\/red(_client)?$/m, name);
+    assert.match(file, /^USER nonroot:nonroot$/m, name);
+    if (!name.includes("client")) {
+      assert.match(file, /--chown=nonroot:nonroot .* \/data/);
+      assert.match(file, /--chown=nonroot:nonroot .* \/etc\/reddb/);
+    }
+  }
+  assert.match(read("docker/Dockerfile.release"), /distroless\/cc-debian13:/);
+  const musl = read("docker/Dockerfile.musl");
+  assert.match(musl, /distroless\/static-debian13:/);
+  assert.match(musl, /docker-bin\/\$\{TARGETARCH\}\/red-static /);
+  assert.doesNotMatch(musl, /cargo build/);
+  assert.match(read("docker/Dockerfile.client.release"), /distroless\/static-debian13:/);
 });
 
 test("Docker release images publish from GitHub Actions under reddb-io GHCR only", () => {
@@ -181,6 +204,16 @@ test("Docker release images publish from GitHub Actions under reddb-io GHCR only
   const publishClient = releaseWorkflow.match(/publish-client-image:[\s\S]*?(?=\n  publish-python-wheels:)/)?.[0] ?? "";
   assert.match(publishDocker, new RegExp(`${actionRef("actions/download-artifact", "v8")}[\\s\\S]*name: linux-x86_64`));
   assert.match(publishDocker, new RegExp(`${actionRef("actions/download-artifact", "v8")}[\\s\\S]*name: linux-aarch64`));
+  for (const cpu of ["x86_64", "aarch64"]) {
+    assert.ok(publishClient.includes('name: linux-' + cpu + '-static\n'));
+    assert.ok(publishClient.includes('/red_client-linux-' + cpu + '-static docker-bin/'));
+    assert.ok(publishDocker.includes('/red-linux-' + cpu + ' docker-bin/'));
+  }
+  assert.doesNotMatch(releaseWorkflow, /run: make artifact-size/);
+  assert.ok(releaseWorkflow.includes("scripts/artifact-size.sh binary release/red-linux-x86_64-static"));
+  for (const job of ["publish-docker", "publish-client-image"]) {
+    assert.ok(releaseWorkflow.includes("@" + "${{ needs." + job + ".outputs.digest }}"));
+  }
   assert.match(publishDocker, /file: docker\/Dockerfile\.release/);
 
   for (const [jobName, job, imagePattern] of [
@@ -209,7 +242,11 @@ test("main Docker image builds from files present in the repository", () => {
   const compose = read("testdata/compose/replica.yml");
 
   assert.match(dockerfile, /COPY crates\/ crates\//);
-  assert.match(dockerfile, /cargo fetch --locked/);
+  for (const file of [dockerfile, read("Dockerfile.client")]) {
+    assert.match(file, /--mount=type=cache,target=\/usr\/local\/cargo\/registry/);
+    assert.match(file, /--mount=type=cache,target=\/app\/target/);
+    assert.doesNotMatch(file, /COPY --from=builder .*\/app\/target\//);
+  }
   assert.match(dockerfile, /cargo build --release --locked --bin red/);
   assert.doesNotMatch(dockerfile, /echo 'fn main\(\) \{\}'/);
   assert.doesNotMatch(dockerfile, /COPY proto\//);

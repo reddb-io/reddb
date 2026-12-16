@@ -32,6 +32,10 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: '22'
+      - name: Check Docker packaging and manifest handling offline
+        run: |
+          node --test --test-name-pattern 'Docker|container release|release images keep' scripts/release_tooling_contract.test.mjs
+          python -m unittest discover -s scripts -p test_check_images.py
       - name: Verify npm platform executable packaging
         run: node --test scripts/npm-platform-packages.test.mjs
       - name: Check PostgreSQL field fixtures against the RedWire JS encoder

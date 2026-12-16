@@ -80,7 +80,7 @@ updates:
 
   # Docker base images.
   - package-ecosystem: docker
-    directory: /
+    directories: ["/", "/docker"]
     schedule: { interval: weekly }
     rebase-strategy: disabled
     open-pull-requests-limit: 2

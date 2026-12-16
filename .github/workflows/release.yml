@@ -414,16 +414,19 @@ jobs:
         # resulting binary has no glibc dependency, so it runs on any Linux.
         if: matrix.target == 'aarch64-unknown-linux-musl' || matrix.target == 'x86_64-unknown-linux-musl'
         env:
-          MUSL_IMAGE: ${{ matrix.target == 'aarch64-unknown-linux-musl' && 'aarch64-musl' || 'x86_64-musl' }}
+          MUSL_IMAGE: >-
+            ${{ matrix.target == 'aarch64-unknown-linux-musl'
+                && 'messense/rust-musl-cross:aarch64-musl@sha256:02e790506c5f15a533bc05b3af8719b16a8a2314480f6f0fdc0166432035d9b4'
+                || 'messense/rust-musl-cross:x86_64-musl@sha256:3f1010eb48311dfde5d51f011163451940af34bd317355c4a8652ce6b4b61051' }}
         run: |
-          docker run --rm -e CARGO_BUILD_JOBS -e CARGO_INCREMENTAL -v "${PWD}:/volume" -w /volume "messense/rust-musl-cross:${MUSL_IMAGE}" \
+          docker run --rm -e CARGO_BUILD_JOBS -e CARGO_INCREMENTAL \
+            -v "$RUNNER_TEMP/protoc:/protoc:ro" -e PROTOC=/protoc/bin/protoc -e PROTOC_INCLUDE=/protoc/include \
+            -v "${PWD}:/volume" -w /volume "$MUSL_IMAGE" \
             bash -lc '
               set -euo pipefail
               rm -f rust-toolchain.toml
-              curl -sSL https://github.com/protocolbuffers/protobuf/releases/download/v28.3/protoc-28.3-linux-x86_64.zip -o /tmp/protoc.zip
-              unzip -o /tmp/protoc.zip -d /usr/local >/dev/null
-              cargo build --release --target ${{ matrix.target }} --bin red
-              cargo build --release --target ${{ matrix.target }} --bin red_client -p reddb-io-client --no-default-features
+              cargo build --locked --release --target ${{ matrix.target }} --bin red
+              cargo build --locked --release --target ${{ matrix.target }} --bin red_client -p reddb-io-client --no-default-features
             '
           sudo chown -R "$(id -u):$(id -g)" target/${{ matrix.target }}
 
@@ -553,6 +556,20 @@ jobs:
           shasum -a 256 "${PACKAGE}.tar.gz" > "${PACKAGE}.tar.gz.sha256" 2>/dev/null || \
             certutil -hashfile "${PACKAGE}.tar.gz" SHA256 > "${PACKAGE}.tar.gz.sha256"
 
+      - name: Verify static client linkage for distroless
+        if: endsWith(matrix.target, '-linux-musl')
+        shell: bash
+        run: |
+          asset="red_client-${{ matrix.asset_name }}"
+          headers=$(readelf --program-headers --dynamic "$asset")
+          if grep -Eq 'INTERP|NEEDED' <<< "$headers"; then
+            echo "$asset requires a dynamic loader or shared libraries" >&2
+            exit 1
+          fi
+          if [[ "${{ matrix.target }}" == x86_64-* ]]; then
+            "./$asset" --help
+          fi
+
       - name: Verify portability (musl x86_64 — static, runs anywhere)
         # x86_64-musl runs on this x86_64 runner, so assert the portability
         # guarantee directly: no glibc dependency (fully static) + smoke runs.
@@ -598,34 +615,25 @@ jobs:
         run: sccache --show-stats || true
 
   artifact-sizes:
-    # PLAN.md B2 — measure static binary and image size (non-blocking warning report).
+    # Images are measured separately by digest after signing.
     name: Artifact Size Report
     needs:
       - plan
       - platforms
+      - build
     runs-on: ubuntu-24.04
     permissions: {contents: read}
     if: |-
       ${{ !inputs.preview_platforms && (needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable') && needs.platforms.outputs.linux_x64 == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Sync release version
-        run: |
-          VERSION="${{ needs.plan.outputs.package_version }}"
-          node -e "const fs=require('fs');const p=require('./package.json');p.version='${VERSION}';fs.writeFileSync('package.json', JSON.stringify(p, null, 2) + '\n')"
-          node scripts/sync-version.js
-          bash scripts/check-versions.sh
-      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
-      - uses: ./.github/actions/install-protoc
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          version: '28.3'
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: release-artifact-size-rust-1.91.0
-          cache-on-failure: "true"
-      - name: Measure binary and image size
+          name: linux-x86_64-static
+          path: release
+      - name: Measure the release matrix binary
         continue-on-error: true
-        run: make artifact-size
+        run: bash scripts/artifact-size.sh binary release/red-linux-x86_64-static
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
@@ -956,7 +964,7 @@ jobs:
           - \`checksums.txt\` / \`SHA256SUMS\`: aggregate SHA-256 manifest for release binaries and SBOMs.
           - \`red-${TAG}.spdx.json\` / \`red-${TAG}.cyclonedx.json\`: source SBOMs for the release.
           - [Nano ESP32 installer](https://docs.reddb.io/guide/nano-esp32/). Experimental recovery firmware ships separately when available as \`reddb-nano-esp32-${TAG#v}.tar.gz\` with its own \`.sha256\` file. The image replaces flash contents.
-          - \`artifact-sizes.md\`: non-blocking size report from the release workflow, not an installer input.
+          - \`artifact-sizes.md\`: static binary size report. Published image sizes are in the workflow summary.
           MARKDOWN
           echo "---- composed body ----"
           cat release-body.md
@@ -1435,6 +1443,8 @@ jobs:
       - plan
       - platforms
       - publish-github
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -1544,6 +1554,8 @@ jobs:
       - plan
       - platforms
       - publish-github
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -1554,13 +1566,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: linux-x86_64
-          path: release/linux-x86_64
+          name: linux-x86_64-static
+          path: release/linux-x86_64-static
         if: env.ENABLE_LINUX_X64 == 'true'
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: linux-aarch64
-          path: release/linux-aarch64
+          name: linux-aarch64-static
+          path: release/linux-aarch64-static
         if: env.ENABLE_LINUX_ARM64 == 'true'
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
@@ -1577,11 +1589,11 @@ jobs:
           set -euo pipefail
           mkdir -p docker-bin/amd64 docker-bin/arm64
           if [[ "$ENABLE_LINUX_X64" == true ]]; then
-            cp release/linux-x86_64/red_client-linux-x86_64 docker-bin/amd64/red_client
+            cp release/linux-x86_64-static/red_client-linux-x86_64-static docker-bin/amd64/red_client
             chmod 755 docker-bin/amd64/red_client
           fi
           if [[ "$ENABLE_LINUX_ARM64" == true ]]; then
-            cp release/linux-aarch64/red_client-linux-aarch64 docker-bin/arm64/red_client
+            cp release/linux-aarch64-static/red_client-linux-aarch64-static docker-bin/arm64/red_client
             chmod 755 docker-bin/arm64/red_client
           fi
 
@@ -1617,7 +1629,7 @@ jobs:
             type=raw,value=next,enable=${{ needs.plan.outputs.release_channel == 'next' }}
           labels: |
             org.opencontainers.image.title=RedDB thin client
-            org.opencontainers.image.description=Minimal `red_client` binary on distroless/cc
+            org.opencontainers.image.description=Static red_client on distroless/static
             org.opencontainers.image.version=${{ needs.plan.outputs.package_version }}
 
       - name: Build and push
@@ -1640,6 +1652,18 @@ jobs:
         run: |
           set -euo pipefail
           cosign sign --yes "${IMAGE}@${DIGEST}"
+
+  check-server-image:
+    needs: publish-docker
+    uses: ./.github/workflows/check-images.yml
+    with:
+      image: ghcr.io/${{ github.repository }}@${{ needs.publish-docker.outputs.digest }}
+
+  check-client-image:
+    needs: publish-client-image
+    uses: ./.github/workflows/check-images.yml
+    with:
+      image: ghcr.io/${{ github.repository }}-client@${{ needs.publish-client-image.outputs.digest }}
 
   # ===========================================================================
   # publish-python — Build and upload reddb wheels to PyPI.
