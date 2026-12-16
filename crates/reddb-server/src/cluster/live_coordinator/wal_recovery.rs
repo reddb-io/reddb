@@ -21,6 +21,13 @@ struct Batch {
     records: u64,
     inserts: u64,
     fragments: Arc<Vec<u8>>,
+    from_replica: bool,
+}
+
+#[derive(Default)]
+struct Suffix {
+    fragments: Vec<Arc<Vec<u8>>>,
+    predecessor_lsn: u64,
 }
 
 impl Batch {
@@ -36,7 +43,7 @@ pub(super) struct RecoveryWal {
 }
 
 impl RecoveryWal {
-    fn retain(&mut self, records: &[ChangeRecord], fragments: Arc<Vec<u8>>) {
+    fn retain(&mut self, records: &[ChangeRecord], fragments: Arc<Vec<u8>>, from_replica: bool) {
         let Some(last) = records.last() else { return };
         let Some(range) = last.range_id else { return };
         if fragments.len() > MAX_SUFFIX || records.len() as u64 > MAX_RECORDS {
@@ -52,6 +59,7 @@ impl RecoveryWal {
                 .filter(|r| r.operation == ChangeOperation::Insert)
                 .count() as u64,
             fragments,
+            from_replica,
         };
         self.bytes += batch.bytes();
         self.batches.push_back(batch);
@@ -64,8 +72,8 @@ impl RecoveryWal {
 
     // Only clone references under the lock. Concurrent writes beyond the
     // captured watermark are handled by the normal live replication queue.
-    fn suffix(&self, req: &mut ClusterRangeWalRequest, missing: u64) -> Option<Vec<Arc<Vec<u8>>>> {
-        let mut fragments = Vec::new();
+    fn suffix(&self, req: &mut ClusterRangeWalRequest, missing: u64) -> Option<Suffix> {
+        let mut suffix = Suffix::default();
         let mut bytes = 0;
         let mut needed = missing;
         req.base_lsn = req.target_lsn;
@@ -86,9 +94,16 @@ impl RecoveryWal {
                 return None;
             }
             needed = needed.checked_sub(b.inserts)?;
-            fragments.push(Arc::clone(&b.fragments));
+            // The predecessor may only contribute a prefix we applied
+            // durably as a mirror. Never splice in an older local owner.
+            if b.from_replica {
+                suffix.predecessor_lsn = suffix.predecessor_lsn.max(b.last);
+            } else if suffix.predecessor_lsn != 0 {
+                return None;
+            }
+            suffix.fragments.push(Arc::clone(&b.fragments));
         }
-        (needed == 0).then_some(fragments)
+        (needed == 0).then_some(suffix)
     }
 }
 
@@ -105,6 +120,12 @@ fn plain_entity(entity: &crate::storage::UnifiedEntity, collection: &str) -> boo
 fn plain_row(row: &ChangeRecord, version: u32) -> Option<crate::storage::UnifiedEntity> {
     let entity = UnifiedStore::deserialize_entity(row.entity_bytes.as_deref()?, version).ok()?;
     (entity.id.raw() == row.entity_id && plain_entity(&entity, &row.collection)).then_some(entity)
+}
+
+fn meaningful_metadata(value: &Option<ChangeRecordJsonValue>) -> Option<&ChangeRecordJsonValue> {
+    value.as_ref().filter(
+        |value| !matches!(value, ChangeRecordJsonValue::Object(fields) if fields.is_empty()),
+    )
 }
 
 fn digests(
@@ -147,9 +168,7 @@ fn digest_entities<M: std::borrow::Borrow<Option<ChangeRecordJsonValue>>>(
         bytes.clear();
         // The paged record codec omits an empty metadata map. Hash the same
         // image on a resident owner and a reopened mirror without changing CDC.
-        let metadata = metadata.borrow().as_ref().filter(
-            |value| !matches!(value, ChangeRecordJsonValue::Object(fields) if fields.is_empty()),
-        );
+        let metadata = meaningful_metadata(metadata.borrow());
         serde_json::to_writer(&mut bytes, &metadata).ok()?;
         hash.update(&bytes);
         if sorted.insert(entity.id.raw(), hash.finalize()).is_some() {
@@ -174,21 +193,22 @@ fn digest_entities<M: std::borrow::Borrow<Option<ChangeRecordJsonValue>>>(
 }
 
 fn decode_suffix(req: &ClusterRangeWalRequest) -> Option<(Vec<ChangeRecord>, BTreeSet<u64>)> {
-    let (rows, ids) = checked_suffix(req)?;
+    let (rows, ids) = checked_suffix(req, 0)?;
     rows.iter()
         .all(|r| r.term == req.term)
         .then_some((rows, ids))
 }
 
 // Only the current owner can reissue its *local* retained inserts after a
-// control election. Require the same placement epoch and an exact match to
-// the captured image. Incoming RPCs always use strict decode_suffix above.
+// control election. A promoted mirror may also supply its applied prefix
+// from the immediately preceding epoch. Incoming RPCs remain strict.
 fn owner_suffix(
     req: &mut ClusterRangeWalRequest,
     snapshot: &[ChangeRecord],
+    predecessor_lsn: u64,
 ) -> Option<BTreeSet<u64>> {
-    let (mut rows, ids) = checked_suffix(req)?;
-    if rows.iter().all(|r| r.term == req.term) {
+    let (mut rows, ids) = checked_suffix(req, predecessor_lsn)?;
+    if predecessor_lsn == 0 && rows.iter().all(|r| r.term == req.term) {
         return Some(ids);
     }
     // checked_suffix only admits updates after an insert in this suffix.
@@ -204,9 +224,28 @@ fn owner_suffix(
             || row.term > req.term
             || image.term != req.term
             || image.entity_kind != row.entity_kind
-            || image.entity_bytes != row.entity_bytes
-            || image.metadata != row.metadata
+            || image.ownership_epoch != Some(req.ownership_epoch)
         {
+            return None;
+        }
+        if row.lsn <= predecessor_lsn {
+            // The promoted copy assigned local MVCC and sequence numbers.
+            // Compare every other field, then ship the current owner's image.
+            let version = reddb_file::STORE_VERSION_CURRENT;
+            let mut old = plain_row(row, version)?;
+            let current = plain_row(image, version)?;
+            old.set_xmin(current.xmin);
+            old.sequence_id = current.sequence_id;
+            if UnifiedStore::serialize_entity(&old, version)
+                != UnifiedStore::serialize_entity(&current, version)
+                || meaningful_metadata(&image.metadata) != meaningful_metadata(&row.metadata)
+            {
+                return None;
+            }
+            row.ownership_epoch = image.ownership_epoch;
+            row.entity_bytes.clone_from(&image.entity_bytes);
+            row.metadata.clone_from(&image.metadata);
+        } else if image.entity_bytes != row.entity_bytes || image.metadata != row.metadata {
             return None;
         }
         row.term = req.term;
@@ -215,7 +254,10 @@ fn owner_suffix(
     decode_suffix(req).map(|(_, ids)| ids)
 }
 
-fn checked_suffix(req: &ClusterRangeWalRequest) -> Option<(Vec<ChangeRecord>, BTreeSet<u64>)> {
+fn checked_suffix(
+    req: &ClusterRangeWalRequest,
+    predecessor_lsn: u64,
+) -> Option<(Vec<ChangeRecord>, BTreeSet<u64>)> {
     let count = req.target_lsn.checked_sub(req.base_lsn)?;
     // Check the RDCB envelope before allowing allocation/decompression.
     if count > MAX_RECORDS
@@ -231,7 +273,14 @@ fn checked_suffix(req: &ClusterRangeWalRequest) -> Option<(Vec<ChangeRecord>, BT
     for (offset, r) in rows.iter().enumerate() {
         if r.collection != req.collection
             || r.range_id != Some(req.range_id)
-            || r.ownership_epoch != Some(req.ownership_epoch)
+            || r.ownership_epoch
+                != Some(if r.lsn <= predecessor_lsn {
+                    req.ownership_epoch
+                        .checked_sub(1)
+                        .filter(|&epoch| epoch > 0)?
+                } else {
+                    req.ownership_epoch
+                })
             || r.lsn != req.base_lsn + offset as u64 + 1
             || r.entity_bytes.is_none()
             || r.old_key.is_some()
@@ -317,6 +366,26 @@ impl LiveClusterCoordinator {
         true
     }
 
+    pub(super) fn retain_applied_wal(&self, rows: &[ChangeRecord]) {
+        if rows.len() as u64 > MAX_RECORDS
+            || rows.iter().any(|r| {
+                !matches!(
+                    r.operation,
+                    ChangeOperation::Insert | ChangeOperation::Update
+                )
+            })
+            || rows
+                .iter()
+                .map(|r| r.entity_bytes.as_ref().map_or(0, Vec::len))
+                .sum::<usize>()
+                > MAX_SUFFIX
+        {
+            return;
+        }
+        let fragments = Arc::new(encode_change_record_fragments(rows));
+        self.recovery_wal.lock().retain(rows, fragments, true);
+    }
+
     pub(super) fn encode_for_mirrors(
         &self,
         records: &[ChangeRecord],
@@ -331,7 +400,7 @@ impl LiveClusterCoordinator {
         } else {
             Arc::new(encode_change_record_fragments(fresh))
         };
-        self.recovery_wal.lock().retain(fresh, retained);
+        self.recovery_wal.lock().retain(fresh, retained, false);
         fragments
     }
 
@@ -364,17 +433,22 @@ impl LiveClusterCoordinator {
             return None;
         }
         let missing = (snapshot.len() as u64).checked_sub(probe.rows)?;
-        let fragments = self.recovery_wal.lock().suffix(&mut req, missing).or_else(|| {
+        let suffix = self.recovery_wal.lock().suffix(&mut req, missing).or_else(|| {
             tracing::debug!(target: "reddb::cluster", range_id = req.range_id, missing, "mirror WAL suffix unavailable");
             None
         })?;
-        let parts: Vec<_> = fragments.iter().rev().map(|b| b.as_slice()).collect();
+        let parts: Vec<_> = suffix
+            .fragments
+            .iter()
+            .rev()
+            .map(|b| b.as_slice())
+            .collect();
         req.wal = frame_change_record_fragments(
             (target_lsn - req.base_lsn) as u32,
             &parts,
             DEFAULT_CHANGE_BATCH_COMPRESS_THRESHOLD,
         );
-        let ids = owner_suffix(&mut req, snapshot).or_else(|| {
+        let ids = owner_suffix(&mut req, snapshot, suffix.predecessor_lsn).or_else(|| {
             tracing::debug!(target: "reddb::cluster", range_id = req.range_id, missing, "mirror WAL suffix ineligible");
             None
         })?;
@@ -694,7 +768,57 @@ mod tests {
         let mut request = probe();
         let parts = peer.recovery_wal.lock().suffix(&mut request, 1).unwrap();
         assert_eq!(request.base_lsn, 1);
-        assert_eq!(*parts[0], encode_change_record_fragments(&records[1..]));
+        assert_eq!(
+            *parts.fragments[0],
+            encode_change_record_fragments(&records[1..])
+        );
+    }
+
+    #[test]
+    fn promotion_reissues_only_proven_applied_prefix_from_the_previous_epoch() {
+        let (peer, _, _) = two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
+        let old = mirror_row(1, 1);
+        let fresh = mirror_row(2, 2);
+        peer.retain_applied_wal(std::slice::from_ref(&old));
+        peer.encode_for_mirrors(std::slice::from_ref(&fresh), 1);
+        let mut req = ClusterRangeWalRequest {
+            term: 2,
+            ownership_epoch: 2,
+            ..probe()
+        };
+        let suffix = peer.recovery_wal.lock().suffix(&mut req, 2).unwrap();
+        assert_eq!(suffix.predecessor_lsn, 1);
+        let parts: Vec<_> = suffix
+            .fragments
+            .iter()
+            .rev()
+            .map(|b| b.as_slice())
+            .collect();
+        req.wal = frame_change_record_fragments(2, &parts, 0);
+        let version = reddb_file::STORE_VERSION_CURRENT;
+        let mut image = plain_row(&old, version).unwrap();
+        image.set_xmin(82);
+        image.sequence_id = 123;
+        let mut images = [old.with_term(2).with_range_authority(0, 2), fresh];
+        images[0].entity_bytes = Some(UnifiedStore::serialize_entity(&image, version));
+        assert!(decode_suffix(&req).is_none());
+        assert!(owner_suffix(&mut req, &images, 0).is_none());
+        assert!(owner_suffix(&mut req, &images, 2).is_none());
+        let mut skipped = req.clone();
+        skipped.ownership_epoch = 3;
+        assert!(owner_suffix(&mut skipped, &images, 1).is_none());
+        let mut changed = images.clone();
+        image.updated_at += 1;
+        changed[0].entity_bytes = Some(UnifiedStore::serialize_entity(&image, version));
+        assert!(owner_suffix(&mut req, &changed, 1).is_none());
+        assert_eq!(
+            owner_suffix(&mut req, &images, 1).unwrap(),
+            BTreeSet::from([1, 2])
+        );
+        let (rows, _) = decode_suffix(&req).unwrap();
+        assert_eq!(rows[0].entity_bytes, images[0].entity_bytes);
+        assert_eq!(rows[0].ownership_epoch, Some(2));
+        assert_eq!(rows[0].term, 2);
     }
 
     #[test]
@@ -702,14 +826,14 @@ mod tests {
         let mut wal = RecoveryWal::default();
         let mut req = probe();
         let mut retain = |rows: &[ChangeRecord]| {
-            wal.retain(rows, Arc::new(encode_change_record_fragments(rows)));
+            wal.retain(rows, Arc::new(encode_change_record_fragments(rows)), false);
         };
         retain(&[mirror_row(1, 1), mirror_row(2, 1)]);
         retain(&[mirror_row(4, 1)]);
         assert!(wal.suffix(&mut req, 1).is_none());
         let parts = wal.suffix(&mut req, 2).unwrap();
         assert_eq!(req.base_lsn, 0);
-        req.wal = frame_change_record_fragments(2, &[parts[0].as_slice()], 0);
+        req.wal = frame_change_record_fragments(2, &[parts.fragments[0].as_slice()], 0);
         assert_eq!(decode_suffix(&req).unwrap().1, BTreeSet::from([1, 2]));
         req.target_lsn = 4;
         assert!(wal.suffix(&mut req, 2).is_none());
@@ -738,7 +862,7 @@ mod tests {
         let mut req = request(old.clone());
         assert!(decode_suffix(&req).is_none());
         assert_eq!(
-            owner_suffix(&mut req, &images).unwrap(),
+            owner_suffix(&mut req, &images, 0).unwrap(),
             BTreeSet::from([1, 2])
         );
         let (rows, _) = decode_suffix(&req).unwrap();
@@ -766,9 +890,9 @@ mod tests {
                 ..old.clone()
             },
         ] {
-            assert!(owner_suffix(&mut request(invalid), &images).is_none());
+            assert!(owner_suffix(&mut request(invalid), &images, 0).is_none());
         }
-        assert!(owner_suffix(&mut request(old), &images[..1]).is_none());
+        assert!(owner_suffix(&mut request(old), &images[..1], 0).is_none());
     }
 
     #[test]
@@ -787,7 +911,10 @@ mod tests {
         let mut images = [insert.clone().with_term(2)];
         let mut req = request(replay.clone());
         assert!(decode_suffix(&req).is_none());
-        assert_eq!(owner_suffix(&mut req, &images).unwrap(), BTreeSet::from([1]));
+        assert_eq!(
+            owner_suffix(&mut req, &images, 0).unwrap(),
+            BTreeSet::from([1])
+        );
         let (rows, _) = decode_suffix(&req).unwrap();
         assert_eq!(rows[1].operation, ChangeOperation::Update);
         assert_eq!(rows[1].entity_bytes, insert.entity_bytes);
@@ -797,9 +924,9 @@ mod tests {
         changed.updated_at += 1;
         replay.entity_bytes = Some(UnifiedStore::serialize_entity(&changed, version));
         let mut req = request(replay.clone());
-        assert!(owner_suffix(&mut req, &images).is_none());
+        assert!(owner_suffix(&mut req, &images, 0).is_none());
         images[0].entity_bytes = replay.entity_bytes;
-        assert!(owner_suffix(&mut req, &images).is_none());
+        assert!(owner_suffix(&mut req, &images, 0).is_none());
         assert!(decode_suffix(&req).is_none());
     }
 

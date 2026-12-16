@@ -1542,22 +1542,36 @@ impl LiveClusterCoordinator {
         evictions: &mut Evictions,
     ) {
         let mut left_ranges = Vec::new();
+        let mut resume_epochs = Vec::new();
         {
             let mut catalog = self.catalog.write();
             for range in ranges {
                 if let Ok(entry) = range.to_range_ownership() {
-                    let previous = catalog
-                        .range(entry.collection(), entry.range_id())
-                        .map_or(RangeRole::NoCopy, |prev| prev.role_of(&self.local_identity));
-                    let now_holder = entry.role_of(&self.local_identity) != RangeRole::NoCopy;
+                    let prior = catalog.range(entry.collection(), entry.range_id());
+                    let previous =
+                        prior.map_or(RangeRole::NoCopy, |r| r.role_of(&self.local_identity));
+                    let current = entry.role_of(&self.local_identity);
+                    let resume_from = prior
+                        .filter(|old| {
+                            failover
+                                && previous == RangeRole::Replica
+                                && current == RangeRole::Replica
+                                && old.bounds() == entry.bounds()
+                                && old.owner() != entry.owner()
+                                && old.epoch().value().checked_add(1) == Some(range.ownership_epoch)
+                        })
+                        .map(|old| old.epoch().value());
                     let coll_name = entry.collection().as_str().to_string();
                     let rid = entry.range_id().value();
                     if catalog.apply_update(entry).is_err() {
                         continue;
                     }
                     let slots = (coll_name, range.slot_start, range.slot_end);
-                    if now_holder {
+                    if current != RangeRole::NoCopy {
                         evictions.remove(&slots);
+                        if let Some(old_epoch) = resume_from {
+                            resume_epochs.push(((slots.0, rid), old_epoch, range.ownership_epoch));
+                        }
                     } else if previous != RangeRole::NoCopy {
                         left_ranges.push((slots.0.clone(), rid));
                         let displaced = failover && previous == RangeRole::Owner;
@@ -1569,6 +1583,19 @@ impl LiveClusterCoordinator {
         for key in left_ranges {
             self.range_watermarks.write().remove(&key);
             self.range_mirrors.lock().remove(&key);
+        }
+        // Carry only an already armed WAL probe across promotion. Never wait
+        // for mirror I/O on a heartbeat or clear the incomplete-install fence.
+        for (key, old_epoch, new_epoch) in resume_epochs {
+            let Some(mirror) = self.range_mirrors.lock().get(&key).cloned() else {
+                continue;
+            };
+            let Some(mut state) = mirror.state.try_lock() else {
+                continue;
+            };
+            if state.resume_epoch == Some(old_epoch) {
+                state.resume_epoch = Some(new_epoch);
+            }
         }
     }
 
@@ -8444,6 +8471,7 @@ impl LiveClusterCoordinator {
                         if req.ownership_epoch > state.last_epoch {
                             state.applied_tail.clear();
                         }
+                        self.retain_applied_wal(&ready_batch);
                         state.remember_applied(ready_batch, &req);
                         state.last_epoch = state.last_epoch.max(req.ownership_epoch);
                         state.last_term = state.last_term.max(max_rec_term);
@@ -12780,6 +12808,68 @@ mod tests {
             let row = reopened.get("kv", EntityId::new(id)).unwrap();
             assert_eq!(row.data.as_row().unwrap().columns[1], payload);
         }
+    }
+
+    #[test]
+    fn failover_advances_only_an_armed_probe_on_the_same_mirror_range() {
+        let transition = |armed, change: fn(&mut WireRangeOwnership)| {
+            let (coord, lower, _) =
+                two_mirrored_ranges(RedDBRuntime::in_memory().expect("in-memory runtime"));
+            let mirror = coord.range_mirror_state("kv", 0);
+            mirror.state.lock().resume_epoch = armed;
+            coord
+                .snapshot_installs
+                .begin(None, "kv", 0, 8192)
+                .expect("in-memory install fence");
+            let mut wire = WireRangeOwnership::from_range(&lower.transfer_to(
+                node_identity_for_id("node-3"),
+                [coord.local_identity.clone()],
+            ));
+            change(&mut wire);
+            coord.apply_catalog_event(ClusterCatalogEvent::FailoverRanges { ranges: vec![wire] });
+            assert!(coord.range_install_incomplete("kv", 0));
+            assert!(coord
+                .local_range_watermarks_proto()
+                .iter()
+                .all(|w| w.range_id != 0));
+            let state = mirror.state.lock();
+            state.resume_epoch
+        };
+        assert_eq!(transition(Some(1), |_| {}), Some(2));
+        assert_eq!(transition(None, |_| {}), None);
+        assert_eq!(transition(Some(7), |_| {}), Some(7));
+        assert_eq!(transition(Some(1), |r| r.slot_end = 4096), Some(1));
+        assert_eq!(transition(Some(1), |r| r.ownership_epoch = 3), Some(1));
+        assert_eq!(
+            transition(Some(1), |r| r.owner_id = "node-1".into()),
+            Some(1)
+        );
+        assert_eq!(
+            transition(Some(1), |r| r.owner_id = "node-2".into()),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn failover_skips_a_busy_mirror_without_waiting_for_io() {
+        let (coord, lower, _) =
+            two_mirrored_ranges(RedDBRuntime::in_memory().expect("in-memory runtime"));
+        let mirror = coord.range_mirror_state("kv", 0);
+        let mut busy = mirror.state.lock();
+        busy.resume_epoch = Some(1);
+        let promoted = lower.transfer_to(
+            node_identity_for_id("node-3"),
+            [coord.local_identity.clone()],
+        );
+        coord.apply_catalog_event(ClusterCatalogEvent::FailoverRanges {
+            ranges: vec![WireRangeOwnership::from_range(&promoted)],
+        });
+        assert_eq!(busy.resume_epoch, Some(1));
+        let catalog = coord.catalog.read();
+        let current = catalog
+            .range(lower.collection(), lower.range_id())
+            .expect("failover keeps the range in the catalog");
+        assert_eq!(current.epoch(), promoted.epoch());
     }
 
     #[test]
