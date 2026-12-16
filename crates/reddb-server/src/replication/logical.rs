@@ -1220,15 +1220,20 @@ impl LogicalChangeApplier {
             if let Some(crate::storage::EntityData::TimeSeries(point)) =
                 incoming.as_mut().map(|entity| &mut entity.data)
             {
-                if point.series_id.is_none() {
-                    point.series_id = Some(crate::runtime::intern_timeseries_series(
-                        &store,
-                        &record.collection,
-                        &point.metric,
-                        &point.tags,
-                    )?);
-                    point.tags.clear();
+                // Older senders encoded only a dictionary ID. Even a matching
+                // local ID can describe a different host on this replica.
+                if point.series_id.is_some() {
+                    return Err(RedDBError::InvalidOperation(
+                        "range replication requires inline time series tags".into(),
+                    ));
                 }
+                point.series_id = Some(crate::runtime::intern_timeseries_series(
+                    &store,
+                    &record.collection,
+                    &point.metric,
+                    &point.tags,
+                )?);
+                point.tags.clear();
             }
         }
         let publish_progress = publish_progress.filter(|_| {
@@ -2790,6 +2795,72 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, LogicalApplyError::Gap { last: 6, next: 8 }));
         assert_eq!(applier.last_applied_lsn(), 5);
+    }
+
+    #[test]
+    fn range_batches_reject_foreign_series_ids_before_publishing_progress() {
+        let replica = crate::RedDBRuntime::in_memory().unwrap();
+        replica.execute_query("CREATE TIMESERIES samples").unwrap();
+        let db = replica.db();
+        let store = db.store();
+        let id = crate::runtime::intern_timeseries_series(
+            &store,
+            "samples",
+            "cpu",
+            &std::collections::HashMap::from([("host".into(), "west".into())]),
+        )
+        .unwrap();
+        // A legacy owner used this ID for host east and omitted the tags.
+        let point = UnifiedEntity::new(
+            EntityId::new(42),
+            EntityKind::TimeSeriesPoint(Box::new(crate::storage::TimeSeriesPointKind {
+                series: "samples".into(),
+                metric: "cpu".into(),
+            })),
+            EntityData::TimeSeries(Box::new(crate::storage::TimeSeriesData {
+                metric: "cpu".into(),
+                series_id: Some(id),
+                timestamp_ns: 1,
+                value: 42.0,
+                tags: Default::default(),
+                fields: Default::default(),
+            })),
+        );
+        let change = change_record_from_entity(
+            1,
+            1,
+            ChangeOperation::Insert,
+            "samples",
+            "row",
+            &point,
+            store.format_version(),
+            None,
+        )
+        .with_range_authority(4, 3);
+        let fence = RangeAuthority {
+            range_id: 4,
+            min_term: change.term,
+            min_ownership_epoch: 3,
+        };
+        let applier = LogicalChangeApplier::new(0);
+        let records = std::slice::from_ref(&change);
+        for snapshot in [true, false] {
+            let result = if snapshot {
+                applier.apply_fenced_batch(&db, records, ApplyMode::Replica, Some(&fence))
+            } else {
+                applier.apply_range_batch(&db, records, &fence)
+            };
+            assert!(matches!(
+                result,
+                Err(LogicalApplyError::Apply {
+                    source: RedDBError::InvalidOperation(_),
+                    ..
+                })
+            ));
+            assert_eq!(applier.last_applied_lsn(), 0);
+            assert!(store.range_cursor("samples", 4).unwrap().is_none());
+            assert!(store.get("samples", point.id).is_none());
+        }
     }
 
     #[test]
