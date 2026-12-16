@@ -826,30 +826,42 @@ fn lookup_timeseries_tag_index(
     tag_key: &str,
     tag_values: &[String],
 ) -> Option<HashSet<u64>> {
-    let manager = store.get_collection(TIMESERIES_TAG_INDEX_COLLECTION)?;
+    // Legacy postings may contain only the first series for a shared tag.
+    // There is no completeness marker. Derive candidates once per predicate
+    // from the dictionary, including its paged base, without rewriting it.
+    let manager = store.get_collection(TIMESERIES_SERIES_COLLECTION)?;
     let wanted = tag_values
         .iter()
         .map(String::as_str)
         .collect::<HashSet<_>>();
-    let rows = series_catalog_rows(&manager, |entity| {
-        entity.data.as_row().is_some_and(|row| {
-            row_text(row, "collection").is_some_and(|value| value == collection)
-                && row_text(row, "tag_key").is_some_and(|value| value == tag_key)
-                && row_text(row, "tag_value").is_some_and(|value| wanted.contains(value))
+    let mut ids = HashSet::new();
+    let mut complete = true;
+    manager
+        .try_for_each_entity(usize::MAX, |entity| {
+            let Some(row) = entity
+                .data
+                .as_row()
+                .filter(|row| row_text(row, "collection") == Some(collection))
+            else {
+                return true;
+            };
+            let (Some(id), Some(tags)) = (
+                row_u64(row, "series_id"),
+                row.get_field("tags").and_then(encoded_tags_from_value),
+            ) else {
+                complete = false;
+                return false;
+            };
+            if tags
+                .get(tag_key)
+                .is_some_and(|v| wanted.contains(v.as_str()))
+            {
+                ids.insert(id);
+            }
+            true
         })
-    })
-    .ok()?;
-
-    Some(
-        rows.iter()
-            .filter_map(|entity| entity.data.as_row())
-            .flat_map(|row| {
-                row.get_field("series_ids")
-                    .map(series_ids_from_value)
-                    .unwrap_or_default()
-            })
-            .collect(),
-    )
+        .ok()?;
+    complete.then_some(ids)
 }
 
 fn timeseries_tag_field(field: &FieldRef) -> Option<&str> {
@@ -1368,6 +1380,85 @@ fn current_unix_ms() -> u128 {
 mod hydration_tests {
     use super::*;
 
+    fn host_posting(runtime: &RedDBRuntime) -> UnifiedEntity {
+        let store = runtime.db().store();
+        let manager = store
+            .get_collection(TIMESERIES_TAG_INDEX_COLLECTION)
+            .unwrap();
+        let value = encoded_json_tag_probe("a");
+        let mut rows = series_catalog_rows(&manager, |entity| {
+            tag_index_row_matches(entity, "latency", "host", &value)
+        })
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        rows.pop().unwrap()
+    }
+
+    fn posted_ids(runtime: &RedDBRuntime) -> Vec<u64> {
+        let posting = host_posting(runtime);
+        let row = posting.data.as_row().unwrap();
+        series_ids_from_value(row.get_field("series_ids").unwrap())
+    }
+
+    #[test]
+    fn partial_legacy_tag_posting_cannot_hide_matches_after_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy-posting.rdb");
+        let open = || RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).unwrap();
+        {
+            let runtime = open();
+            runtime.execute_query("CREATE TIMESERIES latency").unwrap();
+            runtime
+                .execute_query(
+                    r#"INSERT INTO latency (metric,value,tags,timestamp)
+                       VALUES ('cpu',1,{"host":"a"},1796601600000000000)"#,
+                )
+                .unwrap();
+            let partial = host_posting(&runtime);
+            runtime
+                .execute_query(
+                    r#"INSERT INTO latency (metric,value,tags,timestamp) VALUES
+                       ('io',2,{"host":"a"},1796601601000000000),
+                       ('net',3,{"host":"b"},1796601602000000000)"#,
+                )
+                .unwrap();
+            assert_eq!(posted_ids(&runtime), [0, 1]);
+            // Reproduce an old file with only the first posting persisted.
+            let store = runtime.db().store();
+            store
+                .get_collection(TIMESERIES_TAG_INDEX_COLLECTION)
+                .unwrap()
+                .update(partial.clone())
+                .unwrap();
+            store
+                .persist_entity_refs_to_pager_wal_only(TIMESERIES_TAG_INDEX_COLLECTION, &[&partial])
+                .unwrap();
+            runtime.checkpoint().unwrap();
+        }
+        let runtime = open();
+        assert_eq!(posted_ids(&runtime), [0]);
+        for predicate in ["tags.host = 'a'", "tags.host IN ('a','absent')"] {
+            let source = format!("FROM latency WHERE {predicate}");
+            let rows = runtime
+                .execute_query(&format!("SELECT metric {source}"))
+                .unwrap();
+            let metrics = rows
+                .result
+                .records
+                .iter()
+                .map(|r| r.get("metric").unwrap().clone())
+                .collect::<Vec<_>>();
+            assert_eq!(metrics.len(), 2);
+            assert!(metrics.contains(&Value::text("cpu")));
+            assert!(metrics.contains(&Value::text("io")));
+            let count = runtime
+                .execute_query(&format!("SELECT COUNT(*) AS n {source}"))
+                .unwrap();
+            assert_eq!(count.result.records[0].get("n"), Some(&Value::Integer(2)));
+        }
+        assert_eq!(posted_ids(&runtime), [0]);
+    }
+
     #[test]
     fn shared_tag_keeps_all_series_after_reopen() {
         verify_shared_tag_after_reopen(false);
@@ -1402,6 +1493,7 @@ mod hydration_tests {
                 .unwrap();
         }
         let runtime = open();
+        assert_eq!(posted_ids(&runtime), [0, 1]);
         for query in [
             "SELECT value FROM latency",
             "SELECT value FROM latency WHERE tags.host = 'a'",
