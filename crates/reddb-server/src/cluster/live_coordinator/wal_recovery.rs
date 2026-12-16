@@ -307,7 +307,16 @@ fn owner_suffix(
     snapshot: &[ChangeRecord],
     predecessor_lsn: u64,
 ) -> Option<BTreeSet<u64>> {
-    let (mut rows, ids) = checked_suffix(req, predecessor_lsn)?;
+    let checked = checked_suffix(req, predecessor_lsn)?;
+    finish_owner_suffix(req, snapshot, predecessor_lsn, checked)
+}
+
+fn finish_owner_suffix(
+    req: &mut ClusterRangeWalRequest,
+    snapshot: &[ChangeRecord],
+    predecessor_lsn: u64,
+    (mut rows, ids): (Vec<ChangeRecord>, BTreeSet<u64>),
+) -> Option<BTreeSet<u64>> {
     if predecessor_lsn == 0 && rows.iter().all(|r| r.term == req.term) {
         return Some(ids);
     }
@@ -368,6 +377,8 @@ fn checked_suffix(
     {
         return None;
     }
+    #[cfg(test)]
+    tests::SUFFIX_DECODES.with(|count| count.set(count.get() + 1));
     let rows = decode_change_batch_binary(&req.wal).ok()?;
     let mut inserted = BTreeSet::new();
     for (offset, r) in rows.iter().enumerate() {
@@ -686,7 +697,7 @@ impl LiveClusterCoordinator {
         req: &mut ClusterRangeWalRequest,
         predecessor_lsn: u64,
     ) -> Option<BTreeSet<u64>> {
-        let (_, ids) = checked_suffix(req, predecessor_lsn)?;
+        let (rows, ids) = checked_suffix(req, predecessor_lsn)?;
         let runtime = self.runtime_ref().ok()?;
         let manager = runtime.snapshot_manager();
         let store = runtime.db().store();
@@ -702,7 +713,7 @@ impl LiveClusterCoordinator {
             return None;
         }
         let mut images = Vec::with_capacity(ids.len());
-        for id in ids {
+        for &id in &ids {
             let entity = coll.try_get(EntityId::new(id), usize::MAX).ok()??;
             if entity.id.raw() != id
                 || !plain_entity(&entity, &req.collection)
@@ -731,7 +742,7 @@ impl LiveClusterCoordinator {
         }
         drop(catalog);
         drop(guard);
-        owner_suffix(req, &images, predecessor_lsn)
+        finish_owner_suffix(req, &images, predecessor_lsn, (rows, ids))
     }
 
     // Only fresh plain rows of this range may enter through a WAL suffix.
@@ -1061,6 +1072,10 @@ impl LiveClusterCoordinator {
 mod tests {
     use super::super::tests::{mirror_row, mirrored_ranges_with_inventory, two_mirrored_ranges};
     use super::*;
+
+    thread_local! {
+        pub(super) static SUFFIX_DECODES: Cell<usize> = const { Cell::new(0) };
+    }
 
     fn probe() -> ClusterRangeWalRequest {
         ClusterRangeWalRequest {
@@ -1538,10 +1553,15 @@ mod tests {
         let lock = peer.range_write_lock("kv", 0);
         std::thread::scope(|scope| {
             let writer = lock.lock();
-            let attempt = scope.spawn(|| peer.prove_position_suffix(&promoted, &mut valid, 2));
+            let attempt = scope.spawn(|| {
+                let ids = peer.prove_position_suffix(&promoted, &mut valid, 2).unwrap();
+                assert_eq!(ids, BTreeSet::from([records[1].entity_id]));
+                // Decode the retained WAL once and independently verify the reissued WAL.
+                assert_eq!(SUFFIX_DECODES.get(), 2);
+            });
             std::thread::sleep(Duration::from_millis(20));
             drop(writer);
-            attempt.join().unwrap().unwrap();
+            attempt.join().unwrap();
         });
         let (issued, _) = decode_suffix(&valid).unwrap();
         assert_eq!(issued[0].entity_bytes, records[1].entity_bytes);
