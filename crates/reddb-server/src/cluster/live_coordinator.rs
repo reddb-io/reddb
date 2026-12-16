@@ -5989,7 +5989,8 @@ impl LiveClusterCoordinator {
                             .into_iter()
                             .map(|id| (ChangeOperation::Update, id, "row".into())),
                     );
-                Ok((result, changes))
+                let affected = result.affected_rows;
+                Ok((result, affected, changes))
             },
         )
     }
@@ -6001,7 +6002,7 @@ impl LiveClusterCoordinator {
         range_id: RangeId,
         epoch: OwnershipEpoch,
         requested_commit_policy: Option<CommitPolicy>,
-        write: impl FnOnce() -> RedDBResult<(R, I)>,
+        write: impl FnOnce() -> RedDBResult<(R, u64, I)>,
     ) -> RedDBResult<R>
     where
         I: Iterator<Item = (ChangeOperation, u64, String)>,
@@ -6079,11 +6080,11 @@ impl LiveClusterCoordinator {
         // different ranges run in full parallel, and ALL consistency levels
         // (`QUORUM`, `AckN`, `RemoteWal`, `Local`) enter each peer's shipper in
         // strict monotonic LSN order with zero out-of-order Condvar stalls!
-        let (result, ack_waiters, highest_range_lsn, inserted_entity_ids) = {
+        let (result, ack_waiters, highest_range_lsn, inserted_entity_ids, expected, new_records) = {
             // Capture `term` INSIDE `range_write_lock` so concurrent writers
             // during a supervisor election emit strictly monotonic `(term, lsn)`.
             let term = self.supervisor.current_term().max(1);
-            let (result, changes) = {
+            let (result, expected, changes) = {
                 let _guard = LocalExecGuard::enter();
                 write()?
             };
@@ -6184,7 +6185,14 @@ impl LiveClusterCoordinator {
                     }
                 }
             }
-            (result, waiters, highest_lsn, inserted_ids)
+            (
+                result,
+                waiters,
+                highest_lsn,
+                inserted_ids,
+                expected,
+                new_records,
+            )
         };
         drop(write_state);
 
@@ -6247,6 +6255,7 @@ impl LiveClusterCoordinator {
             }
         }
 
+        check_replication_coverage(needed_remote_acks, expected, new_records, highest_range_lsn)?;
         Ok(result)
     }
 
@@ -8052,7 +8061,7 @@ impl LiveClusterCoordinator {
                     RANGE_METRICS_KIND.to_string(),
                 )
             });
-            Ok((count, changes))
+            Ok((count, count, changes))
         })
     }
 
@@ -9771,6 +9780,23 @@ fn value_as_u64_ns(val: &Value) -> Option<u64> {
         Value::UnsignedInteger(n) => Some(*n),
         _ => None,
     }
+}
+
+// A local commit may already be visible. Never report it as replicated
+// when the capture omitted mutations, including the all-filtered case.
+fn check_replication_coverage(
+    required_acks: usize,
+    affected: u64,
+    captured: usize,
+    lsn: u64,
+) -> RedDBResult<()> {
+    if required_acks > 0 && (captured as u64) < affected {
+        return Err(RedDBError::CommitUncertain {
+            lsn,
+            detail: format!("range WAL captured {captured} of {affected} affected rows"),
+        });
+    }
+    Ok(())
 }
 
 fn mirror_change_entity(
@@ -11519,6 +11545,19 @@ fn row_field_ci<'a>(row: &'a crate::storage::RowData, col: &str) -> Option<&'a V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replicated_mutations_need_matching_wal_coverage() {
+        for (affected, captured) in [(1, 0), (12, 4)] {
+            assert!(matches!(
+                check_replication_coverage(1, affected, captured, 7),
+                Err(RedDBError::CommitUncertain { lsn: 7, .. })
+            ));
+        }
+        check_replication_coverage(1, 0, 0, 0).unwrap();
+        check_replication_coverage(1, 12, 12, 12).unwrap();
+        check_replication_coverage(0, 1, 0, 0).unwrap();
+    }
 
     #[tokio::test]
     async fn managed_leader_waits_for_missing_data_peer_before_quiet_checkpoint() {
