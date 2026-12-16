@@ -1975,7 +1975,7 @@ impl LiveClusterCoordinator {
         &self,
         payload: &[u8],
     ) -> Result<Option<tokio::sync::MutexGuard<'_, ()>>, String> {
-        use ClusterCatalogEvent::{EstablishCollection, SetTieringPolicy, UpdateRange};
+        use ClusterCatalogEvent::{EstablishCollection, FailoverRanges, SetTieringPolicy, UpdateRange};
         let proposal = match serde_json::from_slice::<ClusterCatalogEvent>(payload) {
             Ok(ClusterCatalogEvent::RegisterPeers { .. }) if self.supervisor.inventory_id().is_some() => {
                 return Err("managed clusters require individual admission".into());
@@ -1984,8 +1984,11 @@ impl LiveClusterCoordinator {
                 self.check_inventory_peer(&peer)?;
                 return Ok(None);
             }
+            Ok(UpdateRange { range }) => FailoverRanges { ranges: vec![range] },
             Ok(
-                event @ (SetTieringPolicy { .. } | EstablishCollection { .. } | UpdateRange { .. }),
+                event @ (SetTieringPolicy { .. }
+                | EstablishCollection { .. }
+                | FailoverRanges { .. }),
             ) => event,
             _ => return Ok(None),
         };
@@ -1993,12 +1996,11 @@ impl LiveClusterCoordinator {
         self.sync_from_supervisor_log();
         // A rebalance can arrive from a former leader while this leader
         // is replacing the target's rows. Keep the guard through commit.
-        if let UpdateRange { range } = proposal {
-            if self.active_backfills.lock().contains(&(
-                range.owner_id,
-                range.collection,
-                range.range_id,
-            )) {
+        if let FailoverRanges { ranges } = proposal {
+            let active = self.active_backfills.lock();
+            if ranges.into_iter().any(|range| {
+                active.contains(&(range.owner_id, range.collection, range.range_id))
+            }) {
                 return Err("cannot transfer ownership to an active backfill target".into());
             }
             return Ok(Some(guard));
@@ -12889,6 +12891,28 @@ mod tests {
             .await
             .unwrap()
             .is_some());
+    }
+
+    #[tokio::test]
+    async fn failover_batch_checks_every_destination_before_commit() {
+        let (peer, lower, upper) = two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
+        let ranges = [&upper, &lower]
+            .map(|range| {
+                WireRangeOwnership::from_range(&range.transfer_to(
+                    node_identity_for_id("node-3"),
+                    [peer.local_identity.clone()],
+                ))
+            })
+            .to_vec();
+        let batch = serde_json::to_vec(&ClusterCatalogEvent::FailoverRanges { ranges }).unwrap();
+        let key = ("node-3".to_string(), "kv".to_string(), lower.range_id().value());
+        peer.active_backfills.lock().insert(key.clone());
+        assert!(peer.guard_placement_proposal(&batch).await.is_err());
+        peer.active_backfills.lock().remove(&key);
+        let guard = peer.guard_placement_proposal(&batch).await.unwrap().unwrap();
+        assert!(peer.placement_proposal.try_lock().is_err());
+        drop(guard);
+        assert!(peer.placement_proposal.try_lock().is_ok());
     }
 
     #[tokio::test]
