@@ -932,7 +932,9 @@ fn cold_open_rebuilds_incomplete_legacy_runtime_indexes_before_queries() {
     );
 
     {
-        let runtime = open();
+        let mut runtime = open();
+        // Only this thread has the simulated legacy codec. Drive promotion here.
+        runtime.stop_background_tasks_for_test();
         let status = runtime
             .index_statuses()
             .into_iter()

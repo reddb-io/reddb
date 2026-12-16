@@ -6,6 +6,7 @@ thread_local! {
 }
 
 use super::{RedDBRuntime, RuntimeQueryResult, RuntimeResultCacheEntry};
+use crate::storage::unified::store::secondary_index::runtime_secondary_index_codec_version;
 
 const RESULT_CACHE_BLOB_NAMESPACE: &str = "runtime.result_cache";
 const RESULT_CACHE_TTL_SECS: u64 = 30;
@@ -13,7 +14,7 @@ const RESULT_CACHE_MAX_ENTRIES: usize = 1000;
 const RESULT_CACHE_ENABLED_KEY: &str = "runtime.result_cache.enabled";
 const RESULT_CACHE_TTL_KEY: &str = "runtime.result_cache.ttl_seconds";
 const RESULT_CACHE_CAPACITY_KEY: &str = "runtime.result_cache.capacity_entries";
-const RESULT_CACHE_PAYLOAD_MAGIC: &[u8; 8] = b"RDRC0002";
+const RESULT_CACHE_PAYLOAD_MAGIC: &[u8; 8] = b"RDRC0003";
 const RESULT_CACHE_WRITE_QUIET_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
 
 fn trim_result_cache(
@@ -180,6 +181,8 @@ fn encode_result_cache_payload(entry: &RuntimeResultCacheEntry) -> Option<Vec<u8
 
     let mut out = Vec::new();
     out.extend_from_slice(RESULT_CACHE_PAYLOAD_MAGIC);
+    // A rebuilt index can change a previously cached miss without a data write.
+    out.extend_from_slice(&runtime_secondary_index_codec_version().to_le_bytes());
     out.extend_from_slice(&entry.data_epoch.to_le_bytes());
     write_string(&mut out, &result.query)?;
     out.push(mode_to_byte(result.mode));
@@ -228,6 +231,9 @@ fn decode_result_cache_payload(
         return None;
     }
     input = &input[RESULT_CACHE_PAYLOAD_MAGIC.len()..];
+    if read_u32(&mut input)? != runtime_secondary_index_codec_version() as usize {
+        return None;
+    }
     let data_epoch = read_u64(&mut input)?;
 
     let query = read_string(&mut input)?;
@@ -995,6 +1001,25 @@ mod crash_tests {
     #[test]
     fn payload_without_a_data_epoch_is_not_rehydrated() {
         assert!(super::decode_result_cache_payload(b"invalid-payload").is_none());
+
+        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        runtime
+            .execute_query("CREATE TABLE cache_version (id INT)")
+            .expect("table");
+        runtime
+            .execute_query("SELECT id FROM cache_version")
+            .expect("cache empty read");
+        let entries = runtime.inner.result_blob_entries.read();
+        let entry = entries.0.values().next().expect("cached result");
+        let bytes = super::encode_result_cache_payload(entry).expect("encode");
+        assert!(super::decode_result_cache_payload(&bytes).is_some());
+
+        // Version 2 carried an epoch but had no secondary index identity.
+        let mut old = b"RDRC0002".to_vec();
+        old.extend_from_slice(&bytes[super::RESULT_CACHE_PAYLOAD_MAGIC.len() + 4..]);
+        assert!(super::decode_result_cache_payload(&old).is_none());
+        let _legacy = crate::storage::unified::store::secondary_index::use_legacy_runtime_secondary_index_identity();
+        assert!(super::decode_result_cache_payload(&bytes).is_none());
     }
 
     #[test]
