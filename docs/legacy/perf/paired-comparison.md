@@ -29,20 +29,26 @@ The script formats copies of tracked blobs in a temporary directory. It excludes
 
 ## Before merging
 
-Run the manual performance workflow from a trusted candidate branch and pin the base to the full SHA under review. Automatic quick checks exercise fixtures only.
+Run the performance gate on a quiet Linux machine with GNU time and jq.
+Automatic quick checks exercise fixtures only.
 
 ```sh
-gh workflow run perf-gate.yml --ref "$(git branch --show-current)" \
-  -f compare_base="$(git merge-base origin/main HEAD)"
+make perf-gate
+bash scripts/compare-hotpaths.sh "$(git merge-base origin/main HEAD)"
 ```
 
-The workflow records the runner's visible CPU resources. In comparison mode it also runs the base revision's performance and space gate on the same runner, even if the candidate gate fails after sampling. A failure on either side keeps the job red. Check the absolute EntityCache scaling result against both revisions before drawing conclusions about a change.
+The comparison command extracts the trusted base revision to a temporary
+directory and uses the candidate's benchmark source in both builds. Review
+that file when it changes. After one warm-up per binary, the script alternates
+the running order for six pairs. Each run starts a new process. Save
+`target/pairs.json` and `target/writes.json` with the two revision IDs.
 
-The paired run builds the same hot-path benchmark source against each tree on one Ubuntu runner. The temporary base checkout receives only the benchmark file from the candidate. Review that file when it changes. The script discards one warm-up per binary, then alternates order for six pairs. Each run starts a new process. The `paired-hotpaths` artifact stores pairs in base, candidate order. Save it with the job summary, which identifies the revisions.
+The write probes cover ON CONFLICT and graph inserts. Each has 24 same-binary
+pairs interleaved with 24 base/candidate pairs. Compare median within-pair
+percentage changes and the number of slower samples. Both revisions must pass
+the performance and space checks.
 
-The same artifact includes `writes.json` for the isolated ON CONFLICT and graph insert probes. Each has 24 same-binary pairs (AA) interleaved with 24 base/candidate pairs (AB). Compare the median of within-pair percentage changes and the number of slower samples. These diagnostics help interpret variance. They do not override the full-suite checks.
-
-* Compare structural limits on every pair. Inspect all timing warnings even when the workflow succeeds. `strict_timing=true` fails on any adverse paired median and keeps the historical gate's existing threshold for its separate baseline.
+* Append `--strict-timing` to the comparison command to fail on any adverse paired median and enforce the historical gate's timing threshold.
 * CPU seconds sum user and kernel time for the whole benchmark. Peak RSS is measured per process. Indexed HTTP SELECT P95 and P99 use the same 400 requests as P50. Review per-workload throughput and latency independently.
 * Repeat noisy runs on a quiet machine before attributing changes. Compare like workloads and retain both results. Passing the relative comparison still requires checking the existing truth suite and release tests.
 

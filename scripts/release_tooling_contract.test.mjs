@@ -363,10 +363,9 @@ test("release workflows publish aggregate checksum manifests for installers", ()
   }
 });
 
-test("nightly DR drill workflow uses the current-shell runner and public make target", () => {
+test("local DR drill uses the current shell and public make target", () => {
   const makefile = read("Makefile");
   const script = read("scripts/drill-nightly.sh");
-  const workflow = read(".github/workflows/drill-nightly.yml");
 
   assert.match(makefile, /\ndrill-nightly:\n\t@\.\/scripts\/drill-nightly\.sh/);
   assert.match(script, /CMD="cargo test --locked --test grouped_chaos_drill_persistence --no-fail-fast drill_"/);
@@ -375,7 +374,6 @@ test("nightly DR drill workflow uses the current-shell runner and public make ta
   assert.match(script, /eval "\$CMD" >"\$LOG" 2>&1/);
   assert.doesNotMatch(script, /bash -lc "\$CMD"/);
   assert.match(script, /issue #116/);
-  assert.match(workflow, /run: make drill-nightly/);
 });
 
 test("changesets checkout uses the default token before release PAT handoff", () => {
@@ -387,62 +385,16 @@ test("changesets checkout uses the default token before release PAT handoff", ()
   assert.match(workflow, /GITHUB_TOKEN: \$\{\{ secrets\.RELEASE_PAT \|\| secrets\.GITHUB_TOKEN \}\}/);
 });
 
-test("wire coverage gate installs protoc and preserves llvm-cov failures", () => {
-  const workflow = read(".github/workflows/wire-coverage.yml");
-
-  assert.match(workflow, /uses: \.\/\.github\/actions\/install-protoc[\s\S]*version: '28\.3'/);
-  assert.match(workflow, /set -o pipefail[\s\S]*cargo llvm-cov -p reddb-io-wire/);
-  assert.match(workflow, /cargo llvm-cov -p reddb-io-wire[\s\S]*\| tee coverage-summary\.txt/);
+test("local coverage gates enforce the line floor and propagate failures", () => {
+  const checks = read("scripts/local-checks.mk");
+  for (const crate of ["crypto", "types", "file", "wire", "rql"]) {
+    const command = checks.match(new RegExp("^coverage-.*\\b" + crate + "\\b.*:\\n\\t(.+)$", "m"))?.[1];
+    assert.match(command, /^cargo llvm-cov .*--fail-under-lines 90$/);
+  }
 });
 
-test("parser fuzz nightly installs protoc before fuzz builds", () => {
-  const workflow = read(".github/workflows/parser-fuzz-nightly.yml");
-
-  assert.match(workflow, /uses: \.\/\.github\/actions\/install-protoc[\s\S]*version: '28\.3'/);
-  assert.match(
-    workflow,
-    new RegExp(`uses: ${actionRef("dtolnay/rust-toolchain", "nightly")}[\\s\\S]*uses: \\./\\.github/actions/install-protoc[\\s\\S]*name: Run \\$\\{\\{ matrix\\.target \\}\\}`),
-  );
-});
-
-test("chaos and DST workflows use least-privilege GitHub token scopes", () => {
-  const ciWorkflow = read(".github/workflows/ci.yml");
-  const dstWorkflow = read(".github/workflows/dst-nightly.yml");
-  const seedSweep = workflowJob(dstWorkflow, "dst-seed-sweep");
-  const storageFaultRecovery = workflowJob(dstWorkflow, "storage-fault-recovery");
-
-  assert.match(seedSweep, /\n  dst-seed-sweep:/);
-  assert.match(storageFaultRecovery, /\n  storage-fault-recovery:/);
-  assert.match(ciWorkflow, /\npermissions:\n  contents: read\n\n/);
-  assert.match(dstWorkflow, /\npermissions:\n  contents: read\n\n/);
-  assert.doesNotMatch(seedSweep, /issues: write/);
-  assert.match(storageFaultRecovery, /\n    permissions:\n      contents: read\n      issues: write\n/);
-});
-
-test("DST storage fault issue creation deduplicates open release blockers", () => {
-  const workflow = read(".github/workflows/dst-nightly.yml");
-  const storageFaultRecovery = workflowJob(workflow, "storage-fault-recovery");
-
-  assert.match(storageFaultRecovery, /const marker = 'nightly-storage-fault-recovery';/);
-  assert.match(storageFaultRecovery, /`Marker: \$\{marker\}`/);
-  assert.match(storageFaultRecovery, /github\.paginate\(github\.rest\.issues\.listForRepo/);
-  assert.match(storageFaultRecovery, /labels: 'release-blocker'/);
-  assert.match(storageFaultRecovery, /issue\.body\?\.includes\(`Marker: \$\{marker\}`\)/);
-  assert.match(storageFaultRecovery, /github\.rest\.issues\.create/);
-  assert.match(
-    storageFaultRecovery,
-    /if: always\(\) && steps\.storage_faults\.outcome == 'failure'/,
-    "setup failures must not be reported as storage recovery failures",
-  );
-  assert.match(storageFaultRecovery, /if-no-files-found: ignore/);
-
-  const existingGuard = storageFaultRecovery.indexOf("if (existing) {");
-  const existingReturn = storageFaultRecovery.indexOf("return;", existingGuard);
-  const createCall = storageFaultRecovery.indexOf("github.rest.issues.create");
-
-  assert.ok(existingGuard >= 0, "existing issue guard must be present");
-  assert.ok(existingReturn > existingGuard, "existing issue branch must return");
-  assert.ok(createCall > existingReturn, "issue creation must happen after existing issue guard");
+test("manual CI uses read-only repository permissions", () => {
+  assert.match(read(".github/workflows/ci.yml"), /\npermissions:\n  contents: read\n\n/);
 });
 
 test("protoc downloads retry transient transport failures", () => {
@@ -480,21 +432,14 @@ test("on-demand parser fuzz runs as one bounded smoke check", () => {
   );
 });
 
-test("manual parser fuzz keeps bounded coverage for every smoke target", () => {
-  const workflow = read(".github/workflows/parser-fuzz-nightly.yml");
-  const fuzz = workflowJob(workflow, "fuzz");
-
-  assert.match(workflow, /^on:\s*\n  workflow_dispatch:/m);
-  assert.doesNotMatch(workflow, /^  schedule:/m);
-  assert.match(workflow, /duration_minutes:[\s\S]*- '15'[\s\S]*- '45'[\s\S]*- '60'/);
-  assert.match(fuzz, /runs-on: ubuntu-24\.04/);
-  assert.match(fuzz, /timeout-minutes: 75/);
-  for (const target of ["sql_parser", "migration_parser", "conn_string_parser", "query_with_params"]) {
-    assert.match(fuzz, new RegExp(`- ${target}`));
-  }
-  assert.match(fuzz, /cargo \+nightly fuzz run \$\{\{ matrix\.target \}\} --[\s\S]*-max_total_time="\$\{FUZZ_DURATION_SECONDS\}"/);
+test("local fuzzing seeds and bounds all parser targets", () => {
+  const checks = read("scripts/local-checks.mk");
+  assert.match(checks, /FUZZ_SECONDS \?= 2700/);
+  assert.match(checks, /python3 scripts\/seed-parser-fuzz-corpus.py/);
+  assert.match(checks, /for target in sql_parser migration_parser conn_string_parser query_with_params/);
+  assert.match(checks, /cargo \+nightly fuzz run "\$\$target" -- -max_total_time="\$\(FUZZ_SECONDS\)"/);
+  assert.match(checks, /-rss_limit_mb=4096 -malloc_limit_mb=2048/);
 });
-
 
 test("vendored asset-fetcher copies match the source package byte for byte", () => {
   // `packages/internal-asset-fetcher` is workspace-private, so each
