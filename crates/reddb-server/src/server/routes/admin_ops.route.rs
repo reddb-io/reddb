@@ -87,11 +87,6 @@ const ADMIN_STATUS_ALIASES: &[RouteAlias] = &[RouteAlias::canonical(
     "/v1/admin/status",
     "canonical v1 admin status path",
 )];
-const CLUSTER_TOPOLOGY_ALIASES: &[RouteAlias] = &[RouteAlias::canonical(
-    RouteMethod::Get,
-    "/v1/cluster/topology",
-    "canonical v1 cluster topology path",
-)];
 const CLUSTER_STATUS_ALIASES: &[RouteAlias] = &[RouteAlias::canonical(
     RouteMethod::Get,
     "/v1/ops/cluster/status",
