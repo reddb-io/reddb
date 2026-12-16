@@ -576,6 +576,7 @@ impl HypertableRegistry {
         if let Some(meta) = guard.chunks.get_mut(&key) {
             meta.sealed = true;
             meta.columnar_page = Some(page);
+            guard.sql_projections.remove(&id.hypertable);
             guard.columnar_blocks.insert(key, bytes);
             true
         } else {
@@ -596,6 +597,7 @@ impl HypertableRegistry {
             .get(&key)
             .is_some_and(|meta| meta.columnar_page.is_some())
         {
+            guard.sql_projections.remove(&id.hypertable);
             guard.columnar_blocks.insert(key, Arc::new(bytes));
             true
         } else {

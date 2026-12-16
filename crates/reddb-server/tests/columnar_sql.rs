@@ -193,6 +193,41 @@ fn single_file_restores_the_sealed_block_and_rejects_stale_coverage() {
     persistent_aggregates(true);
 }
 
+#[test]
+fn equal_row_count_does_not_certify_an_unrelated_snapshot_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("different.rdb");
+    let open =
+        || RedDBRuntime::with_options(RedDBOptions::embedded_single_file(&path).unwrap()).unwrap();
+    {
+        let rt = open();
+        insert_and_seal(&rt, 8);
+        let db = rt.db();
+        let registry = db.hypertables();
+        let chunk = registry.show_chunks("cpu").pop().unwrap();
+        let mut wrong =
+            reddb_server::storage::timeseries::TimeSeriesChunk::new("cpu", Default::default());
+        for i in 0..8 {
+            assert!(wrong.append(i, 123.0));
+        }
+        let bytes = wrong.seal_columnar(0, 0).unwrap();
+        let mut location = chunk.columnar_page.unwrap();
+        location.length = u32::try_from(bytes.len()).unwrap();
+        assert!(registry.seal_chunk_columnar(&chunk.id, location, bytes));
+        rt.checkpoint().unwrap();
+    }
+    let rt = open();
+    assert_eq!(
+        rt.columnar_chunk_range_scan("cpu", 0, 0, 7)
+            .unwrap()
+            .points
+            .len(),
+        8
+    );
+    check_count(&rt, "ts BETWEEN 2 AND 6", 5, false);
+    check_pair(&rt, "ts BETWEEN 2 AND 6", 5, Value::Integer(340));
+}
+
 fn persistent_aggregates(single_file: bool) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ranges.rdb");

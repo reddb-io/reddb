@@ -228,11 +228,17 @@ impl RedDB {
         if registry.is_empty() {
             return self.store.to_binary_dump_bytes();
         }
-        let mut entries = self
-            .collection_contracts()
-            .iter()
-            .map(reddb_engine::catalog::codec::collection_contract_to_json)
-            .collect::<Vec<_>>();
+        // Preserve the persisted declarations, including their order. A
+        // dropped hypertable must not inherit a previous snapshot's blocks.
+        let Ok(Json::Array(mut entries)) = crate::json::from_slice(&self.store.aux_metadata())
+        else {
+            return self.store.to_binary_dump_bytes();
+        };
+        for entry in &mut entries {
+            if let Json::Object(fields) = entry {
+                fields.remove("rdcc_snapshot");
+            }
+        }
         for table in self.hypertable_registry_snapshot() {
             let Some(entry) = entries
                 .iter_mut()

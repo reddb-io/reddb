@@ -1238,6 +1238,16 @@ fn verified_projection(
         scale: 1.0,
         units: 0.0,
     };
+    let mut covered = 0u64;
+    for chunk in chunks {
+        let block = registry.shared_block(&chunk.id)?;
+        let frame = reddb_file::decode_column_block_frame(&block).ok()?;
+        covered = covered.checked_add(frame.row_count)?;
+        proof.blocks.push(Arc::downgrade(&block));
+    }
+    if covered != proof.rows {
+        return None;
+    }
     let mut points = Vec::new();
     manager
         .try_for_each_entity(usize::MAX, |entity| {
@@ -1276,8 +1286,8 @@ fn verified_projection(
     }
     points.sort_by_key(|p| p.0);
     let mut remaining = points.as_slice();
-    for meta in chunks {
-        let block = registry.shared_block(&meta.id)?;
+    for (meta, handle) in chunks.iter().zip(&proof.blocks) {
+        let block = handle.upgrade()?;
         let n = remaining.partition_point(|p| p.0 < meta.end_ns_exclusive);
         if n == 0 || remaining[0].0 < meta.id.start_ns {
             return None;
@@ -1293,7 +1303,6 @@ fn verified_projection(
         if expected.seal_columnar(meta.id.start_ns, 0).ok()? != *block {
             return None;
         }
-        proof.blocks.push(Arc::downgrade(&block));
         remaining = &remaining[n..];
     }
     (remaining.is_empty()
