@@ -230,12 +230,15 @@ fn handle_stream(
 }
 
 #[derive(Debug)]
-struct HttpRequest {
+pub(super) struct HttpRequest {
     path: String,
     body: Vec<u8>,
 }
 
-fn read_request(stream: &mut TcpStream) -> Option<HttpRequest> {
+pub(super) fn read_request(stream: &mut TcpStream) -> Option<HttpRequest> {
+    // Accepted sockets can inherit the nonblocking listener's mode on Windows.
+    // Wait for both the headers and the body, even if they arrive separately.
+    stream.set_nonblocking(false).ok()?;
     stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -264,16 +267,42 @@ fn read_request(stream: &mut TcpStream) -> Option<HttpRequest> {
     while buffer.len().saturating_sub(body_start) < content_len {
         let read = stream.read(&mut chunk).ok()?;
         if read == 0 {
-            break;
+            return None;
         }
         buffer.extend_from_slice(&chunk[..read]);
     }
 
-    let available = buffer.len().saturating_sub(body_start).min(content_len);
     Some(HttpRequest {
         path,
-        body: buffer[body_start..body_start + available].to_vec(),
+        body: buffer[body_start..body_start + content_len].to_vec(),
     })
+}
+
+#[test]
+fn nonblocking_accept_waits_for_the_complete_body_and_rejects_truncation() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    for complete in [true, false] {
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        server.set_nonblocking(true).unwrap();
+        client
+            .write_all(b"POST /embeddings HTTP/1.1\r\nContent-Length: 2\r\n\r\n{")
+            .unwrap();
+
+        let reader = thread::spawn(move || read_request(&mut server));
+        if complete {
+            // Force a fragmented request without assuming TCP packet boundaries.
+            thread::sleep(Duration::from_millis(20));
+            client.write_all(b"}").unwrap();
+        }
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let request = reader.join().unwrap();
+        if complete {
+            assert_eq!(request.unwrap().body, b"{}");
+        } else {
+            assert!(request.is_none());
+        }
+    }
 }
 
 fn find_header_end(buffer: &[u8]) -> Option<usize> {

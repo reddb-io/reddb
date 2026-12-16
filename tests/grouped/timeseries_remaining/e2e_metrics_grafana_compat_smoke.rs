@@ -110,7 +110,6 @@ fn first_value(response: &JsonValue) -> &str {
 
 #[test]
 fn grafana_prometheus_datasource_panels_render_representative_metrics() {
-    let _lock = crate::timeseries_remaining_shared::metrics_env_lock();
     let rt = RedDBRuntime::in_memory().expect("runtime");
     exec(
         &rt,
@@ -270,11 +269,10 @@ fn grafana_prometheus_datasource_panels_render_representative_metrics() {
 
 #[test]
 fn grafana_smoke_surfaces_cardinality_rejection_visibility() {
-    let _lock = crate::timeseries_remaining_shared::metrics_env_lock();
-    let _budget = crate::timeseries_remaining_shared::EnvGuard::set(
-        "REDDB_METRICS_MAX_SERIES_PER_METRIC",
-        "1",
-    );
+    crate::timeseries_remaining_shared::with_metrics_budget("1", check_cardinality_rejection);
+}
+
+fn check_cardinality_rejection() {
     let rt = RedDBRuntime::in_memory().expect("runtime");
     exec(&rt, "CREATE METRICS sre RETENTION 30 d");
 

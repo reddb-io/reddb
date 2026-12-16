@@ -149,6 +149,23 @@ fn replay_round(round: u32) {
 
 #[test]
 fn concurrent_migration_replay_keeps_system_trees_and_ddl_healthy() {
+    // Keep all four writers racing on the same catalog. Allow for durable
+    // flushes on a busy disk without changing any other test's lock timeout.
+    const KEY: &str = "REDDB_CONCURRENCY_LOCKING_DEADLOCK_TIMEOUT_MS";
+    if std::env::var(KEY).as_deref() != Ok("30000") {
+        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args(["--exact", std::thread::current().name().expect("test name")])
+            .env(KEY, "30000")
+            .output()
+            .expect("run concurrent migrations");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
     // Two rounds make the regression near-certain to surface. A torn tree
     // can also send the rebuild into an endless leaf walk (the server
     // "wedge" in #2376), so each round runs under a watchdog.

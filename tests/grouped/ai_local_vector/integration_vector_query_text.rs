@@ -8,7 +8,7 @@ use reddb::storage::query::UnifiedRecord;
 use reddb::{RedDBResult, RedDBRuntime};
 use reddb_types::Value;
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::TcpListener;
 use std::sync::Arc;
 use std::thread;
@@ -85,8 +85,7 @@ fn spawn_mock_embedding_server(embedding: &[f32]) -> (String, thread::JoinHandle
 
     let handle = thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("mock server should accept");
-        let mut buffer = [0u8; 4096];
-        let _ = stream.read(&mut buffer);
+        super::ai_provider::read_request(&mut stream).expect("complete embedding request");
         let response = format!(
             "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
             body.len(),

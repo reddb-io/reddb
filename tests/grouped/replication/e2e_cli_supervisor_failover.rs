@@ -24,6 +24,16 @@ use reddb::grpc::proto::supervisor::SupervisorStatusRequest;
 use reddb::grpc::proto::tonic::{Code, Request};
 use reddb::grpc::proto::Empty;
 
+// Give the three processes time for durable heartbeats on a busy disk
+// while preserving the ten-second limit from SIGKILL to accepted write.
+const SUPERVISOR_TIMINGS: [(&str, &str); 5] = [
+    ("REDDB_SUPERVISOR_HEARTBEAT_MS", "200"),
+    ("REDDB_SUPERVISOR_ELECTION_TIMEOUT_MS", "1500"),
+    ("REDDB_SUPERVISOR_ELECTION_JITTER_MS", "300"),
+    ("REDDB_SUPERVISOR_LEASE_WINDOW_MS", "5000"),
+    ("REDDB_SUPERVISOR_LEASE_SAFETY_MARGIN_MS", "4000"),
+];
+
 fn red_binary() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_red"))
 }
@@ -141,11 +151,7 @@ fn spawn_cli_witness(
         format!("http://127.0.0.1:{grpc_port}"),
     )
     .env("REDDB_SUPERVISOR_PEERS", peers)
-    .env("REDDB_SUPERVISOR_HEARTBEAT_MS", "50")
-    .env("REDDB_SUPERVISOR_ELECTION_TIMEOUT_MS", "220")
-    .env("REDDB_SUPERVISOR_ELECTION_JITTER_MS", "60")
-    .env("REDDB_SUPERVISOR_LEASE_WINDOW_MS", "900")
-    .env("REDDB_SUPERVISOR_LEASE_SAFETY_MARGIN_MS", "500")
+    .envs(SUPERVISOR_TIMINGS)
     .stdout(Stdio::from(out))
     .stderr(Stdio::from(err));
     let child = cmd.spawn().expect("spawn witness child");
@@ -187,11 +193,7 @@ fn spawn_cli_data_node(
             format!("http://127.0.0.1:{grpc_port}"),
         )
         .env("REDDB_SUPERVISOR_PEERS", peers)
-        .env("REDDB_SUPERVISOR_HEARTBEAT_MS", "50")
-        .env("REDDB_SUPERVISOR_ELECTION_TIMEOUT_MS", "220")
-        .env("REDDB_SUPERVISOR_ELECTION_JITTER_MS", "60")
-        .env("REDDB_SUPERVISOR_LEASE_WINDOW_MS", "900")
-        .env("REDDB_SUPERVISOR_LEASE_SAFETY_MARGIN_MS", "500")
+        .envs(SUPERVISOR_TIMINGS)
         .env("RED_BACKUP_ON_SHUTDOWN", "false");
     if sync_quorum {
         cmd.env("RED_REPLICATION_QUORUM_MODE", "sync")
@@ -321,12 +323,13 @@ fn cli_multiprocess_two_data_plus_witness_sigkill_automatic_failover() {
                     .await
                 {
                     if resp.into_inner().commit_watermark > 0 {
-                        break;
+                        return;
                     }
                 }
             }
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
+        panic!("witness did not observe a committed write");
     });
 
     // 4. OS-LEVEL HARD KILL OF PRIMARY PROCESS (`SIGKILL` / `TerminateProcess`)!
@@ -335,52 +338,69 @@ fn cli_multiprocess_two_data_plus_witness_sigkill_automatic_failover() {
 
     // 5. Poll Replica OS process until it automatically promotes AND accepts
     //    a real HTTP write with ZERO restart!
-    let post_write_ms = loop {
-        assert!(
-            t_kill.elapsed() < Duration::from_secs(10),
-            "replica OS process did not auto-promote after primary SIGKILL\nreplica log:\n{}\nwitness log:\n{}",
-            replica.read_log(),
-            witness.read_log()
-        );
-        if let Ok((200, _)) = http_request(
-            r_http,
-            "POST",
-            "/query",
-            Some(
-                r#"{"query":"INSERT INTO mp_orders (id, note) VALUES (21, 'post-sigkill')","commit_policy":"local"}"#,
-            ),
-        ) {
-            break t_kill.elapsed().as_millis();
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
-
-    let (status_code, count_body) = http_request(
-        r_http,
-        "POST",
-        "/query",
-        Some(r#"{"query":"SELECT COUNT(*) AS cnt FROM mp_orders"}"#),
-    )
-    .expect("count after sigkill failover");
-    assert_eq!(status_code, 200, "{count_body}");
-    assert!(
-        count_body.contains("21"),
-        "expected all 20 pre-SIGKILL ack_n=1 rows + 1 post-failover row (21 total), got: {count_body}"
-    );
-
     let new_term = rt.block_on(async {
         let mut client = RedDbSupervisorClient::connect(r_addr.clone())
             .await
-            .expect("connect promoted replica supervisor");
-        let st = client
-            .supervisor_status(Request::new(SupervisorStatusRequest {}))
-            .await
-            .expect("status")
-            .into_inner();
-        assert_eq!(st.role, "primary");
-        assert!(st.term >= 2);
-        st.term
+            .expect("connect surviving replica supervisor");
+        loop {
+            assert!(
+                t_kill.elapsed() < Duration::from_secs(10),
+                "replica did not promote after SIGKILL\nreplica: {}\nwitness: {}",
+                replica.read_log(),
+                witness.read_log()
+            );
+            let st = client
+                .supervisor_status(Request::new(SupervisorStatusRequest {}))
+                .await
+                .expect("status")
+                .into_inner();
+            if st.role == "primary" && st.lease_valid {
+                assert!(st.term >= 2);
+                break st.term;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     });
+
+    // A lost response does not prove rollback. Issue the first write exactly once.
+    let (code, body) = http_request(
+        r_http,
+        "POST",
+        "/query",
+        Some(
+            r#"{"query":"INSERT INTO mp_orders (id, note) VALUES (21, 'post-sigkill')","commit_policy":"local"}"#,
+        ),
+    )
+    .expect("first write after promotion");
+    assert_eq!(code, 200, "{body}");
+    let elapsed = t_kill.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "failover took {elapsed:?}"
+    );
+    let post_write_ms = elapsed.as_millis();
+
+    let (status_code, rows_body) = http_request(
+        r_http,
+        "POST",
+        "/query",
+        Some(r#"{"query":"SELECT id, note FROM mp_orders ORDER BY id"}"#),
+    )
+    .expect("rows after sigkill failover");
+    assert_eq!(status_code, 200, "{rows_body}");
+    let response: serde_json::Value = serde_json::from_str(&rows_body).expect("row response");
+    let rows = response["result"]["records"].as_array().expect("records");
+    assert_eq!(rows.len(), 21, "{rows_body}");
+    for (index, row) in rows.iter().enumerate() {
+        let id = index + 1;
+        assert_eq!(row["values"]["id"], id, "{row}");
+        let expected = if id == 21 {
+            "post-sigkill".to_string()
+        } else {
+            format!("mp-{id}")
+        };
+        assert_eq!(row["values"]["note"], expected, "{row}");
+    }
 
     println!(
         "[BENCHMARK][OS-MultiProcess-SIGKILL][2-Data+1-Witness] first_post_failover_http_write_ms={post_write_ms} new_term={new_term} rows_preserved=20/20"

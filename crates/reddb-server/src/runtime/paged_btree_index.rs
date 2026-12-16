@@ -2970,6 +2970,9 @@ mod tests {
         let (_directory, runtime, _options) = fixture();
         let store = runtime.db().store();
         let manager = store.get_collection("ordered_rows").expect("collection");
+        // A resident scan holds a segment lock instead of a paged cursor.
+        // Check the fixture before stopping the reader inside its callback.
+        assert!(manager.has_backing(), "the walk must use the on-disk base");
         let mut ids = Vec::new();
         manager
             .try_for_each_entity(usize::MAX, |entity| {
@@ -2989,7 +2992,9 @@ mod tests {
                     if !reported {
                         reported = true;
                         walking.send(()).expect("walk started");
-                        finished.recv().expect("walk released");
+                        finished
+                            .recv_timeout(Duration::from_secs(30))
+                            .expect("walk released");
                     }
                     true
                 })

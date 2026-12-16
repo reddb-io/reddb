@@ -252,52 +252,53 @@ async fn disconnect_with_backpressured_output_stream_rolls_back_the_session() {
     use reddb::{EntityId, UnifiedEntity};
     use reddb_types::Value;
 
-    tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        let directory = tempfile::tempdir().expect("stream directory");
-        let options = RedDBOptions::persistent(directory.path().join("stream.rdb"))
-            .with_storage_profile(reddb::storage::StorageProfileSelection {
-                deploy_profile: reddb::storage::DeployProfile::Embedded,
-                packaging: reddb::storage::StoragePackaging::OperationalDirectory,
-                replica_count: 0,
-                managed_backup: false,
-                wal_retention: false,
-            })
-            .expect("paged stream store");
-        let runtime = Arc::new(RedDBRuntime::with_options(options).expect("stream runtime"));
-        let auth = Arc::new(
-            reddb::auth::AuthStore::with_vault_passphrase(
-                reddb::auth::AuthConfig {
-                    vault_enabled: true,
-                    ..reddb::auth::AuthConfig::default()
-                },
-                runtime.db().store().pager().expect("stream pager").clone(),
-                "synthetic-stream-password",
+    let directory = tempfile::tempdir().expect("stream directory");
+    let options = RedDBOptions::persistent(directory.path().join("stream.rdb"))
+        .with_storage_profile(reddb::storage::StorageProfileSelection {
+            deploy_profile: reddb::storage::DeployProfile::Embedded,
+            packaging: reddb::storage::StoragePackaging::OperationalDirectory,
+            replica_count: 0,
+            managed_backup: false,
+            wal_retention: false,
+        })
+        .expect("paged stream store");
+    let runtime = Arc::new(RedDBRuntime::with_options(options).expect("stream runtime"));
+    let auth = Arc::new(
+        reddb::auth::AuthStore::with_vault_passphrase(
+            reddb::auth::AuthConfig {
+                vault_enabled: true,
+                ..reddb::auth::AuthConfig::default()
+            },
+            runtime.db().store().pager().expect("stream pager").clone(),
+            "synthetic-stream-password",
+        )
+        .expect("unsealed stream vault"),
+    );
+    auth.ensure_vault_secret_key();
+    runtime.set_auth_store(auth);
+    let (addr, runtime) = start_server_with_runtime(runtime).await;
+    runtime
+        .execute_query("SET SECRET token = 'original'")
+        .expect("seed secret");
+    let store = runtime.db().store();
+    // Exceed TCP buffers and the bounded outbound queue so the worker
+    // remains active after the session's transaction responses arrive.
+    let payload = "x".repeat(32_768);
+    let rows = (0..1024_i64)
+        .map(|id| {
+            UnifiedEntity::table_row(
+                EntityId::new(0),
+                "sink",
+                u64::try_from(id).expect("positive row ID"),
+                vec![Value::Integer(id), Value::text(payload.clone())],
             )
-            .expect("unsealed stream vault"),
-        );
-        auth.ensure_vault_secret_key();
-        runtime.set_auth_store(auth);
-        let (addr, runtime) = start_server_with_runtime(runtime).await;
-        runtime
-            .execute_query("SET SECRET token = 'original'")
-            .expect("seed secret");
-        let store = runtime.db().store();
-        // Exceed TCP buffers and the bounded outbound queue so the worker
-        // remains active after the session's transaction responses arrive.
-        let payload = "x".repeat(32_768);
-        for id in 0..1024_i64 {
-            store
-                .insert_auto(
-                    "sink",
-                    UnifiedEntity::table_row(
-                        EntityId::new(0),
-                        "sink",
-                        u64::try_from(id).expect("positive row ID"),
-                        vec![Value::Integer(id), Value::text(payload.clone())],
-                    ),
-                )
-                .expect("stream row");
-        }
+        })
+        .collect();
+    let inserted = store.bulk_insert("sink", rows).expect("stream rows");
+    assert_eq!(inserted.len(), 1024);
+
+    // Bound the protocol exchange and rollback independently of disk setup.
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
         let mut socket = TcpStream::connect(addr).await.expect("stream socket");
         handshake_anonymous(&mut socket).await;
         for frame in [

@@ -289,8 +289,10 @@ async fn disconnected_session_cancels_blocking_query_and_releases_execution_perm
 /// the queue wait must not count toward the deadline.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn queue_read_wait_longer_than_execution_deadline_keeps_readiness() {
-    const DEADLINE_MS: u64 = 100;
-    const WAIT_MS: u64 = 600;
+    // Leave time for the worker to start under load. Prove below that
+    // the watchdog actually checked the parked ticket during the wait.
+    const DEADLINE_MS: u64 = 1_000;
+    const WAIT_MS: u64 = 2 * DEADLINE_MS;
 
     let runtime = std::sync::Arc::new(RedDBRuntime::in_memory().expect("runtime"));
     runtime.configure_execution_admission(4, 4, DEADLINE_MS);
@@ -338,6 +340,10 @@ async fn queue_read_wait_longer_than_execution_deadline_keeps_readiness() {
     assert!(
         started.elapsed() >= std::time::Duration::from_millis(WAIT_MS),
         "the read must have parked past the {DEADLINE_MS}ms execution deadline"
+    );
+    assert!(
+        runtime.execution_watchdog().parked_checks() > 0,
+        "the watchdog must observe the suspended read"
     );
     assert!(runtime.execution_watchdog().is_ready());
 

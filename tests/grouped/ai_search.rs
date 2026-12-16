@@ -60,6 +60,9 @@ mod e2e_vector_geo_filter;
 #[path = "ai_local_vector/integration_vector_query_text_local.rs"]
 mod integration_vector_query_text_local;
 
+#[path = "../support/mock_ai_provider.rs"]
+mod ai_provider;
+
 #[path = "ai_search/mock_ai_provider.rs"]
 mod mock_ai_provider;
 

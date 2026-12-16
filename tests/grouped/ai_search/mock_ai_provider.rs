@@ -1,7 +1,4 @@
-#[path = "../../support/mock_ai_provider.rs"]
-mod mock_ai_provider;
-
-use mock_ai_provider::{MockAiErrorKind, MockAiProvider, MockAiProviderConfig};
+use super::ai_provider::{MockAiErrorKind, MockAiProvider, MockAiProviderConfig};
 
 #[test]
 fn mock_ai_provider_serves_openai_compatible_embeddings_and_counts_inputs() {

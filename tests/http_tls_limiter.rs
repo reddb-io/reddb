@@ -112,6 +112,14 @@ fn wait_for_limiter(server: &RedDBServer, target: usize) -> bool {
 }
 
 fn tls_get(addr: &str, client_cfg: Arc<rustls::ClientConfig>, path: &str) -> String {
+    timed_tls_get(addr, client_cfg, path).0
+}
+
+fn timed_tls_get(
+    addr: &str,
+    client_cfg: Arc<rustls::ClientConfig>,
+    path: &str,
+) -> (String, Duration) {
     let server_name: ServerName<'static> = ServerName::try_from("localhost").unwrap();
     let mut conn = rustls::ClientConnection::new(client_cfg, server_name).unwrap();
     let mut tcp = TcpStream::connect(addr).expect("tcp connect");
@@ -123,13 +131,15 @@ fn tls_get(addr: &str, client_cfg: Arc<rustls::ClientConfig>, path: &str) -> Str
     let write_res = stream
         .write_all(req.as_bytes())
         .and_then(|_| stream.flush());
+    // The handler deadline starts after the handshake and request delivery.
+    let sent = Instant::now();
     let mut buf = Vec::new();
     let read_res = stream.read_to_end(&mut buf);
     // Surface both results into the body string for the assertion in
     // the rejection test — a closed raw socket either errors on write
     // or returns an empty body.
     let body = String::from_utf8_lossy(&buf).to_string();
-    if body.is_empty() {
+    let response = if body.is_empty() {
         format!(
             "<no-body write={:?} read={:?}>",
             write_res.is_err(),
@@ -137,7 +147,8 @@ fn tls_get(addr: &str, client_cfg: Arc<rustls::ClientConfig>, path: &str) -> Str
         )
     } else {
         body
-    }
+    };
+    (response, sent.elapsed())
 }
 
 fn spawn_tls_get(
@@ -247,9 +258,7 @@ fn tls_handler_deadline_emits_503_then_recovers() {
     server.set_test_slow_inject_ms(inject_ms);
 
     let client_cfg = client_config_trusting(&cert_der);
-    let start = Instant::now();
-    let body = tls_get(&addr, Arc::clone(&client_cfg), "/__test/timed-out-query");
-    let elapsed = start.elapsed();
+    let (body, elapsed) = timed_tls_get(&addr, Arc::clone(&client_cfg), "/__test/timed-out-query");
 
     assert!(
         body.starts_with("HTTP/1.1 503"),
