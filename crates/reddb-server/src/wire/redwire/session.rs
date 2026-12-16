@@ -2356,13 +2356,7 @@ mod tests {
 
     use crate::runtime::RedDBRuntime;
     use std::cell::Cell;
-    use std::sync::{Mutex, OnceLock};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    fn env_lock() -> &'static Mutex<()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
-    }
 
     fn all_message_kinds() -> Vec<MessageKind> {
         (u8::MIN..=u8::MAX)
@@ -2560,34 +2554,6 @@ mod tests {
         assert_eq!(visible_rows("globex"), 1);
         assert!(crate::runtime::execution_context::current_tenant().is_none());
         assert!(crate::runtime::execution_context::current_auth_identity().is_none());
-    }
-
-    struct EnvGuard {
-        previous: Vec<(&'static str, Option<String>)>,
-    }
-
-    impl EnvGuard {
-        fn set(vars: &[(&'static str, &'static str)]) -> Self {
-            let previous = vars
-                .iter()
-                .map(|(key, _)| (*key, std::env::var(key).ok()))
-                .collect();
-            for (key, value) in vars {
-                std::env::set_var(key, value);
-            }
-            Self { previous }
-        }
-    }
-
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            for (key, value) in self.previous.iter().rev() {
-                match value {
-                    Some(value) => std::env::set_var(key, value),
-                    None => std::env::remove_var(key),
-                }
-            }
-        }
     }
 
     fn temp_data_path(name: &str) -> std::path::PathBuf {
@@ -3055,8 +3021,9 @@ mod tests {
 
     #[test]
     fn cancelled_redwire_query_releases_shared_query_capacity() {
-        let _lock = env_lock().lock().expect("environment lock");
-        let _env = EnvGuard::set(&[("RED_MAX_CONCURRENT_QUERIES", "1")]);
+        if crate::ran_with_test_env(&[("RED_MAX_CONCURRENT_QUERIES", "1")]) {
+            return;
+        }
         let runtime = RedDBRuntime::in_memory().expect("runtime");
         let prepared = PreparedRegistry::new();
         let query = reddb_wire::redwire::build_query_frame(100, "SELECT 1 AS healthy")
@@ -3182,12 +3149,13 @@ mod tests {
 
     #[test]
     fn redwire_query_with_params_request_policy_strengthens_to_ack_n() {
-        let _env_lock = env_lock().lock().expect("env lock");
-        let _env = EnvGuard::set(&[
+        if crate::ran_with_test_env(&[
             ("RED_PRIMARY_COMMIT_POLICY", "local"),
             ("RED_REPLICATION_ACK_TIMEOUT_MS", "20"),
             ("RED_COMMIT_FAIL_ON_TIMEOUT", "false"),
-        ]);
+        ]) {
+            return;
+        }
         let data_path = temp_data_path("request-ack-n");
         let runtime = RedDBRuntime::with_options(
             crate::api::RedDBOptions::persistent(&data_path)
@@ -3219,8 +3187,9 @@ mod tests {
 
     #[test]
     fn redwire_query_with_params_rejects_request_policy_below_floor() {
-        let _env_lock = env_lock().lock().expect("env lock");
-        let _env = EnvGuard::set(&[("RED_PRIMARY_COMMIT_POLICY", "quorum")]);
+        if crate::ran_with_test_env(&[("RED_PRIMARY_COMMIT_POLICY", "quorum")]) {
+            return;
+        }
         let runtime = RedDBRuntime::with_options(
             crate::api::RedDBOptions::in_memory().with_replication(
                 crate::replication::ReplicationConfig::primary()
@@ -3269,8 +3238,9 @@ mod tests {
     /// Request seam existed.
     #[test]
     fn redwire_query_with_params_read_ignores_request_policy_below_floor() {
-        let _env_lock = env_lock().lock().expect("env lock");
-        let _env = EnvGuard::set(&[("RED_PRIMARY_COMMIT_POLICY", "quorum")]);
+        if crate::ran_with_test_env(&[("RED_PRIMARY_COMMIT_POLICY", "quorum")]) {
+            return;
+        }
         let runtime = RedDBRuntime::with_options(
             crate::api::RedDBOptions::in_memory().with_replication(
                 crate::replication::ReplicationConfig::primary()

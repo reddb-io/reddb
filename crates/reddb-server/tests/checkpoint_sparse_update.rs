@@ -669,7 +669,24 @@ fn same_collection_pending_pressure_keeps_checkpoint_incremental() {
         }
         panic!("payload tree missing");
     };
-    let root_before = root();
+    // An incremental upsert may split the root. Check the reachable leaves
+    // themselves so a root split passes but a full rewrite cannot.
+    let leaves = || {
+        use reddb_server::storage::engine::{BTree, PageType};
+        let db = runtime.db();
+        let store = db.store();
+        let pager = store.pager().expect("pager");
+        let tree = BTree::with_root(std::sync::Arc::clone(pager), root());
+        let mut leaves = std::collections::BTreeMap::new();
+        for id in tree.retired_pages().expect("reachable pages") {
+            let page = pager.read_page(id).expect("payload page");
+            if page.page_type().expect("page type") == PageType::BTreeLeaf {
+                leaves.insert(id, page.as_bytes().to_vec());
+            }
+        }
+        leaves
+    };
+    let before = leaves();
     set_current_connection_id(941);
     runtime
         .execute_query("BEGIN")
@@ -685,10 +702,17 @@ fn same_collection_pending_pressure_keeps_checkpoint_incremental() {
     runtime
         .checkpoint()
         .expect("checkpoint with pending writer");
-    assert_eq!(
-        root(),
-        root_before,
-        "checkpoint rebuilt unchanged payload history after bounded proof pressure"
+    let after = leaves();
+    let retained = before
+        .iter()
+        .filter(|(id, bytes)| after.get(*id) == Some(*bytes))
+        .count();
+    // Only 1,100 of 4,000 contiguous keys changed. Even allowing for splits,
+    // a majority of the original leaves must remain byte-for-byte intact.
+    assert!(
+        retained > before.len() / 2,
+        "checkpoint retained {retained} of {} original payload leaves",
+        before.len()
     );
     set_current_connection_id(941);
     runtime

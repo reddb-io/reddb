@@ -37,6 +37,8 @@ struct State {
     /// blocked sync commit waiters abort immediately instead of hanging until
     /// their full timeout expires.
     cancelled: bool,
+    #[cfg(test)]
+    parked: Option<std::sync::mpsc::Sender<()>>,
 }
 
 /// Outcome counters for /metrics. PLAN.md Phase 11.4 — operators
@@ -88,6 +90,13 @@ pub enum AwaitOutcome {
 impl CommitWaiter {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn next_park(&self) -> std::sync::mpsc::Receiver<()> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.state.lock().expect("commit waiter mutex").parked = Some(tx);
+        rx
     }
 
     /// Replica reports it has durably persisted up to `lsn`.
@@ -186,6 +195,11 @@ impl CommitWaiter {
                 return AwaitOutcome::TimedOut { observed, required };
             }
             let remaining = deadline - now;
+            // cancel_all acquires the same mutex after the condvar parks.
+            #[cfg(test)]
+            if let Some(ready) = state.parked.take() {
+                ready.send(()).expect("waiter observer");
+            }
             let (next_state, _wait_result) = self
                 .cond
                 .wait_timeout(state, remaining)

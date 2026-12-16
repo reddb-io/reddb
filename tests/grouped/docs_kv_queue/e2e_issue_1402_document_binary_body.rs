@@ -127,7 +127,7 @@ fn explicit_true_observable_behaviour_matches_default() {
         for row in &rows.result.records {
             observed.push((
                 text_field(row, "level"),
-                text_field(row, "body.LEVEL"),
+                text_field(row, "body.level"),
                 match row.get("JSON_EXTRACT(body, '$.level')") {
                     Some(Value::Text(v)) => v.to_string(),
                     other => format!("{other:?}"),

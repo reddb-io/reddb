@@ -21,15 +21,16 @@
 //! frame-construction discipline back to inline `Frame::new` calls
 //! at every dispatch site.
 //!
-//! ```ignore
+//! ```rust
 //! use reddb_wire::redwire::{FrameBuilder, MessageKind};
 //!
-//! let frame = FrameBuilder::reply_to(request.correlation_id)
+//! let frame = FrameBuilder::reply_to(1)
 //!     .kind(MessageKind::Result)
-//!     .payload(body)
+//!     .payload(b"result".to_vec())
 //!     .stream_id(42)
 //!     .more_frames(false)
 //!     .build()?;
+//! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
 //! The builder is engine-free — it only depends on [`Frame`],

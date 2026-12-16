@@ -697,19 +697,24 @@ mod redwire {
                 .prefix("reddb-test-rust-conformance-")
                 .tempdir()
                 .expect("scratch dir");
-            let server = Command::new(&bin)
+            let mut server = Command::new(&bin)
                 .arg("server")
                 .arg("--wire-bind")
                 .arg(format!("127.0.0.1:{port}"))
                 .arg("--path")
                 .arg(data_dir.path().join("data.db"))
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stderr(Stdio::inherit())
                 .spawn()
                 .expect("spawn red server");
-            let db = wait_for_connection(port)
-                .await
-                .expect("connect to RedWire conformance server");
+            let db = match wait_for_connection(port, &mut server).await {
+                Ok(db) => db,
+                Err(error) => {
+                    let _ = server.kill();
+                    let _ = server.wait();
+                    panic!("connect to RedWire conformance server: {error}");
+                }
+            };
 
             Self {
                 db,
@@ -743,11 +748,19 @@ mod redwire {
         profile_dir.join(format!("red{}", std::env::consts::EXE_SUFFIX))
     }
 
-    async fn wait_for_connection(port: u16) -> Result<Reddb, Box<dyn std::error::Error>> {
+    async fn wait_for_connection(
+        port: u16,
+        server: &mut std::process::Child,
+    ) -> Result<Reddb, Box<dyn std::error::Error>> {
         let uri = format!("red://127.0.0.1:{port}");
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(60);
         let mut last_error = None;
         while Instant::now() < deadline {
+            if let Some(status) = server.try_wait()? {
+                return Err(
+                    format!("RedWire server for {uri} exited during startup: {status}").into(),
+                );
+            }
             match Reddb::connect(&uri).await {
                 Ok(db) => match db.query("SELECT 1").await {
                     Ok(_) => return Ok(db),

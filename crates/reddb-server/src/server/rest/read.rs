@@ -1,6 +1,6 @@
 use super::*;
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use hmac::{Hmac, KeyInit, Mac};
+use reddb_types::encoding::base64::Base64;
 use sha2::Sha256;
 use std::sync::OnceLock;
 
@@ -55,10 +55,10 @@ impl Bookmark {
         mac.update(payload.as_bytes());
         let mut bytes = mac.finalize().into_bytes().to_vec();
         bytes.extend(payload.as_bytes());
-        URL_SAFE_NO_PAD.encode(bytes)
+        Base64::UrlSafeNoPad.encode(bytes)
     }
     fn decode(&self, encoded: &str, count: usize) -> Result<Vec<JsonValue>> {
-        let raw = URL_SAFE_NO_PAD.decode(encoded).map_err(|_| bad())?;
+        let raw = Base64::UrlSafeNoPad.decode(encoded).ok_or_else(bad)?;
         let (tag, data) = raw.split_at_checked(32).ok_or_else(bad)?;
         let mut mac = self.0.clone();
         mac.update(data);

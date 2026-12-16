@@ -48,6 +48,18 @@ runs:
           --connect-timeout 20 \
           --max-time 300 \
           "${URL}" -o "${DEST}/protoc.zip"
+        case "$ASSET" in
+          protoc-28.3-linux-aarch_64.zip) SHA256=1de522032a8b194002fe35cab86d747848238b5e4de4f99648372079f5b46f9a ;;
+          protoc-28.3-linux-x86_64.zip) SHA256=0ad949f04a6a174da83cdcbdb36dee0a4925272a5b6d83f79a6bf9852076d53f ;;
+          protoc-28.3-osx-universal_binary.zip) SHA256=52df502b263da20f3311b23b5c6553d10cc25c6ebb85df381d80a2806b6a698b ;;
+          protoc-28.3-win64.zip) SHA256=ce64f49bdeddef49ce4bd313a8f59bcf92fcf67b5831efbf66170386d2e66948 ;;
+          *) echo "missing protoc checksum for $ASSET" >&2; exit 1 ;;
+        esac
+        if command -v sha256sum >/dev/null; then
+          echo "$SHA256  $DEST/protoc.zip" | sha256sum -c -
+        else
+          echo "$SHA256  $DEST/protoc.zip" | shasum -a 256 -c -
+        fi
         if command -v unzip >/dev/null 2>&1; then
           unzip -o "${DEST}/protoc.zip" -d "${DEST}" >/dev/null
         elif command -v 7z >/dev/null 2>&1; then

@@ -10,10 +10,11 @@ fn physical_rows(runtime: &RedDBRuntime, table: &str) -> usize {
         .store()
         .get_collection(table)
         .expect("fixture collection exists")
-        .for_each_entity(|_| {
+        .try_for_each_physical_with_metadata(|_, _| {
             count += 1;
             true
-        });
+        })
+        .expect("count resident and checkpointed versions");
     count
 }
 

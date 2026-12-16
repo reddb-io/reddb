@@ -379,56 +379,12 @@ impl std::fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
-/// Levenshtein distance for suggestion generation.
-/// Standard dynamic programming O(n*m) with a flat Vec.
-pub fn levenshtein(a: &str, b: &str) -> usize {
-    let a_len = a.len();
-    let b_len = b.len();
-
-    if a_len == 0 {
-        return b_len;
-    }
-    if b_len == 0 {
-        return a_len;
-    }
-
-    let width = b_len + 1;
-    let mut matrix = vec![0usize; (a_len + 1) * width];
-
-    // Initialize first row and column
-    for i in 0..=a_len {
-        matrix[i * width] = i;
-    }
-    for (j, item) in matrix.iter_mut().enumerate().take(b_len + 1) {
-        *item = j;
-    }
-
-    let a_bytes = a.as_bytes();
-    let b_bytes = b.as_bytes();
-
-    for i in 1..=a_len {
-        for j in 1..=b_len {
-            let cost = if a_bytes[i - 1] == b_bytes[j - 1] {
-                0
-            } else {
-                1
-            };
-
-            let delete = matrix[(i - 1) * width + j] + 1;
-            let insert = matrix[i * width + (j - 1)] + 1;
-            let substitute = matrix[(i - 1) * width + (j - 1)] + cost;
-
-            matrix[i * width + j] = delete.min(insert).min(substitute);
-        }
-    }
-
-    matrix[a_len * width + b_len]
-}
+pub use reddb_types::text::levenshtein;
 
 /// Generate suggestions for a mistyped string from candidates.
 /// Returns up to `max_results` candidates sorted by ascending distance.
 pub fn suggest(input: &str, candidates: &[&str], max_results: usize) -> Vec<String> {
-    let threshold = 3.max(input.len() / 2);
+    let threshold = 3.max(input.chars().count() / 2);
     let mut scored: Vec<(usize, &str)> = candidates
         .iter()
         .map(|&c| (levenshtein(input, c), c))

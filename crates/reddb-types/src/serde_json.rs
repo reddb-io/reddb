@@ -1,4 +1,4 @@
-use crate::utils::json::{parse_json, JsonValue};
+use crate::utils::json::{decimal_f64, parse_json, valid_number, JsonValue, I64_RANGE};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::ops::{Index, IndexMut};
@@ -33,17 +33,25 @@ impl Value {
 
     pub fn as_f64(&self) -> Option<f64> {
         match self {
-            Value::Number(n) => Some(*n),
+            Value::Number(n) => n.is_finite().then_some(*n),
             Value::Integer(n) => Some(*n as f64),
-            Value::Decimal(n) => n.parse::<f64>().ok(),
+            Value::Decimal(n) => decimal_f64(n),
             _ => None,
         }
+    }
+
+    /// Allow ordinary rounding, but never turn a finite, nonzero value
+    /// into infinity or zero when narrowing a coordinate.
+    pub fn as_f32(&self) -> Option<f32> {
+        let n = self.as_f64()?;
+        let narrowed = n as f32;
+        (narrowed.is_finite() && (narrowed != 0.0 || n == 0.0)).then_some(narrowed)
     }
 
     pub fn as_i64(&self) -> Option<i64> {
         match self {
             Value::Integer(n) => Some(*n),
-            Value::Number(n) => Some(*n as i64),
+            Value::Number(n) if I64_RANGE.contains(n) => Some(*n as i64),
             Value::Decimal(n) => n.parse::<i64>().ok(),
             _ => None,
         }
@@ -52,7 +60,7 @@ impl Value {
     pub fn as_u64(&self) -> Option<u64> {
         match self {
             Value::Integer(n) if *n >= 0 => Some(*n as u64),
-            Value::Number(n) if *n >= 0.0 => Some(*n as u64),
+            Value::Number(n) if (0.0..(u64::MAX as f64)).contains(n) => Some(*n as u64),
             Value::Decimal(n) => n.parse::<u64>().ok(),
             _ => None,
         }
@@ -89,13 +97,17 @@ impl Value {
 
     pub fn to_string_compact(&self) -> String {
         let mut out = String::new();
-        self.write_compact(&mut out);
+        if self.write_compact_to(&mut out).is_err() {
+            return "null".to_string();
+        }
         out
     }
 
     pub fn to_string_pretty(&self) -> String {
         let mut out = String::new();
-        self.write_pretty(&mut out, 0);
+        if self.write_pretty(&mut out, 0).is_err() {
+            return "null".to_string();
+        }
         out
     }
 
@@ -110,25 +122,25 @@ impl Value {
         Some(out.value)
     }
 
-    fn write_compact(&self, out: &mut String) {
-        self.write_compact_to(out)
-            .expect("writing JSON to a String cannot fail");
-    }
-
     /// Write canonical compact JSON to a fallible sink without an intermediate string.
     pub fn write_compact_to<W: fmt::Write + ?Sized>(&self, out: &mut W) -> fmt::Result {
         match self {
             Value::Null => out.write_str("null")?,
             Value::Bool(value) => out.write_str(if *value { "true" } else { "false" })?,
             Value::Integer(value) => write_i64(out, *value)?,
+            Value::Number(value) if !value.is_finite() => return Err(fmt::Error),
             Value::Number(value) => {
-                if value.fract() == 0.0 {
+                let integral = value.fract() == 0.0;
+                if integral && I64_RANGE.contains(value) {
                     write_i64(out, *value as i64)?;
+                } else if integral {
+                    write!(out, "{value:.0}")?;
                 } else {
                     write!(out, "{value}")?;
                 }
             }
-            Value::Decimal(value) => out.write_str(value)?,
+            Value::Decimal(value) if valid_number(value) => out.write_str(value)?,
+            Value::Decimal(_) => return Err(fmt::Error),
             Value::String(value) => write_quoted_string(out, value)?,
             Value::Array(values) => {
                 out.write_char('[')?;
@@ -156,7 +168,7 @@ impl Value {
         Ok(())
     }
 
-    fn write_pretty(&self, out: &mut String, indent: usize) {
+    fn write_pretty(&self, out: &mut String, indent: usize) -> fmt::Result {
         match self {
             Value::Null
             | Value::Bool(_)
@@ -164,7 +176,7 @@ impl Value {
             | Value::Number(_)
             | Value::Decimal(_)
             | Value::String(_) => {
-                out.push_str(&self.to_string_compact());
+                self.write_compact_to(out)?;
             }
             Value::Array(values) => {
                 out.push('[');
@@ -175,7 +187,7 @@ impl Value {
                             out.push_str(",\n");
                         }
                         out.push_str(&"  ".repeat(indent + 1));
-                        value.write_pretty(out, indent + 1);
+                        value.write_pretty(out, indent + 1)?;
                     }
                     out.push('\n');
                     out.push_str(&"  ".repeat(indent));
@@ -194,7 +206,7 @@ impl Value {
                         out.push('"');
                         out.push_str(&escape_string(key));
                         out.push_str("\": ");
-                        value.write_pretty(out, indent + 1);
+                        value.write_pretty(out, indent + 1)?;
                     }
                     out.push('\n');
                     out.push_str(&"  ".repeat(indent));
@@ -202,6 +214,7 @@ impl Value {
                 out.push('}');
             }
         }
+        Ok(())
     }
 }
 
@@ -227,41 +240,16 @@ impl fmt::Write for BoundedJsonString {
 
 /// Write a signed 64-bit integer without `core::fmt` overhead.
 pub fn write_i64<W: fmt::Write + ?Sized>(out: &mut W, value: i64) -> fmt::Result {
-    let mut buf = [0u8; 24];
-    let neg = value < 0;
-    let mut n = value.unsigned_abs();
-    let mut pos = buf.len();
-    loop {
-        pos -= 1;
-        buf[pos] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    if neg {
-        pos -= 1;
-        buf[pos] = b'-';
-    }
-    // SAFETY: `buf[pos..]` contains only ASCII digits and optional leading '-'.
-    let s = std::str::from_utf8(&buf[pos..]).expect("ASCII decimal digits");
-    out.write_str(s)
+    let mut buf = [0; 20];
+    let digits = crate::numeric::format_i64(&mut buf, value);
+    out.write_str(std::str::from_utf8(digits).expect("ASCII decimal digits"))
 }
 
 /// Write an unsigned 64-bit integer without `core::fmt` overhead.
-pub fn write_u64<W: fmt::Write + ?Sized>(out: &mut W, mut value: u64) -> fmt::Result {
-    let mut buf = [0u8; 24];
-    let mut pos = buf.len();
-    loop {
-        pos -= 1;
-        buf[pos] = b'0' + (value % 10) as u8;
-        value /= 10;
-        if value == 0 {
-            break;
-        }
-    }
-    let s = std::str::from_utf8(&buf[pos..]).expect("ASCII decimal digits");
-    out.write_str(s)
+pub fn write_u64<W: fmt::Write + ?Sized>(out: &mut W, value: u64) -> fmt::Result {
+    let mut buf = [0; 20];
+    let digits = crate::numeric::format_u64(&mut buf, value);
+    out.write_str(std::str::from_utf8(digits).expect("ASCII decimal digits"))
 }
 
 /// Write a RFC 8259 JSON-quoted string, flushing contiguous unescaped UTF-8
@@ -620,6 +608,61 @@ mod tests {
     }
 
     #[test]
+    fn wide_integers_keep_every_digit_across_json_entry_points() {
+        for n in [
+            i64::MIN,
+            i64::MIN + 1,
+            -9_007_199_254_740_993,
+            9_007_199_254_740_993,
+            i64::MAX,
+        ] {
+            let expected = n.to_string();
+            assert_eq!(to_string(&n).unwrap(), expected);
+            assert_eq!(to_string_pretty(&n).unwrap(), expected);
+            assert_eq!(from_value::<i64>(to_value(&n)).unwrap(), n);
+            assert_eq!(from_str::<i64>(&expected).unwrap(), n);
+        }
+        for n in [
+            9_007_199_254_740_993,
+            i64::MAX as u64,
+            1 << 63,
+            u64::MAX - 1,
+            u64::MAX,
+        ] {
+            let expected = n.to_string();
+            assert_eq!(to_vec(&n).unwrap(), expected.as_bytes());
+            assert_eq!(to_value(&n).as_u64(), Some(n));
+            assert_eq!(from_value::<u64>(to_value(&n)).unwrap(), n);
+            assert_eq!(from_slice::<u64>(expected.as_bytes()).unwrap(), n);
+        }
+        assert_eq!(to_string(&usize::MAX).unwrap(), usize::MAX.to_string());
+        assert_eq!(
+            from_value::<usize>(to_value(&usize::MAX)).unwrap(),
+            usize::MAX
+        );
+        assert!(from_str::<u64>("18446744073709551616").is_err());
+        assert!(from_str::<i64>("9223372036854775808").is_err());
+    }
+
+    #[test]
+    fn nested_integers_preserve_exact_bytes_and_output_limits() {
+        let ids = vec![9_007_199_254_740_993u64, u64::MAX];
+        let document = json!({"ids": ids, "min": i64::MIN});
+        let expected =
+            r#"{"ids":[9007199254740993,18446744073709551615],"min":-9223372036854775808}"#;
+        assert_eq!(document.to_string_compact(), expected);
+        assert_eq!(
+            document
+                .to_string_compact_limited(expected.len())
+                .as_deref(),
+            Some(expected)
+        );
+        assert_eq!(document.to_string_compact_limited(expected.len() - 1), None);
+        let decoded = from_str::<Value>(expected).unwrap();
+        assert_eq!(from_value::<Vec<u64>>(decoded["ids"].clone()).unwrap(), ids);
+    }
+
+    #[test]
     fn string_and_byte_entry_points_round_trip_and_reject_bad_inputs() {
         let bytes = to_vec(&vec![1u8, 2, 3]).unwrap();
         assert_eq!(from_slice::<Vec<u8>>(&bytes).unwrap(), vec![1, 2, 3]);
@@ -715,7 +758,13 @@ impl JsonEncode for bool {
 
 impl JsonEncode for i64 {
     fn to_json_value(&self) -> Value {
-        Value::Number(*self as f64)
+        // Keep the existing Number representation for small integers. Beyond
+        // 53 bits a float cannot distinguish consecutive integer values.
+        if self.unsigned_abs() < (1 << f64::MANTISSA_DIGITS) {
+            Value::Number(*self as f64)
+        } else {
+            Value::Integer(*self)
+        }
     }
 }
 
@@ -745,13 +794,19 @@ impl JsonEncode for u32 {
 
 impl JsonEncode for u64 {
     fn to_json_value(&self) -> Value {
-        Value::Number(*self as f64)
+        if let Ok(n) = i64::try_from(*self) {
+            return n.to_json_value();
+        }
+        // Match the parser's lossless representation above i64::MAX.
+        let mut digits = String::with_capacity(20);
+        write_u64(&mut digits, *self).expect("writing to a String cannot fail");
+        Value::Decimal(digits)
     }
 }
 
 impl JsonEncode for usize {
     fn to_json_value(&self) -> Value {
-        Value::Number(*self as f64)
+        (*self as u64).to_json_value()
     }
 }
 
@@ -840,83 +895,66 @@ impl JsonDecode for bool {
     }
 }
 
+// All supported integer destinations fit in 64 bits. Widen before
+// checking the destination so float-to-int saturation cannot turn an
+// out-of-range input into a valid boundary value.
+fn decode_integer<T: TryFrom<i128> + std::str::FromStr>(value: Value) -> Result<T, String> {
+    let integer = match value {
+        Value::Integer(n) => i128::from(n),
+        Value::Number(n) if n.fract() == 0.0 => n as i128,
+        Value::Decimal(n) => return n.parse().map_err(|_| "invalid integer".to_string()),
+        _ => return Err("expected integer".to_string()),
+    };
+    T::try_from(integer).map_err(|_| "integer out of range".to_string())
+}
+
 impl JsonDecode for u8 {
     fn from_json_value(value: Value) -> Result<Self, String> {
-        match value {
-            Value::Integer(n) => Ok(n as u8),
-            Value::Number(n) => Ok(n as u8),
-            _ => Err("expected number".to_string()),
-        }
+        decode_integer(value)
     }
 }
 
 impl JsonDecode for u16 {
     fn from_json_value(value: Value) -> Result<Self, String> {
-        match value {
-            Value::Integer(n) => Ok(n as u16),
-            Value::Number(n) => Ok(n as u16),
-            _ => Err("expected number".to_string()),
-        }
+        decode_integer(value)
     }
 }
 
 impl JsonDecode for u32 {
     fn from_json_value(value: Value) -> Result<Self, String> {
-        match value {
-            Value::Integer(n) => Ok(n as u32),
-            Value::Number(n) => Ok(n as u32),
-            _ => Err("expected number".to_string()),
-        }
+        decode_integer(value)
     }
 }
 
 impl JsonDecode for u64 {
     fn from_json_value(value: Value) -> Result<Self, String> {
-        match value {
-            Value::Integer(n) => Ok(n as u64),
-            Value::Number(n) => Ok(n as u64),
-            _ => Err("expected number".to_string()),
-        }
+        decode_integer(value)
     }
 }
 
 impl JsonDecode for usize {
     fn from_json_value(value: Value) -> Result<Self, String> {
-        match value {
-            Value::Integer(n) => Ok(n as usize),
-            Value::Number(n) => Ok(n as usize),
-            _ => Err("expected number".to_string()),
-        }
+        decode_integer(value)
     }
 }
 
 impl JsonDecode for i64 {
     fn from_json_value(value: Value) -> Result<Self, String> {
-        match value {
-            Value::Integer(n) => Ok(n),
-            Value::Number(n) => Ok(n as i64),
-            _ => Err("expected number".to_string()),
-        }
+        decode_integer(value)
     }
 }
 
 impl JsonDecode for i32 {
     fn from_json_value(value: Value) -> Result<Self, String> {
-        match value {
-            Value::Integer(n) => Ok(n as i32),
-            Value::Number(n) => Ok(n as i32),
-            _ => Err("expected number".to_string()),
-        }
+        decode_integer(value)
     }
 }
 
 impl JsonDecode for f32 {
     fn from_json_value(value: Value) -> Result<Self, String> {
-        match value {
-            Value::Integer(n) => Ok(n as f32),
-            Value::Number(n) => Ok(n as f32),
-            _ => Err("expected number".to_string()),
-        }
+        value
+            .as_f32()
+            .ok_or_else(|| "expected number in f32 range".to_string())
     }
 }
 
@@ -973,11 +1011,19 @@ pub fn to_value<T: JsonEncode + ?Sized>(value: &T) -> Value {
 }
 
 pub fn to_string<T: JsonEncode + ?Sized>(value: &T) -> Result<String, String> {
-    Ok(to_value(value).to_string_compact())
+    let mut out = String::new();
+    to_value(value)
+        .write_compact_to(&mut out)
+        .map_err(|_| "invalid JSON number")?;
+    Ok(out)
 }
 
 pub fn to_string_pretty<T: JsonEncode + ?Sized>(value: &T) -> Result<String, String> {
-    Ok(to_value(value).to_string_pretty())
+    let mut out = String::new();
+    to_value(value)
+        .write_pretty(&mut out, 0)
+        .map_err(|_| "invalid JSON number")?;
+    Ok(out)
 }
 
 pub fn to_vec<T: JsonEncode + ?Sized>(value: &T) -> Result<Vec<u8>, String> {
@@ -987,6 +1033,14 @@ pub fn to_vec<T: JsonEncode + ?Sized>(value: &T) -> Result<Vec<u8>, String> {
 pub fn from_str<T: JsonDecode>(input: &str) -> Result<T, String> {
     let value = parse_json(input).map(Value::from)?;
     T::from_json_value(value)
+}
+
+/// Preserve RedDB's historical last-write-wins rule for the outer
+/// time-series tag map. Convert to the canonical map before exposing it.
+pub fn from_timeseries_tags_slice(input: &[u8]) -> Result<Value, String> {
+    let text = std::str::from_utf8(input).map_err(|e| e.to_string())?;
+    crate::utils::json::parse_document(text, crate::utils::json::Syntax::TimeseriesTags)
+        .map(Value::from)
 }
 
 pub fn from_slice<T: JsonDecode>(input: &[u8]) -> Result<T, String> {

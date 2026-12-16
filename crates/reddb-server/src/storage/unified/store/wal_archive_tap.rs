@@ -240,7 +240,13 @@ impl WalArchiveTap {
         }
         let pending = std::mem::take(&mut state.pending);
         let header = reddb_file::ServerlessWalSegmentHeader {
-            wal_format_version: state.wal_format_version,
+            // Like copy_logical_wal_prefix, archive only complete frames.
+            // V4 preallocation is local. Its frame encoding is identical to
+            // the EOF-terminated V3 generation that receives these segments.
+            wal_format_version: match state.wal_format_version {
+                reddb_file::WAL_FILE_VERSION_V4 => reddb_file::WAL_FILE_VERSION,
+                version => version,
+            },
             epoch: state.epoch,
             first_lsn: pending.first_lsn,
             last_lsn: pending.first_lsn + pending.frames - 1,

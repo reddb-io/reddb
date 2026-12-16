@@ -51,6 +51,32 @@ fn populate(prefix: &str) -> support::TempDbFile {
     db
 }
 
+fn publish_recovery_frame(file: &mut std::fs::File, bytes: &[u8], frame: &[u8]) {
+    use reddb_file::{file_format as f, PAGED_SUPERBLOCK_SLOT_SIZE};
+    let selected = reddb_file::select_paged_superblock(bytes).expect("valid fixture superblock");
+    let start = selected.copy_index * PAGED_SUPERBLOCK_SLOT_SIZE;
+    let mut image = [0; PAGED_SUPERBLOCK_SLOT_SIZE];
+    image.copy_from_slice(&bytes[start..start + PAGED_SUPERBLOCK_SLOT_SIZE]);
+    let authority = f::DwbPublication {
+        phase: f::DwbPhase::Ready,
+        frame_bytes: u32::try_from(frame.len()).expect("bounded fixture frame"),
+        digest: f::dwb_frame_digest(frame),
+    };
+    f::set_database_header_dwb_publication(&mut image, Some(authority))
+        .expect("known-current authority");
+    for step in 1..=reddb_file::PAGED_SUPERBLOCK_SLOT_COUNT {
+        let copy = (selected.copy_index + step) % reddb_file::PAGED_SUPERBLOCK_SLOT_COUNT;
+        reddb_file::seal_paged_superblock_slot(&mut image, copy, selected.generation + step as u64)
+            .expect("fixture header seal");
+        file.seek(SeekFrom::Start(reddb_file::paged_superblock_slot_offset(
+            copy,
+        )))
+        .expect("header offset");
+        file.write_all(&image).expect("persist fixture authority");
+        file.sync_all().expect("durable fixture authority");
+    }
+}
+
 /// Select the page containing an acknowledged row and optionally stage its
 /// checked image exactly where the pager stages a batch before home writes.
 fn corrupt_live_page(path: &Path, stage_recovery_image: bool) -> u32 {
@@ -80,6 +106,7 @@ fn corrupt_live_page(path: &Path, stage_recovery_image: bool) -> u32 {
             .expect("seek DWB");
         file.write_all(&frame).expect("stage recovery image");
         file.sync_all().expect("DWB durable before torn home write");
+        publish_recovery_frame(&mut file, &bytes, &frame);
     }
     file.seek(SeekFrom::Start(page_offset + 128))
         .expect("seek payload");

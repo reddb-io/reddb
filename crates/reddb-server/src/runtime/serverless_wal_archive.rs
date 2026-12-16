@@ -1425,6 +1425,15 @@ fn copy_tree(
                 path.display()
             ));
         }
+        // The writer stages lease records and WAL uploads under <data>.red/tmp.
+        // They can disappear during the copy and must never enter a generation.
+        if depth == 0
+            && matches!(role, reddb_file::ServerlessGenerationFileRole::Support)
+            && kind.is_dir()
+            && name == reddb_file::host::SCRATCH_DIR_NAME
+        {
+            continue;
+        }
         if skip_support_entry(&name, kind.is_dir(), depth) || path == wal_path {
             continue;
         }

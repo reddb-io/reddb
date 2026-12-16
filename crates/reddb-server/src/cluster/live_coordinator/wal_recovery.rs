@@ -1608,6 +1608,11 @@ mod tests {
             image(&[b.clone(), a.clone()])
         );
         let mut row = a.clone();
+        row.metadata = Some(serde_json::json!({}));
+        assert_eq!(image(&[a.clone()]), image(&[row.clone()]));
+        row.metadata = Some(serde_json::json!({"origin": "source"}));
+        assert_ne!(image(&[a.clone()]), image(&[row.clone()]));
+        row.metadata = None;
         let version = reddb_file::STORE_VERSION_CURRENT;
         let mut entity = plain_row(&a, version).unwrap();
         entity.set_xmin(99);

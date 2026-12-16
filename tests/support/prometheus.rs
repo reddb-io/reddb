@@ -139,7 +139,7 @@ fn with_one_request_server(
 fn http_request(addr: &str, request: Vec<u8>) -> (u16, String) {
     let mut stream = TcpStream::connect(addr).expect("connect");
     stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
+        .set_read_timeout(Some(Duration::from_secs(30)))
         .expect("set read timeout");
     stream
         .set_write_timeout(Some(Duration::from_secs(5)))

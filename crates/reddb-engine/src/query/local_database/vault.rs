@@ -9,6 +9,7 @@ use reddb_crypto::{
     aes_gcm::{aes256_gcm_decrypt, aes256_gcm_encrypt},
     os_random,
 };
+use reddb_types::encoding::hex;
 use zeroize::Zeroizing;
 
 const COLLECTION: &str = "red.local.vault";

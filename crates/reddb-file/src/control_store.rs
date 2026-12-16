@@ -79,7 +79,7 @@ impl DurableControlPlaneLogState {
             );
             obj.insert(
                 "payload_hex".to_string(),
-                JsonValue::String(encode_hex(&entry.payload)),
+                JsonValue::String(reddb_types::encoding::hex::encode(&entry.payload)),
             );
             entries_json.push(JsonValue::Object(obj));
         }
@@ -320,41 +320,15 @@ impl FileControlPlaneLog {
     }
 }
 
-fn encode_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
-}
-
 fn decode_hex(raw: &str) -> RdbFileResult<Vec<u8>> {
-    if !raw.len().is_multiple_of(2) {
-        return Err(RdbFileError::InvalidOperation(
-            "control-plane payload_hex must have even length".into(),
-        ));
-    }
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
-        let hi = hex_nibble(pair[0])?;
-        let lo = hex_nibble(pair[1])?;
-        out.push((hi << 4) | lo);
-    }
-    Ok(out)
-}
-
-fn hex_nibble(byte: u8) -> RdbFileResult<u8> {
-    match byte {
-        b'0'..=b'9' => Ok(byte - b'0'),
-        b'a'..=b'f' => Ok(byte - b'a' + 10),
-        b'A'..=b'F' => Ok(byte - b'A' + 10),
-        _ => Err(RdbFileError::InvalidOperation(
-            "invalid hex character in control-plane payload".into(),
-        )),
-    }
+    use reddb_types::encoding::hex;
+    hex::decode(raw).map_err(|error| {
+        let message = match error {
+            hex::DecodeError::OddLength => "control-plane payload_hex must have even length",
+            _ => "invalid hex character in control-plane payload",
+        };
+        RdbFileError::InvalidOperation(message.into())
+    })
 }
 
 static ATOMIC_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);

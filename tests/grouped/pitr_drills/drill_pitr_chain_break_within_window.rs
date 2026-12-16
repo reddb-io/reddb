@@ -54,6 +54,7 @@ fn pitr_within_window_fails_closed_on_chain_break_in_a_covered_segment() {
     // Snapshot at base_lsn = 0, ts = 100.
     let primary = RedDB::open(&primary_path).unwrap();
     primary.flush().unwrap();
+    drop(primary); // Archive the closed checkpoint, including on Windows.
     let snapshot_prefix = snapshot_dir.to_string_lossy().to_string();
     let snapshot_key = archive_snapshot(
         &LocalBackend,
@@ -76,7 +77,6 @@ fn pitr_within_window_fails_closed_on_chain_break_in_a_covered_segment() {
         },
     )
     .unwrap();
-    drop(primary);
 
     // 5 segments, 3 records each, LSN 1..15, ts 200..1600.
     let wal_prefix = format!("{}/", wal_dir.to_string_lossy());

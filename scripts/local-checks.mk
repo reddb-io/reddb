@@ -44,7 +44,7 @@ fuzz-parsers:
 test-grpc:
 	bash scripts/check-versions.sh
 	node --test scripts/release_tooling_contract.test.mjs
-	cargo test --locked -p reddb-io-tonic --features gzip,zstd,transport -p reddb-io-tonic-prost --lib
+	cargo test --locked -p reddb-io-server --test grpc_compression_smoke
 
 test-park:
 	cargo test --locked --test grouped_sql_core park_migration_

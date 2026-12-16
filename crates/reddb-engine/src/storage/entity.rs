@@ -225,6 +225,26 @@ impl RowData {
         true
     }
 
+    /// Structural fallback for rows without a declared model. A table
+    /// contract takes precedence even when its columns are key and value.
+    pub fn has_kv_shape(&self) -> bool {
+        let width = if let Some(named) = &self.named {
+            named.len()
+        } else if let Some(schema) = &self.schema {
+            if schema.len() != self.columns.len() {
+                return false;
+            }
+            schema.len()
+        } else {
+            return false;
+        };
+        match width {
+            2 => self.get_field("key").is_some() && self.get_field("value").is_some(),
+            1 => self.get_field("key").is_some() || self.get_field("value").is_some(),
+            _ => false,
+        }
+    }
+
     /// Get a named field value — checks named HashMap first, then schema+columns.
     pub fn get_field(&self, name: &str) -> Option<&Value> {
         // Fast path: named HashMap
@@ -1251,6 +1271,32 @@ impl UnifiedEntity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kv_shape_is_independent_of_column_storage() {
+        for (fields, expected) in [
+            (vec!["key", "value"], true),
+            (vec!["value", "key"], true),
+            (vec!["key"], true),
+            (vec!["value"], true),
+            (vec!["key", "value", "version"], false),
+            (vec!["other", "value"], false),
+            (vec!["other"], false),
+            (vec![], false),
+        ] {
+            let names = fields
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>();
+            let mut row = RowData::with_names(vec![Value::Null; names.len()], names.clone());
+            assert_eq!(row.has_kv_shape(), expected, "{fields:?}");
+            row.named = None;
+            row.schema = Some(std::sync::Arc::new(names));
+            assert_eq!(row.has_kv_shape(), expected, "{fields:?}");
+            row.columns.clear();
+            assert!(!row.has_kv_shape());
+        }
+    }
 
     #[test]
     fn test_entity_creation() {

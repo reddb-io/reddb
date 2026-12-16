@@ -27,6 +27,22 @@ fn temp_db_path(label: &str) -> support::TempDbFile {
     support::temp_db_file(label)
 }
 
+// A read deliberately skips caching when a writer owns the publication
+// fence. Warm one identity at a time and check every result, including misses.
+fn warm_scalar(rt: &RedDBRuntime, sql: &str, expected: &str) {
+    let before = rt.result_blob_cache().stats().insertions();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while rt.result_blob_cache().stats().insertions() == before {
+        assert_eq!(selected_text(rt, sql), expected);
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no L2 entry for {sql}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(rt.result_blob_cache().stats().insertions(), before + 1);
+}
+
 fn wait_for_result_blob_insertions(rt: &RedDBRuntime, before: u64, added: u64, message: &str) {
     let expected = before + added;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -473,19 +489,14 @@ fn blob_result_cache_rehydrates_after_restart_with_tenant_and_auth_isolation() {
         let before = rt.result_blob_cache().stats().insertions();
         set_current_auth_identity("alice".to_string(), Role::Read);
         set_current_tenant("acme".to_string());
-        assert_eq!(selected_text(&rt, "SELECT CURRENT_TENANT()"), "acme");
+        warm_scalar(&rt, "SELECT CURRENT_TENANT()", "acme");
         set_current_tenant("globex".to_string());
-        assert_eq!(selected_text(&rt, "SELECT CURRENT_TENANT()"), "globex");
+        warm_scalar(&rt, "SELECT CURRENT_TENANT()", "globex");
         clear_current_tenant();
-        assert_eq!(selected_text(&rt, "SELECT CURRENT_USER()"), "alice");
+        warm_scalar(&rt, "SELECT CURRENT_USER()", "alice");
         clear_current_tenant();
         clear_current_auth_identity();
-        wait_for_result_blob_insertions(
-            &rt,
-            before,
-            3,
-            "the isolated scalar results should reach durable L2",
-        );
+        assert_eq!(rt.result_blob_cache().stats().insertions(), before + 3);
         rt.checkpoint().expect("checkpoint before restart");
     }
 

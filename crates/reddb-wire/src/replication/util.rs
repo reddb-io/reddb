@@ -77,36 +77,10 @@ pub(crate) fn get_opt_string(
 }
 
 pub(crate) fn hex_encode(bytes: &[u8]) -> String {
-    const ALPHA: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push(ALPHA[(byte >> 4) as usize] as char);
-        out.push(ALPHA[(byte & 0x0f) as usize] as char);
-    }
-    out
+    reddb_types::encoding::hex::encode(bytes)
 }
 
 pub(crate) fn hex_decode(field: &'static str, value: &str) -> Result<Vec<u8>> {
-    let bytes = value.as_bytes();
-    if !bytes.len().is_multiple_of(2) {
-        return Err(ReplicationPayloadError::InvalidHex(field));
-    }
-    let mut out = Vec::with_capacity(bytes.len() / 2);
-    let mut i = 0;
-    while i < bytes.len() {
-        let hi = hex_value(bytes[i]).ok_or(ReplicationPayloadError::InvalidHex(field))?;
-        let lo = hex_value(bytes[i + 1]).ok_or(ReplicationPayloadError::InvalidHex(field))?;
-        out.push((hi << 4) | lo);
-        i += 2;
-    }
-    Ok(out)
-}
-
-fn hex_value(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
+    reddb_types::encoding::hex::decode(value)
+        .map_err(|_| ReplicationPayloadError::InvalidHex(field))
 }

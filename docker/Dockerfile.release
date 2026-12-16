@@ -3,15 +3,15 @@
 # Release image: use binaries already produced by the release build matrix.
 # This keeps GHCR publishing from recompiling RedDB inside Docker.
 
-FROM busybox:1.38 AS layout
+FROM busybox:1.38@sha256:850f8d5ddea5167d5818f023fbbf809d9dcffc9d3c844e597e26b27b401ab7d5 AS layout
 
 RUN mkdir -p /data/red /etc/reddb
 
-FROM gcr.io/distroless/cc-debian13:nonroot AS runtime
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd AS runtime
 
 ARG TARGETARCH
 
-COPY --chown=nonroot:nonroot --chmod=755 docker-bin/${TARGETARCH}/red /usr/local/bin/red
+COPY --chown=0:0 --chmod=0555 docker-bin/${TARGETARCH}/red /usr/local/bin/red
 COPY --from=layout --chown=nonroot:nonroot /data /data
 COPY --from=layout --chown=nonroot:nonroot /etc/reddb /etc/reddb
 

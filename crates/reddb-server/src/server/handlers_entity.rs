@@ -1644,10 +1644,8 @@ mod tests {
     #[test]
     fn rest_kv_index_applies_snapshot_before_projecting_values() {
         use crate::runtime::execution_context::{CurrentSnapshotGuard, SnapshotContext};
-        use crate::storage::transaction::snapshot::{Snapshot, SnapshotManager};
         use crate::storage::{EntityData, EntityId, RowData, UnifiedEntity};
         use std::collections::HashSet;
-        use std::sync::Arc;
 
         let server = make_server();
         server
@@ -1660,11 +1658,21 @@ mod tests {
         let db = server.runtime.db();
         let store = db.store();
         let manager = store.get_collection("snapshots").expect("manager");
+        // Allocate real transaction IDs. A snapshot from a different
+        // manager cannot describe visibility after the runtime's pooled XIDs.
+        let tx = server.runtime.snapshot_manager();
+        let initial = tx.begin();
+        tx.commit(initial);
+        let pending = tx.begin();
+        let reader = tx.begin();
+        let snapshot = tx.snapshot(reader);
+        let replacement = tx.begin();
+        tx.commit(replacement);
         for (id, key, value, xmin, xmax) in [
-            (1000, "changed", "old", 3, 12),
-            (1001, "deleted", "old", 3, 12),
-            (1002, "changed", "new", 12, 0),
-            (1003, "pending", "uncommitted", 4, 0),
+            (1000, "changed", "old", initial, replacement),
+            (1001, "deleted", "old", initial, replacement),
+            (1002, "changed", "new", replacement, 0),
+            (1003, "pending", "uncommitted", pending, 0),
         ] {
             let mut entity =
                 UnifiedEntity::table_row(EntityId::new(id), "snapshots", id, Vec::new());
@@ -1680,11 +1688,8 @@ mod tests {
         {
             let _snapshot = CurrentSnapshotGuard::install(SnapshotContext {
                 branch: None,
-                snapshot: Snapshot {
-                    xid: 10,
-                    in_progress: HashSet::from([4]),
-                },
-                manager: Arc::new(SnapshotManager::new()),
+                snapshot,
+                manager: tx.clone(),
                 own_xids: HashSet::new(),
                 requires_index_fallback: false,
                 hidden_writers_only: false,
@@ -1700,6 +1705,8 @@ mod tests {
             }
             assert_eq!(server.handle_get_kv("snapshots", "pending").status, 404);
         }
+        tx.commit(reader);
+        tx.rollback(pending);
         assert_eq!(
             kv_response(&server, "snapshots", "changed")
                 .get("value")
@@ -1927,12 +1934,15 @@ mod tests {
         // Storage holds only the first row, proving the replay did
         // not re-execute.
         let scan = server.handle_scan("events", &Default::default());
-        let scan_text = String::from_utf8_lossy(&scan.body);
-        assert!(scan_text.contains("\"name\":\"first\""), "{scan_text}");
-        assert!(
-            !scan_text.contains("\"name\":\"second\""),
-            "replay re-executed: {scan_text}"
-        );
+        assert_eq!(scan.status, 200);
+        let page = crate::json::parse_json(std::str::from_utf8(&scan.body).unwrap()).unwrap();
+        assert_eq!(page.get("total").and_then(|value| value.as_f64()), Some(1.0));
+        // Resolve the fields by name for both named and positional storage.
+        let stored = server.runtime.scan_collection("events", None, 2).unwrap();
+        assert_eq!(stored.items.len(), 1);
+        let row = stored.items[0].data.as_row().unwrap();
+        assert_eq!(row.get_field("id"), Some(&Value::Integer(1)));
+        assert_eq!(row.get_field("name"), Some(&Value::text("first")));
     }
 
     #[test]

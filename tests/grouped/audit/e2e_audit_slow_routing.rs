@@ -11,8 +11,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use reddb::{
-    tier_wiring, LayoutOverrides, LogDestination, LogRoutingOverrides, RedDBOptions, RedDBRuntime,
-    StorageLayout,
+    LayoutOverrides, LogDestination, LogRoutingOverrides, RedDBOptions, RedDBRuntime, StorageLayout,
 };
 
 #[allow(dead_code)]
@@ -24,18 +23,49 @@ mod support;
 static TIER_GUARD: Mutex<()> = Mutex::new(());
 
 #[test]
+fn embedded_databases_with_the_same_file_name_have_separate_audit_logs() {
+    let first = support::temp_db_file("audit-first");
+    let second = support::temp_db_file("audit-second");
+    let open = |path: &std::path::Path| {
+        RedDBRuntime::with_options(RedDBOptions::persistent(path)).unwrap()
+    };
+    let a = open(first.path());
+    let b = open(second.path());
+    assert_ne!(a.audit_log().path(), b.audit_log().path());
+
+    for (rt, action) in [(&a, "test/first"), (&b, "test/second")] {
+        rt.audit_log()
+            .record(action, "operator", "db", "ok", reddb::json::Value::Null);
+    }
+    for rt in [&a, &b] {
+        assert!(rt.audit_log().wait_idle(Duration::from_secs(2)));
+    }
+    for (rt, own, other) in [
+        (&a, "test/first", "test/second"),
+        (&b, "test/second", "test/first"),
+    ] {
+        let log = std::fs::read_to_string(rt.audit_log().path()).unwrap();
+        assert!(log.contains(own));
+        assert!(!log.contains(other));
+    }
+}
+
+#[test]
 fn performance_tier_creates_slow_log_file_under_support_dir() {
     let _g = TIER_GUARD.lock().unwrap_or_else(|err| err.into_inner());
     let data = support::temp_db_file("audit-slow-perf");
     let options = RedDBOptions::persistent(data.path()).with_layout(StorageLayout::Performance);
-    let _rt = RedDBRuntime::with_options(options).expect("runtime opens");
+    let (_, paths) = options.resolve_tiered_layout().unwrap();
+    let rt = RedDBRuntime::with_options(options).expect("runtime opens");
 
-    let (audit_dest, slow_dest) = tier_wiring::current_log_destinations();
-    let audit_path = audit_dest
+    let audit_path = paths
+        .audit_log_destination
         .file_path()
         .expect("Performance audit -> File(_)")
         .to_path_buf();
-    let slow_path = slow_dest
+    assert_eq!(rt.audit_log().path(), audit_path);
+    let slow_path = paths
+        .slow_log_destination
         .file_path()
         .expect("Performance slow -> File(_)")
         .to_path_buf();
@@ -53,12 +83,7 @@ fn performance_tier_creates_slow_log_file_under_support_dir() {
         slow_path.display()
     );
 
-    // AuditLogger opens its file inside a writer thread; give it a
-    // moment to spawn + create the file before asserting.
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while !audit_path.exists() && std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(25));
-    }
+    assert!(rt.audit_log().wait_idle(Duration::from_secs(2)));
     assert!(
         audit_path.exists(),
         "audit log file missing at {}",

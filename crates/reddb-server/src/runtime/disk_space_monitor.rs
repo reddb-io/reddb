@@ -275,17 +275,19 @@ mod tests {
 
     #[test]
     fn debounce_suppresses_second_emit() {
-        // Simulate two consecutive calls when disk is "full" by passing a
-        // synthetic path check via a local helper.
-        let mut last: Option<Instant> = Some(Instant::now()); // pretend just emitted
-                                                              // disk_free_total("/nonexistent") → None → check returns false, no emit
-        let fired = check(Path::new("/nonexistent-path-for-test"), 1, &mut last);
-        assert!(!fired); // can't get disk stats for nonexistent path
+        let temp = tempfile::tempdir().unwrap();
+        // A zero threshold here forces the critical branch regardless of
+        // free space. The return value reports pressure, not event emission.
+        let mut last = None;
+        assert!(check(temp.path(), 0, &mut last));
+        let first = last.expect("first emission");
+        assert!(check(temp.path(), 0, &mut last));
+        assert_eq!(last, Some(first), "debounce must suppress the second event");
     }
 
     #[test]
     fn disk_free_total_returns_values_for_tmp() {
-        let result = disk_free_total(Path::new("/tmp"));
+        let result = disk_free_total(&std::env::temp_dir());
         assert!(result.is_some(), "statvfs /tmp should succeed");
         let (free, total) = result.unwrap();
         assert!(total > 0);

@@ -7,8 +7,14 @@ use reddb_types::Value;
 
 fn fixture(turbo: bool) -> (tempfile::TempDir, RedDBRuntime) {
     let directory = tempfile::tempdir().expect("temporary database directory");
-    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(directory.path().join("db.rdb")))
-        .expect("runtime");
+    let options = RedDBOptions::persistent(directory.path().join("db.rdb"));
+    // The legacy registry below is published via the old metadata sidecar.
+    let options = if turbo {
+        options
+    } else {
+        options.with_bounded_disk_residency(false)
+    };
+    let rt = RedDBRuntime::with_options(options).expect("runtime");
     rt.execute_query(if turbo {
         "CREATE COLLECTION embeddings KIND vector.turbo DIM 2 METRIC cosine"
     } else {

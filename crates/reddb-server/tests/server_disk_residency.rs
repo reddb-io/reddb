@@ -74,7 +74,11 @@ fn explicit_residency_preserves_sql_indexes_counts_and_shared_budget_on_reopen()
         }
         rt.flush().unwrap();
     }
-    let error = match RedDB::open_with_options(&ordinary) {
+    let reopened = RedDB::open_with_options(&ordinary).expect("automatic mode follows the header");
+    assert!(reopened.store().is_paged());
+    drop(reopened);
+    let resident = ordinary.with_bounded_disk_residency(false);
+    let error = match RedDB::open_with_options(&resident) {
         Ok(_) => panic!("resident writer must reject prepared disk-residency format"),
         Err(error) => error.to_string(),
     };

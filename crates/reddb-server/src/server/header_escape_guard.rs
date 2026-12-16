@@ -127,8 +127,8 @@ impl std::error::Error for EscapeError {}
 /// future extensions (e.g., per-boundary length policies). Callers
 /// invoke the guard exclusively through associated functions.
 ///
-/// ```ignore
-/// use crate::server::header_escape_guard::{HeaderEscapeGuard, EscapeError};
+/// ```rust
+/// use reddb_server::server::header_escape_guard::{HeaderEscapeGuard, EscapeError};
 ///
 /// let value = HeaderEscapeGuard::header_value("max-age=3600")?;
 /// // value is now an `http::HeaderValue` safe to attach to a

@@ -550,8 +550,7 @@ mod tests {
         )
     }
 
-    /// A publication whose capture/upload outlives the lease TTL must not
-    /// block renewal: the transition lock is only held to read the lease.
+    /// A publication must allow lease renewals throughout capture and upload.
     #[test]
     fn long_snapshot_upload_never_costs_the_lease() {
         let (mut lifecycle, gate, _audit, drain, prefix) = build_lifecycle("long-upload");
@@ -567,7 +566,6 @@ mod tests {
         std::fs::write(&initial, b"initial").unwrap();
         {
             let owned = Arc::get_mut(&mut lifecycle).expect("test owns the lifecycle");
-            owned.ttl_ms = 900;
             owned.snapshot_publication = Some(publication);
             owned.initial_snapshot_path = Some(initial);
         }
@@ -575,30 +573,27 @@ mod tests {
             .try_acquire()
             .expect("acquire with initial snapshot");
 
-        let renewing = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let refresher = {
-            let lifecycle = Arc::clone(&lifecycle);
-            let renewing = Arc::clone(&renewing);
-            std::thread::spawn(move || {
-                while renewing.load(Ordering::SeqCst) {
-                    lifecycle.refresh().expect("renewal keeps succeeding");
-                    std::thread::sleep(Duration::from_millis(150));
-                }
-            })
-        };
+        // Hold capture open until three actual renewals have completed.
+        // A transition lock held across capture would block the first one.
         let published = lifecycle
             .publish_snapshot(|| {
-                // Capture + upload slower than the whole lease TTL.
-                std::thread::sleep(Duration::from_millis(2_500));
+                let (done, renewed) = std::sync::mpsc::channel();
+                let owner = Arc::clone(&lifecycle);
+                let refresher = std::thread::spawn(move || {
+                    for _ in 0..3 {
+                        owner.refresh().expect("renewal keeps succeeding");
+                    }
+                    done.send(()).expect("capture is waiting for renewal");
+                });
+                renewed
+                    .recv_timeout(Duration::from_secs(15))
+                    .expect("renew while capture is blocked");
+                refresher.join().expect("refresher finished");
                 let payload = reddb_file::ServerlessWriterLeaseTempFile::new("slow-upload");
-                payload.write_bytes(b"slow").unwrap();
+                payload.write_bytes(b"slow").expect("write snapshot");
                 Ok(payload)
             })
             .expect("slow publication succeeds");
-        renewing.store(false, Ordering::SeqCst);
-        refresher
-            .join()
-            .expect("refresh thread never lost the lease");
         assert!(published);
         assert_eq!(gate.lease_state(), LeaseGateState::Held);
         assert_eq!(drain.load(Ordering::SeqCst), 0);

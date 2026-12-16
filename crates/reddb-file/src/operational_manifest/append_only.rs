@@ -1,5 +1,6 @@
 //! Append-only segment publication, validation, and retention.
 
+use reddb_types::encoding::hex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 

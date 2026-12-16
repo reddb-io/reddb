@@ -30,7 +30,9 @@ impl std::fmt::Debug for EmbeddedClient {
 impl EmbeddedClient {
     /// Open a persistent database at `path`.
     pub fn open(path: PathBuf) -> Result<Self> {
-        Self::open_with_options(RedDBOptions::persistent(path))
+        let options = RedDBOptions::embedded_single_file(path)
+            .map_err(|e| ClientError::new(ErrorCode::IoError, e.to_string()))?;
+        Self::open_with_options(options)
     }
 
     /// Open with explicit engine options (storage profile, packaging,

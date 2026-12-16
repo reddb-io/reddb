@@ -16,7 +16,7 @@ fn main() {
                         let Value::RowRef(collection, id) = black_box(row) else {
                             unreachable!()
                         };
-                        black_box((collection.as_str(), *id));
+                        black_box((collection.as_ref(), *id));
                     }
                 } else {
                     for row in &rows {

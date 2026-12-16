@@ -6,22 +6,14 @@
 /// Encode `bytes` as a lowercase hex string.
 #[inline]
 pub fn to_hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        out.push_str(&format!("{:02x}", b));
-    }
-    out
+    reddb_types::encoding::hex::encode(bytes)
 }
 
 /// Encode the first `n` bytes (or fewer) as lowercase hex. Useful
 /// for short identifiers like `bearer:<sha256-prefix>` labels.
 #[inline]
 pub fn to_hex_prefix(bytes: &[u8], n: usize) -> String {
-    let mut out = String::with_capacity(n.min(bytes.len()) * 2);
-    for b in bytes.iter().take(n) {
-        out.push_str(&format!("{:02x}", b));
-    }
-    out
+    to_hex(&bytes[..n.min(bytes.len())])
 }
 
 #[cfg(test)]

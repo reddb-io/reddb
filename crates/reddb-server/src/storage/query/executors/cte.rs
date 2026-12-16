@@ -15,11 +15,14 @@
 //!
 //! # Example
 //!
-//! ```ignore
+//! ```rust
+//! let query = "
 //! WITH active AS (
 //!     SELECT id, name FROM users WHERE status = 'active'
 //! )
-//! SELECT * FROM active
+//! SELECT * FROM active";
+//! let parsed = reddb_rql::parse(query).unwrap();
+//! assert!(parsed.with_clause.is_some());
 //! ```
 
 use std::collections::{HashMap, HashSet};

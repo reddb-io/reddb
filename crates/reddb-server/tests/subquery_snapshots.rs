@@ -7,13 +7,8 @@
 //! `insta::assert_snapshot!`, so any future generator-fed input can
 //! never accidentally pin a credential into a `*.snap` file.
 //!
-//! Phase A (#106): the `WHERE-IN`, `WHERE-EXISTS`, scalar, and
-//! correlated paths all *error* on main today — the parser's
-//! `Subquery` AST variant is scheduled for Fase 2 Week 3
-//! (`ast.rs` L216). Each snapshot below is **FIXME-pinned**: when the
-//! subquery branch lands, the recorded error string changes and the
-//! diff forces the test author to widen the happy-path block instead
-//! of letting a silent regression slip through.
+//! Valid subqueries must survive in the AST. Malformed subqueries
+//! have pinned diagnostics so that changes to syntax errors are reviewed.
 //!
 //! Workflow:
 //!   - First run: `cargo insta accept` records the new outputs.
@@ -77,23 +72,28 @@ snap_redacted!(
 // WHERE EXISTS (SELECT …) error scenarios
 // ============================================================
 //
-// FIXME: bug — fix when AST `Subquery` variant lands. `EXISTS` is a
-// recognised lexer token (`lexer.rs` L121) but the Pratt expression
-// parser does not handle it as a prefix unary, so this errors before
-// reaching the inner SELECT.
+#[test]
+fn subq_exists_basic() {
+    assert_table_where_contains_subquery("SELECT * FROM t WHERE EXISTS (SELECT 1 FROM u)");
+}
 
-snap_redacted!(
-    subq_exists_basic,
-    "SELECT * FROM t WHERE EXISTS (SELECT 1 FROM u)"
-);
 snap_redacted!(
     subq_exists_eof_after_keyword,
     "SELECT * FROM t WHERE EXISTS"
 );
-snap_redacted!(
-    subq_not_exists_basic,
-    "SELECT * FROM t WHERE NOT EXISTS (SELECT 1 FROM u)"
-);
+#[test]
+fn subq_not_exists_basic() {
+    let sql = "SELECT * FROM t WHERE NOT EXISTS (SELECT 1 FROM u)";
+    assert_table_where_contains_subquery(sql);
+    let QueryExpr::Table(table) = parse_query(sql) else {
+        unreachable!()
+    };
+    assert!(
+        matches!(table.filter, Some(Filter::Not(_)))
+            || matches!(table.where_expr, Some(Expr::UnaryOp { .. })),
+        "negation must be preserved"
+    );
+}
 
 // ============================================================
 // scalar subquery `= (SELECT …)` error scenarios

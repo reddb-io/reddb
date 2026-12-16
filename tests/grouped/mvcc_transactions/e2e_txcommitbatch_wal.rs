@@ -82,8 +82,20 @@ fn truncate_wal_tail(path: &Path, bytes: u64) {
         .write(true)
         .open(path)
         .expect("open wal");
-    let len = file.metadata().expect("wal metadata").len();
-    file.set_len(len - bytes).expect("truncate wal");
+    // A preallocated WAL can have megabytes of zeros after the commit.
+    let mut records = WalReader::open(path).expect("open wal").iter();
+    let mut end = None;
+    while let Some(record) = records.next() {
+        if matches!(
+            record.expect("decode wal").1,
+            WalRecord::TxCommitBatch { .. }
+        ) {
+            end = Some(records.next_record_lsn());
+        }
+    }
+    drop(records);
+    file.set_len(end.expect("commit batch") - bytes)
+        .expect("truncate wal");
     file.sync_all().expect("sync truncated wal");
 }
 
@@ -166,7 +178,12 @@ fn truncated_commit_batch_is_absent_after_recovery() {
             "INSERT INTO txb_truncated (id, label) VALUES (1, 'base')",
         );
         rt.checkpoint().expect("checkpoint stable prefix");
-        std::fs::copy(db.path(), &stable_db_image).expect("copy stable db image");
+        clear_current_connection_id();
+    }
+    std::fs::copy(db.path(), &stable_db_image).expect("copy stable db image");
+    {
+        let rt = db_open(&db);
+        set_current_connection_id(44011);
         exec(
             &rt,
             "INSERT INTO txb_truncated (id, label) VALUES (2, 'torn')",

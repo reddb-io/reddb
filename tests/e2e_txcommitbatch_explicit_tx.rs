@@ -68,8 +68,20 @@ fn truncate_wal_tail(path: &Path, bytes: u64) {
         .write(true)
         .open(path)
         .expect("open wal");
-    let len = file.metadata().expect("wal metadata").len();
-    file.set_len(len - bytes).expect("truncate wal");
+    // A preallocated WAL can have megabytes of zeros after the commit.
+    let mut records = WalReader::open(path).expect("open wal").iter();
+    let mut end = None;
+    while let Some(record) = records.next() {
+        if matches!(
+            record.expect("decode wal").1,
+            WalRecord::TxCommitBatch { .. }
+        ) {
+            end = Some(records.next_record_lsn());
+        }
+    }
+    drop(records);
+    file.set_len(end.expect("commit batch") - bytes)
+        .expect("truncate wal");
     file.sync_all().expect("sync truncated wal");
 }
 
@@ -145,7 +157,12 @@ fn torn_explicit_transaction_commit_batch_recovers_no_partial_state() {
             "INSERT INTO txb_explicit_torn (id, label) VALUES (1, 'base'), (2, 'delete-me')",
         );
         rt.checkpoint().expect("checkpoint stable prefix");
-        std::fs::copy(db.path(), &stable_db_image).expect("copy stable db image");
+        clear_current_connection_id();
+    }
+    std::fs::copy(db.path(), &stable_db_image).expect("copy stable db image");
+    {
+        let rt = db_open(&db);
+        set_current_connection_id(44111);
         exec(&rt, "BEGIN");
         exec(
             &rt,
@@ -186,6 +203,7 @@ fn torn_explicit_transaction_commit_batch_recovers_no_partial_state() {
 #[test]
 fn explicit_transaction_writes_one_tx_commit_batch_for_staged_table_mutations() {
     let db = support::temp_db_file("txcommitbatch-explicit-shape");
+    let before;
 
     {
         let rt = db_open(&db);
@@ -195,6 +213,7 @@ fn explicit_transaction_writes_one_tx_commit_batch_for_staged_table_mutations() 
             &rt,
             "INSERT INTO txb_explicit_shape (id, label) VALUES (2, 'delete-me')",
         );
+        before = wal_records(&db_wal_path(&db)).len();
         exec(&rt, "BEGIN");
         exec(
             &rt,
@@ -210,10 +229,17 @@ fn explicit_transaction_writes_one_tx_commit_batch_for_staged_table_mutations() 
     }
 
     let records = wal_records(&db_wal_path(&db));
+    let records = &records[before..];
     let transaction_batches = records
         .iter()
-        .filter(|record| matches!(record, WalRecord::TxCommitBatch { actions, .. } if actions.len() >= 3))
+        .filter(|record| matches!(record, WalRecord::TxCommitBatch { .. }))
         .count();
+    assert!(
+        records.iter().any(|record| {
+            matches!(record, WalRecord::TxCommitBatch { actions, .. } if actions.len() >= 3)
+        }),
+        "all three mutations must share the same batch"
+    );
     let page_writes = records
         .iter()
         .filter(|record| matches!(record, WalRecord::PageWrite { .. }))

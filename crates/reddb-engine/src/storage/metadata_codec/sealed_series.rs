@@ -304,7 +304,12 @@ fn scalar_series(entity: UnifiedEntity) -> Option<(BlockGroup, Option<u64>)> {
 fn entity_kind(frame: &NativeEntityRecordFrame<'_>) -> Option<u8> {
     // The kind byte follows the variable-length entity ID.
     let id_end = frame.entity.iter().position(|byte| byte & 0x80 == 0)?;
-    frame.entity.get(id_end + 1).copied()
+    // Table rows encode a literal table name (0) or a reference into
+    // the RER2 vocabulary (6). Both need the same grouping and recovery rules.
+    match frame.entity.get(id_end + 1).copied()? {
+        6 => Some(0),
+        kind => Some(kind),
+    }
 }
 
 /// Pack a bounded checkpoint write batch without changing its keys or entity
@@ -448,6 +453,56 @@ pub fn pack_checkpoint_records(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpoint_packs_literal_and_interned_table_names_without_losing_fields() {
+        use crate::storage::entity::{EntityId, RowData};
+        use crate::storage::metadata_codec::{
+            deserialize_entity_record, serialize_entity_record, serialize_paged_entity_record,
+        };
+
+        let policy = AppendOnlyBlockPolicy {
+            tenant_column: Some("customer".into()),
+            time_partition: Some(("ts".into(), NonZeroU64::new(100).unwrap())),
+        };
+        let text = Value::text("room temperature reading ".repeat(10));
+        let mut records = Vec::new();
+        for id in 128..136u64 {
+            let mut entity = UnifiedEntity::table_row(EntityId::new(id), "events", id, vec![]);
+            entity.data = EntityData::Row(RowData::with_names(
+                vec![
+                    Value::text("alpha"),
+                    Value::UnsignedInteger(id),
+                    text.clone(),
+                ],
+                vec!["customer".into(), "ts".into(), "payload".into()],
+            ));
+            let bytes = if id % 2 == 0 {
+                serialize_entity_record(&entity, None, 14)
+            } else {
+                serialize_paged_entity_record(&entity, None, 14)
+            };
+            records.push((id.to_be_bytes().to_vec(), bytes));
+        }
+        assert_ne!(
+            pack_checkpoint_records(&mut records, 14, Some(&policy)).unwrap(),
+            0
+        );
+        let packed = records.clone();
+        pack_checkpoint_records(&mut records, 14, None).unwrap();
+        assert_eq!(records, packed, "early recovery must preserve both formats");
+        for (key, bytes) in records {
+            let (entity, _) = deserialize_entity_record(&bytes, 14).unwrap();
+            assert_eq!(entity.id.raw().to_be_bytes().as_slice(), key.as_slice());
+            let row = entity.data.as_row().unwrap();
+            assert_eq!(row.get_field("customer"), Some(&Value::text("alpha")));
+            assert_eq!(
+                row.get_field("ts"),
+                Some(&Value::UnsignedInteger(entity.id.raw()))
+            );
+            assert_eq!(row.get_field("payload"), Some(&text));
+        }
+    }
 
     #[test]
     fn scrape_group_respects_source_and_day_boundaries() {

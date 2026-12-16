@@ -38,11 +38,12 @@
 //!
 //! # Example
 //!
-//! ```ignore
-//! use reddb::storage::engine::algorithms::{PageRank, ConnectedComponents};
+//! ```rust
+//! use reddb_server::storage::engine::{GraphStore, algorithms::{PageRank, ConnectedComponents}};
 //!
-//! let pr = PageRank::new(&graph).run();
-//! let components = ConnectedComponents::new(&graph).find();
+//! let graph = GraphStore::new();
+//! let pr = PageRank::new().run(&graph);
+//! let components = ConnectedComponents::find(&graph);
 //! ```
 
 // Algorithm submodules

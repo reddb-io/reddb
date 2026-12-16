@@ -2,14 +2,22 @@ import { fareHistorySql } from '../browser-example/src/fare-series.ts'
 import { flightQuery } from '../browser-example/src/docs-flights.ts'
 
 export const sections = [
-  { id: 'introduction', label: 'Introduction', entry: 'getting-started', icon: 'M3 4q5-2 9 1q4-3 9-1v15q-5-2-9 1q-4-3-9-1z M12 5v15' },
-  { id: 'collections', label: 'Collections', entry: 'collection-models', icon: 'm12 2 9 5-9 5-9-5z M3 12l9 5 9-5 M3 17l9 5 9-5' },
-  { id: 'types', label: 'Types', entry: 'types', icon: 'M3 5h12 M9 5v14 M14 10h8 M18 10v9' },
-  { id: 'queries', label: 'Queries', entry: 'reference', icon: 'M3 4h18v16H3z M6 9l3 3-3 3 M12 15h5' },
-  { id: 'engine', label: 'Engine', entry: 'engine', icon: 'M6 6h12v12H6z M9 9h6v6H9z M9 2v4m6-4v4M9 18v4m6-4v4M2 9h4m-4 6h4m12-6h4m-4 6h4' },
-  { id: 'drivers', label: 'Drivers', entry: 'drivers', icon: 'M8 2v5m8-5v5 M6 7h12v4a6 6 0 0 1-12 0z M12 17v5' },
-  { id: 'deployment', label: 'Deployment', entry: 'deployment', icon: 'M3 3h18v7H3z M3 14h18v7H3z M6 6h2m-2 11h2' },
-  { id: 'lab', label: 'Lab', entry: 'lab', icon: 'M9 3h6 M10 3v7L4 20h16l-6-10V3 M7 15h10' },
+  { id: 'introduction', label: 'Introduction', entry: 'getting-started',
+    description: 'Learn how collections work and run your first query.', icon: 'M3 4q5-2 9 1q4-3 9-1v15q-5-2-9 1q-4-3-9-1z M12 5v15' },
+  { id: 'collections', label: 'Collections', entry: 'collection-models',
+    description: 'Compare tables, documents, graphs and key–value collections.', icon: 'm12 2 9 5-9 5-9-5z M3 12l9 5 9-5 M3 17l9 5 9-5' },
+  { id: 'types', label: 'Types', entry: 'types',
+    description: 'Find SQL declarations and accepted column values.', icon: 'M3 5h12 M9 5v14 M14 10h8 M18 10v9' },
+  { id: 'queries', label: 'Queries', entry: 'reference',
+    description: 'Look up query signatures, return values and execution behavior.', icon: 'M3 4h18v16H3z M6 9l3 3-3 3 M12 15h5' },
+  { id: 'engine', label: 'Engine', entry: 'engine',
+    description: 'Follow path selection, vector lookup and storage recovery.', icon: 'M6 6h12v12H6z M9 9h6v6H9z M9 2v4m6-4v4M9 18v4m6-4v4M2 9h4m-4 6h4m12-6h4m-4 6h4' },
+  { id: 'drivers', label: 'Drivers', entry: 'drivers',
+    description: 'Choose a language binding and check its deployment coverage.', icon: 'M8 2v5m8-5v5 M6 7h12v4a6 6 0 0 1-12 0z M12 17v5' },
+  { id: 'deployment', label: 'Deployment', entry: 'deployment',
+    description: 'Configure an embedded database, server, cluster or serverless instance.', icon: 'M3 3h18v7H3z M3 14h18v7H3z M6 6h2m-2 11h2' },
+  { id: 'lab', label: 'Lab', entry: 'lab',
+    description: 'Change flight routes and fares, then inspect the results in your browser.', icon: 'M9 3h6 M10 3v7L4 20h16l-6-10V3 M7 15h10' },
 ]
 // Only the reader-facing reference families below are published from the archive.
 export const typeGroups = {

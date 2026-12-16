@@ -341,8 +341,9 @@ fn secret_columns_filter_on_plaintext_and_reference_updates_stay_encrypted_after
             }
         }
         runtime.checkpoint().expect("checkpoint");
-        assert!(!contains_plaintext(directory.path(), probe.as_bytes()));
     }
+    // Inspect every file after the runtime releases its writer lock.
+    assert!(!contains_plaintext(directory.path(), probe.as_bytes()));
     let (runtime, _) = open(&path);
     assert_eq!(
         runtime

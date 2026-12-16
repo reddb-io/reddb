@@ -412,8 +412,18 @@ fn wire_tls_bind_serves_alongside_grpc_with_dev_flag() {
         &stderr_path,
     );
 
+    let deadline = Instant::now() + Duration::from_secs(30);
     let serving = wait_until_serving(&mut server, &tls_addr, Duration::from_secs(30));
-    let stderr = server.stderr();
+    // The OS accepts a connection as soon as the socket is bound, before
+    // the listener thread necessarily writes its startup message.
+    let mut stderr = server.stderr();
+    while serving && !stderr.contains("redwire+tls") && Instant::now() < deadline {
+        if server.child.try_wait().expect("server status").is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        stderr = server.stderr();
+    }
     assert!(
         serving,
         "wire-tls listener never came up on {tls_addr} in the combined path.\nstderr:\n{stderr}"

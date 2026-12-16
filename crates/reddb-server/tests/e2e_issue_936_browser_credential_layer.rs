@@ -622,8 +622,16 @@ fn credential_worker_process() {
         cfg.refresh_ttl_secs = 1;
     }
     let server = RedDBServer::new(runtime)
-        .with_auth(store)
+        .with_auth(Arc::clone(&store))
         .with_browser_token_authority(Arc::new(BrowserTokenAuthority::new(cfg).unwrap()));
+    if short {
+        // Attaching the runtime loads persisted login settings. Only this
+        // isolated worker issues one-second credentials for the expiry test.
+        store.apply_login_settings(reddb_server::auth::login_config::resolve(
+            |_| None, |_| None, 1,
+        ));
+        assert_eq!(store.session_ttl_secs(), 1);
+    }
     let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = server.serve_in_background_on(listener);
@@ -793,9 +801,10 @@ async fn cold_workers_share_sessions_rotation_and_acknowledged_logout() {
     assert_eq!(whoami(cold.1, &west).status, 200);
     assert_eq!(rotate(cold.1, &west_cookie).status, 200);
     let (short_session, short_cookie) = login_pair(cold.1, "east");
+    let expiry = std::time::Instant::now() + Duration::from_secs(1);
     drop(cold);
-    std::thread::sleep(Duration::from_millis(1100));
     let last = worker(tmp.path(), "last", false);
+    std::thread::sleep(expiry.saturating_duration_since(std::time::Instant::now()));
     assert_eq!(whoami(last.1, &short_session).status, 401);
     assert_eq!(rotate(last.1, &short_cookie).status, 401);
 }

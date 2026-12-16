@@ -107,11 +107,15 @@ pub struct PromotionMetrics {
 /// construction so this module has no compile-time dependency on
 /// `BlobCache`.
 ///
-/// The wiring slice will pass a closure of the form:
+/// A function can be wrapped as a shared promotion callback.
 ///
-/// ```ignore
-/// let cache = self.clone();
-/// Arc::new(move |req| cache.do_l1_promotion(req))
+/// ```rust
+/// use reddb_server::storage::cache::promotion_pool::{PromotionExecutor, PromotionRequest};
+/// use std::sync::Arc;
+///
+/// fn executor(promote: fn(PromotionRequest) -> Result<(), String>) -> PromotionExecutor {
+///     Arc::new(promote)
+/// }
 /// ```
 pub type PromotionExecutor =
     Arc<dyn Fn(PromotionRequest) -> Result<(), String> + Send + Sync + 'static>;

@@ -106,10 +106,15 @@ impl RedDBRuntime {
         let resolver = super::table_row_mvcc_resolver::TableRowMvccReadResolver::captured(snapshot);
         let versioned_collection = self.vcs_is_versioned(collection)?;
 
+        // For maintenance, the SQL predicate only selects candidate IDs.
+        // The locked row must still pass its TTL or retention deadline check.
+        let recheck_expiry = super::retention_sweeper::ttl_expiry_now_ms().is_some()
+            || super::retention_sweeper::explicit_retention_now_ms(collection).is_some();
+
         // Compile the DELETE WHERE filter once against the collection schema so
         // bulk deletes don't re-interpret the AST 20,000 times after locking.
         let compiled_delete_filter = filter.and_then(|pred| {
-            if pred.exists.is_some() {
+            if recheck_expiry || pred.exists.is_some() {
                 return None;
             }
             let compiled = match manager.column_schema() {
@@ -146,8 +151,7 @@ impl RedDBRuntime {
             && (store.config().embedded_wal_path.is_some()
                 || ids.len() > reddb_engine::storage::segment::CHECKPOINT_MUTATIONS_MAX
                 || store.pager().is_none())
-            && super::retention_sweeper::ttl_expiry_now_ms().is_none()
-            && super::retention_sweeper::explicit_retention_now_ms(collection).is_none()
+            && !recheck_expiry
             && (filter.is_none() || compiled_delete_filter.is_some());
         #[cfg(test)]
         let can_zero_clone_bulk =

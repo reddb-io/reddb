@@ -310,7 +310,10 @@ fn expressions_invalid_single_file_contract_refuses_reopen() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let path = directory.path().join("invalid.rdb");
     {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("open");
+        let runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
+        )
+        .expect("open");
         schema(&runtime);
         runtime
             .execute_query("INSERT INTO orders (id, quantity) VALUES (1, 2)")
@@ -324,9 +327,11 @@ fn expressions_invalid_single_file_contract_refuses_reopen() {
         );
         runtime.db().flush().expect("persist fault injection");
     }
-    let error = RedDBRuntime::with_options(RedDBOptions::persistent(&path))
-        .err()
-        .expect("invalid persisted contract must refuse reopen");
+    let error = RedDBRuntime::with_options(
+        RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
+    )
+    .err()
+    .expect("invalid persisted contract must refuse reopen");
     assert!(error.to_string().contains("column"), "{error}");
 }
 

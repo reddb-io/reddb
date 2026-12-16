@@ -34,16 +34,17 @@ let navigation: ComponentProps<typeof DocsTools>['navigation']
 
 // Keep the static links as the no-script version and the source of truth for routes.
 function readNavigation(nav: HTMLElement) {
-  const anchors = [...nav.querySelectorAll('a')]
   const rail = nav.classList.contains('rail')
+  const anchors = [...nav.querySelectorAll<HTMLAnchorElement>(rail ? 'a' : '.nav-group a')]
   const items = anchors.map(a => {
     const label = a.textContent!.trim()
     // Fragment links should keep the current lab inputs if its query string changes.
     const href = a.getAttribute('href')!
-    return { id: a.href, href: href.startsWith('#') ? href : a.href, label, icon: rail ? icons[label] : undefined }
+    const group = a.closest('.nav-group')?.querySelector('h3')?.textContent?.trim()
+    return { id: a.href, href: href.startsWith('#') ? href : a.href, label, group, icon: rail ? icons[label] : undefined }
   })
   const currentId = anchors.find(a => a.matches('.selected, [aria-current="page"]'))?.href ?? ''
-  const label = rail ? nav.getAttribute('aria-label')! : nav.querySelector('h3')!.textContent!
+  const label = rail ? nav.getAttribute('aria-label')! : 'Contents'
   return { items, currentId, label }
 }
 const rail = document.querySelector<HTMLElement>('.rail')
@@ -51,14 +52,14 @@ const sidebar = document.querySelector<HTMLElement>('#sidebar')
 if (rail && sidebar) {
   const sections = readNavigation(rail)
   navigation = sections
-  const groups = [...sidebar.querySelectorAll<HTMLElement>('.nav-group')].map(readNavigation)
+  const menu = readNavigation(sidebar)
   const host = document.createElement('div')
   host.className = 'rail'
   rail.replaceWith(host)
   mount(DocsNavigation, { target: surface(host, 'comfortable'), props: { sections } })
   sidebar.replaceChildren()
   sidebar.classList.add('native-panel')
-  mount(DocsNavigation, { target: surface(sidebar, 'comfortable'), props: { sections, groups } })
+  mount(DocsNavigation, { target: surface(sidebar, 'comfortable'), props: { sections, menu } })
 }
 // Size the drawer to the visible example track, including the outer page gutter.
 const track = document.querySelector<HTMLElement>('.reader-examples')

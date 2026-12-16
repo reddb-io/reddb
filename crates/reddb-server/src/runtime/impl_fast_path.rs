@@ -14,6 +14,7 @@ use super::*;
 use reddb_rql::ast::{
     BinOp, CompareOp, Expr, FieldRef, Filter, Projection, QueryExpr, TableSource,
 };
+use reddb_engine::query::records::{projected_row_schema, projected_table_row};
 use reddb_rql::sql_lowering::{effective_table_filter, effective_table_projections};
 use reddb_types::{DataType, Value};
 
@@ -233,6 +234,31 @@ fn coerce_range_param<'a>(
         },
         _ => coerce_point_param(param, col_type),
     }
+}
+
+// Explicit projections expose only their labels in result.columns. Records
+// also carry the same system metadata as a scan, including for stream resume.
+fn fast_output_schema(
+    projections: &[Projection],
+    out_columns: &mut Vec<String>,
+) -> Option<Arc<Vec<Arc<str>>>> {
+    if out_columns.is_empty()
+        || out_columns.iter().any(|name| {
+            matches!(
+                name.as_str(),
+                "rid" | "rcollection" | "rkind" | "rtenant" | "rcreated_at" | "rupdated_at"
+            )
+        })
+    {
+        return None;
+    }
+    let out_schema = projected_row_schema(out_columns);
+    if matches!(projections, [Projection::All]) {
+        *out_columns = out_schema.iter().map(ToString::to_string).collect();
+    } else if projections.iter().any(|p| matches!(p, Projection::All)) {
+        return None;
+    }
+    Some(out_schema)
 }
 
 #[inline]
@@ -659,14 +685,12 @@ impl RedDBRuntime {
             return None;
         }
         let mut out_columns = Vec::with_capacity(projections.len());
-        let mut out_schema_names: Vec<Arc<str>> = Vec::with_capacity(projections.len());
         let mut out_col_indices = Vec::with_capacity(projections.len());
         for proj in &projections {
             match proj {
                 Projection::All => {
                     for (si, col_name) in row_schema.iter().enumerate() {
                         out_columns.push(col_name.clone());
-                        out_schema_names.push(Arc::from(col_name.as_str()));
                         out_col_indices.push(si);
                     }
                 }
@@ -675,7 +699,6 @@ impl RedDBRuntime {
                 {
                     let si = row_schema.iter().position(|c| c == col)?;
                     out_columns.push(col.clone());
-                    out_schema_names.push(Arc::from(col.as_str()));
                     out_col_indices.push(si);
                 }
                 Projection::Alias(col, alias)
@@ -683,7 +706,6 @@ impl RedDBRuntime {
                 {
                     let si = row_schema.iter().position(|c| c == col)?;
                     out_columns.push(alias.clone());
-                    out_schema_names.push(Arc::from(alias.as_str()));
                     out_col_indices.push(si);
                 }
                 Projection::Field(FieldRef::TableColumn { table, column }, alias)
@@ -695,16 +717,13 @@ impl RedDBRuntime {
                     let label = alias
                         .clone()
                         .unwrap_or_else(|| reddb_engine::query::labels::projection_name(proj));
-                    out_columns.push(label.clone());
-                    out_schema_names.push(Arc::from(label.as_str()));
+                    out_columns.push(label);
                     out_col_indices.push(si);
                 }
                 _ => return None,
             }
         }
-        if out_columns.is_empty() {
-            return None;
-        }
+        let out_schema = fast_output_schema(&projections, &mut out_columns)?;
 
         Some(Ok(Arc::new(FastPointLookupPlan {
             table: tq.table,
@@ -713,7 +732,7 @@ impl RedDBRuntime {
             filter_col_idx,
             filter_col_type,
             out_columns,
-            out_schema: Arc::new(out_schema_names),
+            out_schema,
             out_col_indices,
             expected_row_schema: row_schema,
             limit: tq.limit.map(|l| l as usize),
@@ -753,6 +772,12 @@ impl RedDBRuntime {
 
         let snap_mgr = self.snapshot_manager();
         let gen_before = idx_store.indexed_mutation_generation_for(&plan.table);
+
+        // A native insert can already be visible in storage while its hash
+        // posting is still pending. Let the snapshot-aware executor handle it.
+        if idx_store.has_pending_insert_publications(&plan.table) {
+            return None;
+        }
 
         // Copy candidate EntityIds out under the hash-index read lock so we never
         // nest segment locks inside hash-index locks. Stack array handles up to 4
@@ -817,7 +842,7 @@ impl RedDBRuntime {
                 ) {
                     return Ok(None);
                 }
-                let mut values = Vec::with_capacity(plan.out_col_indices.len());
+                let mut values = Vec::with_capacity(plan.out_schema.len());
                 for &ci in &plan.out_col_indices {
                     let Some(v) = row_col_val(row, &plan.expected_row_schema, ci) else {
                         return Err(());
@@ -825,10 +850,7 @@ impl RedDBRuntime {
                     values.push(v.clone());
                 }
                 Ok(Some(
-                    crate::storage::query::unified::UnifiedRecord::with_schema(
-                        Arc::clone(&plan.out_schema),
-                        values,
-                    ),
+                    projected_table_row(entity, row, Arc::clone(&plan.out_schema), values),
                 ))
             }) else {
                 continue;
@@ -987,7 +1009,7 @@ impl RedDBRuntime {
                 return;
             }
             seen_logical.push(logical);
-            let mut values = Vec::with_capacity(plan.out_col_indices.len());
+            let mut values = Vec::with_capacity(plan.out_schema.len());
             for &ci in &plan.out_col_indices {
                 let Some(v) = row_col_val(row, &plan.expected_row_schema, ci) else {
                     fallback = true;
@@ -995,10 +1017,7 @@ impl RedDBRuntime {
                 };
                 values.push(v.clone());
             }
-            records.push(crate::storage::query::unified::UnifiedRecord::with_schema(
-                Arc::clone(&plan.out_schema),
-                values,
-            ));
+            records.push(projected_table_row(entity, row, Arc::clone(&plan.out_schema), values));
         });
 
         if fallback {
@@ -1383,14 +1402,12 @@ impl RedDBRuntime {
             return None;
         }
         let mut out_columns = Vec::with_capacity(projections.len());
-        let mut out_schema_names: Vec<Arc<str>> = Vec::with_capacity(projections.len());
         let mut out_col_indices = Vec::with_capacity(projections.len());
         for proj in &projections {
             match proj {
                 Projection::All => {
                     for (si, col_name) in row_schema.iter().enumerate() {
                         out_columns.push(col_name.clone());
-                        out_schema_names.push(Arc::from(col_name.as_str()));
                         out_col_indices.push(si);
                     }
                 }
@@ -1399,7 +1416,6 @@ impl RedDBRuntime {
                 {
                     let si = row_schema.iter().position(|c| c == col)?;
                     out_columns.push(col.clone());
-                    out_schema_names.push(Arc::from(col.as_str()));
                     out_col_indices.push(si);
                 }
                 Projection::Alias(col, alias)
@@ -1407,7 +1423,6 @@ impl RedDBRuntime {
                 {
                     let si = row_schema.iter().position(|c| c == col)?;
                     out_columns.push(alias.clone());
-                    out_schema_names.push(Arc::from(alias.as_str()));
                     out_col_indices.push(si);
                 }
                 Projection::Field(FieldRef::TableColumn { table, column }, alias)
@@ -1419,16 +1434,13 @@ impl RedDBRuntime {
                     let label = alias
                         .clone()
                         .unwrap_or_else(|| reddb_engine::query::labels::projection_name(proj));
-                    out_columns.push(label.clone());
-                    out_schema_names.push(Arc::from(label.as_str()));
+                    out_columns.push(label);
                     out_col_indices.push(si);
                 }
                 _ => return None,
             }
         }
-        if out_columns.is_empty() {
-            return None;
-        }
+        let out_schema = fast_output_schema(&projections, &mut out_columns)?;
 
         Some(Ok(Arc::new(FastRangeLimitPlan {
             table: tq.table,
@@ -1442,7 +1454,7 @@ impl RedDBRuntime {
             hi_param_idx,
             tie_break,
             out_columns,
-            out_schema: Arc::new(out_schema_names),
+            out_schema,
             out_col_indices,
             expected_row_schema: row_schema,
             limit,
@@ -1706,7 +1718,7 @@ impl RedDBRuntime {
                         fallback = true;
                         return;
                     };
-                    let mut values = Vec::with_capacity(plan.out_col_indices.len());
+                    let mut values = Vec::with_capacity(plan.out_schema.len());
                     for &ci in &plan.out_col_indices {
                         let Some(v) = row_col_val(row, &plan.expected_row_schema, ci) else {
                             fallback = true;
@@ -1716,10 +1728,7 @@ impl RedDBRuntime {
                     }
                     materialized.push((
                         pos,
-                        crate::storage::query::unified::UnifiedRecord::with_schema(
-                            Arc::clone(&plan.out_schema),
-                            values,
-                        ),
+                        projected_table_row(entity, row, Arc::clone(&plan.out_schema), values),
                     ));
                 });
                 if fallback || materialized.len() != chosen_ids.len() {
@@ -1853,7 +1862,7 @@ impl RedDBRuntime {
                         fallback = true;
                         return;
                     };
-                    let mut values = Vec::with_capacity(plan.out_col_indices.len());
+                    let mut values = Vec::with_capacity(plan.out_schema.len());
                     for &ci in &plan.out_col_indices {
                         let Some(v) = row_col_val(row, &plan.expected_row_schema, ci) else {
                             fallback = true;
@@ -1863,10 +1872,7 @@ impl RedDBRuntime {
                     }
                     materialized.push((
                         pos,
-                        crate::storage::query::unified::UnifiedRecord::with_schema(
-                            Arc::clone(&plan.out_schema),
-                            values,
-                        ),
+                        projected_table_row(entity, row, Arc::clone(&plan.out_schema), values),
                     ));
                 });
                 if fallback || materialized.len() != chosen_ids.len() {
@@ -2065,6 +2071,15 @@ mod tests {
             r1.result.records[0].get("title"),
             Some(&Value::text("beta"))
         );
+        let star = rt
+            .execute_query("SELECT * FROM fp_items WHERE id = 2")
+            .expect("wildcard point lookup");
+        assert_eq!(star.result.records.len(), 1);
+        for key in ["rid", "rtenant", "collection", "kind", "created_at", "updated_at"] {
+            assert!(star.result.columns.iter().any(|name| name == key), "{key}");
+            let value = star.result.records[0].get(key).expect("public field");
+            assert_eq!(r1.result.records[0].get(key), Some(value), "{key}");
+        }
         let r2 = rt
             .execute_query_with_params(sql, &[Value::Integer(3)])
             .expect("param integer coerced");

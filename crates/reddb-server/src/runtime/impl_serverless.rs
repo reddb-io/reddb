@@ -45,14 +45,14 @@ impl RedDBRuntime {
             crate::storage::unified::UnifiedStoreConfig::default(),
         );
         let mut error: Option<RedDBError> = None;
-        source.for_each_entity(|entity| {
+        source.try_for_each_physical_with_metadata(|entity, metadata| {
             if pending_vault_versions.contains(&entity.id) {
                 return true;
             }
             let cloned = entity.clone();
             match snapshot.insert_auto(collection, cloned) {
                 Ok(id) => {
-                    if let Some(metadata) = source.get_metadata(entity.id) {
+                    if let Some(metadata) = metadata {
                         if let Err(err) = snapshot.set_metadata(collection, id, metadata) {
                             error = Some(RedDBError::Internal(err.to_string()));
                             return false;
@@ -65,11 +65,11 @@ impl RedDBRuntime {
                     false
                 }
             }
-        });
+        })?;
         if let Some(error) = error {
             return Err(error);
         }
-        Ok(snapshot.to_binary_dump_bytes())
+        Ok(snapshot.to_binary_dump_bytes()?)
     }
 
     pub fn publish_serverless_generation(
@@ -112,7 +112,7 @@ impl RedDBRuntime {
         let mut collection_data = Vec::new();
         for collection in collections {
             let payload = if collection == "__database__" {
-                self.inner.db.snapshot().store().to_binary_dump_bytes()
+                store.to_binary_dump_bytes()?
             } else {
                 self.serverless_collection_snapshot_bytes(&collection)?
             };

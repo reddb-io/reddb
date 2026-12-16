@@ -48,13 +48,10 @@ fn late_ack_does_not_retroactively_unblock_prior_waiter() {
     let w1 = Arc::clone(&w);
     let r1 = std::thread::spawn(move || w1.await_acks(50, 1, Duration::from_millis(20)));
 
-    // Sleep past the first waiter's deadline before recording the ack.
-    std::thread::sleep(Duration::from_millis(40));
-    w.record_replica_ack("late-replica", 50);
-
-    // First waiter must have already returned TimedOut — late ack
-    // does not retroactively change that.
+    // Observe the timeout before delivering the late ack, even if the worker
+    // was descheduled before entering await_acks.
     let outcome1 = r1.join().expect("waiter thread");
+    w.record_replica_ack("late-replica", 50);
     assert!(
         matches!(
             outcome1,

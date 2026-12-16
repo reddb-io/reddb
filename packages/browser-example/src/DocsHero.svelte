@@ -5,7 +5,7 @@
   let { getStarted, signup }: { getStarted: string; signup: string } = $props()
 </script>
 
-<Hero data-theme="marketing" class="landing-hero" scale="headline" mediaSpan="balanced" mediaFrame="flush"
+<Hero data-theme="marketing" class="landing-hero" scale="headline" mediaSpan="balanced" mediaFrame="rounded"
   eyebrow="RedDB documentation" title="One database for rows, graphs and vectors."
   description="Query structured records, traverse relationships and search embeddings in the same database. Try RedDB in your browser or connect to your own instance.">
   {#snippet titleContent()}One database for <em>rows, graphs and vectors.</em>{/snippet}

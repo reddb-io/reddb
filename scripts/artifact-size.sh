@@ -20,8 +20,8 @@ human_bytes() {
   python3 - "$1" <<'PY'
 import sys
 n = int(sys.argv[1])
-for unit in ["B", "KB", "MB", "GB"]:
-    if n < 1024 or unit == "GB":
+for unit in ["B", "KiB", "MiB", "GiB"]:
+    if n < 1024 or unit == "GiB":
         print(f"{n:.2f} {unit}" if unit != "B" else f"{n} B")
         break
     n /= 1024
@@ -42,7 +42,7 @@ write_header() {
     echo "Warning thresholds (non-blocking):"
     echo
     echo "- Static Linux binary: < **${BINARY_LIMIT_MIB} MiB**."
-    echo "- Container image: < **${IMAGE_LIMIT_MIB} MiB**."
+    [[ "$MODE" == binary ]] || echo "- Container image: < **${IMAGE_LIMIT_MIB} MiB**."
     echo
     echo "| artifact | bytes | human | target | verdict |"
     echo "|----------|------:|-------|--------|---------|"
@@ -66,13 +66,14 @@ emit_warning() {
 }
 
 measure_binary() {
-  echo "[artifact-size] building release-static red binary"
-  cargo build --locked --profile release-static --bin red >/dev/null
-  local target_dir
-  target_dir=$(cargo_target_dir)
-  local bin="$target_dir/release-static/red"
-  if [[ ! -f "$bin" ]]; then
-    bin="$target_dir/release-static/red.exe"
+  local bin="${1:-}"
+  if [[ -z "$bin" ]]; then
+    echo "[artifact-size] building release-static red binary"
+    cargo build --locked --profile release-static --bin red >/dev/null
+    bin="$(cargo_target_dir)/release-static/red"
+    if [[ ! -f "$bin" ]]; then
+      bin="$bin.exe"
+    fi
   fi
   [[ -f "$bin" ]] || { echo "missing release-static binary"; exit 1; }
   local bytes
@@ -81,9 +82,9 @@ measure_binary() {
   local verdict="PASS"
   if (( bytes >= limit )); then
     verdict="WARN"
-    emit_warning "release-static red binary is $(human_bytes "$bytes") (${bytes} bytes), above ${BINARY_LIMIT_MIB} MiB target"
+    emit_warning "static red binary is $(human_bytes "$bytes") (${bytes} bytes), above ${BINARY_LIMIT_MIB} MiB target"
   fi
-  append_row "release-static red" "$bytes" "< ${BINARY_LIMIT_MIB} MiB" "$verdict"
+  append_row "$(basename "$bin")" "$bytes" "< ${BINARY_LIMIT_MIB} MiB" "$verdict"
   echo "[artifact-size] binary bytes=$bytes verdict=$verdict"
 }
 
@@ -111,7 +112,7 @@ measure_image() {
 write_header
 case "$MODE" in
   binary)
-    measure_binary
+    measure_binary "${2:-}"
     ;;
   image)
     measure_image
@@ -121,7 +122,7 @@ case "$MODE" in
     measure_image
     ;;
   *)
-    echo "usage: $0 [binary|image|all]" >&2
+    echo "usage: $0 [binary [path]|image|all]" >&2
     exit 2
     ;;
 esac

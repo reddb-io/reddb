@@ -30,6 +30,51 @@ class RunnerPolicy(unittest.TestCase):
             return subprocess.run([sys.executable, str(ROOT / '.github/scripts/quick-check.py')],
                                   cwd=root, text=True, capture_output=True)
 
+    def test_only_core_ci_can_run_nightly(self):
+        workflow = {'on': {'schedule': [{'cron': '23 5 * * *'}]},
+                    'jobs': {'build': {'runs-on': 'ubuntu-latest'}}}
+        self.assertEqual(self.check_workflow(workflow, 'ci.yml').returncode, 0)
+        self.assertNotEqual(self.check_workflow(workflow, 'release.yml').returncode, 0)
+        workflow['on']['schedule'][0]['cron'] = '* * * * *'
+        self.assertNotEqual(self.check_workflow(workflow, 'ci.yml').returncode, 0)
+
+    def test_company_workers_only_receive_opted_in_main_contracts(self):
+        ci = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text())
+        routes = {name: job['runs-on'] for name, job in ci['jobs'].items()
+                  if 'reddb-public-linux-x64' in job.get('runs-on', '')}
+        self.assertEqual(set(routes), {'contract-matrix', 'docs-matrix'})
+        self.assertNotIn('reddb-public-linux-x64', json.dumps(RELEASE))
+        script = r"""
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+for (const route of Object.values(JSON.parse(require('node:fs').readFileSync(0, 'utf8')))) {
+  const run = (repository, ref, enabled) => vm.runInNewContext(route.slice(3, -2), {
+    github: {repository, ref}, vars: {REDDB_USE_PUBLIC_RUNNERS: enabled},
+  });
+  const repo = 'reddb-io/reddb', main = 'refs/heads/main';
+  assert.equal(run(repo, main, 'true'), 'reddb-public-linux-x64');
+  assert.equal(run(repo, main, ''), 'ubuntu-latest');
+  assert.equal(run('other/reddb', main, 'true'), 'ubuntu-latest');
+  assert.equal(run(repo, 'refs/pull/1/merge', 'true'), 'ubuntu-latest');
+  assert.equal(run(repo, 'refs/tags/v1.2.3', 'true'), 'ubuntu-latest');
+}
+"""
+        subprocess.run(['node', '-e', script], input=json.dumps(routes), text=True, check=True)
+
+    def test_parallel_native_builds_and_async_docs(self):
+        jobs = RELEASE['jobs']
+        self.assertEqual(jobs['build']['needs'], jobs['build-addon']['needs'])
+        self.assertEqual(jobs['build']['if'], jobs['build-addon']['if'])
+        self.assertEqual(jobs['build-addon']['strategy']['matrix'], jobs['verify-native-sdk']['strategy']['matrix'])
+        for job in ('build-addon', 'verify-native-sdk'):
+            node = next(step for step in jobs[job]['steps'] if step.get('uses', '').startswith('actions/setup-node@'))
+            self.assertEqual(node['with']['node-version'], '22')
+        self.assertIn('verify-native-sdk', jobs['publish-github']['needs'])
+        docs = jobs['publish-docs']['steps'][0]['run']
+        self.assertIn('docs.yml/dispatches', docs)
+        self.assertIn('GITHUB_STEP_SUMMARY', docs)
+        self.assertNotIn('sleep', docs)
+
     def test_standard_native_arm_runner_is_accepted(self):
         workflow = {'on': {'workflow_dispatch': {}}, 'jobs': {'build': {'runs-on': 'ubuntu-24.04-arm'}}}
         self.assertEqual(self.check_workflow(workflow).returncode, 0)
@@ -136,6 +181,42 @@ process.stdout.write(JSON.stringify(results));
         self.assertTrue(modes['false']['publish-docker'])
         self.assertTrue(modes['false']['publish-cargo'])
         self.assertFalse(modes['false']['publish-python-wheels'])
+
+    def test_candidate_channels_are_manual_and_isolated(self):
+        jobs = RELEASE['jobs']
+        roots = {key: job['if'] for key, job in jobs.items() if 'needs' not in job}
+        self.assertEqual(set(roots), {'platforms', 'rc-plan', 'staging-image'})
+        script = r"""
+const roots = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+const vm = require('node:vm');
+function selected(event_name, channel, flags = {}) {
+  const context = {github: {event_name, actor: "maintainer"}, inputs: {channel, ...flags}};
+  return Object.keys(roots).filter(job => vm.runInNewContext(roots[job], context));
+}
+const assert = require('node:assert/strict');
+assert.deepEqual(selected('push', ''), ['platforms']);
+for (const [channel, root] of Object.entries({
+  stable: 'platforms', next: 'platforms', rc: 'rc-plan', staging: 'staging-image',
+})) {
+  assert.deepEqual(selected('workflow_dispatch', channel), [root]);
+  assert.deepEqual(selected('workflow_dispatch', channel, {preview_platforms: true}), ['platforms']);
+  assert.deepEqual(selected('workflow_dispatch', channel, {build_only: true}), ['platforms']);
+}
+"""
+        subprocess.run(['node', '-e', script], input=json.dumps(roots), text=True, check=True)
+        for channel in ('rc', 'staging'):
+            self.assertNotEqual(self.plan(True, channel=channel)[0].returncode, 0)
+        self.assertEqual(jobs['rc-build-linux']['needs'], ['rc-plan'])
+        self.assertEqual(jobs['rc-publish-github']['needs'], ['rc-plan', 'rc-build-linux'])
+        self.assertEqual(jobs['rc-publish-npm']['needs'], ['rc-plan', 'rc-publish-github'])
+        for image, publisher in [('server', 'publish-docker'), ('client', 'publish-client-image'),
+                                 ('staging', 'staging-image')]:
+            check = jobs[f'check-{image}-image']
+            self.assertEqual(check['needs'], publisher)
+            self.assertEqual(check['permissions'], {'contents': 'read'})
+            step = check['steps'][-1]
+            self.assertEqual(step['uses'], './.github/actions/check-images')
+            self.assertIn(f'needs.{publisher}.outputs.digest', step['with']['image'])
 
     def test_sdk_retries_unavailable_tarballs_and_incomplete_optional_installs(self):
         step = RELEASE['jobs']['verify-published-sdk']['steps'][-1]['run']
@@ -260,10 +341,16 @@ npm() {
                 self.assertEqual(json.loads((dest / 'firmware.json').read_text()), [])
 
     def test_nano_checks_are_advisory_only_for_release_builds(self):
-        firmware = yaml.safe_load((ROOT / '.github/workflows/nano-release.yml').read_text())
+        ci = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text())
+        firmware = yaml.safe_load((ROOT / '.github/actions/nano-release/action.yml').read_text())
         docs = yaml.safe_load((ROOT / '.github/actions/build-docs/action.yml').read_text())
         release = "${{ inputs.version != '' }}"
-        self.assertEqual(firmware['jobs']['firmware']['continue-on-error'], release)
+        self.assertNotIn('continue-on-error', ci['jobs']['nano'])
+        nano = RELEASE['jobs']['nano']
+        self.assertTrue(nano['continue-on-error'])
+        self.assertEqual(nano['outputs']['artifact'], '${{ steps.firmware.outputs.artifact }}')
+        self.assertEqual(nano['steps'][-1]['id'], 'firmware')
+        self.assertEqual(firmware['outputs']['artifact']['value'], '${{ steps.upload.outputs.artifact-id }}')
         checks = docs['runs']['steps']
         self.assertTrue(any("--test-skip-pattern='^Nano installer'" in step.get('run', '') for step in checks))
         installer = next(s for s in checks if "--test-name-pattern='^Nano installer'" in s.get('run', ''))
@@ -272,11 +359,8 @@ npm() {
     def test_driver_and_addon_builds_gate_every_registry(self):
         jobs = RELEASE['jobs']
         github = jobs['publish-github']
-        self.assertEqual(jobs['driver-tests']['uses'], './.github/workflows/driver-release-tests.yml')
-        self.assertEqual(jobs['browser']['uses'], './.github/workflows/browser-release.yml')
         self.assertIn('browser', github['needs'])
         self.assertIn("needs.browser.result == 'success'", github['if'])
-        self.assertEqual(jobs['nano']['uses'], './.github/workflows/nano-release.yml')
         self.assertNotIn('nano', github['needs'])
         self.assertNotIn('needs.nano', github['if'])
         self.assertIn('!nano-esp32-firmware', [s.get('with', {}).get('pattern') for s in github['steps']])
@@ -288,8 +372,12 @@ npm() {
         self.assertEqual(jobs['documentation']['needs'], ['plan', 'browser'])
         self.assertTrue({'publish-browser', 'publish-docker', 'publish-bun-client',
                          'verify-published-sdk'} <= set(jobs['publish-docs']['needs']))
-        for workflow in ('driver-tests', 'browser', 'nano'):
-            self.assertEqual(jobs[workflow]['with']['version'], '${{ needs.plan.outputs.package_version }}')
+        for job, action in [('driver-tests', 'driver-release-tests'), ('browser', 'browser-release'),
+                            ('nano', 'nano-release')]:
+            checkout, run = jobs[job]['steps']
+            self.assertTrue(checkout['uses'].startswith('actions/checkout@'))
+            self.assertEqual(run['uses'], f'./.github/actions/{action}')
+            self.assertEqual(run['with']['version'], '${{ needs.plan.outputs.package_version }}')
         self.assertIn('driver-tests', github['needs'])
         self.assertIn("needs['driver-tests'].result == 'success'", github['if'])
         self.assertIn("needs.build.result == 'success'", github['if'])

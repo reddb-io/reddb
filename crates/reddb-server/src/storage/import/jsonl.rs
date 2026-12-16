@@ -13,13 +13,17 @@
 //!
 //! # Usage
 //!
-//! ```rust,ignore
+//! ```no_run
+//! use reddb_server::storage::{Store, import::jsonl::*};
+//! let mut store = Store::new();
 //! let importer = JsonlImporter::new(JsonlConfig {
 //!     id_field: Some("id".to_string()),
 //!     embedding_field: Some("embedding".to_string()),
 //!     batch_size: 1000,
+//!     ..Default::default()
 //! });
 //! let stats = importer.import_file("data.jsonl", &mut store)?;
+//! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
 use crate::storage::Store;

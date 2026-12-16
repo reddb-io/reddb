@@ -149,9 +149,16 @@ fn compare_sparse_startup(path: &std::path::Path, options: RedDBOptions, profile
     prepared.flush().expect("publish prepared roots");
     drop(prepared);
 
+    // A writable reopen can publish a new checkpoint on drop. Compare two
+    // copies of one generation, with both child processes opening first.
+    let compact_path = path.with_file_name("compact.rdb");
+    std::fs::copy(path, &compact_path).expect("copy prepared generation");
+    let mut compact_options = options.clone();
+    compact_options.data_path = Some(compact_path.clone());
+    measure_fresh_process(&compact_path, profile, "compact");
     let (small, small_read_bytes) = measure_pager_read_bytes(|| {
         let start = Instant::now();
-        let runtime = RedDBRuntime::with_options(options.clone()).expect("open compact file");
+        let runtime = RedDBRuntime::with_options(compact_options).expect("open compact file");
         let ready = start.elapsed();
         assert_eq!(count_rows(&runtime), "64");
         eprintln!(
@@ -161,7 +168,6 @@ fn compare_sparse_startup(path: &std::path::Path, options: RedDBOptions, profile
         runtime
     });
     drop(small);
-    measure_fresh_process(path, profile, "compact");
 
     let allocated_bytes_before = allocated_bytes(&path);
     let file = std::fs::OpenOptions::new()

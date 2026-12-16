@@ -8,20 +8,15 @@
 //! - On flush: save to local file -> upload to remote
 //!
 //! # Example
-//! ```ignore
-//! use reddb::storage::backend::{S3Backend, S3Config};
+//! ```rust
+//! use reddb_server::RedDBOptions;
+//! use reddb_server::storage::RemoteBackend;
+//! use std::sync::Arc;
 //!
-//! let backend = S3Backend::new(S3Config {
-//!     endpoint: "https://s3.amazonaws.com".into(),
-//!     bucket: "my-reddb-backups".into(),
-//!     key_prefix: "databases/".into(),
-//!     access_key: "AKIA...".into(),
-//!     secret_key: "...".into(),
-//!     region: "us-east-1".into(),
-//! });
-//!
-//! let options = RedDBOptions::persistent("./local-cache")
-//!     .with_remote_backend(std::sync::Arc::new(backend), "databases/mydb.rdb");
+//! fn options(backend: Arc<dyn RemoteBackend>) -> RedDBOptions {
+//!     RedDBOptions::persistent("./local-cache")
+//!         .with_remote_backend(backend, "databases/mydb.rdb")
+//! }
 //! ```
 
 #[cfg(feature = "backend-d1")]

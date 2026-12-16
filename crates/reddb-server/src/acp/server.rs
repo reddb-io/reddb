@@ -38,6 +38,7 @@ struct AcpSession {
     identity: SnapshotBundle,
     cwd: String,
     active: Mutex<Option<ActiveTurn>>,
+    ask_thread: Mutex<String>,
     active_finished: Condvar,
     next_message: AtomicU64,
     next_tool_call: AtomicU64,
@@ -362,6 +363,7 @@ impl AcpServer {
                 identity,
                 cwd: cwd.to_string(),
                 active: Mutex::new(None),
+                ask_thread: Mutex::new("new".into()),
                 active_finished: Condvar::new(),
                 next_message: AtomicU64::new(1),
                 next_tool_call: AtomicU64::new(1),
@@ -843,7 +845,8 @@ fn run_prompt(runtime: RedDBRuntime, job: PromptJob, output: mpsc::SyncSender<St
         let _cancellation = active.cancellation.install();
         let scope = runtime.ai_scope();
         let _scope = AskScopeGuard::install(&runtime, &scope);
-        runtime.execute_ask("ASK <acp>", &ask_query(job.question, job.session_id.clone()))
+        let thread = job.session.ask_thread.lock().clone();
+        runtime.execute_ask("ASK <acp>", &ask_query(job.question, thread))
     });
 
     let cancelled = active.cancelled.load(Ordering::Acquire);
@@ -858,6 +861,16 @@ fn run_prompt(runtime: RedDBRuntime, job: PromptJob, output: mpsc::SyncSender<St
     } else {
         match result {
             Ok(result) => {
+                // Only a successful, uncancelled turn advances the opaque ASK
+                // continuation. The ACP session ID cannot serve as an ASK token.
+                if let Some(reddb_types::Value::Text(next)) = result
+                    .result
+                    .records
+                    .first()
+                    .and_then(|row| row.get("continuation"))
+                {
+                    *job.session.ask_thread.lock() = next.to_string();
+                }
                 let envelope = crate::presentation::query_result::tagged_summary(&result);
                 let messages = match job.protocol_version {
                     ProtocolVersion::V1 => {
@@ -896,14 +909,12 @@ fn run_prompt(runtime: RedDBRuntime, job: PromptJob, output: mpsc::SyncSender<St
     }
 }
 
-fn ask_query(question: String, session_id: String) -> reddb_rql::ast::AskQuery {
+fn ask_query(question: String, thread: String) -> reddb_rql::ast::AskQuery {
     reddb_rql::ast::AskQuery {
         explain: false,
         question,
         question_param: None,
-        // Bind each ACP session to its own ASK conversation thread so follow-up
-        // turns retain prior session context natively (#3127).
-        thread: Some(session_id),
+        thread: Some(thread),
         provider: None,
         model: None,
         depth: None,

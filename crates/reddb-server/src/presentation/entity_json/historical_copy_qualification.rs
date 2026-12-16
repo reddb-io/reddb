@@ -2,6 +2,7 @@
 //! selected by the normal suite or the managed runtime's storage factory.
 use crate::json::Value as JsonValue;
 use crate::storage::{UnifiedStore, UnifiedStoreConfig};
+use reddb_types::encoding::hex;
 use std::time::Instant;
 
 /// Phase-boundary observations only; no per-row instrumentation. CPU is scoped

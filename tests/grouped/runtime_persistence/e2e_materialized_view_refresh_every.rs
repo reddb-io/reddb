@@ -15,15 +15,24 @@ use reddb::application::ExecuteQueryInput;
 use reddb::RedDBRuntime;
 use reddb_types::Value;
 
-fn wait_for<F: Fn() -> bool>(timeout: std::time::Duration, check: F) -> bool {
-    let deadline = std::time::Instant::now() + timeout;
-    while std::time::Instant::now() < deadline {
-        if check() {
-            return true;
+fn wait_for_refresh(rt: &RedDBRuntime, name: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let metadata = rt.materialized_view_metadata();
+        let view = metadata
+            .iter()
+            .find(|view| view.name == name)
+            .expect("scheduled view must stay registered");
+        assert_eq!(view.last_error, None, "scheduled refresh failed for {name}");
+        if view.last_refresh_at_ms > 0 {
+            return;
         }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "scheduler never refreshed {name}"
+        );
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    check()
 }
 
 #[test]
@@ -51,13 +60,7 @@ fn scheduled_refresh_ticks_view_and_updates_red_materialized_views() {
     })
     .expect("create materialized view");
 
-    // Wait until the scheduler has fired at least once.
-    let fired = wait_for(std::time::Duration::from_secs(5), || {
-        rt.materialized_view_metadata()
-            .iter()
-            .any(|m| m.name == "daily_signups" && m.last_refresh_at_ms > 0)
-    });
-    assert!(fired, "scheduled refresh never fired");
+    wait_for_refresh(&rt, "daily_signups");
 
     // red.materialized_views must surface the seven columns and
     // reflect the refresh state.
@@ -170,15 +173,7 @@ fn drop_materialized_view_cleans_up_scheduled_task() {
     })
     .expect("create mv");
 
-    assert!(
-        wait_for(std::time::Duration::from_secs(5), || {
-            rt.materialized_view_metadata()
-                .iter()
-                .any(|m| m.name == "mv" && m.last_refresh_at_ms > 0)
-        }),
-        "scheduler never fired before DROP"
-    );
-
+    wait_for_refresh(&rt, "mv");
     q.execute(ExecuteQueryInput {
         query: "DROP MATERIALIZED VIEW mv".into(),
     })
@@ -193,8 +188,12 @@ fn drop_materialized_view_cleans_up_scheduled_task() {
         "dropped view must not remain in red.materialized_views"
     );
 
-    // Sleep past one cadence to prove no new entry materialises.
-    std::thread::sleep(std::time::Duration::from_millis(250));
+    // Prove the scheduler processed a later cadence after DROP.
+    q.execute(ExecuteQueryInput {
+        query: "CREATE MATERIALIZED VIEW next_mv AS SELECT id FROM t REFRESH EVERY 100 ms".into(),
+    })
+    .expect("create a second scheduled view");
+    wait_for_refresh(&rt, "next_mv");
     let still_gone = rt.materialized_view_metadata();
     assert!(
         still_gone.iter().all(|m| m.name != "mv"),

@@ -15,6 +15,7 @@ import measure
 import report
 import rql
 import run
+import server_libc
 
 
 def fixture(smoke=False):
@@ -44,6 +45,29 @@ def fixture(smoke=False):
                 )
             )
     return rows
+
+
+class ServerLibc(unittest.TestCase):
+    def test_mixed_clients_cover_every_post_restart_key_once(self):
+        inserts, reads = [], []
+        with patch.object(server_libc, "connect"), \
+                patch.object(server_libc, "insert", lambda _, key: inserts.append(key)), \
+                patch.object(server_libc, "lookup", lambda _, key: reads.append(key)):
+            for case, clients, count in server_libc.CASES:
+                before = len(inserts)
+                reads.clear()
+                for n in range(clients):
+                    server_libc.worker(case, n, clients, count)
+                writes = len(inserts) - before
+                self.assertEqual(writes, {"insert": 1000, "mixed4": 400}.get(case, 0))
+                self.assertEqual(len(reads) - 50 * clients, count - writes)
+                self.assertTrue(all(0 <= key < 1200 for key in reads))
+        self.assertEqual(sorted(inserts), list(range(200, 1600)))
+
+    def test_reject_wrong_value_even_on_successful_query(self):
+        with patch.object(server_libc, "query", return_value={"records": [{"values": {"value": "v9"}}]}):
+            with self.assertRaises(RuntimeError):
+                server_libc.lookup(None, 8)
 
 
 class Series(unittest.TestCase):

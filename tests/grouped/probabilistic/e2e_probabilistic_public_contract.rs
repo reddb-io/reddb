@@ -192,7 +192,7 @@ fn post_query(addr: &str, query: &str) -> JsonValue {
 
     let mut stream = TcpStream::connect(addr).expect("connect");
     stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
+        .set_read_timeout(Some(Duration::from_secs(30)))
         .expect("set read timeout");
     stream
         .set_write_timeout(Some(Duration::from_secs(5)))

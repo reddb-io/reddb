@@ -5,7 +5,8 @@
 //! algorithm by Flajolet et al. with bias correction.
 //!
 //! # Example
-//! ```ignore
+//! ```rust
+//! use reddb_server::storage::primitives::HyperLogLog;
 //! let mut hll = HyperLogLog::new();
 //! hll.add(b"user1");
 //! hll.add(b"user2");

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { label, select } from '@reddb-io/design-system/base/recipes'
   import DescriptionList from '../../../vendor/ds/kits/base/src/DescriptionList.svelte'
   import type { Rows } from './docs-graph'
 
@@ -12,7 +13,7 @@
   <DescriptionList gap="sm" aria-label="Key–value entries"
     items={result.rows.map(([key, value]) => ({ term: display(key), detail: display(value) }))}/>
 {:else}
-  <div class="tools-row tools-form"><label>Document <select aria-label="Document" bind:value={index}>
+  <div class="tools-row tools-form"><label class={label()}>Document <select class={select({ size: 'sm', class: 'w-auto max-w-full' })} aria-label="Document" bind:value={index}>
     {#each result.rows as row, i}<option value={i}>{row.length > 1 ? display(row[0]) : 'Document ' + (i + 1)}</option>{/each}
   </select></label></div>
   {#await import('../../../vendor/ds/kits/data/src/JsonTree.svelte')}

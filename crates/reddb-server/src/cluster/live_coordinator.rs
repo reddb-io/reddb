@@ -13640,7 +13640,7 @@ mod tests {
             let initial = sizes();
             eprintln!("RF3 checkpoint row bytes [normal, dense]: {initial:?}");
             assert!(initial[0] > 1200 && initial[1] < 200);
-            let snapshot = store.to_binary_dump_bytes();
+            let snapshot = store.to_binary_dump_bytes().expect("encode test snapshot");
             let restored = UnifiedStore::load_from_bytes(&snapshot).unwrap();
             let row = restored.get("kv", EntityId::new(2)).unwrap();
             assert_eq!(row.data.as_row().unwrap().columns[1], payload);
@@ -13654,7 +13654,7 @@ mod tests {
             assert_eq!(select(&restored.get("kv", EntityId::new(1)).unwrap()), None);
             drop(first);
             assert_eq!(select(&row), Some(Fast));
-            let fast = store.to_binary_dump_bytes();
+            let fast = store.to_binary_dump_bytes().expect("encode test snapshot");
             let busy = UnifiedStore::load_from_bytes(&fast).unwrap();
             let saved = busy.get("kv", EntityId::new(2)).unwrap();
             assert_eq!(saved.data.as_row().unwrap().columns[1], payload);
@@ -13662,7 +13662,13 @@ mod tests {
             assert_eq!(select(&row), Some(Dense));
             set_policy(false);
             assert!(coord.third_replica_rows("kv").is_none());
-            assert!(store.to_binary_dump_bytes().len() > snapshot.len() + 1000);
+            assert!(
+                store
+                    .to_binary_dump_bytes()
+                    .expect("encode test snapshot")
+                    .len()
+                    > snapshot.len() + 1000
+            );
             insert(3, true);
             assert!(sizes()[2] > 1200);
             set_policy(true);

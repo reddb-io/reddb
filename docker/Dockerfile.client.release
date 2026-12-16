@@ -3,11 +3,11 @@
 # Release client image: use binaries already produced by the release build
 # matrix. This keeps GHCR publishing from recompiling red_client inside Docker.
 
-FROM gcr.io/distroless/cc-debian13:nonroot AS runtime
+FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5 AS runtime
 
 ARG TARGETARCH
 
-COPY --chown=nonroot:nonroot --chmod=755 docker-bin/${TARGETARCH}/red_client /usr/local/bin/red_client
+COPY --chown=0:0 --chmod=0555 docker-bin/${TARGETARCH}/red_client /usr/local/bin/red_client
 
 USER nonroot:nonroot
 

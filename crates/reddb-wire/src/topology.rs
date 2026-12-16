@@ -46,6 +46,7 @@
 //! pulled into `reddb-wire`, and the format matches the rest of the
 //! RedWire codec discipline.
 
+use crate::redwire::handshake::base64_std_decode as base64_decode;
 use reddb_types::encoding::base64_encode;
 
 /// Wire version tag for the initial schema.
@@ -370,30 +371,6 @@ pub fn decode_topology_from_hello_ack(field: &str) -> Result<Option<Topology>, T
         return Ok(None);
     };
     decode_topology(&bytes)
-}
-
-fn base64_decode(input: &str) -> Option<Vec<u8>> {
-    let trimmed = input.trim_end_matches('=');
-    let mut out = Vec::with_capacity(trimmed.len() * 3 / 4);
-    let mut buf = 0u32;
-    let mut bits = 0u8;
-    for ch in trimmed.bytes() {
-        let v: u32 = match ch {
-            b'A'..=b'Z' => (ch - b'A') as u32,
-            b'a'..=b'z' => (ch - b'a' + 26) as u32,
-            b'0'..=b'9' => (ch - b'0' + 52) as u32,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return None,
-        };
-        buf = (buf << 6) | v;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((buf >> bits) & 0xFF) as u8);
-        }
-    }
-    Some(out)
 }
 
 #[cfg(test)]
