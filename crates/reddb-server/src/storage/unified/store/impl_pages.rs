@@ -248,6 +248,7 @@ fn checkpoint_kill_point(point: &str) {
 #[cfg(test)]
 thread_local! {
     static CHECKPOINT_HOOK: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    static AFTER_REGISTRY_ROOTS: std::cell::Cell<Option<fn(&UnifiedStore)>> = const { std::cell::Cell::new(None) };
 }
 
 /// Run after the collections are written, before locking bases for installation.
@@ -836,6 +837,7 @@ impl UnifiedStore {
         &self,
         pager: &Pager,
         metadata: &mut Vec<u8>,
+        collections: &HashMap<String, Arc<SegmentManager>>,
         live: &HashMap<String, Arc<BTree>>,
         keys: &HashMap<String, PublishedKeyIndex>,
         reserved: &HashMap<String, reddb_engine::storage::manager::BackingReservation<'_>>,
@@ -994,7 +996,6 @@ impl UnifiedStore {
             };
             let mut states = std::collections::BTreeMap::new();
             let mut entity_id_next = self.resident.next_entity_id.load(Ordering::SeqCst);
-            let collections = self.resident.collections.read();
             let metadata_expiry_prepared = collections
                 .values()
                 .all(|manager| manager.metadata_expiry_projection_ready());
@@ -1007,7 +1008,7 @@ impl UnifiedStore {
                 })
             };
             let xid_high_water_mark =
-                self.base_xid_high_water_mark(&collections, reserved)
+                self.base_xid_high_water_mark(collections, reserved)
                     .map(|mut high| {
                         // Ordinary metadata flushes retain the old immutable-base
                         // bound; WAL overlays are observed at boot. Only replacement
@@ -1446,11 +1447,7 @@ impl UnifiedStore {
         };
 
         if self.resident.paged_registry_dirty.load(Ordering::Acquire) {
-            self.flush_paged_registry()?;
-            self.resident
-                .paged_registry_dirty
-                .store(false, Ordering::Release);
-            return Ok(());
+            return self.flush_paged_registry();
         }
 
         pager
@@ -1526,30 +1523,7 @@ impl UnifiedStore {
         let format_version = self.format_version().max(STORE_VERSION_V11);
         self.set_format_version(format_version);
 
-        let collections = self.resident.collections.read();
-        let btree_indices = self.btree_indices.read();
-        let mut collection_roots = Vec::with_capacity(collections.len());
-        for (name, _) in collections.iter() {
-            let root_page = btree_indices
-                .get(name)
-                .map_or(0, |btree| btree.root_page_id());
-            collection_roots.push((name.clone(), root_page));
-        }
-        drop(btree_indices);
-        drop(collections);
-
-        let mut meta_data = Vec::with_capacity(4096);
-        reddb_file::encode_native_paged_metadata_header(
-            &mut meta_data,
-            reddb_file::NativePagedMetadataHeader {
-                format_version,
-                collection_count: collection_roots.len() as u32,
-            },
-        );
-        for (name, root_page) in &collection_roots {
-            reddb_file::encode_native_paged_collection_root(&mut meta_data, name, *root_page);
-        }
-
+        // The graph projection takes its own collections read lock.
         let excluded = self
             .snapshot_manager
             .get()
@@ -1559,6 +1533,26 @@ impl UnifiedStore {
         let hidden_graph_ids = self
             .resident
             .snapshot_excluded_graph_ids(&Default::default(), &excluded);
+
+        // Lazy creation does not take the DDL publication lock. Keep one
+        // generation for the roots and resume trailer, including empty trees.
+        let collections = self.resident.collections.read();
+        let btree_indices = self.btree_indices.read();
+        let mut meta_data = Vec::with_capacity(4096);
+        reddb_file::encode_native_paged_metadata_header(
+            &mut meta_data,
+            reddb_file::NativePagedMetadataHeader {
+                format_version,
+                collection_count: collections.len() as u32,
+            },
+        );
+        for name in collections.keys() {
+            let root_page = btree_indices
+                .get(name)
+                .map_or(0, |btree| btree.root_page_id());
+            reddb_file::encode_native_paged_collection_root(&mut meta_data, name, root_page);
+        }
+
         let cross_refs = self.resident.cross_refs.read();
         let total_refs: usize = cross_refs
             .iter()
@@ -1591,10 +1585,15 @@ impl UnifiedStore {
             }
         }
 
+        #[cfg(test)]
+        if let Some(hook) = AFTER_REGISTRY_ROOTS.take() {
+            hook(self);
+        }
         self.publish_reclaimable_trees(
             pager,
             &mut meta_data,
-            &self.btree_indices.read(),
+            &collections,
+            &btree_indices,
             &self.key_indices.read(),
             &HashMap::new(),
         )?;
@@ -1606,6 +1605,10 @@ impl UnifiedStore {
                 .map_err(StoreError::Io)?;
             publication.active = false;
         }
+        // A waiting creator must be able to mark the next generation dirty.
+        self.resident
+            .paged_registry_dirty
+            .store(false, Ordering::Release);
         Ok(())
     }
 
@@ -3999,6 +4002,7 @@ impl UnifiedStore {
         self.publish_reclaimable_trees(
             pager,
             &mut meta_data,
+            &collections,
             &rebuilt_indices,
             &rebuilt_keys,
             &reservations,
@@ -5246,6 +5250,40 @@ mod checkpoint_work_tests {
         // This fixture's rows make every checkpoint a republish. The
         // projection published by one is still there after the next.
         assert!(published(), "a republish dropped the projection");
+    }
+
+    #[test]
+    fn registry_roots_and_resume_share_one_collection_snapshot() {
+        let directory = tempfile::tempdir().expect("temporary store");
+        let path = directory.path().join("data.rdb");
+        let config = UnifiedStoreConfig {
+            resident_memory_bytes_max: Some(2 * 1024 * 1024),
+            ..UnifiedStoreConfig::default()
+        };
+        let store = UnifiedStore::open_with_config(&path, config.clone()).expect("paged store");
+        store.get_or_create_collection("first");
+        // A lazy creation can bypass the DDL publication lock. Try it exactly
+        // between the header and trailer without blocking the publishing thread.
+        AFTER_REGISTRY_ROOTS.set(Some(|store| {
+            if store.resident.collections.try_write().is_some() {
+                store.get_or_create_collection("late");
+            }
+        }));
+        store.flush_paged_registry().expect("publish registry");
+        assert!(AFTER_REGISTRY_ROOTS.take().is_none());
+        let metadata = read_meta_payload(store.pager().unwrap()).unwrap().unwrap();
+        let resume = reddb_file::native_resume::decode_catalog_resume(&metadata)
+            .expect("consistent catalog")
+            .expect("bounded store has a resume trailer");
+        assert!(resume.collections.contains_key("first"));
+        assert!(!resume.collections.contains_key("late"));
+
+        store.get_or_create_collection("late");
+        store.flush_paged_state().expect("publish next generation");
+        drop(store);
+        let reopened = UnifiedStore::open_with_config(&path, config).expect("reopen");
+        assert!(reopened.get_collection("first").is_some());
+        assert!(reopened.get_collection("late").is_some());
     }
 
     #[test]
