@@ -265,6 +265,8 @@ jobs:
           fi
       - name: Build RedWire server
         run: cargo build --locked --bin red
+      - name: Verify native cluster reads and reopen all three replicas
+        run: python3 scripts/test-cluster-native.py --binary target/debug/red
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: '22'
