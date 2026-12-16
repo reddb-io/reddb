@@ -51,8 +51,8 @@ env:
   ENABLE_LINUX_ARMV7: ${{ vars.ENABLE_LINUX_ARMV7 || 'false' }}
   ENABLE_LINUX_X86: ${{ vars.ENABLE_LINUX_X86 || 'false' }}
 concurrency:
-  group: release-${{ (inputs.channel == 'rc' || inputs.channel == 'staging') && 'candidate' || github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ (inputs.channel == 'rc' || inputs.channel == 'staging') && !inputs.preview_platforms && !inputs.build_only }}
+  group: release-${{ inputs.channel || 'stable' }}-${{ github.ref }}-${{ inputs.preview_platforms && 'preview' || inputs.build_only && 'build' || 'publish' }}
+  cancel-in-progress: ${{ inputs.preview_platforms || inputs.build_only }}
 
 jobs:
   platforms:
@@ -350,7 +350,6 @@ jobs:
       ${{ !inputs.preview_platforms && ((needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable') && (needs.platforms.outputs.enabled_build == 'true')) }}
     runs-on: ${{ matrix.os }}
     permissions: {contents: read}
-    # The Node addon is a second engine compile on the legs that build it.
     timeout-minutes: 90
     continue-on-error: ${{ matrix.optional == true }}
     strategy:
@@ -370,7 +369,8 @@ jobs:
           fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, '### Build runner\n\n```json\n' + JSON.stringify(capacity, null, 2) + '\n```\n');
           JS
 
-      - name: Sync release version
+      - &sync-release-version
+        name: Sync release version
         shell: bash
         run: |
           VERSION="${{ needs.plan.outputs.package_version }}"
@@ -398,7 +398,6 @@ jobs:
           cache-on-failure: "true"
           workspaces: |
             . -> target
-            drivers/node -> target
 
       - name: Build
         if: matrix.target != 'aarch64-unknown-linux-musl' && matrix.target != 'x86_64-unknown-linux-musl'
@@ -432,52 +431,6 @@ jobs:
               cargo build --locked --release --target ${{ matrix.target }} --bin red_client -p reddb-io-client --no-default-features
             '
           sudo chown -R "$(id -u):$(id -g)" target/${{ matrix.target }}
-
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
-        if: "!matrix.cross"
-        with:
-          node-version: '22'
-
-      - name: Build + smoke-test Node addon (in-process embedded engine)
-        # `@reddb-io/sdk` loads this as `reddb.node` instead of spawning `red`.
-        # Only legs that run on their own architecture build it, because an
-        # addon is only shipped once it has been LOADED and answered a request
-        # on the runner: a cross-compiled or musl `.node` that was never loaded
-        # must not reach users. The musl legs ship the subprocess transport.
-        if: "!matrix.cross"
-        shell: bash
-        env:
-          SCCACHE_GHA_ENABLED: 'true'
-          RUSTC_WRAPPER: sccache
-        run: |
-          set -euo pipefail
-          case "${{ matrix.target }}" in
-            *windows*) LIB=reddb_node.dll ;;
-            *apple*)   LIB=libreddb_node.dylib ;;
-            *)         LIB=libreddb_node.so ;;
-          esac
-          OUT="reddb-node-${{ matrix.asset_name }}.node"
-          (cd drivers/node && cargo build --locked --release --target ${{ matrix.target }})
-          cp "drivers/node/target/${{ matrix.target }}/release/${LIB}" "${OUT}"
-          node -e '
-            const { Engine } = require(require("path").resolve(process.argv[1]))
-            const e = Engine.open()
-            const r = JSON.parse(e.callSync(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "version", params: {} })))
-            e.close()
-            if (!r.result) { console.error(JSON.stringify(r)); process.exit(1) }
-          ' "${OUT}"
-          shasum -a 256 "${OUT}" > "${OUT}.sha256" 2>/dev/null || certutil -hashfile "${OUT}" SHA256 > "${OUT}.sha256"
-          echo "Node addon ${OUT} loaded and answered a request"
-
-      - name: SDK integration tests with the release addon
-        if: "!matrix.cross"
-        shell: bash
-        env:
-          REDDB_NATIVE_ADDON: ${{ github.workspace }}/reddb-node-${{ matrix.asset_name }}.node
-        run: |
-          binary="$GITHUB_WORKSPACE/target/${{ matrix.target }}/release/red"
-          [[ "${{ matrix.target }}" != *windows* ]] || binary+='.exe'
-          REDDB_BINARY_PATH="$binary" node --test drivers/js/test/native-engine.e2e.test.mjs
 
       - name: Strip (Linux native)
         if: matrix.target == 'x86_64-unknown-linux-gnu'
@@ -611,11 +564,119 @@ jobs:
           path: |
             red-${{ matrix.asset_name }}*
             red_client-${{ matrix.asset_name }}*
-            reddb-node-${{ matrix.asset_name }}*
             reddb-ffi-${{ matrix.asset_name }}*
       - name: Show sccache stats
         if: always()
         run: sccache --show-stats || true
+
+  # Compile the standalone Node workspace in parallel with the engine binaries.
+  build-addon:
+    name: Build Node addon ${{ matrix.asset_name }}
+    needs:
+      - plan
+      - platforms
+    if: |-
+      ${{ !inputs.preview_platforms && ((needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable') && (needs.platforms.outputs.enabled_build == 'true')) }}
+    runs-on: ${{ matrix.os }}
+    permissions: {contents: read}
+    timeout-minutes: 90
+    continue-on-error: ${{ matrix.optional == true }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.platforms.outputs.matrix_native) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - *sync-release-version
+      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+        with:
+          targets: ${{ matrix.target }}
+      - uses: ./.github/actions/install-protoc
+        with:
+          version: '28.3'
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: release-addon-${{ runner.os }}-${{ matrix.target }}
+          workspaces: drivers/node -> target
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '22'
+
+      - name: Build + smoke-test Node addon (in-process embedded engine)
+        # `@reddb-io/sdk` loads this as `reddb.node` instead of spawning `red`.
+        # Only legs that run on their own architecture build it, because an
+        # addon is only shipped once it has been LOADED and answered a request
+        # on the runner: a cross-compiled or musl `.node` that was never loaded
+        # must not reach users. The musl legs ship the subprocess transport.
+        shell: bash
+        env:
+          SCCACHE_GHA_ENABLED: 'true'
+          RUSTC_WRAPPER: sccache
+        run: |
+          set -euo pipefail
+          case "${{ matrix.target }}" in
+            *windows*) LIB=reddb_node.dll ;;
+            *apple*)   LIB=libreddb_node.dylib ;;
+            *)         LIB=libreddb_node.so ;;
+          esac
+          OUT="reddb-node-${{ matrix.asset_name }}.node"
+          (cd drivers/node && cargo build --locked --release --target ${{ matrix.target }})
+          cp "drivers/node/target/${{ matrix.target }}/release/${LIB}" "${OUT}"
+          node -e '
+            const { Engine } = require(require("path").resolve(process.argv[1]))
+            const e = Engine.open()
+            const r = JSON.parse(e.callSync(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "version", params: {} })))
+            e.close()
+            if (!r.result) { console.error(JSON.stringify(r)); process.exit(1) }
+          ' "${OUT}"
+          shasum -a 256 "${OUT}" > "${OUT}.sha256" 2>/dev/null || certutil -hashfile "${OUT}" SHA256 > "${OUT}.sha256"
+          echo "Node addon ${OUT} loaded and answered a request"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: addon-${{ matrix.asset_name }}
+          path: reddb-node-${{ matrix.asset_name }}.node*
+          if-no-files-found: error
+
+  verify-native-sdk:
+    name: SDK integration (${{ matrix.asset_name }})
+    needs: [platforms, build, build-addon]
+    runs-on: ${{ matrix.os }}
+    permissions: {contents: read}
+    timeout-minutes: 10
+    continue-on-error: ${{ matrix.optional == true }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.platforms.outputs.matrix_native) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ${{ matrix.asset_name }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: addon-${{ matrix.asset_name }}
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '22'
+
+      - name: SDK integration tests with the release addon
+        shell: bash
+        env:
+          REDDB_NATIVE_ADDON: ${{ github.workspace }}/reddb-node-${{ matrix.asset_name }}.node
+        run: |
+          binary="$GITHUB_WORKSPACE/red-${{ matrix.asset_name }}"
+          if [[ "${{ matrix.target }}" == *windows* ]]; then
+            binary+='.exe'
+          else
+            chmod +x "$binary"
+          fi
+          REDDB_BINARY_PATH="$binary" node --test drivers/js/test/native-engine.e2e.test.mjs
 
   artifact-sizes:
     # Images are measured separately by digest after signing.
@@ -744,7 +805,7 @@ jobs:
 
   publish-github:
     name: GitHub Release
-    needs: [plan, build, artifact-sizes, platforms, driver-tests, browser, documentation, wasm-cluster]
+    needs: [plan, build, verify-native-sdk, artifact-sizes, platforms, driver-tests, browser, documentation, wasm-cluster]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -755,6 +816,7 @@ jobs:
       ${{ !inputs.build_only && always() && !cancelled() && !inputs.preview_platforms &&
           needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable' &&
           needs.plan.result == 'success' && needs.build.result == 'success' &&
+          needs['verify-native-sdk'].result == 'success' &&
           needs.browser.result == 'success' &&
           needs.documentation.result == 'success' &&
           (needs.platforms.outputs.linux_x64 == 'false' || needs['wasm-cluster'].result == 'success') &&
@@ -1323,17 +1385,16 @@ jobs:
           exit 1
 
   publish-docs:
-    name: Deploy the tested release site via main
+    name: Start the documentation deployment on main
     needs: [plan, publish-browser, publish-npm, verify-published-sdk, publish-bun-client, publish-mcp, publish-docker, publish-client-image]
     if: ${{ !inputs.build_only && !inputs.preview_platforms && needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable' }}
     runs-on: ubuntu-latest
-    # A newer main triggers a full browser build and site tests before deployment.
-    timeout-minutes: 45
+    timeout-minutes: 3
     permissions:
       actions: write
       contents: read
     steps:
-      - name: Dispatch and wait for the protected Pages deployment
+      - name: Dispatch the protected Pages deployment
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.plan.outputs.release_tag }}
@@ -1343,13 +1404,7 @@ jobs:
             "repos/$GITHUB_REPOSITORY/actions/workflows/docs.yml/dispatches" \
             -f ref=main -f "inputs[release_tag]=$TAG" --jq .workflow_run_id)
           [[ "$run_id" =~ ^[0-9]+$ ]]
-          echo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run_id"
-          while true; do
-            result=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" --jq '.conclusion // "pending"')
-            [[ "$result" == pending ]] || break
-            sleep 15
-          done
-          [[ "$result" == success ]]
+          echo "[Follow the documentation deployment]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run_id)" >> "$GITHUB_STEP_SUMMARY"
 
   publish-js-client:
     name: Publish @reddb-io/client (npm)

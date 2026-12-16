@@ -1,6 +1,8 @@
 name: CI
 
 on:
+  schedule:
+    - cron: '23 5 * * *'
   workflow_dispatch:
     inputs:
       component:
@@ -21,22 +23,13 @@ on:
         type: boolean
         default: false
 
-# Cost guard: manually requested runs cancel older runs on the same ref.
-# Release-grade validation lives in release.yml; automatic pull requests and
-# pushes use quick-checks.yml instead of compiling the workspace here.
-#
-# This public repository uses standard GitHub-hosted runners for all CI lanes.
-# Feature matrices, cross-platform builds, driver conformance, containers,
-# fuzz smoke, and packaging remain opt-in through `workflow_dispatch` with
-# full_ci=true. Stable release builds remain
-# authoritative in release.yml.
-
       preview_platforms:
         type: boolean
         description: Show selected platforms without running builds, tests or publication
         default: false
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  # Previews and individual checks cannot cancel a full validation.
+  group: ci-${{ github.ref }}-${{ github.event_name }}-${{ inputs.preview_platforms && 'preview' || inputs.server_libc && 'libc' || inputs.nano_only && 'nano' || inputs.full_ci && 'full' || inputs.component || 'core' }}
   cancel-in-progress: true
 
 permissions:
@@ -58,7 +51,7 @@ env:
 jobs:
   server-libc:
     name: Server runtime (${{ matrix.os }}, replica ${{ matrix.replica }})
-    if: inputs.server_libc
+    if: inputs.server_libc && !inputs.preview_platforms
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -106,7 +99,7 @@ jobs:
 
   # Lightweight selector keeps disabled platforms from allocating runners.
   platforms:
-    if: ${{ !inputs.server_libc && (inputs.component == 'none' || inputs.preview_platforms) }}
+    if: ${{ inputs.preview_platforms || github.event_name == 'schedule' || (!inputs.server_libc && inputs.component == 'none') }}
     name: Select platforms
     runs-on: ubuntu-24.04
     timeout-minutes: 3
@@ -170,7 +163,7 @@ jobs:
     outputs:
       run_heavy: ${{ steps.classify.outputs.run_heavy }}
     steps:
-      - name: Enable manually requested validation
+      - name: Enable scheduled or manually requested validation
         id: classify
         run: echo "run_heavy=true" >> "$GITHUB_OUTPUT"
 
@@ -286,7 +279,7 @@ jobs:
       - gate
       - platforms
     if: ${{ !inputs.preview_platforms && ((needs.gate.outputs.run_heavy == 'true') && (needs.platforms.outputs.linux_x64 == 'true')) }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.repository == 'reddb-io/reddb' && github.ref == 'refs/heads/main' && vars.REDDB_USE_PUBLIC_RUNNERS == 'true' && 'reddb-public-linux-x64' || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -378,7 +371,7 @@ jobs:
       - gate
       - platforms
     if: ${{ !inputs.preview_platforms && ((needs.gate.outputs.run_heavy == 'true') && (needs.platforms.outputs.linux_x64 == 'true')) }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.repository == 'reddb-io/reddb' && github.ref == 'refs/heads/main' && vars.REDDB_USE_PUBLIC_RUNNERS == 'true' && 'reddb-public-linux-x64' || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

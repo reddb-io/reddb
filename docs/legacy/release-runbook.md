@@ -49,7 +49,8 @@ and write a one-line summary. Commit the generated
    the GitHub Release is created. The release then publishes to npm, crates.io
    and GHCR. PyPI upload remains disabled.
 6. After the npm packages and container images publish, the release dispatches
-   `docs.yml` on `main` and waits for Pages. To retry just this step, run
+   `docs.yml` on `main`. Follow the link in the release job summary to check
+   Pages separately. To retry just the deployment, run
    `gh workflow run docs.yml --ref main -f release_tag=vX.Y.Z` for the latest
    stable release.
 
