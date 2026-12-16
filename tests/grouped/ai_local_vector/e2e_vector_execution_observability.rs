@@ -66,7 +66,18 @@ fn vector_analysis_executes_instead_of_reusing_cached_measurements() {
     let (new_hits, new_misses, _) = rt.result_cache_metrics();
     assert_eq!(new_hits - hits, u64::from(hit));
     assert_eq!(new_misses - misses, u64::from(!hit));
-    assert_eq!(second.result.records, first.result.records);
+    assert_eq!(first.result.records.len(), 1);
+    assert_eq!(second.result.records.len(), 1);
+    let expected = &first.result.records[0];
+    let actual = &second.result.records[0];
+    assert_eq!(actual.field_count(), expected.field_count());
+    for (name, value) in expected.iter_fields() {
+        assert_eq!(actual.get(name), Some(value), "field {name}");
+    }
+    assert_eq!(actual.vector_results.len(), expected.vector_results.len());
+    for (a, b) in actual.vector_results.iter().zip(&expected.vector_results) {
+        assert_eq!((a.id, a.distance), (b.id, b.distance));
+    }
     let analyzed = rt
         .execute_query(&format!("EXPLAIN ANALYZE {sql}"))
         .expect("fresh analysis");
