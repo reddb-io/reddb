@@ -3,6 +3,11 @@ use reddb_types::Value;
 
 fn seed(rows: u64) -> RedDBRuntime {
     let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("open");
+    insert_and_seal(&rt, rows);
+    rt
+}
+
+fn insert_and_seal(rt: &RedDBRuntime, rows: u64) {
     rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
         .expect("disable cache");
     rt.execute_query("CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '1h'")
@@ -16,7 +21,6 @@ fn seed(rows: u64) -> RedDBRuntime {
             .expect("insert");
     }
     assert_eq!(rt.seal_hypertable_chunks("cpu").expect("seal"), 1);
-    rt
 }
 
 fn timestamp(i: u64) -> u64 {
@@ -31,6 +35,85 @@ fn timestamp(i: u64) -> u64 {
 #[ignore = "release SQL latency comparison"]
 fn sql_range_latency() {
     let rt = seed(50_000);
+    measure_ranges(&rt, false);
+}
+
+#[test]
+#[ignore = "release SQL latency across a persistent restart"]
+fn persistent_sql_range_latency() {
+    // The default persistent store can move rows to disk during ingestion.
+    // Use a second profile to isolate a complete seal from that effect.
+    let single_file = std::env::var_os("REDDB_BENCH_SINGLE_FILE").is_some();
+    const CHILD_DB: &str = "REDDB_BENCH_CHILD_DB";
+    let Some(path) = std::env::var_os(CHILD_DB) else {
+        let dir = tempfile::tempdir().expect("benchmark directory");
+        let path = dir.path().join("cpu.rdb");
+        // The writer must exit before the reader starts. No runtime or cache is shared.
+        for phase in ["checkpoint", "restart"] {
+            assert_eq!(path.exists(), phase == "restart");
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "persistent_sql_range_latency",
+                    "--nocapture",
+                ])
+                .env(CHILD_DB, &path)
+                .env("REDDB_BENCH_PHASE", phase)
+                .status()
+                .expect("run benchmark child");
+            assert!(status.success(), "{phase} failed");
+        }
+        return;
+    };
+    let path = std::path::PathBuf::from(path);
+    let phase = std::env::var("REDDB_BENCH_PHASE").unwrap();
+    let start = std::time::Instant::now();
+    let options = if single_file {
+        RedDBOptions::embedded_single_file(&path).expect("single file")
+    } else {
+        RedDBOptions::persistent(&path)
+    };
+    let rt = RedDBRuntime::with_options(options).expect("open");
+    let open_ns = start.elapsed().as_nanos();
+    if phase == "checkpoint" {
+        insert_and_seal(&rt, 50_000);
+        rt.checkpoint().expect("persist benchmark");
+    } else {
+        assert_eq!(phase, "restart");
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .expect("disable cache");
+    }
+    let bytes = path.metadata().unwrap().len();
+    assert!(bytes > 0);
+    let chunks = rt.db().hypertables().show_chunks("cpu");
+    assert_eq!(chunks.len(), 1);
+    let page = chunks[0]
+        .columnar_page
+        .expect("persisted columnar block")
+        .page_id;
+    assert_ne!(page, 0);
+    println!(
+        "phase,{phase},{},{bytes},{page},{open_ns}",
+        std::process::id()
+    );
+    measure_ranges(&rt, true);
+    // A page location alone does not establish coverage of the SQL source.
+    let scan = rt
+        .columnar_chunk_range_scan("cpu", 0, 0, u64::MAX)
+        .expect("read RDCC");
+    let points = &scan.points;
+    let wide = points
+        .iter()
+        .filter(|p| (5_000..=119_999).contains(&p.timestamp_ns))
+        .count();
+    println!("coverage,{phase},{single_file},{},{wide}", points.len());
+    if single_file {
+        assert_eq!((points.len(), wide), (50_000, 40_000));
+    }
+}
+
+fn measure_ranges(rt: &RedDBRuntime, diagnostics: bool) {
     let hits = rt.result_cache_metrics().0;
     for (window, lo, hi) in [
         ("empty", 25_000, 99_999),
@@ -66,12 +149,29 @@ fn sql_range_latency() {
                 for (key, value) in &expected {
                     assert_eq!(result.records[0].get(key), Some(value), "{sql}: {result:?}");
                 }
+                if diagnostics && iteration == 0 {
+                    println!("first_ns,{window},{name},{elapsed}");
+                }
                 if iteration >= 5 {
                     times.push(elapsed);
                 }
             }
             times.sort_unstable();
             println!("sql_ns,{window},{name},{},{}", times[15], times[29]);
+            if !diagnostics {
+                continue;
+            }
+            let (_, metrics) = reddb_engine::storage::scan_metrics::capture(|| {
+                rt.execute_query(&sql).expect("scan metrics")
+            });
+            let scan = metrics.count_scan;
+            println!(
+                "scan,{window},{name},{:?},{:?},{},{}",
+                scan.map(|m| m.resident),
+                scan.map(|m| m.decoded),
+                metrics.logical_page_reads,
+                metrics.file_page_reads,
+            );
         }
     }
     assert_eq!(hits, rt.result_cache_metrics().0);
