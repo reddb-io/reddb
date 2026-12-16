@@ -430,7 +430,7 @@ jobs:
             '
           sudo chown -R "$(id -u):$(id -g)" target/${{ matrix.target }}
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         if: "!matrix.cross"
         with:
           node-version: '22'
@@ -698,7 +698,7 @@ jobs:
     permissions: {contents: read}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '22'
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -741,7 +741,7 @@ jobs:
           fetch-depth: 0
       - name: Install Syft
         id: syft
-        uses: anchore/sbom-action/download-syft@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           syft-version: v1.46.0
 
@@ -970,7 +970,7 @@ jobs:
           cat release-body.md
 
       - name: Create release
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3
         with:
           tag_name: ${{ needs.plan.outputs.release_tag }}
           name: RedDB ${{ needs.plan.outputs.release_tag }}
@@ -1044,7 +1044,7 @@ jobs:
       ${{ !inputs.build_only && !inputs.preview_platforms && (needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '22'
           registry-url: 'https://registry.npmjs.org'
@@ -1093,7 +1093,7 @@ jobs:
       ${{ !inputs.build_only && !inputs.preview_platforms && (needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '22'
           registry-url: 'https://registry.npmjs.org'
@@ -1130,7 +1130,7 @@ jobs:
       - uses: ./.github/actions/install-protoc
         with:
           version: '28.3'
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '22'
       - name: Sync release version
@@ -1191,7 +1191,7 @@ jobs:
       ${{ !inputs.build_only && !inputs.preview_platforms && (needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '22'
           registry-url: 'https://registry.npmjs.org'
@@ -1231,7 +1231,7 @@ jobs:
       matrix: ${{ fromJSON(needs.platforms.outputs.matrix_native) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '22'
       - name: Install published SDK and execute a native query
@@ -1271,7 +1271,7 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '22'
           registry-url: 'https://registry.npmjs.org'
@@ -1334,7 +1334,7 @@ jobs:
       ${{ !inputs.build_only && !inputs.preview_platforms && (needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '22'
           registry-url: 'https://registry.npmjs.org'
@@ -1369,7 +1369,7 @@ jobs:
       ${{ !inputs.build_only && !inputs.preview_platforms && (needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '22'
           registry-url: 'https://registry.npmjs.org'
@@ -1408,7 +1408,7 @@ jobs:
       ${{ !inputs.build_only && !inputs.preview_platforms && (needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '22'
           registry-url: 'https://registry.npmjs.org'
@@ -1461,7 +1461,7 @@ jobs:
           name: linux-aarch64
           path: release/linux-aarch64
         if: env.ENABLE_LINUX_ARM64 == 'true'
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '22'
       - name: Sync release version
@@ -1492,10 +1492,10 @@ jobs:
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
       - name: Install Cosign
-        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       - name: Log in to GHCR
-        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -1572,7 +1572,7 @@ jobs:
           name: linux-aarch64-static
           path: release/linux-aarch64-static
         if: env.ENABLE_LINUX_ARM64 == 'true'
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '22'
       - name: Sync release version
@@ -1603,10 +1603,10 @@ jobs:
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
       - name: Install Cosign
-        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       - name: Log in to GHCR
-        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
