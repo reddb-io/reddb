@@ -482,6 +482,15 @@ impl LiveClusterCoordinator {
             tracing::warn!(target: "reddb::cluster", range_id = req.range_id, "mirror WAL verification failed, full snapshot required");
             return None;
         }
+        // The owner vouches for this image. Record it before lifting the fence.
+        let certified = RangeCursor {
+            epoch: req.ownership_epoch,
+            term: req.term,
+            lsn: req.target_lsn,
+        };
+        store
+            .stage_range_cursor(&req.collection, req.range_id, Some(certified))
+            .ok()?;
         store.sync_control_metadata().ok()?;
         let catalog = self.catalog.read();
         current(&catalog)?;
