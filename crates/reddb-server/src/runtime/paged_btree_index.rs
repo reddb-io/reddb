@@ -2360,7 +2360,10 @@ mod tests {
     fn embedded_conversion_replays_committed_wal_before_publishing() {
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("embedded.rdb");
-        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&source)).unwrap();
+        let runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&source).with_bounded_disk_residency(false),
+        )
+        .unwrap();
         runtime
             .execute_query("CREATE TABLE events (id INTEGER, uid UUID)")
             .unwrap();

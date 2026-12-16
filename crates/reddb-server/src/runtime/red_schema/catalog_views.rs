@@ -2137,6 +2137,7 @@ mod scoped_stats_memory_tests {
         let directory = tempfile::tempdir().expect("stats fixture");
         let runtime = RedDBRuntime::with_options(
             crate::RedDBOptions::persistent(directory.path().join("stats.rdb"))
+                .with_bounded_disk_residency(false)
                 .with_memory_budget(128 * 1024 * 1024),
         )
         .expect("persistent runtime");

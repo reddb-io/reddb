@@ -1275,7 +1275,9 @@ fn unique_indexes_survive_process_death_during_private_rebuild() {
     const CHILD_HOOK: &str = "REDDB_TEST_EXIT_DURING_UNIQUE_INDEX_REBUILD";
     const CRASH_EXIT: i32 = 215;
     let options = |path: std::path::PathBuf| {
-        RedDBOptions::persistent(path).with_memory_budget(128 * 1024 * 1024)
+        RedDBOptions::persistent(path)
+            .with_bounded_disk_residency(false)
+            .with_memory_budget(128 * 1024 * 1024)
     };
     let open = |path| RedDBRuntime::with_options(options(path)).expect("open runtime");
 
@@ -4950,6 +4952,7 @@ fn cold_dml_delete_events_abort_with_the_source() {
             let directory = tempfile::tempdir().expect("event fixture directory");
             let options = || {
                 let options = RedDBOptions::persistent(directory.path().join("models.rdb"))
+                    .with_bounded_disk_residency(false)
                     .with_memory_budget(128 * 1024 * 1024);
                 if paged {
                     options
@@ -5061,6 +5064,7 @@ fn cold_dml_delete_events_abort_with_the_source() {
             runtime
                 .checkpoint()
                 .expect("checkpoint committed DELETE and outbox");
+            drop(queue);
             drop(runtime);
             let reopened =
                 RedDBRuntime::with_options(options()).expect("reopen real event rollback fixture");

@@ -884,6 +884,7 @@ fn bulk_update_wal_child() {
     };
     let runtime = RedDBRuntime::with_options(
         RedDBOptions::persistent(&path)
+            .with_bounded_disk_residency(false)
             .with_memory_budget(32 * 1024 * 1024)
             .with_auto_checkpoint(0),
     )
@@ -902,14 +903,14 @@ fn bulk_update_wal_child() {
             ))
             .expect("seed");
     }
-    let generation_before = crate::storage::EmbeddedRdbArtifact::open(&path)
+    let generation_before = crate::storage::EmbeddedRdbArtifact::try_open(&path)
         .expect("read initial durable boundary")
         .selected_superblock
         .generation;
     runtime
         .execute_query("UPDATE batch_growth SET payload = 'committed'")
         .expect("durable bulk update");
-    let generation_after = crate::storage::EmbeddedRdbArtifact::open(&path)
+    let generation_after = crate::storage::EmbeddedRdbArtifact::try_open(&path)
         .expect("read committed durable boundary")
         .selected_superblock
         .generation;

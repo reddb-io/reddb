@@ -4504,6 +4504,7 @@ mod tests {
         {
             let runtime = RedDBRuntime::with_options(
                 RedDBOptions::persistent(&path)
+                    .with_bounded_disk_residency(false)
                     .with_durability_mode(crate::api::DurabilityMode::Strict),
             )
             .expect("runtime");
@@ -4517,7 +4518,7 @@ mod tests {
                 false,
             )
             .expect("seed");
-            let before = crate::storage::EmbeddedRdbArtifact::open(&path).expect("before");
+            let before = crate::storage::EmbeddedRdbArtifact::try_open(&path).expect("before");
             ops.set_with_tags(
                 "keys",
                 "item",
@@ -4527,7 +4528,7 @@ mod tests {
                 false,
             )
             .expect("replace");
-            let after = crate::storage::EmbeddedRdbArtifact::open(&path).expect("after");
+            let after = crate::storage::EmbeddedRdbArtifact::try_open(&path).expect("after");
             assert_eq!(
                 after.selected_superblock.generation,
                 before.selected_superblock.generation + 1
@@ -4537,7 +4538,10 @@ mod tests {
                 1
             );
         }
-        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("reopen");
+        let runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
+        )
+        .expect("reopen");
         let ops = super::KvAtomicOps::new(&runtime);
         assert_eq!(
             ops.get(CollectionModel::Kv, "keys", "item").expect("read"),

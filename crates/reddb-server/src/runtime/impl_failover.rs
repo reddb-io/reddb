@@ -858,8 +858,10 @@ mod tests {
         // Seed an existing local database file so booting as a replica does
         // not attempt an initial primary snapshot download from 127.0.0.1:1.
         {
-            let seed =
-                RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("seed local db");
+            let seed = RedDBRuntime::with_options(
+                RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
+            )
+            .expect("seed local db");
             seed.checkpoint().expect("seed checkpoint");
         }
         let options = RedDBOptions::persistent(&path)
