@@ -347,7 +347,8 @@ impl LiveClusterCoordinator {
                 .await?
             }
         };
-        let _proposal = self.mirror_rebalance.lock().await;
+        // Keep the per-range transfer guard through the reply. The leader
+        // serializes placement commits, so another range need not wait here.
         {
             let mut state = lock.lock();
             self.sync_from_supervisor_log();
@@ -425,6 +426,51 @@ mod tests {
         assert!(vacant_slot(&updated, &node_identity_for_id("d")).is_none());
         let archived = current.with_compressed_archive_replicas([node_identity_for_id("e")]);
         assert!(vacant_slot(&archived, &node_identity_for_id("d")).is_none());
+    }
+
+    #[tokio::test]
+    async fn stalled_mirror_proposal_cannot_delay_another_ranges_version_check() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
+        let coord = coordinator();
+        let retry = |name: &str| {
+            let mut wire = WireRangeOwnership::from_range(&range(3, &["b"]));
+            wire.collection = name.to_owned();
+            coord
+                .catalog
+                .write()
+                .apply_update(wire.to_range_ownership().unwrap())
+                .unwrap();
+            // A retry has already installed the snapshot and joint-write barrier.
+            let addr = coord.peer_info("c").unwrap().grpc_addr;
+            coord.range_write_lock(name, 1).lock().pending = Some((wire.catalog_version, addr));
+            ClusterBackfillRangeRequest {
+                collection: name.to_owned(),
+                range_id: 1,
+                target_node_id: "c".into(),
+                expected_catalog_version: wire.catalog_version,
+                ..Default::default()
+            }
+        };
+        let first = retry("events");
+        let second = retry("orders");
+        let mut cx = Context::from_waker(Waker::noop());
+        // This supervisor has no leader. Leave the first proposal pending.
+        let mut stalled = std::pin::pin!(coord.replace_hot_mirror(&first));
+        assert!(stalled.as_mut().poll(&mut cx).is_pending());
+
+        let replacement = Arc::clone(&coord.range_write_lock("orders", 1).lock().replacement);
+        let guard = replacement.lock().await;
+        let mut other = std::pin::pin!(coord.replace_hot_mirror(&second));
+        assert!(other.as_mut().poll(&mut cx).is_pending());
+        let changed = range(3, &["b"]).update_replicas([node_identity_for_id("b")]);
+        coord.catalog.write().apply_update(changed).unwrap();
+        drop(guard);
+        assert!(matches!(
+            other.as_mut().poll(&mut cx),
+            Poll::Ready(Err(RedDBError::InvalidOperation(msg))) if msg.contains("placement")
+        ));
     }
 
     #[test]

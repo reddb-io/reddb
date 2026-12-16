@@ -374,6 +374,9 @@ impl LiveClusterCoordinator {
                 let plan = |catalog: &ShardOwnershipCatalog| {
                     self.batch_probes(catalog, coll, &groups, effective)
                 };
+                // Subscribe before reading the plan. A commit during the peer
+                // probe must also wake a batch that hasn't started waiting yet.
+                let published = self.catalog_applied.notified();
                 let peers = plan(&self.catalog.read());
                 let stale = || self.catalog.try_read().is_some_and(|c| plan(&c) != peers);
                 if peers.is_none()
@@ -383,7 +386,10 @@ impl LiveClusterCoordinator {
                         blocked.get_or_insert_with(|| self.block_batch(coll, &groups));
                     }
                     if !stale() {
-                        std::thread::sleep(Duration::from_millis(40));
+                        let retry = end.min(Instant::now() + Duration::from_millis(40));
+                        self.block_on_cluster(async {
+                            let _ = tokio::time::timeout_at(retry.into(), published).await;
+                        })?;
                     }
                     self.sync_from_supervisor_log();
                     self.wait_for_admission(deadline).map_err(|err| {
@@ -677,6 +683,39 @@ mod tests {
         apply(&restored.update_replicas([]));
         assert_eq!(plan(CommitPolicy::Quorum), None);
         assert_eq!(plan(CommitPolicy::Local), Some(BTreeSet::new()));
+    }
+
+    #[tokio::test]
+    async fn committed_catalog_wakes_blocked_batches_even_before_their_first_poll() {
+        let (peer, lower, _) =
+            super::super::tests::two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
+        let promoted = lower.transfer_to(peer.local_identity.clone(), [lower.owner().clone()]);
+        let entry = reddb_file::DurableControlPlaneEntry {
+            index: 1,
+            term: 1,
+            kind: DurableControlPlaneKind::OwnershipTransition,
+            payload: serde_json::to_vec(&ClusterCatalogEvent::UpdateRange {
+                range: WireRangeOwnership::from_range(&promoted),
+            })
+            .unwrap(),
+        };
+        let first = peer.catalog_applied.notified();
+        let second = peer.catalog_applied.notified();
+        peer.apply_committed_entries(1, std::slice::from_ref(&entry));
+        for waiter in [first, second] {
+            tokio::select! {
+                biased;
+                _ = waiter => {}
+                _ = std::future::ready(()) => panic!("missed catalog publication"),
+            }
+        }
+        let replay = peer.catalog_applied.notified();
+        peer.apply_committed_entries(1, &[entry]);
+        tokio::select! {
+            biased;
+            _ = replay => panic!("unchanged heartbeat woke the batch"),
+            _ = std::future::ready(()) => {}
+        }
     }
 
     #[tokio::test]
