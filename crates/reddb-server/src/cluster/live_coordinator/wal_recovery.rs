@@ -191,9 +191,8 @@ fn owner_suffix(
     if rows.iter().all(|r| r.term == req.term) {
         return Some(ids);
     }
-    if rows.len() != ids.len() {
-        return None;
-    }
+    // checked_suffix only admits updates after an insert in this suffix.
+    // Require both the insert and every replay to match the captured image.
     let images: BTreeMap<_, _> = snapshot
         .iter()
         .filter(|r| ids.contains(&r.entity_id))
@@ -770,6 +769,38 @@ mod tests {
             assert!(owner_suffix(&mut request(invalid), &images).is_none());
         }
         assert!(owner_suffix(&mut request(old), &images[..1]).is_none());
+    }
+
+    #[test]
+    fn owner_reissues_only_identical_insert_replays_across_a_control_election() {
+        let insert = mirror_row(1, 1);
+        let mut replay = ChangeRecord {
+            lsn: 2,
+            operation: ChangeOperation::Update,
+            ..insert.clone()
+        };
+        let request = |update| ClusterRangeWalRequest {
+            term: 2,
+            wal: encode_change_batch_binary(&[insert.clone(), update]),
+            ..probe()
+        };
+        let mut images = [insert.clone().with_term(2)];
+        let mut req = request(replay.clone());
+        assert!(decode_suffix(&req).is_none());
+        assert_eq!(owner_suffix(&mut req, &images).unwrap(), BTreeSet::from([1]));
+        let (rows, _) = decode_suffix(&req).unwrap();
+        assert_eq!(rows[1].operation, ChangeOperation::Update);
+        assert_eq!(rows[1].entity_bytes, insert.entity_bytes);
+
+        let version = reddb_file::STORE_VERSION_CURRENT;
+        let mut changed = plain_row(&replay, version).unwrap();
+        changed.updated_at += 1;
+        replay.entity_bytes = Some(UnifiedStore::serialize_entity(&changed, version));
+        let mut req = request(replay.clone());
+        assert!(owner_suffix(&mut req, &images).is_none());
+        images[0].entity_bytes = replay.entity_bytes;
+        assert!(owner_suffix(&mut req, &images).is_none());
+        assert!(decode_suffix(&req).is_none());
     }
 
     #[test]
