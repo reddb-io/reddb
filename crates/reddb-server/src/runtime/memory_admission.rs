@@ -10,6 +10,50 @@ use reddb_types::Value;
 pub(super) const CLUSTER_DELTA_ROWS: usize =
     crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX / 4;
 
+/// Owned by the maintenance thread. Sampling the WAL also sees overwrites
+/// that do not advance the count of distinct rows. No clock on the write path.
+pub(super) struct ClusterCheckpointWindow {
+    first: std::time::Instant,
+    changed: std::time::Instant,
+    wal: u64,
+    repair_deferred: bool,
+}
+
+impl ClusterCheckpointWindow {
+    fn ready(
+        pending: &mut Option<Self>,
+        now: std::time::Instant,
+        threshold: usize,
+        rows: usize,
+        wal: u64,
+        quiet: Option<std::time::Duration>,
+        repairing: bool,
+    ) -> bool {
+        use std::time::Duration;
+        let window = pending.get_or_insert(Self {
+            first: now,
+            changed: now,
+            wal,
+            repair_deferred: false,
+        });
+        let age = now.duration_since(window.first);
+        // The first heartbeat can precede the first backfill. Remember the
+        // outage until this window drains, even if the age cap falls in that gap.
+        window.repair_deferred |= repairing;
+        if window.wal != wal || quiet.is_none() || repairing {
+            window.changed = now;
+            window.wal = wal;
+        }
+        // Let a burst finish before admitting catalog I/O. Continuous traffic
+        // may spend at most another eighth of the journal. Preserve the
+        // stagger between replicas and bound the wait under repeated updates.
+        wal >= 256 * 1024 * 1024
+            || rows >= threshold.saturating_add(CLUSTER_DELTA_ROWS / 2)
+            || quiet.is_some_and(|period| now.duration_since(window.changed) >= period)
+            || age >= Duration::from_secs(if window.repair_deferred { 60 } else { 30 })
+    }
+}
+
 /// Reservations stay charged until a sample taken after their operation finishes.
 /// The mutex serializes sampling and admission, never the mutation itself.
 #[derive(Debug, Default)]
@@ -439,20 +483,51 @@ impl crate::RedDBRuntime {
     /// Run on the runtime's single maintenance worker. Enter through normal
     /// checkpoint admission, with no statement, range or publication lock held.
     pub(super) fn checkpoint_pending_delta(&self, threshold: usize) -> RedDBResult<bool> {
+        // Allocator pressure must not wait for cluster quiescence or a repair.
+        self.checkpoint_cluster_delta(threshold, &mut None, || Some(std::time::Duration::ZERO))
+    }
+
+    pub(super) fn checkpoint_cluster_delta(
+        &self,
+        threshold: usize,
+        pending: &mut Option<ClusterCheckpointWindow>,
+        quiet: impl FnOnce() -> Option<std::time::Duration>,
+    ) -> RedDBResult<bool> {
         let db = self.db();
         if self.inner.lifecycle.phase() != super::lifecycle::Phase::Ready
             || db.options().read_only
             || db.options().auto_checkpoint_pages == 0
             || !self.reader_deferral_available()
-            || !db.store().checkpoint_delta_due(threshold)
         {
             return Ok(false);
         }
+        let Some((rows, wal)) = db.store().checkpoint_delta_progress(threshold) else {
+            *pending = None;
+            return Ok(false);
+        };
         let started = std::time::Instant::now();
+        let quiet = quiet();
+        #[cfg(not(target_family = "wasm"))]
+        let repairing = quiet.is_none()
+            && self
+                .cluster_coordinator()
+                .is_some_and(|coord| coord.checkpoint_recovery_pending());
+        #[cfg(target_family = "wasm")]
+        let repairing = false;
+        if !ClusterCheckpointWindow::ready(pending, started, threshold, rows, wal, quiet, repairing)
+        {
+            return Ok(false);
+        }
+        let waited_ms = pending
+            .take()
+            .map(|w| started.duration_since(w.first).as_millis() as u64);
         self.checkpoint_for_pressure(true)?;
         tracing::info!(
             target: "reddb::checkpoint",
             elapsed_ms = started.elapsed().as_millis() as u64,
+            waited_ms,
+            rows,
+            wal,
             "background checkpoint completed"
         );
         Ok(true)
@@ -688,6 +763,114 @@ fn _assert_all_pools_named() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn failure_detection_and_mirror_repair_are_not_wal_idle_time() {
+        use super::ClusterCheckpointWindow;
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let mut pending = None;
+        let mut ready = |ms, quiet| {
+            ClusterCheckpointWindow::ready(
+                &mut pending,
+                start + Duration::from_millis(ms),
+                1024,
+                1100,
+                80 * 1024 * 1024,
+                quiet,
+                false,
+            )
+        };
+        let quiet = Some(Duration::from_millis(2250));
+        assert!(!ready(0, quiet));
+        assert!(!ready(1000, quiet));
+        assert!(!ready(2100, None));
+        assert!(!ready(4349, quiet));
+        assert!(ready(4350, quiet));
+        assert!(ready(30000, None));
+    }
+
+    #[test]
+    fn returning_peer_does_not_open_a_checkpoint_gap_before_the_first_transfer() {
+        use super::ClusterCheckpointWindow;
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let mut pending = None;
+        let mut ready = |ms, recovering: bool| {
+            ClusterCheckpointWindow::ready(
+                &mut pending,
+                start + Duration::from_millis(ms),
+                1024,
+                1100,
+                80 * 1024 * 1024,
+                (!recovering).then_some(Duration::from_millis(2250)),
+                recovering,
+            )
+        };
+        assert!(!ready(0, false));
+        assert!(!ready(29900, true)); // Member still missing.
+        assert!(!ready(30060, false)); // Heartbeat, no transfer yet.
+        assert!(!ready(30180, true)); // First transfer.
+        assert!(!ready(32429, false));
+        assert!(ready(32430, false));
+    }
+
+    #[test]
+    fn repair_can_delay_age_only_checkpoint_but_never_resource_limits() {
+        use super::{ClusterCheckpointWindow, CLUSTER_DELTA_ROWS};
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let mut pending = None;
+        let threshold = CLUSTER_DELTA_ROWS / 2;
+        let mut ready = |ms, repairing: bool, rows, wal| {
+            ClusterCheckpointWindow::ready(
+                &mut pending,
+                start + Duration::from_millis(ms),
+                threshold,
+                rows,
+                wal,
+                (!repairing).then_some(Duration::from_millis(2250)),
+                repairing,
+            )
+        };
+        assert!(!ready(0, false, threshold, 1));
+        assert!(!ready(30000, true, threshold, 1));
+        assert!(!ready(32249, false, threshold, 1));
+        assert!(ready(32250, false, threshold, 1));
+        assert!(ready(33000, true, CLUSTER_DELTA_ROWS, 1));
+        assert!(ready(34000, true, threshold, 256 * 1024 * 1024));
+        assert!(!ready(59999, true, threshold, 2));
+        assert!(ready(60000, true, threshold, 2));
+    }
+
+    #[test]
+    fn cluster_checkpoint_window_waits_for_wal_quiet_but_caps_rows_bytes_and_age() {
+        use super::{ClusterCheckpointWindow, CLUSTER_DELTA_ROWS};
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let threshold = CLUSTER_DELTA_ROWS / 2;
+        let mut pending = None;
+        let mut ready = |millis, rows, wal| {
+            ClusterCheckpointWindow::ready(
+                &mut pending,
+                start + Duration::from_millis(millis),
+                threshold,
+                rows,
+                wal,
+                Some(Duration::from_secs(1)),
+                false,
+            )
+        };
+        assert!(!ready(0, threshold, 1));
+        assert!(!ready(800, threshold, 2));
+        assert!(!ready(1799, threshold, 2));
+        assert!(ready(1800, threshold, 2));
+        assert!(!ready(2000, CLUSTER_DELTA_ROWS - 1, 3));
+        assert!(ready(2100, CLUSTER_DELTA_ROWS, 4));
+        assert!(ready(2200, threshold, 256 * 1024 * 1024));
+        assert!(!ready(29999, threshold, 5));
+        assert!(ready(30000, threshold, 6));
+    }
+
     use super::*;
     use crate::{RedDBOptions, RedDBRuntime};
 

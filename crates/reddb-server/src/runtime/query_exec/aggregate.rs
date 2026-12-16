@@ -625,8 +625,8 @@ fn aggregate_rows(
     let all_aggregate_projections = &runtime_plan.aggregate_projections;
     let effective_group_by = &runtime_plan.group_bindings;
 
-    let manager = db
-        .store()
+    let store = db.store();
+    let manager = store
         .get_collection(query.table.as_str())
         .ok_or_else(|| RedDBError::NotFound(query.table.clone()))?;
 
@@ -919,6 +919,16 @@ fn aggregate_rows(
         .and_then(|(filter, spec)| super::helpers::sealed_time_filter(spec, query, filter));
     let mut matched_count = 0u64;
     let mut consume = |entity: &crate::storage::UnifiedEntity| -> RedDBResult<bool> {
+        // Apply WHERE to the same logical tags as a non-aggregate table scan.
+        let hydrated;
+        let entity = if compiled_filter.is_some()
+            && matches!(&entity.data, crate::storage::EntityData::TimeSeries(_))
+        {
+            hydrated = super::super::impl_timeseries::hydrate_timeseries_entity_ref(&store, entity);
+            hydrated.as_ref()
+        } else {
+            entity
+        };
         // ── Lazy record materialisation ──────────────────────────────────
         // We defer `runtime_table_record_from_entity` until we actually
         // need it (complex filters, GROUP BY exprs or aggregate args that
@@ -3847,6 +3857,38 @@ mod aggregate_numeric_route_parity_tests {
         "SELECT bucket, SUM(value) FROM samples GROUP BY bucket HAVING COUNT(*) > 0";
     const LEGACY_AVG_QUERY: &str =
         "SELECT bucket, AVG(value) FROM samples GROUP BY bucket HAVING COUNT(*) > 0";
+
+    #[test]
+    fn count_hydrates_interned_timeseries_tags() {
+        let runtime = RedDBRuntime::in_memory().unwrap();
+        runtime.execute_query("CREATE TIMESERIES latency").unwrap();
+        let points = (0..12)
+            .map(|i| {
+                let ts = 1_796_601_600_000_000_000u64 + i * 600_000_000_000;
+                format!(r#"('request_ms',{i},{{"shop":"south"}},{ts})"#)
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        runtime
+            .execute_query(&format!(
+                "INSERT INTO latency (metric,value,tags,timestamp) VALUES {points}"
+            ))
+            .unwrap();
+        for (shop, expected) in [("south", 12), ("north", 0)] {
+            let source = format!("FROM latency WHERE tags.shop = '{shop}'");
+            let rows = runtime
+                .execute_query(&format!("SELECT value {source}"))
+                .unwrap();
+            assert_eq!(rows.result.records.len(), expected);
+            let count = runtime
+                .execute_query(&format!("SELECT COUNT(*) AS n {source}"))
+                .unwrap();
+            assert_eq!(
+                count.result.records[0].get("n"),
+                Some(&Value::Integer(expected as i64))
+            );
+        }
+    }
 
     fn runtime_with_table(value_type: &str) -> RedDBRuntime {
         let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory())

@@ -978,6 +978,7 @@ impl LogicalChangeApplier {
                         epoch,
                         term: last_rec.term,
                         lsn: last_rec.lsn,
+                        tail: Some(range_position_hash(last_rec)),
                     });
                     store
                         .stage_range_cursor(&last_rec.collection, range_id, cursor)
@@ -1212,6 +1213,28 @@ impl LogicalChangeApplier {
             return Err(RedDBError::Internal(
                 "replication entity identity does not match its payload".into(),
             ));
+        }
+        // Range copies transport native series tags inline. Rebuild the local
+        // dictionary and its tag index in the same WAL capture as the point.
+        if record.range_id.is_some() && record.entity_kind != RANGE_METRICS_KIND {
+            if let Some(crate::storage::EntityData::TimeSeries(point)) =
+                incoming.as_mut().map(|entity| &mut entity.data)
+            {
+                // Older senders encoded only a dictionary ID. Even a matching
+                // local ID can describe a different host on this replica.
+                if point.series_id.is_some() {
+                    return Err(RedDBError::InvalidOperation(
+                        "range replication requires inline time series tags".into(),
+                    ));
+                }
+                point.series_id = Some(crate::runtime::intern_timeseries_series(
+                    &store,
+                    &record.collection,
+                    &point.metric,
+                    &point.tags,
+                )?);
+                point.tags.clear();
+            }
         }
         let publish_progress = publish_progress.filter(|_| {
             incoming
@@ -1779,6 +1802,14 @@ impl LogicalChangeApplier {
             }
         }
     }
+}
+
+// A range position must also distinguish metadata, entity kind and the other
+// wire fields omitted by the original idempotency hash.
+pub(crate) fn range_position_hash(record: &ChangeRecord) -> [u8; 32] {
+    let bytes =
+        reddb_wire::replication::encode_change_record_fragments(std::slice::from_ref(record));
+    *blake3::hash(&bytes).as_bytes()
 }
 
 fn record_payload_hash(record: &ChangeRecord) -> [u8; 32] {
@@ -2767,6 +2798,72 @@ mod tests {
     }
 
     #[test]
+    fn range_batches_reject_foreign_series_ids_before_publishing_progress() {
+        let replica = crate::RedDBRuntime::in_memory().unwrap();
+        replica.execute_query("CREATE TIMESERIES samples").unwrap();
+        let db = replica.db();
+        let store = db.store();
+        let id = crate::runtime::intern_timeseries_series(
+            &store,
+            "samples",
+            "cpu",
+            &std::collections::HashMap::from([("host".into(), "west".into())]),
+        )
+        .unwrap();
+        // A legacy owner used this ID for host east and omitted the tags.
+        let point = UnifiedEntity::new(
+            EntityId::new(42),
+            EntityKind::TimeSeriesPoint(Box::new(crate::storage::TimeSeriesPointKind {
+                series: "samples".into(),
+                metric: "cpu".into(),
+            })),
+            EntityData::TimeSeries(Box::new(crate::storage::TimeSeriesData {
+                metric: "cpu".into(),
+                series_id: Some(id),
+                timestamp_ns: 1,
+                value: 42.0,
+                tags: Default::default(),
+                fields: Default::default(),
+            })),
+        );
+        let change = change_record_from_entity(
+            1,
+            1,
+            ChangeOperation::Insert,
+            "samples",
+            "row",
+            &point,
+            store.format_version(),
+            None,
+        )
+        .with_range_authority(4, 3);
+        let fence = RangeAuthority {
+            range_id: 4,
+            min_term: change.term,
+            min_ownership_epoch: 3,
+        };
+        let applier = LogicalChangeApplier::new(0);
+        let records = std::slice::from_ref(&change);
+        for snapshot in [true, false] {
+            let result = if snapshot {
+                applier.apply_fenced_batch(&db, records, ApplyMode::Replica, Some(&fence))
+            } else {
+                applier.apply_range_batch(&db, records, &fence)
+            };
+            assert!(matches!(
+                result,
+                Err(LogicalApplyError::Apply {
+                    source: RedDBError::InvalidOperation(_),
+                    ..
+                })
+            ));
+            assert_eq!(applier.last_applied_lsn(), 0);
+            assert!(store.range_cursor("samples", 4).unwrap().is_none());
+            assert!(store.get("samples", point.id).is_none());
+        }
+    }
+
+    #[test]
     fn range_batch_position_survives_a_reopen_and_never_passes_its_rows() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("range.rdb");
@@ -2803,6 +2900,7 @@ mod tests {
                 epoch: 3,
                 term: 2,
                 lsn: 3,
+                tail: Some(range_position_hash(&stamped(3))),
             };
             assert_eq!(position(&db), Some(reached));
             db.store()

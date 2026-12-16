@@ -1,0 +1,442 @@
+use super::*;
+use crate::storage::SegmentManager;
+
+// One bounded index per coordinator. Never pin the paged source: an extra
+// strong or weak reference would block an in-place checkpoint.
+pub(in crate::cluster::live_coordinator) struct MirrorBase {
+    collection: std::sync::Weak<SegmentManager>,
+    backing: u64,
+    revisions: Vec<(u64, u64)>,
+    schema: Option<Arc<Vec<String>>>,
+    shard: String,
+    bucket: Option<u64>,
+    slots: BTreeMap<EntityId, (u16, Option<blake3::Hash>)>,
+}
+
+impl LiveClusterCoordinator {
+    pub(super) fn mirror_digest(
+        &self,
+        runtime: &RedDBRuntime,
+        store: &UnifiedStore,
+        wire: &WireRangeOwnership,
+        term: u64,
+    ) -> Option<(u64, Vec<u8>)> {
+        let coll = store.get_collection(&wire.collection)?;
+        // V11..V14 have identical ordinary table rows after decoding. The
+        // V14 provenance tail is optional and plain_entity rejects branches.
+        if !(reddb_file::STORE_VERSION_V11..=reddb_file::STORE_VERSION_V14)
+            .contains(&store.format_version())
+        {
+            let rows = self.snapshot_rows(store, wire, term).ok()?;
+            return Some((
+                rows.len() as u64,
+                digests(runtime, &rows, &BTreeSet::new())?.0,
+            ));
+        }
+
+        if coll.count() <= MAX_RECORDS as usize {
+            if let Some(proof) = self.indexed_digest(runtime, &coll, wire) {
+                return Some(proof);
+            }
+        }
+
+        // Keep owned copies until the scan releases its locks. Text shares its
+        // backing storage and only the normalized image needs serialization.
+        let mut rows = Vec::new();
+        self.scan_snapshot_range(&coll, wire, |entity| rows.push(entity.clone()))
+            .ok()?;
+        let count = rows.len() as u64;
+        let entities = rows.into_iter().map(|entity| {
+            if !plain_entity(&entity, &wire.collection)
+                || !matches!(&entity.data, crate::storage::EntityData::Row(_))
+            {
+                return None;
+            }
+            let metadata = Self::snapshot_metadata(&coll, entity.id).ok()?;
+            Some((entity, metadata))
+        });
+        let (digest, _) = digest_entities(runtime, entities, &BTreeSet::new())?;
+        Some((count, digest))
+    }
+
+    // The ordered physical scan still merges removals and replacements on
+    // every pass. Only skip decoding a payload if both the base generation
+    // and the segment journals prove that exact ID has not changed.
+    fn indexed_digest(
+        &self,
+        runtime: &RedDBRuntime,
+        coll: &Arc<SegmentManager>,
+        wire: &WireRangeOwnership,
+    ) -> Option<(u64, Vec<u8>)> {
+        let sorted = self.indexed_hashes(runtime, coll, wire)?;
+        let count = sorted.len() as u64;
+        Some((count, fold_hashes(sorted, &BTreeSet::new())?.0))
+    }
+
+    fn indexed_hashes(
+        &self,
+        runtime: &RedDBRuntime,
+        coll: &Arc<SegmentManager>,
+        wire: &WireRangeOwnership,
+    ) -> Option<BTreeMap<u64, blake3::Hash>> {
+        let mut next = MirrorBase {
+            collection: Arc::downgrade(coll),
+            backing: coll.backing_revision(),
+            revisions: coll.checkpoint_revisions(),
+            schema: coll.column_schema(),
+            shard: self.shard_column_for(&wire.collection),
+            bucket: self.time_bucket_ns_for(&wire.collection),
+            slots: BTreeMap::new(),
+        };
+        let cached = self.mirror_base.lock().clone();
+        let previous = cached.as_ref().filter(|old| {
+            old.collection.ptr_eq(&next.collection)
+                && old.backing == next.backing
+                && old.schema == next.schema
+                && old.shard == next.shard
+                && old.bucket == next.bucket
+        });
+        let unchanged = previous.and_then(|old| {
+            let changes = coll.checkpoint_mutations_since(&old.revisions)?;
+            Some((&old.slots, changes.into_iter().collect::<BTreeSet<_>>()))
+        });
+        let lookup = |id| {
+            let (slots, dirty) = unchanged.as_ref()?;
+            if dirty.contains(&id) {
+                return None;
+            }
+            slots.get(&id).copied()
+        };
+        let bounds = wire.slot_start..wire.slot_end;
+        let mut rows = Vec::new();
+        let mut sorted = BTreeMap::new();
+        let mut valid = true;
+        coll.try_for_each_entity_with_projection(
+            usize::MAX,
+            |id| lookup(id).is_some_and(|(slot, hash)| !bounds.contains(&slot) || hash.is_some()),
+            |id, entity| {
+                let item = if let Some(entity) = entity {
+                    if !SegmentManager::scan_entity_visible(None, entity) {
+                        return true;
+                    }
+                    let Some(key) =
+                        extract_entity_shard_key_for_collection(entity, &next.shard, next.bucket)
+                    else {
+                        return true;
+                    };
+                    let slot = hash_shard_key_to_slot(&key).value();
+                    if bounds.contains(&slot) {
+                        rows.push(entity.clone());
+                    }
+                    (slot, None)
+                } else {
+                    let Some((slot, hash)) = lookup(id) else {
+                        valid = false;
+                        return false;
+                    };
+                    if let Some(hash) = hash.filter(|_| bounds.contains(&slot)) {
+                        sorted.insert(id.raw(), hash);
+                    }
+                    (slot, hash)
+                };
+                valid = next.slots.len() < MAX_RECORDS as usize
+                    && next.slots.insert(id, item).is_none();
+                valid
+            },
+        )
+        .ok()?;
+        if !valid {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        for entity in rows {
+            if !plain_entity(&entity, &wire.collection)
+                || !matches!(&entity.data, crate::storage::EntityData::Row(_))
+            {
+                return None;
+            }
+            let id = entity.id;
+            let metadata = Self::snapshot_metadata(coll, id).ok()?;
+            let hash = row_hash(runtime, entity, &metadata, &mut bytes)?;
+            sorted.insert(id.raw(), hash);
+            next.slots.get_mut(&id)?.1 = Some(hash);
+        }
+        if next.backing != coll.backing_revision()
+            || next.revisions != coll.checkpoint_revisions()
+            || next.schema != coll.column_schema()
+        {
+            return None;
+        }
+        *self.mirror_base.lock() = Some(Arc::new(next));
+        Some(sorted)
+    }
+
+    // Speculate only on a bounded, plain table. A prepared hash is never
+    // promotion evidence. The normal physical scan rechecks each ID after
+    // the election, including deletions, mutations and backing changes.
+    pub(crate) fn prepare_election_ranges(&self, term: u64) {
+        let ranges: Vec<_> = self
+            .catalog
+            .read()
+            .entries()
+            .filter(|r| {
+                r.hot_mirror_replicas().len() + 1 < r.placement().replication_factor()
+                    && r.compressed_archive_replicas().is_empty()
+                    && matches!(
+                        r.role_of(&self.local_identity),
+                        RangeRole::Owner | RangeRole::Replica | RangeRole::NoCopy
+                    )
+            })
+            .take(4)
+            .cloned()
+            .collect();
+        for range in ranges {
+            if self.supervisor.is_stopped() || self.supervisor.current_term() != term {
+                break;
+            }
+            let wire = WireRangeOwnership::from_range(&range);
+            let start = Instant::now();
+            if let Some((_, hashes)) = self.range_hashes(&range, &wire, true) {
+                tracing::info!(target: "reddb::cluster", range_id = wire.range_id,
+                    rows = hashes.len(), elapsed_ms = start.elapsed().as_millis() as u64,
+                    "prepared election range hashes");
+            }
+        }
+    }
+
+    pub(in crate::cluster::live_coordinator) fn range_hashes(
+        &self,
+        range: &RangeOwnership,
+        wire: &WireRangeOwnership,
+        preparing: bool,
+    ) -> Option<(u64, BTreeMap<u64, blake3::Hash>)> {
+        let runtime = self.runtime_ref().ok()?;
+        let store = runtime.db().store();
+        let coll = store.get_collection(&wire.collection)?;
+        if coll.count() > MAX_RECORDS as usize
+            || !(reddb_file::STORE_VERSION_V11..=reddb_file::STORE_VERSION_V14)
+                .contains(&store.format_version())
+        {
+            return None;
+        }
+        if !preparing
+            && !self.mirror_base.lock().as_ref().is_some_and(|base| {
+                base.collection.ptr_eq(&Arc::downgrade(&coll))
+                    && base.slots.values().any(|(slot, h)| {
+                        h.is_some() && (wire.slot_start..wire.slot_end).contains(slot)
+                    })
+            })
+        {
+            return None;
+        }
+        let lock = self.range_write_lock(&wire.collection, wire.range_id);
+        let _guard = lock.try_lock()?;
+        let mirror = self
+            .range_mirrors
+            .lock()
+            .get(&(wire.collection.clone(), wire.range_id))
+            .cloned();
+        let state = match &mirror {
+            Some(m) => Some(m.state.try_lock()?),
+            None => None,
+        };
+        if self
+            .catalog
+            .read()
+            .range(range.collection(), range.range_id())
+            != Some(range)
+        {
+            return None;
+        }
+        // A surviving hot mirror may become owner in the next term. It may
+        // populate the cache now, but only the owner can consume the proof.
+        if range.owner() == &self.local_identity
+            || (preparing && range.role_of(&self.local_identity) == RangeRole::Replica)
+        {
+            if self.range_install_incomplete(&wire.collection, wire.range_id)
+                || state
+                    .as_ref()
+                    .is_some_and(|s| !matches!(s.snapshot, SnapshotInstall::Idle))
+            {
+                return None;
+            }
+        } else if !preparing || state.as_ref()?.resume_epoch != Some(wire.ownership_epoch) {
+            return None;
+        }
+        let lsn = self.local_range_applied_lsn(&wire.collection, wire.range_id);
+        Some((lsn, self.indexed_hashes(runtime, &coll, wire)?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::tests::two_mirrored_ranges;
+    use super::*;
+    use crate::storage::{Metadata, MetadataValue};
+
+    #[test]
+    fn surviving_hot_mirror_prepares_without_owner_authority() {
+        let rt = RedDBRuntime::in_memory().unwrap();
+        rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
+            .unwrap();
+        rt.execute_query(r#"INSERT INTO "kv" (id) VALUES (2),(3),(6),(12)"#)
+            .unwrap();
+        let (peer, lower, _) = two_mirrored_ranges(rt.clone());
+        assert!(peer.runtime.set(rt).is_ok());
+        let range = lower.update_replicas([peer.local_identity.clone()]);
+        let wire = WireRangeOwnership::from_range(&range);
+        peer.apply_catalog_event(ClusterCatalogEvent::UpdateRange {
+            range: wire.clone(),
+        });
+        let before = peer.range_watermarks.read().clone();
+        peer.prepare_election_ranges(peer.supervisor.current_term());
+        assert!(peer.mirror_base.lock().is_some());
+        assert_eq!(*peer.range_watermarks.read(), before);
+        assert!(peer.range_hashes(&range, &wire, false).is_none());
+        peer.snapshot_installs
+            .begin(None, "kv", 0, wire.slot_end)
+            .unwrap();
+        assert!(peer.range_hashes(&range, &wire, true).is_none());
+    }
+
+    #[test]
+    fn election_preparation_neither_admits_nor_certifies_a_changed_image() {
+        let rt = RedDBRuntime::in_memory().unwrap();
+        rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
+            .unwrap();
+        rt.execute_query(r#"INSERT INTO "kv" (id) VALUES (2),(3),(6),(12)"#)
+            .unwrap();
+        let (peer, lower, _) = two_mirrored_ranges(rt.clone());
+        assert!(peer.runtime.set(rt.clone()).is_ok());
+        let promoted = lower.transfer_to(
+            peer.local_identity.clone(),
+            [node_identity_for_id("node-3")],
+        );
+        let wire = WireRangeOwnership::from_range(&promoted);
+        let range = wire.to_range_ownership().unwrap();
+        peer.apply_catalog_event(ClusterCatalogEvent::FailoverRanges {
+            ranges: vec![wire.clone()],
+        });
+        let store = rt.db().store();
+        let before = peer.range_watermarks.read().clone();
+        let term = peer.supervisor.current_term();
+        peer.prepare_election_ranges(term.saturating_add(1));
+        assert!(peer.mirror_base.lock().is_none());
+        peer.prepare_election_ranges(term);
+        assert_eq!(*peer.range_watermarks.read(), before);
+        assert_eq!(
+            peer.catalog
+                .read()
+                .range(range.collection(), range.range_id()),
+            Some(&range)
+        );
+        let (_, prepared) = peer.range_hashes(&range, &wire, false).unwrap();
+        let (&id, &hash) = prepared.first_key_value().unwrap();
+        let mut metadata = Metadata::new();
+        metadata.set("rank", MetadataValue::Int(42));
+        store
+            .set_metadata("kv", EntityId::new(id), metadata)
+            .unwrap();
+        let (_, refreshed) = peer.range_hashes(&range, &wire, false).unwrap();
+        assert_ne!(refreshed[&id], hash);
+        let rows = peer.snapshot_rows(&store, &wire, 2).unwrap();
+        let omitted = BTreeSet::from([id]);
+        assert_eq!(
+            fold_hashes(refreshed, &omitted),
+            digests(&rt, &rows, &omitted)
+        );
+        peer.snapshot_installs
+            .begin(None, "kv", 0, wire.slot_end)
+            .unwrap();
+        assert!(peer.range_hashes(&range, &wire, false).is_none());
+        assert!(peer.range_install_incomplete("kv", 0));
+        assert!(peer.range_hashes(&lower, &wire, false).is_none());
+    }
+
+    #[test]
+    fn paged_digest_rechecks_replacements_removals_and_checkpoint_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("proof.rdb");
+        let open = || {
+            RedDBRuntime::with_options(
+                crate::RedDBOptions::persistent(&path).with_bounded_disk_residency(true),
+            )
+            .unwrap()
+        };
+        {
+            let rt = open();
+            rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
+                .unwrap();
+            rt.execute_query(r#"INSERT INTO "kv" (id) VALUES (2),(3),(6),(12)"#)
+                .unwrap();
+            rt.checkpoint().unwrap();
+        }
+        let rt = open();
+        let (peer, lower, upper) = two_mirrored_ranges(rt.clone());
+        let store = rt.db().store();
+        let coll = store.get_collection("kv").unwrap();
+        assert!(coll.has_backing());
+        let check = |range: &RangeOwnership| {
+            let wire = WireRangeOwnership::from_range(range);
+            let rows = peer.snapshot_rows(&store, &wire, 1).unwrap();
+            let digest = digests(&rt, &rows, &BTreeSet::new()).unwrap().0;
+            let actual = peer.indexed_digest(&rt, &coll, &wire).unwrap();
+            assert_eq!(actual, (rows.len() as u64, digest));
+            rows
+        };
+        let rows = check(&lower);
+        assert_eq!(rows.len(), 2);
+        check(&upper);
+        check(&lower);
+        let mut metadata = Metadata::new();
+        metadata.set("rank", MetadataValue::Int(9));
+        store
+            .set_metadata("kv", EntityId::new(rows[0].entity_id), metadata)
+            .unwrap();
+        check(&lower);
+        assert!(store
+            .delete("kv", EntityId::new(rows[1].entity_id))
+            .unwrap());
+        assert_eq!(check(&lower).len(), 1);
+        rt.checkpoint().unwrap();
+        check(&lower);
+        check(&upper);
+    }
+
+    #[test]
+    fn mirror_digest_matches_snapshot_with_metadata_and_large_text() {
+        let rt = RedDBRuntime::in_memory().unwrap();
+        rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY, payload TEXT)"#)
+            .unwrap();
+        rt.execute_query(&format!(
+            r#"INSERT INTO "kv" (id, payload) VALUES (2, '{}'), (3, 'b'), (6, 'c'), (12, 'd')"#,
+            "x".repeat(100_000)
+        ))
+        .unwrap();
+        let (peer, lower, upper) = two_mirrored_ranges(rt.clone());
+        let store = rt.db().store();
+        for (range, version) in [
+            (lower, reddb_file::STORE_VERSION_V11),
+            (upper, reddb_file::STORE_VERSION_V14),
+        ] {
+            store.set_format_version(version);
+            let wire = WireRangeOwnership::from_range(&range);
+            let check = || {
+                let rows = peer.snapshot_rows(&store, &wire, 1).unwrap();
+                let digest = digests(&rt, &rows, &BTreeSet::new()).unwrap().0;
+                let actual = peer.mirror_digest(&rt, &store, &wire, 1).unwrap();
+                assert_eq!(actual, (rows.len() as u64, digest));
+                (rows, actual)
+            };
+            let (rows, before) = check();
+            assert_eq!(rows.len(), 2);
+            let mut metadata = Metadata::new();
+            metadata.set("rank", MetadataValue::Int(7));
+            store
+                .set_metadata("kv", EntityId::new(rows[0].entity_id), metadata)
+                .unwrap();
+            let (_, after) = check();
+            assert_ne!(before, after);
+        }
+    }
+}

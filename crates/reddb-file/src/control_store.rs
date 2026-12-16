@@ -287,14 +287,36 @@ impl FileControlPlaneLog {
 
     /// Advance `commit_index` monotonically up to `target_index` (capped at `last_index`).
     pub fn advance_commit_index(&self, target_index: u64) -> RdbFileResult<u64> {
+        Ok(self.commit(target_index, None)?.commit_index)
+    }
+
+    /// A concurrent leader may have replaced the uncommitted suffix while the
+    /// proposal awaited quorum. Check the exact entry under the persistence lock.
+    pub fn commit_entry(
+        &self,
+        entry: &DurableControlPlaneEntry,
+    ) -> RdbFileResult<DurableControlPlaneLogState> {
+        self.commit(entry.index, Some(entry))
+    }
+
+    fn commit(
+        &self,
+        target_index: u64,
+        expected: Option<&DurableControlPlaneEntry>,
+    ) -> RdbFileResult<DurableControlPlaneLogState> {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut state = self.load_unlocked()?;
+        if expected.is_some_and(|entry| !state.entries.contains(entry)) {
+            return Err(RdbFileError::InvalidOperation(format!(
+                "control-plane proposal changed at index {target_index}"
+            )));
+        }
         let bounded = target_index.min(state.last_index());
         if bounded > state.commit_index {
             state.commit_index = bounded;
             self.persist_unlocked(&state)?;
         }
-        Ok(state.commit_index)
+        Ok(state)
     }
 }
 
@@ -780,6 +802,10 @@ mod tests {
             .replicate_entries(&[e1.clone(), replacement.clone()], 2)
             .expect("replicate higher term suffix");
         assert_eq!(state.commit_index, 2);
+        assert!(log.commit_entry(&e2).is_err());
+        let missing = DurableControlPlaneEntry { index: 3, ..e2 };
+        assert!(log.commit_entry(&missing).is_err());
+        assert_eq!(log.commit_entry(&replacement).unwrap(), state);
         assert_eq!(state.entries, vec![e1.clone(), replacement]);
 
         // Committed entry at index 1 must never be overwritten.

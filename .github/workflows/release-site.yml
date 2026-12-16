@@ -1,0 +1,48 @@
+name: Build the release site
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  site:
+    # The runner group admits this file on main. Checkout still uses the caller's SHA.
+    runs-on: >-
+      ${{ github.repository == 'reddb-io/reddb' && github.event_name == 'workflow_dispatch' &&
+          github.workflow_ref == format('reddb-io/reddb/.github/workflows/release.yml@{0}', github.ref) &&
+          ((github.ref == 'refs/heads/main' && github.event.inputs.build_only == 'true' && vars.RELEASE_WORKERS == 'qualify') ||
+           (github.actor == 'github-actions[bot]' && startsWith(github.ref, 'refs/tags/v') &&
+            github.event.inputs.build_only != 'true' && vars.RELEASE_WORKERS == 'live')) &&
+          'reddb-release-linux-x64' || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ runner.environment == 'self-hosted' && '0' || '1' }}
+      - name: Require a commit from main before running project scripts on a company worker
+        if: runner.environment == 'self-hosted'
+        run: git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
+      - uses: ./.github/actions/build-docs
+        with:
+          version: ${{ inputs.version }}
+        env:
+          REDDB_DOCS_CLOUD: ${{ vars.REDDB_DOCS_CLOUD_PUBLIC_JSON != '' && '1' || '0' }}
+          DOCSEARCH_APP_ID: ${{ vars.DOCSEARCH_APP_ID }}
+          DOCSEARCH_SEARCH_KEY: ${{ vars.DOCSEARCH_SEARCH_KEY }}
+          DOCSEARCH_INDEX: ${{ vars.DOCSEARCH_INDEX }}
+      - name: Archive the tested site
+        env:
+          VERSION: ${{ inputs.version }}
+        run: tar -czf "$RUNNER_TEMP/reddb-docs-$VERSION.tar.gz" -C dist/docs .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: docs-site
+          path: ${{ runner.temp }}/reddb-docs-${{ inputs.version }}.tar.gz
+          if-no-files-found: error

@@ -29,6 +29,23 @@ test("gRPC uses a single upstream runtime and fixed compression bindings", () =>
   }
 });
 
+test("the release site builds the caller's artifacts with read-only runner access", () => {
+  const release = read(".github/workflows/release.yml");
+  const site = read(".github/workflows/release-site.yml");
+  const caller = workflowJob(release, "documentation");
+  assert.match(caller, /uses: reddb-io\/reddb\/\.github\/workflows\/release-site\.yml@main/);
+  assert.match(caller, /needs: \[plan, browser\]/);
+  assert.match(caller, /permissions: \{contents: read\}/);
+  assert.match(site, /workflow_call:/);
+  assert.doesNotMatch(site, /secrets:|: write|^\s+ref:/m);
+  assert.match(site, /github\.actor == 'github-actions\[bot\]'/);
+  assert.match(site, /vars\.RELEASE_WORKERS == 'live'/);
+  assert.match(site, /'reddb-release-linux-x64' \|\| 'ubuntu-latest'/);
+  assert.match(site, /git merge-base --is-ancestor "\$GITHUB_SHA" refs\/remotes\/origin\/main/);
+  assert.match(site, /name: docs-site/);
+  assert.match(workflowJob(release, "publish-github"), /needs\.documentation\.result == 'success'/);
+});
+
 test("the MCU package is versioned, qualified and published after its engine dependencies", () => {
   const release = read(".github/workflows/release.yml");
   const enginePublish = release.indexOf("publish_one reddb-io-engine");
