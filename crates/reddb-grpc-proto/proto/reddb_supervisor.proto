@@ -119,6 +119,8 @@ message RangeWatermark {
   uint64 applied_term = 3;
   uint64 applied_lsn = 4;
   uint64 applied_epoch = 5;
+  // Advisory repair priority only. Never evidence of ownership or progress.
+  bool pending_write = 6;
 }
 
 message SupervisorHeartbeatReply {

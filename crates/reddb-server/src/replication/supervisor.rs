@@ -356,7 +356,7 @@ struct SupervisorTracker {
     cluster_lease_deadline: Option<Instant>,
     peers_reachable: u32,
     peer_last_seen: HashMap<String, Instant>,
-    peer_range_watermarks: HashMap<(String, String, u64), (u64, u64, u64)>,
+    peer_range_watermarks: HashMap<(String, String, u64), (u64, u64, u64, bool)>,
     peer_watermark_requested_at: HashMap<String, Instant>,
     election_round: u64,
     commit_watermark_cache: u64,
@@ -389,7 +389,12 @@ impl SupervisorTracker {
             for wm in &reply.peer_range_watermarks {
                 self.peer_range_watermarks.insert(
                     (peer.to_owned(), wm.collection.clone(), wm.range_id),
-                    (wm.applied_term, wm.applied_lsn, wm.applied_epoch),
+                    (
+                        wm.applied_term,
+                        wm.applied_lsn,
+                        wm.applied_epoch,
+                        wm.pending_write,
+                    ),
                 );
             }
         }
@@ -771,8 +776,28 @@ impl SupervisorNode {
             .lock()
             .peer_range_watermarks
             .iter()
-            .map(|(key, &(term, lsn, _))| (key.clone(), (term, lsn)))
+            .map(|(key, &(term, lsn, ..))| (key.clone(), (term, lsn)))
             .collect()
+    }
+
+    // A blocked batch can span an ownership change. This hint only orders
+    // already eligible repairs and is replaced on every accepted heartbeat.
+    pub(crate) fn peer_pending_write(
+        &self,
+        peer: &str,
+        collection: &str,
+        range_id: u64,
+        max_age: Duration,
+    ) -> bool {
+        let tracker = self.tracker.lock();
+        tracker
+            .peer_watermark_requested_at
+            .get(peer)
+            .is_some_and(|t| t.elapsed() <= max_age)
+            && tracker
+                .peer_range_watermarks
+                .get(&(peer.to_owned(), collection.to_owned(), range_id))
+                .is_some_and(|&(_, _, _, pending)| pending)
     }
 
     pub(crate) fn peer_promotion_watermark(
@@ -787,7 +812,7 @@ impl SupervisorNode {
         if tracker.peer_watermark_requested_at.get(peer)?.elapsed() > max_age {
             return None;
         }
-        let &(term, lsn, applied_epoch) = tracker.peer_range_watermarks.get(&(
+        let &(term, lsn, applied_epoch, _) = tracker.peer_range_watermarks.get(&(
             peer.to_owned(),
             collection.to_owned(),
             range_id,
@@ -3654,6 +3679,7 @@ mod tests {
                 applied_epoch: 2,
                 applied_term: 7,
                 applied_lsn: 20,
+                pending_write: true,
             }],
             ..Default::default()
         };
@@ -3664,10 +3690,13 @@ mod tests {
         };
         let proof =
             |epoch| sup.peer_promotion_watermark("b", "kv", 3, epoch, Duration::from_secs(10));
+        let pending = || sup.peer_pending_write("b", "kv", 3, Duration::from_secs(10));
         let now = Instant::now();
         observe(now - Duration::from_secs(11), &reply);
         assert_eq!(proof(2), None);
+        assert!(!pending());
         observe(now - Duration::from_secs(1), &reply);
+        assert!(pending());
         assert_eq!(proof(2), Some((7, 20)));
         assert_eq!(proof(3), None);
         let old = reply.clone();
@@ -3675,6 +3704,7 @@ mod tests {
         observe(now, &reply);
         observe(now - Duration::from_millis(1), &old);
         assert_eq!(proof(2), None);
+        assert!(!pending());
         assert!(sup.peer_range_watermarks().is_empty());
     }
 

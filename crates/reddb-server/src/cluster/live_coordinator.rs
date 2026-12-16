@@ -1064,6 +1064,7 @@ pub struct LiveClusterCoordinator {
     repair_cursor: AtomicU64,
     repair_slots: repair_slots::RepairSlots,
     blocked_mirror_writes: AtomicU64,
+    blocked_batches: Mutex<HashMap<(String, u64), usize>>,
     /// Tracks when a live hot-mirror first fell behind its owner so transient
     /// in-flight writes never trigger unnecessary snapshot backfills while
     /// stalled/rejoined replicas are healed promptly.
@@ -1144,6 +1145,7 @@ impl LiveClusterCoordinator {
             repair_cursor: AtomicU64::new(0),
             repair_slots: Default::default(),
             blocked_mirror_writes: AtomicU64::new(0),
+            blocked_batches: Mutex::default(),
             lag_first_seen: Mutex::new(HashMap::new()),
             evicted_range_rows_total: Arc::new(AtomicU64::new(0)),
             healed_ranges_total: AtomicU64::new(0),
@@ -1661,6 +1663,7 @@ impl LiveClusterCoordinator {
                     applied_term: term,
                     applied_lsn: lsn,
                     applied_epoch: range.epoch().value(),
+                    pending_write: self.batch_waiting(range),
                 })
             })
             .collect()
@@ -3425,7 +3428,7 @@ impl LiveClusterCoordinator {
             .run(
                 repairs,
                 live_data_ids.len() == all_data_peers.len() && live_data_ids.len() >= 3,
-                |(key, _, _)| self.blocks_live_wal(key),
+                |(key, range, _)| self.blocks_live_wal(key) || self.blocks_batch(range),
                 transfer,
             )
             .await;

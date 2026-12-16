@@ -5,6 +5,27 @@ use std::cell::RefCell;
 
 type BatchGroups = BTreeMap<(NodeIdentity, RangeId, OwnershipEpoch), Vec<usize>>;
 
+// A failed preflight blocks every fragment before any live WAL exists.
+// Hold the hint across rerouting and remove it on every exit, including errors.
+struct BlockedBatch<'a> {
+    coord: &'a LiveClusterCoordinator,
+    keys: Vec<(String, u64)>,
+}
+
+impl Drop for BlockedBatch<'_> {
+    fn drop(&mut self) {
+        let mut waiting = self.coord.blocked_batches.lock();
+        for key in &self.keys {
+            if let Some(n) = waiting.get_mut(key) {
+                *n -= 1;
+                if *n == 0 {
+                    waiting.remove(key);
+                }
+            }
+        }
+    }
+}
+
 // No remaining fragment is in flight during its inventory probe. Stop waiting
 // for an unreachable former owner as soon as its routing plan is stale.
 // Never apply this cancellation to a write RPC: its original ACK matters.
@@ -175,6 +196,37 @@ fn required_probes(range: &RangeOwnership, policy: CommitPolicy) -> Option<&[Nod
 }
 
 impl LiveClusterCoordinator {
+    fn block_batch(&self, coll: &CollectionId, groups: &BatchGroups) -> BlockedBatch<'_> {
+        let keys: Vec<_> = groups
+            .keys()
+            .map(|(_, id, _)| (coll.as_str().to_owned(), id.value()))
+            .collect();
+        let mut waiting = self.blocked_batches.lock();
+        for key in &keys {
+            *waiting.entry(key.clone()).or_default() += 1;
+        }
+        BlockedBatch { coord: self, keys }
+    }
+
+    pub(super) fn batch_waiting(&self, range: &RangeOwnership) -> bool {
+        let waiting = self.blocked_batches.lock();
+        !waiting.is_empty()
+            && waiting.contains_key(&(
+                range.collection().as_str().to_owned(),
+                range.range_id().value(),
+            ))
+    }
+
+    pub(super) fn blocks_batch(&self, range: &RangeOwnership) -> bool {
+        self.batch_waiting(range)
+            || self.supervisor.peer_pending_write(
+                &node_id_from_identity(range.owner()),
+                range.collection().as_str(),
+                range.range_id().value(),
+                Duration::from_millis(self.config.failover_unreachable_ms),
+            )
+    }
+
     fn batch_probes(
         &self,
         catalog: &ShardOwnershipCatalog,
@@ -303,6 +355,7 @@ impl LiveClusterCoordinator {
     ) -> RedDBResult<u64> {
         let mut total = 0u64;
         let mut uncertain = false;
+        let mut blocked = None;
         loop {
             if let Some(end) = deadline {
                 if Instant::now() >= end {
@@ -325,6 +378,9 @@ impl LiveClusterCoordinator {
                 if peers.is_none()
                     || !self.probe_inventory(peers.iter().flatten().cloned(), end, stale)?
                 {
+                    if !matches!(effective, CommitPolicy::Local | CommitPolicy::AckN(0)) {
+                        blocked.get_or_insert_with(|| self.block_batch(coll, &groups));
+                    }
                     if !stale() {
                         std::thread::sleep(Duration::from_millis(40));
                     }
@@ -504,6 +560,43 @@ mod tests {
         assert_eq!(insert_reply_budget(None, true, before), Some(rpc));
         assert!(insert_reply_budget(Some(end), true, end).is_none());
         assert!(insert_reply_budget(Some(end), true, end + rpc).is_none());
+    }
+
+    #[tokio::test]
+    async fn blocked_batches_prioritize_their_ranges_only_while_waiting() {
+        let (peer, lower, upper) =
+            super::super::tests::two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
+        let groups = BatchGroups::from([(
+            (upper.owner().clone(), upper.range_id(), upper.epoch()),
+            vec![0],
+        )]);
+        let advertised = || {
+            peer.local_range_watermarks_proto()
+                .into_iter()
+                .filter(|wm| wm.pending_write)
+                .map(|wm| wm.range_id)
+                .collect::<Vec<_>>()
+        };
+        let first = peer.block_batch(upper.collection(), &groups);
+        let second = peer.block_batch(upper.collection(), &groups);
+        drop(first);
+        assert_eq!(advertised(), [1]);
+        let order = Mutex::new(Vec::new());
+        peer.repair_slots
+            .run(
+                vec![lower, upper],
+                false,
+                |range| peer.blocks_batch(range),
+                |range| {
+                    order.lock().push(range.range_id().value());
+                    std::future::ready(())
+                },
+            )
+            .await;
+        assert_eq!(*order.lock(), [1, 0]);
+        drop(second);
+        assert!(advertised().is_empty());
+        assert!(peer.blocked_batches.lock().is_empty());
     }
 
     #[tokio::test]
