@@ -2037,7 +2037,18 @@ impl SupervisorNode {
                             .then(|| (tracker.leader_id.clone(), contact))
                     };
                     if let Some((previous, contact)) = election {
+                        let campaign = Instant::now();
                         let outcome = self.run_election_round().await;
+                        tracing::info!(
+                            target: "reddb::replication::supervisor",
+                            node_id = %self.config.node_id,
+                            previous_leader = ?previous,
+                            silence_ms = campaign.saturating_duration_since(contact).as_millis() as u64,
+                            timeout_ms = current_election_timeout.as_millis() as u64,
+                            round_ms = campaign.elapsed().as_millis() as u64,
+                            ?outcome,
+                            "cluster election round finished"
+                        );
                         match outcome {
                             ElectionOutcome::Elected { term, .. } => {
                                 tracing::info!(
@@ -2412,6 +2423,7 @@ impl SupervisorNode {
         let SupervisorProfileInner::Data { runtime, .. } = &self.profile else {
             return ElectionOutcome::NotElectable;
         };
+        let preparing = Instant::now();
         let req = ElectionRequest {
             candidate: Member::data_voting(&self.config.node_id),
             current_term: self.current_term(),
@@ -2425,7 +2437,16 @@ impl SupervisorNode {
         );
         let handle = tokio::runtime::Handle::current();
         let node = Arc::clone(self);
+        let queued = Instant::now();
         tokio::task::spawn_blocking(move || {
+            tracing::debug!(
+                target: "reddb::replication::supervisor",
+                node_id = %node.config.node_id,
+                term = req.new_term(),
+                prepare_us = queued.duration_since(preparing).as_micros() as u64,
+                queue_us = queued.elapsed().as_micros() as u64,
+                "election candidate ready"
+            );
             let mut tx = GrpcElectionTransport::new(node, handle, timeout);
             ElectionCoordinator::run(&req, &mut tx, timeout)
         })
@@ -2983,8 +3004,34 @@ impl GrpcElectionTransport {
                 let n = Arc::clone(&node);
                 let r = proto_req.clone();
                 set.spawn(async move {
-                    let decision = match n.send_request_vote_rpc(&peer.addr, r, rpc_timeout).await {
-                        Ok(reply) if reply.granted
+                    let dry_run = r.dry_run;
+                    let sent = Instant::now();
+                    let response = n.send_request_vote_rpc(&peer.addr, r, rpc_timeout).await;
+                    let reason = match &response {
+                        Err(_) => "transport",
+                        Ok(reply) if reply.voter_term > req_term => "newer_term",
+                        Ok(reply) if n.inventory_id.is_some() && reply.voter_id != peer.id => {
+                            "voter_mismatch"
+                        }
+                        Ok(reply) if reply.granted => "granted",
+                        Ok(reply) => match reply.refusal_reason.as_str() {
+                            r @ ("leader_alive" | "already_voted" | "watermark_not_covered"
+                            | "stale_term" | "not_voter") => r,
+                            _ => "other_refusal",
+                        },
+                    };
+                    tracing::debug!(
+                        target: "reddb::replication::supervisor",
+                        node_id = %n.config.node_id,
+                        peer = %peer.id,
+                        term = req_term,
+                        dry_run,
+                        reason,
+                        elapsed_us = sent.elapsed().as_micros() as u64,
+                        "election vote response"
+                    );
+                    let decision = match response {
+                        Ok(reply) if reply.granted && reply.voter_term <= req_term
                             && (n.inventory_id.is_none() || reply.voter_id == peer.id) =>
                         {
                             VoteDecision::Granted
