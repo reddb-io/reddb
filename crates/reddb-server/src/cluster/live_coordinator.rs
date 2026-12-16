@@ -843,6 +843,9 @@ struct RangeMirrorState {
     applied_tail: VecDeque<ChangeRecord>,
     /// Only a fenced returning holder with no interrupted install may resume.
     resume_epoch: Option<u64>,
+    // The only older cursor eligible for a position proof is one we
+    // witnessed remaining a mirror across this exact failover.
+    resume_predecessor: Option<u64>,
     last_epoch: u64,
     last_term: u64,
 }
@@ -916,6 +919,7 @@ impl RangeMirrorState {
             snapshot: SnapshotInstall::Idle,
             applied_tail: VecDeque::new(),
             resume_epoch: None,
+            resume_predecessor: None,
             last_epoch: 0,
             last_term: 0,
         }
@@ -1608,6 +1612,7 @@ impl LiveClusterCoordinator {
             };
             if state.resume_epoch == Some(old_epoch) {
                 state.resume_epoch = Some(new_epoch);
+                state.resume_predecessor = Some(old_epoch);
             }
         }
     }

@@ -19,6 +19,8 @@ const MAX_RECORDS: u64 = 4096;
 struct Batch {
     collection: String,
     range: u64,
+    epoch: u64,
+    term: u64,
     last: u64,
     records: u64,
     inserts: u64,
@@ -33,6 +35,7 @@ struct Batch {
 struct Suffix {
     fragments: Vec<Arc<Vec<u8>>>,
     predecessor_lsn: u64,
+    reissue: bool,
 }
 
 impl Batch {
@@ -67,6 +70,8 @@ impl RecoveryWal {
         let batch = Batch {
             collection: last.collection.clone(),
             range,
+            epoch: last.ownership_epoch.unwrap_or_default(),
+            term: last.term,
             last: last.lsn,
             records: records.len() as u64,
             inserts: records
@@ -125,16 +130,11 @@ impl RecoveryWal {
     // The batches of one range after the record at `from`, newest first.
     // `None` unless this owner still retains that exact record and every
     // batch between it and the target.
-    fn since(
-        &self,
-        req: &ClusterRangeWalRequest,
-        from: u64,
-        tail: &[u8],
-    ) -> Option<Vec<Arc<Vec<u8>>>> {
+    fn since(&self, req: &ClusterRangeWalRequest, from: u64, tail: &[u8]) -> Option<Suffix> {
         if req.target_lsn.checked_sub(from)? > MAX_RECORDS {
             return None;
         }
-        let mut suffix = Vec::new();
+        let mut suffix = Suffix::default();
         let mut bytes = 0;
         let mut next = req.target_lsn;
         for b in self.batches.iter().rev() {
@@ -142,10 +142,20 @@ impl RecoveryWal {
             {
                 continue;
             }
-            // A predecessor tail or overlapping history needs the content proof.
-            if b.from_replica || b.last != next {
+            if b.last != next || b.term == 0 || b.term > req.term || b.epoch == 0 {
                 return None;
             }
+            // Walk backwards through this owner's local writes, then at
+            // most one prefix applied as a mirror of its direct predecessor.
+            if b.from_replica {
+                if b.epoch.checked_add(1) != Some(req.ownership_epoch) {
+                    return None;
+                }
+                suffix.predecessor_lsn = suffix.predecessor_lsn.max(b.last);
+            } else if b.epoch != req.ownership_epoch || suffix.predecessor_lsn != 0 {
+                return None;
+            }
+            suffix.reissue |= b.from_replica || b.term != req.term;
             if next == from {
                 return (b.tail.as_slice() == tail).then_some(suffix);
             }
@@ -154,7 +164,7 @@ impl RecoveryWal {
             if bytes > MAX_SUFFIX || next < from {
                 return None;
             }
-            suffix.push(Arc::clone(&b.fragments));
+            suffix.fragments.push(Arc::clone(&b.fragments));
         }
         None
     }
@@ -553,7 +563,8 @@ impl LiveClusterCoordinator {
     }
 
     /// Resume a restarted mirror from the position it recorded with its last
-    /// batch. Neither side reads the range. `None` leaves the digest path.
+    /// batch. A change of authority requires fresh point reads of the suffix.
+    /// A missing proof falls back to comparing the complete range.
     pub(super) async fn try_range_position(
         &self,
         range: &RangeOwnership,
@@ -605,12 +616,20 @@ impl LiveClusterCoordinator {
         req.base_digest = probe.position_hash;
         let sent = req.target_lsn - req.base_lsn;
         if sent > 0 {
-            let parts: Vec<_> = suffix.iter().rev().map(|b| b.as_slice()).collect();
+            let parts: Vec<_> = suffix
+                .fragments
+                .iter()
+                .rev()
+                .map(|b| b.as_slice())
+                .collect();
             req.wal = frame_change_record_fragments(
                 sent as u32,
                 &parts,
                 DEFAULT_CHANGE_BATCH_COMPRESS_THRESHOLD,
             );
+            if suffix.reissue {
+                self.prove_position_suffix(range, &mut req, suffix.predecessor_lsn)?;
+            }
         }
         if req.encoded_len() > crate::transport::grpc_max_message_bytes()
             || !self.supervisor.has_valid_cluster_lease()
@@ -625,6 +644,64 @@ impl LiveClusterCoordinator {
             .await
             .ok()?;
         (reply.applied && reply.rows == sent).then_some((sent, target))
+    }
+
+    // The anchor identifies a common retained record, not the contents of
+    // later writes. Before re-stamping an older term, prove every touched
+    // row against the live owner at the same cut used to select the WAL.
+    fn prove_position_suffix(
+        &self,
+        range: &RangeOwnership,
+        req: &mut ClusterRangeWalRequest,
+        predecessor_lsn: u64,
+    ) -> Option<()> {
+        let (_, ids) = checked_suffix(req, predecessor_lsn)?;
+        let runtime = self.runtime_ref().ok()?;
+        let manager = runtime.snapshot_manager();
+        let store = runtime.db().store();
+        let coll = store.get_collection(&req.collection)?;
+        let lock = self.range_write_lock(&req.collection, req.range_id);
+        let guard = lock.try_lock()?;
+        let catalog = self.catalog.read();
+        if catalog.range(range.collection(), range.range_id()) != Some(range)
+            || range.owner() != &self.local_identity
+            || self.local_range_applied_lsn(&req.collection, req.range_id) != req.target_lsn
+            || self.range_install_incomplete(&req.collection, req.range_id)
+        {
+            return None;
+        }
+        let mut images = Vec::with_capacity(ids.len());
+        for id in ids {
+            let entity = coll.try_get(EntityId::new(id), usize::MAX).ok()??;
+            if entity.id.raw() != id
+                || !plain_entity(&entity, &req.collection)
+                || manager.is_active(entity.xmin)
+                || manager.is_aborted(entity.xmin)
+            {
+                return None;
+            }
+            let (entity_kind, bytes) = snapshot_entity(&entity, store.format_version());
+            images.push(ChangeRecord {
+                term: req.term,
+                ownership_epoch: Some(req.ownership_epoch),
+                range_id: Some(req.range_id),
+                collection: req.collection.clone(),
+                entity_id: id,
+                entity_kind,
+                entity_bytes: Some(bytes),
+                metadata: Self::snapshot_metadata(&coll, entity.id).ok()?,
+                operation: ChangeOperation::Insert,
+                lsn: 0,
+                timestamp: 0,
+                publication: None,
+                old_key: None,
+                refresh_records: None,
+            });
+        }
+        drop(catalog);
+        drop(guard);
+        owner_suffix(req, &images, predecessor_lsn)?;
+        Some(())
     }
 
     // Only fresh plain rows of this range may enter through a WAL suffix.
@@ -791,15 +868,18 @@ impl LiveClusterCoordinator {
         let _local = LocalExecGuard::enter();
         store.get_collection(&req.collection)?;
         if req.by_position {
-            // The owner matches this position against its own retained WAL.
-            // That holds only for a mirror within the owner's current epoch.
+            // An earlier epoch is admissible only when catalog replay kept
+            // this fenced holder as a mirror of exactly the same slots.
             let held = store.range_cursor(&req.collection, req.range_id).ok()??;
             let tail = held.tail?;
             if recheck
-                || held.term != req.term
+                || held.term == 0
+                || held.term > req.term
                 || held.lsn == 0
                 || held.lsn > req.target_lsn
-                || held.epoch != req.ownership_epoch
+                || (held.epoch != req.ownership_epoch
+                    && (state.resume_predecessor != Some(held.epoch)
+                        || held.epoch.checked_add(1) != Some(req.ownership_epoch)))
             {
                 return None;
             }
@@ -1207,8 +1287,22 @@ mod tests {
         };
         let wal = retained(&[&[1, 2], &[3], &[4, 5]]);
         // A mirror already at the target needs no record.
-        assert_eq!(wal.since(&to(5), 5, &hash(5)).unwrap().len(), 0);
-        assert_eq!(wal.since(&to(5), 2, &hash(2)).unwrap().len(), 2);
+        assert!(wal.since(&to(5), 5, &hash(5)).unwrap().fragments.is_empty());
+        assert_eq!(wal.since(&to(5), 2, &hash(2)).unwrap().fragments.len(), 2);
+        let mut elected = to(5);
+        elected.term = 2;
+        assert!(wal.since(&elected, 2, &hash(2)).unwrap().reissue);
+        let mut promoted = retained(&[&[1, 2], &[3], &[4, 5]]);
+        for batch in &mut promoted.batches {
+            batch.from_replica = true;
+        }
+        assert!(promoted.since(&elected, 2, &hash(2)).is_none());
+        elected.ownership_epoch = 2;
+        let prefix = promoted.since(&elected, 2, &hash(2)).unwrap();
+        assert_eq!(prefix.predecessor_lsn, 5);
+        assert!(prefix.reissue);
+        elected.ownership_epoch = 3;
+        assert!(promoted.since(&elected, 2, &hash(2)).is_none());
         let mut different = source[2].clone();
         different.metadata = Some(ChangeRecordJsonValue::String("other".into()));
         assert!(wal
@@ -1223,7 +1317,11 @@ mod tests {
         // A batch written while no mirror was attached is never retained.
         let gapped = retained(&[&[1], &[3]]);
         assert!(gapped.since(&to(3), 1, &hash(1)).is_none());
-        assert_eq!(gapped.since(&to(3), 3, &hash(3)).unwrap().len(), 0);
+        assert!(gapped
+            .since(&to(3), 3, &hash(3))
+            .unwrap()
+            .fragments
+            .is_empty());
         let mut predecessor = retained(&[&[1], &[2]]);
         predecessor.batches.front_mut().unwrap().from_replica = true;
         assert!(predecessor.since(&to(2), 1, &hash(1)).is_none());
@@ -1261,9 +1359,11 @@ mod tests {
             min_ownership_epoch: 1,
         };
         let held = range_position_hash(&rows[0]);
-        // The owner is either two records ahead or exactly where the mirror is.
-        for target in [3, 1] {
-            let path = dir.path().join(format!("position-{target}.rdb"));
+        // The last case carries a fenced mirror through an adjacent failover.
+        for (target, term, epoch) in [(3, 1, 1), (1, 1, 1), (3, 2, 1), (3, 2, 2)] {
+            let path = dir
+                .path()
+                .join(format!("position-{target}-{term}-{epoch}.rdb"));
             let open =
                 || RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).unwrap();
             {
@@ -1281,25 +1381,45 @@ mod tests {
             peer.applied_cp_index.store(1, Ordering::Release);
             peer.attach_runtime(rt.clone(), tokio::runtime::Handle::current())
                 .unwrap();
-            peer.supervisor.persist_self_vote_and_term(1).unwrap();
-            let position = ClusterRangeWalRequest {
+            peer.supervisor.persist_self_vote_and_term(term).unwrap();
+            let mut position = ClusterRangeWalRequest {
                 by_position: true,
                 target_lsn: target,
+                term,
+                ownership_epoch: epoch,
                 ..probe()
             };
+            if epoch == 2 {
+                position.owner_id = "node-3".into();
+                assert_eq!(
+                    peer.handle_recover_range_wal(position.clone()).position_lsn,
+                    0
+                );
+                let promoted = lower.transfer_to(
+                    node_identity_for_id("node-3"),
+                    [peer.local_identity.clone()],
+                );
+                peer.apply_catalog_event(ClusterCatalogEvent::FailoverRanges {
+                    ranges: vec![WireRangeOwnership::from_range(&promoted)],
+                });
+            }
             let probed = peer.handle_recover_range_wal(position.clone());
             assert_eq!(probed.position_lsn, 1);
             assert_eq!(probed.position_hash, held);
             assert!(!probed.applied && probed.digest.is_empty());
 
-            let suffix = &rows[1..target as usize];
+            let suffix: Vec<_> = rows[1..target as usize]
+                .iter()
+                .cloned()
+                .map(|r| r.with_term(term).with_range_authority(0, epoch))
+                .collect();
             let resume = ClusterRangeWalRequest {
                 base_lsn: 1,
                 base_digest: held.to_vec(),
                 wal: if suffix.is_empty() {
                     Vec::new()
                 } else {
-                    encode_change_batch_binary(suffix)
+                    encode_change_batch_binary(&suffix)
                 },
                 ..position.clone()
             };
@@ -1329,15 +1449,63 @@ mod tests {
                 assert!(store.get("kv", EntityId::new(row.entity_id)).is_some());
             }
             let reached = store.range_cursor("kv", 0).unwrap().unwrap();
-            let tail = range_position_hash(&rows[target as usize - 1]);
+            let tail = range_position_hash(suffix.last().unwrap_or(&rows[0]));
             assert_eq!(
                 (reached.epoch, reached.term, reached.lsn, reached.tail),
-                (1, 1, target, Some(tail))
+                (epoch, term, target, Some(tail))
             );
             // A mirror that is live again answers no further position probe.
             let again = peer.handle_recover_range_wal(position);
             assert!(again.position_hash.is_empty());
         }
+    }
+
+    #[test]
+    fn elected_owner_rechecks_the_actual_suffix_before_reissuing_it() {
+        let runtime = RedDBRuntime::in_memory().unwrap();
+        runtime
+            .execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
+            .unwrap();
+        runtime
+            .execute_query(r#"INSERT INTO "kv" (id) VALUES (2),(3),(6),(12)"#)
+            .unwrap();
+        let (peer, lower, _) = two_mirrored_ranges(runtime.clone());
+        assert!(peer.runtime.set(runtime.clone()).is_ok());
+        let promoted = lower.transfer_to(
+            peer.local_identity.clone(),
+            [node_identity_for_id("node-3")],
+        );
+        let wire = WireRangeOwnership::from_range(&promoted);
+        peer.apply_catalog_event(ClusterCatalogEvent::FailoverRanges {
+            ranges: vec![wire.clone()],
+        });
+        let store = runtime.db().store();
+        let records = peer.snapshot_rows(&store, &wire, 1).unwrap();
+        assert_eq!(records.len(), 2);
+        let mut retained = records[1].clone();
+        retained.ownership_epoch = Some(1);
+        let mut req = ClusterRangeWalRequest {
+            base_lsn: 1,
+            term: 2,
+            ownership_epoch: 2,
+            owner_id: "node-1".into(),
+            wal: encode_change_batch_binary(&[retained]),
+            ..probe()
+        };
+        // No proof at a different cut, and no proof for a changed payload.
+        assert!(peer.prove_position_suffix(&promoted, &mut req, 2).is_none());
+        peer.record_local_range_watermark("kv", 0, 2, 2, 2);
+        let mut valid = req.clone();
+        peer.prove_position_suffix(&promoted, &mut valid, 2)
+            .unwrap();
+        let (issued, _) = decode_suffix(&valid).unwrap();
+        assert_eq!(issued[0].entity_bytes, records[1].entity_bytes);
+        let mut metadata = crate::storage::Metadata::new();
+        metadata.set("rank", crate::storage::MetadataValue::Int(4));
+        store
+            .set_metadata("kv", EntityId::new(records[1].entity_id), metadata)
+            .unwrap();
+        assert!(peer.prove_position_suffix(&promoted, &mut req, 2).is_none());
     }
 
     #[test]
