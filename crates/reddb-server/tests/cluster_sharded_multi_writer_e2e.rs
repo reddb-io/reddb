@@ -3189,6 +3189,15 @@ async fn spawn_node(
 /// still needs to redistribute the existing ranges after the outage.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn restored_rf3_rebalances_after_displaced_member_returns() {
+    check_return_balance(&["events"]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn restored_rf3_finishes_owner_moves_before_balancing_mirrors_across_collections() {
+    check_return_balance(&["events", "logs", "orders", "receipts"]).await;
+}
+
+async fn check_return_balance(tables: &'static [&'static str]) {
     let dir = tempfile::tempdir().unwrap();
     let listeners: Vec<_> = (0..4).map(|_| bind_free_tcp()).collect();
     let peers: Vec<_> = listeners
@@ -3220,11 +3229,12 @@ async fn restored_rf3_rebalances_after_displaced_member_returns() {
     }
     let rt = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
-        exec_sql(
-            &rt,
-            "CREATE TABLE events (id BIGINT PRIMARY KEY, body TEXT) PARTITION BY HASH (id)",
-        )
-        .unwrap();
+        for table in tables {
+            let ddl = format!(
+                "CREATE TABLE {table} (id BIGINT PRIMARY KEY, body TEXT) PARTITION BY HASH (id)"
+            );
+            exec_sql(&rt, &ddl).unwrap();
+        }
         for id in 1..=60 {
             exec_sql(
                 &rt,
@@ -3247,8 +3257,8 @@ async fn restored_rf3_rebalances_after_displaced_member_returns() {
     old.shutdown().await;
     deadline = Instant::now() + Duration::from_secs(15);
     loop {
-        let placement = nodes[0].coordinator.build_topology_reply("events");
-        if placement.ranges.len() == 6
+        let placement = nodes[0].coordinator.build_topology_reply("");
+        if placement.ranges.len() == 6 * tables.len()
             && placement.ranges.iter().all(|r| {
                 r.owner_id != "node-4"
                     && r.hot_mirror_replicas.len() == 2
@@ -3275,22 +3285,28 @@ async fn restored_rf3_rebalances_after_displaced_member_returns() {
     deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let balanced = nodes.iter().all(|n| {
-            let placement = n.coordinator.build_topology_reply("events");
-            let mut owners = [0usize; 4];
             let mut copies = [0usize; 4];
-            for r in &placement.ranges {
-                if r.hot_mirror_replicas.len() != 2 {
+            for table in tables {
+                let placement = n.coordinator.build_topology_reply(table);
+                let mut owners = [0usize; 4];
+                for r in &placement.ranges {
+                    if r.hot_mirror_replicas.len() != 2 {
+                        return false;
+                    }
+                    for (i, peer) in n.coordinator.config().peers.iter().enumerate() {
+                        let owns = r.owner_id == peer.node_id;
+                        owners[i] += usize::from(owns);
+                        copies[i] +=
+                            usize::from(owns || r.hot_mirror_replicas.contains(&peer.node_id));
+                    }
+                }
+                owners.sort_unstable();
+                if owners != [1, 1, 2, 2] {
                     return false;
                 }
-                for (i, peer) in n.coordinator.config().peers.iter().enumerate() {
-                    let owns = r.owner_id == peer.node_id;
-                    owners[i] += usize::from(owns);
-                    copies[i] += usize::from(owns || r.hot_mirror_replicas.contains(&peer.node_id));
-                }
             }
-            owners.sort_unstable();
             copies.sort_unstable();
-            owners == [1, 1, 2, 2] && copies == [4, 4, 5, 5]
+            copies[3] - copies[0] <= 1
         });
         if balanced {
             break;

@@ -279,11 +279,14 @@ impl LiveClusterCoordinator {
                 }
             }
         } else {
+            // A later owner handoff can change the copy counts for a peer
+            // whose earlier collections already looked balanced. Finish all
+            // owner plans first, then use the whole catalog for mirror moves.
+            if !state.displaced.lock().is_empty() {
+                return;
+            }
             let mut moved = Vec::new();
-            if self
-                .rebalance_hot_mirrors(Some(&name), peers, &mut moved, 1)
-                .await
-            {
+            if self.rebalance_hot_mirrors(None, peers, &mut moved, 1).await {
                 return;
             }
             !moved.is_empty()
