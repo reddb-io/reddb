@@ -3057,6 +3057,7 @@ async fn auto_rebalance_on_join_eviction_and_four_node_rf3_self_healing() {
 }
 
 struct GrpcOnlyNode {
+    stop: tokio::sync::oneshot::Sender<()>,
     grpc_port: u16,
     db_path: std::path::PathBuf,
     runtime: RedDBRuntime,
@@ -3068,8 +3069,8 @@ struct GrpcOnlyNode {
 impl GrpcOnlyNode {
     async fn shutdown(self) {
         self.supervisor.stop();
-        self.grpc_task.abort();
-        let _ = self.grpc_task.await;
+        let _ = self.stop.send(());
+        self.grpc_task.await.unwrap();
         drop(self.coordinator);
         drop(self.supervisor);
         drop(self.runtime);
@@ -3089,19 +3090,7 @@ async fn spawn_node(
     std::fs::create_dir_all(db_path.parent().unwrap()).expect("mkdir node");
     let db_open = db_path.clone();
     let runtime = tokio::task::spawn_blocking(move || {
-        // The stopped node's last background job can still hold the file lock.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            match RedDBRuntime::with_options(RedDBOptions::persistent(&db_open)) {
-                Err(e)
-                    if e.to_string().contains("Database is locked")
-                        && Instant::now() < deadline =>
-                {
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-                result => break result,
-            }
-        }
+        RedDBRuntime::with_options(RedDBOptions::persistent(&db_open))
     })
     .await
     .expect("join open")
@@ -3150,11 +3139,25 @@ async fn spawn_node(
         auth_store,
     )
     .with_supervisor(Arc::clone(&supervisor));
-    let grpc_task = tokio::spawn(async move {
-        let _ = grpc_server.serve_on(grpc_listener).await;
+    // Tonic spawns each accepted connection separately. Stopping just the
+    // listener leaves live channels holding the old runtime and database lock.
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let grpc_task = tokio::task::spawn_blocking(move || {
+        let server = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        server.block_on(async move {
+            tokio::select! {
+                result = grpc_server.serve_on(grpc_listener) => result.unwrap(),
+                _ = stopped => {}
+            }
+        });
     });
 
     GrpcOnlyNode {
+        stop,
         grpc_port,
         db_path,
         runtime,

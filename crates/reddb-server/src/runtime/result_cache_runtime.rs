@@ -1286,9 +1286,13 @@ mod crash_tests {
     #[test]
     fn large_result_needs_reuse_before_a_cache_wal_append() {
         let directory = tempfile::tempdir().expect("temporary directory");
+        // checkpoint_delta_progress counts the external commit WAL. The
+        // default embedded, single-file profile stores its WAL elsewhere.
         let mut runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(directory.path().join("attachments.rdb"))
-                .with_bounded_disk_residency(false),
+                .with_storage_profile(crate::StorageDeployPreset::Cluster.selection())
+                .expect("cluster storage")
+                .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped),
         )
         .expect("runtime");
         runtime.stop_background_tasks_for_test();
@@ -1303,6 +1307,7 @@ mod crash_tests {
             .expect("insert attachment");
         let sql = "SELECT payload FROM attachments ORDER BY id";
         let store = runtime.db().store();
+        let l2_bytes = || runtime.result_blob_cache().stats().l2_bytes_in_use();
         let wal_bytes = || {
             store
                 .checkpoint_delta_progress(0, None)
@@ -1318,8 +1323,14 @@ mod crash_tests {
         assert_eq!(first.result.records.len(), 1);
         assert!(first.result.retained_memory_bytes() >= payload.len());
         let before = wal_bytes();
+        assert!(before > 0, "fixture needs the external cluster WAL");
+        assert_eq!(l2_bytes(), 0);
         sweep();
-        assert_eq!(wal_bytes(), before, "one-off read wrote a cache WAL record");
+        assert_eq!(
+            (l2_bytes(), wal_bytes()),
+            (0, before),
+            "one-off read reached L2 or appended to the cluster WAL"
+        );
 
         let hits = runtime.result_cache_metrics().0;
         let second = runtime.execute_query(sql).expect("memory hit");
@@ -1328,14 +1339,11 @@ mod crash_tests {
             second.result.records[0].get("payload"),
             Some(&reddb_types::Value::Text(payload.into()))
         );
-        assert_eq!(
-            wal_bytes(),
-            before,
-            "read synchronously promoted the result"
-        );
+        assert_eq!(l2_bytes(), 0, "read synchronously promoted the result");
+        assert_eq!(wal_bytes(), before);
         sweep();
-        assert!(wal_bytes() > before, "sweeper skipped a reused result");
-        assert!(runtime.result_blob_cache().stats().l2_bytes_in_use() > 0);
+        assert!(l2_bytes() > 0, "sweeper skipped a reused result");
+        assert!(wal_bytes() > before, "no WAL append on L2 publication");
 
         runtime
             .execute_query("DELETE FROM attachments WHERE id = 1")
