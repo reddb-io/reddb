@@ -861,7 +861,7 @@ where
                     &runtime,
                     auth_context.as_ref(),
                     &prepared_registry,
-                    &prepared,
+                    &mut prepared,
                     &mut portals,
                     msg,
                 )
@@ -1213,7 +1213,7 @@ async fn handle_describe<S>(
     runtime: &RedDBRuntime,
     auth_context: Option<&PgAuthContext>,
     prepared_registry: &PreparedRegistry,
-    prepared: &HashMap<String, PgPreparedStatement>,
+    prepared: &mut HashMap<String, PgPreparedStatement>,
     portals: &mut HashMap<String, PgPortal>,
     msg: super::protocol::DescribeMessage,
 ) -> Result<bool, PgWireError>
@@ -1222,10 +1222,23 @@ where
 {
     match msg.target {
         DescribeTarget::Statement => {
-            let Some(stmt) = prepared.get(&msg.name) else {
+            let Some(stmt) = prepared.get_mut(&msg.name) else {
                 send_error(stream, "26000", &missing_prepared_statement(&msg.name)).await?;
                 return Ok(false);
             };
+            // lib/pq describes the statement before binding. Supply declared
+            // fields now, even for empty results, so Execute won't send a
+            // second, unexpected RowDescription after BindComplete.
+            if stmt.result_columns.is_none() {
+                if let Some(id) = stmt.prepared_id {
+                    execute_with_pg_auth_context(auth_context, || {
+                        prepared_registry.with_shape(id, |shape| {
+                            stmt.result_columns =
+                                super::returning::describe_table_fields(runtime, shape);
+                        })
+                    });
+                }
+            }
             write_frame(
                 stream,
                 &BackendMessage::ParameterDescription(stmt.param_type_oids.clone()),
@@ -3729,6 +3742,54 @@ pub(super) fn classify_sqlstate(msg: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     mod redwire_parity;
+
+    #[tokio::test]
+    async fn dex_statement_description_precedes_empty_execute() {
+        let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
+        runtime
+            .execute_query("CREATE TABLE connector (id TEXT PRIMARY KEY, config BYTEA)")
+            .unwrap();
+        let (server, mut pg) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(handle_connection(
+            server,
+            runtime,
+            Default::default(),
+            None,
+            Default::default(),
+        ));
+        write_startup(&mut pg).await;
+        read_until_ready(&mut pg).await;
+        write_frontend_frame(
+            &mut pg,
+            b'P',
+            parse_body("", "SELECT id, config FROM connector WHERE id = $1;", &[]),
+        )
+        .await;
+        write_frontend_frame(&mut pg, b'D', describe_body(b'S', "")).await;
+        write_frontend_frame(&mut pg, b'S', Vec::new()).await;
+        let description = read_until_ready(&mut pg).await;
+        assert_eq!(
+            description.iter().map(|f| f.0).collect::<Vec<_>>(),
+            b"1tTZ",
+            "{description:?}"
+        );
+        write_frontend_frame(
+            &mut pg,
+            b'B',
+            bind_body("", "", &[], &[Some(b"local")], &[]),
+        )
+        .await;
+        write_frontend_frame(&mut pg, b'E', execute_body("", 0)).await;
+        write_frontend_frame(&mut pg, b'S', Vec::new()).await;
+        let execution = read_until_ready(&mut pg).await;
+        assert_eq!(
+            execution.iter().map(|f| f.0).collect::<Vec<_>>(),
+            b"2CZ",
+            "{execution:?}"
+        );
+        write_frontend_frame(&mut pg, b'X', vec![]).await;
+        task.await.unwrap().unwrap();
+    }
 
     #[test]
     fn prepared_body_preserves_literals_and_rejects_multiple_commands() {
