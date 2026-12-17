@@ -130,6 +130,7 @@ impl LiveClusterCoordinator {
             slots.get(&id).copied()
         };
         let bounds = wire.slot_start..wire.slot_end;
+        let mut resident = Vec::new();
         let mut bytes = Vec::new();
         let mut sorted = BTreeMap::new();
         let mut valid = true;
@@ -152,18 +153,18 @@ impl LiveClusterCoordinator {
                         && plain_entity(&entity, &wire.collection)
                         && matches!(&entity.data, crate::storage::EntityData::Row(_))
                     {
-                        // Borrowed overlay entries are read under the segment's
-                        // recursive read guard. Base metadata came with the row.
-                        let metadata = match &entity {
-                            std::borrow::Cow::Borrowed(_) => coll.get_metadata(id),
-                            std::borrow::Cow::Owned(_) => metadata,
-                        }
-                        .map(|m| {
+                        // Never re-enter the manager from a borrowed row.
+                        // A seal holds growing before requesting sealed.
+                        let std::borrow::Cow::Owned(entity) = entity else {
+                            resident.push((id, slot));
+                            return true;
+                        };
+                        let metadata = metadata.map(|m| {
                             crate::replication::cdc::server_json_to_wire_json(
                                 crate::application::entity::metadata_to_json(&m),
                             )
                         });
-                        row_hash(runtime, entity.into_owned(), &metadata, &mut bytes)
+                        row_hash(runtime, entity, &metadata, &mut bytes)
                     } else {
                         None
                     };
@@ -188,6 +189,28 @@ impl LiveClusterCoordinator {
         .ok()?;
         if !valid {
             return None;
+        }
+        // Resolve one resident record at a time after dropping the scan guards.
+        // A move into the paged base or a concurrent mutation invalidates the cut.
+        for (id, slot) in resident {
+            let entity = coll.get_with(id, Clone::clone)?;
+            if entity.id != id
+                || !plain_entity(&entity, &wire.collection)
+                || !matches!(&entity.data, crate::storage::EntityData::Row(_))
+            {
+                return None;
+            }
+            let metadata = Self::snapshot_metadata(coll, id).ok()?;
+            let hash = row_hash(runtime, entity, &metadata, &mut bytes)?;
+            if bounds.contains(&slot) && sorted.insert(id.raw(), hash).is_some() {
+                return None;
+            }
+            if cache
+                && (next.slots.len() >= MAX_PAGED_SLOTS
+                    || next.slots.insert(id, (slot, Some(hash))).is_some())
+            {
+                return None;
+            }
         }
         if next.backing != coll.backing_revision()
             || next.revisions != coll.checkpoint_revisions()
@@ -587,6 +610,52 @@ mod tests {
         peer.publish_mirror_base(newer, None);
         assert_eq!(count(), 2);
         assert_ne!(scan(&lower), lower_hashes);
+    }
+
+    #[test]
+    fn paged_proof_combines_base_sealed_and_growing_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mixed.rdb");
+        let open = || {
+            RedDBRuntime::with_options(
+                crate::RedDBOptions::persistent(&path).with_bounded_disk_residency(true),
+            )
+            .unwrap()
+        };
+        {
+            let rt = open();
+            rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
+                .unwrap();
+            rt.execute_query(r#"INSERT INTO "kv" (id) VALUES (2),(3)"#)
+                .unwrap();
+            rt.checkpoint().unwrap();
+        }
+        let rt = open();
+        let (peer, lower, upper) = two_mirrored_ranges(rt.clone());
+        let store = rt.db().store();
+        let coll = store.get_collection("kv").unwrap();
+        assert!(coll.has_backing());
+        rt.execute_query(r#"INSERT INTO "kv" (id) VALUES (6)"#)
+            .unwrap();
+        let mut resident = Vec::new();
+        coll.for_each_entity(|row| {
+            resident.push(row.id);
+            true
+        });
+        assert_eq!(resident.len(), 1);
+        let mut metadata = Metadata::new();
+        metadata.set("revision", MetadataValue::Int(7));
+        store.set_metadata("kv", resident[0], metadata).unwrap();
+        coll.force_seal().unwrap().unwrap();
+        rt.execute_query(r#"INSERT INTO "kv" (id) VALUES (12)"#)
+            .unwrap();
+        for range in [lower, upper] {
+            let wire = WireRangeOwnership::from_range(&range);
+            let rows = peer.snapshot_rows(&store, &wire, 1).unwrap();
+            assert_eq!(rows.len(), 2);
+            let expected = digests(&rt, &rows, &BTreeSet::new()).unwrap().0;
+            assert_eq!(peer.indexed_digest(&rt, &coll, &wire), Some((2, expected)));
+        }
     }
 
     #[test]
