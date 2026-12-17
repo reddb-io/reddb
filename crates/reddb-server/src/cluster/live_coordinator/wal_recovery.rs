@@ -1160,7 +1160,19 @@ mod tests {
             ..Default::default()
         };
         assert!(peer.handle_replicate_range_batch(base).accepted);
-        let hashes = digests(&rt, &rows, &BTreeSet::from([rows[1].entity_id])).unwrap();
+        // The sender hashes the stored image, including materialized row
+        // metadata, rather than the original insert envelopes.
+        let owner = RedDBRuntime::with_options(crate::RedDBOptions::persistent(
+            dir.path().join("owner.rdb"),
+        ))
+        .unwrap();
+        owner.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#).unwrap();
+        LogicalChangeApplier::new(0)
+            .apply_fenced_batch(&owner.db(), &rows, ApplyMode::Replica, None)
+            .unwrap();
+        let wire = WireRangeOwnership::from_range(&vacant);
+        let image = peer.snapshot_rows(&owner.db().store(), &wire, 1).unwrap();
+        let hashes = digests(&owner, &image, &BTreeSet::from([rows[1].entity_id])).unwrap();
         let proof = peer.handle_recover_range_wal(probe());
         assert_eq!(proof.digest, hashes.0);
         let mut req = ClusterRangeWalRequest {
