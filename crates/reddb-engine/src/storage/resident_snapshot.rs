@@ -170,7 +170,7 @@ impl ResidentStore {
             }
 
             fn auxiliary(&mut self, bytes: &[u8]) -> Result<(), String> {
-                let bytes = crate::catalog::codec::canonicalize_collection_contract_blob(bytes)
+                let bytes = crate::catalog::codec::canonicalize_snapshot_contracts(bytes)
                     .map_err(|err| err.to_string())?;
                 self.store.set_aux_metadata(bytes);
                 Ok(())
@@ -280,6 +280,25 @@ impl ResidentStore {
         pending_versions: &HashSet<EntityId>,
         excluded_xids: &HashSet<u64>,
         select: impl Fn(&str) -> Option<super::metadata_codec::DenseCheckpointRows>,
+        before_footer: impl FnOnce(),
+    ) -> Result<Vec<u8>, StoreError> {
+        self.try_snapshot_bytes_with_aux(
+            pending_versions,
+            excluded_xids,
+            select,
+            None,
+            before_footer,
+        )
+    }
+
+    /// Include optional snapshot-only metadata without mutating the live WAL catalog.
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn try_snapshot_bytes_with_aux(
+        &self,
+        pending_versions: &HashSet<EntityId>,
+        excluded_xids: &HashSet<u64>,
+        select: impl Fn(&str) -> Option<super::metadata_codec::DenseCheckpointRows>,
+        auxiliary: Option<&[u8]>,
         before_footer: impl FnOnce(),
     ) -> Result<Vec<u8>, StoreError> {
         let mut buf = Vec::new();
@@ -407,7 +426,7 @@ impl ResidentStore {
         // so the read side can unconditionally expect it for V10 dumps.
         {
             let aux = self.aux_metadata.read();
-            reddb_file::encode_native_dump_entity_record(&mut buf, &aux);
+            reddb_file::encode_native_dump_entity_record(&mut buf, auxiliary.unwrap_or(&aux));
         }
 
         reddb_file::native_resume::encode_verified_uuid_tables(&mut buf, &verified);

@@ -358,14 +358,14 @@ pub(super) fn hypertable_chunk_from_json(value: &JsonValue) -> io::Result<Physic
     Ok(hypertable_chunk_from_persisted(persisted))
 }
 
-pub(super) fn hypertable_to_json(hypertable: &PhysicalHypertable) -> JsonValue {
+pub(crate) fn hypertable_to_json(hypertable: &PhysicalHypertable) -> JsonValue {
     file_json_to_server_json(
         reddb_file::encode_persisted_physical_hypertable_json(&hypertable_to_persisted(hypertable))
             .expect("reddb-file must encode physical hypertable JSON"),
     )
 }
 
-pub(super) fn hypertable_from_json(value: &JsonValue) -> io::Result<PhysicalHypertable> {
+pub(crate) fn hypertable_from_json(value: &JsonValue) -> io::Result<PhysicalHypertable> {
     let persisted =
         reddb_file::decode_persisted_physical_hypertable_json(&value.to_string_compact())
             .map_err(|err| invalid_data(format!("decode physical hypertable: {err}")))?;
@@ -380,6 +380,7 @@ fn hypertable_to_persisted(
         time_column: hypertable.time_column.clone(),
         chunk_interval_ns: hypertable.chunk_interval_ns,
         default_ttl_ns: hypertable.default_ttl_ns,
+        projection_seal: hypertable.projection_seal,
         chunks: hypertable
             .chunks
             .iter()
@@ -396,6 +397,7 @@ fn hypertable_from_persisted(
         time_column: hypertable.time_column,
         chunk_interval_ns: hypertable.chunk_interval_ns,
         default_ttl_ns: hypertable.default_ttl_ns,
+        projection_seal: hypertable.projection_seal,
         chunks: hypertable
             .chunks
             .into_iter()

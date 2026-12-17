@@ -4,13 +4,44 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::*;
+use crate::storage::timeseries::hypertable::SqlProjection;
 use crate::storage::timeseries::DEFAULT_TIMESERIES_CHUNK_INTERVAL_NS;
+use reddb_file::physical_metadata::ProjectionSeal;
 
 const TIMESERIES_META_COLLECTION: &str = "red.timeseries.meta";
 const TIMESERIES_SERIES_COLLECTION: &str = "red.timeseries.series";
 const TIMESERIES_TAG_INDEX_COLLECTION: &str = "red.timeseries.tag_index";
 const TIMESERIES_MAX_SERIES_GLOBAL_CONFIG: &str = "storage.time_series.max_series_per_collection";
 const DEFAULT_TIMESERIES_MAX_SERIES_PER_COLLECTION: usize = 1_000_000;
+
+/// Sorting a block can reorder additions. Prove that every subset sum is
+/// exact by bounding the absolute sum in common power-of-two units.
+struct ExactSumBound {
+    scale: f64,
+    units: f64,
+}
+
+impl ExactSumBound {
+    fn include(&mut self, value: f64) -> bool {
+        if !value.is_finite() {
+            return false;
+        }
+        let mut scaled = value.abs() * self.scale;
+        while scaled.fract() != 0.0 {
+            if self.scale >= (1u64 << 53) as f64 {
+                return false;
+            }
+            self.scale *= 2.0;
+            scaled *= 2.0;
+            self.units *= 2.0;
+        }
+        if scaled > (1u64 << 53) as f64 - self.units {
+            return false;
+        }
+        self.units += scaled;
+        true
+    }
+}
 
 #[derive(Default)]
 struct SealHypertableChunksOutcome {
@@ -298,6 +329,33 @@ impl RedDBRuntime {
             chunks.iter().map(|meta| meta.id.start_ns).max()
         };
 
+        // A projection can replace a SQL scan only if the entire resident
+        // collection is sealed in one stable pass over disjoint windows.
+        let mut proof = (analytical.as_ref().is_some_and(|cfg| cfg.columnar)
+            && !manager.has_backing()
+            && chunks.len() <= max_chunks
+            && chunks.iter().all(|meta| {
+                !meta.sealed
+                    && meta.ttl_override_ns.is_none()
+                    && Some(meta.id.start_ns) != tail_chunk_start
+            })
+            && chunks
+                .windows(2)
+                .all(|pair| pair[0].end_ns_exclusive <= pair[1].id.start_ns))
+        .then(|| SqlProjection {
+            source: Arc::downgrade(&manager),
+            revisions: manager.checkpoint_revisions(),
+            backing_revision: None,
+            writer_range: None,
+            time_column: time_col.clone(),
+            rows: 0,
+            sum_exact: true,
+            blocks: Vec::with_capacity(chunks.len()),
+        });
+        let mut sum = ExactSumBound {
+            scale: 1.0,
+            units: 0.0,
+        };
         let mut outcome = SealHypertableChunksOutcome::default();
         let mut changed = false;
         for meta in chunks {
@@ -316,9 +374,22 @@ impl RedDBRuntime {
             // Materialise (ts, value) for rows whose time-column value
             // lands in this chunk's `[start, end)` window — the same
             // entity/row reader the read-bridge serves row chunks from.
-            let points = materialize_row_points(&manager, &time_col, start, end);
+            let points = materialize_row_points(&manager, &time_col, start, end, |row, value| {
+                if !matches!(
+                    row.get_field(&time_col),
+                    Some(Value::Integer(_) | Value::BigInt(_))
+                ) || matches!(row.get_field("body"), Some(Value::Json(_)))
+                {
+                    proof = None;
+                }
+                if let Some(proof) = &mut proof {
+                    proof.rows += 1;
+                    proof.sum_exact = proof.sum_exact && value.is_some_and(|v| sum.include(v));
+                }
+            })?;
             let columnar_enabled = analytical.as_ref().is_some_and(|cfg| cfg.columnar);
             if columnar_enabled && points.len() < self.inner.columnar_projection_size_floor_rows {
+                proof = None;
                 continue;
             }
 
@@ -348,7 +419,11 @@ impl RedDBRuntime {
                         .map_err(|err| {
                             RedDBError::Internal(format!("columnar page write failed: {err}"))
                         })?;
-                    registry.seal_chunk_columnar(&meta.id, page, bytes);
+                    let bytes = Arc::new(bytes);
+                    if let Some(proof) = &mut proof {
+                        proof.blocks.push(Arc::downgrade(&bytes));
+                    }
+                    registry.seal_shared_block(&meta.id, page, bytes);
                     outcome.columnar_chunks_sealed += 1;
                     outcome.chunks_sealed += 1;
                     changed = true;
@@ -360,6 +435,14 @@ impl RedDBRuntime {
                 }
             }
         }
+        if let Some(proof) = proof {
+            if proof.rows > 0
+                && proof.rows == manager.count() as u64
+                && proof.revisions == manager.checkpoint_revisions()
+            {
+                registry.publish_sql_projection(collection, proof);
+            }
+        }
         if changed {
             self.inner
                 .db.snapshot()
@@ -367,6 +450,60 @@ impl RedDBRuntime {
                 .map_err(|e| RedDBError::Internal(e.to_string()))?;
         }
         Ok(outcome)
+    }
+
+    /// A checkpoint can replace the resident segments with an immutable
+    /// backing. At boot the WAL can have changed rows since the block was
+    /// written. Neither page locations nor row counts alone prove equivalence.
+    pub(super) fn revalidate_sealed_projections(&self) -> bool {
+        let mut changed = false;
+        let db = self.db();
+        let registry = db.hypertables();
+        for spec in registry.list() {
+            let name = &spec.name;
+            let Some(contract) = db.collection_contract_arc(name) else {
+                continue;
+            };
+            if spec.default_ttl_ns.is_some()
+                || !contract.append_only
+                || !contract
+                    .analytical_storage
+                    .as_ref()
+                    .is_some_and(|cfg| cfg.columnar)
+            {
+                continue;
+            }
+            let Some(manager) = db.store().get_collection(name) else {
+                continue;
+            };
+            let backing = manager.has_backing().then(|| manager.backing_revision());
+            if registry.sql_projection(name).is_some_and(|p| {
+                p.source.ptr_eq(&Arc::downgrade(&manager))
+                    && p.backing_revision == backing
+                    && p.revisions == manager.checkpoint_revisions()
+            }) {
+                continue;
+            }
+            let chunks = registry.show_chunks(name);
+            if chunks.is_empty()
+                || chunks
+                    .iter()
+                    .any(|c| !c.sealed || c.columnar_page.is_none() || c.ttl_override_ns.is_some())
+                || self.vcs_is_versioned(name).unwrap_or(true)
+            {
+                continue;
+            }
+            if let Some((proof, seal)) =
+                verified_projection(self, &registry, &spec, &chunks, &manager, &contract)
+            {
+                if let Some(seal) = seal {
+                    registry.remember_projection_seal(name, seal);
+                    changed = true;
+                }
+                registry.publish_sql_projection(name, proof);
+            }
+        }
+        changed
     }
 
     /// Count this hypertable's chunks that were sealed columnar — i.e.
@@ -558,9 +695,15 @@ impl RedDBRuntime {
                     let chunk_start = meta.id.start_ns;
                     let chunk_end = meta.end_ns_exclusive;
                     out.extend(
-                        materialize_row_points(&manager, &time_col, chunk_start, chunk_end)
-                            .into_iter()
-                            .filter(|(ts, _)| *ts >= start_ns && *ts <= end_ns),
+                        materialize_row_points(
+                            &manager,
+                            &time_col,
+                            chunk_start,
+                            chunk_end,
+                            |_, _| {},
+                        )?
+                        .into_iter()
+                        .filter(|(ts, _)| *ts >= start_ns && *ts <= end_ns),
                     );
                 }
             }
@@ -1093,29 +1236,200 @@ fn materialize_row_points(
     time_col: &str,
     start: u64,
     end: u64,
-) -> Vec<(u64, f64)> {
-    let mut points: Vec<(u64, f64)> = manager
-        .query_all(|entity| {
-            let ts = match &entity.data {
-                EntityData::Row(row) => row.get_field(time_col).and_then(field_as_u64),
-                EntityData::TimeSeries(point) => Some(point.timestamp_ns),
-                _ => None,
-            };
-            ts.is_some_and(|ts| ts >= start && ts < end)
-        })
-        .iter()
-        .filter_map(|entity| match &entity.data {
+    mut observe: impl FnMut(&crate::storage::RowData, Option<f64>),
+) -> RedDBResult<Vec<(u64, f64)>> {
+    let mut points = Vec::new();
+    // The same reconciled base + overlay stream as a SQL scan. query_all
+    // only visits resident segments after a paged checkpoint.
+    manager.try_for_each_entity(usize::MAX, |entity| {
+        match &entity.data {
             EntityData::Row(row) => {
-                let ts = row.get_field(time_col).and_then(field_as_u64)?;
-                let value = row.get_field("value").and_then(field_as_f64).unwrap_or(0.0);
-                Some((ts, value))
+                if let Some(ts) = row.get_field(time_col).and_then(field_as_u64) {
+                    if ts >= start && ts < end {
+                        let value = row.get_field("value").and_then(field_as_f64);
+                        observe(row, value);
+                        points.push((ts, value.unwrap_or(0.0)));
+                    }
+                }
             }
-            EntityData::TimeSeries(point) => Some((point.timestamp_ns, point.value)),
-            _ => None,
-        })
-        .collect();
+            EntityData::TimeSeries(point) if (start..end).contains(&point.timestamp_ns) => {
+                points.push((point.timestamp_ns, point.value));
+            }
+            _ => {}
+        }
+        true
+    })?;
     points.sort_by_key(|(ts, _)| *ts);
-    points
+    Ok(points)
+}
+
+// A seal is valid only for the exact verified primary image, row layout,
+// query semantics and ordered blocks (including their pruning marks).
+fn projection_seal(
+    image: (u32, [u8; 32]),
+    spec: &crate::storage::timeseries::HypertableSpec,
+    chunks: &[crate::storage::timeseries::ChunkMeta],
+    contract: &crate::physical::CollectionContract,
+    proof: &SqlProjection,
+) -> Option<ProjectionSeal> {
+    let mut hash = blake3::Hasher::new_derive_key("RedDB paged SQL projection v1");
+    hash.update(&image.0.to_le_bytes());
+    hash.update(&image.1);
+    // Paged records carry their own names. The manager's inferred column
+    // cache is populated by writes and can be empty on a clean reopen.
+    hash.update(&contract.version.to_le_bytes());
+    hash.update(&(contract.declared_columns.len() as u64).to_le_bytes());
+    let fields = contract
+        .declared_columns
+        .iter()
+        .flat_map(|col| [&col.name, &col.data_type]);
+    for name in [&spec.name, &spec.time_column].into_iter().chain(fields) {
+        hash.update(&(name.len() as u64).to_le_bytes());
+        hash.update(name.as_bytes());
+    }
+    hash.update(&spec.chunk_interval_ns.to_le_bytes());
+    hash.update(&proof.rows.to_le_bytes());
+    hash.update(&[
+        u8::from(proof.sum_exact),
+        u8::from(proof.writer_range.is_some()),
+    ]);
+    if let Some((lo, hi)) = proof.writer_range {
+        hash.update(&lo.to_le_bytes());
+        hash.update(&hi.to_le_bytes());
+    }
+    for (chunk, handle) in chunks.iter().zip(&proof.blocks) {
+        let block = handle.upgrade()?;
+        hash.update(&chunk.id.start_ns.to_le_bytes());
+        hash.update(&chunk.end_ns_exclusive.to_le_bytes());
+        hash.update(&(block.len() as u64).to_le_bytes());
+        hash.update(&block);
+    }
+    Some(ProjectionSeal {
+        digest: *hash.finalize().as_bytes(),
+        writer_range: proof.writer_range,
+        sum_exact: proof.sum_exact,
+    })
+}
+
+/// Pin the same source throughout validation. Only a full comparison can
+/// issue a new seal. Old databases and unverified trees take that path too.
+fn verified_projection(
+    runtime: &RedDBRuntime,
+    registry: &crate::storage::timeseries::HypertableRegistry,
+    spec: &crate::storage::timeseries::HypertableSpec,
+    chunks: &[crate::storage::timeseries::ChunkMeta],
+    manager: &Arc<crate::storage::unified::SegmentManager>,
+    contract: &crate::physical::CollectionContract,
+) -> Option<(SqlProjection, Option<ProjectionSeal>)> {
+    let backing_revision = manager.has_backing().then(|| manager.backing_revision());
+    let pin = if backing_revision.is_some() {
+        Some(manager.clean_backing_cut()?)
+    } else {
+        None
+    };
+    let mut proof = SqlProjection {
+        source: Arc::downgrade(manager),
+        revisions: manager.checkpoint_revisions(),
+        backing_revision,
+        writer_range: None,
+        time_column: spec.time_column.clone(),
+        rows: manager.count() as u64,
+        sum_exact: true,
+        blocks: Vec::with_capacity(chunks.len()),
+    };
+    let mut covered = 0u64;
+    for chunk in chunks {
+        let block = registry.shared_block(&chunk.id)?;
+        let frame = reddb_file::decode_column_block_frame(&block).ok()?;
+        covered = covered.checked_add(frame.row_count)?;
+        proof.blocks.push(Arc::downgrade(&block));
+    }
+    if covered == 0 || covered != proof.rows {
+        return None;
+    }
+    let image = pin.as_ref().and_then(|cut| cut.sealed_primary_image());
+    let current = |p: &SqlProjection| {
+        manager.checkpoint_revisions() == p.revisions
+            && manager.has_backing().then(|| manager.backing_revision()) == backing_revision
+    };
+    if let (Some(image), Some(saved)) = (image, registry.projection_seal(&spec.name)) {
+        proof.writer_range = saved.writer_range;
+        proof.sum_exact = saved.sum_exact;
+        if projection_seal(image, spec, chunks, contract, &proof)? == saved {
+            return current(&proof).then_some((proof, None));
+        }
+        proof.writer_range = None;
+        proof.sum_exact = true;
+    }
+    // Only a miss needs scratch for the source pairs, chunk and codec buffers.
+    let _scratch = runtime.try_reserve_query_buffer(manager.count().saturating_mul(128))?;
+    let mut sum = ExactSumBound {
+        scale: 1.0,
+        units: 0.0,
+    };
+    let mut points = Vec::with_capacity(manager.count());
+    manager
+        .try_for_each_entity(usize::MAX, |entity| {
+            let EntityData::Row(row) = &entity.data else {
+                return false;
+            };
+            let Some(time @ (Value::Integer(_) | Value::BigInt(_))) =
+                row.get_field(&spec.time_column)
+            else {
+                return false;
+            };
+            let Some(ts) = field_as_u64(time) else {
+                return false;
+            };
+            if points.len() as u64 >= proof.rows
+                || !matches!(entity.kind, EntityKind::TableRow { .. })
+                || entity.branch_version().is_some()
+                || !crate::storage::unified::SegmentManager::scan_entity_visible(None, entity)
+                || matches!(row.get_field("body"), Some(Value::Json(_)))
+            {
+                return false;
+            }
+            if entity.xmin != 0 {
+                let (min, max) = proof.writer_range.get_or_insert((entity.xmin, entity.xmin));
+                *min = (*min).min(entity.xmin);
+                *max = (*max).max(entity.xmin);
+            }
+            let value = row.get_field("value").and_then(field_as_f64);
+            proof.sum_exact = proof.sum_exact && value.is_some_and(|v| sum.include(v));
+            points.push((ts, value.unwrap_or_default()));
+            true
+        })
+        .ok()?;
+    reddb_engine::storage::scan_metrics::record_projection_rows(points.len() as u64);
+    if points.is_empty() || points.len() as u64 != proof.rows {
+        return None;
+    }
+    points.sort_by_key(|p| p.0);
+    let mut remaining = points.as_slice();
+    for (meta, handle) in chunks.iter().zip(&proof.blocks) {
+        let block = handle.upgrade()?;
+        let n = remaining.partition_point(|p| p.0 < meta.end_ns_exclusive);
+        if n == 0 || remaining[0].0 < meta.id.start_ns {
+            return None;
+        }
+        let mut expected = crate::storage::timeseries::TimeSeriesChunk::with_max_points(
+            spec.name.clone(),
+            HashMap::new(),
+            n,
+        );
+        for &(ts, value) in &remaining[..n] {
+            expected.append(ts, value);
+        }
+        if expected.seal_columnar(meta.id.start_ns, 0).ok()? != *block {
+            return None;
+        }
+        remaining = &remaining[n..];
+    }
+    if !remaining.is_empty() || !current(&proof) {
+        return None;
+    }
+    let seal = image.and_then(|id| projection_seal(id, spec, chunks, contract, &proof));
+    Some((proof, seal))
 }
 
 /// Read a row field as a non-negative `u64` timestamp, accepting the

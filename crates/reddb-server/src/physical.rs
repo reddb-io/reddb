@@ -257,6 +257,7 @@ pub struct PhysicalHypertable {
     pub chunk_interval_ns: u64,
     pub default_ttl_ns: Option<u64>,
     pub chunks: Vec<PhysicalHypertableChunk>,
+    pub projection_seal: Option<reddb_file::physical_metadata::ProjectionSeal>,
 }
 
 #[derive(Debug, Clone)]
@@ -301,3 +302,4 @@ pub use self::shm::{
 
 use self::helpers::*;
 use self::json_codec::*;
+pub(crate) use self::json_codec::{hypertable_from_json, hypertable_to_json};

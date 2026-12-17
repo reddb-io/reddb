@@ -256,7 +256,22 @@ struct RegistryInner {
     /// bytes, populated by [`seal_chunk_columnar`](HypertableRegistry::seal_chunk_columnar)
     /// during seal and by [`restore_columnar_block`](HypertableRegistry::restore_columnar_block)
     /// during boot after reading the recorded engine page.
-    columnar_blocks: BTreeMap<(String, u64), Vec<u8>>,
+    columnar_blocks: BTreeMap<(String, u64), Arc<Vec<u8>>>,
+    sql_projections: BTreeMap<String, Arc<SqlProjection>>,
+    projection_seals: BTreeMap<String, reddb_file::physical_metadata::ProjectionSeal>,
+}
+
+/// A process-local proof of which rows produced these exact immutable blocks.
+/// Never restore it from a page or infer it from a chunk's routing statistics.
+pub(crate) struct SqlProjection {
+    pub source: std::sync::Weak<crate::storage::unified::SegmentManager>,
+    pub revisions: Vec<(u64, u64)>,
+    pub backing_revision: Option<u64>,
+    pub writer_range: Option<(u64, u64)>,
+    pub time_column: String,
+    pub rows: u64,
+    pub sum_exact: bool,
+    pub blocks: Vec<std::sync::Weak<Vec<u8>>>,
 }
 
 impl std::fmt::Debug for HypertableRegistry {
@@ -286,6 +301,8 @@ impl HypertableRegistry {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
+        guard.projection_seals.remove(&spec.name);
+        guard.sql_projections.remove(&spec.name);
         guard.specs.insert(spec.name.clone(), spec);
     }
 
@@ -314,6 +331,8 @@ impl HypertableRegistry {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
+        guard.projection_seals.remove(name);
+        guard.sql_projections.remove(name);
         guard.specs.remove(name)
     }
 
@@ -326,6 +345,8 @@ impl HypertableRegistry {
             Err(p) => p.into_inner(),
         };
         let spec = guard.specs.get(hypertable)?.clone();
+        guard.projection_seals.remove(hypertable);
+        guard.sql_projections.remove(hypertable);
         let start = spec.chunk_start(timestamp_ns);
         let end = spec.chunk_end_exclusive(timestamp_ns);
         let id = ChunkId {
@@ -467,6 +488,7 @@ impl HypertableRegistry {
         };
         if let Some(meta) = guard.chunks.get_mut(&(id.hypertable.clone(), id.start_ns)) {
             meta.ttl_override_ns = ttl_ns;
+            guard.sql_projections.remove(&id.hypertable);
             true
         } else {
             false
@@ -529,6 +551,44 @@ impl HypertableRegistry {
     /// — the production caller (`seal_chunk_with_config`'s columnar arm)
     /// hands the sealed bytes here. Returns `true` if the chunk existed.
     pub fn seal_chunk_columnar(&self, id: &ChunkId, page: PageLocation, bytes: Vec<u8>) -> bool {
+        self.seal_shared_block(id, page, Arc::new(bytes))
+    }
+
+    pub(crate) fn projection_seal(
+        &self,
+        name: &str,
+    ) -> Option<reddb_file::physical_metadata::ProjectionSeal> {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.projection_seals.get(name).copied()
+    }
+
+    pub(crate) fn remember_projection_seal(
+        &self,
+        name: &str,
+        seal: reddb_file::physical_metadata::ProjectionSeal,
+    ) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.projection_seals.insert(name.to_owned(), seal);
+    }
+
+    pub(crate) fn publish_sql_projection(&self, name: &str, projection: SqlProjection) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .sql_projections
+            .insert(name.to_owned(), Arc::new(projection));
+    }
+
+    pub(crate) fn sql_projection(&self, name: &str) -> Option<Arc<SqlProjection>> {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.sql_projections.get(name).cloned()
+    }
+
+    pub(crate) fn seal_shared_block(
+        &self,
+        id: &ChunkId,
+        page: PageLocation,
+        bytes: Arc<Vec<u8>>,
+    ) -> bool {
         let mut guard = match self.inner.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
@@ -537,6 +597,7 @@ impl HypertableRegistry {
         if let Some(meta) = guard.chunks.get_mut(&key) {
             meta.sealed = true;
             meta.columnar_page = Some(page);
+            guard.sql_projections.remove(&id.hypertable);
             guard.columnar_blocks.insert(key, bytes);
             true
         } else {
@@ -557,7 +618,8 @@ impl HypertableRegistry {
             .get(&key)
             .is_some_and(|meta| meta.columnar_page.is_some())
         {
-            guard.columnar_blocks.insert(key, bytes);
+            guard.sql_projections.remove(&id.hypertable);
+            guard.columnar_blocks.insert(key, Arc::new(bytes));
             true
         } else {
             false
@@ -569,6 +631,10 @@ impl HypertableRegistry {
     /// for row-sealed chunks or chunks whose durable page could not be
     /// rehydrated.
     pub fn columnar_block(&self, id: &ChunkId) -> Option<Vec<u8>> {
+        self.shared_block(id).map(|bytes| bytes.as_ref().clone())
+    }
+
+    pub(crate) fn shared_block(&self, id: &ChunkId) -> Option<Arc<Vec<u8>>> {
         let guard = match self.inner.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
@@ -654,6 +720,8 @@ impl HypertableRegistry {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
+        guard.projection_seals.remove(name);
+        guard.sql_projections.remove(name);
         guard.specs.remove(name);
         let keys: Vec<(String, u64)> = guard
             .chunks
@@ -869,7 +937,9 @@ impl HypertableRegistry {
 
         let merged_key = (hypertable.to_string(), merged_start_ns);
         guard.chunks.insert(merged_key.clone(), merged_meta);
-        guard.columnar_blocks.insert(merged_key, merged_bytes);
+        guard
+            .columnar_blocks
+            .insert(merged_key, Arc::new(merged_bytes));
 
         for id in source_ids {
             // Skip if source_id == merged_id (idempotent when the first source
@@ -1475,7 +1545,7 @@ mod tests {
                 .insert((hypertable.to_string(), start_ns), meta);
             guard
                 .columnar_blocks
-                .insert((hypertable.to_string(), start_ns), block);
+                .insert((hypertable.to_string(), start_ns), Arc::new(block));
         }
         id
     }

@@ -182,6 +182,15 @@ pub struct PersistedPhysicalHypertable {
     pub chunk_interval_ns: u64,
     pub default_ttl_ns: Option<u64>,
     pub chunks: Vec<PersistedPhysicalHypertableChunk>,
+    pub projection_seal: Option<ProjectionSeal>,
+}
+
+/// Optional verification cache for a specific sealed primary and its RDCC blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ProjectionSeal {
+    pub digest: [u8; 32],
+    pub writer_range: Option<(u64, u64)>,
+    pub sum_exact: bool,
 }
 
 #[derive(Debug, Clone, Default)]
