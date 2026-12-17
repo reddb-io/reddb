@@ -1044,13 +1044,35 @@ impl SegmentManager {
     pub fn try_for_each_entity_with_projection(
         &self,
         limit_bytes: usize,
-        mut projected: impl FnMut(EntityId) -> bool,
+        projected: impl FnMut(EntityId) -> bool,
         mut visit: impl FnMut(EntityId, Option<&UnifiedEntity>) -> bool,
+    ) -> Result<(), StoreError> {
+        self.try_for_each_projected_record(limit_bytes, projected, |id, row, _| {
+            visit(id, row.as_deref())
+        })
+    }
+
+    /// As above, but pass ownership of a decoded base row and its metadata
+    /// together. Borrowed overlay rows need a separate metadata lookup after
+    /// the scan releases the segment lock. Projected IDs carry neither.
+    pub fn try_for_each_projected_record(
+        &self,
+        limit_bytes: usize,
+        mut projected: impl FnMut(EntityId) -> bool,
+        mut visit: impl FnMut(
+            EntityId,
+            Option<std::borrow::Cow<'_, UnifiedEntity>>,
+            Option<Metadata>,
+        ) -> bool,
     ) -> Result<(), StoreError> {
         let guard = self.backing.read();
         let Some(backing) = guard.as_ref() else {
             self.for_each_entity(|entity| {
-                visit(entity.id, (!projected(entity.id)).then_some(entity))
+                visit(
+                    entity.id,
+                    (!projected(entity.id)).then_some(std::borrow::Cow::Borrowed(entity)),
+                    None,
+                )
             });
             return Ok(());
         };
@@ -1060,7 +1082,7 @@ impl SegmentManager {
             0,
             None,
             projected,
-            |id, row| visit(id, row.as_deref()),
+            visit,
         )
     }
 
@@ -1106,7 +1128,7 @@ impl SegmentManager {
             skip,
             time_filter,
             |_| false,
-            |_, row| callback(row.expect("unprojected scan decodes every row")),
+            |_, row, _| callback(row.expect("unprojected scan decodes every row")),
         )
     }
 
@@ -1117,7 +1139,11 @@ impl SegmentManager {
         mut skip: usize,
         time_filter: Option<SealedTimeFilter<'_>>,
         mut projected: impl FnMut(EntityId) -> bool,
-        mut callback: impl FnMut(EntityId, Option<std::borrow::Cow<'_, UnifiedEntity>>) -> bool,
+        mut callback: impl FnMut(
+            EntityId,
+            Option<std::borrow::Cow<'_, UnifiedEntity>>,
+            Option<Metadata>,
+        ) -> bool,
     ) -> Result<(), StoreError> {
         let limit_bytes = limit_bytes.min(backing.read_bytes_max);
         let mut identities = Vec::new();
@@ -1147,7 +1173,7 @@ impl SegmentManager {
                         return Ok(true);
                     }
                     if projected(id) {
-                        return Ok(callback(id, None));
+                        return Ok(callback(id, None, None));
                     }
                     let required_bytes = crate::storage::memory_size::entity_bytes(entity);
                     if required_bytes > limit_bytes {
@@ -1156,7 +1182,7 @@ impl SegmentManager {
                             limit_bytes,
                         });
                     }
-                    Ok(callback(id, Some(std::borrow::Cow::Borrowed(entity))))
+                    Ok(callback(id, Some(std::borrow::Cow::Borrowed(entity)), None))
                 });
                 if result.transpose()? == Some(false) {
                     return Ok(());
@@ -1177,7 +1203,7 @@ impl SegmentManager {
             }
             if projected(id) {
                 cursor.skip_record()?;
-                if !callback(id, None) {
+                if !callback(id, None, None) {
                     return Ok(());
                 }
                 continue;
@@ -1191,13 +1217,13 @@ impl SegmentManager {
                     continue;
                 }
             }
-            let (mut entity, _) = record.decode_with_sealed_cache(
+            let (mut entity, metadata) = record.decode_with_sealed_cache(
                 backing.format_version,
                 limit_bytes,
                 sealed_cache.as_mut(),
             )?;
             self.restore_owned_row_schemas(std::iter::once(&mut entity));
-            if !callback(id, Some(std::borrow::Cow::Owned(entity))) {
+            if !callback(id, Some(std::borrow::Cow::Owned(entity)), metadata) {
                 return Ok(());
             }
         }

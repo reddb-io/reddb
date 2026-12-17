@@ -534,7 +534,13 @@ impl LiveClusterCoordinator {
             target_lsn,
             ..Default::default()
         };
-        let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
+        // The receiver may need a full cold scan. A short foreground
+        // timeout would leave it running alongside a replacement snapshot.
+        let timeout = if self.paged_proof(&wire.collection) {
+            BACKFILL_TIMEOUT
+        } else {
+            Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS)
+        };
         let probe = self
             .supervisor
             .send_recover_range_wal_rpc(addr, req.clone(), timeout)

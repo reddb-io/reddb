@@ -1055,6 +1055,7 @@ pub struct LiveClusterCoordinator {
     snapshot_installs: snapshot_installs::SnapshotInstalls,
     recovery_wal: Mutex<wal_recovery::RecoveryWal>,
     mirror_base: Mutex<Option<Arc<wal_recovery::MirrorBase>>>,
+    paged_proof_scan: Mutex<()>,
     /// Ordered, coalescing hot-mirror shippers keyed by `(collection, range_id, peer_addr)`
     /// shared by BOTH `QUORUM`/`AckN`/`RemoteWal` and `CommitPolicy::Local`.
     mirror_shippers:
@@ -1146,6 +1147,7 @@ impl LiveClusterCoordinator {
             snapshot_installs: Default::default(),
             recovery_wal: Default::default(),
             mirror_base: Default::default(),
+            paged_proof_scan: Default::default(),
             mirror_shippers: Mutex::new(HashMap::new()),
             range_watermarks: RwLock::new(HashMap::new()),
             txn_targets: Mutex::new(HashMap::new()),
@@ -3222,7 +3224,11 @@ impl LiveClusterCoordinator {
             .send_backfill_range_rpc(
                 &source_peer.grpc_addr,
                 req,
-                BACKFILL_TIMEOUT,
+                if self.paged_proof(collection) {
+                    BACKFILL_TIMEOUT * 3
+                } else {
+                    BACKFILL_TIMEOUT
+                },
             )
             .await
             .map_err(|err| {

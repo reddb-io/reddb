@@ -1,6 +1,9 @@
 use super::*;
 use crate::storage::SegmentManager;
 
+// Bound the single per-node slot index separately from the WAL suffix.
+const MAX_PAGED_SLOTS: usize = 128 * 1024;
+
 // One bounded index per coordinator. Never pin the paged source: an extra
 // strong or weak reference would block an in-place checkpoint.
 pub(in crate::cluster::live_coordinator) struct MirrorBase {
@@ -24,6 +27,13 @@ impl MirrorBase {
 }
 
 impl LiveClusterCoordinator {
+    pub(in crate::cluster::live_coordinator) fn paged_proof(&self, collection: &str) -> bool {
+        self.runtime
+            .get()
+            .and_then(|rt| rt.db().store().get_collection(collection))
+            .is_some_and(|coll| coll.has_backing() && coll.count() > MAX_RECORDS as usize)
+    }
+
     pub(super) fn mirror_digest(
         &self,
         runtime: &RedDBRuntime,
@@ -44,6 +54,10 @@ impl LiveClusterCoordinator {
             ));
         }
 
+        if coll.has_backing() {
+            // Never collect all payloads as a fallback for a failed cold scan.
+            return self.indexed_digest(runtime, &coll, wire);
+        }
         if coll.count() <= MAX_RECORDS as usize {
             if let Some(proof) = self.indexed_digest(runtime, &coll, wire) {
                 return Some(proof);
@@ -89,6 +103,10 @@ impl LiveClusterCoordinator {
         coll: &Arc<SegmentManager>,
         wire: &WireRangeOwnership,
     ) -> Option<BTreeMap<u64, blake3::Hash>> {
+        let large = coll.has_backing() && coll.count() > MAX_RECORDS as usize;
+        // Concurrent repairs share the first cold pass over this base.
+        let _scan = large.then(|| self.paged_proof_scan.lock());
+        let cache = coll.count() <= MAX_PAGED_SLOTS;
         let mut next = MirrorBase {
             collection: Arc::downgrade(coll),
             backing: coll.backing_revision(),
@@ -112,39 +130,58 @@ impl LiveClusterCoordinator {
             slots.get(&id).copied()
         };
         let bounds = wire.slot_start..wire.slot_end;
-        let mut rows = Vec::new();
+        let mut bytes = Vec::new();
         let mut sorted = BTreeMap::new();
         let mut valid = true;
-        coll.try_for_each_entity_with_projection(
+        coll.try_for_each_projected_record(
             usize::MAX,
             |id| lookup(id).is_some_and(|(slot, hash)| !bounds.contains(&slot) || hash.is_some()),
-            |id, entity| {
-                let item = if let Some(entity) = entity {
-                    if !SegmentManager::scan_entity_visible(None, entity) {
+            |id, entity, metadata| {
+                let (slot, hash) = if let Some(entity) = entity {
+                    if !SegmentManager::scan_entity_visible(None, &entity) {
                         return true;
                     }
                     let Some(key) =
-                        extract_entity_shard_key_for_collection(entity, &next.shard, next.bucket)
+                        extract_entity_shard_key_for_collection(&entity, &next.shard, next.bucket)
                     else {
                         return true;
                     };
                     let slot = hash_shard_key_to_slot(&key).value();
-                    if bounds.contains(&slot) {
-                        rows.push(entity.clone());
-                    }
-                    (slot, None)
+                    let hash = if (bounds.contains(&slot) || (large && cache))
+                        && entity.id == id
+                        && plain_entity(&entity, &wire.collection)
+                        && matches!(&entity.data, crate::storage::EntityData::Row(_))
+                    {
+                        // Borrowed overlay entries are read under the segment's
+                        // recursive read guard. Base metadata came with the row.
+                        let metadata = match &entity {
+                            std::borrow::Cow::Borrowed(_) => coll.get_metadata(id),
+                            std::borrow::Cow::Owned(_) => metadata,
+                        }
+                        .map(|m| {
+                            crate::replication::cdc::server_json_to_wire_json(
+                                crate::application::entity::metadata_to_json(&m),
+                            )
+                        });
+                        row_hash(runtime, entity.into_owned(), &metadata, &mut bytes)
+                    } else {
+                        None
+                    };
+                    (slot, hash)
                 } else {
                     let Some((slot, hash)) = lookup(id) else {
                         valid = false;
                         return false;
                     };
-                    if let Some(hash) = hash.filter(|_| bounds.contains(&slot)) {
-                        sorted.insert(id.raw(), hash);
-                    }
                     (slot, hash)
                 };
-                valid = next.slots.len() < MAX_RECORDS as usize
-                    && next.slots.insert(id, item).is_none();
+                if bounds.contains(&slot) {
+                    valid = hash.is_some_and(|h| sorted.insert(id.raw(), h).is_none());
+                }
+                if cache {
+                    valid &= next.slots.len() < MAX_PAGED_SLOTS
+                        && next.slots.insert(id, (slot, hash)).is_none();
+                }
                 valid
             },
         )
@@ -152,26 +189,15 @@ impl LiveClusterCoordinator {
         if !valid {
             return None;
         }
-        let mut bytes = Vec::new();
-        for entity in rows {
-            if !plain_entity(&entity, &wire.collection)
-                || !matches!(&entity.data, crate::storage::EntityData::Row(_))
-            {
-                return None;
-            }
-            let id = entity.id;
-            let metadata = Self::snapshot_metadata(coll, id).ok()?;
-            let hash = row_hash(runtime, entity, &metadata, &mut bytes)?;
-            sorted.insert(id.raw(), hash);
-            next.slots.get_mut(&id)?.1 = Some(hash);
-        }
         if next.backing != coll.backing_revision()
             || next.revisions != coll.checkpoint_revisions()
             || next.schema != coll.column_schema()
         {
             return None;
         }
-        self.publish_mirror_base(next, cached.as_ref());
+        if cache {
+            self.publish_mirror_base(next, cached.as_ref());
+        }
         Some(sorted)
     }
 
@@ -244,13 +270,15 @@ impl LiveClusterCoordinator {
         let runtime = self.runtime_ref().ok()?;
         let store = runtime.db().store();
         let coll = store.get_collection(&wire.collection)?;
-        if coll.count() > MAX_RECORDS as usize
+        let large = coll.count() > MAX_RECORDS as usize;
+        if (large && (preparing || !coll.has_backing()))
             || !(reddb_file::STORE_VERSION_V11..=reddb_file::STORE_VERSION_V14)
                 .contains(&store.format_version())
         {
             return None;
         }
-        if !preparing
+        if !large
+            && !preparing
             && !self.mirror_base.lock().as_ref().is_some_and(|base| {
                 base.collection.ptr_eq(&Arc::downgrade(&coll))
                     && base.slots.values().any(|(slot, h)| {
@@ -270,6 +298,25 @@ impl LiveClusterCoordinator {
                 return None;
             }
         }
+        // Cold scans validate the backing, journal and schema without
+        // blocking writes. Recheck the cut under the range fence below.
+        let cut = || {
+            (
+                self.local_range_applied_lsn(&wire.collection, wire.range_id),
+                coll.backing_revision(),
+                coll.checkpoint_revisions(),
+                coll.column_schema(),
+            )
+        };
+        let scanned = if large {
+            let before = cut();
+            if before.0 == 0 {
+                return None;
+            }
+            Some((before, self.indexed_hashes(runtime, &coll, wire)?))
+        } else {
+            None
+        };
         let lock = self.range_write_lock(&wire.collection, wire.range_id);
         let _guard = lock.try_lock()?;
         let mirror = self
@@ -319,6 +366,11 @@ impl LiveClusterCoordinator {
             {
                 return None;
             }
+        }
+        if let Some((before, hashes)) = scanned {
+            return (cut() == before
+                && Arc::ptr_eq(&store.get_collection(&wire.collection)?, &coll))
+            .then_some((before.0, hashes));
         }
         let lsn = self.local_range_applied_lsn(&wire.collection, wire.range_id);
         Some((lsn, self.indexed_hashes(runtime, &coll, wire)?))
@@ -535,6 +587,76 @@ mod tests {
         peer.publish_mirror_base(newer, None);
         assert_eq!(count(), 2);
         assert_ne!(scan(&lower), lower_hashes);
+    }
+
+    #[test]
+    fn paged_vacancy_streams_more_than_one_wal_batch_without_election_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.rdb");
+        let open = || {
+            RedDBRuntime::with_options(
+                crate::RedDBOptions::persistent(&path).with_bounded_disk_residency(true),
+            )
+            .unwrap()
+        };
+        {
+            let rt = open();
+            rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
+                .unwrap();
+            for first in (0..=MAX_RECORDS).step_by(256) {
+                let values = (first..first + 256)
+                    .map(|id| format!("({id})"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                rt.execute_query(&format!(r#"INSERT INTO "kv" (id) VALUES {values}"#))
+                    .unwrap();
+            }
+            rt.checkpoint().unwrap();
+        }
+        let rt = open();
+        let (peer, lower, upper) = two_mirrored_ranges(rt.clone());
+        assert!(peer.runtime.set(rt.clone()).is_ok());
+        let owner = lower.transfer_to(
+            peer.local_identity.clone(),
+            [node_identity_for_id("node-3")],
+        );
+        let wire = WireRangeOwnership::from_range(&owner);
+        peer.apply_catalog_event(ClusterCatalogEvent::FailoverRanges {
+            ranges: vec![wire.clone()],
+        });
+        let range = wire.to_range_ownership().unwrap();
+        let store = rt.db().store();
+        let rows = peer.snapshot_rows(&store, &wire, 1).unwrap();
+        let count = rows.len() as u64;
+        peer.record_local_range_watermark("kv", 0, 1, count, wire.ownership_epoch);
+        assert!(peer.paged_proof("kv"));
+        assert!(peer.range_hashes(&range, &wire, true).is_none());
+        assert!(peer.mirror_base.lock().is_none());
+        let (lsn, hashes) = peer.range_hashes(&range, &wire, false).unwrap();
+        assert_eq!(lsn, count);
+        assert_eq!(
+            fold_hashes(hashes, &BTreeSet::new()),
+            digests(&rt, &rows, &BTreeSet::new())
+        );
+        let other = WireRangeOwnership::from_range(&upper);
+        let expected = peer.snapshot_rows(&store, &other, 1).unwrap();
+        assert!(expected.len() as u64 + count > MAX_RECORDS);
+        assert_eq!(
+            peer.mirror_base
+                .lock()
+                .as_ref()
+                .unwrap()
+                .slots
+                .values()
+                .filter(|(_, h)| h.is_some())
+                .count(),
+            expected.len() + rows.len()
+        );
+        let digest = digests(&rt, &expected, &BTreeSet::new()).unwrap().0;
+        assert_eq!(
+            peer.mirror_digest(&rt, &store, &other, 1),
+            Some((expected.len() as u64, digest))
+        );
     }
 
     #[test]
