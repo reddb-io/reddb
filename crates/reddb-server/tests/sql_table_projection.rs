@@ -386,3 +386,50 @@ fn policies_hide_projection_and_io() {
         assert_eq!(r.records[0].get(field), Some(&Value::Null));
     }
 }
+
+#[test]
+fn insert_delete_and_schema_changes_invalidate_the_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let sql = "SELECT COUNT(*) AS n, SUM(total) AS s FROM vendas WHERE dia BETWEEN 10 AND 20";
+    for (i, change, expected) in [
+        (
+            "insert",
+            "INSERT INTO vendas (id,dia,loja,total,nota) VALUES (6000,11,0,7,'novo')",
+            172,
+        ),
+        ("delete", "DELETE FROM vendas WHERE id=10", 155),
+        ("ddl", "ALTER TABLE vendas ADD COLUMN extra INTEGER", 165),
+    ] {
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(
+            dir.path().join(format!("{i}.rdb")),
+        ))
+        .unwrap();
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .unwrap();
+        seed(&rt, 5000);
+        rt.checkpoint().unwrap();
+        assert_eq!(plan(&rt, sql), "columnar");
+        rt.execute_query(change).unwrap();
+        assert_eq!(plan(&rt, sql), "rows", "{change}");
+        let result = rt.execute_query(sql).unwrap().result;
+        assert_eq!(result.records[0].get("s"), Some(&Value::Integer(expected)));
+    }
+}
+
+#[test]
+fn no_partial_projection_when_budget_is_exhausted() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = RedDBOptions::persistent(dir.path().join("budget.rdb"))
+        .with_checkpoint_columnar_emission_budget_chunks(1);
+    let rt = RedDBRuntime::with_options(options).unwrap();
+    seed(&rt, 5000);
+    rt.checkpoint().unwrap();
+    assert_eq!(plan(&rt, "SELECT SUM(total) FROM vendas"), "rows");
+    let key = format!("table.rdcc.v1.{}", blake3::hash(b"vendas").to_hex());
+    assert!(rt
+        .db()
+        .store()
+        .try_get_storage_metadata(&key)
+        .unwrap()
+        .is_none());
+}
