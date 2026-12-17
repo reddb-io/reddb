@@ -429,13 +429,8 @@ fn grpc_query_value_to_param_value(value: QueryValue) -> Result<ParamValue, Stat
         Kind::TextValue(value) => Ok(ParamValue::Text(value)),
         Kind::BytesValue(value) => Ok(ParamValue::Bytes(value)),
         Kind::VectorValue(value) => Ok(ParamValue::Vector(value.values)),
-        Kind::JsonValue(value) => {
-            let parsed = json_from_str::<JsonValue>(&value)
-                .map_err(|e| Status::invalid_argument(format!("json param parse error: {e}")))?;
-            let encoded = json_to_string(&parsed)
-                .map_err(|e| Status::invalid_argument(format!("json param encode error: {e}")))?;
-            Ok(ParamValue::Json(encoded.into_bytes()))
-        }
+        Kind::JsonValue(value) => ParamValue::from_json_bytes(value.as_bytes())
+            .map_err(|e| Status::invalid_argument(format!("json param parse error: {e}"))),
         Kind::TimestampValue(value) => Ok(ParamValue::Timestamp(value)),
         Kind::UuidValue(value) => {
             let bytes: [u8; 16] = value.try_into().map_err(|value: Vec<u8>| {
@@ -772,6 +767,24 @@ mod grpc_query_value_tests {
             .unwrap(),
             ParamValue::Json(b"{\"role\":\"admin\"}".to_vec())
         );
+    }
+
+    #[test]
+    fn grpc_json_v1_uses_the_same_bytes_as_http_parameters() {
+        let grpc = |text: &str| {
+            grpc_query_value_to_param_value(QueryValue {
+                kind: Some(Kind::JsonValue(text.into())),
+            })
+        };
+        let raw = r#"{"😀": 2, "Ａ": {"z": 1, "a": 9007199254740993}}"#;
+        let expected =
+            ParamValue::Json(r#"{"Ａ":{"a":9007199254740993,"z":1},"😀":2}"#.as_bytes().to_vec());
+        assert_eq!(grpc(raw).unwrap(), expected);
+        assert_eq!(
+            ParamValue::decode_json(&json_from_str(raw).unwrap()).unwrap(),
+            expected
+        );
+        assert!(grpc(r#"{"a":1,"\u0061":2}"#).is_err());
     }
 
     #[test]

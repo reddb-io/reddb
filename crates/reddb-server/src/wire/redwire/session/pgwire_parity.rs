@@ -27,7 +27,7 @@ fn shared_postgres_fields_agree_with_redwire_driver_bytes() {
         let mut pos = 0;
         let native = reddb_wire::query_with_params::decode_value(&bytes, &mut pos).unwrap();
         assert_eq!(pos, bytes.len());
-        let expected = param_to_request_value(native);
+        let expected = param_to_request_value(native).unwrap();
         let binary = case.pg_hex.as_ref().map(hex::decode).transpose().unwrap();
         for (format, value) in [
             (0, case.text.as_deref().map(str::as_bytes)),
@@ -48,7 +48,7 @@ fn redwire(value: Native) -> ParamValue {
     let request = decode_query_with_params_request(&payload).unwrap();
     assert_eq!(request.sql, "SELECT $1");
     let [value]: [Native; 1] = request.params.try_into().unwrap();
-    param_to_request_value(value)
+    param_to_request_value(value).unwrap()
 }
 
 fn compare(oid: PgOid, text: &str, binary: &[u8], native: Native, expected: ParamValue) {
@@ -334,6 +334,44 @@ fn invalid_hex_and_fixed_width_payloads_are_rejected() {
                 pg_param_to_param_value(oid, 1, Some(&vec![0; len])).is_err(),
                 "oid {oid} accepted {len} bytes"
             );
+        }
+    }
+}
+
+#[test]
+fn json_parameters_have_one_representation_before_binding() {
+    let raw = r#" { "😀": 1e20, "Ａ": [ { "z": 2, "\u0061": 9007199254740993 }, 1 ] } "#;
+    let expected = r#"{"Ａ":[{"a":9007199254740993,"z":2},1],"😀":100000000000000000000}"#;
+    for oid in [PgOid::Json, PgOid::Jsonb] {
+        let mut binary = Vec::new();
+        if oid == PgOid::Jsonb {
+            binary.push(1);
+        }
+        binary.extend_from_slice(raw.as_bytes());
+        compare(
+            oid,
+            raw,
+            &binary,
+            Native::Json(raw.as_bytes().to_vec()),
+            ParamValue::Json(expected.as_bytes().to_vec()),
+        );
+    }
+}
+
+#[test]
+fn ambiguous_json_parameters_fail_before_binding() {
+    for bad in [
+        br#"{"a":1,"\u0061":2}"#.as_slice(),
+        b"\xff",
+        b"1 true",
+        b"\"a\nb\"",
+    ] {
+        assert!(param_to_request_value(Native::Json(bad.to_vec())).is_err());
+        for oid in [PgOid::Json, PgOid::Jsonb] {
+            let versioned = [b"\x01".as_slice(), bad].concat();
+            let binary = if oid == PgOid::Jsonb { &versioned } else { bad };
+            assert!(pg_param_to_param_value(oid.as_u32(), 0, Some(bad)).is_err());
+            assert!(pg_param_to_param_value(oid.as_u32(), 1, Some(binary)).is_err());
         }
     }
 }
