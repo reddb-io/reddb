@@ -77,9 +77,11 @@ impl EmbeddedClient {
         let binds = params
             .into_iter()
             .map(|value| match value.into_schema_value() {
-                SchemaValue::Json(bytes) => reddb_types::json::canonicalize_v1(&bytes)
-                    .map(SchemaValue::Json)
-                    .map_err(|e| ClientError::new(ErrorCode::QueryError, e)),
+                SchemaValue::Json(bytes) => {
+                    reddb_types::json::from_slice::<reddb_types::json::Value>(&bytes)
+                        .map(|_| SchemaValue::Json(bytes))
+                        .map_err(|e| ClientError::new(ErrorCode::QueryError, e))
+                }
                 other => Ok(other),
             })
             .collect::<Result<Vec<_>>>()?;

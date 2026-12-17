@@ -66,6 +66,26 @@ impl JsonValue {
     }
 }
 
+// Existing JSON parameters use long escapes for backspace and form feed.
+// Changing these bytes also changes indexed keys in embedded and RedWire databases.
+fn write_parameter_string(s: &str, out: &mut String) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
 fn write_json(value: &JsonValue, out: &mut String) {
     match value {
         JsonValue::Null => out.push_str("null"),
@@ -77,9 +97,7 @@ fn write_json(value: &JsonValue, out: &mut String) {
         }
         // Preserve invalid input until the fallible parameter boundary rejects it.
         JsonValue::Number(n) => out.push_str(&n.to_string()),
-        JsonValue::String(s) => {
-            reddb_types::serde_json::write_quoted_string(out, s).expect("write to String");
-        }
+        JsonValue::String(s) => write_parameter_string(s, out),
         JsonValue::Array(items) => {
             out.push('[');
             for (i, item) in items.iter().enumerate() {
@@ -96,7 +114,7 @@ fn write_json(value: &JsonValue, out: &mut String) {
                 if i > 0 {
                     out.push(',');
                 }
-                reddb_types::serde_json::write_quoted_string(out, k).expect("write to String");
+                write_parameter_string(k, out);
                 out.push(':');
                 write_json(v, out);
             }

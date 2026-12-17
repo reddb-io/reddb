@@ -206,3 +206,34 @@ fn embedded_json_v1_preserves_wide_numbers_and_rejects_ambiguous_parameters() {
         r#"{"Ａ":"\b","😀":100000000000000000000}"#
     );
 }
+
+#[test]
+fn embedded_json_predicates_preserve_key_order_and_control_escapes() {
+    let db = open();
+    db.query("CREATE TABLE docs (id INTEGER PRIMARY KEY, body JSON)")
+        .unwrap();
+    let key = JsonValue::object([
+        ("z\x08", JsonValue::string("\x0c")),
+        ("a", JsonValue::number(1)),
+    ]);
+    let reversed = JsonValue::object([
+        ("a", JsonValue::number(1)),
+        ("z\x08", JsonValue::string("\x0c")),
+    ]);
+    assert_eq!(key.to_json_string(), r#"{"z\u0008":"\u000c","a":1}"#);
+    for (id, doc) in [(1, &key), (2, &reversed)] {
+        db.query_with(
+            "INSERT INTO docs (id, body) VALUES ($1, $2)",
+            [Value::Int(id), Value::Json(doc.clone())],
+        )
+        .unwrap();
+    }
+    for (id, doc) in [(1, key), (2, reversed)] {
+        let rows = db
+            .query_with("SELECT id FROM docs WHERE body = $1", [Value::Json(doc)])
+            .unwrap()
+            .rows;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][0].1.to_string(), id.to_string());
+    }
+}

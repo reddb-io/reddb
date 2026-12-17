@@ -429,7 +429,8 @@ fn grpc_query_value_to_param_value(value: QueryValue) -> Result<ParamValue, Stat
         Kind::TextValue(value) => Ok(ParamValue::Text(value)),
         Kind::BytesValue(value) => Ok(ParamValue::Bytes(value)),
         Kind::VectorValue(value) => Ok(ParamValue::Vector(value.values)),
-        Kind::JsonValue(value) => ParamValue::from_json_bytes(value.as_bytes())
+        Kind::JsonValue(value) => crate::json::canonicalize_v1(value.as_bytes())
+            .map(ParamValue::Json)
             .map_err(|e| Status::invalid_argument(format!("json param parse error: {e}"))),
         Kind::TimestampValue(value) => Ok(ParamValue::Timestamp(value)),
         Kind::UuidValue(value) => {

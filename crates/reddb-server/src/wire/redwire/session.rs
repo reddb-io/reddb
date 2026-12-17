@@ -2034,7 +2034,7 @@ fn param_to_request_value(value: RedWireParamValue) -> Result<ParamValue, String
         RedWireParamValue::Text(value) => ParamValue::Text(value),
         RedWireParamValue::Bytes(value) => ParamValue::Bytes(value),
         RedWireParamValue::Vector(value) => ParamValue::Vector(value),
-        RedWireParamValue::Json(value) => ParamValue::from_json_bytes(&value)?,
+        RedWireParamValue::Json(value) => ParamValue::from_json_bytes(value)?,
         RedWireParamValue::Timestamp(value) => ParamValue::Timestamp(value),
         RedWireParamValue::Uuid(value) => ParamValue::Uuid(value),
     })
@@ -2642,7 +2642,7 @@ mod tests {
     }
 
     #[test]
-    fn redwire_json_v1_reaches_storage_from_queries_and_typed_inserts() {
+    fn redwire_json_bytes_survive_queries_and_typed_inserts() {
         let runtime = RedDBRuntime::in_memory().unwrap();
         runtime
             .execute_query("CREATE TABLE json_v1 (id INTEGER PRIMARY KEY, body JSON)")
@@ -2660,7 +2660,8 @@ mod tests {
         let bad = query(br#"{"key":1,"\u006bey":2}"#);
         assert_eq!(bad.kind, MessageKind::Error);
         assert!(String::from_utf8_lossy(&bad.payload).contains("duplicate"));
-        let good = query(br#"{ "z": [3,2,1], "a": 9007199254740993 }"#);
+        let raw = br#"{ "z": [3,2,1], "a": 9007199254740993 }"#;
+        let good = query(raw);
         assert_eq!(
             good.kind,
             MessageKind::Result,
@@ -2668,17 +2669,13 @@ mod tests {
             String::from_utf8_lossy(&good.payload)
         );
 
+        let escaped = br#"{"\u0061":9007199254740993, "z":[3, 2, 1]}"#;
         let typed = typed_insert_frame(
             2,
             "json_v1",
             vec![
                 ("id", RedWireParamValue::Int(2)),
-                (
-                    "body",
-                    RedWireParamValue::Json(
-                        br#"{"\u0061":9007199254740993, "z":[3, 2, 1]}"#.to_vec(),
-                    ),
-                ),
+                ("body", RedWireParamValue::Json(escaped.to_vec())),
             ],
         );
         assert_eq!(run_typed_insert(&runtime, &typed).kind, MessageKind::BulkOk);
@@ -2687,11 +2684,18 @@ mod tests {
                 r#"INSERT INTO json_v1 (id, body) VALUES (3, {"z":[3,2,1],"a":9007199254740993})"#,
             )
             .unwrap();
-        let rows = runtime.execute_query("SELECT body FROM json_v1").unwrap();
-        assert_eq!(rows.result.records.len(), 3);
-        let expected = reddb_types::Value::Json(br#"{"a":9007199254740993,"z":[3,2,1]}"#.to_vec());
-        for row in &rows.result.records {
-            assert_eq!(row.get("body"), Some(&expected));
+        let rows = runtime
+            .execute_query("SELECT body FROM json_v1 ORDER BY id")
+            .unwrap();
+        let canonical = br#"{"a":9007199254740993,"z":[3,2,1]}"#;
+        let expected = [raw.as_slice(), escaped.as_slice(), canonical.as_slice()];
+        assert_eq!(rows.result.records.len(), expected.len());
+        for (row, bytes) in rows.result.records.iter().zip(expected) {
+            assert_eq!(
+                row.get("body"),
+                Some(&reddb_types::Value::Json(bytes.to_vec()))
+            );
+            assert_eq!(crate::json::canonicalize_v1(bytes).unwrap(), canonical);
         }
     }
 

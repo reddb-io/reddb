@@ -58,10 +58,11 @@ impl From<ParamValue> for Value {
 }
 
 impl ParamValue {
-    /// Normalize a JSON parameter once, before binding or inserting it.
-    /// Drivers can differ in key order, whitespace and Unicode escaping.
-    pub(crate) fn from_json_bytes(input: &[u8]) -> Result<Self, String> {
-        crate::json::canonicalize_v1(input).map(Self::Json)
+    /// RedWire and PostgreSQL have always bound the original bytes. Re-encoding
+    /// here can redirect a predicate to another row in an existing index.
+    pub(crate) fn from_json_bytes(input: impl AsRef<[u8]> + Into<Vec<u8>>) -> Result<Self, String> {
+        crate::json::from_slice::<crate::json::Value>(input.as_ref())?;
+        Ok(Self::Json(input.into()))
     }
 
     /// Decode the shared JSON parameter vocabulary used by HTTP, MCP, and
