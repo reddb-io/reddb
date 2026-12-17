@@ -61,9 +61,6 @@ impl ClusterCheckpointWindow {
             window.changed = now;
             window.wal = wal;
         }
-        if repairing && rows < threshold && wal < CLUSTER_DELTA_WAL_BYTES {
-            return false;
-        }
         // Let a burst finish before admitting catalog I/O. Continuous traffic
         // may spend at most another eighth of the journal. Preserve the
         // stagger between replicas and bound the wait under repeated updates.
@@ -71,7 +68,8 @@ impl ClusterCheckpointWindow {
             || (large_delta && !window.repair_deferred)
             || rows >= threshold.saturating_add(CLUSTER_DELTA_ROWS / 2)
             || quiet.is_some_and(|period| now.duration_since(window.changed) >= period)
-            || age >= Duration::from_secs(if window.repair_deferred { 60 } else { 30 })
+            || (rows >= threshold
+                && age >= Duration::from_secs(if window.repair_deferred { 60 } else { 30 }))
     }
 }
 
@@ -895,7 +893,8 @@ mod tests {
         assert!(!ready(0, 16 * 1024 * 1024, true));
         assert!(!ready(1, 17 * 1024 * 1024, false));
         assert!(!ready(61, 18 * 1024 * 1024, true));
-        assert!(ready(62, CLUSTER_DELTA_WAL_BYTES, true));
+        assert!(!ready(62, 19 * 1024 * 1024, false));
+        assert!(ready(63, CLUSTER_DELTA_WAL_BYTES, true));
     }
 
     #[test]
