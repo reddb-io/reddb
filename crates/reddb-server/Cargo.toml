@@ -141,6 +141,8 @@ tracing-appender = "0.2"
 # tokio-tungstenite, which terminates the WS protocol; the binary data
 # channel is bridged into the transport-agnostic RedWire session (#932).
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "tokio", "ws"] }
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }
 hyper-util = { version = "0.1", features = ["server-auto", "service", "tokio"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"], optional = true }
 
@@ -221,7 +223,6 @@ name = "audit_hotpaths_bench"
 harness = false
 
 [dev-dependencies]
-http-body-util = "0.1"
 # Criterion benchmark harness for blob_cache_bench (#190).
 criterion = { version = "0.8", features = ["html_reports"] }
 # Used by `tests/compile_fail.rs` to assert that misuse of

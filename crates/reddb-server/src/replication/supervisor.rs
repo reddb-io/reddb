@@ -433,7 +433,7 @@ pub struct SupervisorNode {
     loop_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
-// Only a failed connection is proof that this request was never dispatched.
+// Connect also covers cached channels that failed before emitting a request frame.
 pub(crate) enum ForwardQueryError {
     Connect(String),
     Dispatched(String),
@@ -2822,6 +2822,10 @@ impl SupervisorNode {
         connect_timeout: Duration,
         reply_budget: impl FnOnce() -> Option<Duration>,
     ) -> Result<ClusterForwardReply, ForwardQueryError> {
+        use http_body_util::BodyExt;
+        use tonic::{body::Body, codegen::http};
+        use tower::ServiceExt;
+
         let channel = self
             .peer_channel(addr, connect_timeout)
             .await
@@ -2829,12 +2833,29 @@ impl SupervisorNode {
         let timeout = reply_budget().ok_or_else(|| {
             ForwardQueryError::Connect("forward admission expired before dispatch".into())
         })?;
+        // A cached channel can reconnect inside forward_query. A unary request
+        // cannot run without its body. Keep the marker alive as long as the
+        // transport could still pull a frame, even after returning an error.
+        let emitted = Arc::new(AtomicBool::new(false));
+        let channel = channel.map_request(|request: http::Request<Body>| {
+            let emitted = Arc::clone(&emitted);
+            request.map(|body| {
+                Body::new(body.map_frame(move |frame| {
+                    emitted.store(true, Ordering::Relaxed);
+                    frame
+                }))
+            })
+        });
         let mut client = RedDbSupervisorClient::new(channel);
-        match tokio::time::timeout(timeout, client.forward_query(self.decorate_outbound(req))).await
-        {
+        let reply =
+            tokio::time::timeout(timeout, client.forward_query(self.decorate_outbound(req))).await;
+        match reply {
             Ok(Ok(response)) => Ok(response.into_inner()),
             Ok(Err(err)) => {
                 self.evict_peer_channel(addr);
+                if Arc::try_unwrap(emitted).is_ok_and(|flag| !flag.into_inner()) {
+                    return Err(ForwardQueryError::Connect(err.to_string()));
+                }
                 Err(ForwardQueryError::Dispatched(err.to_string()))
             }
             Err(_) => {
@@ -3764,6 +3785,54 @@ mod tests {
                 .await
         );
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn cached_forward_only_retries_if_the_request_body_never_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime =
+            RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join("a.rdb"))).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        let cfg = SupervisorConfig::from_failover_profile(
+            "a",
+            addr.clone(),
+            vec![SupervisorPeer::data("a", addr.clone())],
+            FailoverProfile::AGGRESSIVE,
+        )
+        .with_mode(SupervisorMode::ShardedCluster);
+        let node = SupervisorNode::new_data_with_inventory(runtime, cfg, Some("abc".into()));
+        let timeout = Duration::from_secs(3);
+
+        // A cached channel can fail its next handshake before sending a unary request.
+        let channel = Endpoint::from_shared(addr.clone()).unwrap().connect_lazy();
+        node.peer_channels.lock().insert(addr.clone(), channel);
+        let reset = async {
+            drop(
+                tokio::time::timeout(timeout, listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            )
+        };
+        let forward = node.forward_query_with_stage(&addr, Default::default(), timeout);
+        let ((), result) = tokio::join!(reset, forward);
+        assert!(matches!(result, Err(ForwardQueryError::Connect(_))));
+        assert!(!node.peer_channels.lock().contains_key(&addr));
+
+        // This peer decodes the request before returning a gRPC error (no coordinator).
+        let service = crate::grpc::GrpcSupervisorService::new(Arc::clone(&node));
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(service.into_server())
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await
+        });
+        let result = node
+            .forward_query_with_stage(&addr, Default::default(), timeout)
+            .await;
+        server.abort();
+        assert!(matches!(result, Err(ForwardQueryError::Dispatched(_))));
     }
 
     #[tokio::test]
