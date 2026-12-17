@@ -8103,3 +8103,47 @@ fn queue_ack_batch_is_bounded_and_keeps_single_ack_syntax() {
         QueryExpr::QueueCommand(QueueCommand::Ack { .. })
     ));
 }
+
+#[test]
+fn hash_is_a_column_in_dex_migrations_and_queries() {
+    let QueryExpr::CreateTable(table) = parse(
+        "CREATE TABLE password (email TEXT NOT NULL PRIMARY KEY, \
+         hash BYTEA NOT NULL, username TEXT NOT NULL, user_id TEXT NOT NULL)",
+    )
+    .unwrap() else {
+        panic!("expected password table");
+    };
+    assert_eq!(table.columns[1].name, "hash");
+    assert!(table.columns[1].not_null);
+
+    let QueryExpr::Insert(row) =
+        parse("INSERT INTO password (email, hash) VALUES ('a', 'b')").unwrap()
+    else {
+        panic!("expected insert");
+    };
+    assert_eq!(row.columns, ["email", "hash"]);
+
+    let QueryExpr::Table(query) =
+        parse("SELECT hash FROM password WHERE hash IS NOT NULL").unwrap()
+    else {
+        panic!("expected select");
+    };
+    assert!(
+        matches!(
+            &query.columns[0],
+            Projection::Field(FieldRef::TableColumn { table, column }, _)
+                if table.is_empty() && column == "hash"
+        ),
+        "{:?}",
+        query.columns
+    );
+
+    for sql in [
+        "UPDATE password SET hash = 'v' WHERE email = 'a'",
+        "SELECT p.hash FROM password AS p",
+        "CREATE INDEX by_digest ON password (hash) USING HASH",
+        "CREATE TABLE digests (hash INT) PARTITION BY HASH (hash)",
+    ] {
+        parse(sql).unwrap_or_else(|err| panic!("{sql}: {err}"));
+    }
+}
