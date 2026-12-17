@@ -11,10 +11,10 @@ pub(super) const CLUSTER_DELTA_ROWS: usize =
     crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX / 4;
 const CLUSTER_DELTA_WAL_BYTES: u64 = 256 * 1024 * 1024;
 
-// At the normal row threshold, sample large deltas every 16 MiB. Scale the
-// first cut by the same node rank as the row trigger (8 to under 24 MiB).
+// Use a quarter of the WAL cap for large rows. Scale the first cut by
+// the same node rank as the row trigger to stagger catalog syncs.
 fn cluster_large_delta_bytes(threshold: usize) -> u64 {
-    16 * 1024 * 1024 * threshold as u64 / CLUSTER_DELTA_ROWS as u64
+    (CLUSTER_DELTA_WAL_BYTES / 4) * threshold as u64 / CLUSTER_DELTA_ROWS as u64
 }
 
 /// Owned by the maintenance thread. Sampling the WAL also sees overwrites
@@ -864,14 +864,14 @@ mod tests {
         let mib = 1024 * 1024;
         // Continuous writes. None of the nodes should have had to accumulate
         // the 215 to 256 MiB observed with 250 kB attachments.
-        assert!(!ready(first, 40, 8 * mib - 1));
-        assert!(ready(first, 40, 8 * mib));
-        assert!(!ready(CLUSTER_DELTA_ROWS, 40, 8 * mib));
-        assert!(ready(CLUSTER_DELTA_ROWS, 90, 16 * mib));
+        assert!(!ready(first, 160, 32 * mib - 1));
+        assert!(ready(first, 160, 32 * mib));
+        assert!(!ready(CLUSTER_DELTA_ROWS, 160, 32 * mib));
+        assert!(ready(CLUSTER_DELTA_ROWS, 360, 64 * mib));
         assert!(ready(first, 1278, 225_663_863));
         // The lower sampling limit must not admit ordinary rows or an empty WAL delta.
-        assert!(!ready(first, 512, 16 * mib));
-        assert!(!ready(first, 0, 16 * mib));
+        assert!(!ready(first, 512, 32 * mib));
+        assert!(!ready(first, 0, 32 * mib));
     }
 
     #[test]
@@ -890,10 +890,10 @@ mod tests {
                 repairing,
             )
         };
-        assert!(!ready(0, 16 * 1024 * 1024, true));
-        assert!(!ready(1, 17 * 1024 * 1024, false));
-        assert!(!ready(61, 18 * 1024 * 1024, true));
-        assert!(!ready(62, 19 * 1024 * 1024, false));
+        assert!(!ready(0, 64 * 1024 * 1024, true));
+        assert!(!ready(1, 65 * 1024 * 1024, false));
+        assert!(!ready(61, 66 * 1024 * 1024, true));
+        assert!(!ready(62, 67 * 1024 * 1024, false));
         assert!(ready(63, CLUSTER_DELTA_WAL_BYTES, true));
     }
 
@@ -929,9 +929,9 @@ mod tests {
             std::slice::from_ref(&payload),
         )
         .unwrap();
-        assert!(!rt.checkpoint_pending_delta(32).unwrap());
-        assert!(rt.checkpoint_cluster_delta(32, &mut None, || None).unwrap());
-        assert!(!rt.checkpoint_cluster_delta(32, &mut None, || None).unwrap());
+        assert!(!rt.checkpoint_pending_delta(8).unwrap());
+        assert!(rt.checkpoint_cluster_delta(8, &mut None, || None).unwrap());
+        assert!(!rt.checkpoint_cluster_delta(8, &mut None, || None).unwrap());
         drop(rt);
 
         let reopened = RedDBRuntime::with_options(options).unwrap();
