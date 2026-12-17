@@ -874,6 +874,7 @@ impl RedDB {
             .into_iter()
             .map(|spec| crate::physical::PhysicalHypertable {
                 chunks: chunks_by_table.remove(&spec.name).unwrap_or_default(),
+                projection_seal: registry.projection_seal(&spec.name),
                 name: spec.name,
                 time_column: spec.time_column,
                 chunk_interval_ns: spec.chunk_interval_ns,
@@ -912,6 +913,9 @@ impl RedDB {
             spec = spec.with_ttl_ns(ttl);
         }
         registry.register(spec);
+        if let Some(seal) = hypertable.projection_seal {
+            registry.remember_projection_seal(&hypertable.name, seal);
+        }
         for chunk in &hypertable.chunks {
             let meta = crate::storage::timeseries::ChunkMeta {
                 id: crate::storage::timeseries::ChunkId {

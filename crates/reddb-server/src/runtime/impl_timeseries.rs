@@ -6,6 +6,7 @@ use std::sync::Arc;
 use super::*;
 use crate::storage::timeseries::hypertable::SqlProjection;
 use crate::storage::timeseries::DEFAULT_TIMESERIES_CHUNK_INTERVAL_NS;
+use reddb_file::physical_metadata::ProjectionSeal;
 
 const TIMESERIES_META_COLLECTION: &str = "red.timeseries.meta";
 const TIMESERIES_SERIES_COLLECTION: &str = "red.timeseries.series";
@@ -454,7 +455,8 @@ impl RedDBRuntime {
     /// A checkpoint can replace the resident segments with an immutable
     /// backing. At boot the WAL can have changed rows since the block was
     /// written. Neither page locations nor row counts alone prove equivalence.
-    pub(super) fn revalidate_sealed_projections(&self) {
+    pub(super) fn revalidate_sealed_projections(&self) -> bool {
+        let mut changed = false;
         let db = self.db();
         let registry = db.hypertables();
         for spec in registry.list() {
@@ -486,15 +488,17 @@ impl RedDBRuntime {
             {
                 continue;
             }
-            // Reserve scratch for the source pairs, chunk and codec buffers.
-            let Some(_scratch) = self.try_reserve_query_buffer(manager.count().saturating_mul(128))
-            else {
-                continue;
-            };
-            if let Some(proof) = verified_projection(&registry, &spec, &chunks, &manager) {
+            if let Some((proof, seal)) =
+                verified_projection(self, &registry, &spec, &chunks, &manager)
+            {
+                if let Some(seal) = seal {
+                    registry.remember_projection_seal(name, seal);
+                    changed = true;
+                }
                 registry.publish_sql_projection(name, proof);
             }
         }
+        changed
     }
 
     /// Count this hypertable's chunks that were sealed columnar — i.e.
@@ -1254,16 +1258,60 @@ fn materialize_row_points(
     Ok(points)
 }
 
-/// Verify the exact block (including granule marks) against a stable source
-/// in one pass over the rows. A stale or unreadable projection is optional.
+// A seal is valid only for the exact verified primary image, row layout,
+// query semantics and ordered blocks (including their pruning marks).
+fn projection_seal(
+    image: (u32, [u8; 32]),
+    spec: &crate::storage::timeseries::HypertableSpec,
+    chunks: &[crate::storage::timeseries::ChunkMeta],
+    manager: &crate::storage::unified::SegmentManager,
+    proof: &SqlProjection,
+) -> Option<ProjectionSeal> {
+    let mut hash = blake3::Hasher::new_derive_key("RedDB paged SQL projection v1");
+    hash.update(&image.0.to_le_bytes());
+    hash.update(&image.1);
+    let schema = manager.column_schema();
+    let columns = schema.as_deref().map(Vec::as_slice).unwrap_or_default();
+    hash.update(&(columns.len() as u64).to_le_bytes());
+    for name in [&spec.name, &spec.time_column].into_iter().chain(columns) {
+        hash.update(&(name.len() as u64).to_le_bytes());
+        hash.update(name.as_bytes());
+    }
+    hash.update(&spec.chunk_interval_ns.to_le_bytes());
+    hash.update(&proof.rows.to_le_bytes());
+    hash.update(&[
+        u8::from(proof.sum_exact),
+        u8::from(proof.writer_range.is_some()),
+    ]);
+    if let Some((lo, hi)) = proof.writer_range {
+        hash.update(&lo.to_le_bytes());
+        hash.update(&hi.to_le_bytes());
+    }
+    for (chunk, handle) in chunks.iter().zip(&proof.blocks) {
+        let block = handle.upgrade()?;
+        hash.update(&chunk.id.start_ns.to_le_bytes());
+        hash.update(&chunk.end_ns_exclusive.to_le_bytes());
+        hash.update(&(block.len() as u64).to_le_bytes());
+        hash.update(&block);
+    }
+    Some(ProjectionSeal {
+        digest: *hash.finalize().as_bytes(),
+        writer_range: proof.writer_range,
+        sum_exact: proof.sum_exact,
+    })
+}
+
+/// Pin the same source throughout validation. Only a full comparison can
+/// issue a new seal. Old databases and unverified trees take that path too.
 fn verified_projection(
+    runtime: &RedDBRuntime,
     registry: &crate::storage::timeseries::HypertableRegistry,
     spec: &crate::storage::timeseries::HypertableSpec,
     chunks: &[crate::storage::timeseries::ChunkMeta],
     manager: &Arc<crate::storage::unified::SegmentManager>,
-) -> Option<SqlProjection> {
+) -> Option<(SqlProjection, Option<ProjectionSeal>)> {
     let backing_revision = manager.has_backing().then(|| manager.backing_revision());
-    let _pin = if backing_revision.is_some() {
+    let pin = if backing_revision.is_some() {
         Some(manager.clean_backing_cut()?)
     } else {
         None
@@ -1278,10 +1326,6 @@ fn verified_projection(
         sum_exact: true,
         blocks: Vec::with_capacity(chunks.len()),
     };
-    let mut sum = ExactSumBound {
-        scale: 1.0,
-        units: 0.0,
-    };
     let mut covered = 0u64;
     for chunk in chunks {
         let block = registry.shared_block(&chunk.id)?;
@@ -1289,10 +1333,30 @@ fn verified_projection(
         covered = covered.checked_add(frame.row_count)?;
         proof.blocks.push(Arc::downgrade(&block));
     }
-    if covered != proof.rows {
+    if covered == 0 || covered != proof.rows {
         return None;
     }
-    let mut points = Vec::new();
+    let image = pin.as_ref().and_then(|cut| cut.sealed_primary_image());
+    let current = |p: &SqlProjection| {
+        manager.checkpoint_revisions() == p.revisions
+            && manager.has_backing().then(|| manager.backing_revision()) == backing_revision
+    };
+    if let (Some(image), Some(saved)) = (image, registry.projection_seal(&spec.name)) {
+        proof.writer_range = saved.writer_range;
+        proof.sum_exact = saved.sum_exact;
+        if projection_seal(image, spec, chunks, manager, &proof)? == saved {
+            return current(&proof).then_some((proof, None));
+        }
+        proof.writer_range = None;
+        proof.sum_exact = true;
+    }
+    // Only a miss needs scratch for the source pairs, chunk and codec buffers.
+    let _scratch = runtime.try_reserve_query_buffer(manager.count().saturating_mul(128))?;
+    let mut sum = ExactSumBound {
+        scale: 1.0,
+        units: 0.0,
+    };
+    let mut points = Vec::with_capacity(manager.count());
     manager
         .try_for_each_entity(usize::MAX, |entity| {
             let EntityData::Row(row) = &entity.data else {
@@ -1349,10 +1413,11 @@ fn verified_projection(
         }
         remaining = &remaining[n..];
     }
-    (remaining.is_empty()
-        && manager.checkpoint_revisions() == proof.revisions
-        && manager.has_backing().then(|| manager.backing_revision()) == backing_revision)
-        .then_some(proof)
+    if !remaining.is_empty() || !current(&proof) {
+        return None;
+    }
+    let seal = image.and_then(|id| projection_seal(id, spec, chunks, manager, &proof));
+    Some((proof, seal))
 }
 
 /// Read a row field as a non-negative `u64` timestamp, accepting the

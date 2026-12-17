@@ -380,6 +380,7 @@ fn hypertable_to_persisted(
         time_column: hypertable.time_column.clone(),
         chunk_interval_ns: hypertable.chunk_interval_ns,
         default_ttl_ns: hypertable.default_ttl_ns,
+        projection_seal: hypertable.projection_seal,
         chunks: hypertable
             .chunks
             .iter()
@@ -396,6 +397,7 @@ fn hypertable_from_persisted(
         time_column: hypertable.time_column,
         chunk_interval_ns: hypertable.chunk_interval_ns,
         default_ttl_ns: hypertable.default_ttl_ns,
+        projection_seal: hypertable.projection_seal,
         chunks: hypertable
             .chunks
             .into_iter()

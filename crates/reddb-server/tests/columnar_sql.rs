@@ -194,6 +194,58 @@ fn single_file_restores_the_sealed_block_and_rejects_stale_coverage() {
 }
 
 #[test]
+fn verified_paged_reopen_skips_primary_block_decompression() {
+    use reddb_engine::storage::scan_metrics::capture;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("verified.rdb");
+    let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+    {
+        let rt = open();
+        insert_and_seal(&rt, 4096);
+        rt.checkpoint().unwrap();
+        let metadata = rt.db().physical_metadata().unwrap();
+        assert!(metadata.hypertables[0].projection_seal.is_some());
+    }
+    let (rt, boot) = capture(open);
+    assert_eq!(boot.sealed_block_decompressions, 0);
+    check_count(&rt, "ts BETWEEN 2 AND 6", 5, true);
+    check_pair(&rt, "ts BETWEEN 2 AND 6", 5, Value::Integer(340));
+    // Confirm the primary really contains packed rows that a scan decodes.
+    let (_, scan) = capture(|| check_count(&rt, "ts >= 0 AND value >= 0", 4096, false));
+    assert!(scan.sealed_block_decompressions > 0);
+}
+
+#[test]
+fn paged_seal_rejects_another_tables_block_with_identical_timestamps() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("swapped.rdb");
+    let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+    {
+        let rt = open();
+        insert_and_seal(&rt, 8);
+        rt.execute_query("CREATE HYPERTABLE other TIME_COLUMN ts CHUNK_INTERVAL '1h'")
+            .unwrap();
+        rt.execute_query(
+            "INSERT INTO other (ts, value) VALUES (0,1),(1,1),(2,1),(3,1),(4,1),(5,1),(6,1),(7,1)",
+        )
+        .unwrap();
+        assert_eq!(rt.seal_hypertable_chunks("other").unwrap(), 1);
+        rt.checkpoint().unwrap();
+        let db = rt.db();
+        let registry = db.hypertables();
+        let cpu = registry.show_chunks("cpu").pop().unwrap();
+        let other = registry.show_chunks("other").pop().unwrap();
+        let bytes = registry.columnar_block(&other.id).unwrap();
+        assert!(registry.seal_chunk_columnar(&cpu.id, other.columnar_page.unwrap(), bytes));
+        rt.checkpoint().unwrap();
+    }
+    let rt = open();
+    check_count(&rt, "ts BETWEEN 2 AND 6", 5, false);
+    check_pair(&rt, "ts BETWEEN 2 AND 6", 5, Value::Integer(340));
+}
+
+#[test]
 fn equal_row_count_does_not_certify_an_unrelated_snapshot_block() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("different.rdb");

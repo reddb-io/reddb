@@ -258,6 +258,7 @@ struct RegistryInner {
     /// during boot after reading the recorded engine page.
     columnar_blocks: BTreeMap<(String, u64), Arc<Vec<u8>>>,
     sql_projections: BTreeMap<String, Arc<SqlProjection>>,
+    projection_seals: BTreeMap<String, reddb_file::physical_metadata::ProjectionSeal>,
 }
 
 /// A process-local proof of which rows produced these exact immutable blocks.
@@ -300,6 +301,7 @@ impl HypertableRegistry {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
+        guard.projection_seals.remove(&spec.name);
         guard.sql_projections.remove(&spec.name);
         guard.specs.insert(spec.name.clone(), spec);
     }
@@ -329,6 +331,7 @@ impl HypertableRegistry {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
+        guard.projection_seals.remove(name);
         guard.sql_projections.remove(name);
         guard.specs.remove(name)
     }
@@ -342,6 +345,7 @@ impl HypertableRegistry {
             Err(p) => p.into_inner(),
         };
         let spec = guard.specs.get(hypertable)?.clone();
+        guard.projection_seals.remove(hypertable);
         guard.sql_projections.remove(hypertable);
         let start = spec.chunk_start(timestamp_ns);
         let end = spec.chunk_end_exclusive(timestamp_ns);
@@ -550,6 +554,23 @@ impl HypertableRegistry {
         self.seal_shared_block(id, page, Arc::new(bytes))
     }
 
+    pub(crate) fn projection_seal(
+        &self,
+        name: &str,
+    ) -> Option<reddb_file::physical_metadata::ProjectionSeal> {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.projection_seals.get(name).copied()
+    }
+
+    pub(crate) fn remember_projection_seal(
+        &self,
+        name: &str,
+        seal: reddb_file::physical_metadata::ProjectionSeal,
+    ) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.projection_seals.insert(name.to_owned(), seal);
+    }
+
     pub(crate) fn publish_sql_projection(&self, name: &str, projection: SqlProjection) {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         guard
@@ -699,6 +720,7 @@ impl HypertableRegistry {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
+        guard.projection_seals.remove(name);
         guard.sql_projections.remove(name);
         guard.specs.remove(name);
         let keys: Vec<(String, u64)> = guard
