@@ -123,6 +123,22 @@ with open('node.log', 'ab') as log:
 
         with concurrent.futures.ThreadPoolExecutor(len(names)) as pool:
             list(pool.map(deploy, names))
+    # Pod readiness precedes the controller process. Probe from the actual
+    # client before any case starts, without repeating a control or SQL call.
+    docker(*k, "exec", "client", "--", "python", "-c", """
+import json, socket, time
+from pathlib import Path
+deadline = time.monotonic() + 15
+for node in json.loads(Path("config").read_bytes())["nodes"]:
+    while True:
+        try:
+            with socket.create_connection((node, 8080), timeout=1):
+                break
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.1)
+""")
     return k
 
 
