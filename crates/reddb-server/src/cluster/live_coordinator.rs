@@ -2490,6 +2490,48 @@ impl LiveClusterCoordinator {
         peer: ClusterPeerInfo,
         auto_rebalance: bool,
     ) -> RedDBResult<ClusterTopologyReply> {
+        if let Some(member) = self.admit_member(peer).await? {
+            self.prepare_joined_member(&member, auto_rebalance).await?;
+        }
+        Ok(self.build_topology_reply(""))
+    }
+
+    /// HTTP acknowledges committed membership. A slow copy or a failed
+    /// BackfillRange cannot roll back that commitment.
+    pub(crate) fn join_member_for_http(
+        self: &Arc<Self>,
+        peer: ClusterPeerInfo,
+        auto_rebalance: bool,
+    ) -> RedDBResult<&'static str> {
+        self.block_on_cluster(async {
+            let Some(member) = self.admit_member(peer).await? else {
+                return Ok("already_joined");
+            };
+            if !auto_rebalance || member.is_witness {
+                self.prepare_joined_member(&member, false).await?;
+                return Ok("not_requested");
+            }
+            let Some(handle) = self.tokio_handle.get() else {
+                tracing::warn!(node = %member.node_id, "join committed without a cluster runtime for rebalance");
+                self.prepare_joined_member(&member, false).await?;
+                return Ok("not_started");
+            };
+            let coord = Arc::clone(self);
+            handle.spawn(async move {
+                if let Err(error) = coord.prepare_joined_member(&member, true).await {
+                    tracing::warn!(node = %member.node_id, %error, "rebalance failed after committed join");
+                } else {
+                    tracing::info!(node = %member.node_id, "rebalance finished after committed join");
+                }
+            });
+            Ok("scheduled")
+        })?
+    }
+
+    async fn admit_member(
+        self: &Arc<Self>,
+        peer: ClusterPeerInfo,
+    ) -> RedDBResult<Option<ClusterPeerInfo>> {
         if peer.node_id.trim().is_empty() || peer.grpc_addr.trim().is_empty() {
             return Err(RedDBError::InvalidOperation(
                 "join_member requires non-empty `node_id` and `grpc_addr`".into(),
@@ -2505,7 +2547,7 @@ impl LiveClusterCoordinator {
         if self.supervisor.inventory_id().is_some() {
             self.check_inventory_peer(&normalized).map_err(RedDBError::InvalidOperation)?;
             if self.peer_info(&normalized.node_id).is_some() {
-                return Ok(self.build_topology_reply(""));
+                return Ok(None);
             }
             if !self.supervisor.matches_inventory(&normalized.to_supervisor_peer()).await {
                 return Err(RedDBError::InvalidOperation("candidate is unavailable or has a different inventory".into()));
@@ -2540,7 +2582,14 @@ impl LiveClusterCoordinator {
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
         self.apply_catalog_event(event);
+        Ok(Some(normalized))
+    }
 
+    async fn prepare_joined_member(
+        self: &Arc<Self>,
+        normalized: &ClusterPeerInfo,
+        auto_rebalance: bool,
+    ) -> RedDBResult<()> {
         // Push every known collection / hypertable / timeseries DDL to the
         // joining data node so schemas & HypertableRegistry specs are ready
         // before any range backfill arrives.
@@ -2568,8 +2617,7 @@ impl LiveClusterCoordinator {
                 let _ = self.rebalance_cluster_online(None).await?;
             }
         }
-
-        Ok(self.build_topology_reply(""))
+        Ok(())
     }
 
     fn evict_range_if_unowned(
@@ -12051,6 +12099,44 @@ mod tests {
         assert_eq!(failures, ["mirror acknowledgement timeout"]);
         release.send(()).unwrap();
         assert!(delivery.await.unwrap());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn http_join_distinguishes_committed_membership_from_rebalance_start() {
+        use crate::replication::supervisor::{SupervisorConfig, SupervisorMode};
+
+        for (attached, expected) in [(false, "not_started"), (true, "scheduled")] {
+            let dir = tempfile::tempdir().unwrap();
+            let runtime = RedDBRuntime::with_options(crate::RedDBOptions::persistent(
+                dir.path().join("join.rdb"),
+            ))
+            .unwrap();
+            let local = ClusterPeerInfo::data("a", "a:5001", "", "");
+            let config = SupervisorConfig::from_failover_profile(
+                "a",
+                "a:5001",
+                vec![local.to_supervisor_peer()],
+                crate::replication::FailoverProfile::AGGRESSIVE,
+            )
+            .with_mode(SupervisorMode::ShardedCluster);
+            let sup = SupervisorNode::new_data(runtime, config);
+            let cfg = ClusterConfig::new("test", "a", "a:5001", "", "", vec![local]);
+            let coord = LiveClusterCoordinator::new(cfg, sup);
+            if attached {
+                coord
+                    .tokio_handle
+                    .set(tokio::runtime::Handle::current())
+                    .unwrap();
+            }
+            let _ = coord.supervisor.run_election_round().await;
+            assert!(coord.supervisor.is_control_leader());
+            let invalid = ClusterPeerInfo::data("b", "", "", "");
+            assert!(coord.join_member_for_http(invalid, true).is_err());
+            assert!(coord.peer_info("b").is_none());
+            let worker = ClusterPeerInfo::data("b", "127.0.0.1:0", "", "");
+            assert_eq!(coord.join_member_for_http(worker, true).unwrap(), expected);
+            assert!(coord.peer_info("b").is_some());
+        }
     }
 
     #[tokio::test]
