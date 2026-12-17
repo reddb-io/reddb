@@ -40,7 +40,7 @@ the initial contract.
 
 **Mutable table extension (2026-12-17).** Ordinary CREATE TABLE can use a
 complete, clean primary image on embedded standalone paged databases. The
-checkpoint may derive independent signed integer RDCC frames in groups of
+explicit checkpoint may derive independent signed integer RDCC frames in groups of
 2,048 rows. Tables below 4,096 rows are skipped. The existing projection
 floor can raise this threshold, and a zero checkpoint emission budget disables
 the optimization. A checkpoint considers at most 32,768 frames. The extra

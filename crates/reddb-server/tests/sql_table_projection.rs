@@ -103,6 +103,19 @@ fn sql_table_latency() {
     times.sort_unstable();
     println!("point_us p50={} p95={}", times[49], times[94]);
     assert_eq!(rt.result_cache_metrics().0, hits);
+    // Keep diagnostics outside both the first read and timed samples.
+    if std::env::var_os("REDDB_BENCH_VERIFY_PROJECTION").is_some() {
+        for (lo, hi) in [
+            (rows / 10, rows * 9 / 10 - 1),
+            (1000, 1099),
+            (rows, rows + 1),
+        ] {
+            let sql = format!(
+                "SELECT COUNT(*) AS n, SUM(total) AS s FROM vendas WHERE dia BETWEEN {lo} AND {hi}"
+            );
+            assert_eq!(plan(&rt, &sql), "columnar");
+        }
+    }
 }
 
 fn plan(rt: &RedDBRuntime, sql: &str) -> String {
@@ -122,7 +135,8 @@ fn plan(rt: &RedDBRuntime, sql: &str) -> String {
 fn clean_image_tracks_mutation_and_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("table.rdb");
-    let query="SELECT COUNT(*) AS n, COUNT(total) AS valid, SUM(total) AS s FROM vendas WHERE dia BETWEEN 10 AND 20";
+    let query = "SELECT COUNT(*) AS n, COUNT(total) AS valid, SUM(total) AS s \
+                 FROM vendas WHERE dia BETWEEN 10 AND 20";
     let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
     rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
         .unwrap();
@@ -177,7 +191,8 @@ fn nulls_aliases_and_fallback() {
         .unwrap();
     }
     rt.checkpoint().unwrap();
-    let sql="SELECT COUNT(*) AS n, COUNT(p.total) AS c, SUM(p.total) AS s FROM parc p WHERE p.dia BETWEEN 2047 AND 2049";
+    let sql = "SELECT COUNT(*) AS n, COUNT(p.total) AS c, SUM(p.total) AS s \
+               FROM parc p WHERE p.dia BETWEEN 2047 AND 2049";
     assert_eq!(plan(&rt, sql), "columnar");
     let result = rt.execute_query(sql).unwrap().result;
     for (col, n) in [("n", 3), ("c", 2), ("s", -6)] {
@@ -217,8 +232,8 @@ fn independent_frames_on_a_wide_table() {
         .join(",");
     rt.execute_query(&format!("CREATE TABLE wide ({ddl}, note TEXT)"))
         .unwrap();
-    for base in (0..4100).step_by(100) {
-        let values = (base..base + 100)
+    for base in (0..4100).step_by(50) {
+        let values = (base..base + 50)
             .map(|i| {
                 let cells = (0..50)
                     .map(|k| (i + k).to_string())
@@ -308,4 +323,66 @@ fn damaged_frame_discards_the_partial_sum() {
         rt.execute_query(query).unwrap().result.records[0].get("s"),
         Some(&Value::Integer(expected))
     );
+}
+
+#[test]
+fn non_standalone_roles_keep_the_row_path() {
+    use reddb_server::ReplicationRole;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("roles.rdb");
+    let sql = "SELECT SUM(total) AS s FROM vendas WHERE dia BETWEEN 10 AND 20";
+    for role in [
+        ReplicationRole::Primary,
+        ReplicationRole::Replica {
+            primary_addr: "http://127.0.0.1:1".into(),
+        },
+    ] {
+        let mut options = RedDBOptions::persistent(&path);
+        let primary = matches!(role, ReplicationRole::Primary);
+        options.replication.role = role;
+        let rt = RedDBRuntime::with_options(options).unwrap();
+        if primary {
+            seed(&rt, 5000);
+            rt.checkpoint().unwrap();
+        }
+        let key = format!("table.rdcc.v1.{}", blake3::hash(b"vendas").to_hex());
+        assert!(rt
+            .db()
+            .store()
+            .try_get_storage_metadata(&key)
+            .unwrap()
+            .is_none());
+        assert_eq!(plan(&rt, sql), "rows");
+        assert_eq!(
+            rt.execute_query(sql).unwrap().result.records[0].get("s"),
+            Some(&Value::Integer(165))
+        );
+    }
+}
+
+#[test]
+fn policies_hide_projection_and_io() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join("policy.rdb")))
+        .unwrap();
+    seed(&rt, 5000);
+    rt.checkpoint().unwrap();
+    rt.execute_query("CREATE POLICY visible ON vendas FOR SELECT USING (dia = 1)")
+        .unwrap();
+    rt.execute_query("ALTER TABLE vendas ENABLE ROW LEVEL SECURITY")
+        .unwrap();
+    let r = rt
+        .execute_query("EXPLAIN ANALYZE SELECT COUNT(*) FROM vendas WHERE dia = 1")
+        .unwrap()
+        .result;
+    for field in [
+        "table_scan",
+        "column_pages_bytes",
+        "fallback_reason",
+        "columnar_batches",
+        "columnar_rows",
+        "columnar_groups_skipped",
+    ] {
+        assert_eq!(r.records[0].get(field), Some(&Value::Null));
+    }
 }
