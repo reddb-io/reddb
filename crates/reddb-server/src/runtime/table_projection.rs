@@ -8,16 +8,18 @@ use crate::storage::query::batch::{column_batch_from_block, ColumnVector, BATCH_
 use crate::storage::unified::column_block::{write_column_block, ColumnInput};
 use crate::storage::unified::segment_codec::ColumnSemantics;
 use crate::storage::unified::SegmentManager;
+use reddb_engine::storage::collection_read::EncodedRecord;
 use reddb_types::types::DataType;
 use serde::{Deserialize, Serialize};
 
+const GROUP_BUFFER: usize = 2 << 20;
 const MAX_FRAMES: usize = 32768;
 const MAX_FRAME_BYTES: usize = BATCH_SIZE * 20;
 const MAX_MANIFEST_BYTES: usize = 8 << 20;
 const VALID: u32 = u32::MAX;
 const EXACT: u64 = 1 << 53;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Frame {
     page: u32,
     len: u32,
@@ -25,6 +27,11 @@ pub(super) struct Frame {
     pub min: i64,
     pub max: i64,
     pub nulls: usize,
+    #[serde(default)]
+    absolute: u64,
+    // Owned by the old directory until publication. Never discard it on abort.
+    #[serde(skip)]
+    reused: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -38,6 +45,11 @@ pub(super) struct Column {
 #[derive(Serialize, Deserialize)]
 pub(super) struct Manifest {
     source: String,
+    // Legacy directories remain readable but cannot lend frames.
+    #[serde(default)]
+    groups: Vec<String>,
+    #[serde(skip)]
+    seal: String,
     pub rows: usize,
     pub writers: Option<(u64, u64)>,
     pub columns: Vec<Column>,
@@ -52,6 +64,11 @@ fn source(contract: &CollectionContract, manager: &SegmentManager) -> Option<Str
     let mut hash = blake3::Hasher::new_derive_key("RedDB SQL table RDCC v1");
     hash.update(&root.to_le_bytes());
     hash.update(&image);
+    bind_schema(&mut hash, contract);
+    Some(hash.finalize().to_hex().to_string())
+}
+
+fn bind_schema(hash: &mut blake3::Hasher, contract: &CollectionContract) {
     hash.update(&contract.version.to_le_bytes());
     hash.update(&contract.created_at_unix_ms.to_le_bytes());
     for name in std::iter::once(&contract.name).chain(
@@ -63,7 +80,6 @@ fn source(contract: &CollectionContract, manager: &SegmentManager) -> Option<Str
         hash.update(&(name.len() as u64).to_le_bytes());
         hash.update(name.as_bytes());
     }
-    Some(hash.finalize().to_hex().to_string())
 }
 
 pub(super) fn eligible(rt: &RedDBRuntime, c: &CollectionContract, rows: usize) -> bool {
@@ -112,9 +128,11 @@ impl Manifest {
         if blake3::hash(json.as_bytes()).to_hex().as_str() != seal {
             return None;
         }
-        let manifest: Self = ::serde_json::from_str(json).ok()?;
+        let mut manifest: Self = ::serde_json::from_str(json).ok()?;
+        manifest.seal = seal.to_owned();
         let groups = manifest.rows.div_ceil(BATCH_SIZE);
         (groups.saturating_mul(manifest.columns.len()) <= MAX_FRAMES
+            && (manifest.groups.is_empty() || manifest.groups.len() == groups)
             && manifest.columns.iter().all(|c| c.frames.len() == groups))
         .then_some(manifest)
     }
@@ -215,8 +233,9 @@ impl Buffer {
             min,
             max,
             nulls: self.nulls,
+            absolute: std::mem::take(&mut self.absolute),
+            reused: false,
         });
-        col.exact = self.absolute <= EXACT;
         self.values.clear();
         self.valid.clear();
         self.nulls = 0;
@@ -264,28 +283,47 @@ impl RedDBRuntime {
                 })
                 .collect();
             let frames = rows.div_ceil(BATCH_SIZE).saturating_mul(columns.len());
-            if frames == 0 || frames > budget {
+            if frames == 0 || frames > MAX_FRAMES {
                 continue;
             }
             let Some(identity) = source(&c, &manager) else {
                 continue;
             };
-            if Manifest::load(&db, &c, &manager).is_some() {
-                continue;
-            }
-            let Some(_scratch) =
-                self.try_reserve_query_buffer(columns.len() * MAX_FRAME_BYTES + frames * 512)
-            else {
+            let Some(_scratch) = self.try_reserve_query_buffer(
+                GROUP_BUFFER + columns.len() * MAX_FRAME_BYTES + frames * 1024,
+            ) else {
                 continue;
             };
-            budget -= frames;
+            let old = Manifest::stored(&db, &c.name);
+            if old
+                .as_ref()
+                .is_some_and(|m| m.source == identity && m.rows == rows)
+            {
+                continue;
+            }
+            let reusable = old.as_ref().filter(|m| {
+                !m.groups.is_empty()
+                    && m.columns.len() == columns.len()
+                    && m.columns
+                        .iter()
+                        .zip(&columns)
+                        .all(|(left, right)| left.id == right.id && left.name == right.name)
+            });
+            if frames > budget && reusable.is_none() {
+                continue;
+            }
             let mut manifest = Manifest {
                 source: identity,
+                groups: Vec::new(),
+                seal: String::new(),
                 rows,
                 writers: None,
                 columns,
             };
-            if manifest.build(&db, &manager).is_none() {
+            if manifest
+                .build(&db, &manager, &c, reusable, &mut budget)
+                .is_none()
+            {
                 manifest.discard(&db);
                 continue;
             }
@@ -299,6 +337,9 @@ impl RedDBRuntime {
                     .and_then(|current| source(&current, &manager))
                     .as_ref()
                     != Some(&manifest.source)
+                // A competing publisher may have retired our borrowed pages.
+                || Manifest::stored(&db, &c.name).as_ref().map(|m| &m.seal)
+                    != old.as_ref().map(|m| &m.seal)
                 || manager.count() != rows
                 || !eligible(self, &c, rows)
             {
@@ -320,7 +361,7 @@ impl RedDBRuntime {
             let record = format!("{}:{json}", blake3::hash(json.as_bytes()).to_hex());
             // Control metadata follows the same WAL as the catalog. Never
             // reclaim on an uncertain publication outcome.
-            replace(db.as_ref(), &c.name, record);
+            replace(db.as_ref(), &c.name, record, Some(&manifest));
         }
     }
 }
@@ -329,7 +370,7 @@ impl RedDBRuntime {
 // directory verifies the full frame digest before decoding, even if its
 // pages have since been recycled. Never free locations based on an
 // unverified catalog entry (for instance after importing a logical backup).
-fn replace(db: &RedDB, name: &str, record: String) {
+fn replace(db: &RedDB, name: &str, record: String, next: Option<&Manifest>) {
     let store = db.store();
     let previous = Manifest::stored(db, name);
     if previous.is_none() && record.is_empty() {
@@ -343,8 +384,18 @@ fn replace(db: &RedDB, name: &str, record: String) {
     }
     let Some(previous) = previous else { return };
     let Some(pager) = store.pager() else { return };
+    let retained: std::collections::HashSet<_> = next
+        .iter()
+        .flat_map(|m| &m.columns)
+        .flat_map(|c| &c.frames)
+        .filter(|f| f.reused)
+        .map(|f| f.page)
+        .collect();
     let mut pages = Vec::new();
     for frame in previous.columns.iter().flat_map(|c| &c.frames) {
+        if retained.contains(&frame.page) {
+            continue;
+        }
         let Some(loc) = frame.location() else { return };
         let Ok(Some(bytes)) = db.read_column_block_page(loc) else {
             return;
@@ -362,60 +413,148 @@ fn replace(db: &RedDB, name: &str, record: String) {
 impl RedDB {
     pub(crate) fn remove_table_projection(&self, name: &str) {
         if self.options().supports_disk_residency() {
-            replace(self, name, String::new());
+            replace(self, name, String::new(), None);
         }
     }
 }
 
 impl Manifest {
-    fn build(&mut self, db: &RedDB, manager: &SegmentManager) -> Option<()> {
+    // Fingerprint ordered physical records before decoding. The key, record
+    // boundary and MVCC bytes all matter, even for equal-sized replacements.
+    fn build(
+        &mut self,
+        db: &RedDB,
+        manager: &SegmentManager,
+        contract: &CollectionContract,
+        previous: Option<&Manifest>,
+        budget: &mut usize,
+    ) -> Option<()> {
+        let store = db.store();
+        let (base, limit, revision) = {
+            let _publication = store.vault_publication_lock.lock();
+            if source(contract, manager)? != self.source {
+                return None;
+            }
+            (
+                manager.backing_source()?,
+                manager.backing_read_bytes_max()?,
+                manager.backing_revision(),
+            )
+        };
+        let mut cursor = base.cursor().ok()?;
+        let version = store.format_version();
+        let mut seed = blake3::Hasher::new_derive_key("RedDB SQL ordered row group v1");
+        seed.update(&version.to_le_bytes());
+        bind_schema(&mut seed, contract);
         let mut buffers: Vec<Buffer> = self.columns.iter().map(|_| Buffer::default()).collect();
-        let mut covered = 0;
-        let revisions = manager.checkpoint_revisions();
-        let backing = manager.backing_revision();
-        manager
-            .try_for_each_entity(usize::MAX, |entity| {
-                let EntityData::Row(row) = &entity.data else {
-                    return false;
-                };
-                if covered >= self.rows
-                    || !matches!(entity.kind, EntityKind::TableRow { .. })
-                    || entity.branch_version().is_some()
-                    || !SegmentManager::scan_entity_visible(None, entity)
-                    || matches!(row.get_field("body"), Some(Value::Json(_)))
-                {
-                    return false;
+        let mut pending = Vec::with_capacity(BATCH_SIZE);
+        let mut reused = false;
+        for group in 0..self.rows.div_ceil(BATCH_SIZE) {
+            let rows = (self.rows - group * BATCH_SIZE).min(BATCH_SIZE);
+            let mut digest = seed.clone();
+            digest.update(&(group as u64).to_le_bytes());
+            let mut candidate = previous.filter(|old| old.groups.get(group).is_some());
+            let mut bytes = 0usize;
+            for _ in 0..rows {
+                let record = cursor.next_record(limit).ok()??;
+                digest.update(&record.id.raw().to_le_bytes());
+                digest.update(&(record.bytes.len() as u64).to_le_bytes());
+                digest.update(&record.bytes);
+                // Wide rows can exceed the scratch allowance. Stream the
+                // remainder through the ordinary builder in that case.
+                if bytes.saturating_add(record.bytes.capacity()) > GROUP_BUFFER {
+                    candidate = None;
+                    self.decode_pending(manager, &mut buffers, &mut pending, version, limit)?;
+                    bytes = 0;
                 }
-                if entity.xmin != 0 {
-                    let (lo, hi) = self.writers.get_or_insert((entity.xmin, entity.xmin));
-                    *lo = (*lo).min(entity.xmin);
-                    *hi = (*hi).max(entity.xmin);
+                bytes = bytes.saturating_add(record.bytes.capacity());
+                pending.push(record);
+            }
+            self.groups.push(digest.finalize().to_hex().to_string());
+            if let Some(old) = candidate.filter(|old| old.groups[group] == self.groups[group]) {
+                pending.clear();
+                for (column, prior) in self.columns.iter_mut().zip(&old.columns) {
+                    let mut frame = prior.frames[group].clone();
+                    frame.reused = true;
+                    column.frames.push(frame);
                 }
-                for (buffer, col) in buffers.iter_mut().zip(&mut self.columns) {
-                    if buffer.push(row.get_field(&col.name)).is_none() {
-                        return false;
-                    }
-                    if ((covered + 1) % BATCH_SIZE == 0 || covered + 1 == self.rows)
-                        && buffer.emit(db, col).is_none()
-                    {
-                        return false;
-                    }
-                }
-                covered += 1;
-                true
-            })
-            .ok()?;
-        (covered == self.rows
-            && revisions == manager.checkpoint_revisions()
-            && backing == manager.backing_revision())
-        .then_some(())
+                reused = true;
+                continue;
+            }
+            *budget = budget.checked_sub(self.columns.len())?;
+            self.decode_pending(manager, &mut buffers, &mut pending, version, limit)?;
+            for (buf, col) in buffers.iter_mut().zip(&mut self.columns) {
+                buf.emit(db, col)?;
+            }
+        }
+        if cursor.peek_id().ok()?.is_some() || revision != manager.backing_revision() {
+            return None;
+        }
+        if reused {
+            // A superset can only reject additional snapshots.
+            if let Some((lo, hi)) = previous?.writers {
+                self.include_writer(lo);
+                self.include_writer(hi);
+            }
+        }
+        for column in &mut self.columns {
+            column.exact = column
+                .frames
+                .iter()
+                .fold(0u64, |total, f| total.saturating_add(f.absolute))
+                <= EXACT;
+        }
+        Some(())
+    }
+
+    fn include_writer(&mut self, xid: u64) {
+        if xid != 0 {
+            let (lo, hi) = self.writers.get_or_insert((xid, xid));
+            *lo = (*lo).min(xid);
+            *hi = (*hi).max(xid);
+        }
+    }
+
+    fn decode_pending(
+        &mut self,
+        manager: &SegmentManager,
+        buffers: &mut [Buffer],
+        pending: &mut Vec<EncodedRecord>,
+        version: u32,
+        limit: usize,
+    ) -> Option<()> {
+        reddb_engine::storage::scan_metrics::record_projection_rows(pending.len() as u64);
+        for record in pending.drain(..) {
+            let (mut entity, _) = record.decode_with_budget(version, limit).ok()?;
+            manager.restore_owned_row_schemas(std::iter::once(&mut entity));
+            let EntityData::Row(row) = &entity.data else {
+                return None;
+            };
+            if !matches!(entity.kind, EntityKind::TableRow { .. })
+                || entity.branch_version().is_some()
+                || !SegmentManager::scan_entity_visible(None, &entity)
+                || matches!(row.get_field("body"), Some(Value::Json(_)))
+            {
+                return None;
+            }
+            self.include_writer(entity.xmin);
+            for (buffer, column) in buffers.iter_mut().zip(&self.columns) {
+                buffer.push(row.get_field(&column.name))?;
+            }
+        }
+        Some(())
     }
 
     // Only newly allocated extents that were never offered for publication.
     fn discard(&self, db: &RedDB) {
         let store = db.store();
         let Some(pager) = store.pager() else { return };
-        for frame in self.columns.iter().flat_map(|c| &c.frames) {
+        for frame in self
+            .columns
+            .iter()
+            .flat_map(|c| &c.frames)
+            .filter(|f| !f.reused)
+        {
             for page in frame.page..frame.page + frame.pages() as u32 {
                 let _ = pager.free_page(page);
             }

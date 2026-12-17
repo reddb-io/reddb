@@ -57,6 +57,10 @@ fn sql_table_latency() {
         rt.checkpoint().unwrap();
         println!("checkpoint {:?}", start.elapsed());
     }
+    measure_sql(&rt, &path, &phase, rows);
+}
+
+fn measure_sql(rt: &RedDBRuntime, path: &std::path::Path, phase: &str, rows: usize) {
     println!("data_bytes {}", path.metadata().unwrap().len());
     let hits = rt.result_cache_metrics().0;
     for (label, lo, hi) in [
@@ -113,7 +117,7 @@ fn sql_table_latency() {
             let sql = format!(
                 "SELECT COUNT(*) AS n, SUM(total) AS s FROM vendas WHERE dia BETWEEN {lo} AND {hi}"
             );
-            assert_eq!(plan(&rt, &sql), "columnar");
+            assert_eq!(plan(rt, &sql), "columnar");
         }
     }
 }
@@ -432,4 +436,235 @@ fn no_partial_projection_when_budget_is_exhausted() {
         .try_get_storage_metadata(&key)
         .unwrap()
         .is_none());
+}
+
+// Run this identical harness against both revisions. Prepare the input once,
+// then clone the closed database (including WAL) for each independent arm.
+#[test]
+#[ignore = "controlled file-backed checkpoint and OLTP benchmark"]
+fn checkpoint_oltp() {
+    let path = std::path::PathBuf::from(std::env::var_os("REDDB_SQL_TABLE_BENCH_CHILD").unwrap());
+    let phase = std::env::var("REDDB_SQL_TABLE_PHASE").unwrap();
+    let rows = std::env::var("REDDB_BENCH_ROWS").map_or(1_000_000, |n| n.parse::<usize>().unwrap());
+    let initial = rows - 3000;
+    assert_eq!(path.exists(), phase != "seed");
+    let mut opts = RedDBOptions::persistent(&path);
+    let projected = std::env::var_os("REDDB_BENCH_ROW_ONLY").is_none();
+    if !projected {
+        opts = opts.with_checkpoint_columnar_emission_budget_chunks(0);
+    }
+    let now = Instant::now();
+    let rt = RedDBRuntime::with_options(opts).unwrap();
+    println!(
+        "open {phase} {}us pid={}",
+        now.elapsed().as_micros(),
+        std::process::id()
+    );
+    rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+        .unwrap();
+    let checkpoint = |name: &str| {
+        let start = Instant::now();
+        let (_, metrics) =
+            reddb_engine::storage::scan_metrics::capture(|| rt.checkpoint().unwrap());
+        println!(
+            "cp {name} {}us file={} logical={} bytes={}",
+            start.elapsed().as_micros(),
+            metrics.file_page_reads,
+            metrics.logical_page_reads,
+            path.metadata().unwrap().len()
+        );
+    };
+    if phase == "seed" {
+        seed(&rt, initial);
+        checkpoint("seed");
+        return;
+    }
+    let record = |name: &str, mut times: Vec<u128>| {
+        times.sort_unstable();
+        let n = times.len();
+        println!(
+            "oltp {name} n={n} p50={} p95={} p99={} total_us={}",
+            times[n / 2 - 1],
+            times[(95 * n).div_ceil(100) - 1],
+            times[(99 * n).div_ceil(100) - 1],
+            times.iter().sum::<u128>()
+        );
+    };
+    let points = |label: &str, n: usize| {
+        let mut times = Vec::new();
+        for i in 0..1000 {
+            let id = i * 9973 % n;
+            let sql = format!("SELECT * FROM vendas WHERE id = {id}");
+            let start = Instant::now();
+            let result = rt.execute_query(&sql).unwrap().result;
+            times.push(start.elapsed().as_micros());
+            assert_eq!(result.records.len(), 1);
+        }
+        record(label, times);
+    };
+    if phase == "append" {
+        checkpoint("first");
+        points("point_before", initial);
+        let mut times = Vec::new();
+        for round in 0..3 {
+            for i in initial + round * 1000..initial + (round + 1) * 1000 {
+                let sql = format!(
+                    "INSERT INTO vendas (id,dia,loja,total,nota) VALUES ({i},{i},{},{},'pedido')",
+                    i % 100,
+                    i % 1009
+                );
+                let start = Instant::now();
+                rt.execute_query(&sql).unwrap();
+                times.push(start.elapsed().as_micros());
+            }
+            checkpoint("append");
+        }
+        record("insert", times);
+        checkpoint("idle");
+        measure_sql(&rt, &path, "checkpoint", rows);
+        points("point_after", rows);
+        return;
+    }
+    if phase == "restart" {
+        measure_sql(&rt, &path, "restart", rows);
+        return;
+    }
+    assert_eq!(phase, "write");
+    points("point_reopen", rows);
+    for (name, template) in [
+        ("update", "UPDATE vendas SET total = 10000 WHERE id = "),
+        ("delete", "DELETE FROM vendas WHERE id = "),
+    ] {
+        let mut times = Vec::new();
+        for i in 0..100 {
+            let sql = format!("{template}{}", i * 9973 % rows);
+            let start = Instant::now();
+            rt.execute_query(&sql).unwrap();
+            times.push(start.elapsed().as_micros());
+        }
+        record(name, times);
+        checkpoint(name);
+        let query = "SELECT COUNT(*) AS n, SUM(total) AS s FROM vendas";
+        let expected_count = rows - if name == "delete" { 100 } else { 0 };
+        let expected_sum = (0..rows).map(|i| i % 1009).sum::<usize>()
+            - (0..100).map(|i| (i * 9973 % rows) % 1009).sum::<usize>()
+            + if name == "update" { 1_000_000 } else { 0 };
+        let result = rt.execute_query(query).unwrap().result;
+        assert_eq!(
+            result.records[0].get("n"),
+            Some(&Value::Integer(expected_count as i64))
+        );
+        assert_eq!(
+            result.records[0].get("s"),
+            Some(&Value::Integer(expected_sum as i64))
+        );
+        println!("write_plan {name} {}", plan(&rt, query));
+    }
+}
+
+fn frame_pages(rt: &RedDBRuntime) -> Vec<Vec<u64>> {
+    let store = rt.db().store();
+    let key = format!("table.rdcc.v1.{}", blake3::hash(b"vendas").to_hex());
+    let Some(Value::Text(record)) = store.try_get_storage_metadata(&key).unwrap() else {
+        return Vec::new();
+    };
+    let manifest: serde_json::Value =
+        serde_json::from_str(record.split_once(':').unwrap().1).unwrap();
+    manifest["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|col| {
+            col["frames"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|frame| frame["page"].as_u64().unwrap())
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn append_reuses_complete_groups_across_restart_with_only_tail_budget() {
+    use reddb_engine::storage::scan_metrics::capture;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("append.rdb");
+    let sql = "SELECT SUM(total) AS s FROM vendas";
+    let open = |budget| {
+        RedDBRuntime::with_options(
+            RedDBOptions::persistent(&path).with_checkpoint_columnar_emission_budget_chunks(budget),
+        )
+        .unwrap()
+    };
+    let rt = open(20);
+    seed(&rt, 5000);
+    let (_, initial) = capture(|| rt.checkpoint().unwrap());
+    assert_eq!(initial.projection_rows_checked, 5000);
+    let old = frame_pages(&rt);
+    assert_eq!(old.len(), 4);
+    drop(rt);
+    let rt = open(4);
+    rt.execute_query("INSERT INTO vendas (id,dia,loja,total,nota) VALUES (5000,5000,0,42,'extra')")
+        .unwrap();
+    assert_eq!(plan(&rt, sql), "rows");
+    let (_, work) = capture(|| rt.checkpoint().unwrap());
+    assert_eq!(work.projection_rows_checked, 5001 - 4096);
+    let new = frame_pages(&rt);
+    for (a, b) in old.iter().zip(&new) {
+        assert_eq!(&a[..2], &b[..2]);
+        assert_ne!(a[2], b[2]);
+    }
+    let (_, idle) = capture(|| rt.checkpoint().unwrap());
+    assert_eq!(idle.projection_rows_checked, 0);
+    assert_eq!(new, frame_pages(&rt));
+    drop(rt);
+    let rt = open(4);
+    assert_eq!(plan(&rt, sql), "columnar");
+    let sum = (0..5000).map(|i| i % 1009).sum::<i64>() + 42;
+    assert_eq!(
+        rt.execute_query(sql).unwrap().result.records[0].get("s"),
+        Some(&Value::Integer(sum))
+    );
+}
+
+#[test]
+fn abandoned_incremental_build_keeps_borrowed_pages_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("abort.rdb");
+    let open = |budget| {
+        RedDBRuntime::with_options(
+            RedDBOptions::persistent(&path).with_checkpoint_columnar_emission_budget_chunks(budget),
+        )
+        .unwrap()
+    };
+    let rt = open(20);
+    seed(&rt, 6000);
+    rt.checkpoint().unwrap();
+    let original = frame_pages(&rt);
+    drop(rt);
+    let rt = open(4);
+    let values = (6000..6300)
+        .map(|i| format!("({i},{i},0,42,'new')"))
+        .collect::<Vec<_>>()
+        .join(",");
+    rt.execute_query(&format!(
+        "INSERT INTO vendas (id,dia,loja,total,nota) VALUES {values}"
+    ))
+    .unwrap();
+    rt.checkpoint().unwrap();
+    assert_eq!(frame_pages(&rt), original);
+    let sql = "SELECT SUM(total) AS s FROM vendas";
+    assert_eq!(plan(&rt, sql), "rows");
+    drop(rt);
+    let rt = open(8);
+    rt.checkpoint().unwrap();
+    assert_eq!(plan(&rt, sql), "columnar");
+    assert_eq!(frame_pages(&rt)[0][..2], original[0][..2]);
+    assert_eq!(
+        rt.execute_query(sql).unwrap().result.records[0].get("s"),
+        Some(&Value::Integer(
+            (0..6000).map(|i| i % 1009).sum::<i64>() + 300 * 42
+        ))
+    );
 }
