@@ -195,11 +195,8 @@ impl LiveClusterCoordinator {
         *shared = Some(Arc::new(next));
     }
 
-    // Speculate only on a bounded, plain table. A prepared hash is never
-    // promotion evidence. The normal physical scan rechecks each ID after
-    // the election, including deletions, mutations and backing changes.
-    pub(crate) fn prepare_election_ranges(&self, term: u64) {
-        let ranges: Vec<_> = self
+    fn election_ranges(&self) -> Vec<RangeOwnership> {
+        let mut ranges: Vec<_> = self
             .catalog
             .read()
             .entries()
@@ -214,7 +211,17 @@ impl LiveClusterCoordinator {
             .take(4)
             .cloned()
             .collect();
-        for range in ranges {
+        // The election may end before all four scans finish. A waiting
+        // owner can reuse its result even if a different peer wins.
+        ranges.sort_by_cached_key(|r| (!self.batch_waiting(r), r.owner() != &self.local_identity));
+        ranges
+    }
+
+    // Speculate only on a bounded, plain table. A prepared hash is never
+    // promotion evidence. The normal physical scan rechecks each ID after
+    // the election, including deletions, mutations and backing changes.
+    pub(crate) fn prepare_election_ranges(&self, term: u64) {
+        for range in self.election_ranges() {
             if self.supervisor.is_stopped() || self.supervisor.current_term() != term {
                 break;
             }
@@ -251,7 +258,17 @@ impl LiveClusterCoordinator {
                     })
             })
         {
-            return None;
+            // A returning peer can request a vacancy before the first
+            // election scan. Warm only a range with a retained WAL tip.
+            // This is a hint. The owner still has to prove the full suffix.
+            let lsn = self.local_range_applied_lsn(&wire.collection, wire.range_id);
+            if lsn == 0
+                || !self.recovery_wal.lock().batches.iter().rev().any(|b| {
+                    b.range == wire.range_id && b.collection == wire.collection && b.last == lsn
+                })
+            {
+                return None;
+            }
         }
         let lock = self.range_write_lock(&wire.collection, wire.range_id);
         let _guard = lock.try_lock()?;
@@ -313,6 +330,56 @@ mod tests {
     use super::super::super::tests::two_mirrored_ranges;
     use super::*;
     use crate::storage::{Metadata, MetadataValue};
+
+    #[test]
+    fn election_hashes_prioritize_the_waiting_range_before_catalog_order() {
+        let (peer, lower, upper) = two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
+        for range in [&lower, &upper] {
+            peer.catalog
+                .write()
+                .apply_update(range.update_replicas([peer.local_identity.clone()]))
+                .unwrap();
+        }
+        assert_eq!(peer.election_ranges()[0].range_id(), lower.range_id());
+        peer.blocked_batches.lock().insert(("kv".into(), 1), 1);
+        let first = peer.election_ranges();
+        assert_eq!(first[0].range_id(), upper.range_id());
+        assert_eq!(first[1].range_id(), lower.range_id());
+    }
+
+    #[test]
+    fn cold_vacancy_warms_only_with_a_retained_wal_tip() {
+        let rt = RedDBRuntime::in_memory().unwrap();
+        rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
+            .unwrap();
+        rt.execute_query(r#"INSERT INTO "kv" (id) VALUES (2),(3),(6),(12)"#)
+            .unwrap();
+        let (peer, lower, _) = two_mirrored_ranges(rt.clone());
+        assert!(peer.runtime.set(rt.clone()).is_ok());
+        let owner = lower.transfer_to(
+            peer.local_identity.clone(),
+            [node_identity_for_id("node-3")],
+        );
+        let wire = WireRangeOwnership::from_range(&owner);
+        peer.apply_catalog_event(ClusterCatalogEvent::FailoverRanges {
+            ranges: vec![wire.clone()],
+        });
+        let range = wire.to_range_ownership().unwrap();
+        let cold = || peer.range_hashes(&range, &wire, false);
+        peer.record_local_range_watermark("kv", 0, 1, 2, wire.ownership_epoch);
+        let record = |n| super::super::super::tests::mirror_row(n, wire.ownership_epoch);
+        peer.encode_for_mirrors(&[record(1)], 1);
+        assert!(cold().is_none());
+        peer.encode_for_mirrors(&[record(2)], 1);
+        let (lsn, hashes) = cold().unwrap();
+        assert_eq!(lsn, 2);
+        let rows = peer.snapshot_rows(&rt.db().store(), &wire, 1).unwrap();
+        assert_eq!(
+            fold_hashes(hashes, &BTreeSet::new()),
+            digests(&rt, &rows, &BTreeSet::new())
+        );
+        assert_eq!(peer.local_range_applied_lsn("kv", 0), 2);
+    }
 
     #[test]
     fn election_prepares_a_finished_copy_without_admitting_it() {

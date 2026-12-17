@@ -1258,6 +1258,7 @@ impl RedDBRuntime {
         // data is not backfilled before readiness. Queries scan until the next
         // checkpoint publishes the projection.
         runtime.prepare_paged_counts()?;
+        runtime.revalidate_sealed_projections();
 
         // Anonymous access is the most consequential posture an operator can
         // choose. Record it before reserving the user-ID floor so the boot-time

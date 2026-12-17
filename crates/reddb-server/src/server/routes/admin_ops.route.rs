@@ -738,8 +738,13 @@ fn admin_cluster_join(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<Ht
     } else {
         crate::cluster::ClusterPeerInfo::data(node_id, grpc_addr, http_addr, redwire_addr)
     };
-    match coord.join_member_with_options_blocking(peer, auto_rebalance) {
-        Ok(_) => Some(json_response(200, coord.topology_json(""))),
+    match coord.join_member_for_http(peer, auto_rebalance) {
+        Ok(status) => {
+            let mut topology = coord.topology_json("");
+            topology["join_status"] = crate::json::Value::String("committed".into());
+            topology["rebalance_status"] = crate::json::Value::String(status.into());
+            Some(json_response(200, topology))
+        }
         Err(err) => Some(json_error(500, &err.to_string())),
     }
 }

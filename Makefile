@@ -26,6 +26,7 @@ help:
 	@echo "  make test-persistent-grimms - Run the Grimms-scale persistent storage fixture"
 	@echo "  make test-chaos    - Run local chaos tests"
 	@echo "  make test-chaos-all - Run local chaos, drill, replication harness, and storage fault tests"
+	@echo "  make test-chaos-membership - Check rotating partitions, join and drain during writes"
 	@echo "  make test-storage-apocalypse - Run page reuse, crash, growth and transaction regressions"
 	@echo "  make test-dst-storage - Run seeded storage fault recovery tests"
 	@echo "  make test-dst-sweep - Run ignored DST replication seed sweep"
@@ -126,7 +127,13 @@ test-chaos-replication:
 test-chaos-all:
 	./scripts/cargo-fast.sh test --locked --test grouped_chaos_drill_persistence --no-fail-fast
 	$(MAKE) test-chaos-replication
+	$(MAKE) test-chaos-membership
 	$(MAKE) test-dst-storage
+
+.PHONY: test-chaos-membership
+test-chaos-membership:
+	cargo test --locked -p reddb-io-server --lib chaos_live_set_
+	cargo test --locked -p reddb-io-server --test multi_writer_cluster_drill_e2e chaos_live_set_
 
 # Storage regressions are deliberately non-ignored and fail this target on any loss,
 # duplicate allocation, growth beyond the warmup plateau, or checkpoint regression.

@@ -307,7 +307,16 @@ fn owner_suffix(
     snapshot: &[ChangeRecord],
     predecessor_lsn: u64,
 ) -> Option<BTreeSet<u64>> {
-    let (mut rows, ids) = checked_suffix(req, predecessor_lsn)?;
+    let checked = checked_suffix(req, predecessor_lsn)?;
+    finish_owner_suffix(req, snapshot, predecessor_lsn, checked)
+}
+
+fn finish_owner_suffix(
+    req: &mut ClusterRangeWalRequest,
+    snapshot: &[ChangeRecord],
+    predecessor_lsn: u64,
+    (mut rows, ids): (Vec<ChangeRecord>, BTreeSet<u64>),
+) -> Option<BTreeSet<u64>> {
     if predecessor_lsn == 0 && rows.iter().all(|r| r.term == req.term) {
         return Some(ids);
     }
@@ -368,6 +377,8 @@ fn checked_suffix(
     {
         return None;
     }
+    #[cfg(test)]
+    tests::SUFFIX_DECODES.with(|count| count.set(count.get() + 1));
     let rows = decode_change_batch_binary(&req.wal).ok()?;
     let mut inserted = BTreeSet::new();
     for (offset, r) in rows.iter().enumerate() {
@@ -686,7 +697,7 @@ impl LiveClusterCoordinator {
         req: &mut ClusterRangeWalRequest,
         predecessor_lsn: u64,
     ) -> Option<BTreeSet<u64>> {
-        let (_, ids) = checked_suffix(req, predecessor_lsn)?;
+        let (rows, ids) = checked_suffix(req, predecessor_lsn)?;
         let runtime = self.runtime_ref().ok()?;
         let manager = runtime.snapshot_manager();
         let store = runtime.db().store();
@@ -702,7 +713,7 @@ impl LiveClusterCoordinator {
             return None;
         }
         let mut images = Vec::with_capacity(ids.len());
-        for id in ids {
+        for &id in &ids {
             let entity = coll.try_get(EntityId::new(id), usize::MAX).ok()??;
             if entity.id.raw() != id
                 || !plain_entity(&entity, &req.collection)
@@ -731,7 +742,7 @@ impl LiveClusterCoordinator {
         }
         drop(catalog);
         drop(guard);
-        owner_suffix(req, &images, predecessor_lsn)
+        finish_owner_suffix(req, &images, predecessor_lsn, (rows, ids))
     }
 
     // Only fresh plain rows of this range may enter through a WAL suffix.
@@ -864,21 +875,30 @@ impl LiveClusterCoordinator {
             .get(&(req.collection.clone(), req.range_id))
             .cloned()?;
         let mut state = mirror.state.lock();
-        // An election can interrupt the owner after a durable copy but before
-        // admission. Re-prove that exact image only outside the replica set.
-        let recheck = state.applier.last_applied_lsn() != 0;
-        let wire = current(&self.catalog.read(), recheck)?;
+        // The owner may advance while a snapshot is in flight. A staged
+        // copy can receive the missing suffix only in the same term and
+        // epoch, outside the replica set. Across elections we still require
+        // an exact image with no further writes.
+        let applied_lsn = state.applier.last_applied_lsn();
+        let staged = applied_lsn != 0;
+        let wire = current(&self.catalog.read(), staged)?;
+        let advance = staged
+            && state.last_term == req.term
+            && state.last_epoch == req.ownership_epoch
+            && applied_lsn < req.target_lsn;
+        let recheck = staged && !advance;
         let incomplete = self.range_install_incomplete(&req.collection, req.range_id);
         if !state.pending.is_empty() {
             return None;
         }
-        if recheck {
+        if staged {
             if incomplete
                 || state.resume_epoch.is_some()
                 || !matches!(state.snapshot, SnapshotInstall::Idle)
-                || state.last_term >= req.term
-                || state.last_epoch > req.ownership_epoch
-                || state.applier.last_applied_lsn() != req.target_lsn
+                || (recheck
+                    && (state.last_term >= req.term
+                        || state.last_epoch > req.ownership_epoch
+                        || applied_lsn != req.target_lsn))
             {
                 return None;
             }
@@ -897,6 +917,17 @@ impl LiveClusterCoordinator {
         let store = db.store();
         let _local = LocalExecGuard::enter();
         store.get_collection(&req.collection)?;
+        if advance {
+            let held = store.range_cursor(&req.collection, req.range_id).ok()??;
+            if held.term != req.term
+                || held.epoch != req.ownership_epoch
+                || held.lsn != applied_lsn
+                || held.tail.is_some()
+                || (!req.base_digest.is_empty() && req.base_lsn != applied_lsn)
+            {
+                return None;
+            }
+        }
         if req.by_position {
             // An earlier epoch is admissible only when catalog replay kept
             // this fenced holder as a mirror of exactly the same slots.
@@ -997,7 +1028,7 @@ impl LiveClusterCoordinator {
             min_ownership_epoch: req.ownership_epoch,
         };
         let catalog = self.catalog.read();
-        current(&catalog, recheck)?;
+        current(&catalog, staged)?;
         // A proof of an identical, already durable image must not reopen
         // the snapshot fence or invalidate concurrent collection reads.
         if !recheck {
@@ -1006,6 +1037,11 @@ impl LiveClusterCoordinator {
             self.snapshot_installs
                 .begin(Some(path), &req.collection, req.range_id, wire.slot_end)
                 .ok()?;
+            if advance {
+                self.range_watermarks
+                    .write()
+                    .remove(&(req.collection.clone(), req.range_id));
+            }
         }
         drop(catalog);
         let applying = Instant::now();
@@ -1038,7 +1074,7 @@ impl LiveClusterCoordinator {
             .ok()?;
         store.sync_control_metadata().ok()?;
         let catalog = self.catalog.read();
-        current(&catalog, recheck)?;
+        current(&catalog, staged)?;
         if recheck && self.range_install_incomplete(&req.collection, req.range_id) {
             return None;
         }
@@ -1062,6 +1098,10 @@ mod tests {
     use super::super::tests::{mirror_row, mirrored_ranges_with_inventory, two_mirrored_ranges};
     use super::*;
 
+    thread_local! {
+        pub(super) static SUFFIX_DECODES: Cell<usize> = const { Cell::new(0) };
+    }
+
     fn probe() -> ClusterRangeWalRequest {
         ClusterRangeWalRequest {
             collection: "kv".into(),
@@ -1073,6 +1113,88 @@ mod tests {
             target_lsn: 2,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn unadmitted_snapshot_can_catch_up_only_from_its_exact_durable_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = RedDBRuntime::with_options(crate::RedDBOptions::persistent(
+            dir.path().join("follower.rdb"),
+        ))
+        .unwrap();
+        rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
+            .unwrap();
+        let (peer, lower, _) =
+            mirrored_ranges_with_inventory(rt.clone(), Some("inventory".into()), None);
+        assert!(peer.runtime.set(rt.clone()).is_ok());
+        let vacant = lower.update_replicas([node_identity_for_id("node-3")]);
+        peer.apply_catalog_event(ClusterCatalogEvent::UpdateRange {
+            range: WireRangeOwnership::from_range(&vacant),
+        });
+        peer.supervisor.persist_self_vote_and_term(1).unwrap();
+        let rows: Vec<_> = (1..100u64)
+            .filter(|id| {
+                hash_shard_key_to_slot(&value_to_shard_key_bytes(&Value::Integer(*id as i64)))
+                    .value()
+                    < 8192
+            })
+            .take(2)
+            .enumerate()
+            .map(|(i, id)| {
+                let mut r = mirror_row(id, 1);
+                r.lsn = i as u64 + 1;
+                r
+            })
+            .collect();
+        let base = ClusterRangeBatchRequest {
+            collection: "kv".into(),
+            range_id: 0,
+            term: 1,
+            ownership_epoch: 1,
+            owner_id: "node-2".into(),
+            change_records_binary: encode_change_batch_binary(&rows[..1]),
+            is_range_snapshot: true,
+            reset_range_before_apply: true,
+            snapshot_final: true,
+            snapshot_watermark_lsn: 1,
+            ..Default::default()
+        };
+        assert!(peer.handle_replicate_range_batch(base).accepted);
+        // The sender hashes the stored image, including materialized row
+        // metadata, rather than the original insert envelopes.
+        let owner = RedDBRuntime::with_options(crate::RedDBOptions::persistent(
+            dir.path().join("owner.rdb"),
+        ))
+        .unwrap();
+        owner.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#).unwrap();
+        LogicalChangeApplier::new(0)
+            .apply_fenced_batch(&owner.db(), &rows, ApplyMode::Replica, None)
+            .unwrap();
+        let wire = WireRangeOwnership::from_range(&vacant);
+        let image = peer.snapshot_rows(&owner.db().store(), &wire, 1).unwrap();
+        let hashes = digests(&owner, &image, &BTreeSet::from([rows[1].entity_id])).unwrap();
+        let proof = peer.handle_recover_range_wal(probe());
+        assert_eq!(proof.digest, hashes.0);
+        let mut req = ClusterRangeWalRequest {
+            base_lsn: 0,
+            base_digest: proof.digest,
+            target_digest: hashes.1,
+            wal: encode_change_batch_binary(&rows[1..]),
+            ..probe()
+        };
+        assert!(!peer.handle_recover_range_wal(req.clone()).applied);
+        req.base_lsn = 1;
+        req.base_digest[0] ^= 1;
+        assert!(!peer.handle_recover_range_wal(req.clone()).applied);
+        req.base_digest[0] ^= 1;
+        assert!(peer.handle_recover_range_wal(req.clone()).applied);
+        assert!(!peer.handle_recover_range_wal(req).applied);
+        assert_eq!(rt.db().store().get_collection("kv").unwrap().count(), 2);
+        assert_eq!(
+            rt.db().store().range_cursor("kv", 0).unwrap().unwrap().lsn,
+            2
+        );
+        assert!(peer.promotion_watermark(&vacant, "node-1").is_none());
     }
 
     #[test]
@@ -1538,10 +1660,15 @@ mod tests {
         let lock = peer.range_write_lock("kv", 0);
         std::thread::scope(|scope| {
             let writer = lock.lock();
-            let attempt = scope.spawn(|| peer.prove_position_suffix(&promoted, &mut valid, 2));
+            let attempt = scope.spawn(|| {
+                let ids = peer.prove_position_suffix(&promoted, &mut valid, 2).unwrap();
+                assert_eq!(ids, BTreeSet::from([records[1].entity_id]));
+                // Decode the retained WAL once and independently verify the reissued WAL.
+                assert_eq!(SUFFIX_DECODES.get(), 2);
+            });
             std::thread::sleep(Duration::from_millis(20));
             drop(writer);
-            attempt.join().unwrap().unwrap();
+            attempt.join().unwrap();
         });
         let (issued, _) = decode_suffix(&valid).unwrap();
         assert_eq!(issued[0].entity_bytes, records[1].entity_bytes);

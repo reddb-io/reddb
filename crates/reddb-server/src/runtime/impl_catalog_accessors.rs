@@ -293,6 +293,13 @@ impl RedDBRuntime {
         self.inner
             .checkpoint_projection_stats
             .record_checkpoint(checkpoint_lsn, started.elapsed().as_millis() as u64);
+        // The primary digest is available only after the data cut. Publish
+        // newly verified seals once, never during open or on a cache hit.
+        if self.revalidate_sealed_projections() {
+            self.db()
+                .persist_metadata()
+                .map_err(|err| RedDBError::Engine(err.to_string()))?;
+        }
         checkpoint_phase(started, "complete");
         Ok(())
     }

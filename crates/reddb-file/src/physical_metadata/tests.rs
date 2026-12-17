@@ -685,6 +685,11 @@ fn physical_metadata_core_contracts_round_trip() {
         time_column: "ts".to_string(),
         chunk_interval_ns: 36,
         default_ttl_ns: Some(37),
+        projection_seal: Some(ProjectionSeal {
+            digest: [4; 32],
+            writer_range: Some((14, 27)),
+            sum_exact: false,
+        }),
         chunks: vec![PersistedPhysicalHypertableChunk {
             start_ns: 38,
             end_ns_exclusive: 39,
@@ -704,6 +709,14 @@ fn physical_metadata_core_contracts_round_trip() {
     let hypertable_json = encode_persisted_physical_hypertable_json(&hypertable).unwrap();
     let decoded_hypertable = decode_persisted_physical_hypertable_json(&hypertable_json).unwrap();
     assert_eq!(decoded_hypertable.name, "metrics");
+    assert_eq!(
+        decoded_hypertable.projection_seal,
+        hypertable.projection_seal
+    );
+    let mut legacy: serde_json::Value = serde_json::from_str(&hypertable_json).unwrap();
+    legacy.as_object_mut().unwrap().remove("projection_seal");
+    let old = decode_persisted_physical_hypertable_json(&legacy.to_string()).unwrap();
+    assert_eq!(old.projection_seal, None);
     assert_eq!(
         decoded_hypertable.chunks[0].columnar_page,
         Some(PhysicalPageLocation {

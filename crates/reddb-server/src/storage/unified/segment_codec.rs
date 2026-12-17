@@ -399,6 +399,26 @@ fn apply_encode(codec: &ColumnCodec, data: &[u8]) -> CodecResult<Vec<u8>> {
     }
 }
 
+/// Peel the outer LZ4 layer for a fused scan of the current numeric streams.
+/// Older codec chains keep the general decoder. Validate the word count
+/// before handing out residuals, including when the scan will stop early.
+pub(crate) fn numeric_residuals(
+    stream: &[u8],
+    inner: ColumnCodec,
+    rows: usize,
+) -> CodecResult<Option<Vec<u8>>> {
+    if !stream.starts_with(&[2, 0, inner.tag(), ColumnCodec::Lz4.tag()]) {
+        return Ok(None);
+    }
+    let payload = apply_decode(&ColumnCodec::Lz4, &stream[4..])?;
+    let count = payload.first_chunk::<4>().ok_or(CodecError::Truncated)?;
+    if u32::from_le_bytes(*count) as usize != rows || rows.checked_mul(8) != Some(payload.len() - 4)
+    {
+        return Err(CodecError::InvalidPayload("numeric row count mismatch"));
+    }
+    Ok(Some(payload))
+}
+
 fn apply_decode(codec: &ColumnCodec, data: &[u8]) -> CodecResult<Vec<u8>> {
     match codec {
         ColumnCodec::None => Ok(data.to_vec()),

@@ -1176,7 +1176,7 @@ impl RedDB {
         };
         let _publication = self.store.vault_publication_lock.lock();
         let _ = self.ec_consolidate_all();
-        let snapshot = self.store.to_binary_dump_bytes()?;
+        let snapshot = self.embedded_snapshot_bytes()?;
         let _ = crate::storage::EmbeddedRdbArtifact::compact_snapshot(path, &snapshot)?;
         Ok(true)
     }
@@ -1187,7 +1187,7 @@ impl RedDB {
         reason: &'static str,
     ) -> crate::RedDBResult<()> {
         let started = std::time::Instant::now();
-        let snapshot = self.store.to_binary_dump_bytes()?;
+        let snapshot = self.embedded_snapshot_bytes()?;
         let serialized = std::time::Instant::now();
         let published = crate::storage::EmbeddedRdbArtifact::write_snapshot(path, &snapshot)?;
         tracing::debug!(

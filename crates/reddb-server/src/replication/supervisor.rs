@@ -1179,6 +1179,14 @@ impl SupervisorNode {
     /// Handle inbound `RedDbSupervisor::RequestVote` (supports both `dry_run`
     /// pre-vote and real durable vote).
     pub fn handle_request_vote(&self, req: SupervisorVoteRequest) -> SupervisorVoteReply {
+        self.handle_vote_rpc(Request::new(req))
+    }
+
+    pub(crate) fn handle_vote_rpc(
+        &self,
+        request: Request<SupervisorVoteRequest>,
+    ) -> SupervisorVoteReply {
+        let (metadata, _, req) = request.into_parts();
         if !self.is_voter(self.node_id()) || !self.is_voter(&req.candidate_id) {
             return SupervisorVoteReply {
                 voter_id: self.config.node_id.clone(),
@@ -1208,6 +1216,29 @@ impl SupervisorNode {
                 refusal_reason: "stale_term".into(),
                 ..Default::default()
             };
+        }
+        // A data LSN does not cover committed ownership changes. Compare the
+        // durable log tips during both rounds, including the uncommitted tail
+        // that another voter may already have acknowledged to the old leader.
+        if ballot.is_some() && self.config.mode == SupervisorMode::ShardedCluster {
+            let tip = metadata.get("x-reddb-control-tip").and_then(|v| {
+                let (term, index) = v.to_str().ok()?.split_once('/')?;
+                Some((term.parse::<u64>().ok()?, index.parse::<u64>().ok()?))
+            });
+            let covered = self.control_log().load_state().is_ok_and(|local| {
+                tip.map_or(local.last_index() == 0, |(term, index)| {
+                    index >= local.commit_index
+                        && (term, index) >= (local.last_term(), local.last_index())
+                })
+            });
+            if !covered {
+                return SupervisorVoteReply {
+                    voter_id: self.config.node_id.clone(),
+                    voter_term,
+                    refusal_reason: "control_log_behind".into(),
+                    ..Default::default()
+                };
+            }
         }
         let watermark = self.current_watermark();
         // Raft §5.4.1 log up-to-date check: a data voter never grants its vote
@@ -1377,10 +1408,25 @@ impl SupervisorNode {
 
     /// Handle inbound `RedDbSupervisor::Heartbeat` from a leader.
     pub fn handle_heartbeat(&self, req: SupervisorHeartbeatRequest) -> SupervisorHeartbeatReply {
+        // A late heartbeat cannot replace the log between the voter's
+        // freshness check and the durable term change.
+        let managed =
+            self.inventory_id.is_some() && self.config.mode == SupervisorMode::ShardedCluster;
+        let ballot = managed.then(|| self.managed_ballot.lock());
         let local_term = self.current_term();
         let local_applied = self.heartbeat_applied_lsn();
 
-        if req.term < local_term || !self.is_voter(&req.leader_id) {
+        let entries = &req.control_plane_entries;
+        let behind = managed
+            && ((entries.len() as u64) < self.cached_control_plane_commit_index()
+                || entries.iter().enumerate().any(|(i, e)| {
+                    e.index != i as u64 + 1
+                        || u8::try_from(e.kind)
+                            .ok()
+                            .and_then(|kind| DurableControlPlaneKind::from_u8(kind).ok())
+                            .is_none()
+                }));
+        if req.term < local_term || !self.is_voter(&req.leader_id) || behind {
             let (known_leader_id, known_leader_addr) = {
                 let tracker = self.tracker.lock();
                 (
@@ -1432,8 +1478,18 @@ impl SupervisorNode {
                     .fetch_max(state.commit_index, Ordering::AcqRel);
                 state.last_index()
             }
+            Err(err) if ballot.is_some() => {
+                tracing::warn!(target: "reddb::replication::supervisor", %err,
+                    "declined heartbeat with incompatible control log");
+                return SupervisorHeartbeatReply {
+                    peer_term: self.current_term(),
+                    peer_id: self.config.node_id.clone(),
+                    ..Default::default()
+                };
+            }
             Err(_) => 0,
         };
+        drop(ballot);
 
         // Materialize newly committed cluster catalog updates immediately.
         let peer_range_watermarks = if let Some(coord) = self.cluster_coordinator() {
@@ -1445,6 +1501,16 @@ impl SupervisorNode {
             Vec::new()
         };
 
+        // Catalog publication may outlive this term. Never restore the old
+        // leader's lease after a concurrent vote.
+        let _ballot = managed.then(|| self.managed_ballot.lock());
+        if managed && self.current_term() != req.term {
+            return SupervisorHeartbeatReply {
+                peer_term: self.current_term(),
+                peer_id: self.config.node_id.clone(),
+                ..Default::default()
+            };
+        }
         // Update leader contact & lease tracking.
         let now = Instant::now();
         {
@@ -1635,7 +1701,7 @@ impl SupervisorNode {
         let needed = quorum_threshold(&self.voting_members());
         let mut acks = 0usize;
         for attempt in 0..3 {
-            acks = self.broadcast_heartbeat(Some(&entry)).await;
+            acks = self.broadcast_heartbeat(Some(&entry), false).await;
             if acks >= needed {
                 break;
             }
@@ -2010,6 +2076,7 @@ impl SupervisorNode {
             };
             if self.config.mode == SupervisorMode::ShardedCluster {
                 if self.is_control_leader() {
+                    let round_term = self.current_term();
                     let acks = self.broadcast_heartbeat_once().await;
                     let needed = quorum_threshold(&self.voting_members());
                     let now = Instant::now();
@@ -2022,6 +2089,13 @@ impl SupervisorNode {
                         let deadline =
                             now + Duration::from_millis(self.config.lease_safety_margin_ms);
                         {
+                            let _ballot = self
+                                .inventory_id
+                                .as_ref()
+                                .map(|_| self.managed_ballot.lock());
+                            if self.current_term() != round_term || !self.is_control_leader() {
+                                continue;
+                            }
                             let mut tracker = self.tracker.lock();
                             tracker.lease_deadline = Some(deadline);
                             tracker.cluster_lease_deadline = Some(deadline);
@@ -2299,22 +2373,52 @@ impl SupervisorNode {
         )
     }
 
+    async fn confirm_control_leadership(self: &Arc<Self>, marker: &DurableControlPlaneEntry) -> bool {
+        let acks = self.broadcast_heartbeat(Some(marker), true).await;
+        if acks < quorum_threshold(&self.voting_members()) {
+            return false;
+        }
+        let state = {
+            let _ballot = self.managed_ballot.lock();
+            if self.current_term() != marker.term || self.is_stopped() {
+                return false;
+            }
+            let Ok(state) = self.control_log().commit_entry(marker) else {
+                return false;
+            };
+            self.cached_cp_commit_index
+                .fetch_max(state.commit_index, Ordering::AcqRel);
+            state
+        };
+        if let Some(coord) = self.cluster_coordinator() {
+            coord.apply_committed_entries(state.commit_index, &state.entries);
+        }
+        true
+    }
+
     /// Broadcast a `Heartbeat` RPC concurrently to all remote peers and return
     /// total acknowledgments including self (`1 + accepted_peers`).
     pub async fn broadcast_heartbeat_once(self: &Arc<Self>) -> usize {
-        self.broadcast_heartbeat(None).await
+        self.broadcast_heartbeat(None, false).await
     }
 
     async fn broadcast_heartbeat(
         self: &Arc<Self>,
         proposal: Option<&DurableControlPlaneEntry>,
+        activating: bool,
     ) -> usize {
         let term = self.current_term();
         let watermark = self.advance_watermark(self.heartbeat_watermark());
         let head_lsn = self.heartbeat_applied_lsn();
-        let cp_state = self.control_log().load_state().unwrap_or_default();
+        let cp_state = match self.control_log().load_state() {
+            Ok(log) => log,
+            Err(_) if self.inventory_id.is_some() => return 0,
+            Err(_) => Default::default(),
+        };
         if proposal.is_some_and(|entry| {
-            entry.term != term || !self.is_control_leader() || !cp_state.entries.contains(entry)
+            entry.term != term
+                || (!activating && !self.is_control_leader())
+                || !cp_state.entries.contains(entry)
         }) {
             return 0;
         }
@@ -2334,7 +2438,9 @@ impl SupervisorNode {
             leader_addr: self.config.advertise_addr.clone(),
             term,
             commit_watermark: watermark,
-            lease_duration_ms: if self.inventory_id.is_some() && !self.has_valid_cluster_lease() {
+            lease_duration_ms: if activating
+                || (self.inventory_id.is_some() && !self.has_valid_cluster_lease())
+            {
                 0
             } else {
                 self.config.lease_window_ms
@@ -2417,7 +2523,10 @@ impl SupervisorNode {
                     continue;
                 }
                 reachable += 1;
-                if self.is_voter(&peer.id) && acknowledges(&reply, proposal) {
+                if self.is_voter(&peer.id)
+                    && (self.inventory_id.is_none() || reply.peer_term == term)
+                    && acknowledges(&reply, proposal)
+                {
                     acks += 1;
                     // Renew the primary/cluster lease the instant majority acks
                     // arrive — never wait for a dead peer's TCP connect timeout
@@ -2425,9 +2534,21 @@ impl SupervisorNode {
                     if !lease_renewed_early && acks >= needed {
                         lease_renewed_early = true;
                         post_quorum_deadline = Some(Instant::now() + quorum_grace);
+                        if activating {
+                            continue;
+                        }
                         let deadline = Instant::now()
                             + Duration::from_millis(self.config.lease_safety_margin_ms);
                         if self.config.mode == SupervisorMode::ShardedCluster {
+                            let _ballot = self
+                                .inventory_id
+                                .as_ref()
+                                .map(|_| self.managed_ballot.lock());
+                            if self.inventory_id.is_some()
+                                && (self.current_term() != term || !self.is_control_leader())
+                            {
+                                return 0;
+                            }
                             let mut tracker = self.tracker.lock();
                             tracker.lease_deadline = Some(deadline);
                             tracker.cluster_lease_deadline = Some(deadline);
@@ -2507,7 +2628,12 @@ impl SupervisorNode {
                 "election candidate ready"
             );
             let mut tx = GrpcElectionTransport::new(node, handle, timeout);
-            ElectionCoordinator::run(&req, &mut tx, timeout)
+            let result = ElectionCoordinator::run(&req, &mut tx, timeout);
+            if result.is_elected() && tx.node.inventory_id.is_some() && !tx.node.is_control_leader()
+            {
+                return ElectionOutcome::NotElectable;
+            }
+            result
         })
         .await
         .unwrap_or(ElectionOutcome::NotElectable)
@@ -2574,6 +2700,25 @@ impl SupervisorNode {
         }
     }
 
+    fn vote_request(
+        &self,
+        req: SupervisorVoteRequest,
+    ) -> Result<Request<SupervisorVoteRequest>, String> {
+        let mut request = self.decorate_outbound(req);
+        if self.inventory_id.is_some() && self.config.mode == SupervisorMode::ShardedCluster {
+            let log = self
+                .control_log()
+                .load_state()
+                .map_err(|err| err.to_string())?;
+            let tip = format!("{}/{}", log.last_term(), log.last_index());
+            request.metadata_mut().insert(
+                "x-reddb-control-tip",
+                tip.parse().map_err(|_| "invalid control log tip")?,
+            );
+        }
+        Ok(request)
+    }
+
     async fn send_request_vote_rpc(
         &self,
         addr: &str,
@@ -2582,8 +2727,7 @@ impl SupervisorNode {
     ) -> Result<SupervisorVoteReply, String> {
         let channel = self.peer_channel(addr, timeout).await?;
         let mut client = RedDbSupervisorClient::new(channel);
-        match tokio::time::timeout(timeout, client.request_vote(self.decorate_outbound(req))).await
-        {
+        match tokio::time::timeout(timeout, client.request_vote(self.vote_request(req)?)).await {
             Ok(Ok(response)) => Ok(response.into_inner()),
             Ok(Err(err)) => {
                 self.evict_peer_channel(addr);
@@ -3206,17 +3350,39 @@ impl ElectionTransport for GrpcElectionTransport {
         let deadline =
             Instant::now() + Duration::from_millis(self.node.config.lease_safety_margin_ms);
         if self.node.config.mode == SupervisorMode::ShardedCluster {
-            let _ = self.node.adopt_term(new_term);
+            if self.node.adopt_term(new_term).ok() != Some(new_term) {
+                return;
+            }
             let payload = format!(
                 "term={};leader={};addr={}",
                 new_term, self.node.config.node_id, self.node.config.advertise_addr
             )
             .into_bytes();
-            let _ = control_log.append(
+            let Ok(marker) = control_log.append(
                 new_term,
                 DurableControlPlaneKind::LeaderConfiguration,
                 payload,
-            );
+            ) else {
+                return;
+            };
+            // A winning voter can have the entire log but have missed the last
+            // commit notification. Commit this term's marker before granting
+            // a lease so that the inherited catalog is materialized first.
+            if self.node.inventory_id.is_some()
+                && !self
+                    .handle
+                    .block_on(self.node.confirm_control_leadership(&marker))
+            {
+                return;
+            }
+            let _ballot = self
+                .node
+                .inventory_id
+                .as_ref()
+                .map(|_| self.node.managed_ballot.lock());
+            if self.node.current_term() != new_term || self.node.is_stopped() {
+                return;
+            }
             let now = Instant::now();
             let mut tracker = self.node.tracker.lock();
             tracker.is_control_leader = true;
@@ -3716,6 +3882,147 @@ mod tests {
         assert!(!vote("c", 3, false).granted);
         node.tracker.lock().cluster_lease_deadline = None;
         assert!(vote("c", 3, false).granted);
+    }
+
+    #[tokio::test]
+    async fn managed_promotion_commits_inherited_catalog_before_a_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        let node = |id: &str| {
+            let rt =
+                RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join(id))).unwrap();
+            let peers = vec![
+                SupervisorPeer::data("a", "http://127.0.0.1:1"),
+                SupervisorPeer::data("b", addr.clone()),
+            ];
+            let cfg = SupervisorConfig::from_failover_profile(
+                id,
+                addr.clone(),
+                peers,
+                FailoverProfile::AGGRESSIVE,
+            )
+            .with_mode(SupervisorMode::ShardedCluster);
+            SupervisorNode::new_data_with_inventory(rt, cfg, Some("abc".into()))
+        };
+        let a = node("a");
+        let b = node("b");
+        let entry = a
+            .control_log()
+            .append(1, DurableControlPlaneKind::OwnershipTransition, vec![1])
+            .unwrap();
+        b.control_log().replicate_entries(&[entry], 1).unwrap();
+        a.persist_self_vote_and_term(2).unwrap();
+        let marker = a
+            .control_log()
+            .append(2, DurableControlPlaneKind::LeaderConfiguration, vec![2])
+            .unwrap();
+        let service = crate::grpc::GrpcSupervisorService::new(Arc::clone(&b));
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(service.into_server())
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await
+        });
+        assert_eq!(a.cached_control_plane_commit_index(), 0);
+        assert!(a.confirm_control_leadership(&marker).await);
+        assert!(!a.has_valid_cluster_lease());
+        assert!(!b.has_valid_cluster_lease());
+        assert_eq!(a.cached_control_plane_commit_index(), marker.index);
+        assert_eq!(a.control_plane_commit_index(), marker.index);
+        let log = b.control_log().load_state().unwrap();
+        assert_eq!(log.entries.last(), Some(&marker));
+        a.adopt_term(3).unwrap();
+        assert!(!a.confirm_control_leadership(&marker).await);
+        server.abort();
+    }
+
+    #[test]
+    fn managed_vote_requires_control_history_even_with_current_data_lsn() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = |id: &str| {
+            let path = dir.path().join(format!("{id}.rdb"));
+            let rt = RedDBRuntime::with_options(RedDBOptions::persistent(path)).unwrap();
+            let cfg = SupervisorConfig::from_failover_profile(
+                id,
+                format!("http://{id}:5001"),
+                ["a", "b", "c"]
+                    .map(|name| SupervisorPeer::data(name, format!("http://{name}:5001")))
+                    .into(),
+                FailoverProfile::AGGRESSIVE,
+            )
+            .with_mode(SupervisorMode::ShardedCluster);
+            SupervisorNode::new_data_with_inventory(rt, cfg, Some("abc".into()))
+        };
+        let voter = open("a");
+        let candidate = open("b");
+        let kind = DurableControlPlaneKind::OwnershipTransition;
+        let first = voter.control_log().append(1, kind, vec![1]).unwrap();
+        voter.control_log().commit_entry(&first).unwrap();
+        candidate
+            .control_log()
+            .replicate_entries(&[first], 1)
+            .unwrap();
+        let next = voter.control_log().append(2, kind, vec![2]).unwrap();
+        voter.control_log().commit_entry(&next).unwrap();
+        drop(voter);
+        let voter = open("a");
+        let vote = |dry_run| SupervisorVoteRequest {
+            candidate_id: "b".into(),
+            term: 3,
+            last_log_lsn: 42,
+            dry_run,
+            ..Default::default()
+        };
+        for dry_run in [true, false] {
+            let req = candidate.vote_request(vote(dry_run)).unwrap();
+            let reply = voter.handle_vote_rpc(req);
+            assert!(!reply.granted);
+            assert_eq!(reply.refusal_reason, "control_log_behind");
+        }
+        assert!(!voter.handle_request_vote(vote(false)).granted);
+        let mut heartbeat = SupervisorHeartbeatRequest {
+            leader_id: "b".into(),
+            term: 2,
+            lease_duration_ms: 5000,
+            ..Default::default()
+        };
+        assert!(!voter.handle_heartbeat(heartbeat.clone()).accepted);
+        let mut gap = heartbeat.clone();
+        gap.control_plane_entries.push(SupervisorControlPlaneEntry {
+            index: 2,
+            term: 2,
+            kind: u32::MAX,
+            payload: vec![2],
+        });
+        assert!(!voter.handle_heartbeat(gap).accepted);
+        heartbeat
+            .control_plane_entries
+            .push(SupervisorControlPlaneEntry {
+                index: 1,
+                term: 1,
+                kind: kind.as_u8().into(),
+                payload: vec![1],
+            });
+        heartbeat
+            .control_plane_entries
+            .push(SupervisorControlPlaneEntry {
+                index: next.index,
+                term: next.term,
+                kind: kind.as_u8().into(),
+                payload: vec![9],
+            });
+        assert!(!voter.handle_heartbeat(heartbeat).accepted);
+        assert!(!voter.has_valid_cluster_lease());
+        let saved = voter.control_log().load_state().unwrap();
+        assert_eq!(saved.entries.last(), Some(&next));
+        candidate
+            .control_log()
+            .replicate_entries(&saved.entries, 1)
+            .unwrap();
+        // The candidate has the durable entry. Its commit notification was lost.
+        let eligible = candidate.vote_request(vote(false)).unwrap();
+        assert!(voter.handle_vote_rpc(eligible).granted);
     }
 
     #[test]

@@ -1,5 +1,35 @@
 # Changelog
 
+## 1.61.3
+
+### Patch Changes
+
+- [#3453](https://github.com/reddb-io/reddb/pull/3453) [`0dda5d9`](https://github.com/reddb-io/reddb/commit/0dda5d9a2b2acc4a3aa469331a86afe5d5219411) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Resume a repeated prefix of a partially installed range without deleting and reapplying verified chunks. The receiver checks the sender, term, epoch, slot bounds, watermark and ordered content. An interrupted installation remains fenced across restart. Bulk copies have separate time budgets from writes and elections.
+
+  When the owner advances during a full snapshot, an unassigned destination can prove its completed base and replay a retained suffix in the same term and epoch. The owner still has to publish the new replica before it can serve.
+
+  Cluster checkpoint scheduling now considers the 256 MiB WAL threshold even when only a few row IDs have changed. Disk use can exceed this threshold while the checkpoint runs.
+
+  HTTP cluster joins with automatic rebalancing acknowledge membership after quorum commit and schedule schema transfer and rebalancing in the background. Check the returned join_status and rebalance_status and monitor local range positions before treating the member as caught up.
+
+- [#3452](https://github.com/reddb-io/reddb/pull/3452) [`170d4f7`](https://github.com/reddb-io/reddb/commit/170d4f7b43042f00c68044476ef0abd5ec5f4461) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Prioritize repairs needed by waiting writes after a cluster election. Independent mirror proposals can reach the leader concurrently. In a degraded cluster, background copies briefly yield while a blocked batch resumes. Quorum, WAL verification and ownership checks are unchanged.
+
+  Start a repair pass when the set of live data members changes. Wake blocked batches on catalog publication so they can recheck the routing plan and required mirrors promptly.
+
+  Retain work from simultaneous range checks when the collection, backing store, schema, segment revisions and row slots still match. During an election, prepare hashes for a completed copy that still awaits admission. It remains ineligible to serve data or take ownership.
+
+- [#3453](https://github.com/reddb-io/reddb/pull/3453) [`0dda5d9`](https://github.com/reddb-io/reddb/commit/0dda5d9a2b2acc4a3aa469331a86afe5d5219411) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Begin restoring up to two independent mirrors while the cluster publishes a change of ownership. Only a live owner with a blocked batch and a single eligible replacement can use this path. Snapshot fencing, WAL verification, joint writes and quorum checks still apply.
+
+  Prioritize waiting batches when preparing range hashes. A bounded table can prepare a range at first contact when its WAL tip is still available. Reuse the validated suffix during recovery and verify the reissued WAL independently.
+
+- [#3453](https://github.com/reddb-io/reddb/pull/3453) [`0dda5d9`](https://github.com/reddb-io/reddb/commit/0dda5d9a2b2acc4a3aa469331a86afe5d5219411) Thanks [@filipeforattini](https://github.com/filipeforattini)! - In a managed sharded cluster, check the candidate's durable control log during pre-votes and votes. A data watermark alone cannot prove that the node has the latest range assignments. Reject heartbeats that fall behind the committed catalog or conflict with it.
+
+  The elected coordinator confirms a current-term entry with a quorum and applies the inherited catalog before granting a lease. Late heartbeat replies from another term cannot renew the lease.
+
+  The log position travels in gRPC metadata. A patched voter with a nonempty control log cannot vote for a legacy candidate that omits this position. Upgrade all control voters before relying on the protection. Mixed versions can delay elections. Primary/Replica elections are unchanged.
+
+  HTTP topology now reports each range's local applied LSN as a decimal string. An unavailable or incomplete copy reports null. Matching placement alone does not imply the replica has caught up.
+
 ## 1.61.2
 
 ### Patch Changes
