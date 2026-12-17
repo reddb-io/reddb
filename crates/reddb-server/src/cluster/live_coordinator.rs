@@ -965,12 +965,14 @@ enum MirrorShipOutcome {
 async fn wait_for_mirror_acks(
     mut waiters: Vec<tokio::sync::oneshot::Receiver<MirrorShipOutcome>>,
     needed: usize,
+    timeout: Duration,
     mut on_failure: impl FnMut(String),
 ) -> (usize, Option<String>) {
     use std::task::Poll;
 
     let mut acks = 0;
     let mut fence = None;
+    let mut uncertain = false;
     let replies = std::future::poll_fn(|cx| {
         waiters.retain_mut(|rx| {
             if acks >= needed {
@@ -978,15 +980,27 @@ async fn wait_for_mirror_acks(
             }
             match std::pin::Pin::new(rx).poll(cx) {
                 Poll::Pending => return true,
-                Poll::Ready(Err(_)) => {}
+                Poll::Ready(Err(_)) => uncertain = true,
                 Poll::Ready(Ok(MirrorShipOutcome::Accepted)) => acks += 1,
                 Poll::Ready(Ok(MirrorShipOutcome::Fenced(msg))) => fence = Some(msg),
-                Poll::Ready(Ok(MirrorShipOutcome::Failed(err))) => on_failure(err),
+                Poll::Ready(Ok(MirrorShipOutcome::Failed(err))) => {
+                    uncertain = true;
+                    on_failure(err);
+                }
             }
             false
         });
         if acks >= needed || waiters.is_empty() {
-            Poll::Ready((acks, fence.take()))
+            // A lost reply is not proof of rejection. A fence from another
+            // mirror must not authorize rollback of a possibly durable row.
+            Poll::Ready((
+                acks,
+                if uncertain && acks == 0 {
+                    None
+                } else {
+                    fence.take()
+                },
+            ))
         } else {
             Poll::Pending
         }
@@ -994,7 +1008,7 @@ async fn wait_for_mirror_acks(
     // A slow mirror can still apply this LSN after the writer stops waiting.
     // An outstanding reply makes the result uncertain, even if another
     // mirror fenced. Never roll back a possibly replicated insert here.
-    match tokio::time::timeout(Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS), replies).await {
+    match tokio::time::timeout(timeout, replies).await {
         Ok(result) => result,
         Err(_) => {
             on_failure("mirror acknowledgement timeout".into());
@@ -6183,6 +6197,7 @@ impl LiveClusterCoordinator {
             range_id,
             epoch,
             requested_commit_policy,
+            batch_insert::owner_ack_budget(self.supervisor.inventory_id().is_some(), sql.len()),
             || {
                 let before = runtime.cdc_current_lsn();
                 let capture = runtime.current_xid().is_none()
@@ -6238,6 +6253,7 @@ impl LiveClusterCoordinator {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn execute_local_range_write<R, I>(
         self: &Arc<Self>,
         coll_id: &CollectionId,
@@ -6245,6 +6261,7 @@ impl LiveClusterCoordinator {
         range_id: RangeId,
         epoch: OwnershipEpoch,
         requested_commit_policy: Option<CommitPolicy>,
+        ack_timeout: Duration,
         write: impl FnOnce() -> RedDBResult<(R, u64, I)>,
     ) -> RedDBResult<R>
     where
@@ -6447,6 +6464,7 @@ impl LiveClusterCoordinator {
             let (acks, fenced_err) = self.block_on_cluster(wait_for_mirror_acks(
                 ack_waiters,
                 needed_remote_acks,
+                ack_timeout,
                 |error| {
                     tracing::warn!(
                         collection = %coll_name,
@@ -8268,7 +8286,9 @@ impl LiveClusterCoordinator {
                 for (range_id, needed, highest_lsn, waiters) in pending_quorum {
                     let coll = coll_name.clone();
                     outer.spawn(async move {
-                        let (acks, fenced_msg) = wait_for_mirror_acks(waiters, needed, |_| {}).await;
+                        let (acks, fenced_msg) = wait_for_mirror_acks(
+                            waiters, needed, Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS), |_| {},
+                        ).await;
                         if let Some(msg) = fenced_msg {
                             return Err(RedDBError::ReadOnly(format!(
                                 "range {coll}/{} fenced by hot-mirror replica: {msg}",
@@ -8348,7 +8368,8 @@ impl LiveClusterCoordinator {
         let runtime = self.runtime_ref()?;
         let policy =
             runtime.validated_request_commit_policy(Some(self.config.default_commit_policy))?;
-        self.execute_local_range_write(&id, &key, range_id, epoch, Some(policy), || {
+        let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
+        self.execute_local_range_write(&id, &key, range_id, epoch, Some(policy), timeout, || {
             // Use exactly the IDs returned by this WAL batch. A CDC poll can include
             // concurrent writers or truncate a large Prometheus request.
             let ids = runtime.insert_cluster_metrics(collection, write)?;
@@ -12346,7 +12367,9 @@ mod tests {
             slow.send(MirrorShipOutcome::Accepted).is_err()
         });
         let mut failures = Vec::new();
-        let wait = wait_for_mirror_acks(vec![first, second], 1, |e| failures.push(e));
+        let wait = wait_for_mirror_acks(vec![first, second], 1, Duration::from_millis(50), |e| {
+            failures.push(e)
+        });
         let result = tokio::time::timeout(Duration::from_secs(10), wait)
             .await
             .expect("the writer must stop waiting before the delayed mirror replies");
@@ -12357,13 +12380,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn one_epoch_fence_cannot_authorize_rollback_after_another_ack_was_lost() {
+        use tokio::sync::oneshot::channel;
+        for outcome in [
+            None,
+            Some(MirrorShipOutcome::Failed("lost reply".into())),
+            Some(MirrorShipOutcome::Fenced("epoch".into())),
+        ] {
+            let definite = matches!(outcome, Some(MirrorShipOutcome::Fenced(_)));
+            let (a, first) = channel();
+            let (b, second) = channel();
+            a.send(MirrorShipOutcome::Fenced("epoch".into())).unwrap();
+            if let Some(msg) = outcome {
+                b.send(msg).unwrap();
+            } else {
+                drop(b);
+            }
+            let (acks, fence) =
+                wait_for_mirror_acks(vec![first, second], 1, Duration::from_secs(1), |_| {}).await;
+            assert_eq!(acks, 0);
+            assert_eq!(fence.is_some(), definite);
+        }
+    }
+
+    #[tokio::test]
     async fn mirror_quorum_accepts_any_peer_and_preserves_failures_and_fences() {
         use tokio::sync::oneshot::channel;
 
         let (slow, first) = channel();
         let (fast, second) = channel();
         fast.send(MirrorShipOutcome::Accepted).unwrap();
-        let result = wait_for_mirror_acks(vec![first, second], 1, |_| unreachable!()).await;
+        let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
+        let result =
+            wait_for_mirror_acks(vec![first, second], 1, timeout, |_| unreachable!()).await;
         assert_eq!(result, (1, None));
         assert!(slow.is_closed());
 
@@ -12379,8 +12428,9 @@ mod tests {
             .send(MirrorShipOutcome::Fenced("epoch".into()))
             .unwrap();
         let mut failures = Vec::new();
-        let wait =
-            wait_for_mirror_acks(vec![first, second, third, fourth], 2, |e| failures.push(e));
+        let wait = wait_for_mirror_acks(vec![first, second, third, fourth], 2, timeout, |e| {
+            failures.push(e)
+        });
         let (result, ()) = tokio::join!(wait, async {
             tokio::task::yield_now().await;
             ok.send(MirrorShipOutcome::Accepted).unwrap();
