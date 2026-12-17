@@ -100,7 +100,10 @@ impl Value {
     }
 
     fn try_compact(&self) -> Result<String, String> {
-        let mut out = String::new();
+        self.compact_into(String::new())
+    }
+
+    fn compact_into(&self, mut out: String) -> Result<String, String> {
         self.write_compact_to(&mut out)
             .map_err(|_| "invalid JSON number".to_string())?;
         Ok(out)
@@ -975,9 +978,21 @@ pub fn to_string<T: JsonEncode + ?Sized>(value: &T) -> Result<String, String> {
 /// by the parser. No Unicode normalization or interpretation of typed tags.
 /// The version names the encoding contract and adds no bytes to the payload.
 pub fn canonicalize_v1(input: &[u8]) -> Result<Vec<u8>, String> {
-    from_slice::<Value>(input)?
-        .try_compact()
+    let value = from_slice::<Value>(input)?;
+    // A typical compact document fits in the source length. Bound the initial
+    // reservation for a tiny value surrounded by a large amount of whitespace.
+    value
+        .compact_into(String::with_capacity(input.len().min(16 * 1024)))
         .map(String::into_bytes)
+}
+
+/// The same v1 contract for a transport that owns the frame payload. Parsing
+/// produces owned values, so the writer can reuse the input allocation.
+pub fn canonicalize_v1_owned(input: Vec<u8>) -> Result<Vec<u8>, String> {
+    let mut buffer = String::from_utf8(input).map_err(|e| e.to_string())?;
+    let value = from_str::<Value>(&buffer)?;
+    buffer.clear();
+    value.compact_into(buffer).map(String::into_bytes)
 }
 
 pub fn to_string_pretty<T: JsonEncode + ?Sized>(value: &T) -> Result<String, String> {

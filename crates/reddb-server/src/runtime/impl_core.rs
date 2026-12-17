@@ -403,6 +403,30 @@ impl RedDBRuntime {
         query: &str,
         params: &[Value],
     ) -> RedDBResult<RuntimeQueryResult> {
+        // Direct Rust callers (including the embedded client) bypass the wire
+        // decoders. Keep the common non-JSON path allocation-free.
+        if !params.iter().any(|v| matches!(v, Value::Json(_))) {
+            return self.execute_bound_params(query, params);
+        }
+        let bound = params
+            .iter()
+            .map(|value| match value {
+                Value::Json(bytes) => crate::json::canonicalize_v1(bytes)
+                    .map(Value::Json)
+                    .map_err(RedDBError::Query),
+                other => Ok(other.clone()),
+            })
+            .collect::<RedDBResult<Vec<_>>>()?;
+        self.execute_bound_params(query, &bound)
+    }
+
+    // Transport decoders have already normalized JSON before binding, including
+    // prepared statements. Avoid parsing those values a second time.
+    pub(super) fn execute_bound_params(
+        &self,
+        query: &str,
+        params: &[Value],
+    ) -> RedDBResult<RuntimeQueryResult> {
         if params.is_empty() {
             return self.execute_query(query);
         }

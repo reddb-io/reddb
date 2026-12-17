@@ -514,6 +514,10 @@ fn json_v1_is_idempotent_for_every_key_permutation() {
         if start == fields.len() {
             let raw = format!(" {{ {} }} ", fields.join(" , "));
             let bytes = json::canonicalize_v1(raw.as_bytes()).unwrap();
+            assert_eq!(
+                json::canonicalize_v1_owned(raw.as_bytes().to_vec()).unwrap(),
+                bytes
+            );
             assert_eq!(bytes, expected.as_bytes(), "{raw}");
             assert_eq!(parse_json(&raw).unwrap().to_string(), expected, "{raw}");
             return 1;
@@ -542,6 +546,10 @@ fn json_v1_is_strict_even_for_nested_inputs() {
         b"1e+",
     ] {
         assert!(json::canonicalize_v1(input).is_err(), "{input:?}");
+        assert!(
+            json::canonicalize_v1_owned(input.to_vec()).is_err(),
+            "{input:?}"
+        );
     }
     for input in [
         "1e-400",

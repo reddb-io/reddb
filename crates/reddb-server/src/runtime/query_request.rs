@@ -58,11 +58,10 @@ impl From<ParamValue> for Value {
 }
 
 impl ParamValue {
-    /// RedWire and PostgreSQL have always bound the original bytes. Re-encoding
-    /// here can redirect a predicate to another row in an existing index.
-    pub(crate) fn from_json_bytes(input: impl AsRef<[u8]> + Into<Vec<u8>>) -> Result<Self, String> {
-        crate::json::from_slice::<crate::json::Value>(input.as_ref())?;
-        Ok(Self::Json(input.into()))
+    /// Normalize a JSON parameter once, before binding or inserting it.
+    /// Drivers can differ in key order, whitespace and Unicode escaping.
+    pub(crate) fn from_json_bytes(input: &[u8]) -> Result<Self, String> {
+        crate::json::canonicalize_v1(input).map(Self::Json)
     }
 
     /// Decode the shared JSON parameter vocabulary used by HTTP, MCP, and
@@ -666,9 +665,7 @@ impl<'a> QueryRequestExecutor<'a> {
             }
         }
         let result = match bound.statement {
-            BoundStatement::Sql { sql, params } => {
-                self.runtime.execute_query_with_params(&sql, &params)
-            }
+            BoundStatement::Sql { sql, params } => self.runtime.execute_bound_params(&sql, &params),
             BoundStatement::Prepared { sql, expr, .. } => {
                 self.runtime.execute_prepared_query(&sql, *expr)
             }

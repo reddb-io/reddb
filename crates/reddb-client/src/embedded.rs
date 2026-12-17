@@ -73,18 +73,10 @@ impl EmbeddedClient {
         if params.is_empty() {
             return self.query(sql);
         }
-        // Embedded parameters bypass the wire decoders, so validate their JSON here.
-        let binds = params
+        let binds: Vec<SchemaValue> = params
             .into_iter()
-            .map(|value| match value.into_schema_value() {
-                SchemaValue::Json(bytes) => {
-                    reddb_types::json::from_slice::<reddb_types::json::Value>(&bytes)
-                        .map(|_| SchemaValue::Json(bytes))
-                        .map_err(|e| ClientError::new(ErrorCode::QueryError, e))
-                }
-                other => Ok(other),
-            })
-            .collect::<Result<Vec<_>>>()?;
+            .map(crate::params::Value::into_schema_value)
+            .collect();
         // Bind inside the runtime's statement frame (#2183) so the
         // parameterized statement keeps the same snapshot isolation,
         // `AS OF` resolution, and intent locks as textual SQL.

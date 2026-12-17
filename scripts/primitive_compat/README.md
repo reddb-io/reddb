@@ -17,21 +17,14 @@ Quick checks run this command on changes to these tests, the lockfile and the co
 
 ## RedDB JSON v1
 
-Use `reddb_types::json::canonicalize_v1(&bytes)` to request a deterministic document explicitly. The function returns a complete UTF-8 document or an error. The version is part of the function name. It adds no prefix to stored JSON or RedWire frames.
+Use `reddb_types::json::canonicalize_v1(&bytes)` at a raw JSON parameter boundary. The function returns a complete UTF-8 document or an error. The version is part of the function name. It adds no prefix to stored JSON or RedWire frames.
 
 - Parse one document, with at most 128 nested containers. Reject invalid UTF-8, unpaired surrogates, unescaped C0 controls, trailing data and duplicate **decoded** object keys at any depth.
 - Sort decoded keys by their UTF-8 bytes, including inside arrays. Keep array order, case, distinct Unicode sequences and literal strings such as `:base64:Zm9v`. Use compact punctuation. Escape quotes, backslashes and C0 controls with the standard short escapes or lowercase `\u00xx`. Keep other characters in UTF-8.
 - Use RedDB's existing numeric parser and compact writer. Keep integer precision, including values above 2^53. A native numeric negative zero becomes `0`. Exact decimals retained by the parser keep their token, including scale and exponent. For example, `1e20` expands to `100000000000000000000`, while `1e-400` and `1.0000000000000000` retain their spelling. This keeps the decimal scale visible in the document. For example, the last token stays distinct from `1`.
-- The normal form must be idempotent. Changing any pinned bytes requires a new version and compatibility review. Driver frames may differ in escaping, whitespace or key order. Canonicalization cannot recover digits rounded by a client.
+- The normal form must be idempotent. Changing any pinned bytes requires a new version and compatibility review. Compare the database output after decoding each driver payload. The driver may choose different escaping, whitespace or key order. A client that has already rounded a number cannot recover its digits at this boundary.
 
-### Historical JSON keys
-
-RedDB compares stored JSON keys by bytes. For example, `{"z":2,"a":1}` and `{"a":1,"z":2}` can already identify two different rows. Re-encoding a predicate can silently redirect an UPDATE or DELETE. Never retry a miss with another spelling.
-
-- RedWire queries and typed inserts, PostgreSQL JSON/JSONB and embedded Rust parameters validate the document with the same parser and retain its original encoding. PostgreSQL binary JSONB strips the protocol version byte. The Rust client keeps the original field order and long escapes for backspace and form feed. The corrected writer no longer saturates large integral floats to i64 bounds. An already truncated number cannot be recovered automatically.
-- HTTP and gRPC continue to serialize decoded documents with the shared compact writer. Typed envelopes, legacy RQL literals and the outer time-series tag map keep their existing input rules.
-- For a new key space that needs deterministic spelling, apply v1 **before both writes and lookups**. For existing keys keep sending the exact original bytes. Switching an existing key space to v1 requires checking for collisions and resolving them before changing any keys. There is no automatic migration, fallback scan, WAL rewrite or index rebuild.
-- Invalid documents, including duplicate decoded keys, are rejected at strict parameter boundaries. This does not remove old rows. Use a separate identifier to address a row containing invalid JSON.
+RedWire JSON parameters, typed inserts, PostgreSQL JSON/JSONB, gRPC, direct Rust runtime parameters and embedded Rust parameters use the same strict rule. Transports that own their input use `canonicalize_v1_owned` to reuse the payload allocation. HTTP JSON objects and SQL casts already use the shared writer. The typed parameter envelopes, legacy RQL literal grammar and outer time-series tag map keep their existing input rules. Use a new database for v1 keys. Old databases can contain two distinct keys that normalize to one. With byte-based indexes a normalized parameter can miss one row or address a different row. Recreate development databases from source data before switching. Check for collisions when importing existing data. RedDB does not rewrite old rows, binary document bodies, WAL or indexes, and it never retries a predicate with a second spelling.
 
 The regression suite checks all 5,040 permutations of a seven-key object. The driver test sends query payloads through the real JavaScript, JS client and Python asyncio encoders and the Rust RedWire decoder. The server tests compare PostgreSQL and RedWire parameters, gRPC and HTTP parameters, and the JSON bytes read back from inserts. The embedded client has its own database test.
 

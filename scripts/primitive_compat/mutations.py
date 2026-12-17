@@ -41,6 +41,7 @@ MUTATIONS = {
         ("left.min(*above) + 1", "left.min(*above) + 2"),
     ],
     "serde_json.rs": [
+        ("buffer.clear();", "buffer.truncate(1);"),
         ("(key, value)) in values.iter().enumerate()", "(key, value)) in values.iter().rev().enumerate()"),
         ("(index, value) in values.iter().enumerate()", "(index, value) in values.iter().rev().enumerate()"),
         ("size > self.limit", "size >= self.limit"),
