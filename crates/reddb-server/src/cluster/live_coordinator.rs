@@ -113,6 +113,11 @@ use failure_domains::FailureDomains;
 use mirror_rebalance::RangeWriteState;
 
 const CLUSTER_RPC_TIMEOUT_MS: u64 = 5_000;
+// Full snapshots cross multiple durable batches. A checkpoint on a slow
+// disk can outlive the normal write deadline. Keep connection, heartbeat,
+// foreground write and election timeouts independent of bulk transfer.
+const SNAPSHOT_CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
+const BACKFILL_TIMEOUT: Duration = Duration::from_secs(120);
 pub(crate) const CLUSTER_NOT_READY: &str = "waiting for cluster admission and a valid lease";
 pub(crate) const SCATTER_UNAVAILABLE: &str = "range ownership changed during distributed read";
 pub(crate) const OWNER_UNAVAILABLE: &str = "range owner unavailable before dispatch";
@@ -830,6 +835,9 @@ enum SnapshotInstall {
         watermark: u64,
         rows: u64,
         owner: String,
+        bounds: (u16, u16),
+        receipts: Vec<blake3::Hash>,
+        next: usize,
     },
 }
 
@@ -3080,7 +3088,7 @@ impl LiveClusterCoordinator {
             let is_final = req.snapshot_final;
             let reply = self
                 .supervisor
-                .send_replicate_range_batch_rpc(target_grpc_addr, req, timeout)
+                .send_replicate_range_batch_rpc(target_grpc_addr, req, SNAPSHOT_CHUNK_TIMEOUT)
                 .await
                 .map_err(|err| {
                     RedDBError::Internal(format!(
@@ -3214,7 +3222,7 @@ impl LiveClusterCoordinator {
             .send_backfill_range_rpc(
                 &source_peer.grpc_addr,
                 req,
-                Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS * 2),
+                BACKFILL_TIMEOUT,
             )
             .await
             .map_err(|err| {
@@ -8512,6 +8520,8 @@ impl LiveClusterCoordinator {
             }
         }
 
+        let receipt = (req.is_range_snapshot && !req.snapshot_final && !decoded.is_empty())
+            .then(|| snapshot_batches::receipt(&mut decoded));
         // A restore can target an owner. Drain writes before reset and keep
         // writers out until the final chunk publishes its LSN and counter.
         let snapshot_lock = req
@@ -8616,6 +8626,46 @@ impl LiveClusterCoordinator {
             }
             let applied = state.applier.last_applied_lsn();
             let watermark = req.snapshot_watermark_lsn;
+            // A timed-out caller can restart the transfer while the blocking
+            // storage worker is still applying it. Only acknowledge previously
+            // applied non-final chunks of this exact, still fenced installation.
+            let mut replay = None;
+            if let SnapshotInstall::Receiving {
+                watermark: lsn,
+                owner,
+                bounds,
+                receipts,
+                next,
+                ..
+            } = &state.snapshot
+            {
+                if *lsn == watermark
+                    && owner == &req.owner_id
+                    && req.term == state.last_term
+                    && req.ownership_epoch == state.last_epoch
+                    && Some(*bounds) == range_slots
+                    && self.range_install_incomplete(&req.collection, req.range_id)
+                {
+                    let index = if req.reset_range_before_apply {
+                        0
+                    } else {
+                        *next
+                    };
+                    if let Some(hash) = receipts.get(index) {
+                        if Some(*hash) == receipt {
+                            replay = Some(index);
+                        } else if !req.reset_range_before_apply {
+                            // The sender must prove the entire prefix again, in
+                            // order, before it can append or seal a new chunk.
+                            state.snapshot = SnapshotInstall::NeedsReset;
+                            return ClusterRangeBatchReply {
+                                error: "snapshot prefix changed during retry".into(),
+                                ..Default::default()
+                            };
+                        }
+                    }
+                }
+            }
             let offset = if req.reset_range_before_apply {
                 if req.ownership_epoch == state.last_epoch && watermark < applied {
                     return ClusterRangeBatchReply {
@@ -8631,8 +8681,11 @@ impl LiveClusterCoordinator {
                         watermark: lsn,
                         rows,
                         owner,
+                        bounds,
+                        ..
                     } if *lsn == watermark
                         && owner == &req.owner_id
+                        && Some(*bounds) == range_slots
                         && req.term == state.last_term
                         && req.ownership_epoch == state.last_epoch =>
                     {
@@ -8648,10 +8701,11 @@ impl LiveClusterCoordinator {
             };
             // Both backfill and restore number snapshot rows from one. Validate
             // before eviction so a delayed or skipped chunk cannot seal a gap.
-            if (decoded.is_empty() && !(req.reset_range_before_apply && req.snapshot_final))
-                || decoded.iter().enumerate().any(|(i, rec)| {
-                    rec.lsn != offset + i as u64 + 1 || rec.collection != req.collection
-                })
+            if replay.is_none()
+                && ((decoded.is_empty() && !(req.reset_range_before_apply && req.snapshot_final))
+                    || decoded.iter().enumerate().any(|(i, rec)| {
+                        rec.lsn != offset + i as u64 + 1 || rec.collection != req.collection
+                    }))
             {
                 return ClusterRangeBatchReply {
                     error: "non-contiguous or mismatched range snapshot".into(),
@@ -8674,7 +8728,24 @@ impl LiveClusterCoordinator {
             }
             // Storage errors can follow a partial delete or write. Require a
             // reset until this whole chunk has applied, including on error.
-            state.snapshot = SnapshotInstall::NeedsReset;
+            if let (Some(index), SnapshotInstall::Receiving { next, .. }) =
+                (replay, &mut state.snapshot)
+            {
+                *next = index + 1;
+                return ClusterRangeBatchReply {
+                    accepted: true,
+                    ..Default::default()
+                };
+            }
+            let mut receipts =
+                match std::mem::replace(&mut state.snapshot, SnapshotInstall::NeedsReset) {
+                    SnapshotInstall::Receiving { receipts, .. }
+                        if !req.reset_range_before_apply =>
+                    {
+                        receipts
+                    }
+                    _ => Vec::new(),
+                };
             let (_, slot_end) = range_slots.expect("validated range bounds");
             if req.reset_range_before_apply {
                 state.resume_epoch = None;
@@ -8744,10 +8815,20 @@ impl LiveClusterCoordinator {
                 }
             }
             if !req.snapshot_final {
+                // At most 8 KiB per partial transfer. Beyond this limit a retry
+                // falls back to a fresh reset. Never retain rows or WAL buffers.
+                if receipts.len() < 256 && (req.reset_range_before_apply || !receipts.is_empty()) {
+                    receipts.push(receipt.expect("non-final chunks are nonempty"));
+                } else {
+                    receipts.clear();
+                }
                 state.snapshot = SnapshotInstall::Receiving {
                     watermark,
                     rows: offset + decoded.len() as u64,
                     owner: req.owner_id.clone(),
+                    bounds: range_slots.expect("validated range bounds"),
+                    next: receipts.len(),
+                    receipts,
                 };
                 return ClusterRangeBatchReply {
                     accepted: true,
@@ -12022,6 +12103,44 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn http_join_distinguishes_committed_membership_from_rebalance_start() {
+        use crate::replication::supervisor::{SupervisorConfig, SupervisorMode};
+
+        for (attached, expected) in [(false, "not_started"), (true, "scheduled")] {
+            let dir = tempfile::tempdir().unwrap();
+            let runtime = RedDBRuntime::with_options(crate::RedDBOptions::persistent(
+                dir.path().join("join.rdb"),
+            ))
+            .unwrap();
+            let local = ClusterPeerInfo::data("a", "a:5001", "", "");
+            let config = SupervisorConfig::from_failover_profile(
+                "a",
+                "a:5001",
+                vec![local.to_supervisor_peer()],
+                crate::replication::FailoverProfile::AGGRESSIVE,
+            )
+            .with_mode(SupervisorMode::ShardedCluster);
+            let sup = SupervisorNode::new_data(runtime, config);
+            let cfg = ClusterConfig::new("test", "a", "a:5001", "", "", vec![local]);
+            let coord = LiveClusterCoordinator::new(cfg, sup);
+            if attached {
+                coord
+                    .tokio_handle
+                    .set(tokio::runtime::Handle::current())
+                    .unwrap();
+            }
+            let _ = coord.supervisor.run_election_round().await;
+            assert!(coord.supervisor.is_control_leader());
+            let invalid = ClusterPeerInfo::data("b", "", "", "");
+            assert!(coord.join_member_for_http(invalid, true).is_err());
+            assert!(coord.peer_info("b").is_none());
+            let worker = ClusterPeerInfo::data("b", "127.0.0.1:0", "", "");
+            assert_eq!(coord.join_member_for_http(worker, true).unwrap(), expected);
+            assert!(coord.peer_info("b").is_some());
+        }
+    }
+
     #[tokio::test]
     async fn managed_leader_waits_for_missing_data_peer_before_quiet_checkpoint() {
         use crate::replication::supervisor::{SupervisorConfig, SupervisorMode};
@@ -12099,44 +12218,6 @@ mod tests {
         assert_eq!(failures, ["mirror acknowledgement timeout"]);
         release.send(()).unwrap();
         assert!(delivery.await.unwrap());
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn http_join_distinguishes_committed_membership_from_rebalance_start() {
-        use crate::replication::supervisor::{SupervisorConfig, SupervisorMode};
-
-        for (attached, expected) in [(false, "not_started"), (true, "scheduled")] {
-            let dir = tempfile::tempdir().unwrap();
-            let runtime = RedDBRuntime::with_options(crate::RedDBOptions::persistent(
-                dir.path().join("join.rdb"),
-            ))
-            .unwrap();
-            let local = ClusterPeerInfo::data("a", "a:5001", "", "");
-            let config = SupervisorConfig::from_failover_profile(
-                "a",
-                "a:5001",
-                vec![local.to_supervisor_peer()],
-                crate::replication::FailoverProfile::AGGRESSIVE,
-            )
-            .with_mode(SupervisorMode::ShardedCluster);
-            let sup = SupervisorNode::new_data(runtime, config);
-            let cfg = ClusterConfig::new("test", "a", "a:5001", "", "", vec![local]);
-            let coord = LiveClusterCoordinator::new(cfg, sup);
-            if attached {
-                coord
-                    .tokio_handle
-                    .set(tokio::runtime::Handle::current())
-                    .unwrap();
-            }
-            let _ = coord.supervisor.run_election_round().await;
-            assert!(coord.supervisor.is_control_leader());
-            let invalid = ClusterPeerInfo::data("b", "", "", "");
-            assert!(coord.join_member_for_http(invalid, true).is_err());
-            assert!(coord.peer_info("b").is_none());
-            let worker = ClusterPeerInfo::data("b", "127.0.0.1:0", "", "");
-            assert_eq!(coord.join_member_for_http(worker, true).unwrap(), expected);
-            assert!(coord.peer_info("b").is_some());
-        }
     }
 
     #[tokio::test]
@@ -13450,6 +13531,78 @@ mod tests {
             range: WireRangeOwnership::from_range(&vacant),
         });
         assert_eq!(applied(), Json::Null);
+    }
+
+    #[test]
+    fn retrying_an_interrupted_snapshot_does_not_rewrite_its_verified_prefix() {
+        let peer = mirror_replica();
+        let chunk = |lsn: u64, timestamp: u64| {
+            let mut row = mirror_row(lsn, 1);
+            row.timestamp = timestamp;
+            ClusterRangeBatchRequest {
+                is_range_snapshot: true,
+                reset_range_before_apply: lsn == 1,
+                snapshot_watermark_lsn: 3,
+                snapshot_final: lsn == 3,
+                ..mirror_batch(&[row], 1)
+            }
+        };
+        let send = |lsn, timestamp| {
+            let reply = peer.handle_replicate_range_batch(chunk(lsn, timestamp));
+            assert!(reply.accepted, "{}", reply.error);
+            reply.range_applied_lsn
+        };
+        send(1, 10);
+        send(2, 10);
+        let coll = peer
+            .runtime_ref()
+            .unwrap()
+            .db()
+            .store()
+            .get_collection("kv")
+            .unwrap();
+        let revisions = coll.checkpoint_revisions();
+        // The source timed out before receiving the second reply and rescanned.
+        send(1, 20);
+        assert_eq!(coll.checkpoint_revisions(), revisions);
+        send(2, 20);
+        assert_eq!(coll.checkpoint_revisions(), revisions);
+        assert!(peer.range_install_incomplete("kv", 0));
+        assert_eq!(peer.local_range_applied_lsn("kv", 0), 0);
+        assert_eq!(send(3, 20), 3);
+        assert!(!peer.range_install_incomplete("kv", 0));
+        assert_eq!(coll.count(), 3);
+    }
+
+    #[test]
+    fn snapshot_replay_cannot_skip_a_previously_applied_chunk_or_mix_images() {
+        for changed in [false, true] {
+            let peer = mirror_replica();
+            let batch = |lsn| ClusterRangeBatchRequest {
+                is_range_snapshot: true,
+                reset_range_before_apply: lsn == 1,
+                snapshot_watermark_lsn: 3,
+                snapshot_final: lsn == 3,
+                ..mirror_batch(&[mirror_row(lsn, 1)], 1)
+            };
+            for lsn in [1, 2, 1] {
+                assert!(peer.handle_replicate_range_batch(batch(lsn)).accepted);
+            }
+            let mut bad = batch(3);
+            if changed {
+                let mut row = mirror_row(2, 1);
+                row.entity_bytes = mirror_row(4, 1).entity_bytes;
+                bad = batch(2);
+                bad.change_records_binary = encode_change_batch_binary(&[row]);
+            }
+            assert!(!peer.handle_replicate_range_batch(bad).accepted);
+            assert!(!peer.handle_replicate_range_batch(batch(3)).accepted);
+            assert!(peer.range_install_incomplete("kv", 0));
+            for lsn in 1..=3 {
+                assert!(peer.handle_replicate_range_batch(batch(lsn)).accepted);
+            }
+            assert_eq!(peer.local_range_applied_lsn("kv", 0), 3);
+        }
     }
 
     #[test]
