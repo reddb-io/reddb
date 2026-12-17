@@ -1121,6 +1121,14 @@ impl UnifiedStore {
         retained.references.retain_collections(kept);
     }
 
+    pub(crate) fn take_primary_changes(&self, collection: &str) -> Option<PrimaryChanges> {
+        self.checkpoint_versions
+            .write()
+            .get_mut(collection)?
+            .primary_changes
+            .take()
+    }
+
     /// Every changed ID must be accounted for by the bounded segment journal.
     /// An unchanged tree image needs no write; a different image requires an
     /// exact retained WAL record. Deferred MVCC rows are revisited when their
@@ -1204,6 +1212,14 @@ impl UnifiedStore {
         let dense_rows = self.dense_checkpoint_rows(collection);
         let retained = self.checkpoint_durable_rows.read();
         let mut upserts = Vec::new();
+        // Record only the validated physical writes. Cold deletes are applied
+        // by the caller and may not appear in the segment journal.
+        let mut changes = tree.sealed_primary_image().map(|before| PrimaryChanges {
+            before,
+            after: None,
+            shifted_from: logged_removals.iter().map(EntityId::raw).min(),
+            replacements: Vec::new(),
+        });
         let mut projected_bytes = 0_usize;
         let mut deferred = Vec::new();
         // `ids` ascend, and so do their keys.
@@ -1330,6 +1346,14 @@ impl UnifiedStore {
             } else {
                 source
             };
+            if let Some(delta) = &mut changes {
+                if existing.is_none() {
+                    delta.shifted_from =
+                        Some(delta.shifted_from.map_or(id.raw(), |old| old.min(id.raw())));
+                } else {
+                    delta.replacements.push(id.raw());
+                }
+            }
             upserts.push((id, source));
         }
         drop(published);
@@ -1425,6 +1449,10 @@ impl UnifiedStore {
                 .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
             std::process::exit(176);
         }
+        if let (Some(delta), Some(prior)) = (&mut changes, &previous.primary_changes) {
+            delta.prepend(prior);
+        }
+        current.primary_changes = changes;
         Ok(Some(tree))
     }
 }
@@ -1436,6 +1464,24 @@ mod reader_deferral_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn physical_changes_only_shift_groups_from_first_insert_or_removal() {
+        let changes = PrimaryChanges {
+            before: (1, [0; 32]),
+            after: None,
+            replacements: vec![0, 50, 90],
+            shifted_from: Some(120),
+        };
+        assert!(!changes.unchanged(None, 10));
+        assert!(changes.unchanged(Some(10), 49));
+        assert!(!changes.unchanged(Some(49), 50));
+        assert!(changes.unchanged(Some(50), 70));
+        assert!(!changes.unchanged(Some(70), 100));
+        assert!(changes.unchanged(Some(100), 119));
+        assert!(!changes.unchanged(Some(119), 120));
+        assert!(!changes.unchanged(Some(120), 160));
+    }
 
     fn record(id: u64, payload_bytes: usize) -> Vec<u8> {
         let mut entity = UnifiedEntity::table_row(

@@ -48,6 +48,12 @@ pub(super) struct Manifest {
     // Legacy directories remain readable but cannot lend frames.
     #[serde(default)]
     groups: Vec<String>,
+    // Inclusive upper physical ID of each group. Old directories lack
+    // boundaries and acquire them on the next fingerprint pass.
+    #[serde(default)]
+    ends: Vec<u64>,
+    #[serde(default)]
+    format: u32,
     #[serde(skip)]
     seal: String,
     pub rows: usize,
@@ -60,12 +66,16 @@ fn key(name: &str) -> String {
 }
 
 fn source(contract: &CollectionContract, manager: &SegmentManager) -> Option<String> {
-    let (root, image) = manager.clean_backing_cut()?.sealed_primary_image()?;
+    let image = manager.clean_backing_cut()?.sealed_primary_image()?;
+    Some(image_source(contract, image))
+}
+
+fn image_source(contract: &CollectionContract, (root, image): (u32, [u8; 32])) -> String {
     let mut hash = blake3::Hasher::new_derive_key("RedDB SQL table RDCC v1");
     hash.update(&root.to_le_bytes());
     hash.update(&image);
     bind_schema(&mut hash, contract);
-    Some(hash.finalize().to_hex().to_string())
+    hash.finalize().to_hex().to_string()
 }
 
 fn bind_schema(hash: &mut blake3::Hasher, contract: &CollectionContract) {
@@ -315,6 +325,8 @@ impl RedDBRuntime {
             let mut manifest = Manifest {
                 source: identity,
                 groups: Vec::new(),
+                ends: Vec::new(),
+                format: store.format_version(),
                 seal: String::new(),
                 rows,
                 writers: None,
@@ -441,8 +453,21 @@ impl Manifest {
                 manager.backing_revision(),
             )
         };
-        let mut cursor = base.cursor().ok()?;
-        let version = store.format_version();
+        // Bind both sides of the delta to their authenticated primary images
+        // and the current schema. Missing history falls back to fingerprinting.
+        let changes = store
+            .take_primary_changes(&contract.name)
+            .and_then(|delta| {
+                let old = previous?;
+                (old.format == self.format
+                    && old.ends.len() == old.groups.len()
+                    && old.ends.windows(2).all(|pair| pair[0] < pair[1])
+                    && image_source(contract, delta.before) == old.source
+                    && image_source(contract, delta.after?) == self.source)
+                    .then_some(delta)
+            });
+        let mut cursor = None;
+        let version = self.format;
         let mut seed = blake3::Hasher::new_derive_key("RedDB SQL ordered row group v1");
         seed.update(&version.to_le_bytes());
         bind_schema(&mut seed, contract);
@@ -451,12 +476,36 @@ impl Manifest {
         let mut reused = false;
         for group in 0..self.rows.div_ceil(BATCH_SIZE) {
             let rows = (self.rows - group * BATCH_SIZE).min(BATCH_SIZE);
+            let mut candidate = previous.filter(|old| old.groups.get(group).is_some());
+            if let (Some(delta), Some(old)) = (&changes, candidate) {
+                let end = old.ends[group];
+                let start = self.ends.last().copied();
+                if old.rows.saturating_sub(group * BATCH_SIZE).min(BATCH_SIZE) == rows
+                    && delta.unchanged(start, end)
+                {
+                    self.ends.push(end);
+                    self.groups.push(old.groups[group].clone());
+                    self.borrow_frames(old, group);
+                    reused = true;
+                    cursor = None;
+                    continue;
+                }
+            }
+            if cursor.is_none() {
+                cursor = Some(match self.ends.last() {
+                    Some(end) => base.cursor_from_id(end.checked_add(1)?)?,
+                    None => base.cursor().ok()?,
+                });
+            }
+            let scan = cursor.as_mut()?;
             let mut digest = seed.clone();
             digest.update(&(group as u64).to_le_bytes());
-            let mut candidate = previous.filter(|old| old.groups.get(group).is_some());
             let mut bytes = 0usize;
-            for _ in 0..rows {
-                let record = cursor.next_record(limit).ok()??;
+            for i in 0..rows {
+                let record = scan.next_record(limit).ok()??;
+                if i + 1 == rows {
+                    self.ends.push(record.id.raw());
+                }
                 digest.update(&record.id.raw().to_le_bytes());
                 digest.update(&(record.bytes.len() as u64).to_le_bytes());
                 digest.update(&record.bytes);
@@ -470,14 +519,11 @@ impl Manifest {
                 bytes = bytes.saturating_add(record.bytes.capacity());
                 pending.push(record);
             }
+            reddb_engine::storage::scan_metrics::record_projection_scan(rows as u64);
             self.groups.push(digest.finalize().to_hex().to_string());
             if let Some(old) = candidate.filter(|old| old.groups[group] == self.groups[group]) {
                 pending.clear();
-                for (column, prior) in self.columns.iter_mut().zip(&old.columns) {
-                    let mut frame = prior.frames[group].clone();
-                    frame.reused = true;
-                    column.frames.push(frame);
-                }
+                self.borrow_frames(old, group);
                 reused = true;
                 continue;
             }
@@ -487,7 +533,12 @@ impl Manifest {
                 buf.emit(db, col)?;
             }
         }
-        if cursor.peek_id().ok()?.is_some() || revision != manager.backing_revision() {
+        if let Some(mut scan) = cursor {
+            if scan.peek_id().ok()?.is_some() {
+                return None;
+            }
+        }
+        if revision != manager.backing_revision() {
             return None;
         }
         if reused {
@@ -505,6 +556,14 @@ impl Manifest {
                 <= EXACT;
         }
         Some(())
+    }
+
+    fn borrow_frames(&mut self, old: &Manifest, group: usize) {
+        for (column, prior) in self.columns.iter_mut().zip(&old.columns) {
+            let mut frame = prior.frames[group].clone();
+            frame.reused = true;
+            column.frames.push(frame);
+        }
     }
 
     fn include_writer(&mut self, xid: u64) {

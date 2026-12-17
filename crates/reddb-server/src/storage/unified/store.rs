@@ -254,7 +254,50 @@ impl StoreStats {
 // UnifiedStore - The Main API
 // ============================================================================
 
+/// Physical changes between two sealed primary images. Replacements keep
+/// ordinals stable. The first insert or removal can shift the entire suffix.
+#[derive(Clone)]
+pub(crate) struct PrimaryChanges {
+    pub before: (u32, [u8; 32]),
+    pub after: Option<(u32, [u8; 32])>,
+    shifted_from: Option<u64>,
+    replacements: Vec<u64>,
+}
+
+impl PrimaryChanges {
+    // Pressure checkpoints can publish several deltas before SQL asks for
+    // frames. Only chain consecutive images within the existing journal cap.
+    fn prepend(&mut self, prior: &Self) {
+        if prior.after != Some(self.before)
+            || prior.replacements.len() + self.replacements.len()
+                > super::segment::CHECKPOINT_MUTATIONS_MAX
+        {
+            return;
+        }
+        self.before = prior.before;
+        self.shifted_from = self
+            .shifted_from
+            .into_iter()
+            .chain(prior.shifted_from)
+            .min();
+        self.replacements.extend_from_slice(&prior.replacements);
+        self.replacements.sort_unstable();
+        self.replacements.dedup();
+    }
+
+    /// The interval is (previous_end, end]. Replacements follow the sparse
+    /// checkpoint's sorted and deduplicated physical keys.
+    pub fn unchanged(&self, previous_end: Option<u64>, end: u64) -> bool {
+        let first = self
+            .replacements
+            .partition_point(|id| Some(*id) <= previous_end);
+        self.shifted_from.is_none_or(|id| id > end)
+            && self.replacements.get(first).is_none_or(|id| *id > end)
+    }
+}
+
 struct CheckpointVersion {
+    primary_changes: Option<PrimaryChanges>,
     manager: std::sync::Weak<SegmentManager>,
     segments: Vec<(u64, u64)>,
     visibility_revision: u64,
@@ -278,6 +321,7 @@ impl CheckpointVersion {
     /// This version, kept by a checkpoint that defers the collection again.
     fn deferred_again(&self) -> Self {
         Self {
+            primary_changes: self.primary_changes.clone(),
             manager: self.manager.clone(),
             segments: self.segments.clone(),
             visibility_revision: self.visibility_revision,

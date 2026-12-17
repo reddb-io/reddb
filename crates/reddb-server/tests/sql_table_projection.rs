@@ -482,8 +482,8 @@ fn checkpoint_oltp() {
             .sum::<usize>();
         let frames = new.iter().map(Vec::len).sum::<usize>();
         println!(
-            "frames {name} total={frames} same_page={reused} decoded={}",
-            metrics.projection_rows_checked
+            "frames {name} total={frames} same_page={reused} decoded={} scanned={}",
+            metrics.projection_rows_checked, metrics.projection_rows_scanned
         );
     };
     if phase == "seed" {
@@ -613,6 +613,7 @@ fn append_reuses_complete_groups_across_restart_with_only_tail_budget() {
     seed(&rt, 5000);
     let (_, initial) = capture(|| rt.checkpoint().unwrap());
     assert_eq!(initial.projection_rows_checked, 5000);
+    assert_eq!(initial.projection_rows_scanned, 5000);
     let old = frame_pages(&rt);
     assert_eq!(old.len(), 4);
     drop(rt);
@@ -622,6 +623,7 @@ fn append_reuses_complete_groups_across_restart_with_only_tail_budget() {
     assert_eq!(plan(&rt, sql), "rows");
     let (_, work) = capture(|| rt.checkpoint().unwrap());
     assert_eq!(work.projection_rows_checked, 5001 - 4096);
+    assert_eq!(work.projection_rows_scanned, 5001 - 4096);
     let new = frame_pages(&rt);
     for (a, b) in old.iter().zip(&new) {
         assert_eq!(&a[..2], &b[..2]);
@@ -629,6 +631,7 @@ fn append_reuses_complete_groups_across_restart_with_only_tail_budget() {
     }
     let (_, idle) = capture(|| rt.checkpoint().unwrap());
     assert_eq!(idle.projection_rows_checked, 0);
+    assert_eq!(idle.projection_rows_scanned, 0);
     assert_eq!(new, frame_pages(&rt));
     drop(rt);
     let rt = open(4);
@@ -637,6 +640,68 @@ fn append_reuses_complete_groups_across_restart_with_only_tail_budget() {
     assert_eq!(
         rt.execute_query(sql).unwrap().result.records[0].get("s"),
         Some(&Value::Integer(sum))
+    );
+}
+
+#[test]
+fn aligned_append_seeks_past_sealed_groups_with_gaps_in_physical_ids() {
+    use reddb_engine::storage::scan_metrics::capture;
+    let dir = tempfile::tempdir().unwrap();
+    let rt =
+        RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join("seek.rdb"))).unwrap();
+    seed(&rt, 4096);
+    rt.execute_query("CREATE TABLE other (id BIGINT PRIMARY KEY)")
+        .unwrap();
+    rt.execute_query("INSERT INTO other (id) VALUES (1),(2),(3)")
+        .unwrap();
+    rt.checkpoint().unwrap();
+    let old = frame_pages(&rt);
+    rt.execute_query(
+        "INSERT INTO vendas (id,dia,loja,total,nota) VALUES (6000,6000,1,9999,'extra')",
+    )
+    .unwrap();
+    let (_, work) = capture(|| rt.checkpoint().unwrap());
+    assert_eq!(work.projection_rows_scanned, 1);
+    assert_eq!(work.projection_rows_checked, 1);
+    let new = frame_pages(&rt);
+    assert_eq!(new.len(), 4);
+    for (before, after) in old.iter().zip(&new) {
+        assert_eq!(before, &after[..2]);
+    }
+    let sql = "SELECT SUM(total) AS s FROM vendas WHERE dia BETWEEN 6000 AND 6001";
+    assert_eq!(plan(&rt, sql), "columnar");
+    assert_eq!(
+        rt.execute_query(sql).unwrap().result.records[0].get("s"),
+        Some(&Value::Integer(9999))
+    );
+}
+
+#[test]
+fn maintenance_checkpoints_keep_changes_until_the_next_projection() {
+    use reddb_engine::storage::scan_metrics::capture;
+    let dir = tempfile::tempdir().unwrap();
+    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join("deltas.rdb")))
+        .unwrap();
+    seed(&rt, 5000);
+    rt.checkpoint().unwrap();
+    for i in 5000..5002 {
+        rt.execute_query(&format!(
+            "INSERT INTO vendas (id,dia,loja,total,nota) VALUES ({i},{i},1,42,'extra')"
+        ))
+        .unwrap();
+        assert!(rt
+            .checkpoint_deferring_read_collections()
+            .unwrap()
+            .is_some());
+    }
+    let sql = "SELECT SUM(total) AS s FROM vendas WHERE dia BETWEEN 5000 AND 5001";
+    assert_eq!(plan(&rt, sql), "rows");
+    let (_, work) = capture(|| rt.checkpoint().unwrap());
+    assert_eq!(work.projection_rows_scanned, 5002 - 4096);
+    assert_eq!(plan(&rt, sql), "columnar");
+    assert_eq!(
+        rt.execute_query(sql).unwrap().result.records[0].get("s"),
+        Some(&Value::Integer(84))
     );
 }
 
@@ -670,7 +735,10 @@ fn abandoned_incremental_build_keeps_borrowed_pages_live() {
     assert_eq!(plan(&rt, sql), "rows");
     drop(rt);
     let rt = open(8);
-    rt.checkpoint().unwrap();
+    // The old directory spans a generation no longer in memory. Recheck
+    // fingerprints rather than treating the missed append as unchanged.
+    let (_, retry) = reddb_engine::storage::scan_metrics::capture(|| rt.checkpoint().unwrap());
+    assert_eq!(retry.projection_rows_scanned, 6300);
     assert_eq!(plan(&rt, sql), "columnar");
     assert_eq!(frame_pages(&rt)[0][..2], original[0][..2]);
     assert_eq!(
