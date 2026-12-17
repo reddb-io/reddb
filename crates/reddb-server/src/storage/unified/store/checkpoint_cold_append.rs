@@ -328,7 +328,7 @@ impl UnifiedStore {
                             || posting_count > super::checkpoint_delta::POSTING_CHANGES_MAX
                         {
                             return super::checkpoint_delta::declined(
-                                "more than 8192 changed rows, or 65536 index entries",
+                                "too many changed rows or index entries for a delta",
                             );
                         }
                         let mut data_deletes = Vec::new();

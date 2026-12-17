@@ -365,6 +365,128 @@ fn non_standalone_roles_keep_the_row_path() {
 }
 
 #[test]
+fn operational_checkpoint_only_projects_the_current_image() {
+    use reddb_server::storage::StoragePackaging;
+    let dir = tempfile::tempdir().unwrap();
+    let mut options = RedDBOptions::persistent(dir.path().join("operational.rdb"));
+    options.storage_profile.packaging = StoragePackaging::OperationalDirectory;
+    let sql = "SELECT SUM(total) AS s FROM vendas WHERE dia BETWEEN 10 AND 20";
+    let open = || RedDBRuntime::with_options(options.clone()).unwrap();
+    {
+        let rt = open();
+        seed(&rt, 5000);
+        rt.checkpoint().unwrap();
+        assert_eq!(plan(&rt, sql), "columnar");
+        rt.execute_query("UPDATE vendas SET total=0 WHERE id=10")
+            .unwrap();
+        assert_eq!(plan(&rt, sql), "rows");
+        rt.checkpoint().unwrap();
+        assert_eq!(
+            rt.execute_query(sql).unwrap().result.records[0].get("s"),
+            Some(&Value::Integer(155))
+        );
+    }
+    let rt = open();
+    assert_eq!(
+        rt.execute_query(sql).unwrap().result.records[0].get("s"),
+        Some(&Value::Integer(155))
+    );
+}
+
+#[test]
+fn replica_projects_its_local_checkpoint_without_enabling_primary_reads() {
+    use reddb_server::replication::{
+        cdc::{change_record_from_entity, ChangeOperation},
+        logical::{ApplyMode, LogicalChangeApplier},
+    };
+    use reddb_server::storage::{EntityData, EntityId, EntityKind, RowData, UnifiedEntity};
+    use reddb_server::{
+        storage::{DeployProfile, StoragePackaging},
+        ReplicationRole,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let sql = "SELECT SUM(total) AS s FROM vendas WHERE dia BETWEEN 10 AND 20";
+    for packaging in [
+        StoragePackaging::SingleFile,
+        StoragePackaging::OperationalDirectory,
+    ] {
+        let mut options = RedDBOptions::persistent(dir.path().join(format!("{packaging:?}.rdb")));
+        options.storage_profile.deploy_profile = DeployProfile::PrimaryReplica;
+        options.storage_profile.packaging = packaging;
+        options.replication.role = ReplicationRole::Primary;
+        {
+            let primary = RedDBRuntime::with_options(options.clone()).unwrap();
+            seed(&primary, 5000);
+            primary.checkpoint().unwrap();
+            assert_eq!(plan(&primary, sql), "rows");
+        }
+        let mut replica = options.clone();
+        replica.replication.role = ReplicationRole::Replica {
+            primary_addr: "http://127.0.0.1:1".into(),
+        };
+        {
+            let rt = RedDBRuntime::with_options(replica.clone()).unwrap();
+            assert_eq!(plan(&rt, sql), "rows");
+            rt.checkpoint().unwrap();
+            assert_eq!(plan(&rt, sql), "columnar");
+            assert!(rt
+                .execute_query("INSERT INTO vendas (id, dia) VALUES (6000, 10)")
+                .is_err());
+            let db = rt.db();
+            let row = UnifiedEntity::new(
+                EntityId::new(6001),
+                EntityKind::TableRow {
+                    table: "vendas".into(),
+                    row_id: 6001,
+                },
+                EntityData::Row(RowData::with_names(
+                    vec![
+                        Value::Integer(6001),
+                        Value::Integer(10),
+                        Value::Integer(1),
+                        Value::Integer(42),
+                        Value::text("pedido"),
+                    ],
+                    ["id", "dia", "loja", "total", "nota"]
+                        .map(String::from)
+                        .to_vec(),
+                )),
+            );
+            let record = change_record_from_entity(
+                1,
+                1,
+                ChangeOperation::Insert,
+                "vendas",
+                "row",
+                &row,
+                db.store().format_version(),
+                None,
+            );
+            let applier = LogicalChangeApplier::new(0);
+            applier.apply(&db, &record, ApplyMode::Replica).unwrap();
+            assert_eq!(plan(&rt, sql), "rows");
+            assert_eq!(
+                rt.execute_query(sql).unwrap().result.records[0].get("s"),
+                Some(&Value::Integer(207))
+            );
+            rt.checkpoint().unwrap();
+            assert_eq!(applier.last_applied_lsn(), 1);
+            assert_eq!(plan(&rt, sql), "columnar");
+        }
+        {
+            let rt = RedDBRuntime::with_options(replica).unwrap();
+            assert_eq!(plan(&rt, sql), "columnar");
+            assert_eq!(
+                rt.execute_query(sql).unwrap().result.records[0].get("s"),
+                Some(&Value::Integer(207))
+            );
+        }
+        let primary = RedDBRuntime::with_options(options).unwrap();
+        assert_eq!(plan(&primary, sql), "rows");
+    }
+}
+
+#[test]
 fn policies_hide_projection_and_io() {
     let dir = tempfile::tempdir().unwrap();
     let rt = RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join("policy.rdb")))

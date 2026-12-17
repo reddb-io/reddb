@@ -462,7 +462,7 @@ impl GraphEntityKind {
 pub const SCAN_BATCH_SIZE: usize = 256;
 
 /// Maximum distinct dirty physical IDs tracked per segment and checkpoint projection.
-pub const CHECKPOINT_MUTATIONS_MAX: usize = 8192;
+pub const CHECKPOINT_MUTATIONS_MAX: usize = 16_384;
 
 /// Stable append-only positions, bounded when a scan opens the segment.
 pub struct SegmentScanCursor {
@@ -2330,7 +2330,7 @@ impl GrowingSegment {
             self.row_count.add(entity);
         }
         // Batch checkpoint dirty-ID tracking: when a bulk batch exceeds
-        // `CHECKPOINT_MUTATIONS_MAX` (8,192), evicting 16,808 entries one-by-one
+        // `CHECKPOINT_MUTATIONS_MAX`, evicting the excess entries one-by-one
         // performs ~84k HashMap ops only to retain the trailing 8,192 IDs.
         if !self.track_checkpoint_mutations {
             self.checkpoint_revision = self

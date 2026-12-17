@@ -284,8 +284,7 @@ pub(super) fn deferrable_backing_wait(due: bool) -> std::time::Duration {
 }
 
 /// Index entries one incremental checkpoint may change across a collection.
-pub(super) const POSTING_CHANGES_MAX: usize =
-    8 * crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX;
+pub(super) const POSTING_CHANGES_MAX: usize = 65_536;
 
 /// Whether a delta of `changed` rows is one the incremental checkpoint takes:
 /// within the mutation journal and within the index entries it may change.
@@ -299,25 +298,21 @@ pub(super) fn delta_fits(changed: usize, indexes: usize) -> bool {
 /// Rows maintenance may change in one large collection between two
 /// checkpoints. Each of them costs the checkpoint about half a millisecond
 /// with the writers waiting, so this is also what maintenance adds to it.
-pub(crate) const MAINTENANCE_ROWS_PER_CHECKPOINT: usize =
-    crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX / 4;
+pub(crate) const MAINTENANCE_ROWS_PER_CHECKPOINT: usize = 2_048;
 /// A collection up to this size is not paced: copying it whole costs a
 /// checkpoint about what a full delta does.
-pub(crate) const MAINTENANCE_PACED_FROM_ROWS: u64 =
-    4 * crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX as u64;
+pub(crate) const MAINTENANCE_PACED_FROM_ROWS: u64 = 32_768;
 /// Part of a delta kept for the statements that arrive before the checkpoint.
-const STATEMENT_ROWS_RESERVED: usize =
-    crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX / 8;
+const STATEMENT_ROWS_RESERVED: usize = 1_024;
 /// What maintenance may do in a period however busy the collection is, so
 /// retention never stops for good on a table that is always being written.
 const MAINTENANCE_ROWS_FLOOR: usize = 256;
 /// A period ends at a checkpoint, or after this long on a store that takes none.
 const MAINTENANCE_PERIOD_MAX: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
-/// Changed rows of one large collection at which a checkpoint is due. Half a
-/// delta, so that a statement of a few thousand rows still fits behind it.
-pub(crate) const DELTA_CHECKPOINT_ROWS: usize =
-    crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX / 2;
+/// Keep the ordinary trigger independent of the journal's burst capacity.
+/// One transaction can overshoot it before any checkpoint can run.
+pub(crate) const DELTA_CHECKPOINT_ROWS: usize = 4_096;
 /// A collection up to this size is copied by a checkpoint in two or three
 /// seconds (30 to 50 microseconds a row): about what its deltas would hold
 /// writers for, and one stretch instead of several.
@@ -1121,6 +1116,36 @@ impl UnifiedStore {
         retained.references.retain_collections(kept);
     }
 
+    /// Resident operational stores have no cold backing on the manager.
+    /// Only lend their sealed tree while the published version accounts for
+    /// every resident segment. The caller holds the publication lock.
+    pub(crate) fn projection_tree(
+        &self,
+        collection: &str,
+        manager: &SegmentManager,
+    ) -> Option<Arc<dyn reddb_engine::storage::collection_read::CollectionRead + Send + Sync>> {
+        let trees = self.btree_indices.read();
+        let versions = self.checkpoint_versions.read();
+        let version = versions.get(collection)?;
+        if !std::ptr::eq(version.manager.as_ptr(), manager)
+            || version.format_version != self.format_version()
+            || version.has_unprojected_rows
+            || version.publication_deferral.is_some()
+            || !version.pending_vault.is_empty()
+            || !version
+                .deferred_rows
+                .as_ref()
+                .is_some_and(|ids| ids.is_empty())
+            || version.segments != manager.checkpoint_revisions()
+        {
+            return None;
+        }
+        let tree = trees.get(collection)?;
+        Some(Arc::new(
+            reddb_engine::storage::collection_read::PagedCollection::new(Arc::clone(tree)),
+        ))
+    }
+
     pub(crate) fn take_primary_changes(&self, collection: &str) -> Option<PrimaryChanges> {
         self.checkpoint_versions
             .write()
@@ -1207,7 +1232,7 @@ impl UnifiedStore {
                 .copied(),
         );
         if ids.len() > crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX {
-            return declined("more than 8192 changed rows");
+            return declined("more changed rows than a delta takes");
         }
         let dense_rows = self.dense_checkpoint_rows(collection);
         let retained = self.checkpoint_durable_rows.read();
