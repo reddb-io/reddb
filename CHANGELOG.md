@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.61.4
+
+### Patch Changes
+
+- [#3455](https://github.com/reddb-io/reddb/pull/3455) [`040a5a6`](https://github.com/reddb-io/reddb/commit/040a5a612e5ed2710438fb8289091098354b4aed) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Replan a managed cluster query when a cached connection to the old owner fails before the transport takes a single request frame. A pending body, an emitted frame or a reply timeout still leaves the outcome uncertain.
+
+- [#3455](https://github.com/reddb-io/reddb/pull/3455) [`040a5a6`](https://github.com/reddb-io/reddb/commit/040a5a612e5ed2710438fb8289091098354b4aed) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Check large paged SQL replicas one record at a time during background repair. Reuse verified row hashes across ranges without retaining the payloads. Keep cold scans out of elections and use a separate time budget for bulk verification.
+
 ## 1.61.3
 
 ### Patch Changes
