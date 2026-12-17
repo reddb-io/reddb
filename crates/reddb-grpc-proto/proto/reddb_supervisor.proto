@@ -60,6 +60,10 @@ service RedDbSupervisor {
   // to a joining, rebalanced, or recovering replica node.
   rpc BackfillRange(ClusterBackfillRangeRequest) returns (ClusterBackfillRangeReply);
 
+  // Only the current owner can fence writes and commit a handoff. An older
+  // server must return UNIMPLEMENTED rather than accept a copy as a transfer.
+  rpc TransferRange(ClusterBackfillRangeRequest) returns (ClusterBackfillRangeReply);
+
   // Store one Reed-Solomon erasure-coded cold-tier archive shard on a data node
   // under its local `archive_shards/` directory (ADR 0045 / ADR 0086).
   rpc StoreArchiveShard(ClusterArchiveShardStoreRequest) returns (ClusterArchiveShardStoreReply);

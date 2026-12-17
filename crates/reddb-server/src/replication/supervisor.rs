@@ -2974,6 +2974,25 @@ impl SupervisorNode {
         }
     }
 
+    pub(crate) async fn send_transfer_range_rpc(
+        &self,
+        addr: &str,
+        req: ClusterBackfillRangeRequest,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let channel = self.peer_channel(addr, timeout).await?;
+        let mut client = RedDbSupervisorClient::new(channel);
+        let response = tokio::time::timeout(timeout, client.transfer_range(self.decorate_outbound(req)))
+            .await
+            .map_err(|_| "owner transfer timed out".to_string())?
+            .map_err(|err| err.to_string())?
+            .into_inner();
+        if !response.ok {
+            return Err(response.error);
+        }
+        Ok(())
+    }
+
     pub async fn send_backfill_range_rpc(
         &self,
         addr: &str,

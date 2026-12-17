@@ -18,9 +18,25 @@ pub(super) struct RangeWriteState {
     // Keep shipping to both sets if a proposal's outcome is unknown. A
     // committed version change resolves the ambiguity, including after a retry.
     pending: Option<(u64, String)>,
+    // A lost proposal reply does not prove that the old owner can write.
+    // Only a committed placement change releases the fence.
+    handoff: Option<u64>,
 }
 
 impl RangeWriteState {
+    pub(super) fn fence_handoff(
+        &mut self,
+        version: u64,
+        copied_lsn: u64,
+        current_lsn: u64,
+    ) -> RedDBResult<()> {
+        if copied_lsn != current_lsn {
+            return Err(RedDBError::InvalidOperation("range changed during handoff".into()));
+        }
+        self.handoff = Some(version);
+        Ok(())
+    }
+
     pub(super) fn required_acks(
         range: &RangeOwnership,
         policy: CommitPolicy,
@@ -42,6 +58,14 @@ impl RangeWriteState {
         range: &RangeOwnership,
         policy: CommitPolicy,
     ) -> RedDBResult<(Vec<String>, usize)> {
+        if let Some(version) = self.handoff {
+            if range.version().value() <= version {
+                return Err(RedDBError::ReadOnly(
+                    "stale ownership epoch during range transfer".into(),
+                ));
+            }
+            self.handoff = None;
+        }
         let peers = coord.peers.read();
         let mut addrs: Vec<String> = Vec::with_capacity(range.hot_mirror_replicas().len());
         for id in range.hot_mirror_replicas() {
@@ -469,6 +493,24 @@ mod tests {
             mirrors.iter().copied().map(node_identity_for_id),
             PlacementMetadata::with_replication_factor(rf),
         )
+    }
+
+    #[test]
+    fn handoff_rejects_writes_after_snapshot_and_fences_an_uncertain_commit() {
+        let coord = coordinator();
+        let old = range(3, &["b", "c"]);
+        let version = old.version().value();
+        let mut state = RangeWriteState::default();
+        // A write to the old quorum advanced LSN after the snapshot was taken.
+        assert!(state.fence_handoff(version, 60, 61).is_err());
+        assert!(state.targets(&coord, &old, CommitPolicy::Quorum).is_ok());
+        state.fence_handoff(version, 61, 61).unwrap();
+        for policy in [CommitPolicy::Quorum, CommitPolicy::Local] {
+            let err = state.targets(&coord, &old, policy).unwrap_err();
+            assert!(is_transient_epoch_transition_error(&err));
+        }
+        let new = old.update_replicas(old.hot_mirror_replicas().to_vec());
+        assert!(state.targets(&coord, &new, CommitPolicy::Quorum).is_ok());
     }
 
     #[test]

@@ -315,6 +315,33 @@ impl RedDbSupervisor for GrpcSupervisorService {
         Ok(Response::new(reply))
     }
 
+    async fn transfer_range(
+        &self,
+        request: Request<ClusterBackfillRangeRequest>,
+    ) -> Result<Response<ClusterBackfillRangeReply>, Status> {
+        self.ensure_running()?;
+        if let Err(err) = self.node.verify_inbound_auth(request.metadata()) {
+            return Err(Status::permission_denied(err));
+        }
+        let Some(coord) = self.node.cluster_coordinator() else {
+            return Err(Status::unimplemented("sharded cluster coordinator not active"));
+        };
+        let req = request.into_inner();
+        coord
+            .transfer_range_as_owner(
+                &req.collection,
+                req.range_id,
+                &req.target_node_id,
+                req.expected_catalog_version,
+            )
+            .await
+            .map_err(|err| Status::failed_precondition(err.to_string()))?;
+        Ok(Response::new(ClusterBackfillRangeReply {
+            ok: true,
+            ..Default::default()
+        }))
+    }
+
     async fn store_archive_shard(
         &self,
         request: Request<ClusterArchiveShardStoreRequest>,

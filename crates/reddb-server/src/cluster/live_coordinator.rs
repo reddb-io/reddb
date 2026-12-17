@@ -5320,6 +5320,26 @@ impl LiveClusterCoordinator {
         range_id: u64,
         new_owner_id: &str,
     ) -> RedDBResult<WireRangeOwnership> {
+        self.transfer_range(collection, range_id, new_owner_id, None).await
+    }
+
+    pub(crate) async fn transfer_range_as_owner(
+        self: &Arc<Self>,
+        collection: &str,
+        range_id: u64,
+        new_owner_id: &str,
+        version: u64,
+    ) -> RedDBResult<WireRangeOwnership> {
+        self.transfer_range(collection, range_id, new_owner_id, Some(version)).await
+    }
+
+    async fn transfer_range(
+        self: &Arc<Self>,
+        collection: &str,
+        range_id: u64,
+        new_owner_id: &str,
+        expected_version: Option<u64>,
+    ) -> RedDBResult<WireRangeOwnership> {
         self.sync_from_supervisor_log();
         let coll_id = CollectionId::new(collection)
             .map_err(|e| RedDBError::InvalidOperation(e.to_string()))?;
@@ -5344,10 +5364,45 @@ impl LiveClusterCoordinator {
                 })?
         };
         let old_owner_id = node_id_from_identity(range.owner());
+        let stale = || RedDBError::InvalidOperation("range changed during owner transfer".into());
+        if expected_version.is_some_and(|version| {
+            version != range.version().value() || range.owner() != &self.local_identity
+        }) {
+            return Err(stale());
+        }
         if old_owner_id == new_owner_id {
             return Ok(WireRangeOwnership::from_range(&range));
         }
+        if range.owner() != &self.local_identity {
+            let source = self.peer_info(&old_owner_id).ok_or_else(stale)?;
+            self.supervisor
+                .send_transfer_range_rpc(
+                    &source.grpc_addr,
+                    ClusterBackfillRangeRequest {
+                        collection: collection.to_string(),
+                        range_id,
+                        target_node_id: new_owner_id.to_string(),
+                        expected_catalog_version: range.version().value(),
+                        ..Default::default()
+                    },
+                    BACKFILL_TIMEOUT * 3,
+                )
+                .await
+                .map_err(RedDBError::Internal)?;
+            self.sync_from_supervisor_log();
+            return self
+                .catalog
+                .read()
+                .range(&coll_id, RangeId::new(range_id))
+                .filter(|current| {
+                    current.epoch() > range.epoch()
+                        && current.owner() == &node_identity_for_id(new_owner_id)
+                })
+                .map(WireRangeOwnership::from_range)
+                .ok_or_else(stale);
+        }
 
+        let term = self.supervisor.current_term();
         let new_owner_identity = node_identity_for_id(new_owner_id);
         let already_replica = range
             .hot_mirror_replicas()
@@ -5381,18 +5436,18 @@ impl LiveClusterCoordinator {
         // Backfill directly from `old_owner_id` (never a potentially lagging
         // mirror) whenever catch-up is not proven so zero committed rows can
         // ever be lost across an online ownership transfer.
-        let proven = self
+        let proven_lsn = self
             .promotion_watermark(&range, &old_owner_id)
             .zip(self.promotion_watermark(&range, new_owner_id))
-            .is_some_and(|((owner_term, owner_lsn), (target_term, target_lsn))| {
+            .filter(|&((owner_term, owner_lsn), (target_term, target_lsn))| {
                 target_term >= owner_term
                     && rebalance_target_proven_caught_up(already_replica, owner_lsn, target_lsn)
-            });
-        if !proven {
-            let _ = self
-                .backfill_range_from_source(&range, new_owner_id, None)
-                .await?;
-        }
+            })
+            .map(|((_, lsn), _)| lsn);
+        let copied_lsn = match proven_lsn {
+            Some(lsn) => lsn,
+            None => self.backfill_range_from_source(&range, new_owner_id, None).await?.1,
+        };
 
         // Build updated replica set of size `min(rf - 1, live_data_peers - 1)`,
         // keeping `old_owner_id` as the first hot-mirror replica so RF=3 never drops.
@@ -5436,6 +5491,26 @@ impl LiveClusterCoordinator {
         };
         let payload = serde_json::to_vec(&event)
             .map_err(|err| RedDBError::Internal(format!("serialize UpdateRange: {err}")))?;
+        // A quorum write can finish on the other mirror while the snapshot
+        // streams. Check the owner's actual LSN under the same lock used by
+        // both write paths, then close admission until the catalog advances.
+        {
+            let lock = self.range_write_lock(collection, range_id);
+            let mut state = lock.lock();
+            self.sync_from_supervisor_log();
+            if self.catalog.read().range(&coll_id, RangeId::new(range_id)) != Some(&range)
+                || self.supervisor.current_term() != term
+                || !self.supervisor.has_valid_cluster_lease()
+                || self.supervisor.is_stopped()
+            {
+                return Err(stale());
+            }
+            state.fence_handoff(
+                range.version().value(),
+                copied_lsn,
+                self.local_range_applied_lsn(collection, range_id),
+            )?;
+        }
         let reply = self
             .supervisor
             .propose_to_leader(DurableControlPlaneKind::OwnershipTransition, payload)
