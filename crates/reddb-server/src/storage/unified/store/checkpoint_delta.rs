@@ -408,7 +408,7 @@ impl UnifiedStore {
     /// outgrow what a checkpoint writes as a delta.
     ///
     /// A checkpoint used to be due by time (the operator's schedule) and by
-    /// memory pressure only. A load passes 8,192 changed rows long before
+    /// memory pressure only. A load can exhaust the change journal before
     /// either, and the checkpoint that comes then copies the whole collection
     /// with every writer waiting: a 406,000-row table held its INSERT for 31
     /// seconds. A checkpoint is also due by volume, the way WAL size makes one

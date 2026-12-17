@@ -2388,6 +2388,7 @@ pub(super) fn record_reader_wait(budget: super::ReaderWaits, wait: Duration) {
 #[test]
 fn a_due_checkpoint_waits_for_many_held_tables_within_one_budget() {
     const TABLES: usize = 6;
+    const CHANGED: u64 = crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX as u64 + 1;
     let _deadline = Deadline::new("due budget", Duration::from_secs(600));
     let directory = tempfile::tempdir().expect("temporary store");
     // Room for every change before the first deferring checkpoint: a
@@ -2407,7 +2408,7 @@ fn a_due_checkpoint_waits_for_many_held_tables_within_one_budget() {
                 "CREATE TABLE {table} (id INTEGER PRIMARY KEY, score INTEGER, payload TEXT)"
             ))
             .expect("create table");
-        load(&runtime, table, 0, 10_000);
+        load(&runtime, table, 0, CHANGED + 1_000);
     }
     runtime.checkpoint().expect("baseline checkpoint");
     let change = |round: u64| {
@@ -2415,7 +2416,7 @@ fn a_due_checkpoint_waits_for_many_held_tables_within_one_budget() {
             runtime
                 .execute_query(&format!(
                     "UPDATE {table} SET score = score + 1 WHERE id < {}",
-                    if round == 0 { 9_000 } else { 10 + round }
+                    if round == 0 { CHANGED } else { 10 + round }
                 ))
                 .expect("change rows");
         }

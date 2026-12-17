@@ -2331,7 +2331,7 @@ impl GrowingSegment {
         }
         // Batch checkpoint dirty-ID tracking: when a bulk batch exceeds
         // `CHECKPOINT_MUTATIONS_MAX`, evicting the excess entries one-by-one
-        // performs ~84k HashMap ops only to retain the trailing 8,192 IDs.
+        // wastes HashMap operations on IDs the journal cannot retain.
         if !self.track_checkpoint_mutations {
             self.checkpoint_revision = self
                 .checkpoint_revision
