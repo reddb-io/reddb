@@ -42,12 +42,13 @@ async fn await_inventory(checks: impl Future<Output = bool>, stale: impl Fn() ->
 }
 
 // The owner waits for a mirror *after* its local commit. Keep the original
-// reply alive for that nested wait on a managed, keyed DO NOTHING batch.
+// reply alive for that nested wait on unmanaged batches and managed
+// batches with a keyed DO NOTHING clause.
 // This budget never admits another attempt or extends the inventory probe.
 fn insert_reply_budget(deadline: Option<Instant>, keyed: bool, now: Instant) -> Option<Duration> {
     let rpc = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
     let Some(end) = deadline else {
-        return Some(rpc);
+        return Some(rpc * 2);
     };
     let remaining = end.checked_duration_since(now).filter(|d| !d.is_zero())?;
     Some(if keyed { remaining + rpc } else { remaining })
@@ -592,6 +593,17 @@ mod tests {
     }
 
     #[test]
+    fn unmanaged_batch_keeps_the_original_reply_for_one_mirror_wait() {
+        let rpc = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
+        for keyed in [false, true] {
+            assert_eq!(
+                insert_reply_budget(None, keyed, Instant::now()),
+                Some(rpc + rpc)
+            );
+        }
+    }
+
+    #[test]
     fn keyed_batch_reserves_a_mirror_wait_without_reopening_admission() {
         let end = Instant::now();
         let before = end - Duration::from_millis(1);
@@ -602,7 +614,7 @@ mod tests {
             insert_reply_budget(Some(end), false, before),
             Some(Duration::from_millis(1))
         );
-        assert_eq!(insert_reply_budget(None, true, before), Some(rpc));
+        assert!(insert_reply_budget(Some(end), false, end).is_none());
         assert!(insert_reply_budget(Some(end), true, end).is_none());
         assert!(insert_reply_budget(Some(end), true, end + rpc).is_none());
     }
