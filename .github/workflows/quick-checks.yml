@@ -46,14 +46,19 @@ jobs:
           python scripts/primitive_compat/fuzz_json.py --seed "$GITHUB_RUN_ID"
           PRIMITIVE_FUZZ_SEED="$GITHUB_RUN_ID" cargo test --release --locked \
             --manifest-path scripts/primitive_compat/Cargo.toml --test compat differential_mutations
+      - name: Check RedDB JSON v1 using the JavaScript and Python RedWire drivers
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        run: python -B scripts/primitive_compat/driver_json.py
       - name: Compare shared primitives and enforce coverage per source file
         run: |
           if ! git diff --quiet HEAD^ HEAD -- scripts/primitive_compat .github/workflows/quick-checks.yml \
-            crates/reddb-types/src/{encoding,encoding.rs,numeric.rs,serde_json.rs,text.rs,utils/json.rs}; then
+            crates/reddb-types/src/{encoding,encoding.rs,json.rs,numeric.rs,serde_json.rs,text.rs,utils/json.rs}; then
             cargo +stable test --release --locked --manifest-path scripts/primitive_compat/Cargo.toml
             rustup toolchain install 1.95.0 --profile minimal --component llvm-tools-preview
             python -B scripts/primitive_compat/test_coverage.py
             rustup run 1.95.0 python scripts/primitive_compat/check_coverage.py
+            RUSTUP_TOOLCHAIN=stable python -B scripts/primitive_compat/mutations.py
           fi
       - name: Check Docker packaging and manifest handling offline
         run: |

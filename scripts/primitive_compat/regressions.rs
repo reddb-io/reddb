@@ -29,6 +29,7 @@ fn hex_length_errors_precede_invalid_digits_and_leave_output_intact() {
     decode_to_slice("aB00", &mut out).unwrap();
     assert_eq!(out, [0xab, 0]);
     assert_eq!(decode("aB00").unwrap(), out);
+    assert_eq!(decode("A0AF").unwrap(), [0xa0, 0xaf]);
     let err = DecodeError::InvalidDigit {
         byte: b'!',
         index: 2,
@@ -115,6 +116,7 @@ fn float_accessors_do_not_manufacture_signed_or_unsigned_limits() {
 
 #[test]
 fn each_string_escape_survives_keys_pretty_printing_and_every_output_limit() {
+    assert_eq!(json::to_string(&"\x1f ").unwrap(), r#""\u001f ""#);
     let key = "a\"\\\n\r\t\x08\x0c\x01中";
     let mut doc = Value::Null;
     doc[key] = json::json!([key, true, false, -7i32, 1.25f32, u64::MAX, Value::Null]);

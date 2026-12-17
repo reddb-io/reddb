@@ -15,6 +15,36 @@ Quick checks run this command on changes to these tests, the lockfile and the co
 - [Upstream regression tests](upstream/README.md) exercise the production routines with fixed expectations from the releases we replaced. Their cases remain fixed even when Dependabot updates the reference crates.
 - `make test-fast` also runs two database targets. Run `cargo test --locked -p reddb-io-types --test legacy_row` for byte compatibility with a 63-column row written by the pre-change codec. Run `cargo test --locked -p reddb-io-server --test primitive_wire_compat` for PostgreSQL, RedWire, replication, a database from 1.46.0 and checkpoint/reopen tests.
 
+## RedDB JSON v1
+
+Use `reddb_types::json::canonicalize_v1(&bytes)` at a raw JSON parameter boundary. The function returns a complete UTF-8 document or an error. The version is part of the function name. It adds no prefix to stored JSON or RedWire frames.
+
+- Parse one document, with at most 128 nested containers. Reject invalid UTF-8, unpaired surrogates, unescaped C0 controls, trailing data and duplicate **decoded** object keys at any depth.
+- Sort decoded keys by their UTF-8 bytes, including inside arrays. Keep array order, case, distinct Unicode sequences and literal strings such as `:base64:Zm9v`. Use compact punctuation. Escape quotes, backslashes and C0 controls with the standard short escapes or lowercase `\u00xx`. Keep other characters in UTF-8.
+- Use RedDB's existing numeric parser and compact writer. Keep integer precision, including values above 2^53. A native numeric negative zero becomes `0`. Exact decimals retained by the parser keep their token, including scale and exponent. For example, `1e20` expands to `100000000000000000000`, while `1e-400` and `1.0000000000000000` retain their spelling. This keeps the decimal scale visible in the document. For example, the last token stays distinct from `1`.
+- The normal form must be idempotent. Changing any pinned bytes requires a new version and compatibility review. Compare the database output after decoding each driver payload. The driver may choose different escaping, whitespace or key order. A client that has already rounded a number cannot recover its digits at this boundary.
+
+RedWire JSON parameters, typed inserts, PostgreSQL JSON/JSONB, gRPC and embedded Rust parameters use the same strict rule. HTTP JSON objects and SQL casts already use the shared writer. The typed parameter envelopes, legacy RQL literal grammar and outer time-series tag map keep their existing input rules. Version 1 leaves stored rows, binary document bodies, WAL, indexes and byte-based keys untouched. A historical noncanonical byte key can still differ from a newly normalized parameter. Never rebuild existing keys silently.
+
+The regression suite checks all 5,040 permutations of a seven-key object. The driver test sends query payloads through the real JavaScript, JS client and Python asyncio encoders and the Rust RedWire decoder. The server tests compare PostgreSQL and RedWire parameters, gRPC and HTTP parameters, and the JSON bytes read back from inserts. The embedded client has its own database test.
+
+```sh
+python -B scripts/primitive_compat/driver_json.py
+cargo test --locked -p reddb-io-server --lib json_v1
+cargo test --locked -p reddb-io-server --lib pgwire_parity
+cargo test --locked -p reddb-io-client --test embedded_query_with
+```
+
+## Source mutations
+
+```sh
+python -B scripts/primitive_compat/mutations.py
+```
+
+Quick checks run this gate alongside per-file coverage. The runner copies the six production sources into a temporary directory, builds a clean baseline and changes one expression per build. It runs the same named tests in `regressions.rs` each time. Every selected edit must cause a test failure. A missing source, stale edit, failed build, timeout, process crash, incomplete run or surviving edit fails the gate. No source in the checkout is edited.
+
+The fixed edits cover Base64 lanes and padding, hex nibbles and error positions, decimal groups and signs, Unicode edit distance, and JSON parsing and writing. These are selected fault models. The score counts these edits only. Add a regression for each surviving behavior change, then run the original and mutated builds again. If a refactor removes an edit site, replace it with an equivalent fault in the new implementation.
+
 ## Replaying differential fuzzing
 
 Every Quick checks run uses its GitHub run ID as a new seed. Replay a run locally by replacing 3408 in both commands. The original fixed vectors and exhaustive comparisons still run independently.
@@ -24,7 +54,7 @@ python scripts/primitive_compat/fuzz_json.py --seed 3408 --cases 5000
 PRIMITIVE_FUZZ_SEED=3408 cargo test --release --locked --manifest-path scripts/primitive_compat/Cargo.toml --test compat differential_mutations
 ```
 
-Python generates nested JSON, Unicode escapes, malformed bytes and decimal boundaries, then mutates each document. Both production parsers must agree with Python's standard JSON decoder on acceptance and preserve values through serialization. The reference rejects duplicate keys, non-finite literals and lone surrogates. It compares numbers with Decimal and requires unchanged text for exponents outside Decimal's range. RQL literals and time-series tags have separate compatibility rules. Promote a failing input to a fixed regression before changing production code.
+Python generates nested JSON, Unicode escapes, malformed bytes and decimal boundaries, then mutates each document. Both JSON APIs must agree with Python's standard JSON decoder on acceptance and preserve values through serialization. Their outputs must be byte-identical and stable after a second pass through v1. The reference rejects duplicate keys, non-finite literals and lone surrogates. It compares numbers with Decimal and requires unchanged text for exponents outside Decimal's range. RQL literals and time-series tags have separate compatibility rules. Promote a failing input to a fixed regression before changing production code.
 
 The Rust test compares randomized bytes, mutated encodings, integer widths and Unicode distances with the four pinned upstream libraries. The fuzzing jobs use the independent test workspace and introduce no server dependencies.
 
