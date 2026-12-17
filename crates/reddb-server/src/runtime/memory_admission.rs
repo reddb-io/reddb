@@ -42,6 +42,9 @@ impl ClusterCheckpointWindow {
         // the normal quiet window is still waiting for writes to stop.
         let large_delta = rows != 0
             && wal >= cluster_large_delta_bytes(threshold)
+            // Preserve a normal quiet window once the row trigger is met,
+            // unless the burst has already consumed half the WAL cap.
+            && (rows < threshold || wal >= CLUSTER_DELTA_WAL_BYTES / 2)
             && wal / rows as u64 > CLUSTER_DELTA_WAL_BYTES / 2 / CLUSTER_DELTA_ROWS as u64;
         if rows < threshold && wal < CLUSTER_DELTA_WAL_BYTES && !large_delta {
             *pending = None;
