@@ -13957,6 +13957,7 @@ mod tests {
             RangeId::new(0),
             epoch,
             None,
+            Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS),
             || panic!("partial owner mutated storage"),
         );
         assert!(matches!(result, Err(RedDBError::Query(msg)) if msg == OWNER_UNAVAILABLE));
