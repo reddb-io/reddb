@@ -5903,6 +5903,11 @@ impl LiveClusterCoordinator {
                     && !local_only
                     && incoming_hops == 0
                     && policy.forwarding_enabled();
+                let read_until = (can_retry_transition
+                    && !is_write
+                    && matches!(parsed_expr, Some(QueryExpr::Table(_)))
+                    && self.supervisor.inventory_id().is_none())
+                .then(|| self.read_reassignment_deadline());
                 let mut attempt = 0;
                 loop {
                     if attempt > 0 {
@@ -5940,12 +5945,14 @@ impl LiveClusterCoordinator {
                                 params,
                                 requested_commit_policy,
                                 incoming_hops,
+                                read_until,
                             ) {
-                            // No RPC was dispatched. Re-plan against the new catalog,
-                            // including a possible promotion to local owner.
+                            // Either no mutation was sent, or a SELECT has a new owner.
                             Ok(None)
                                 if can_retry_transition
-                                    && deadline.is_some_and(|t| Instant::now() < t) =>
+                                    && deadline
+                                        .or(read_until)
+                                        .is_some_and(|t| Instant::now() < t) =>
                             {
                                 continue
                             }
@@ -6058,6 +6065,7 @@ impl LiveClusterCoordinator {
                                 params,
                                 requested_commit_policy,
                                 incoming_hops,
+                                None,
                             )?
                             .ok_or_else(|| RedDBError::Query(OWNER_UNAVAILABLE.into()))?,
                         )),
@@ -6519,6 +6527,44 @@ impl LiveClusterCoordinator {
         Ok(result)
     }
 
+    // A dynamic cluster may elect a supervisor before it detects the missing
+    // owner. Share one bounded wait across the entire read and leave an RPC
+    // for the new owner within the default 30 s handler budget.
+    fn read_reassignment_deadline(&self) -> Instant {
+        let ms = self.config.failover_unreachable_ms.saturating_mul(2);
+        Instant::now() + Duration::from_millis(ms.clamp(CLUSTER_RPC_TIMEOUT_MS, 25_000))
+    }
+
+    async fn wait_for_read_reassignment(
+        &self,
+        collection: &CollectionId,
+        ranges: &[u64],
+        owner: &NodeIdentity,
+        until: Instant,
+    ) -> bool {
+        while Instant::now() < until && !self.supervisor.is_stopped() {
+            let applied = self.catalog_applied.notified();
+            let changed = {
+                let catalog = self.catalog.read();
+                ranges.iter().any(|&id| {
+                    catalog
+                        .range(collection, RangeId::new(id))
+                        .is_some_and(|r| r.owner() != owner)
+                })
+            };
+            if changed {
+                return true;
+            }
+            if tokio::time::timeout_at(until.into(), applied)
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+        false
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn forward_single_key_to_owner(
         self: &Arc<Self>,
@@ -6530,6 +6576,7 @@ impl LiveClusterCoordinator {
         params: &[Value],
         requested_commit_policy: Option<CommitPolicy>,
         incoming_hops: u8,
+        read_until: Option<Instant>,
     ) -> RedDBResult<Option<RuntimeQueryResult>> {
         let params_json = encode_values_json(params)?;
         let commit_policy_str = requested_commit_policy
@@ -6577,6 +6624,17 @@ impl LiveClusterCoordinator {
                     return Err(RedDBError::Query(FORWARD_UNCERTAIN.into()));
                 }
                 Err(ForwardQueryError::Connect(err) | ForwardQueryError::Dispatched(err)) => {
+                    if let Some(until) = read_until {
+                        if self.block_on_cluster(self.wait_for_read_reassignment(
+                            hint.collection(),
+                            &[hint.range_id().value()],
+                            hint.owner(),
+                            until,
+                        ))? {
+                            return Ok(None);
+                        }
+                        return Err(RedDBError::Query(OWNER_UNAVAILABLE.into()));
+                    }
                     return Err(RedDBError::Internal(format!(
                         "forward RPC to {owner_id}: {err}"
                     )));
@@ -6745,6 +6803,10 @@ impl LiveClusterCoordinator {
         };
         let params_json = encode_values_json(params)?;
         let mut completed = None;
+        let read_until = (self.supervisor.inventory_id().is_none()
+            && runtime.current_xid().is_none()
+            && parsed_tq.is_some())
+        .then(|| self.read_reassignment_deadline());
 
         for scatter_round in 0..8usize {
             if scatter_round > 0 {
@@ -6831,7 +6893,7 @@ impl LiveClusterCoordinator {
                     let coord = Arc::clone(self);
                     let sql_owned = sql.to_string();
                     let params_owned = params_json.clone();
-                    let coll = coll_name.to_string();
+                    let coll = coll_id.clone();
                     set.spawn(async move {
                         let peer = coord.peer_info(&owner_id).ok_or_else(|| {
                             RedDBError::Internal(format!("unknown scatter peer `{owner_id}`"))
@@ -6846,7 +6908,7 @@ impl LiveClusterCoordinator {
                                         params_json: params_owned.clone(),
                                         commit_policy: String::new(),
                                         hop: 1,
-                                        collection: coll.clone(),
+                                        collection: coll.as_str().to_string(),
                                         expected_range_id: 0,
                                         expected_epoch: 0,
                                         local_only: true,
@@ -6855,12 +6917,31 @@ impl LiveClusterCoordinator {
                                     },
                                     timeout,
                                 )
-                                .await
-                                .map_err(|err| {
-                                    RedDBError::Internal(format!(
-                                        "scatter read leg to {owner_id}: {err}"
-                                    ))
-                                })?;
+                                .await;
+                            let reply = match reply {
+                                Ok(reply) => reply,
+                                Err(err) => {
+                                    let Some(until) = read_until else {
+                                        return Err(RedDBError::Internal(format!(
+                                            "scatter read leg to {owner_id}: {err}"
+                                        )));
+                                    };
+                                    if coord
+                                        .wait_for_read_reassignment(
+                                            &coll,
+                                            &expected_ranges,
+                                            &peer.identity(),
+                                            until,
+                                        )
+                                        .await
+                                    {
+                                        // Discard this round. The next plan must cover
+                                        // every range exactly once under its new owner.
+                                        break;
+                                    }
+                                    return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
+                                }
+                            };
                             if !reply.ok {
                                 if reply.error == SCATTER_UNAVAILABLE {
                                     break;

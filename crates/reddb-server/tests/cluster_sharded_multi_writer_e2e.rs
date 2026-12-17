@@ -1135,6 +1135,21 @@ async fn three_node_automatic_hot_mirror_failover_zero_loss_and_stale_epoch_fenc
     let dead_node2 = nodes.remove(1);
     dead_node2.kill();
 
+    // Start both reads before the new catalog is available. Neither client
+    // retries. A partial scatter over the two surviving owners must not win.
+    let key = keys_n2[0];
+    let point_rt = nodes[0].runtime.clone();
+    let point = tokio::task::spawn_blocking(move || {
+        let sql = format!("SELECT id, balance FROM accounts WHERE id = {key}");
+        exec_sql(&point_rt, &sql)
+            .expect("point read during owner loss")
+            .result
+            .records
+            .len()
+    });
+    let scan_rt = nodes[1].runtime.clone();
+    let scan = tokio::task::spawn_blocking(move || read_count_star(&scan_rt, "accounts"));
+
     // Wait for automatic per-range hot-mirror failover on surviving nodes (node-1 & node-3).
     let failover_deadline = Instant::now() + Duration::from_secs(6);
     let mut promoted_owner = String::new();
@@ -1176,6 +1191,9 @@ async fn three_node_automatic_hot_mirror_failover_zero_loss_and_stale_epoch_fenc
 
     // 1. ZERO COMMITTED LOSS: verify EVERY single one of node-2's 30 rows is
     //    readable through surviving node-1 AND total COUNT(*) == 90!
+    let (found, total) = tokio::join!(point, scan);
+    assert_eq!(found.expect("point task"), 1);
+    assert_eq!(total.expect("scatter task"), 90);
     let rt0 = nodes[0].runtime.clone();
     let check_keys = keys_n2.clone();
     tokio::task::spawn_blocking(move || {
