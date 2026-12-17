@@ -2417,14 +2417,26 @@ mod tests {
             );
         }
 
-        // The Request module is the only place RedWire's delegation may
-        // bottom out: it must still reach the runtime entrypoint itself.
+        // Wire decoders already normalized their JSON. They must enter the
+        // same runtime frame as direct Rust calls without normalizing twice.
         let seam = std::fs::read_to_string(manifest_dir.join("src/runtime/query_request.rs"))
             .expect("read src/runtime/query_request.rs");
         assert!(
-            seam.contains("execute_query_with_params"),
-            "the Request module must execute text SQL through the runtime entrypoint"
+            seam.contains("self.runtime.execute_bound_params("),
+            "the Request module must send bound SQL to the runtime"
         );
+        let core = std::fs::read_to_string(manifest_dir.join("src/runtime/impl_core.rs"))
+            .expect("read src/runtime/impl_core.rs");
+        let (_, direct) = core
+            .split_once("pub fn execute_query_with_params(")
+            .unwrap();
+        let (direct, frame) = direct.split_once("fn execute_bound_params(").unwrap();
+        assert!(direct.contains("self.execute_bound_params(query, params)"));
+        assert!(direct.contains("self.execute_bound_params(query, &bound)"));
+        let frame = frame.split_once("\n    }").unwrap().0;
+        assert!(frame.contains("CommitReceiptScope::begin(self)"));
+        assert!(frame.contains("self.execute_query_with_params_inner(query, params)"));
+        assert!(frame.contains("self.finish_query_lifecycle("));
     }
 
     /// Deletion-test for `ReadFrame::lock_intent`: a transaction

@@ -180,3 +180,29 @@ fn intoparams_supports_unit_slices_arrays_vecs_and_tuples_to_arity_8() {
     assert_eq!(values[0], 1i64.into_value());
     assert_eq!(values[7], Value::Null);
 }
+
+#[test]
+fn embedded_json_v1_preserves_wide_numbers_and_rejects_ambiguous_parameters() {
+    let db = open();
+    db.query("CREATE TABLE docs (id INTEGER PRIMARY KEY, body JSON)")
+        .unwrap();
+    let insert = "INSERT INTO docs (id, body) VALUES (1, $1)";
+    for bad in [
+        JsonValue::object([("a", JsonValue::null()), ("a", JsonValue::bool(true))]),
+        JsonValue::number(f64::NAN),
+        JsonValue::number(f64::INFINITY),
+    ] {
+        assert!(db.query_with(insert, [Value::Json(bad)]).is_err());
+    }
+    let doc = JsonValue::object([
+        ("😀", JsonValue::number(1e20)),
+        ("Ａ", JsonValue::string("\x08")),
+    ]);
+    db.query_with(insert, [Value::Json(doc)]).unwrap();
+    let result = db.query("SELECT body FROM docs").unwrap();
+    assert_eq!(result.rows.len(), 1);
+    assert_eq!(
+        result.rows[0][0].1.to_string(),
+        r#"{"Ａ":"\b","😀":100000000000000000000}"#
+    );
+}

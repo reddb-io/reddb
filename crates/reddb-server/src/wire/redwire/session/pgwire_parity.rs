@@ -27,7 +27,7 @@ fn shared_postgres_fields_agree_with_redwire_driver_bytes() {
         let mut pos = 0;
         let native = reddb_wire::query_with_params::decode_value(&bytes, &mut pos).unwrap();
         assert_eq!(pos, bytes.len());
-        let expected = param_to_request_value(native);
+        let expected = param_to_request_value(native).unwrap();
         let binary = case.pg_hex.as_ref().map(hex::decode).transpose().unwrap();
         for (format, value) in [
             (0, case.text.as_deref().map(str::as_bytes)),
@@ -48,7 +48,7 @@ fn redwire(value: Native) -> ParamValue {
     let request = decode_query_with_params_request(&payload).unwrap();
     assert_eq!(request.sql, "SELECT $1");
     let [value]: [Native; 1] = request.params.try_into().unwrap();
-    param_to_request_value(value)
+    param_to_request_value(value).unwrap()
 }
 
 fn compare(oid: PgOid, text: &str, binary: &[u8], native: Native, expected: ParamValue) {
@@ -336,4 +336,119 @@ fn invalid_hex_and_fixed_width_payloads_are_rejected() {
             );
         }
     }
+}
+
+#[test]
+fn json_parameters_have_one_representation_before_binding() {
+    let raw = r#" { "😀": 1e20, "Ａ": [ { "z": 2, "\u0061": 9007199254740993 }, 1 ] } "#;
+    let expected = r#"{"Ａ":[{"a":9007199254740993,"z":2},1],"😀":100000000000000000000}"#;
+    for oid in [PgOid::Json, PgOid::Jsonb] {
+        let mut binary = Vec::new();
+        if oid == PgOid::Jsonb {
+            binary.push(1);
+        }
+        binary.extend_from_slice(raw.as_bytes());
+        compare(
+            oid,
+            raw,
+            &binary,
+            Native::Json(raw.as_bytes().to_vec()),
+            ParamValue::Json(expected.as_bytes().to_vec()),
+        );
+    }
+}
+
+#[test]
+fn ambiguous_json_parameters_fail_before_binding() {
+    for bad in [
+        br#"{"a":1,"\u0061":2}"#.as_slice(),
+        b"\xff",
+        b"1 true",
+        b"\"a\nb\"",
+    ] {
+        assert!(param_to_request_value(Native::Json(bad.to_vec())).is_err());
+        for oid in [PgOid::Json, PgOid::Jsonb] {
+            let versioned = [b"\x01".as_slice(), bad].concat();
+            let binary = if oid == PgOid::Jsonb { &versioned } else { bad };
+            assert!(pg_param_to_param_value(oid.as_u32(), 0, Some(bad)).is_err());
+            assert!(pg_param_to_param_value(oid.as_u32(), 1, Some(binary)).is_err());
+        }
+    }
+}
+
+#[test]
+fn json_v1_indexed_keys_survive_reopen_across_transports() {
+    use crate::{RedDBOptions, RedDBRuntime};
+    use reddb_types::Value;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keys.rdb");
+    let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+    let db = open();
+    db.execute_query("CREATE TABLE docs (id INTEGER PRIMARY KEY, body JSON, hit_count INTEGER)")
+        .unwrap();
+    db.execute_query("CREATE UNIQUE INDEX doc_body ON docs (body)")
+        .unwrap();
+    let insert = "INSERT INTO docs (id, body, hit_count) VALUES ($1, $2, 0)";
+    let raw = br#"{ "z": [1,2], "\u0061": 9007199254740993 }"#;
+    let canonical = br#"{"a":9007199254740993,"z":[1,2]}"#;
+    let other = br#"{"a":9007199254740993,"z":[2,1]}"#;
+    for (id, bytes) in [(1, raw.as_slice()), (2, other.as_slice())] {
+        db.execute_query_with_params(insert, &[Value::Integer(id), Value::Json(bytes.to_vec())])
+            .unwrap();
+    }
+    db.flush().unwrap();
+    drop(db);
+
+    let db = open();
+    let by_body = "SELECT id, body FROM docs WHERE body = $1";
+    let key = Value::Json(canonical.to_vec());
+    let rows = db
+        .execute_query_with_params(by_body, std::slice::from_ref(&key))
+        .unwrap();
+    assert_eq!(rows.result.records.len(), 1);
+    assert_eq!(rows.result.records[0].get("id"), Some(&Value::Integer(1)));
+    assert_eq!(rows.result.records[0].get("body"), Some(&key));
+    assert!(db
+        .execute_query_with_params(insert, &[Value::Integer(3), key])
+        .is_err());
+    let key = redwire(Native::Json(
+        br#"{"z":[1,2],"a":9007199254740993}"#.to_vec(),
+    ));
+    db.execute_query_with_params(
+        "UPDATE docs SET hit_count = 1 WHERE body = $1",
+        &[key.into()],
+    )
+    .unwrap();
+    db.flush().unwrap();
+    drop(db);
+
+    let db = open();
+    let rows = db
+        .execute_query("SELECT hit_count FROM docs ORDER BY id")
+        .unwrap();
+    assert_eq!(rows.result.records.len(), 2);
+    assert_eq!(
+        rows.result.records[0].get("hit_count"),
+        Some(&Value::Integer(1))
+    );
+    assert_eq!(
+        rows.result.records[1].get("hit_count"),
+        Some(&Value::Integer(0))
+    );
+    let binary = [b"\x01".as_slice(), raw].concat();
+    let key = pg_param_to_param_value(PgOid::Jsonb.as_u32(), 1, Some(&binary)).unwrap();
+    db.execute_query_with_params("DELETE FROM docs WHERE body = $1", &[key.into()])
+        .unwrap();
+    db.flush().unwrap();
+    drop(db);
+
+    let db = open();
+    let rows = db.execute_query("SELECT id, body FROM docs").unwrap();
+    assert_eq!(rows.result.records.len(), 1);
+    assert_eq!(rows.result.records[0].get("id"), Some(&Value::Integer(2)));
+    assert_eq!(
+        rows.result.records[0].get("body"),
+        Some(&Value::Json(other.to_vec()))
+    );
 }

@@ -1983,11 +1983,20 @@ fn run_query_with_params(
         Ok(policy) => policy,
         Err(err) => return build_error_frame_lossy(frame.correlation_id, &err),
     };
-    let params = request
+    let params = match request
         .params
         .into_iter()
         .map(param_to_request_value)
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(params) => params,
+        Err(error) => {
+            return build_error_frame_lossy(
+                frame.correlation_id,
+                &format!("invalid JSON parameter: {error}"),
+            )
+        }
+    };
     let mut query = QueryRequest::sql(request.sql, params);
     if let Some(policy) = commit_policy {
         query = query.with_commit_policy(policy);
@@ -2016,8 +2025,8 @@ fn parse_redwire_commit_policy(
         .ok_or_else(|| format!("invalid commit_policy value '{value}'"))
 }
 
-fn param_to_request_value(value: RedWireParamValue) -> ParamValue {
-    match value {
+fn param_to_request_value(value: RedWireParamValue) -> Result<ParamValue, String> {
+    Ok(match value {
         RedWireParamValue::Null => ParamValue::Null,
         RedWireParamValue::Bool(value) => ParamValue::Bool(value),
         RedWireParamValue::Int(value) => ParamValue::Int64(value),
@@ -2025,10 +2034,10 @@ fn param_to_request_value(value: RedWireParamValue) -> ParamValue {
         RedWireParamValue::Text(value) => ParamValue::Text(value),
         RedWireParamValue::Bytes(value) => ParamValue::Bytes(value),
         RedWireParamValue::Vector(value) => ParamValue::Vector(value),
-        RedWireParamValue::Json(value) => ParamValue::Json(value),
+        RedWireParamValue::Json(value) => ParamValue::Json(crate::json::canonicalize_v1_owned(value)?),
         RedWireParamValue::Timestamp(value) => ParamValue::Timestamp(value),
         RedWireParamValue::Uuid(value) => ParamValue::Uuid(value),
-    }
+    })
 }
 
 fn run_typed_insert(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
@@ -2038,18 +2047,16 @@ fn run_typed_insert(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
     };
     let mut fields = Vec::with_capacity(request.fields.len());
     for field in request.fields {
-        if let RedWireParamValue::Json(bytes) = &field.value {
-            if let Err(error) = serde_json::from_slice::<JsonValue>(bytes) {
+        let value = match param_to_request_value(field.value) {
+            Ok(value) => value,
+            Err(error) => {
                 return build_error_frame_lossy(
                     frame.correlation_id,
                     &format!("field '{}' contains invalid JSON: {error}", field.name),
                 );
             }
-        }
-        fields.push((
-            field.name,
-            reddb_types::Value::from(param_to_request_value(field.value)),
-        ));
+        };
+        fields.push((field.name, reddb_types::Value::from(value)));
     }
 
     let input = crate::application::CreateRowInput {
@@ -2632,6 +2639,60 @@ mod tests {
             selected.result.records[0].get("active"),
             Some(&reddb_types::Value::Boolean(true))
         );
+    }
+
+    #[test]
+    fn redwire_json_v1_reaches_storage_from_queries_and_typed_inserts() {
+        let runtime = RedDBRuntime::in_memory().unwrap();
+        runtime
+            .execute_query("CREATE TABLE json_v1 (id INTEGER PRIMARY KEY, body JSON)")
+            .unwrap();
+        let prepared = PreparedRegistry::new();
+        let query = |raw: &[u8]| {
+            let payload = reddb_wire::query_with_params::encode_query_with_params(
+                "INSERT INTO json_v1 (id, body) VALUES (1, $1)",
+                &[RedWireParamValue::Json(raw.to_vec())],
+            )
+            .unwrap();
+            let frame = reddb_wire::redwire::build_query_with_params_frame(1, payload).unwrap();
+            run_query_with_params(&runtime, &prepared, &frame)
+        };
+        let bad = query(br#"{"key":1,"\u006bey":2}"#);
+        assert_eq!(bad.kind, MessageKind::Error);
+        assert!(String::from_utf8_lossy(&bad.payload).contains("duplicate"));
+        let good = query(br#"{ "z": [3,2,1], "a": 9007199254740993 }"#);
+        assert_eq!(
+            good.kind,
+            MessageKind::Result,
+            "{}",
+            String::from_utf8_lossy(&good.payload)
+        );
+
+        let typed = typed_insert_frame(
+            2,
+            "json_v1",
+            vec![
+                ("id", RedWireParamValue::Int(2)),
+                (
+                    "body",
+                    RedWireParamValue::Json(
+                        br#"{"\u0061":9007199254740993, "z":[3, 2, 1]}"#.to_vec(),
+                    ),
+                ),
+            ],
+        );
+        assert_eq!(run_typed_insert(&runtime, &typed).kind, MessageKind::BulkOk);
+        runtime
+            .execute_query(
+                r#"INSERT INTO json_v1 (id, body) VALUES (3, {"z":[3,2,1],"a":9007199254740993})"#,
+            )
+            .unwrap();
+        let rows = runtime.execute_query("SELECT body FROM json_v1").unwrap();
+        assert_eq!(rows.result.records.len(), 3);
+        let expected = reddb_types::Value::Json(br#"{"a":9007199254740993,"z":[3,2,1]}"#.to_vec());
+        for row in &rows.result.records {
+            assert_eq!(row.get("body"), Some(&expected));
+        }
     }
 
     #[test]

@@ -74,8 +74,7 @@ impl EmbeddedClient {
             return self.query(sql);
         }
         let binds: Vec<SchemaValue> = params
-            .iter()
-            .cloned()
+            .into_iter()
             .map(crate::params::Value::into_schema_value)
             .collect();
         // Bind inside the runtime's statement frame (#2183) so the

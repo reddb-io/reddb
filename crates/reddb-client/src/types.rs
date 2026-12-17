@@ -70,29 +70,15 @@ fn write_json(value: &JsonValue, out: &mut String) {
     match value {
         JsonValue::Null => out.push_str("null"),
         JsonValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        JsonValue::Number(n) => {
-            if n.fract() == 0.0 && n.is_finite() {
-                out.push_str(&format!("{}", *n as i64));
-            } else {
-                out.push_str(&format!("{n}"));
-            }
+        JsonValue::Number(n) if n.is_finite() => {
+            reddb_types::json::Value::Number(*n)
+                .write_compact_to(out)
+                .expect("finite number written to String");
         }
+        // Preserve invalid input until the fallible parameter boundary rejects it.
+        JsonValue::Number(n) => out.push_str(&n.to_string()),
         JsonValue::String(s) => {
-            out.push('"');
-            for c in s.chars() {
-                match c {
-                    '"' => out.push_str("\\\""),
-                    '\\' => out.push_str("\\\\"),
-                    '\n' => out.push_str("\\n"),
-                    '\r' => out.push_str("\\r"),
-                    '\t' => out.push_str("\\t"),
-                    c if (c as u32) < 0x20 => {
-                        out.push_str(&format!("\\u{:04x}", c as u32));
-                    }
-                    c => out.push(c),
-                }
-            }
-            out.push('"');
+            reddb_types::serde_json::write_quoted_string(out, s).expect("write to String");
         }
         JsonValue::Array(items) => {
             out.push('[');
@@ -110,7 +96,7 @@ fn write_json(value: &JsonValue, out: &mut String) {
                 if i > 0 {
                     out.push(',');
                 }
-                write_json(&JsonValue::String(k.clone()), out);
+                reddb_types::serde_json::write_quoted_string(out, k).expect("write to String");
                 out.push(':');
                 write_json(v, out);
             }
