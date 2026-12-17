@@ -1652,6 +1652,17 @@ impl LiveClusterCoordinator {
                         self.range_mirrors.lock().remove(&key);
                         let displaced = failover && previous == RangeRole::Owner;
                         evictions.insert(key, (range, displaced));
+                    } else if let Some((pending, _)) = evictions.get_mut(&key) {
+                        // The vacancy may already have been filled elsewhere
+                        // while we were offline. Keep the final mirror list for
+                        // this departure, never authorize a different interval.
+                        if pending.ownership_epoch == range.ownership_epoch
+                            && pending.owner_id == range.owner_id
+                            && pending.slot_start == range.slot_start
+                            && pending.slot_end == range.slot_end
+                        {
+                            *pending = range;
+                        }
                     }
                 }
             }
@@ -13232,6 +13243,54 @@ mod tests {
         assert!(image(&lower).is_empty());
         assert_eq!(image(&upper), before_upper);
         assert_eq!(peer.evicted_range_rows_total(), before_lower.len() as u64);
+    }
+
+    #[test]
+    fn replaying_a_departure_and_its_replacement_evicts_only_the_displaced_rows() {
+        let rt = RedDBRuntime::in_memory().unwrap();
+        rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
+            .unwrap();
+        rt.execute_query(r#"INSERT INTO "kv" (id) VALUES (2),(3),(6),(12)"#)
+            .unwrap();
+        let (peer, lower, upper) = two_mirrored_ranges(rt.clone());
+        assert!(peer.runtime.set(rt.clone()).is_ok());
+        let local_owner = lower.transfer_to(
+            peer.local_identity.clone(),
+            [lower.owner().clone(), node_identity_for_id("node-3")],
+        );
+        peer.apply_catalog_event(ClusterCatalogEvent::UpdateRange {
+            range: WireRangeOwnership::from_range(&local_owner),
+        });
+        let departed =
+            local_owner.transfer_to(lower.owner().clone(), [node_identity_for_id("node-3")]);
+        let full = departed.update_replicas([
+            node_identity_for_id("node-3"),
+            node_identity_for_id("node-4"),
+        ]);
+        // Both commits arrived while this node was offline. It owns neither
+        // placement, and no longer has a vacancy to fill.
+        let mut pending = Evictions::new();
+        peer.apply_catalog_change(
+            ClusterCatalogEvent::FailoverRanges {
+                ranges: vec![WireRangeOwnership::from_range(&departed)],
+            },
+            &mut pending,
+        );
+        peer.apply_catalog_change(
+            ClusterCatalogEvent::UpdateRange {
+                range: WireRangeOwnership::from_range(&full),
+            },
+            &mut pending,
+        );
+        peer.schedule_evictions(pending);
+        let rows = |range| {
+            peer.snapshot_rows(&rt.db().store(), &WireRangeOwnership::from_range(range), 1)
+                .unwrap()
+                .len()
+        };
+        assert_eq!(rows(&lower), 0);
+        assert_eq!(rows(&upper), 2);
+        assert_eq!(peer.evicted_range_rows_total(), 2);
     }
 
     #[test]
