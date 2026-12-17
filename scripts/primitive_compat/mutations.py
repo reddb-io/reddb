@@ -99,7 +99,9 @@ def check(root):
         original = path.read_text(encoding="utf-8")
         killed = 0
         for old, new in changes:
-            if old == new or original.partition("#[cfg(test)]")[0].count(old) != 1:
+            # Production items can follow a test module. The rlib is built
+            # without cfg(test), so a test-only edit necessarily survives.
+            if old == new or original.count(old) != 1:
                 raise ValueError(f"{name}: stale mutation {old!r}")
             path.write_text(original.replace(old, new, 1), encoding="utf-8")
             tests, failed = run_tests(root)
