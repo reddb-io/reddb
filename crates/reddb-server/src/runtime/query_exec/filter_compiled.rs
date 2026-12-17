@@ -30,7 +30,7 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use super::helpers::evaluate_entity_filter;
+use super::helpers::{evaluate_entity_filter, native_filter_value};
 use super::*;
 use crate::storage::unified::entity::{field_name_bloom, EntityData, EntityKind, UnifiedEntity};
 use reddb_rql::ast::{CompareOp, FieldRef, Filter};
@@ -347,8 +347,8 @@ pub(crate) fn resolve_kind<'a>(
                 },
                 _ => {}
             }
-            if let Some(value) = resolve_timeseries_field(entity, name) {
-                return Some(value);
+            if let Some(value) = native_filter_value(&entity.data, name) {
+                return Some(Cow::Owned(value));
             }
             // `id` aliases the entity logical id when no real column or
             // property named `id` exists — mirrors `resolve_entity_field`
@@ -387,10 +387,7 @@ pub(crate) fn resolve_kind<'a>(
                     )));
                 }
             }
-            if let Some(value) = resolve_timeseries_field(entity, name) {
-                return Some(value);
-            }
-            None
+            native_filter_value(&entity.data, name).map(Cow::Owned)
         }
         EntityFieldKind::RowFieldPosition(idx) => entity
             .data
@@ -423,23 +420,6 @@ fn document_body_field(
 ) -> Option<Value> {
     match row.get_field("body") {
         Some(Value::Json(bytes)) => crate::document_body::read_body_field(bytes, name),
-        _ => None,
-    }
-}
-
-fn resolve_timeseries_field<'a>(entity: &'a UnifiedEntity, name: &str) -> Option<Cow<'a, Value>> {
-    let EntityData::TimeSeries(ts) = &entity.data else {
-        return None;
-    };
-    match name {
-        "metric" => Some(Cow::Owned(Value::text(ts.metric.clone()))),
-        "timestamp_ns" | "timestamp" | "time" => {
-            Some(Cow::Owned(Value::UnsignedInteger(ts.timestamp_ns)))
-        }
-        "value" => Some(Cow::Owned(Value::Float(ts.value))),
-        "tags" => Some(Cow::Owned(super::json_writers::timeseries_tags_json_value(
-            &ts.tags,
-        ))),
         _ => None,
     }
 }
@@ -1386,6 +1366,39 @@ mod tests {
             } => {}
             other => panic!("expected SystemEntityId, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn vector_filters_agree_with_and_without_schema() {
+        let mut entity =
+            UnifiedEntity::vector(crate::storage::EntityId::new(1), "products", vec![1.0, 0.0]);
+        let field = FieldRef::column("", "content");
+        let schema = ["dimension".to_string(), "content".to_string()];
+        let matches = |entity: &UnifiedEntity, filter: Filter| {
+            assert!(evaluate_entity_filter(entity, &filter, "products", "p"));
+            for compiled in [
+                CompiledEntityFilter::compile(&filter, "products", "p"),
+                CompiledEntityFilter::compile_with_schema(&filter, "products", "p", &schema),
+            ] {
+                assert_eq!(
+                    compiled.evaluate(entity),
+                    CompiledEntityFilterDecision::Match
+                );
+            }
+        };
+        matches(&entity, Filter::IsNull(field.clone()));
+        let EntityData::Vector(vector) = &mut entity.data else {
+            unreachable!()
+        };
+        vector.content = Some("sku-1|abc".into());
+        matches(
+            &entity,
+            Filter::Compare {
+                field,
+                op: CompareOp::Eq,
+                value: Value::text("sku-1|abc"),
+            },
+        );
     }
 
     #[test]

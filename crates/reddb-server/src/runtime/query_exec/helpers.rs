@@ -545,6 +545,25 @@ fn projection_source_column(column: &str) -> String {
 // ~4900 throwaway UnifiedRecords.
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Keep both predicate evaluators aligned with the native fields projected by SELECT.
+pub(super) fn native_filter_value(data: &EntityData, column: &str) -> Option<Value> {
+    match data {
+        EntityData::Vector(vector) => match column {
+            "content" => vector.content.as_deref().map(Value::text),
+            "dimension" => Some(Value::UnsignedInteger(vector.dense.len() as u64)),
+            _ => None,
+        },
+        EntityData::TimeSeries(ts) => match column {
+            "metric" => Some(Value::text(ts.metric.as_str())),
+            "timestamp_ns" | "timestamp" | "time" => Some(Value::UnsignedInteger(ts.timestamp_ns)),
+            "value" => Some(Value::Float(ts.value)),
+            "tags" => Some(timeseries_tags_json_value(&ts.tags)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Resolve a field reference directly from an entity, without creating a UnifiedRecord.
 /// Returns a borrowed Value when possible, or an owned Value for computed fields.
 pub(crate) fn resolve_entity_field<'a>(
@@ -673,19 +692,8 @@ pub(crate) fn resolve_entity_field<'a>(
         }
     }
 
-    if let EntityData::TimeSeries(ref ts) = entity.data {
-        match column {
-            "metric" => return Some(Cow::Owned(Value::text(ts.metric.clone()))),
-            "timestamp_ns" => return Some(Cow::Owned(Value::UnsignedInteger(ts.timestamp_ns))),
-            "timestamp" | "time" => {
-                return Some(Cow::Owned(Value::UnsignedInteger(ts.timestamp_ns)));
-            }
-            "value" => return Some(Cow::Owned(Value::Float(ts.value))),
-            "tags" => {
-                return Some(Cow::Owned(timeseries_tags_json_value(&ts.tags)));
-            }
-            _ => {}
-        }
+    if let Some(value) = native_filter_value(&entity.data, column) {
+        return Some(Cow::Owned(value));
     }
 
     if let Some(path) = document_path {
