@@ -244,8 +244,8 @@ impl LiveClusterCoordinator {
         }
     }
 
-    /// Dynamic membership does not imply continuous balancing. After RF was
-    /// restored without a member, move at most one existing range per quiet
+    /// Dynamic membership does not imply continuous balancing. After the
+    /// missing copies are restored, move at most one existing range per quiet
     /// repair pass. Never split a range or admit a peer on this path.
     pub(super) async fn reconcile_return(self: &Arc<Self>, peers: &[String], term: u64) {
         let state = &self.managed;

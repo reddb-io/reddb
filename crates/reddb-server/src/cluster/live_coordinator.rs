@@ -1607,11 +1607,9 @@ impl LiveClusterCoordinator {
         let mut resume_epochs = Vec::new();
         // Remember committed displacements on followers too. The control
         // leader can change between the outage and the member's return.
-        let members = if failover && self.supervisor.inventory_id().is_none() {
-            self.peers.read().values().filter(|p| !p.is_witness).count()
-        } else {
-            0
-        };
+        // At RF == member count repair restores the copies, but it cannot
+        // restore the displaced owner's share of primary ranges.
+        let rebalance_on_return = failover && self.supervisor.inventory_id().is_none();
         {
             let mut catalog = self.catalog.write();
             for range in ranges {
@@ -1635,7 +1633,7 @@ impl LiveClusterCoordinator {
                     if catalog.apply_update(entry).is_err() {
                         continue;
                     }
-                    if members > usize::from(range.replication_factor) {
+                    if rebalance_on_return {
                         self.managed.note_displacement(&coll_name);
                     }
                     let key = (coll_name, rid);

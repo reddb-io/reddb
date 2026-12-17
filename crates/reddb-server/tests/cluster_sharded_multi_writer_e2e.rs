@@ -3456,7 +3456,16 @@ async fn chaos_kill_write_while_down_restart_and_auto_rejoin_catchup() {
                 cnt
             })
             .unwrap_or(0);
-        if rf3_ok && n2_physical_rows == 90 {
+        // With no spare peer, all three members can have every row while
+        // the returning peer is left serving zero primary ranges.
+        let balanced = peers.iter().all(|peer| {
+            topo.ranges
+                .iter()
+                .filter(|r| r.owner_id == peer.node_id)
+                .count()
+                == 2
+        });
+        if rf3_ok && n2_physical_rows == 90 && balanced {
             healed_exact = true;
             break;
         }
@@ -3479,7 +3488,7 @@ async fn chaos_kill_write_while_down_restart_and_auto_rejoin_catchup() {
         .unwrap_or(0);
     assert!(
         healed_exact,
-        "restarted node-2 must auto-heal back to RF=3 and exact 90 physical rows (no deleted-row resurrection!); \
+        "restarted node-2 must reach two primary ranges, RF=3 and exactly 90 physical rows (no deleted-row resurrection!); \
          n2_rows={last_n2_rows}, leaders=[{},{},{}], healed=[{},{},{}], n1_rf={:?}, n3_rf={:?}, n2_wms={:?}, ranges={:?}",
         nodes[0].supervisor.is_control_leader(),
         nodes[1].supervisor.is_control_leader(),
