@@ -101,6 +101,10 @@ pub trait CollectionRead {
         None
     }
     fn cursor(&self) -> Result<Box<dyn CollectionCursor + '_>, StoreError>;
+    /// Seek an immutable primary by physical ID without walking its prefix.
+    fn cursor_from_id(&self, _id: u64) -> Option<Box<dyn CollectionCursor + '_>> {
+        None
+    }
     /// The cursor retains its page-retirement fence independently of this handle.
     fn owned_cursor(&self) -> Result<Box<dyn CollectionCursor>, StoreError>;
     /// Candidate index for this exact immutable base, or None for an unindexed
@@ -205,6 +209,13 @@ impl<P: PageStore + 'static> CollectionRead for PagedCollection<P> {
 
     fn cursor(&self) -> Result<Box<dyn CollectionCursor + '_>, StoreError> {
         Ok(Box::new(self.scan()?))
+    }
+
+    fn cursor_from_id(&self, id: u64) -> Option<Box<dyn CollectionCursor + '_>> {
+        let cursor = self.tree.cursor_seek(&id.to_be_bytes()).ok()?;
+        Some(Box::new(PagedCursor {
+            cursor: cursor.with_immutable_leaves(),
+        }))
     }
 
     fn owned_cursor(&self) -> Result<Box<dyn CollectionCursor>, StoreError> {

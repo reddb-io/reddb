@@ -57,7 +57,8 @@ impl<P: PageStore> BTree<P> {
         Self::with_verified_root(pager, 0, reddb_file::page_proof::PageProofRoot::default())
     }
 
-    pub(crate) fn sealed_primary_image(&self) -> Option<(u32, [u8; 32])> {
+    /// Identity of the last sealed tree, unavailable during a mutation.
+    pub fn sealed_primary_image(&self) -> Option<(u32, [u8; 32])> {
         let _writer = self.writer.lock();
         Some((self.root_page_id(), self.pager.sealed_digest()?))
     }

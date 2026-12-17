@@ -7,7 +7,7 @@ use reddb_rql::sql_lowering::{
 };
 
 mod aggregate;
-pub(super) use aggregate::is_scalar_count_query;
+pub(super) use aggregate::{is_scalar_count_query, table_scan};
 mod aggregate_planner;
 mod aggregate_pushdown_dispatch;
 mod cron_occurrences;
