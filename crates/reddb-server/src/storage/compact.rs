@@ -811,26 +811,24 @@ fn compact_paged_inner(
     assets.vault()?;
     let physical = assets.physical()?;
     let internal = internal_metadata::read(&source, &catalog)?;
-    let rewritten_document = assets.metadata(
-        &source_path,
-        Some(&output),
-        internal.as_ref().map(|record| record.document.as_str()),
-    )?;
-    let mut rewritten_metadata = None;
-    if let (Some(record), Some(document)) = (internal, rewritten_document) {
-        let old_root = record.root;
-        let key = record.key.clone();
-        let value = record.rewrite(document)?;
+    let rewritten_document = assets.metadata(&source_path, Some(&output), internal.document()?)?;
+    let mut rewritten_metadata = internal.cleared_projections;
+    if let (Some(record), Some(document)) = (internal.physical, rewritten_document) {
+        rewritten_metadata.insert(record.key.clone(), record.rewrite(document)?);
+    }
+    if !rewritten_metadata.is_empty() {
+        let old_root = internal.root;
         let previous_root = roots[&old_root];
         let tree = match tree_proofs.get(&previous_root).copied() {
             Some(proof) => BTree::with_verified_root(Arc::clone(&target), previous_root, proof)?,
             None => BTree::with_root(Arc::clone(&target), previous_root),
         };
-        tree.upsert(&key, &value)?;
+        for (key, value) in &rewritten_metadata {
+            tree.upsert(key, value)?;
+        }
         tree_proofs.remove(&previous_root);
         remember_output_proof(&tree, &mut tree_proofs)?;
         roots.insert(old_root, tree.root_page_id());
-        rewritten_metadata = Some((old_root, key, value));
     }
     catalog.claim_retired(&source)?;
     if salvage.is_some() || lost_collections.is_some() {
@@ -959,7 +957,7 @@ fn compact_paged_inner(
                 &reopened,
                 old,
                 new,
-                rewritten_metadata.as_ref().filter(|record| record.0 == old),
+                (internal.root == old).then_some(&rewritten_metadata),
             )?;
         }
     }
@@ -1245,7 +1243,7 @@ fn verify_tree(
     destination: &Arc<Source>,
     old: u32,
     new: u32,
-    rewritten: Option<&(u32, Vec<u8>, Vec<u8>)>,
+    rewritten: Option<&BTreeMap<Vec<u8>, Vec<u8>>>,
 ) -> Result<()> {
     let old = source.tree(old)?;
     let new = destination.tree(new)?;
@@ -1254,11 +1252,9 @@ fn verify_tree(
     let mut right = new.cursor_first()?;
     loop {
         let mut expected = left.next_with_budget(32 * 1024 * 1024)?;
-        if let (Some((key, value)), Some((_, rewritten_key, rewritten_value))) =
-            (&mut expected, rewritten)
-        {
-            if key == rewritten_key {
-                *value = rewritten_value.clone();
+        if let (Some((key, value)), Some(records)) = (&mut expected, rewritten) {
+            if let Some(replacement) = records.get(key) {
+                value.clone_from(replacement);
             }
         }
         let actual = right.next_with_budget(32 * 1024 * 1024)?;
