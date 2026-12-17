@@ -29,6 +29,7 @@ RedWire JSON parameters, typed inserts, PostgreSQL JSON/JSONB, gRPC and embedded
 The regression suite checks all 5,040 permutations of a seven-key object. The driver test sends query payloads through the real JavaScript, JS client and Python asyncio encoders and the Rust RedWire decoder. The server tests compare PostgreSQL and RedWire parameters, gRPC and HTTP parameters, and the JSON bytes read back from inserts. The embedded client has its own database test.
 
 ```sh
+python -m pip install "httpx[http2]==0.28.1"
 python -B scripts/primitive_compat/driver_json.py
 cargo test --locked -p reddb-io-server --lib json_v1
 cargo test --locked -p reddb-io-server --lib pgwire_parity
