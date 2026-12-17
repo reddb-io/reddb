@@ -44,11 +44,12 @@ async fn await_inventory(checks: impl Future<Output = bool>, stale: impl Fn() ->
 // Large SQL attachments can overlap a catalog sync on the owner and on
 // a mirror. Keep the dispatch deadline separate from both durability waits.
 pub(super) fn owner_ack_budget(managed: bool, sql_bytes: usize) -> Duration {
-    let rpc = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
     if !managed && sql_bytes >= 128 * 1024 {
-        rpc * 2
+        // Both mirrors can be checkpointing. Let the original delivery
+        // answer before declaring the outcome uncertain.
+        MIRROR_DELIVERY_TIMEOUT
     } else {
-        rpc
+        Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS)
     }
 }
 
@@ -617,12 +618,25 @@ mod tests {
                 insert_reply_budget(None, keyed, Instant::now(), 1024),
                 Some(rpc + rpc)
             );
-            assert_eq!(owner_ack_budget(false, 250_000), rpc * 2);
-            assert_eq!(owner_ack_budget(true, 250_000), rpc);
-            assert_eq!(
-                insert_reply_budget(None, keyed, Instant::now(), 250_000),
-                Some(rpc * 4)
-            );
+        }
+    }
+
+    #[test]
+    fn attachment_ack_survives_overlapping_mirror_checkpoints() {
+        let rpc = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
+        // Both mirrors held writers during the same 250 kB insert. The second
+        // reply matters when the first mirror is unavailable.
+        let held = Duration::from_millis(11_487);
+        assert_eq!(owner_ack_budget(false, 128 * 1024 - 1), rpc);
+        assert_eq!(owner_ack_budget(true, 250_000), rpc);
+        for bytes in [128 * 1024, 250_000] {
+            let ack = owner_ack_budget(false, bytes);
+            assert!(ack > held);
+            assert_eq!(ack, MIRROR_DELIVERY_TIMEOUT);
+            for keyed in [false, true] {
+                let reply = insert_reply_budget(None, keyed, Instant::now(), bytes).unwrap();
+                assert!(reply >= Duration::from_millis(20_684) + ack);
+            }
         }
     }
 

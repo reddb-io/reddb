@@ -113,6 +113,7 @@ use failure_domains::FailureDomains;
 use mirror_rebalance::RangeWriteState;
 
 const CLUSTER_RPC_TIMEOUT_MS: u64 = 5_000;
+const MIRROR_DELIVERY_TIMEOUT: Duration = Duration::from_secs(30);
 // Full snapshots cross multiple durable batches. A checkpoint on a slow
 // disk can outlive the normal write deadline. Keep connection, heartbeat,
 // foreground write and election timeouts independent of bulk transfer.
@@ -9339,7 +9340,7 @@ impl LiveClusterCoordinator {
             // Keep the ordered RPC alive across a slow peer checkpoint. Cancelling
             // at the writer deadline could leave a hole before the next LSN.
             // Bound the wait for a hung peer independently of quorum admission.
-            let timeout = Duration::from_secs(30);
+            let timeout = MIRROR_DELIVERY_TIMEOUT;
             let flush = |sup: &Arc<SupervisorNode>,
                          coll: &str,
                          addr: &str,
