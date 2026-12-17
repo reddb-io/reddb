@@ -37,12 +37,12 @@ impl ClusterCheckpointWindow {
         repairing: bool,
     ) -> bool {
         use std::time::Duration;
-        // A few large attachments can fill the WAL before the row trigger.
-        // Use the earlier cut only when the WAL would reach its byte limit
-        // before the normal row limit at the observed bytes per distinct row.
+        // Leave half the byte budget for the burst following the row trigger.
+        // Mixed receipts and attachments can otherwise exceed 200 MiB while
+        // the normal quiet window is still waiting for writes to stop.
         let large_delta = rows != 0
             && wal >= cluster_large_delta_bytes(threshold)
-            && wal / rows as u64 >= CLUSTER_DELTA_WAL_BYTES / CLUSTER_DELTA_ROWS as u64;
+            && wal / rows as u64 > CLUSTER_DELTA_WAL_BYTES / 2 / CLUSTER_DELTA_ROWS as u64;
         if rows < threshold && wal < CLUSTER_DELTA_WAL_BYTES && !large_delta {
             *pending = None;
             return false;
@@ -545,12 +545,9 @@ impl crate::RedDBRuntime {
         let quiet = quiet();
         #[cfg(not(target_family = "wasm"))]
         let repairing = quiet.is_none()
-            && self
-                .cluster_coordinator()
-                .is_some_and(|coord| {
-                    !coord.supervisor().has_valid_cluster_lease()
-                        || coord.checkpoint_recovery_pending()
-                });
+            && self.cluster_coordinator().is_some_and(|coord| {
+                !coord.supervisor().has_valid_cluster_lease() || coord.checkpoint_recovery_pending()
+            });
         #[cfg(target_family = "wasm")]
         let repairing = false;
         if !ClusterCheckpointWindow::ready(pending, started, threshold, rows, wal, quiet, repairing)
@@ -872,6 +869,29 @@ mod tests {
         // The lower sampling limit must not admit ordinary rows or an empty WAL delta.
         assert!(!ready(first, 512, 32 * mib));
         assert!(!ready(first, 0, 32 * mib));
+    }
+
+    #[test]
+    fn mixed_receipts_and_attachments_do_not_wait_for_quiet_after_the_byte_cut() {
+        let ready = |rows, wal| {
+            ClusterCheckpointWindow::ready(
+                &mut None,
+                std::time::Instant::now(),
+                CLUSTER_DELTA_ROWS,
+                rows,
+                wal,
+                None,
+                false,
+            )
+        };
+        let cut = 64 * 1024 * 1024;
+        assert!(!ready(880, cut - 1));
+        assert!(ready(880, cut));
+        assert!(!ready(1024, cut));
+        // Samples from the two checkpoints overlapping the 100 kB receipt
+        // timeout and the 200 kB document timeout, respectively.
+        assert!(ready(2881, 216_232_461));
+        assert!(ready(2309, 223_483_732));
     }
 
     #[test]

@@ -44,7 +44,7 @@ async fn await_inventory(checks: impl Future<Output = bool>, stale: impl Fn() ->
 // Large SQL attachments can overlap a catalog sync on the owner and on
 // a mirror. Keep the dispatch deadline separate from both durability waits.
 pub(super) fn owner_ack_budget(managed: bool, sql_bytes: usize) -> Duration {
-    if !managed && sql_bytes >= 128 * 1024 {
+    if !managed && sql_bytes > 64 * 1024 {
         // Both mirrors can be checkpointing. Let the original delivery
         // answer before declaring the outcome uncertain.
         MIRROR_DELIVERY_TIMEOUT
@@ -627,9 +627,10 @@ mod tests {
         // Both mirrors held writers during the same 250 kB insert. The second
         // reply matters when the first mirror is unavailable.
         let held = Duration::from_millis(11_487);
-        assert_eq!(owner_ack_budget(false, 128 * 1024 - 1), rpc);
+        assert_eq!(owner_ack_budget(false, 64 * 1024), rpc);
         assert_eq!(owner_ack_budget(true, 250_000), rpc);
-        for bytes in [128 * 1024, 250_000] {
+        // A 900 kB batch can be split into individual 100 kB receipts.
+        for bytes in [64 * 1024 + 1, 100_000, 128 * 1024, 250_000] {
             let ack = owner_ack_budget(false, bytes);
             assert!(ack > held);
             assert_eq!(ack, MIRROR_DELIVERY_TIMEOUT);
