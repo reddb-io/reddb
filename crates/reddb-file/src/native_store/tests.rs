@@ -352,6 +352,25 @@ fn native_store_header_and_crc_reject_bad_inputs() {
 }
 
 #[test]
+fn snapshot_writer_respects_reader_limit_excluding_header_and_crc() {
+    let version = COMPACT_SNAPSHOT_VERSION;
+    let limit = SNAPSHOT_ZSTD_MIN_BODY_BYTES;
+    for body_len in [limit, limit + 1] {
+        let mut raw = encode_native_store_header(version);
+        raw.resize(8 + body_len, 42);
+        let mut stored = compress_snapshot_with_limit(raw.clone(), version, limit);
+        assert_eq!(stored.len() < raw.len(), body_len == limit);
+        append_native_store_crc32_footer(&mut stored);
+        let decoded = native_store_payload_decoded(&stored, version).unwrap();
+        assert_eq!(decoded.as_ref(), raw);
+        assert_eq!(
+            matches!(decoded, std::borrow::Cow::Borrowed(_)),
+            body_len > limit
+        );
+    }
+}
+
+#[test]
 fn zstd_compact_snapshot_roundtrips_and_rejects_tampered_length() {
     let mut raw = encode_native_store_header(COMPACT_SNAPSHOT_VERSION);
     for i in 0..2048u32 {

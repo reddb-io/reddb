@@ -770,10 +770,19 @@ const SNAPSHOT_ZSTD_MAX_DECOMPRESS_BYTES: usize = 512 * 1024 * 1024;
 /// header, before the CRC32 footer) with ZSTD level 3 when the snapshot is
 /// >= 64 KiB and compression meaningfully reduces size.
 pub fn compress_native_store_snapshot_if_smaller(raw: Vec<u8>, version: u32) -> Vec<u8> {
+    compress_snapshot_with_limit(raw, version, SNAPSHOT_ZSTD_MAX_DECOMPRESS_BYTES)
+}
+
+fn compress_snapshot_with_limit(raw: Vec<u8>, version: u32, max_body: usize) -> Vec<u8> {
     if version < COMPACT_SNAPSHOT_VERSION || raw.len() < 8 + SNAPSHOT_ZSTD_MIN_BODY_BYTES {
         return raw;
     }
     let body = &raw[8..];
+    // A compressed body beyond the reader's allocation limit cannot be reopened.
+    // Keep the existing uncompressed representation, which the reader borrows.
+    if body.len() > max_body {
+        return raw;
+    }
     let Ok(orig_len) = u32::try_from(body.len()) else {
         return raw;
     };
