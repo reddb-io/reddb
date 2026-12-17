@@ -463,6 +463,7 @@ fn checkpoint_oltp() {
     rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
         .unwrap();
     let checkpoint = |name: &str| {
+        let old = frame_pages(&rt);
         let start = Instant::now();
         let (_, metrics) =
             reddb_engine::storage::scan_metrics::capture(|| rt.checkpoint().unwrap());
@@ -472,6 +473,17 @@ fn checkpoint_oltp() {
             metrics.file_page_reads,
             metrics.logical_page_reads,
             path.metadata().unwrap().len()
+        );
+        let new = frame_pages(&rt);
+        let reused = old
+            .iter()
+            .zip(&new)
+            .map(|(a, b)| a.iter().zip(b).filter(|(a, b)| a == b).count())
+            .sum::<usize>();
+        let frames = new.iter().map(Vec::len).sum::<usize>();
+        println!(
+            "frames {name} total={frames} same_page={reused} decoded={}",
+            metrics.projection_rows_checked
         );
     };
     if phase == "seed" {
