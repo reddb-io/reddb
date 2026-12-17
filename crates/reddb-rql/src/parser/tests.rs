@@ -8147,3 +8147,17 @@ fn hash_is_a_column_in_dex_migrations_and_queries() {
         parse(sql).unwrap_or_else(|err| panic!("{sql}: {err}"));
     }
 }
+
+#[test]
+fn dex_migration_insert_defers_now_to_transaction_time() {
+    let QueryExpr::Insert(query) =
+        parse("INSERT INTO migrations (num, at) VALUES ($1, now())").unwrap()
+    else {
+        panic!("expected migration insert");
+    };
+    assert_eq!(query.values, [vec![Value::Null, Value::Null]]);
+    let clock = &query.value_exprs[0][1];
+    assert!(crate::sql_lowering::is_insert_current_timestamp(clock));
+    assert!(crate::sql_lowering::fold_expr_to_value(clock.clone()).is_err());
+    assert!(parse("INSERT INTO migrations (num, at) VALUES (1, now(1))").is_err());
+}

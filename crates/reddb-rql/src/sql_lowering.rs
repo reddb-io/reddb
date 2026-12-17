@@ -455,7 +455,7 @@ pub fn effective_update_filter(query: &UpdateQuery) -> Option<Filter> {
 
 pub fn is_insert_current_timestamp(expr: &Expr) -> bool {
     matches!(expr, Expr::FunctionCall { name, args, .. }
-        if name.eq_ignore_ascii_case("CURRENT_TIMESTAMP") && args.is_empty())
+        if args.is_empty() && (name.eq_ignore_ascii_case("CURRENT_TIMESTAMP") || name.eq_ignore_ascii_case("NOW")))
 }
 
 /// The expression tree retains the clock until the executor has a transaction.
