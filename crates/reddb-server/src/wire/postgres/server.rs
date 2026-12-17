@@ -995,18 +995,7 @@ fn prepare_statement(
         let id = prepared.remove("").and_then(|stmt| stmt.prepared_id);
         release_prepared_if_unreferenced(prepared_registry, id, prepared, portals);
     }
-    let query = match pg_query_body(&msg.query) {
-        Ok(body) => body,
-        Err(message) => {
-            return Err(("42601", message.into()));
-        }
-    };
-    if query.contains(';') && pg_query_statements(query).len() > 1 {
-        return Err((
-            "42601",
-            "cannot insert multiple commands into a prepared statement".into(),
-        ));
-    }
+    let query = pg_prepared_body(&msg.query).map_err(|message| ("42601", message.to_string()))?;
     let expanded = if references_temporary_table(query) {
         None
     } else {
@@ -2480,6 +2469,21 @@ fn pg_query_body(mut sql: &str) -> Result<&str, &'static str> {
     }
 }
 
+fn pg_prepared_body(sql: &str) -> Result<&str, &'static str> {
+    let query = pg_query_body(sql)?;
+    if !query.contains(';') {
+        return Ok(query);
+    }
+    // Pass the lexer's single statement to the planner, excluding its terminator.
+    // A semicolon in a literal or comment is still part of the SQL.
+    let statements = pg_query_statements(query);
+    if let [statement] = statements.as_slice() {
+        Ok(statement.trim_end())
+    } else {
+        Err("cannot insert multiple commands into a prepared statement")
+    }
+}
+
 fn pg_query_statements(body: &str) -> Vec<&str> {
     let mut statements = Vec::new();
     if body.contains(';') {
@@ -3725,6 +3729,19 @@ pub(super) fn classify_sqlstate(msg: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     mod redwire_parity;
+
+    #[test]
+    fn prepared_body_preserves_literals_and_rejects_multiple_commands() {
+        let sql = "insert into migrations (num, at) values ($1, now())";
+        assert_eq!(pg_prepared_body(&format!("{sql};")).unwrap(), sql);
+        assert_eq!(
+            pg_prepared_body(" /* prefix */ select ';' ; -- trailing").unwrap(),
+            "select ';'"
+        );
+        assert_eq!(pg_prepared_body("select 'é;é'").unwrap(), "select 'é;é'");
+        assert!(pg_prepared_body("select 1; select 2;").is_err());
+        assert!(pg_prepared_body("/* open").is_err());
+    }
 
     use super::*;
     use crate::api::RedDBOptions;
