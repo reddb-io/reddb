@@ -8161,3 +8161,37 @@ fn dex_migration_insert_defers_now_to_transaction_time() {
     assert!(crate::sql_lowering::fold_expr_to_value(clock.clone()).is_err());
     assert!(parse("INSERT INTO migrations (num, at) VALUES (1, now(1))").is_err());
 }
+
+#[test]
+fn dex_refresh_column_and_statement_do_not_conflict() {
+    parse("CREATE TABLE offline_session (refresh BYTEA NOT NULL)").unwrap();
+    parse("SELECT refresh FROM offline_session").unwrap();
+    parse("UPDATE offline_session SET refresh = $1").unwrap();
+    assert!(matches!(
+        parse("REFRESH MATERIALIZED VIEW sessions").unwrap(),
+        QueryExpr::RefreshMaterializedView(_)
+    ));
+}
+
+#[test]
+fn dex_utf8_bytea_default_is_a_literal() {
+    let converted = parse(
+        "ALTER TABLE password ADD COLUMN groups BYTEA NOT NULL DEFAULT convert_to('[]','UTF8')",
+    )
+    .unwrap();
+    let QueryExpr::AlterTable(alter) = converted else {
+        panic!("expected alter")
+    };
+    let [crate::ast::AlterOperation::AddColumn(column)] = alter.operations.as_slice() else {
+        panic!("expected column")
+    };
+    assert_eq!(column.default.as_deref(), Some("[]"));
+    assert!(!column.default_current_timestamp);
+    for sql in [
+        "CREATE TABLE t (col BYTEA DEFAULT convert_to('[]','LATIN1'))",
+        "CREATE TABLE t (col BYTEA DEFAULT convert_to(data,'UTF8'))",
+        "CREATE TABLE t (col INT DEFAULT convert_to('1','UTF8'))",
+    ] {
+        assert!(parse(sql).is_err(), "{sql}");
+    }
+}
