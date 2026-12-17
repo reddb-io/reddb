@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.61.6
+
+### Patch Changes
+
+- [#3461](https://github.com/reddb-io/reddb/pull/3461) [`e96dac7`](https://github.com/reddb-io/reddb/commit/e96dac7ff05f22bcecee25cd79da07313813fdae) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Restore the embedded WebAssembly build by checking for a live cluster coordinator only on targets that support it.
+
 ## 1.61.5
 
 ### Patch Changes

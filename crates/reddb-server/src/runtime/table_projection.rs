@@ -93,6 +93,10 @@ fn bind_schema(hash: &mut blake3::Hasher, contract: &CollectionContract) {
 }
 
 pub(super) fn eligible(rt: &RedDBRuntime, c: &CollectionContract, rows: usize) -> bool {
+    #[cfg(not(target_family = "wasm"))]
+    if rt.cluster_coordinator().is_some() {
+        return false;
+    }
     let db = rt.db();
     let options = db.options();
     rows >= options.columnar_projection_size_floor_rows.max(4096)
@@ -103,7 +107,6 @@ pub(super) fn eligible(rt: &RedDBRuntime, c: &CollectionContract, rows: usize) -
             rt.replication_role(),
             crate::replication::ReplicationRole::Standalone
         )
-        && rt.cluster_coordinator().is_none()
         && c.declared_model == crate::catalog::CollectionModel::Table
         && !c.declared_columns.is_empty()
         && c.analytical_storage.is_none()
