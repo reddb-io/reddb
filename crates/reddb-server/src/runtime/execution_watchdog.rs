@@ -63,6 +63,8 @@ impl ExecutionWatchdog {
         Arc::new_cyclic(|this| ExecutionTicket {
             state: AtomicU64::new(RUNNING),
             origin: Instant::now(),
+            #[cfg(test)]
+            frozen_elapsed: std::sync::OnceLock::new(),
             timed_out_inflight: Arc::clone(&self.timed_out_inflight),
             label: std::sync::Mutex::new(None),
             origin_label: std::sync::Mutex::new(None),
@@ -132,6 +134,8 @@ pub(crate) enum DeadlineCheck {
 pub(crate) struct ExecutionTicket {
     state: AtomicU64,
     origin: Instant,
+    #[cfg(test)]
+    frozen_elapsed: std::sync::OnceLock<Duration>,
     timed_out_inflight: Arc<AtomicUsize>,
     /// What this execution is running, for the overdue diagnostics only.
     label: std::sync::Mutex<Option<String>>,
@@ -258,6 +262,14 @@ impl ExecutionTicket {
         }
     }
 
+    fn span_clock(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(elapsed) = self.frozen_elapsed.get() {
+            return *elapsed;
+        }
+        self.origin.elapsed()
+    }
+
     /// Marks the ticket timed out only when its *current running span* has
     /// lasted at least `deadline`. Time spent parked never counts: resuming
     /// starts a fresh span, so the deadline restarts when work resumes.
@@ -274,7 +286,7 @@ impl ExecutionTicket {
                 _ => {}
             }
             let span_start = Duration::from_micros(word >> SPAN_SHIFT);
-            let running_for = self.origin.elapsed().saturating_sub(span_start);
+            let running_for = self.span_clock().saturating_sub(span_start);
             if running_for < deadline {
                 return DeadlineCheck::Pending(deadline - running_for);
             }
@@ -320,7 +332,7 @@ impl ExecutionTicket {
 
     /// PARKED -> RUNNING with a fresh span starting now.
     fn resume(&self) {
-        let now_us = u64::try_from(self.origin.elapsed().as_micros()).unwrap_or(u64::MAX >> 2);
+        let now_us = u64::try_from(self.span_clock().as_micros()).unwrap_or(u64::MAX >> 2);
         let resumed = (now_us << SPAN_SHIFT) | RUNNING;
         let mut word = self.state.load(Ordering::Acquire);
         while phase(word) == PARKED {
@@ -653,10 +665,22 @@ mod tests {
         let deadline = Duration::from_millis(40);
 
         let parked = park_current_execution();
-        std::thread::sleep(deadline * 2);
+        let timed = std::env::var_os("REDDB_TEST_WALL_BUDGETS").is_some();
+        if timed {
+            std::thread::sleep(deadline * 2);
+        } else {
+            // Advance only this ticket past the old deadline. Resume and the
+            // first check then see the same instant, even if preempted.
+            ticket.frozen_elapsed.set(deadline * 2).unwrap();
+        }
+        assert!(matches!(
+            ticket.mark_timed_out_if_overdue(deadline),
+            DeadlineCheck::Parked
+        ));
         drop(parked);
 
         match ticket.mark_timed_out_if_overdue(deadline) {
+            DeadlineCheck::Pending(remaining) if !timed => assert_eq!(remaining, deadline),
             DeadlineCheck::Pending(remaining) => assert!(
                 remaining > deadline / 2,
                 "parked time must not count toward the deadline: {remaining:?}"

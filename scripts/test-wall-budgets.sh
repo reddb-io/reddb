@@ -5,6 +5,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 cases=(
+  replication::supervisor::tests::managed_inventory_probe_does_not_wait_for_wal_publication
+  runtime::execution_watchdog::tests::resume_restarts_the_deadline
   truth_05_http_streaming_json_fidelity_and_entity_cache_scaling
   runtime::impl_replica_loop::tests::causal_replay_condvar_wakes_immediately_on_watermark_publish
   storage::manager::tests::a_delta_outwaits_a_scan_of_a_large_base_but_not_of_a_small_one
