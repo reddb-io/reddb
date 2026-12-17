@@ -748,3 +748,163 @@ fn abandoned_incremental_build_keeps_borrowed_pages_live() {
         ))
     );
 }
+
+// Run seed once with projection disabled. Clone the closed directory, including
+// the WAL, for each run. Run verify in a fresh process on that same clone.
+#[test]
+#[ignore = "file-backed concurrent SQL latency benchmark"]
+fn concurrent_checkpoint_latency() {
+    let path = std::path::PathBuf::from(std::env::var_os("REDDB_P99_PATH").unwrap());
+    let phase = std::env::var("REDDB_P99_PHASE").unwrap();
+    let rows = std::env::var("REDDB_BENCH_ROWS").map_or(1_000_000, |v| v.parse::<usize>().unwrap());
+    let writes = 16_000;
+    assert!(rows >= writes + 4096);
+    assert_eq!(path.exists(), phase != "seed");
+    let projected = phase != "seed" && std::env::var_os("REDDB_BENCH_ROW_ONLY").is_none();
+    let mut options = RedDBOptions::persistent(&path);
+    if !projected {
+        options = options.with_checkpoint_columnar_emission_budget_chunks(0);
+    }
+    let rt = RedDBRuntime::with_options(options).unwrap();
+    rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+        .unwrap();
+    if phase == "seed" {
+        seed(&rt, rows - writes);
+        rt.checkpoint().unwrap();
+        return;
+    }
+    let query = "SELECT COUNT(*) AS n, SUM(total) AS s FROM vendas";
+    if phase == "run" {
+        let writers = std::env::var("REDDB_P99_WRITERS")
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        assert!(matches!(writers, 4 | 8));
+        rt.checkpoint().unwrap();
+        assert_eq!(
+            plan(&rt, query),
+            if projected { "columnar" } else { "rows" }
+        );
+        concurrent_inserts(&rt, rows - writes, rows, writers);
+        // Reconcile any dirty tail after writers stop, outside timed windows.
+        rt.checkpoint().unwrap();
+    } else {
+        assert_eq!(phase, "verify");
+    }
+    for (lo, sql) in [
+        (0, query.to_string()),
+        (
+            rows - writes,
+            format!(
+                "{query} WHERE dia BETWEEN {} AND {}",
+                rows - writes,
+                rows - 1
+            ),
+        ),
+    ] {
+        let result = rt.execute_query(&sql).unwrap().result;
+        let sum = (lo..rows).map(|i| (i % 1009) as i64).sum::<i64>();
+        assert_eq!(
+            result.records[0].get("n"),
+            Some(&Value::Integer((rows - lo) as i64))
+        );
+        assert_eq!(result.records[0].get("s"), Some(&Value::Integer(sum)));
+    }
+    let scan = plan(&rt, query);
+    assert_eq!(scan, if projected { "columnar" } else { "rows" });
+    println!("verified {phase} rows={rows} plan={scan}");
+}
+
+fn concurrent_inserts(rt: &RedDBRuntime, first: usize, end: usize, writers: usize) {
+    use reddb_server::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{mpsc, Barrier};
+
+    let ready = Barrier::new(writers + 1);
+    let completed = AtomicUsize::new(0);
+    let (signal, requests) = mpsc::sync_channel(0);
+    let mut windows = Vec::new();
+    let mut frames = frame_pages(rt);
+    let inserts = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for worker in 0..writers {
+            let lease = rt.acquire().unwrap();
+            let (ready, completed, signal) = (&ready, &completed, signal.clone());
+            handles.push(scope.spawn(move || {
+                set_current_connection_id(lease.id());
+                let mut samples = Vec::with_capacity((end - first) / writers);
+                ready.wait();
+                for i in (first + worker..end).step_by(writers) {
+                    let sql = format!(
+                        "INSERT INTO vendas (id,dia,loja,total,nota) VALUES ({i},{i},{},{},'pedido')",
+                        i % 100, i % 1009
+                    );
+                    let start = Instant::now();
+                    rt.execute_query(&sql).unwrap();
+                    samples.push((start, Instant::now()));
+                    // Drop requests during an active checkpoint. Never queue
+                    // checkpoints or stall an INSERT on the benchmark driver.
+                    if (completed.fetch_add(1, Ordering::Relaxed) + 1) % 400 == 200 {
+                        let _ = signal.try_send(());
+                    }
+                }
+                clear_current_connection_id();
+                drop(lease);
+                samples
+            }));
+        }
+        drop(signal);
+        ready.wait();
+        for () in requests {
+            let start = Instant::now();
+            let (_, work) =
+                reddb_engine::storage::scan_metrics::capture(|| rt.checkpoint().unwrap());
+            let stop = Instant::now();
+            let decoded = work.projection_rows_checked;
+            let mut published = false;
+            if decoded != 0 {
+                let next = frame_pages(rt);
+                published = next != frames;
+                frames = next;
+            }
+            windows.push((start, stop, decoded, published));
+        }
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(inserts.len(), end - first);
+    assert!(!windows.is_empty());
+    let mut during = Vec::new();
+    let mut outside = Vec::new();
+    for (start, stop) in inserts {
+        // Include operations blocked across either edge, even if they started
+        // before the checkpoint and only returned after its completion.
+        let overlaps = windows.iter().any(|&(a, b, _, _)| start < b && stop > a);
+        let elapsed = (stop - start).as_nanos();
+        if overlaps {
+            during.push(elapsed);
+        } else {
+            outside.push(elapsed);
+        }
+    }
+    for (a, b, decoded, published) in windows {
+        println!(
+            "window ns={} decoded={decoded} published={published}",
+            (b - a).as_nanos()
+        );
+    }
+    for (label, mut times) in [("during", during), ("outside", outside)] {
+        assert!(!times.is_empty());
+        times.sort_unstable();
+        let p99 = times[(times.len() * 99).div_ceil(100) - 1];
+        println!(
+            "latency {label} n={} p99_ns={p99} max_ns={}",
+            times.len(),
+            times.last().unwrap()
+        );
+        // Exact samples allow a pooled percentile across independent runs.
+        println!("samples {label} {times:?}");
+    }
+}
