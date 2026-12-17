@@ -11,6 +11,12 @@ pub(super) const CLUSTER_DELTA_ROWS: usize =
     crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX / 4;
 const CLUSTER_DELTA_WAL_BYTES: u64 = 256 * 1024 * 1024;
 
+// At the normal row threshold, sample large deltas every 16 MiB. Scale the
+// first cut by the same node rank as the row trigger (8 to under 24 MiB).
+fn cluster_large_delta_bytes(threshold: usize) -> u64 {
+    16 * 1024 * 1024 * threshold as u64 / CLUSTER_DELTA_ROWS as u64
+}
+
 /// Owned by the maintenance thread. Sampling the WAL also sees overwrites
 /// that do not advance the count of distinct rows. No clock on the write path.
 pub(super) struct ClusterCheckpointWindow {
@@ -31,6 +37,16 @@ impl ClusterCheckpointWindow {
         repairing: bool,
     ) -> bool {
         use std::time::Duration;
+        // A few large attachments can fill the WAL before the row trigger.
+        // Use the earlier cut only when the WAL would reach its byte limit
+        // before the normal row limit at the observed bytes per distinct row.
+        let large_delta = rows != 0
+            && wal >= cluster_large_delta_bytes(threshold)
+            && wal / rows as u64 >= CLUSTER_DELTA_WAL_BYTES / CLUSTER_DELTA_ROWS as u64;
+        if rows < threshold && wal < CLUSTER_DELTA_WAL_BYTES && !large_delta {
+            *pending = None;
+            return false;
+        }
         let window = pending.get_or_insert(Self {
             first: now,
             changed: now,
@@ -45,10 +61,14 @@ impl ClusterCheckpointWindow {
             window.changed = now;
             window.wal = wal;
         }
+        if repairing && rows < threshold && wal < CLUSTER_DELTA_WAL_BYTES {
+            return false;
+        }
         // Let a burst finish before admitting catalog I/O. Continuous traffic
         // may spend at most another eighth of the journal. Preserve the
         // stagger between replicas and bound the wait under repeated updates.
         wal >= CLUSTER_DELTA_WAL_BYTES
+            || (large_delta && !window.repair_deferred)
             || rows >= threshold.saturating_add(CLUSTER_DELTA_ROWS / 2)
             || quiet.is_some_and(|period| now.duration_since(window.changed) >= period)
             || age >= Duration::from_secs(if window.repair_deferred { 60 } else { 30 })
@@ -496,7 +516,12 @@ impl crate::RedDBRuntime {
         pending: &mut Option<ClusterCheckpointWindow>,
         quiet: impl FnOnce() -> Option<std::time::Duration>,
     ) -> RedDBResult<bool> {
-        self.checkpoint_delta_if_due(threshold, Some(CLUSTER_DELTA_WAL_BYTES), pending, quiet)
+        self.checkpoint_delta_if_due(
+            threshold,
+            Some(cluster_large_delta_bytes(threshold)),
+            pending,
+            quiet,
+        )
     }
 
     fn checkpoint_delta_if_due(
@@ -524,7 +549,10 @@ impl crate::RedDBRuntime {
         let repairing = quiet.is_none()
             && self
                 .cluster_coordinator()
-                .is_some_and(|coord| coord.checkpoint_recovery_pending());
+                .is_some_and(|coord| {
+                    !coord.supervisor().has_valid_cluster_lease()
+                        || coord.checkpoint_recovery_pending()
+                });
         #[cfg(target_family = "wasm")]
         let repairing = false;
         if !ClusterCheckpointWindow::ready(pending, started, threshold, rows, wal, quiet, repairing)
@@ -825,6 +853,94 @@ mod tests {
         assert!(!ready(30180, true)); // First transfer.
         assert!(!ready(32429, false));
         assert!(ready(32430, false));
+    }
+
+    #[test]
+    fn cluster_attachment_deltas_cut_early_and_stagger_the_first_publication() {
+        use std::time::Instant;
+        let now = Instant::now();
+        let ready = |threshold, rows, wal| {
+            ClusterCheckpointWindow::ready(&mut None, now, threshold, rows, wal, None, false)
+        };
+        let first = CLUSTER_DELTA_ROWS / 2;
+        let mib = 1024 * 1024;
+        // Continuous writes. None of the nodes should have had to accumulate
+        // the 215 to 256 MiB observed with 250 kB attachments.
+        assert!(!ready(first, 40, 8 * mib - 1));
+        assert!(ready(first, 40, 8 * mib));
+        assert!(!ready(CLUSTER_DELTA_ROWS, 40, 8 * mib));
+        assert!(ready(CLUSTER_DELTA_ROWS, 90, 16 * mib));
+        assert!(ready(first, 1278, 225_663_863));
+        // The lower sampling limit must not admit ordinary rows or an empty WAL delta.
+        assert!(!ready(first, 512, 16 * mib));
+        assert!(!ready(first, 0, 16 * mib));
+    }
+
+    #[test]
+    fn cluster_attachment_deltas_preserve_repair_priority_and_wal_cap() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let mut pending = None;
+        let mut ready = |seconds, wal, repairing| {
+            ClusterCheckpointWindow::ready(
+                &mut pending,
+                start + Duration::from_secs(seconds),
+                CLUSTER_DELTA_ROWS,
+                90,
+                wal,
+                None,
+                repairing,
+            )
+        };
+        assert!(!ready(0, 16 * 1024 * 1024, true));
+        assert!(!ready(1, 17 * 1024 * 1024, false));
+        assert!(!ready(61, 18 * 1024 * 1024, true));
+        assert!(ready(62, CLUSTER_DELTA_WAL_BYTES, true));
+    }
+
+    #[test]
+    fn cluster_attachment_deltas_publish_below_the_row_trigger_and_reopen() {
+        use crate::api::DurabilityMode;
+        let dir = tempfile::tempdir().unwrap();
+        let options = RedDBOptions::persistent(dir.path().join("attachments.rdb"))
+            .with_storage_profile(crate::StorageDeployPreset::Cluster.selection())
+            .unwrap()
+            .with_durability_mode(DurabilityMode::WalDurableGrouped);
+        let rt = RedDBRuntime::with_options(options.clone()).unwrap();
+        rt.execute_query("CREATE TABLE attachments (id INTEGER PRIMARY KEY, payload TEXT)")
+            .unwrap();
+        rt.execute_query("INSERT INTO attachments (id, payload) VALUES (1, 'initial')")
+            .unwrap();
+        rt.checkpoint().unwrap();
+
+        // Scale down the row trigger so one incompressible attachment crosses
+        // the byte trigger without writing a large fixture.
+        let mut state = 0x1234_5678_u32;
+        let text: String = (0..512 * 1024)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                char::from(b'!' + (state % 90) as u8)
+            })
+            .collect();
+        let payload = Value::text(text);
+        rt.execute_query_with_params(
+            "INSERT INTO attachments (id, payload) VALUES (2, $1)",
+            std::slice::from_ref(&payload),
+        )
+        .unwrap();
+        assert!(!rt.checkpoint_pending_delta(32).unwrap());
+        assert!(rt.checkpoint_cluster_delta(32, &mut None, || None).unwrap());
+        assert!(!rt.checkpoint_cluster_delta(32, &mut None, || None).unwrap());
+        drop(rt);
+
+        let reopened = RedDBRuntime::with_options(options).unwrap();
+        let result = reopened
+            .execute_query("SELECT payload FROM attachments WHERE id = 2")
+            .unwrap();
+        assert_eq!(result.result.records.len(), 1);
+        assert_eq!(result.result.records[0].get("payload"), Some(&payload));
     }
 
     #[test]
