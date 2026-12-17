@@ -5,6 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 cases=(
+  runtime::impl_replica_loop::tests::causal_replay_condvar_wakes_immediately_on_watermark_publish
   storage::manager::tests::a_delta_outwaits_a_scan_of_a_large_base_but_not_of_a_small_one
   storage::cache::sweeper::tests::concurrent_reads_never_block_during_sweep
   storage::unified::store::mvcc_reclaim::tests::maintenance_ticks_take_their_turn_on_a_busy_fence
