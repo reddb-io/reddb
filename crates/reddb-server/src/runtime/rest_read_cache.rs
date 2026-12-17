@@ -163,7 +163,7 @@ pub(super) fn authorized(
     }
     let name = table.table.clone();
     let result = execute(table)?;
-    if result.result.retained_memory_bytes() <= 64 * 1024
+    if result.result.retained_memory_bytes() <= super::result_cache_runtime::FIRST_READ_L2_BYTES_MAX
         && result.result.pre_serialized_json.is_none()
     {
         rt.put_result_cache_entry(
@@ -174,6 +174,7 @@ pub(super) fn authorized(
                 scopes: [name].into(),
                 range: None,
                 data_epoch: epoch,
+                l2_ready: std::sync::OnceLock::from(()),
             },
             Some(epoch),
             revision,

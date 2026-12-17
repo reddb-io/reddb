@@ -716,6 +716,13 @@ impl StatementExecutionFrame {
                 .iter()
                 .any(|scope| runtime.db().collection_has_timed_visibility(scope))
         {
+            let l2_ready = if result.result.retained_memory_bytes()
+                <= super::result_cache_runtime::FIRST_READ_L2_BYTES_MAX
+            {
+                std::sync::OnceLock::from(())
+            } else {
+                std::sync::OnceLock::new()
+            };
             runtime.put_result_cache_entry(
                 self.cache_key(),
                 RuntimeResultCacheEntry {
@@ -724,6 +731,7 @@ impl StatementExecutionFrame {
                     scopes,
                     range,
                     data_epoch: self.cache_data_epoch.unwrap_or(0),
+                    l2_ready,
                 },
                 self.cache_data_epoch,
                 self.cache_revision,
