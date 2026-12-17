@@ -1092,6 +1092,7 @@ pub struct LiveClusterCoordinator {
     tiering_policies: RwLock<BTreeMap<String, WireTieringPolicy>>,
     /// Serialize policy changes with first placement on the control leader.
     placement_proposal: tokio::sync::Mutex<()>,
+    rebalance_pass: tokio::sync::Mutex<()>,
     /// Monotonic sequence suffix for auto-sealed archive IDs.
     auto_seal_seq: AtomicU64,
     /// Total cold-tier erasure archives sealed automatically by policy.
@@ -1164,6 +1165,7 @@ impl LiveClusterCoordinator {
             range_archives: RwLock::new(BTreeMap::new()),
             tiering_policies: RwLock::new(BTreeMap::new()),
             placement_proposal: tokio::sync::Mutex::new(()),
+            rebalance_pass: tokio::sync::Mutex::new(()),
             auto_seal_seq: AtomicU64::new(0),
             auto_sealed_archives_total: AtomicU64::new(0),
             auto_splits_total: AtomicU64::new(0),
@@ -5552,6 +5554,9 @@ impl LiveClusterCoordinator {
         self: &Arc<Self>,
         filter_collection: Option<&str>,
     ) -> RedDBResult<Vec<WireRangeOwnership>> {
+        // HTTP joins acknowledge membership before copying data. Overlapping
+        // joins must plan against the final catalog of the preceding pass.
+        let _pass = self.rebalance_pass.lock().await;
         self.sync_from_supervisor_log();
         let data_peers: Vec<String> = self
             .peers
@@ -12244,6 +12249,25 @@ mod tests {
             assert_eq!(coord.join_member_for_http(worker, true).unwrap(), expected);
             assert!(coord.peer_info("b").is_some());
         }
+    }
+
+    #[tokio::test]
+    async fn overlapping_join_rebalances_wait_and_refresh_membership_before_planning() {
+        let (peer, _, _) = two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
+        let first = peer.rebalance_pass.lock().await;
+        let queued = peer.rebalance_cluster_online(None);
+        tokio::pin!(queued);
+        tokio::select! {
+            biased;
+            result = &mut queued => panic!("concurrent join planned a second copy: {result:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
+        // A stale snapshot would attempt to split two ranges over three
+        // members. When the second pass starts there is only one data peer.
+        peer.peers.write().retain(|id, _| id == "node-1");
+        drop(first);
+        assert!(queued.await.unwrap().is_empty());
+        assert_eq!(peer.catalog_snapshot().range_count(), 2);
     }
 
     #[tokio::test]

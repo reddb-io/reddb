@@ -252,6 +252,9 @@ impl LiveClusterCoordinator {
         if state.displaced.lock().is_empty() {
             return;
         }
+        let Ok(_pass) = self.rebalance_pass.try_lock() else {
+            return;
+        };
         if !self.supervisor.has_valid_cluster_lease() || self.supervisor.is_stopped() {
             state.reset_stability();
             return;
