@@ -920,6 +920,75 @@ fn forced_recovery_fences_the_old_owner_and_emits_audit_evidence() {
 // --- criterion 6: drain + rebalance preserve write authority ------------------
 
 #[test]
+fn chaos_live_set_join_and_drain_follow_writes_during_handoff() {
+    use reddb_server::cluster::drain::{commit_drain_removal, RemovalRejection};
+
+    const NODE_D: &str = "CN=data-d,O=reddb";
+    let (mut catalog, orders) = ownership_two_ranges();
+    let (a, d) = (ident(NODE_A), ident(NODE_D));
+    let id = RangeId::new(1);
+    let epoch = OwnershipEpoch::initial();
+    let mut signals = DrillSignals::new();
+    // Model a commit only after the actual range write gate accepts the request.
+    let write = |catalog: &ShardOwnershipCatalog, signals: &mut DrillSignals, owner, epoch| {
+        let range = catalog
+            .admit_public_write(owner, &orders, &KEY_LOW, epoch)
+            .unwrap();
+        assert_eq!(range.range_id(), id);
+        let lsn = signals.commit_watermark(&orders, id).lsn + 1;
+        signals.set_watermark(&orders, id, CommitWatermark::new(1, lsn));
+        lsn
+    };
+    let mut seed = SeedAuthority::new(join_three_member_cluster(), [(d.clone(), MemberKind::Data)]);
+    let at_join = write(&catalog, &mut signals, &a, epoch);
+    let request = JoinRequest::authenticated(cluster_id(), d.clone(), MemberKind::Data);
+    assert_eq!(seed.evaluate_join(request).unwrap().outcome, AdmissionOutcome::Admitted);
+    let mut members = seed.catalog().clone();
+    assert_eq!(members.data_member_count(), 4);
+
+    // Stage a fourth copy so the range keeps RF3 when its owner leaves.
+    let staged = catalog.range(&orders, id).unwrap().update_replicas([
+        ident(NODE_B),
+        ident(NODE_C),
+        d.clone(),
+    ]);
+    catalog.apply_update(staged).unwrap();
+    signals.set_catch_up(&orders, id, NODE_D, 1, at_join);
+    assert_eq!(members.begin_drain(&a), Some(true));
+    assert!(plan_drain(&a, &members, &catalog, &signals).is_complete());
+
+    // One more acknowledged write makes the previously eligible handoff unsafe.
+    write(&catalog, &mut signals, &a, epoch);
+    let blocked = run_drain(&a, &members, &mut catalog, &signals);
+    assert!(!blocked.is_drained());
+    assert!(blocked.handoffs.is_empty());
+    assert!(matches!(
+        commit_drain_removal(&a, &mut members, &catalog),
+        Err(RemovalRejection::StillOwnsRanges { .. })
+    ));
+    assert!(catalog.admit_public_write(&d, &orders, &KEY_LOW, epoch).is_err());
+    let latest = write(&catalog, &mut signals, &a, epoch);
+    signals.set_catch_up(&orders, id, NODE_D, 1, latest);
+    assert!(run_drain(&a, &members, &mut catalog, &signals).is_drained());
+    commit_drain_removal(&a, &mut members, &catalog).unwrap();
+
+    assert_eq!(members.data_member_count(), 3);
+    assert!(!members.is_authorized(&a));
+    for range in catalog.entries() {
+        assert_eq!(range.role_of(&a), RangeRole::NoCopy);
+        assert_eq!(range.hot_mirror_replicas().len(), 2);
+    }
+    let promoted = catalog.range(&orders, id).unwrap();
+    assert_eq!(promoted.owner(), &d);
+    assert!(promoted.epoch().value() > epoch.value());
+    assert!(catalog.admit_public_write(&a, &orders, &KEY_LOW, epoch).is_err());
+    assert_eq!(write(&catalog, &mut signals, &d, promoted.epoch()), latest + 1);
+    catalog
+        .admit_public_write(&ident(NODE_B), &orders, &KEY_HIGH, epoch)
+        .expect("evacuating a replica must preserve the other owner's epoch");
+}
+
+#[test]
 fn drain_and_rebalance_move_ownership_without_breaking_write_authority() {
     // Drain node-b: its owned range must hand off to a safe replica, and the
     // resulting catalog must still have exactly one owner per range. Range 1 is

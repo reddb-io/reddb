@@ -12,6 +12,23 @@ use super::{
 const TARGET_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RECORDS: usize = 512;
 
+// A new capture stamps every envelope with the current time. Only this
+// transport timestamp may differ on replay. Include the full entity (with
+// its own timestamps), metadata, position and authority in every receipt.
+pub(super) fn receipt(records: &mut [ChangeRecord]) -> blake3::Hash {
+    let mut hash = blake3::Hasher::new();
+    let mut bytes = Vec::new();
+    for record in records {
+        bytes.clear();
+        let timestamp = std::mem::take(&mut record.timestamp);
+        record.encode_binary_into(&mut bytes);
+        record.timestamp = timestamp;
+        hash.update(&(bytes.len() as u64).to_le_bytes());
+        hash.update(&bytes);
+    }
+    hash.finalize()
+}
+
 pub(super) fn prepare(
     records: Vec<ChangeRecord>,
     mut header: ClusterRangeBatchRequest,

@@ -62,8 +62,7 @@ impl RedDbSupervisor for GrpcSupervisorService {
             return Err(Status::permission_denied(err));
         }
         let node = Arc::clone(&self.node);
-        let req = request.into_inner();
-        let reply = tokio::task::spawn_blocking(move || node.handle_request_vote(req))
+        let reply = tokio::task::spawn_blocking(move || node.handle_vote_rpc(request))
             .await
             .map_err(|err| Status::internal(format!("request_vote task failed: {err}")))?;
         Ok(Response::new(reply))

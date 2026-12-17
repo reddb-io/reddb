@@ -9,6 +9,7 @@ use reddb_types::Value;
 // room for a large statement and writes between maintenance ticks.
 pub(super) const CLUSTER_DELTA_ROWS: usize =
     crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX / 4;
+const CLUSTER_DELTA_WAL_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Owned by the maintenance thread. Sampling the WAL also sees overwrites
 /// that do not advance the count of distinct rows. No clock on the write path.
@@ -47,7 +48,7 @@ impl ClusterCheckpointWindow {
         // Let a burst finish before admitting catalog I/O. Continuous traffic
         // may spend at most another eighth of the journal. Preserve the
         // stagger between replicas and bound the wait under repeated updates.
-        wal >= 256 * 1024 * 1024
+        wal >= CLUSTER_DELTA_WAL_BYTES
             || rows >= threshold.saturating_add(CLUSTER_DELTA_ROWS / 2)
             || quiet.is_some_and(|period| now.duration_since(window.changed) >= period)
             || age >= Duration::from_secs(if window.repair_deferred { 60 } else { 30 })
@@ -484,12 +485,24 @@ impl crate::RedDBRuntime {
     /// checkpoint admission, with no statement, range or publication lock held.
     pub(super) fn checkpoint_pending_delta(&self, threshold: usize) -> RedDBResult<bool> {
         // Allocator pressure must not wait for cluster quiescence or a repair.
-        self.checkpoint_cluster_delta(threshold, &mut None, || Some(std::time::Duration::ZERO))
+        self.checkpoint_delta_if_due(threshold, None, &mut None, || {
+            Some(std::time::Duration::ZERO)
+        })
     }
 
     pub(super) fn checkpoint_cluster_delta(
         &self,
         threshold: usize,
+        pending: &mut Option<ClusterCheckpointWindow>,
+        quiet: impl FnOnce() -> Option<std::time::Duration>,
+    ) -> RedDBResult<bool> {
+        self.checkpoint_delta_if_due(threshold, Some(CLUSTER_DELTA_WAL_BYTES), pending, quiet)
+    }
+
+    fn checkpoint_delta_if_due(
+        &self,
+        threshold: usize,
+        wal_limit: Option<u64>,
         pending: &mut Option<ClusterCheckpointWindow>,
         quiet: impl FnOnce() -> Option<std::time::Duration>,
     ) -> RedDBResult<bool> {
@@ -501,7 +514,7 @@ impl crate::RedDBRuntime {
         {
             return Ok(false);
         }
-        let Some((rows, wal)) = db.store().checkpoint_delta_progress(threshold) else {
+        let Some((rows, wal)) = db.store().checkpoint_delta_progress(threshold, wal_limit) else {
             *pending = None;
             return Ok(false);
         };
@@ -812,6 +825,48 @@ mod tests {
         assert!(!ready(30180, true)); // First transfer.
         assert!(!ready(32429, false));
         assert!(ready(32430, false));
+    }
+
+    #[test]
+    fn cluster_wal_limit_triggers_below_the_distinct_row_threshold() {
+        use crate::api::DurabilityMode;
+        use std::time::Instant;
+
+        let dir = tempfile::tempdir().unwrap();
+        let options = RedDBOptions::persistent(dir.path().join("small-range.rdb"))
+            .with_storage_profile(crate::StorageDeployPreset::Cluster.selection())
+            .unwrap()
+            .with_durability_mode(DurabilityMode::WalDurableGrouped);
+        let rt = RedDBRuntime::with_options(options).unwrap();
+        rt.execute_query("CREATE TABLE attachments (id INTEGER PRIMARY KEY, payload TEXT)")
+            .unwrap();
+        rt.execute_query("INSERT INTO attachments (id, payload) VALUES (1, 'initial')")
+            .unwrap();
+        rt.checkpoint().unwrap();
+        for n in 1..=4 {
+            rt.execute_query(&format!(
+                "UPDATE attachments SET payload = 'v{n}' WHERE id = 1"
+            ))
+            .unwrap();
+        }
+
+        // Use the current WAL size as a small, exact limit for the storage check.
+        let store = rt.db().store();
+        let (rows, wal) = store.checkpoint_delta_progress(0, None).unwrap();
+        assert!(rows < CLUSTER_DELTA_ROWS && wal > 0);
+        let progress = |limit| store.checkpoint_delta_progress(CLUSTER_DELTA_ROWS, limit);
+        assert_eq!(progress(None), None);
+        assert_eq!(progress(Some(wal + 1)), None);
+        assert_eq!(progress(Some(wal)), Some((rows, wal)));
+        assert!(ClusterCheckpointWindow::ready(
+            &mut None,
+            Instant::now(),
+            CLUSTER_DELTA_ROWS,
+            rows,
+            CLUSTER_DELTA_WAL_BYTES,
+            None,
+            true,
+        ));
     }
 
     #[test]
