@@ -785,6 +785,7 @@ impl RedDB {
             self.persist_physical_metadata_record(&metadata)?;
             self.persist_native_physical_header(&metadata)?;
             self.invalidate_collection_contract_cache();
+            self.remove_table_projection(collection);
             return Ok(removed);
         }
 

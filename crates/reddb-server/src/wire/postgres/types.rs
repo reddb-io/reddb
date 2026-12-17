@@ -168,7 +168,7 @@ fn pg_text_param_to_value(oid: PgOid, bytes: &[u8]) -> Result<ParamValue, String
             .map(ParamValue::Float64)
             .map_err(|e| format!("invalid float parameter {text:?}: {e}")),
         PgOid::Bytea => parse_bytea_text(text).map(ParamValue::Bytes),
-        PgOid::Json | PgOid::Jsonb => Ok(ParamValue::Json(bytes.to_vec())),
+        PgOid::Json | PgOid::Jsonb => ParamValue::from_json_bytes(bytes),
         PgOid::Timestamp | PgOid::TimestampTz => {
             if let Ok(seconds) = text.parse::<i64>() {
                 return Ok(ParamValue::Timestamp(seconds));
@@ -246,10 +246,10 @@ fn pg_binary_param_to_value(oid: PgOid, bytes: &[u8]) -> Result<ParamValue, Stri
             .map(|text| ParamValue::Text(text.to_owned()))
             .map_err(|_| "invalid UTF-8 binary text parameter".to_string()),
         PgOid::Bytea => Ok(ParamValue::Bytes(bytes.to_vec())),
-        PgOid::Json => Ok(ParamValue::Json(bytes.to_vec())),
+        PgOid::Json => ParamValue::from_json_bytes(bytes),
         PgOid::Jsonb => match bytes.split_first() {
             // PostgreSQL binary JSONB wire format prefixes a 0x01 version byte.
-            Some((&1, payload)) => Ok(ParamValue::Json(payload.to_vec())),
+            Some((&1, payload)) => ParamValue::from_json_bytes(payload),
             Some((version, _)) => Err(format!("unsupported binary jsonb version {version}")),
             None => Err("empty binary jsonb parameter".to_string()),
         },

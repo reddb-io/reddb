@@ -1416,7 +1416,27 @@ impl<'a> Parser<'a> {
                 explicit_null = true;
             } else if self.consume(&Token::Default)? {
                 self.consume(&Token::Eq)?;
-                let (default, default_current_timestamp) = self.parse_column_default_value()?;
+                // BYTEA literal defaults are stored as UTF-8 by the catalog.
+                // Only fold constant convert_to calls with that exact encoding.
+                let (default, default_current_timestamp) =
+                    if def.data_type.eq_ignore_ascii_case("BYTEA")
+                        && self.consume_ident_ci("CONVERT_TO")?
+                    {
+                        self.expect(Token::LParen)?;
+                        let value = self.parse_string()?;
+                        self.expect(Token::Comma)?;
+                        let encoding = self.parse_string()?;
+                        if !encoding.eq_ignore_ascii_case("UTF8") {
+                            return Err(ParseError::new(
+                                "expected UTF8 encoding for BYTEA default",
+                                self.position(),
+                            ));
+                        }
+                        self.expect(Token::RParen)?;
+                        (value, false)
+                    } else {
+                        self.parse_column_default_value()?
+                    };
                 def.default_current_timestamp = default_current_timestamp;
                 def.default = Some(default);
             } else if self.consume(&Token::Compress)? {

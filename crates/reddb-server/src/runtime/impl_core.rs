@@ -403,6 +403,30 @@ impl RedDBRuntime {
         query: &str,
         params: &[Value],
     ) -> RedDBResult<RuntimeQueryResult> {
+        // Direct Rust callers (including the embedded client) bypass the wire
+        // decoders. Keep the common non-JSON path allocation-free.
+        if !params.iter().any(|v| matches!(v, Value::Json(_))) {
+            return self.execute_bound_params(query, params);
+        }
+        let bound = params
+            .iter()
+            .map(|value| match value {
+                Value::Json(bytes) => crate::json::canonicalize_v1(bytes)
+                    .map(Value::Json)
+                    .map_err(RedDBError::Query),
+                other => Ok(other.clone()),
+            })
+            .collect::<RedDBResult<Vec<_>>>()?;
+        self.execute_bound_params(query, &bound)
+    }
+
+    // Transport decoders have already normalized JSON before binding, including
+    // prepared statements. Avoid parsing those values a second time.
+    pub(super) fn execute_bound_params(
+        &self,
+        query: &str,
+        params: &[Value],
+    ) -> RedDBResult<RuntimeQueryResult> {
         if params.is_empty() {
             return self.execute_query(query);
         }
@@ -4168,9 +4192,9 @@ impl RedDBRuntime {
         raw_query: &str,
         table: reddb_rql::ast::TableQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        if !super::query_exec::is_scalar_count_query(&table) {
+        if !super::query_exec::table_scan::explainable(&table) {
             return Err(RedDBError::Query(
-                "EXPLAIN ANALYZE SELECT currently supports scalar COUNT(*)".into(),
+                "EXPLAIN ANALYZE SELECT currently supports scalar COUNT and SUM".into(),
             ));
         }
         let source = table.table.clone();
@@ -4179,8 +4203,10 @@ impl RedDBRuntime {
             && !self.is_rls_enabled(&source)
             && current_auth_identity().is_none_or(|(_, role)| role == crate::auth::Role::Admin);
         let started = std::time::Instant::now();
-        let (execution, metrics) = reddb_engine::storage::scan_metrics::capture(|| {
-            self.execute_query_expr(QueryExpr::Table(table))
+        let ((execution, metrics), projection) = super::query_exec::table_scan::observe(|| {
+            reddb_engine::storage::scan_metrics::capture(|| {
+                self.execute_query_expr(QueryExpr::Table(table))
+            })
         });
         let mut execution = execution?;
         let rows = execution.result.records.len() as u64;
@@ -4195,6 +4221,36 @@ impl RedDBRuntime {
         let fields = [
             ("source", Value::text(source)),
             ("metrics_scope", Value::text("statement_thread")),
+            (
+                "table_scan",
+                if show_storage {
+                    Value::text(projection.plan)
+                } else {
+                    Value::Null
+                },
+            ),
+            (
+                "fallback_reason",
+                if show_storage {
+                    Value::text(projection.reason)
+                } else {
+                    Value::Null
+                },
+            ),
+            (
+                "column_pages_bytes",
+                if show_storage {
+                    Value::text(::serde_json::to_string(&projection.columns).unwrap_or_default())
+                } else {
+                    Value::Null
+                },
+            ),
+            ("columnar_rows", page_count(projection.rows as u64)),
+            ("columnar_batches", page_count(projection.batches as u64)),
+            (
+                "columnar_groups_skipped",
+                page_count(projection.skipped as u64),
+            ),
             (
                 "page_size_bytes",
                 if self.db().is_paged() {

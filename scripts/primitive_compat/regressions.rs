@@ -29,6 +29,7 @@ fn hex_length_errors_precede_invalid_digits_and_leave_output_intact() {
     decode_to_slice("aB00", &mut out).unwrap();
     assert_eq!(out, [0xab, 0]);
     assert_eq!(decode("aB00").unwrap(), out);
+    assert_eq!(decode("A0AF").unwrap(), [0xa0, 0xaf]);
     let err = DecodeError::InvalidDigit {
         byte: b'!',
         index: 2,
@@ -115,6 +116,7 @@ fn float_accessors_do_not_manufacture_signed_or_unsigned_limits() {
 
 #[test]
 fn each_string_escape_survives_keys_pretty_printing_and_every_output_limit() {
+    assert_eq!(json::to_string(&"\x1f ").unwrap(), r#""\u001f ""#);
     let key = "a\"\\\n\r\t\x08\x0c\x01中";
     let mut doc = Value::Null;
     doc[key] = json::json!([key, true, false, -7i32, 1.25f32, u64::MAX, Value::Null]);
@@ -224,6 +226,9 @@ fn legacy_objects_can_be_mutated_without_changing_adjacent_fields() {
     assert!(obj.get("missing").is_none());
     assert!(obj.get_mut("missing").is_none());
     let encoded = obj.to_string();
+    // Rendering sorts the output without reordering the caller's vector.
+    assert_eq!(obj.as_object().unwrap()[0].0, "key");
+    obj.as_object_mut().unwrap().sort_by(|a, b| a.0.cmp(&b.0));
     assert_eq!(parse_json(&encoded).unwrap(), obj);
     let mut v = JsonValue::Null;
     assert!(v.as_bool().is_none());
@@ -472,4 +477,137 @@ fn only_rql_literals_allow_unescaped_line_breaks() {
     assert!(parse_json(raw).is_err());
     assert!(json::from_timeseries_tags_slice(raw.as_bytes()).is_err());
     assert!(parse_rql_literal("{\"k\":\"\0\"}").is_err());
+}
+
+#[test]
+fn canonical_keys_and_escapes_are_independent_of_input_order() {
+    let input =
+        r#"{"😀":-0,"Ａ":"\u0008\u000C\u007F","中":[{"z":2,"a":1},3,2],"\u0061":":base64:Zm9v"}"#;
+    let expected =
+        "{\"a\":\":base64:Zm9v\",\"中\":[{\"a\":1,\"z\":2},3,2],\"Ａ\":\"\\b\\f\u{7f}\",\"😀\":0}";
+    assert_eq!(
+        json::from_str::<Value>(input).unwrap().to_string(),
+        expected
+    );
+    assert_eq!(parse_json(input).unwrap().to_string(), expected);
+}
+
+#[test]
+fn json_v1_is_idempotent_for_every_key_permutation() {
+    // Seven keys, each used exactly once. Independently pin the bytes, including
+    // the lexical order of numeric keys, UTF-8 vs UTF-16 and decomposed accents.
+    let mut fields = [
+        r#""10":-0.0"#,
+        r#""2":1e20"#,
+        r#""e\u0301":18446744073709551615"#,
+        r#""é":9007199254740993"#,
+        r#""中":"\ud842\udfb7""#,
+        r#""Ａ":1.0000000000000000"#,
+        r#""\ud83d\ude00":[{"z":0,"a":1},2,1]"#,
+    ];
+    let expected = r#"{"10":0,"2":100000000000000000000,"é":18446744073709551615,"é":9007199254740993,"中":"𠮷","Ａ":1.0000000000000000,"😀":[{"a":1,"z":0},2,1]}"#;
+    assert_eq!(
+        json::canonicalize_v1(expected.as_bytes()).unwrap(),
+        expected.as_bytes()
+    );
+    fn visit(fields: &mut [&str], start: usize, expected: &str) -> usize {
+        if start == fields.len() {
+            let raw = format!(" {{ {} }} ", fields.join(" , "));
+            let bytes = json::canonicalize_v1(raw.as_bytes()).unwrap();
+            assert_eq!(
+                json::canonicalize_v1_owned(raw.as_bytes().to_vec()).unwrap(),
+                bytes
+            );
+            assert_eq!(bytes, expected.as_bytes(), "{raw}");
+            assert_eq!(parse_json(&raw).unwrap().to_string(), expected, "{raw}");
+            return 1;
+        }
+        let mut count = 0;
+        for i in start..fields.len() {
+            fields.swap(i, start);
+            count += visit(fields, start + 1, expected);
+            fields.swap(i, start);
+        }
+        count
+    }
+    assert_eq!(visit(&mut fields, 0, expected), 5040);
+}
+
+#[test]
+fn json_v1_is_strict_even_for_nested_inputs() {
+    for input in [
+        b"\xff".as_slice(),
+        br#"{"a":[{"a":1,"\u0061":2}]}"#,
+        br#""\ud800""#,
+        b"\"a\nb\"",
+        b"true false",
+        b"NaN",
+        b"01",
+        b"1e+",
+    ] {
+        assert!(json::canonicalize_v1(input).is_err(), "{input:?}");
+        assert!(
+            json::canonicalize_v1_owned(input.to_vec()).is_err(),
+            "{input:?}"
+        );
+    }
+    for input in [
+        "1e-400",
+        "5e-324",
+        "1e400",
+        "1.0000000000000000",
+        "9007199254740993",
+        r#"{"$bytes":"Zm9v"}"#,
+        r#""\u0000""#,
+        "[2,1]",
+        "[1,2]",
+    ] {
+        assert_eq!(
+            json::canonicalize_v1(input.as_bytes()).unwrap(),
+            input.as_bytes()
+        );
+    }
+}
+
+#[test]
+fn primitive_boundaries_keep_their_exact_units() {
+    use primitive_compat::{b64::Base64, numeric};
+    let mut buf = [0; 20];
+    for n in [
+        i64::MIN,
+        -100_000_000,
+        -10,
+        -1,
+        0,
+        10,
+        100,
+        1000,
+        10_000,
+        i64::MAX,
+    ] {
+        assert_eq!(numeric::format_i64(&mut buf, n), n.to_string().as_bytes());
+    }
+    for n in [0, 9, 10, 9999, 10_000, 100_000_000, u64::MAX] {
+        assert_eq!(numeric::format_u64(&mut buf, n), n.to_string().as_bytes());
+    }
+    for (codec, encoded, tail) in [
+        (Base64::Standard, "+//vAQIDBAU=", "/w=="),
+        (Base64::UrlSafeNoPad, "-__vAQIDBAU", "_w"),
+    ] {
+        let bytes = [251, 255, 239, 1, 2, 3, 4, 5];
+        assert_eq!(codec.encode(bytes), encoded);
+        assert_eq!(codec.decode(encoded).unwrap(), bytes);
+        assert_eq!(codec.encode([255]), tail);
+        assert_eq!(codec.decode(tail).unwrap(), [255]);
+    }
+    for bad in ["AB==", "AAB=", "AAAA!", "AA", "!AAA", "AA-_"] {
+        assert_eq!(Base64::Standard.decode(bad), None, "{bad}");
+    }
+    assert_eq!(
+        primitive_compat::hexadecimal::encode([0, 171, 255]),
+        "00abff"
+    );
+    assert_eq!(levenshtein("库𠀀", ""), 2);
+    assert_eq!(levenshtein("é", "e\u{301}"), 2);
+    assert_eq!(levenshtein("𠀀x", "𠀁x"), 1);
 }

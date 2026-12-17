@@ -8103,3 +8103,95 @@ fn queue_ack_batch_is_bounded_and_keeps_single_ack_syntax() {
         QueryExpr::QueueCommand(QueueCommand::Ack { .. })
     ));
 }
+
+#[test]
+fn hash_is_a_column_in_dex_migrations_and_queries() {
+    let QueryExpr::CreateTable(table) = parse(
+        "CREATE TABLE password (email TEXT NOT NULL PRIMARY KEY, \
+         hash BYTEA NOT NULL, username TEXT NOT NULL, user_id TEXT NOT NULL)",
+    )
+    .unwrap() else {
+        panic!("expected password table");
+    };
+    assert_eq!(table.columns[1].name, "hash");
+    assert!(table.columns[1].not_null);
+
+    let QueryExpr::Insert(row) =
+        parse("INSERT INTO password (email, hash) VALUES ('a', 'b')").unwrap()
+    else {
+        panic!("expected insert");
+    };
+    assert_eq!(row.columns, ["email", "hash"]);
+
+    let QueryExpr::Table(query) =
+        parse("SELECT hash FROM password WHERE hash IS NOT NULL").unwrap()
+    else {
+        panic!("expected select");
+    };
+    assert!(
+        matches!(
+            &query.columns[0],
+            Projection::Field(FieldRef::TableColumn { table, column }, _)
+                if table.is_empty() && column == "hash"
+        ),
+        "{:?}",
+        query.columns
+    );
+
+    for sql in [
+        "UPDATE password SET hash = 'v' WHERE email = 'a'",
+        "SELECT p.hash FROM password AS p",
+        "CREATE INDEX by_digest ON password (hash) USING HASH",
+        "CREATE TABLE digests (hash INT) PARTITION BY HASH (hash)",
+    ] {
+        parse(sql).unwrap_or_else(|err| panic!("{sql}: {err}"));
+    }
+}
+
+#[test]
+fn dex_migration_insert_defers_now_to_transaction_time() {
+    let QueryExpr::Insert(query) =
+        parse("INSERT INTO migrations (num, at) VALUES ($1, now())").unwrap()
+    else {
+        panic!("expected migration insert");
+    };
+    assert_eq!(query.values, [vec![Value::Null, Value::Null]]);
+    let clock = &query.value_exprs[0][1];
+    assert!(crate::sql_lowering::is_insert_current_timestamp(clock));
+    assert!(crate::sql_lowering::fold_expr_to_value(clock.clone()).is_err());
+    assert!(parse("INSERT INTO migrations (num, at) VALUES (1, now(1))").is_err());
+}
+
+#[test]
+fn dex_refresh_column_and_statement_do_not_conflict() {
+    parse("CREATE TABLE offline_session (refresh BYTEA NOT NULL)").unwrap();
+    parse("SELECT refresh FROM offline_session").unwrap();
+    parse("UPDATE offline_session SET refresh = $1").unwrap();
+    assert!(matches!(
+        parse("REFRESH MATERIALIZED VIEW sessions").unwrap(),
+        QueryExpr::RefreshMaterializedView(_)
+    ));
+}
+
+#[test]
+fn dex_utf8_bytea_default_is_a_literal() {
+    let converted = parse(
+        "ALTER TABLE password ADD COLUMN groups BYTEA NOT NULL DEFAULT convert_to('[]','UTF8')",
+    )
+    .unwrap();
+    let QueryExpr::AlterTable(alter) = converted else {
+        panic!("expected alter")
+    };
+    let [crate::ast::AlterOperation::AddColumn(column)] = alter.operations.as_slice() else {
+        panic!("expected column")
+    };
+    assert_eq!(column.default.as_deref(), Some("[]"));
+    assert!(!column.default_current_timestamp);
+    for sql in [
+        "CREATE TABLE t (col BYTEA DEFAULT convert_to('[]','LATIN1'))",
+        "CREATE TABLE t (col BYTEA DEFAULT convert_to(data,'UTF8'))",
+        "CREATE TABLE t (col INT DEFAULT convert_to('1','UTF8'))",
+    ] {
+        assert!(parse(sql).is_err(), "{sql}");
+    }
+}

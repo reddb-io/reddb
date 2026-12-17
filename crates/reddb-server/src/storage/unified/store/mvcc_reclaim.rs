@@ -594,23 +594,57 @@ mod tests {
             .execute_query("INSERT INTO reclaim_rows (id, n) VALUES (1, 0), (2, 0), (3, 0)")
             .expect("seed rows");
         let store = runtime.db().store();
+        let cursor = || {
+            store
+                .mvcc_reclaim_cursor("reclaim_rows".to_string())
+                .expect("open cursor")
+        };
+        if std::env::var_os("REDDB_TEST_WALL_BUDGETS").is_none() {
+            // A stalled foreground thread may legitimately outlive the fence
+            // budget. Force that outcome, then resume from the same cursor.
+            let first = store.retention_scan_tick(&mut cursor(), 8).unwrap();
+            assert!(first.1 > 0);
+            for _ in 0..20 {
+                let mut scan = cursor();
+                let fence = store.vault_publication_lock.lock();
+                // The fence is reentrant, so the contender must be another thread.
+                let deferred = std::thread::scope(|scope| {
+                    scope
+                        .spawn(|| store.retention_scan_tick(&mut scan, 8))
+                        .join()
+                        .unwrap()
+                        .unwrap()
+                });
+                drop(fence);
+                assert_eq!(deferred, (Vec::new(), 0));
+                assert!(!scan.finished());
+                assert_eq!(store.retention_scan_tick(&mut scan, 8).unwrap(), first);
+            }
+            return;
+        }
+
+        // The controlled performance lane requires all 20 ticks to make
+        // progress while another thread repeatedly reacquires the fence.
+        let started = std::sync::Barrier::new(2);
         let stop = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|scope| {
             // Foreground statements: the fence is free only between them.
             scope.spawn(|| {
+                {
+                    let _fence = store.vault_publication_lock.lock();
+                    started.wait();
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
                 while !stop.load(Ordering::Acquire) {
                     let _fence = store.vault_publication_lock.lock();
                     std::thread::sleep(std::time::Duration::from_millis(2));
                 }
             });
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            started.wait();
             let mut worked = 0;
             for _ in 0..20 {
-                let mut cursor = store
-                    .mvcc_reclaim_cursor("reclaim_rows".to_string())
-                    .expect("open cursor");
                 let (_, scanned) = store
-                    .retention_scan_tick(&mut cursor, 8)
+                    .retention_scan_tick(&mut cursor(), 8)
                     .expect("retention tick");
                 worked += usize::from(scanned > 0);
             }

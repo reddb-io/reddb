@@ -87,7 +87,11 @@ impl RedDBRuntime {
     }
 
     pub fn checkpoint(&self) -> RedDBResult<()> {
-        self.checkpoint_and_publish(None)
+        self.checkpoint_and_publish(None)?;
+        // A pressure flush may run synchronously inside INSERT. Never
+        // rescan the growing table on every such flush.
+        self.project_sql_tables();
+        Ok(())
     }
 
     /// Rewrite a paged append-only SQL collection as native compressed blocks.

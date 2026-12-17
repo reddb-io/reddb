@@ -2068,6 +2068,7 @@ impl UnifiedStore {
                     indices.get(name).filter(|tree| tree.has_page_proofs()),
                 ) {
                     let mut current = CheckpointVersion {
+                        primary_changes: None,
                         manager: Arc::downgrade(manager),
                         segments: manager.checkpoint_revisions(),
                         visibility_revision: 0,
@@ -2162,6 +2163,7 @@ impl UnifiedStore {
                 versions.insert(
                     name.clone(),
                     CheckpointVersion {
+                        primary_changes: None,
                         manager: Arc::downgrade(manager),
                         segments: manager.checkpoint_revisions(),
                         visibility_revision: 0,
@@ -2826,6 +2828,7 @@ impl UnifiedStore {
                                 self.checkpoint_versions.write().insert(
                                     name,
                                     CheckpointVersion {
+                                        primary_changes: None,
                                         manager: Arc::downgrade(manager),
                                         segments: manager.checkpoint_revisions(),
                                         visibility_revision: 0,
@@ -3561,6 +3564,7 @@ impl UnifiedStore {
                 }
             };
             let mut version = CheckpointVersion {
+                primary_changes: None,
                 manager: Arc::downgrade(manager),
                 segments: manager.checkpoint_revisions(),
                 visibility_revision,
@@ -3598,6 +3602,7 @@ impl UnifiedStore {
                     && !previous.has_unprojected_rows
                     && checkpoint_visibility_matches(previous, &version)
                 {
+                    version.primary_changes = previous.primary_changes.clone();
                     version.deferred_rows = previous.deferred_rows.clone();
                     if version.segments.is_empty() {
                         if let Some(cut) = manager.clean_backing_cut() {
@@ -4018,6 +4023,20 @@ impl UnifiedStore {
 
         // Only the now-durable catalog may replace the live tree handles. The
         // previous generation is retained in the manifest retirement ledger.
+        for (name, version) in &mut checkpoint_versions {
+            if let Some(changes) = version
+                .primary_changes
+                .as_mut()
+                .filter(|d| d.after.is_none())
+            {
+                changes.after = rebuilt_indices
+                    .get(name)
+                    .and_then(|tree| tree.sealed_primary_image());
+                if changes.after.is_none() {
+                    version.primary_changes = None;
+                }
+            }
+        }
         *btree_indices = rebuilt_indices;
         *self.key_indices.write() = rebuilt_keys;
         drop(previous_versions);

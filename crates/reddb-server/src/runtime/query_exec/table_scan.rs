@@ -1,0 +1,285 @@
+//! Scalar aggregate pushdown for a complete, clean SQL table image.
+use super::*;
+use crate::runtime::table_projection::{eligible, Column, Manifest};
+use crate::storage::query::batch::BATCH_SIZE;
+use crate::storage::unified::SegmentManager;
+use reddb_rql::ast::CompareOp;
+use std::collections::BTreeMap;
+
+#[derive(Default)]
+pub(crate) struct Stats {
+    pub plan: &'static str,
+    pub reason: &'static str,
+    pub columns: BTreeMap<String, (usize, usize)>,
+    pub rows: usize,
+    pub batches: usize,
+    pub skipped: usize,
+}
+
+thread_local! {
+    static TRACE:std::cell::RefCell<Option<Stats>>=const {std::cell::RefCell::new(None)};
+}
+
+pub(crate) fn observe<T>(run: impl FnOnce() -> T) -> (T, Stats) {
+    struct Restore(Option<Stats>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TRACE.with(|t| t.replace(self.0.take()));
+        }
+    }
+    let _guard = Restore(TRACE.with(|t| {
+        t.replace(Some(Stats {
+            plan: "rows",
+            reason: "ineligible query or index",
+            ..Default::default()
+        }))
+    }));
+    let result = run();
+    (result, TRACE.with(|t| t.take().unwrap_or_default()))
+}
+
+pub(crate) fn explainable(query: &TableQuery) -> bool {
+    let projections = effective_table_projections(query);
+    effective_table_group_by_exprs(query).is_empty() && !projections.is_empty()
+        && projections.iter().all(|p|matches!(p,Projection::Function(name,_) if matches!(base_function_name(name),"SUM"|"COUNT")))
+}
+
+fn integer(v: &Value) -> Option<i64> {
+    match v {
+        Value::Integer(n) | Value::BigInt(n) if n.unsigned_abs() < (1 << 53) => Some(*n),
+        _ => None,
+    }
+}
+
+fn bounds(f: &Filter) -> Option<(&FieldRef, i64, i64)> {
+    match f {
+        Filter::Between { field, low, high } => Some((field, integer(low)?, integer(high)?)),
+        Filter::Compare { field, op, value } => {
+            let n = integer(value)?;
+            let (lo, hi) = match op {
+                CompareOp::Eq => (n, n),
+                CompareOp::Ge => (n, i64::MAX),
+                CompareOp::Gt => (n + 1, i64::MAX),
+                CompareOp::Le => (i64::MIN, n),
+                CompareOp::Lt => (i64::MIN, n - 1),
+                CompareOp::Ne => return None,
+            };
+            Some((field, lo, hi))
+        }
+        _ => None,
+    }
+}
+
+struct Input<'a> {
+    column: &'a Column,
+    sum: Option<usize>,
+    count: Option<usize>,
+    range: Option<(i64, i64)>,
+}
+
+fn inputs<'a>(
+    manifest: &'a Manifest,
+    query: &TableQuery,
+    filter: Option<&Filter>,
+    projections: &[Projection],
+    plan: &CompiledAggPlan,
+) -> Option<Vec<Input<'a>>> {
+    let alias = query.alias.as_deref().unwrap_or(&query.table);
+    let resolve = |field: &FieldRef| {
+        let FieldRef::TableColumn { table, column } = field else {
+            return None;
+        };
+        if !table.is_empty() && table != alias {
+            return None;
+        }
+        if !matches!(classify_field(field,&query.table,alias),crate::runtime::query_exec::filter_compiled::EntityFieldKind::RowField(ref n) if n==column)
+        {
+            return None;
+        }
+        manifest.columns.iter().find(|c| c.name == *column)
+    };
+    let mut inputs = Vec::new();
+    if let Some(f) = filter {
+        let (field, lo, hi) = bounds(f)?;
+        inputs.push(Input {
+            column: resolve(field)?,
+            sum: None,
+            count: None,
+            range: Some((lo, hi)),
+        });
+    }
+    if projections.len() != plan.proj_slots.len() {
+        return None;
+    }
+    for (projection, slot) in projections.iter().zip(&plan.proj_slots) {
+        let Projection::Function(name, args) = projection else {
+            return None;
+        };
+        let name = base_function_name(name);
+        if name == "COUNT" && projection_is_count_star(args) && matches!(slot, ProjSlot::CountStar)
+        {
+            continue;
+        }
+        let (field, _) = projection_simple_field_arg(args)?;
+        let column = resolve(&field)?;
+        let idx = inputs
+            .iter()
+            .position(|p| p.column.name == column.name)
+            .unwrap_or_else(|| {
+                inputs.push(Input {
+                    column,
+                    sum: None,
+                    count: None,
+                    range: None,
+                });
+                inputs.len() - 1
+            });
+        let input = &mut inputs[idx];
+        match (name, slot) {
+            ("SUM", ProjSlot::SumCount(i)) if column.exact => input.sum = Some(*i),
+            ("COUNT", ProjSlot::CountOnly(i)) => input.count = Some(*i),
+            ("SUM", ProjSlot::Shared) if input.sum.is_some() => {}
+            ("COUNT", ProjSlot::Shared) if input.count.is_some() => {}
+            _ => return None,
+        }
+    }
+    (!inputs.is_empty()).then_some(inputs)
+}
+
+pub(super) fn execute(
+    db: &RedDB,
+    query: &TableQuery,
+    manager: &std::sync::Arc<SegmentManager>,
+    filter: Option<&Filter>,
+    projections: &[Projection],
+    plan: &CompiledAggPlan,
+) -> RedDBResult<Option<SlottedAggState>> {
+    let mut stats = Stats {
+        plan: "rows",
+        reason: "unavailable",
+        ..Default::default()
+    };
+    let result = attempt(db, query, manager, filter, projections, plan, &mut stats);
+    TRACE.with(|t| {
+        if t.borrow().is_some() {
+            t.replace(Some(stats));
+        }
+    });
+    crate::runtime::query_budget::charge(0)?;
+    Ok(result)
+}
+
+fn attempt(
+    db: &RedDB,
+    query: &TableQuery,
+    manager: &SegmentManager,
+    filter: Option<&Filter>,
+    projections: &[Projection],
+    plan: &CompiledAggPlan,
+    stats: &mut Stats,
+) -> Option<SlottedAggState> {
+    let rt = db.runtime.get()?.upgrade()?;
+    let contract = db.collection_contract(&query.table)?;
+    stats.reason = "profile, size or policy";
+    if query.as_of.is_some()
+        || !eligible(&rt, &contract, manager.count())
+        || crate::runtime::impl_core::current_tenant().is_some()
+    {
+        return None;
+    }
+    stats.reason = "memory budget";
+    let _buffer = rt.try_reserve_query_buffer(
+        (256usize * 1024).saturating_add(
+            manager
+                .count()
+                .div_ceil(BATCH_SIZE)
+                .saturating_mul(contract.declared_columns.len())
+                .saturating_mul(1024),
+        ),
+    )?;
+    stats.reason = "missing or stale generation";
+    let store = db.store();
+    let manifest = {
+        let _publication = store.vault_publication_lock.lock();
+        if !store
+            .get_collection(&query.table)
+            .is_some_and(|m| std::ptr::eq(m.as_ref(), manager))
+        {
+            return None;
+        }
+        Manifest::load(db, &contract, manager)?
+    };
+    stats.reason = "snapshot";
+    if crate::runtime::impl_core::capture_current_snapshot().is_some_and(|ctx| {
+        ctx.serializable_reader.is_some()
+            || ctx.branch.is_some()
+            || !ctx.own_xids.is_empty()
+            || manifest
+                .writers
+                .is_some_and(|(lo, hi)| !ctx.manager.snapshot_covers_count(&ctx.snapshot, lo, hi))
+    }) {
+        return None;
+    }
+    stats.reason = "unsupported expression or precision";
+    let inputs = inputs(&manifest, query, filter, projections, plan)?;
+    stats.reason = "invalid frame";
+    let mut state = SlottedAggState::new(plan);
+    let mut selected = vec![true; BATCH_SIZE];
+    'group: for group in 0..manifest.rows.div_ceil(BATCH_SIZE) {
+        crate::runtime::query_budget::charge(0).ok()?;
+        let rows = (manifest.rows - group * BATCH_SIZE).min(BATCH_SIZE);
+        let mask = &mut selected[..rows];
+        mask.fill(true);
+        let mut matched = rows;
+        for input in &inputs {
+            let frame = &input.column.frames[group];
+            if let Some((lo, hi)) = input.range {
+                if frame.nulls == rows || hi < frame.min || lo > frame.max {
+                    stats.skipped += 1;
+                    continue 'group;
+                }
+            }
+            let (values, valid) = frame.read(db, input.column, rows)?;
+            let io = stats.columns.entry(input.column.name.clone()).or_default();
+            io.0 += frame.pages();
+            io.1 += frame.bytes();
+            if let Some((lo, hi)) = input.range {
+                matched = 0;
+                for i in 0..rows {
+                    mask[i] = valid[i] != 0 && (lo..=hi).contains(&values[i]);
+                    matched += usize::from(mask[i]);
+                }
+                if matched == 0 {
+                    stats.rows += rows;
+                    stats.batches += 1;
+                    continue 'group;
+                }
+            }
+            if input.sum.is_some() || input.count.is_some() {
+                let mut n = 0u64;
+                let mut sum = 0i64;
+                for i in 0..rows {
+                    if mask[i] && valid[i] != 0 {
+                        n += 1;
+                        if input.sum.is_some() {
+                            sum += values[i];
+                        }
+                    }
+                }
+                if let Some(i) = input.sum {
+                    state.sums[i] += sum as f64;
+                    state.sum_agg_counts[i] += n;
+                }
+                if let Some(i) = input.count {
+                    state.count_only[i] += n;
+                }
+            }
+        }
+        stats.rows += rows;
+        stats.batches += 1;
+        state.count += matched as u64;
+    }
+    stats.plan = "columnar";
+    stats.reason = "";
+    Some(state)
+}

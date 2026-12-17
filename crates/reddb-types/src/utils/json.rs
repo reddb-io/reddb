@@ -139,83 +139,10 @@ impl JsonValue {
         JsonValue::Array(items)
     }
 
-    /// Serializes the value into a compact JSON string.
-    ///
-    /// **Deprecation note (ADR 0010 / issue #177):** the canonical
-    /// JSON encoder for serialization-boundary-sensitive paths
-    /// (audit log, HelloAck, PayloadReply, anything reaching a
-    /// downstream parser) is `crate::serde_json::Value::escape_string`
-    /// using `to_string_compact`. This local encoder is correct after
-    /// the F-01 hotfix (#181) but is not the canonical owner; new
-    /// audit / wire emission code should not call it. Existing MCP
-    /// JSON-RPC callers may keep using it pending a follow-up
-    /// retirement slice.
-    #[deprecated(
-        note = "Use crate::serde_json::Value::to_string_compact for boundary emission; see ADR 0010 / issue #177"
-    )]
+    /// Compatibility entry point. Only the shared writer defines the bytes.
+    #[deprecated(note = "Use crate::json::canonicalize_v1 for external documents")]
     pub fn to_json_string(&self) -> String {
-        let mut out = String::new();
-        self.write_json(&mut out);
-        out
-    }
-
-    fn write_json(&self, out: &mut String) {
-        match self {
-            JsonValue::Null => out.push_str("null"),
-            JsonValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-            JsonValue::Integer(n) => out.push_str(&format!("{n}")),
-            JsonValue::Number(n) if !n.is_finite() => out.push_str("null"),
-            JsonValue::Number(n) => {
-                let integral = n.fract() == 0.0;
-                if integral && I64_RANGE.contains(n) {
-                    out.push_str(&format!("{}", *n as i64));
-                } else if integral {
-                    out.push_str(&format!("{n:.0}"));
-                } else {
-                    out.push_str(&format!("{}", n));
-                }
-            }
-            JsonValue::Decimal(n) => out.push_str(if valid_number(n) { n } else { "null" }),
-            JsonValue::String(s) => {
-                out.push('"');
-                for ch in s.chars() {
-                    match ch {
-                        '"' => out.push_str("\\\""),
-                        '\\' => out.push_str("\\\\"),
-                        '\n' => out.push_str("\\n"),
-                        '\r' => out.push_str("\\r"),
-                        '\t' => out.push_str("\\t"),
-                        c if c.is_control() => {
-                            out.push_str(&format!("\\u{:04x}", c as u32));
-                        }
-                        c => out.push(c),
-                    }
-                }
-                out.push('"');
-            }
-            JsonValue::Array(items) => {
-                out.push('[');
-                for (idx, item) in items.iter().enumerate() {
-                    if idx > 0 {
-                        out.push(',');
-                    }
-                    item.write_json(out);
-                }
-                out.push(']');
-            }
-            JsonValue::Object(entries) => {
-                out.push('{');
-                for (idx, (key, value)) in entries.iter().enumerate() {
-                    if idx > 0 {
-                        out.push(',');
-                    }
-                    JsonValue::String(key.clone()).write_json(out);
-                    out.push(':');
-                    value.write_json(out);
-                }
-                out.push('}');
-            }
-        }
+        crate::serde_json::Value::from(self.clone()).to_string_compact()
     }
 }
 

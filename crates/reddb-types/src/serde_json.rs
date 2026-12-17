@@ -96,11 +96,17 @@ impl Value {
     }
 
     pub fn to_string_compact(&self) -> String {
-        let mut out = String::new();
-        if self.write_compact_to(&mut out).is_err() {
-            return "null".to_string();
-        }
-        out
+        self.try_compact().unwrap_or_else(|_| "null".to_string())
+    }
+
+    fn try_compact(&self) -> Result<String, String> {
+        self.compact_into(String::new())
+    }
+
+    fn compact_into(&self, mut out: String) -> Result<String, String> {
+        self.write_compact_to(&mut out)
+            .map_err(|_| "invalid JSON number".to_string())?;
+        Ok(out)
     }
 
     pub fn to_string_pretty(&self) -> String {
@@ -203,9 +209,8 @@ impl Value {
                             out.push_str(",\n");
                         }
                         out.push_str(&"  ".repeat(indent + 1));
-                        out.push('"');
-                        out.push_str(&escape_string(key));
-                        out.push_str("\": ");
+                        write_quoted_string(out, key)?;
+                        out.push_str(": ");
                         value.write_pretty(out, indent + 1)?;
                     }
                     out.push('\n');
@@ -295,52 +300,6 @@ pub fn write_quoted_string<W: fmt::Write + ?Sized>(out: &mut W, value: &str) -> 
         out.write_str(&value[start..])?;
     }
     out.write_str("\"")
-}
-
-fn escape_string(input: &str) -> String {
-    // RFC 8259 §7: all control bytes (U+0000..U+001F), `"`, and `\` MUST be escaped.
-    // Previous version silently dropped control bytes other than \n \r \t — see
-    // F-01 in docs/security/serialization-boundary-audit-2026-05-06.md and
-    // ADR 0010 (serialization-boundary discipline).
-    let mut out = String::with_capacity(input.len());
-    let bytes = input.as_bytes();
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b < 0x20 || b == b'"' || b == b'\\' {
-            if start < i {
-                out.push_str(&input[start..i]);
-            }
-            match b {
-                b'"' => out.push_str("\\\""),
-                b'\\' => out.push_str("\\\\"),
-                b'\n' => out.push_str("\\n"),
-                b'\r' => out.push_str("\\r"),
-                b'\t' => out.push_str("\\t"),
-                0x08 => out.push_str("\\b"),
-                0x0C => out.push_str("\\f"),
-                ctrl => {
-                    const HEX: &[u8; 16] = b"0123456789abcdef";
-                    let esc = [
-                        b'\\',
-                        b'u',
-                        b'0',
-                        b'0',
-                        HEX[(ctrl >> 4) as usize],
-                        HEX[(ctrl & 0x0F) as usize],
-                    ];
-                    out.push_str(std::str::from_utf8(&esc).expect("ASCII hex escape"));
-                }
-            }
-            start = i + 1;
-        }
-        i += 1;
-    }
-    if start < bytes.len() {
-        out.push_str(&input[start..]);
-    }
-    out
 }
 
 #[cfg(test)]
@@ -1011,11 +970,29 @@ pub fn to_value<T: JsonEncode + ?Sized>(value: &T) -> Value {
 }
 
 pub fn to_string<T: JsonEncode + ?Sized>(value: &T) -> Result<String, String> {
-    let mut out = String::new();
-    to_value(value)
-        .write_compact_to(&mut out)
-        .map_err(|_| "invalid JSON number")?;
-    Ok(out)
+    to_value(value).try_compact()
+}
+
+/// RedDB JSON v1 for untrusted document bytes. Sort decoded keys by UTF-8 at
+/// every depth, keep array order and preserve exact decimal tokens retained
+/// by the parser. No Unicode normalization or interpretation of typed tags.
+/// The version names the encoding contract and adds no bytes to the payload.
+pub fn canonicalize_v1(input: &[u8]) -> Result<Vec<u8>, String> {
+    let value = from_slice::<Value>(input)?;
+    // A typical compact document fits in the source length. Bound the initial
+    // reservation for a tiny value surrounded by a large amount of whitespace.
+    value
+        .compact_into(String::with_capacity(input.len().min(16 * 1024)))
+        .map(String::into_bytes)
+}
+
+/// The same v1 contract for a transport that owns the frame payload. Parsing
+/// produces owned values, so the writer can reuse the input allocation.
+pub fn canonicalize_v1_owned(input: Vec<u8>) -> Result<Vec<u8>, String> {
+    let mut buffer = String::from_utf8(input).map_err(|e| e.to_string())?;
+    let value = from_str::<Value>(&buffer)?;
+    buffer.clear();
+    value.compact_into(buffer).map(String::into_bytes)
 }
 
 pub fn to_string_pretty<T: JsonEncode + ?Sized>(value: &T) -> Result<String, String> {

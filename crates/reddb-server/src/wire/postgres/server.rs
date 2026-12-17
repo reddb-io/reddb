@@ -861,7 +861,7 @@ where
                     &runtime,
                     auth_context.as_ref(),
                     &prepared_registry,
-                    &prepared,
+                    &mut prepared,
                     &mut portals,
                     msg,
                 )
@@ -995,18 +995,7 @@ fn prepare_statement(
         let id = prepared.remove("").and_then(|stmt| stmt.prepared_id);
         release_prepared_if_unreferenced(prepared_registry, id, prepared, portals);
     }
-    let query = match pg_query_body(&msg.query) {
-        Ok(body) => body,
-        Err(message) => {
-            return Err(("42601", message.into()));
-        }
-    };
-    if query.contains(';') && pg_query_statements(query).len() > 1 {
-        return Err((
-            "42601",
-            "cannot insert multiple commands into a prepared statement".into(),
-        ));
-    }
+    let query = pg_prepared_body(&msg.query).map_err(|message| ("42601", message.to_string()))?;
     let expanded = if references_temporary_table(query) {
         None
     } else {
@@ -1224,7 +1213,7 @@ async fn handle_describe<S>(
     runtime: &RedDBRuntime,
     auth_context: Option<&PgAuthContext>,
     prepared_registry: &PreparedRegistry,
-    prepared: &HashMap<String, PgPreparedStatement>,
+    prepared: &mut HashMap<String, PgPreparedStatement>,
     portals: &mut HashMap<String, PgPortal>,
     msg: super::protocol::DescribeMessage,
 ) -> Result<bool, PgWireError>
@@ -1233,10 +1222,23 @@ where
 {
     match msg.target {
         DescribeTarget::Statement => {
-            let Some(stmt) = prepared.get(&msg.name) else {
+            let Some(stmt) = prepared.get_mut(&msg.name) else {
                 send_error(stream, "26000", &missing_prepared_statement(&msg.name)).await?;
                 return Ok(false);
             };
+            // lib/pq describes the statement before binding. Supply declared
+            // fields now, even for empty results, so Execute won't send a
+            // second, unexpected RowDescription after BindComplete.
+            if stmt.result_columns.is_none() {
+                if let Some(id) = stmt.prepared_id {
+                    execute_with_pg_auth_context(auth_context, || {
+                        prepared_registry.with_shape(id, |shape| {
+                            stmt.result_columns =
+                                super::returning::describe_table_fields(runtime, shape);
+                        })
+                    });
+                }
+            }
             write_frame(
                 stream,
                 &BackendMessage::ParameterDescription(stmt.param_type_oids.clone()),
@@ -2477,6 +2479,21 @@ fn pg_query_body(mut sql: &str) -> Result<&str, &'static str> {
         } else {
             return Ok(sql);
         }
+    }
+}
+
+fn pg_prepared_body(sql: &str) -> Result<&str, &'static str> {
+    let query = pg_query_body(sql)?;
+    if !query.contains(';') {
+        return Ok(query);
+    }
+    // Pass the lexer's single statement to the planner, excluding its terminator.
+    // A semicolon in a literal or comment is still part of the SQL.
+    let statements = pg_query_statements(query);
+    if let [statement] = statements.as_slice() {
+        Ok(statement.trim_end())
+    } else {
+        Err("cannot insert multiple commands into a prepared statement")
     }
 }
 
@@ -3725,6 +3742,67 @@ pub(super) fn classify_sqlstate(msg: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     mod redwire_parity;
+
+    #[tokio::test]
+    async fn dex_statement_description_precedes_empty_execute() {
+        let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
+        runtime
+            .execute_query("CREATE TABLE connector (id TEXT PRIMARY KEY, config BYTEA)")
+            .unwrap();
+        let (server, mut pg) = tokio::io::duplex(64 * 1024);
+        let task = tokio::spawn(handle_connection(
+            server,
+            runtime,
+            Default::default(),
+            None,
+            Default::default(),
+        ));
+        write_startup(&mut pg).await;
+        read_until_ready(&mut pg).await;
+        write_frontend_frame(
+            &mut pg,
+            b'P',
+            parse_body("", "SELECT id, config FROM connector WHERE id = $1;", &[]),
+        )
+        .await;
+        write_frontend_frame(&mut pg, b'D', describe_body(b'S', "")).await;
+        write_frontend_frame(&mut pg, b'S', Vec::new()).await;
+        let description = read_until_ready(&mut pg).await;
+        assert_eq!(
+            description.iter().map(|f| f.0).collect::<Vec<_>>(),
+            b"1tTZ",
+            "{description:?}"
+        );
+        write_frontend_frame(
+            &mut pg,
+            b'B',
+            bind_body("", "", &[], &[Some(b"local")], &[]),
+        )
+        .await;
+        write_frontend_frame(&mut pg, b'E', execute_body("", 0)).await;
+        write_frontend_frame(&mut pg, b'S', Vec::new()).await;
+        let execution = read_until_ready(&mut pg).await;
+        assert_eq!(
+            execution.iter().map(|f| f.0).collect::<Vec<_>>(),
+            b"2CZ",
+            "{execution:?}"
+        );
+        write_frontend_frame(&mut pg, b'X', vec![]).await;
+        task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn prepared_body_preserves_literals_and_rejects_multiple_commands() {
+        let sql = "insert into migrations (num, at) values ($1, now())";
+        assert_eq!(pg_prepared_body(&format!("{sql};")).unwrap(), sql);
+        assert_eq!(
+            pg_prepared_body(" /* prefix */ select ';' ; -- trailing").unwrap(),
+            "select ';'"
+        );
+        assert_eq!(pg_prepared_body("select 'é;é'").unwrap(), "select 'é;é'");
+        assert!(pg_prepared_body("select 1; select 2;").is_err());
+        assert!(pg_prepared_body("/* open").is_err());
+    }
 
     use super::*;
     use crate::api::RedDBOptions;
