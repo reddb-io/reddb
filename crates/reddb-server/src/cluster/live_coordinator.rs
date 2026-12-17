@@ -2636,6 +2636,13 @@ impl LiveClusterCoordinator {
                     .await;
             }
             if auto_rebalance {
+                // A committed join survives a failed or timed-out copy. Have
+                // the next quiet health passes check any remaining imbalance.
+                if self.supervisor.inventory_id().is_none() {
+                    for range in self.catalog.read().entries() {
+                        self.managed.note_displacement(range.collection().as_str());
+                    }
+                }
                 let _ = self.rebalance_cluster_online(None).await?;
             }
         }

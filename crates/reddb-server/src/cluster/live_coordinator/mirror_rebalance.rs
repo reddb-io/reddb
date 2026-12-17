@@ -308,7 +308,9 @@ impl LiveClusterCoordinator {
                     .send_backfill_range_rpc(
                         &owner.grpc_addr,
                         req,
-                        Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS * 2),
+                        // This RPC includes the complete snapshot stream and
+                        // the owner's catalog proposal, not just one chunk.
+                        BACKFILL_TIMEOUT,
                     )
                     .await
             };

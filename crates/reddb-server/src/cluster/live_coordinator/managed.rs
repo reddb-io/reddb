@@ -317,6 +317,22 @@ mod tests {
         assert_eq!(state.displaced.lock().len(), 1);
     }
 
+    #[tokio::test]
+    async fn interrupted_auto_join_leaves_a_recheck_but_opt_out_does_not() {
+        let (peer, _, _) =
+            super::super::tests::two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
+        let joining = ClusterPeerInfo::data("node-4", "127.0.0.1:5004", "", "");
+        peer.prepare_joined_member(&joining, false).await.unwrap();
+        assert!(peer.managed.displaced.lock().is_empty());
+        let _pass = peer.rebalance_pass.lock().await;
+        tokio::select! {
+            biased;
+            result = peer.prepare_joined_member(&joining, true) => panic!("unexpected join: {result:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
+        assert_eq!(*peer.managed.displaced.lock(), BTreeSet::from(["kv".into()]));
+    }
+
     fn config() -> (ClusterConfig, SupervisorConfig) {
         let peers = ["a", "b", "c", "d"]
             .map(|id| ClusterPeerInfo::data(id, format!("http://{id}:55055"), "", ""));
