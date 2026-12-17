@@ -395,6 +395,20 @@ impl UnifiedRecord {
         self.overflow.as_ref().and_then(|m| m.get(column))
     }
 
+    /// Drop an internal projection from the row, including the fields
+    /// serialized by transports that enumerate records without a column list.
+    pub fn remove_column(&mut self, column: &str) {
+        if let Some(index) = self.schema_index(column) {
+            Arc::make_mut(&mut self.schema).remove(index);
+            if index < self.values.len() {
+                self.values.remove(index);
+            }
+        }
+        if let Some(fields) = &mut self.overflow {
+            fields.remove(column);
+        }
+    }
+
     /// Number of visible fields across both representations.
     pub fn field_count(&self) -> usize {
         self.values.len() + self.overflow.as_ref().map(|m| m.len()).unwrap_or(0)

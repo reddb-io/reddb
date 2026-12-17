@@ -30,8 +30,10 @@ for path in sorted((root / ".github/workflows").glob("*.y*ml")):
         raise SystemExit(f"{path}: expected workflow triggers")
     if path.name == "quick-checks.yml":
         continue
-    if "schedule" in events:
-        raise SystemExit(f"{path}: schedules are opt-in; use workflow_dispatch")
+    if "schedule" in events and not (
+        path.name == "ci.yml" and events["schedule"] == [{"cron": "23 5 * * *"}]
+    ):
+        raise SystemExit(f"{path}: only nightly core CI may run on a schedule")
     if path.name in metadata:
         continue
     if any(event in events for event in ["pull_request", "pull_request_target", "merge_group"]):

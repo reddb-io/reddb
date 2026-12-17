@@ -254,11 +254,11 @@ impl RedDBRuntime {
     }
 
     pub fn readiness_for_write(&self) -> bool {
-        self.inner.db.snapshot().readiness_for_write()
+        self.inner.db.snapshot().readiness_for_write() && !self.is_replica()
     }
 
     pub fn readiness_for_write_serverless(&self) -> bool {
-        self.inner.db.snapshot().readiness_for_write_serverless()
+        self.inner.db.snapshot().readiness_for_write_serverless() && !self.is_replica()
     }
 
     pub fn readiness_for_repair(&self) -> bool {

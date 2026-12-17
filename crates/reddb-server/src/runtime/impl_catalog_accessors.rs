@@ -909,7 +909,9 @@ mod checkpoint_cut_test {
                 db.execute_query(&format!("INSERT INTO changes (id) VALUES {values}"))
                     .unwrap();
             }
-            assert!(!db.checkpoint_pending_delta(CLUSTER_DELTA_ROWS).unwrap());
+            assert!(!db
+                .checkpoint_cluster_delta(CLUSTER_DELTA_ROWS, &mut None, || None)
+                .unwrap());
             db.execute_query(&format!(
                 "INSERT INTO changes (id) VALUES ({CLUSTER_DELTA_ROWS})"
             ))
@@ -921,6 +923,11 @@ mod checkpoint_cut_test {
                 .stack_size(8 * 1024 * 1024)
                 .spawn(move || {
                     CUT.set(Some((ready, proceed)));
+                    let mut pending = None;
+                    assert!(!worker
+                        .checkpoint_cluster_delta(CLUSTER_DELTA_ROWS, &mut pending, || None)
+                        .unwrap());
+                    // Pressure must still publish at the original threshold.
                     assert!(worker.checkpoint_pending_delta(CLUSTER_DELTA_ROWS).unwrap());
                     let copies = take_republished_collections();
                     assert!(
@@ -935,7 +942,9 @@ mod checkpoint_cut_test {
                 .unwrap();
             resume.send(()).unwrap();
             handle.join().unwrap();
-            assert!(!db.checkpoint_pending_delta(CLUSTER_DELTA_ROWS).unwrap());
+            assert!(!db
+                .checkpoint_cluster_delta(CLUSTER_DELTA_ROWS, &mut None, || None)
+                .unwrap());
             std::process::exit(72);
         }
         let directory = tempfile::tempdir().unwrap();

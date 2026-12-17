@@ -1,9 +1,57 @@
 //! Multi-range SQL inserts. A successful sub-batch is never sent twice.
 use super::*;
-use reddb_rql::ast::{InsertEntityType, OnConflictAction};
+use reddb_rql::ast::OnConflictAction;
 use std::cell::RefCell;
 
 type BatchGroups = BTreeMap<(NodeIdentity, RangeId, OwnershipEpoch), Vec<usize>>;
+
+// A failed preflight blocks every fragment before any live WAL exists.
+// Hold the hint across rerouting and remove it on every exit, including errors.
+struct BlockedBatch<'a> {
+    coord: &'a LiveClusterCoordinator,
+    keys: Vec<(String, u64)>,
+}
+
+impl Drop for BlockedBatch<'_> {
+    fn drop(&mut self) {
+        let mut waiting = self.coord.blocked_batches.lock();
+        for key in &self.keys {
+            if let Some(n) = waiting.get_mut(key) {
+                *n -= 1;
+                if *n == 0 {
+                    waiting.remove(key);
+                }
+            }
+        }
+    }
+}
+
+// No remaining fragment is in flight during its inventory probe. Stop waiting
+// for an unreachable former owner as soon as its routing plan is stale.
+// Never apply this cancellation to a write RPC: its original ACK matters.
+async fn await_inventory(checks: impl Future<Output = bool>, stale: impl Fn() -> bool) -> bool {
+    tokio::pin!(checks);
+    loop {
+        if let Ok(ok) = tokio::time::timeout(Duration::from_millis(25), &mut checks).await {
+            return ok && !stale();
+        }
+        if stale() {
+            return false;
+        }
+    }
+}
+
+// The owner waits for a mirror *after* its local commit. Keep the original
+// reply alive for that nested wait on a managed, keyed DO NOTHING batch.
+// This budget never admits another attempt or extends the inventory probe.
+fn insert_reply_budget(deadline: Option<Instant>, keyed: bool, now: Instant) -> Option<Duration> {
+    let rpc = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
+    let Some(end) = deadline else {
+        return Some(rpc);
+    };
+    let remaining = end.checked_duration_since(now).filter(|d| !d.is_zero())?;
+    Some(if keyed { remaining + rpc } else { remaining })
+}
 
 // An earlier attempt may have committed locally but failed its mirror wait.
 // DO NOTHING emits no CDC for a conflict. Remember exactly which rows the
@@ -133,7 +181,74 @@ pub(super) fn retry_key<'a>(
     Ok(Some(&query.columns[idx]))
 }
 
+// None means no set of currently assigned hot mirrors can supply the ACKs.
+// Probe only indispensable peers on a degraded range, never optional mirrors.
+fn required_probes(range: &RangeOwnership, policy: CommitPolicy) -> Option<&[NodeIdentity]> {
+    let mirrors = range.hot_mirror_replicas();
+    let needed = RangeWriteState::required_acks(range, policy, mirrors.len());
+    if needed > mirrors.len() {
+        return None;
+    }
+    if mirrors.len() + 1 < range.placement().replication_factor() && needed == mirrors.len() {
+        return Some(mirrors);
+    }
+    Some(&[])
+}
+
 impl LiveClusterCoordinator {
+    fn block_batch(&self, coll: &CollectionId, groups: &BatchGroups) -> BlockedBatch<'_> {
+        let keys: Vec<_> = groups
+            .keys()
+            .map(|(_, id, _)| (coll.as_str().to_owned(), id.value()))
+            .collect();
+        let mut waiting = self.blocked_batches.lock();
+        for key in &keys {
+            *waiting.entry(key.clone()).or_default() += 1;
+        }
+        BlockedBatch { coord: self, keys }
+    }
+
+    pub(super) fn batch_waiting(&self, range: &RangeOwnership) -> bool {
+        let waiting = self.blocked_batches.lock();
+        !waiting.is_empty()
+            && waiting.contains_key(&(
+                range.collection().as_str().to_owned(),
+                range.range_id().value(),
+            ))
+    }
+
+    pub(super) fn blocks_batch(&self, range: &RangeOwnership) -> bool {
+        self.batch_waiting(range)
+            || self.supervisor.peer_pending_write(
+                &node_id_from_identity(range.owner()),
+                range.collection().as_str(),
+                range.range_id().value(),
+                Duration::from_millis(self.config.failover_unreachable_ms),
+            )
+    }
+
+    fn batch_probes(
+        &self,
+        catalog: &ShardOwnershipCatalog,
+        coll: &CollectionId,
+        groups: &BatchGroups,
+        policy: CommitPolicy,
+    ) -> Option<BTreeSet<NodeIdentity>> {
+        let mut peers = BTreeSet::new();
+        for (owner, id, epoch) in groups.keys() {
+            let range = catalog.range(coll, *id)?;
+            if range.owner() != owner || range.epoch() != *epoch {
+                return None;
+            }
+            if owner == &self.local_identity {
+                peers.extend(required_probes(range, policy)?.iter().cloned());
+            } else {
+                peers.insert(owner.clone());
+            }
+        }
+        Some(peers)
+    }
+
     pub(super) fn group_insert(
         &self,
         collection: &CollectionId,
@@ -172,21 +287,25 @@ impl LiveClusterCoordinator {
         let Some(range) = catalog.range(coll, id) else {
             return Vec::new();
         };
-        let mirrors = range.hot_mirror_replicas();
-        if range.owner() != &self.local_identity
-            || range.epoch() != epoch
-            || mirrors.len() + 1 >= range.placement().replication_factor()
-            || RangeWriteState::required_acks(range, policy, mirrors.len()) != mirrors.len()
-        {
+        if range.owner() != &self.local_identity || range.epoch() != epoch {
             return Vec::new();
         }
-        mirrors.to_vec()
+        required_probes(range, policy).unwrap_or_default().to_vec()
     }
 
     pub(super) fn peers_reachable(
         &self,
         peers: impl IntoIterator<Item = NodeIdentity>,
         deadline: Instant,
+    ) -> RedDBResult<bool> {
+        self.probe_inventory(peers, deadline, || false)
+    }
+
+    fn probe_inventory(
+        &self,
+        peers: impl IntoIterator<Item = NodeIdentity>,
+        deadline: Instant,
+        stale: impl Fn() -> bool,
     ) -> RedDBResult<bool> {
         self.block_on_cluster(async {
             let mut set = JoinSet::new();
@@ -212,9 +331,12 @@ impl LiveClusterCoordinator {
                 }
                 true
             };
-            tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), checks)
-                .await
-                .unwrap_or(false)
+            tokio::time::timeout(
+                deadline.saturating_duration_since(Instant::now()),
+                await_inventory(checks, stale),
+            )
+            .await
+            .unwrap_or(false)
         })
     }
 
@@ -223,6 +345,7 @@ impl LiveClusterCoordinator {
         self: &Arc<Self>,
         coll: &CollectionId,
         keys: &[Vec<u8>],
+        entity_type: InsertEntityType,
         columns: &[String],
         rows: &[Vec<Value>],
         mut groups: BatchGroups,
@@ -233,6 +356,7 @@ impl LiveClusterCoordinator {
     ) -> RedDBResult<u64> {
         let mut total = 0u64;
         let mut uncertain = false;
+        let mut blocked = None;
         loop {
             if let Some(end) = deadline {
                 if Instant::now() >= end {
@@ -243,12 +367,30 @@ impl LiveClusterCoordinator {
                     };
                     return Err(RedDBError::Query(reason.into()));
                 }
-                // Keep a known outage from splitting a first attempt. A retry
-                // only probes the owners of the remaining fragments.
-                let owners: BTreeSet<_> =
-                    groups.keys().map(|(owner, _, _)| owner.clone()).collect();
-                if !self.peers_reachable(owners, end)? {
-                    std::thread::sleep(Duration::from_millis(40));
+                // A reachable local owner can still need a failed peer for quorum.
+                // Check before dispatching any fragment. Repair can change the
+                // required peers without changing the owner's epoch.
+                let effective = policy.unwrap_or(self.config.default_commit_policy);
+                let plan = |catalog: &ShardOwnershipCatalog| {
+                    self.batch_probes(catalog, coll, &groups, effective)
+                };
+                // Subscribe before reading the plan. A commit during the peer
+                // probe must also wake a batch that hasn't started waiting yet.
+                let published = self.catalog_applied.notified();
+                let peers = plan(&self.catalog.read());
+                let stale = || self.catalog.try_read().is_some_and(|c| plan(&c) != peers);
+                if peers.is_none()
+                    || !self.probe_inventory(peers.iter().flatten().cloned(), end, stale)?
+                {
+                    if !matches!(effective, CommitPolicy::Local | CommitPolicy::AckN(0)) {
+                        blocked.get_or_insert_with(|| self.block_batch(coll, &groups));
+                    }
+                    if !stale() {
+                        let retry = end.min(Instant::now() + Duration::from_millis(40));
+                        self.block_on_cluster(async {
+                            let _ = tokio::time::timeout_at(retry.into(), published).await;
+                        })?;
+                    }
                     self.sync_from_supervisor_log();
                     self.wait_for_admission(deadline).map_err(|err| {
                         if uncertain {
@@ -262,12 +404,17 @@ impl LiveClusterCoordinator {
                     groups = self.group_insert(coll, keys, pending)?;
                     continue;
                 }
+                if Instant::now() >= end {
+                    continue;
+                }
             }
             let mut retry = Vec::new();
             self.block_on_cluster(async {
                 let mut set = JoinSet::new();
+                let keyed = conflict.is_some();
                 for ((owner, range_id, epoch), indices) in groups {
-                    let mut sql = build_sub_insert_sql(coll.as_str(), columns, rows, &indices);
+                    let mut sql =
+                        build_sub_insert_sql(coll.as_str(), entity_type, columns, rows, &indices);
                     if let Some(key) = conflict {
                         sql.push_str(" ON CONFLICT (\"");
                         sql.push_str(&key.replace('"', "\"\""));
@@ -310,6 +457,7 @@ impl LiveClusterCoordinator {
                                         ..Default::default()
                                     },
                                     deadline,
+                                    keyed,
                                 )
                                 .await;
                             (indices, result)
@@ -349,6 +497,7 @@ impl LiveClusterCoordinator {
         owner: &NodeIdentity,
         request: ClusterForwardRequest,
         deadline: Option<Instant>,
+        keyed: bool,
     ) -> RedDBResult<u64> {
         let id = node_id_from_identity(owner);
         let peer = self
@@ -359,14 +508,26 @@ impl LiveClusterCoordinator {
         });
         let reply = self
             .supervisor
-            .send_forward_query_rpc(&peer.grpc_addr, request, timeout)
+            .forward_query_with_budget(&peer.grpc_addr, request, timeout, || {
+                insert_reply_budget(deadline, keyed, Instant::now())
+            })
             .await
+            // Other fragments may have committed even on a connect error.
             .map_err(|_| RedDBError::Query(FORWARD_UNCERTAIN.into()))?;
         if !reply.ok {
             if !reply.moved_json.is_empty() {
                 return Err(RedDBError::Query(FORWARD_UNCERTAIN.into()));
             }
             return Err(RedDBError::Query(reply.error));
+        }
+        if let Some(overdue) = deadline.and_then(|end| Instant::now().checked_duration_since(end)) {
+            tracing::info!(
+                target: "reddb::cluster",
+                owner = %id,
+                after_admission_ms = overdue.as_millis() as u64,
+                affected = reply.affected,
+                "received original insert acknowledgement after admission closed"
+            );
         }
         Ok(reply.affected)
     }
@@ -386,5 +547,200 @@ fn retryable(err: &RedDBError) -> bool {
                 || is_transient_epoch_transition_error(err)
         }
         _ => is_transient_epoch_transition_error(err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_insert_keeps_the_model_and_selected_values() {
+        let runtime = RedDBRuntime::in_memory().unwrap();
+        for sql in [
+            "INSERT INTO items (id) VALUES (1),(2)",
+            r#"INSERT INTO "my graph" NODE (label,node_type) VALUES ('one','pet'),('O''Neil\\n','pet')"#,
+            "INSERT INTO network EDGE (label,from,to,weight) VALUES ('a',1,2,0.5),('b',2,1,1.0)",
+            "INSERT INTO items KV (key,value) VALUES ('a','first'),('b','second')",
+            "INSERT INTO items VECTOR (dense,content) VALUES ([1,2],'a'),([2.0,0.5],'b')",
+            r#"INSERT INTO docs DOCUMENT VALUES ({"id":1}),({"id":2,"name":"dog"})"#,
+        ] {
+            let (statement, parsed) =
+                classify_cluster_query_with_expr(&runtime, sql, &[], None, |_| "id".into(), |_| None);
+            let Some(QueryExpr::Insert(original)) = parsed else {
+                panic!("expected an insert for {sql}");
+            };
+            let ClusterStatement::MultiRowInsert {
+                collection,
+                entity_type,
+                columns,
+                rows,
+                ..
+            } = statement
+            else {
+                panic!("expected a batch for {sql}");
+            };
+            let part = build_sub_insert_sql(&collection, entity_type, &columns, &rows, &[1]);
+            let QueryExpr::Insert(insert) = parse_multi(&part).unwrap() else {
+                panic!("expected an insert for {part}");
+            };
+            assert_eq!(insert.table, original.table);
+            assert_eq!(insert.entity_type, original.entity_type);
+            assert_eq!(insert.columns, original.columns);
+            assert_eq!(insert.values, [original.values[1].clone()]);
+        }
+    }
+
+    #[test]
+    fn keyed_batch_reserves_a_mirror_wait_without_reopening_admission() {
+        let end = Instant::now();
+        let before = end - Duration::from_millis(1);
+        let rpc = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
+        let budget = insert_reply_budget(Some(end), true, before).unwrap();
+        assert_eq!(budget, rpc + Duration::from_millis(1));
+        assert_eq!(
+            insert_reply_budget(Some(end), false, before),
+            Some(Duration::from_millis(1))
+        );
+        assert_eq!(insert_reply_budget(None, true, before), Some(rpc));
+        assert!(insert_reply_budget(Some(end), true, end).is_none());
+        assert!(insert_reply_budget(Some(end), true, end + rpc).is_none());
+    }
+
+    #[tokio::test]
+    async fn blocked_batches_prioritize_their_ranges_only_while_waiting() {
+        let (peer, lower, upper) =
+            super::super::tests::two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
+        let groups = BatchGroups::from([(
+            (upper.owner().clone(), upper.range_id(), upper.epoch()),
+            vec![0],
+        )]);
+        let advertised = || {
+            peer.local_range_watermarks_proto()
+                .into_iter()
+                .filter(|wm| wm.pending_write)
+                .map(|wm| wm.range_id)
+                .collect::<Vec<_>>()
+        };
+        let first = peer.block_batch(upper.collection(), &groups);
+        let second = peer.block_batch(upper.collection(), &groups);
+        drop(first);
+        assert_eq!(advertised(), [1]);
+        let order = Mutex::new(Vec::new());
+        peer.repair_slots
+            .run(
+                vec![lower, upper],
+                false,
+                |range| peer.blocks_batch(range),
+                |range| {
+                    order.lock().push(range.range_id().value());
+                    std::future::ready(())
+                },
+            )
+            .await;
+        assert_eq!(*order.lock(), [1, 0]);
+        drop(second);
+        assert!(advertised().is_empty());
+        assert!(peer.blocked_batches.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn batch_checks_the_last_required_mirror_before_dispatch_and_notices_repair() {
+        let (peer, lower, upper) =
+            super::super::tests::two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
+        let other = node_identity_for_id("node-2");
+        let last = node_identity_for_id("node-3");
+        let healthy = lower.transfer_to(peer.local_identity.clone(), [other.clone(), last.clone()]);
+        let degraded = upper.transfer_to(peer.local_identity.clone(), [last.clone()]);
+        let apply = |range: &RangeOwnership| {
+            peer.apply_catalog_event(ClusterCatalogEvent::UpdateRange {
+                range: WireRangeOwnership::from_range(range),
+            });
+        };
+        apply(&healthy);
+        apply(&degraded);
+        let key = |r: &RangeOwnership| (r.owner().clone(), r.range_id(), r.epoch());
+        let groups = BatchGroups::from([(key(&healthy), vec![0]), (key(&degraded), vec![1])]);
+        let plan =
+            |policy| peer.batch_probes(&peer.catalog.read(), lower.collection(), &groups, policy);
+        let required = plan(CommitPolicy::Quorum);
+        assert_eq!(required, Some(BTreeSet::from([last.clone()])));
+        assert_eq!(plan(CommitPolicy::Local), Some(BTreeSet::new()));
+        assert_eq!(plan(CommitPolicy::AckN(2)), None);
+        assert_eq!(plan(CommitPolicy::RemoteWal), required);
+
+        let restored = degraded.update_replicas([last, other]);
+        apply(&restored);
+        assert_eq!(restored.epoch(), degraded.epoch());
+        assert_eq!(plan(CommitPolicy::Quorum), Some(BTreeSet::new()));
+        let probe = await_inventory(std::future::pending(), || {
+            plan(CommitPolicy::Quorum) != required
+        });
+        assert!(!tokio::time::timeout(Duration::from_secs(1), probe)
+            .await
+            .expect("stop probing the old mirror when repair restores a quorum alternative"));
+
+        apply(&restored.update_replicas([]));
+        assert_eq!(plan(CommitPolicy::Quorum), None);
+        assert_eq!(plan(CommitPolicy::Local), Some(BTreeSet::new()));
+    }
+
+    #[tokio::test]
+    async fn committed_catalog_wakes_blocked_batches_even_before_their_first_poll() {
+        let (peer, lower, _) =
+            super::super::tests::two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
+        let promoted = lower.transfer_to(peer.local_identity.clone(), [lower.owner().clone()]);
+        let entry = reddb_file::DurableControlPlaneEntry {
+            index: 1,
+            term: 1,
+            kind: DurableControlPlaneKind::OwnershipTransition,
+            payload: serde_json::to_vec(&ClusterCatalogEvent::UpdateRange {
+                range: WireRangeOwnership::from_range(&promoted),
+            })
+            .unwrap(),
+        };
+        let first = peer.catalog_applied.notified();
+        let second = peer.catalog_applied.notified();
+        peer.apply_committed_entries(1, std::slice::from_ref(&entry));
+        for waiter in [first, second] {
+            tokio::select! {
+                biased;
+                _ = waiter => {}
+                _ = std::future::ready(()) => panic!("missed catalog publication"),
+            }
+        }
+        let replay = peer.catalog_applied.notified();
+        peer.apply_committed_entries(1, &[entry]);
+        tokio::select! {
+            biased;
+            _ = replay => panic!("unchanged heartbeat woke the batch"),
+            _ = std::future::ready(()) => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn obsolete_owner_probe_cannot_admit_a_batch_or_consume_the_write_budget() {
+        let (peer, lower, _) =
+            super::super::tests::two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
+        let coll = CollectionId::new("kv").unwrap();
+        let groups = BatchGroups::from([(
+            (lower.owner().clone(), lower.range_id(), lower.epoch()),
+            vec![0],
+        )]);
+        let plan = || peer.batch_probes(&peer.catalog.read(), &coll, &groups, CommitPolicy::Quorum);
+        let initial = plan();
+        let stale = || plan() != initial;
+        assert!(await_inventory(std::future::ready(true), stale).await);
+        assert!(!await_inventory(std::future::ready(false), stale).await);
+        // The old endpoint is still live, but it is no longer the owner.
+        let promoted = lower.transfer_to(peer.local_identity.clone(), [lower.owner().clone()]);
+        peer.apply_catalog_event(ClusterCatalogEvent::UpdateRange {
+            range: WireRangeOwnership::from_range(&promoted),
+        });
+        assert!(!await_inventory(std::future::ready(true), stale).await);
+        let probe = await_inventory(std::future::pending(), stale);
+        assert!(!tokio::time::timeout(Duration::from_secs(1), probe)
+            .await
+            .expect("regroup before a dead owner's inventory RPC completes"));
     }
 }

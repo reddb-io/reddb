@@ -544,12 +544,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "95505c38b4572b2d910cecb0281560f54b440a19336cbbcb27bf6ce6adc6f5a8"
 
 [[package]]
-name = "hex"
-version = "0.4.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
-
-[[package]]
 name = "home"
 version = "0.5.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -903,10 +897,9 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "reddb-io-engine"
-version = "1.61.1"
+version = "1.61.2"
 dependencies = [
  "crc32fast",
- "hex",
  "parking_lot",
  "portable-atomic",
  "reddb-io-file",
@@ -919,12 +912,11 @@ dependencies = [
 
 [[package]]
 name = "reddb-io-file"
-version = "1.61.1"
+version = "1.61.2"
 dependencies = [
  "blake3",
  "crc32fast",
  "getrandom",
- "hex",
  "libc",
  "lz4_flex",
  "portable-atomic",
@@ -938,7 +930,7 @@ dependencies = [
 
 [[package]]
 name = "reddb-io-mcu"
-version = "1.61.1"
+version = "1.61.2"
 dependencies = [
  "reddb-io-engine",
  "reddb-io-file",
@@ -947,14 +939,14 @@ dependencies = [
 
 [[package]]
 name = "reddb-io-rql"
-version = "1.61.1"
+version = "1.61.2"
 dependencies = [
  "reddb-io-types",
 ]
 
 [[package]]
 name = "reddb-io-types"
-version = "1.61.1"
+version = "1.61.2"
 dependencies = [
  "jiff",
  "zstd",
@@ -962,7 +954,7 @@ dependencies = [
 
 [[package]]
 name = "reddb-mcu-nano-esp32"
-version = "1.61.1"
+version = "1.61.2"
 dependencies = [
  "embuild",
  "esp-idf-sys",

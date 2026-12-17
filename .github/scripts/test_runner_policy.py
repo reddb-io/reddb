@@ -30,6 +30,51 @@ class RunnerPolicy(unittest.TestCase):
             return subprocess.run([sys.executable, str(ROOT / '.github/scripts/quick-check.py')],
                                   cwd=root, text=True, capture_output=True)
 
+    def test_only_core_ci_can_run_nightly(self):
+        workflow = {'on': {'schedule': [{'cron': '23 5 * * *'}]},
+                    'jobs': {'build': {'runs-on': 'ubuntu-latest'}}}
+        self.assertEqual(self.check_workflow(workflow, 'ci.yml').returncode, 0)
+        self.assertNotEqual(self.check_workflow(workflow, 'release.yml').returncode, 0)
+        workflow['on']['schedule'][0]['cron'] = '* * * * *'
+        self.assertNotEqual(self.check_workflow(workflow, 'ci.yml').returncode, 0)
+
+    def test_company_workers_only_receive_opted_in_main_contracts(self):
+        ci = yaml.safe_load((ROOT / '.github/workflows/ci.yml').read_text())
+        routes = {name: job['runs-on'] for name, job in ci['jobs'].items()
+                  if 'reddb-public-linux-x64' in job.get('runs-on', '')}
+        self.assertEqual(set(routes), {'contract-matrix', 'docs-matrix'})
+        self.assertNotIn('reddb-public-linux-x64', json.dumps(RELEASE))
+        script = r"""
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+for (const route of Object.values(JSON.parse(require('node:fs').readFileSync(0, 'utf8')))) {
+  const run = (repository, ref, enabled) => vm.runInNewContext(route.slice(3, -2), {
+    github: {repository, ref}, vars: {REDDB_USE_PUBLIC_RUNNERS: enabled},
+  });
+  const repo = 'reddb-io/reddb', main = 'refs/heads/main';
+  assert.equal(run(repo, main, 'true'), 'reddb-public-linux-x64');
+  assert.equal(run(repo, main, ''), 'ubuntu-latest');
+  assert.equal(run('other/reddb', main, 'true'), 'ubuntu-latest');
+  assert.equal(run(repo, 'refs/pull/1/merge', 'true'), 'ubuntu-latest');
+  assert.equal(run(repo, 'refs/tags/v1.2.3', 'true'), 'ubuntu-latest');
+}
+"""
+        subprocess.run(['node', '-e', script], input=json.dumps(routes), text=True, check=True)
+
+    def test_parallel_native_builds_and_async_docs(self):
+        jobs = RELEASE['jobs']
+        self.assertEqual(jobs['build']['needs'], jobs['build-addon']['needs'])
+        self.assertEqual(jobs['build']['if'], jobs['build-addon']['if'])
+        self.assertEqual(jobs['build-addon']['strategy']['matrix'], jobs['verify-native-sdk']['strategy']['matrix'])
+        for job in ('build-addon', 'verify-native-sdk'):
+            node = next(step for step in jobs[job]['steps'] if step.get('uses', '').startswith('actions/setup-node@'))
+            self.assertEqual(node['with']['node-version'], '22')
+        self.assertIn('verify-native-sdk', jobs['publish-github']['needs'])
+        docs = jobs['publish-docs']['steps'][0]['run']
+        self.assertIn('docs.yml/dispatches', docs)
+        self.assertIn('GITHUB_STEP_SUMMARY', docs)
+        self.assertNotIn('sleep', docs)
+
     def test_standard_native_arm_runner_is_accepted(self):
         workflow = {'on': {'workflow_dispatch': {}}, 'jobs': {'build': {'runs-on': 'ubuntu-24.04-arm'}}}
         self.assertEqual(self.check_workflow(workflow).returncode, 0)
