@@ -5,6 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 cases=(
+  truth_05_http_streaming_json_fidelity_and_entity_cache_scaling
   runtime::impl_replica_loop::tests::causal_replay_condvar_wakes_immediately_on_watermark_publish
   storage::manager::tests::a_delta_outwaits_a_scan_of_a_large_base_but_not_of_a_small_one
   storage::cache::sweeper::tests::concurrent_reads_never_block_during_sweep
@@ -18,7 +19,7 @@ cases=(
   e2e_ml_classify::embed_returns_null_without_provider_config
   integration_vector_query_text::test_vector_search_with_text_source_uses_runtime_embeddings
 )
-cargo_test=(./scripts/cargo-fast.sh test --workspace --locked --lib --test query_request_contract --test queue_read_wait_redwire_smoke --test grouped_ai_search)
+cargo_test=(./scripts/cargo-fast.sh test --workspace --locked --lib --test perf_and_space_truth --test query_request_contract --test queue_read_wait_redwire_smoke --test grouped_ai_search)
 "${cargo_test[@]}" --no-run
 
 export REDDB_TEST_WALL_BUDGETS=1
