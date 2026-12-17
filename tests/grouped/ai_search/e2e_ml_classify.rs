@@ -12,7 +12,7 @@ use reddb::storage::ml::ModelVersion;
 use reddb::RedDBRuntime;
 use reddb_types::Value;
 
-use super::support::{env_lock, PersistentRuntime};
+use super::support::{with_provider_process, PersistentRuntime};
 
 fn rt() -> PersistentRuntime {
     super::support::persistent_test_runtime("ml-classify")
@@ -170,8 +170,10 @@ fn semantic_cache_roundtrip_via_sql() {
 
 #[test]
 fn embed_returns_null_without_provider_config() {
-    let _env = env_lock().lock().expect("env lock");
+    with_provider_process(None, check_missing_provider);
+}
 
+fn check_missing_provider() {
     // EMBED needs `red.config` entries for a provider. With none set
     // the scalar degrades to Null rather than panicking or crossing
     // the network. Negative-path guard — proves the wiring reaches
@@ -184,13 +186,7 @@ fn embed_returns_null_without_provider_config() {
         })
         .expect("call should not error");
     let emb = r.result.records[0].get("emb").expect("emb present");
-    // Either Null (no API key) or a Vector if REDDB_OPENAI_API_KEY is
-    // set in the environment. Both are acceptable; we only assert we
-    // didn't get a transport-layer panic or a stringified placeholder.
-    assert!(
-        matches!(emb, Value::Null | Value::Vector(_)),
-        "expected Null or Vector, got {emb:?}"
-    );
+    assert!(matches!(emb, Value::Null), "expected Null, got {emb:?}");
 }
 
 #[test]

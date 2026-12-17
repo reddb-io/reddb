@@ -27,6 +27,8 @@
 //! pre-migration directory survive untouched as the rollback point.
 
 use std::collections::BTreeSet;
+#[cfg(not(windows))]
+use std::fs::rename as rename_store_dir;
 use std::path::{Path, PathBuf};
 
 use crate::application::{CreateDocumentInput, EntityUseCases};
@@ -253,17 +255,49 @@ fn build_migrated_store(
     Ok(report)
 }
 
+#[cfg(windows)]
+fn rename_store_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+    rename_when_released(from, to, std::thread::sleep)
+}
+
+// Windows can deny a directory rename while the last child handle closes.
+// Wait only for that move, never rebuild the store or replace a new sibling.
+#[cfg(windows)]
+fn rename_when_released(
+    from: &Path,
+    to: &Path,
+    mut wait: impl FnMut(std::time::Duration),
+) -> std::io::Result<()> {
+    for delay_ms in [1, 2, 4, 8, 16, 32, 64, 128, 256] {
+        match std::fs::rename(from, to) {
+            Err(err) if matches!(err.raw_os_error(), Some(5 | 32)) && !to.try_exists()? => {
+                wait(std::time::Duration::from_millis(delay_ms));
+            }
+            result => return result,
+        }
+    }
+    std::fs::rename(from, to)
+}
+
 /// Atomically swap `migrating_dir` into `store_dir`, moving the existing files
 /// aside to a retained backup directory. Returns the backup directory path.
 fn swap_in_migrated_store(store_dir: &Path, migrating_dir: &Path) -> RedDBResult<PathBuf> {
     let backup_dir = sibling_dir(store_dir, BACKUP_SUFFIX)?;
 
     // Move the pre-migration files aside (rollback point) …
-    std::fs::rename(store_dir, &backup_dir).map_err(RedDBError::Io)?;
+    rename_store_dir(store_dir, &backup_dir).map_err(RedDBError::Io)?;
     // … then move the migrated files into place. If this second step fails,
     // restore the original directory so the store is never left missing.
-    if let Err(err) = std::fs::rename(migrating_dir, store_dir) {
-        let _ = std::fs::rename(&backup_dir, store_dir);
+    if let Err(err) = rename_store_dir(migrating_dir, store_dir) {
+        if let Err(rollback) = rename_store_dir(&backup_dir, store_dir) {
+            return Err(RedDBError::Io(std::io::Error::new(
+                rollback.kind(),
+                format!(
+                    "migration install failed ({err}), could not restore {}: {rollback}",
+                    backup_dir.display()
+                ),
+            )));
+        }
         return Err(RedDBError::Io(err));
     }
 
@@ -320,6 +354,69 @@ fn auto_index_name(collection: &str, field: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn migration_waits_for_the_last_open_file_before_renaming() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let backup = dir.path().join("backup");
+        std::fs::create_dir(&source).unwrap();
+        let path = source.join(DATA_FILE);
+        std::fs::write(&path, b"original").unwrap();
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(path)
+            .unwrap();
+        let mut held = Some(file);
+        rename_when_released(&source, &backup, |_| {
+            assert!(source.exists() && !backup.exists());
+            drop(held.take());
+        })
+        .expect("move after the handle closes");
+        assert!(held.is_none());
+        assert!(!source.exists());
+        assert_eq!(std::fs::read(backup.join(DATA_FILE)).unwrap(), b"original");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn migration_restores_the_backup_when_a_file_stays_open() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let staged = dir.path().join("staged");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir(&staged).unwrap();
+        std::fs::write(source.join(DATA_FILE), b"original").unwrap();
+        let _held = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .share_mode(0)
+            .open(staged.join(DATA_FILE))
+            .unwrap();
+        let err = swap_in_migrated_store(&source, &staged).unwrap_err();
+        assert!(matches!(err, RedDBError::Io(e) if matches!(e.raw_os_error(), Some(5 | 32))));
+        assert_eq!(std::fs::read(source.join(DATA_FILE)).unwrap(), b"original");
+        assert!(staged.is_dir());
+        sibling_dir(&source, BACKUP_SUFFIX).expect("backup was restored");
+    }
+
+    #[test]
+    fn failed_install_restores_the_original_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let missing = dir.path().join("missing");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join(DATA_FILE), b"original").unwrap();
+        let backup = sibling_dir(&source, BACKUP_SUFFIX).unwrap();
+        let err = swap_in_migrated_store(&source, &missing).unwrap_err();
+        assert!(matches!(err, RedDBError::Io(e) if e.kind() == std::io::ErrorKind::NotFound));
+        assert_eq!(std::fs::read(source.join(DATA_FILE)).unwrap(), b"original");
+        assert!(!backup.exists());
+    }
 
     #[test]
     fn matching_counts_pass_mismatch_aborts() {

@@ -333,6 +333,7 @@ fn check_invariants_on(
 /// Statements that insert one row at a time into `ratings` and `side` and
 /// record the longest any of them waited.
 struct Writers {
+    progress: mpsc::Receiver<()>,
     stop: Arc<AtomicBool>,
     inserted: Arc<AtomicU64>,
     thread: std::thread::JoinHandle<Duration>,
@@ -343,6 +344,7 @@ impl Writers {
         let runtime = runtime.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let inserted = Arc::new(AtomicU64::new(0));
+        let (notify, progress) = mpsc::sync_channel(1);
         let thread = {
             let stop = Arc::clone(&stop);
             let inserted = Arc::clone(&inserted);
@@ -360,6 +362,8 @@ impl Writers {
                         longest = longest.max(started.elapsed());
                     }
                     inserted.fetch_add(1, Ordering::AcqRel);
+                    // Coalesce notifications without ever blocking the writer.
+                    let _ = notify.try_send(());
                     id += 1;
                     std::thread::sleep(Duration::from_millis(2));
                 }
@@ -368,12 +372,20 @@ impl Writers {
         };
         // Let them reach their steady pace before the checkpoint.
         while inserted.load(Ordering::Acquire) < 5 {
-            std::thread::sleep(Duration::from_millis(5));
+            progress.recv().expect("writer stopped during startup");
         }
         Self {
+            progress,
             stop,
             inserted,
             thread,
+        }
+    }
+
+    fn wait_for_progress(&self) {
+        let before = self.inserted.load(Ordering::Acquire);
+        while self.inserted.load(Ordering::Acquire) == before {
+            self.progress.recv().expect("concurrent writer stopped");
         }
     }
 
@@ -536,11 +548,7 @@ fn a_checkpoint_defers_a_table_a_scan_holds_and_writers_do_not_wait_for_it() {
         .expect("checkpoint");
     let checkpoint = started.elapsed();
     deadline.step("write while the deferred table is still pinned");
-    let at_checkpoint = writers.inserted.load(Ordering::Acquire);
-    while writers.inserted.load(Ordering::Acquire) == at_checkpoint {
-        assert!(!writers.thread.is_finished(), "concurrent writer stopped");
-        std::thread::sleep(Duration::from_millis(2));
-    }
+    writers.wait_for_progress();
     let (inserted_during, longest_wait) = writers.stop();
     eprintln!(
         "checkpoint with a scan held: {checkpoint:?}, longest statement wait {longest_wait:?}"
@@ -707,12 +715,24 @@ fn a_scan_that_never_ends_is_deferred_within_bounds_and_the_wal_stops_growing() 
         deadline.step(format!("writers before checkpoint {checkpoint}"));
         let writers = Writers::start(&runtime, ROWS + inserted);
         deadline.step(format!("checkpoint {checkpoint}"));
+        let due = runtime.db().store().deferral_due();
+        assert_eq!(due, checkpoint > 3);
+        let wait = if due {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_millis(50)
+        };
+        assert_eq!(super::deferrable_backing_wait(due), wait);
         let started = Instant::now();
         runtime
             .checkpoint_deferring_read_collections()
             .map(|deferred| deferred.expect("deferral available"))
             .expect("checkpoint");
         let took = started.elapsed();
+        deadline.step(format!(
+            "write after checkpoint {checkpoint} with the scan still pinned"
+        ));
+        writers.wait_for_progress();
         let (written, longest_wait) = writers.stop();
         inserted += written;
         eprintln!(
@@ -727,13 +747,18 @@ fn a_scan_that_never_ends_is_deferred_within_bounds_and_the_wal_stops_growing() 
         } else {
             Duration::from_millis(2_500)
         };
-        assert!(took < bound, "checkpoint {checkpoint} took {took:?}");
-        assert!(
-            longest_wait < bound,
-            "checkpoint {checkpoint}: a statement waited {longest_wait:?}"
-        );
+        if std::env::var_os("REDDB_TEST_WALL_BUDGETS").is_some() {
+            assert!(took < bound, "checkpoint {checkpoint} took {took:?}");
+            assert!(
+                longest_wait < bound,
+                "checkpoint {checkpoint}: a statement waited {longest_wait:?}"
+            );
+        }
         let stats = runtime.db().store().checkpoint_deferral_stats();
         assert_eq!(stats.deferrals_total, checkpoint);
+        assert_eq!(stats.deferred_collections, 1);
+        assert_eq!(stats.forced_publications_total, 0);
+        assert!(stats.retained_wal_bytes > 0);
         wal_bytes.push(stats.retained_wal_bytes);
     }
     assert!(
@@ -742,24 +767,20 @@ fn a_scan_that_never_ends_is_deferred_within_bounds_and_the_wal_stops_growing() 
     );
     assert_eq!(state(&runtime), expected(inserted));
 
-    // The WAL reaches its bound: the next checkpoint defers nothing and cuts
-    // it. As before deferral, it waits for the scan to install what it
-    // publishes; this scan ends a little later.
+    // Force the fallback while the scan still holds the base. Release it
+    // only after the copy has been made, just before installation.
     set_reader_deferral_wal_bytes_max_for_test(*wal_bytes.last().unwrap());
-    let release = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(1_500));
-        scan.release();
-    });
+    set_checkpoint_hook(move || scan.release());
     deadline.step("checkpoint at the WAL bound");
     runtime
         .checkpoint_deferring_read_collections()
         .map(|deferred| deferred.expect("deferral available"))
         .expect("checkpoint at the bound");
     set_reader_deferral_wal_bytes_max_for_test(0);
-    release.join().expect("release thread");
     assert!(of_ratings(take_deferred_collections()).is_empty());
-    take_republished_collections();
+    assert_eq!(of_ratings(take_republished_collections()).len(), 1);
     let stats = runtime.db().store().checkpoint_deferral_stats();
+    assert_eq!(stats.forced_publications_total, 1);
     assert_eq!(stats.deferred_collections, 0);
     assert_eq!(
         stats.retained_wal_bytes, 0,
@@ -2119,9 +2140,11 @@ fn a_first_base_left_uninstalled_then_a_delta_keeps_every_index() {
 /// deadlock, every read returns the right answer, and the indexes agree after.
 #[test]
 fn readers_of_a_table_while_it_is_copied_and_installed() {
-    let _deadline = Deadline::new("readers during a reserved copy", Duration::from_secs(600));
+    let deadline = Deadline::new("readers during a reserved copy", Duration::from_secs(600));
+    deadline.step("build wide store");
     let directory = tempfile::tempdir().expect("temporary store");
     let runtime = Arc::new(wide_store(directory.path()));
+    deadline.step("update wide rows");
     assert_eq!(
         runtime
             .execute_query("UPDATE wide SET grp = 1 WHERE id < 6000")
@@ -2130,9 +2153,11 @@ fn readers_of_a_table_while_it_is_copied_and_installed() {
         6_000
     );
     let stop = Arc::new(AtomicBool::new(false));
+    let (ready, started_workers) = mpsc::channel();
     let spawn = |work: Box<dyn Fn(&RedDBRuntime) + Send>, pause: Duration| {
         let runtime = Arc::clone(&runtime);
         let stop = Arc::clone(&stop);
+        let mut ready = Some(ready.clone());
         std::thread::spawn(move || {
             let (mut longest, mut done) = (Duration::ZERO, 0u64);
             while !stop.load(Ordering::Relaxed) {
@@ -2140,6 +2165,9 @@ fn readers_of_a_table_while_it_is_copied_and_installed() {
                 work(&runtime);
                 longest = longest.max(started.elapsed());
                 done += 1;
+                if let Some(tx) = ready.take() {
+                    tx.send(()).expect("report first operation");
+                }
                 std::thread::sleep(pause);
             }
             (longest, done)
@@ -2189,7 +2217,14 @@ fn readers_of_a_table_while_it_is_copied_and_installed() {
         }),
         Duration::from_millis(5),
     );
-    std::thread::sleep(Duration::from_millis(200));
+    // A fixed head start can expire before the first query has even run.
+    // Keep all four loops running while each completes its first operation.
+    drop(ready);
+    for count in 0..4 {
+        deadline.step(format!("start concurrent workload ({count}/4 ready)"));
+        started_workers.recv().expect("worker started");
+    }
+    deadline.step("copy and install with concurrent readers and writers");
     let started = Instant::now();
     let deferred = runtime
         .checkpoint_deferring_read_collections()
@@ -2199,6 +2234,7 @@ fn readers_of_a_table_while_it_is_copied_and_installed() {
     std::thread::sleep(Duration::from_millis(200));
     stop.store(true, Ordering::Relaxed);
     let report = |name: &str, handle: std::thread::JoinHandle<(Duration, u64)>| {
+        deadline.step(format!("join {name}"));
         let (longest, done) = handle.join().expect(name);
         eprintln!("  {name}: {done} done, longest {longest:?}");
         longest
@@ -2216,6 +2252,7 @@ fn readers_of_a_table_while_it_is_copied_and_installed() {
         longest_write < took + Duration::from_secs(2),
         "a write waited {longest_write:?}"
     );
+    deadline.step("verify both tables after publication");
     check_invariants_on(
         &runtime,
         &["wide".to_string(), "other".to_string()],
@@ -2326,6 +2363,19 @@ fn a_reader_of_two_tables_does_not_deadlock_a_copy_that_cannot_be_deferred() {
     );
 }
 
+thread_local! {
+    static READER_WAITS: std::cell::RefCell<Option<Vec<(super::ReaderWaits, Duration)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn record_reader_wait(budget: super::ReaderWaits, wait: Duration) {
+    READER_WAITS.with_borrow_mut(|trace| {
+        if let Some(waits) = trace {
+            waits.push((budget, wait));
+        }
+    });
+}
+
 /// Once deferral is due, each wait for a reader with the writers held is a
 /// second; one per held table took a checkpoint with many held tables past
 /// the 30 s an HTTP handler has. All of them come out of one budget, and the
@@ -2393,6 +2443,7 @@ fn a_due_checkpoint_waits_for_many_held_tables_within_one_budget() {
         change(round);
     }
     assert!(runtime.db().store().deferral_due(), "deferral must be due");
+    READER_WAITS.set(Some(Vec::new()));
     let started = Instant::now();
     let deferred = runtime
         .checkpoint_deferring_read_collections()
@@ -2401,12 +2452,27 @@ fn a_due_checkpoint_waits_for_many_held_tables_within_one_budget() {
     let took = started.elapsed();
     eprintln!("due checkpoint: {took:?}, deferred {deferred:?}");
     assert_eq!(deferred.len(), TABLES, "{deferred:?}");
-    // A second for each of the six tables without the budget; three in all
-    // with it, on top of the work the earlier checkpoints took.
-    assert!(
-        took < work + Duration::from_millis(3_800),
-        "the due checkpoint took {took:?} with {TABLES} held tables, the earlier ones {work:?}"
-    );
+    // Check the actual deadline shared by the six tables even when the host
+    // suspends this process in the middle of the checkpoint.
+    let waits = READER_WAITS.take().unwrap();
+    assert!(waits.len() >= TABLES, "{waits:?}");
+    let deadline = waits[0].0.until;
+    let total = Duration::from_secs(3);
+    assert!((started + total..=started + took + total).contains(&deadline));
+    let mut remaining = Duration::from_secs(1);
+    for (budget, wait) in waits {
+        assert_eq!(budget.until, deadline);
+        assert_eq!(budget.step, Duration::from_secs(1));
+        assert!(wait <= remaining);
+        remaining = wait;
+    }
+    assert_eq!(remaining, Duration::ZERO);
+    if std::env::var_os("REDDB_TEST_WALL_BUDGETS").is_some() {
+        assert!(
+            took < work + Duration::from_millis(3_800),
+            "the due checkpoint took {took:?} with {TABLES} held tables, the earlier ones {work:?}"
+        );
+    }
     for scan in scans {
         scan.release();
     }

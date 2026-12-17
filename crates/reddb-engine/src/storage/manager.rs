@@ -4105,12 +4105,35 @@ mod tests {
                 Err(std::io::Error::other("not read").into())
             }
         }
-        // A reader that holds the base for longer than the shortest wait.
-        let scan = std::time::Duration::from_millis(250);
-        for (rows, outwaits) in [(40_000u64, true), (3, false)] {
+        use std::time::Duration;
+        let scan = Duration::from_millis(250);
+        let timed = std::env::var_os("REDDB_TEST_WALL_BUDGETS").is_some();
+        for (rows, wait_ms, outwaits) in [(40_000u64, 1_000, true), (3, 50, false)] {
             let manager = Arc::new(SegmentManager::new("rows"));
             manager.install_backing(Arc::new(Empty), 7, 1, 128 * 1024, rows);
             assert_eq!(manager.count() as u64, rows);
+            let wait = manager.backing_delta_wait(Duration::MAX);
+            assert_eq!(wait, Duration::from_millis(wait_ms));
+            assert_eq!(wait > scan, outwaits);
+            assert_eq!(manager.backing_delta_wait(scan), wait.min(scan));
+
+            // Under load the caller may not run until after a timed reader
+            // has already left. Hold the base through the actual refusal,
+            // then require the same delta to succeed once the reader leaves.
+            if !timed {
+                let base = manager.backing.read();
+                let writer = Arc::clone(&manager);
+                let blocked = std::thread::spawn(move || {
+                    writer.try_with_unshared_backing_delta(7, 8, |_| ((), None))
+                });
+                assert!(blocked.join().expect("writer").is_none());
+                drop(base);
+                assert!(manager
+                    .try_with_unshared_backing_delta(7, 8, |_| ((), None))
+                    .is_some());
+                continue;
+            }
+
             let (reading, started) = std::sync::mpsc::channel();
             let reader = {
                 let manager = Arc::clone(&manager);

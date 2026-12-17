@@ -332,7 +332,6 @@ mod tests {
     use crate::{RedDBOptions, StorageDeployPreset};
     use std::path::{Path, PathBuf};
     use std::process::{Command, ExitCode};
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{mpsc, Arc};
     use std::thread;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -553,70 +552,69 @@ mod tests {
         let free_before = pager
             .free_page_count()
             .expect("free pages before checkpoint");
-        let checkpoint_finished = Arc::new(AtomicBool::new(false));
-        let completion_order = Arc::new(AtomicUsize::new(0));
+        let (publishing_tx, publishing_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
         let checkpoint = {
             let runtime = Arc::clone(&runtime);
-            let checkpoint_finished = Arc::clone(&checkpoint_finished);
-            let completion_order = Arc::clone(&completion_order);
             thread::spawn(move || {
+                let store = runtime.db().store();
+                crate::storage::unified::store::set_checkpoint_hook(move || {
+                    assert!(store.vault_publication_lock.is_owned_by_current_thread());
+                    publishing_tx.send(()).expect("report publication");
+                    release_rx
+                        .recv_timeout(Duration::from_secs(120))
+                        .expect("release checkpoint");
+                });
                 runtime.checkpoint().expect("concurrent checkpoint");
-                completion_order
-                    .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
-                    .expect("checkpoint completes first");
-                checkpoint_finished.store(true, Ordering::SeqCst);
             })
         };
 
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        while pager.page_count().expect("checkpoint page progress") <= pages_before
-            && pager
-                .free_page_count()
-                .expect("checkpoint free-page progress")
-                == free_before
-        {
-            assert!(
-                !checkpoint_finished.load(Ordering::SeqCst),
-                "checkpoint finished before exposing an in-flight publication window"
-            );
-            assert!(
-                std::time::Instant::now() < deadline,
-                "checkpoint did not reach page publication"
-            );
-            thread::yield_now();
-        }
-
+        publishing_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("checkpoint reached page publication");
+        assert!(
+            pager.page_count().expect("checkpoint page progress") > pages_before
+                || pager.free_page_count().expect("free-page progress") != free_before
+        );
+        let (waiting_tx, waiting_rx) = mpsc::channel();
         let (promotion_tx, promotion_rx) = mpsc::channel();
         let promotion = {
             let runtime = Arc::clone(&runtime);
-            let completion_order = Arc::clone(&completion_order);
             thread::spawn(move || {
-                let response = RedDBServer::new((*runtime).clone())
-                    .handle_admin_failover_promote(promote_request());
-                let order = completion_order.fetch_add(1, Ordering::SeqCst) + 1;
+                let server = RedDBServer::new((*runtime).clone());
+                runtime
+                    .db()
+                    .store()
+                    .observe_replication_read_wait(waiting_tx);
+                let response = server.handle_admin_failover_promote(promote_request());
                 promotion_tx
-                    .send((response.status, response.body.to_vec(), order))
+                    .send((response.status, response.body.to_vec()))
                     .expect("report promotion result");
             })
         };
 
+        // The handler reads the applied LSN under the checkpoint's publication
+        // lock. Wait for actual contention before checking for an early reply.
+        waiting_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("promotion reached the replication progress read");
         assert!(
-            promotion_rx
-                .recv_timeout(Duration::from_millis(10))
-                .is_err(),
+            matches!(
+                promotion_rx.recv_timeout(Duration::from_millis(10)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
             "promotion returned while checkpoint publication was still in flight"
         );
+        assert!(runtime.is_replica());
+        release_tx.send(()).expect("allow checkpoint to publish");
         checkpoint.join().expect("checkpoint thread");
-        let (status, body, promotion_order) = promotion_rx
+        let (status, body) = promotion_rx
             .recv_timeout(Duration::from_secs(10))
             .expect("promotion completes after checkpoint");
         promotion.join().expect("promotion thread");
         let body = String::from_utf8(body).expect("promotion response body");
         assert_eq!(status, 200, "{body}");
-        assert_eq!(
-            promotion_order, 2,
-            "checkpoint must publish before promotion"
-        );
+        assert!(!runtime.is_replica());
 
         let history = runtime
             .primary_replica_timeline_history()

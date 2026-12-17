@@ -292,7 +292,17 @@ fn wait_count(rows: &[((String, String), u64)], scope: &str, queue: &str) -> u64
 }
 
 async fn wait_for_waiters(runtime: &RedDBRuntime, scope: &str, queue: &str, target: u64) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    wait_for_waiters_within(runtime, scope, queue, target, Duration::from_secs(3)).await;
+}
+
+async fn wait_for_waiters_within(
+    runtime: &RedDBRuntime,
+    scope: &str,
+    queue: &str,
+    target: u64,
+    budget: Duration,
+) {
+    let deadline = std::time::Instant::now() + budget;
     while std::time::Instant::now() < deadline {
         let snap = runtime.queue_telemetry_snapshot();
         if wait_count(&snap.wait_started, scope, queue) >= target {
@@ -450,14 +460,24 @@ async fn multiple_waiters_single_delivery_uses_normal_arbitration() {
         .expect("create group");
 
     let mut client = connect_and_handshake(server.addr).await;
+    // The server starts the deadline before the first blocking probe. Under
+    // load, give all five probes time to park before testing arbitration.
+    let (wait_ms, registration) = if std::env::var_os("REDDB_TEST_WALL_BUDGETS").is_some() {
+        (700, Duration::from_secs(3))
+    } else {
+        (15_000, EXCHANGE_TIMEOUT)
+    };
+    let mut pending = std::collections::BTreeSet::new();
     for i in 0..5u16 {
+        let correlation = 100 + u64::from(i);
+        pending.insert((correlation, i + 1));
         write_frame(
             &mut client,
-            &queue_wait_open(100 + u64::from(i), i + 1, "jobs", &format!("c{i}")),
+            &queue_wait_open_with(correlation, i + 1, "jobs", &format!("c{i}"), 1, wait_ms),
         )
         .await;
     }
-    wait_for_waiters(&server.runtime, "", "jobs", 5).await;
+    wait_for_waiters_within(&server.runtime, "", "jobs", 5, registration).await;
 
     server
         .runtime
@@ -468,6 +488,10 @@ async fn multiple_waiters_single_delivery_uses_normal_arbitration() {
     let mut timed_out = 0usize;
     for _ in 0..5 {
         let frame = read_frame(&mut client).await;
+        assert!(
+            pending.remove(&(frame.correlation_id, frame.stream_id)),
+            "duplicate or unexpected waiter response: {frame:?}"
+        );
         match frame.kind {
             MessageKind::QueueEventPush => {
                 pushed += 1;

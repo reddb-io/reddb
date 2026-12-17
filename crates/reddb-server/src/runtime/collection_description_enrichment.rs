@@ -213,7 +213,7 @@ mod tests {
     use crate::auth::store::AuthStore;
     use crate::auth::AuthConfig;
     use crate::RedDBOptions;
-    use std::io::{Read, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
 
     #[test]
@@ -263,6 +263,37 @@ mod tests {
         assert!(state.sender.is_some());
     }
 
+    // A response sent with part of the request still unread can be lost to a TCP reset.
+    fn read_provider_request(mut input: impl BufRead) {
+        let mut line = String::new();
+        input.read_line(&mut line).expect("request line");
+        assert!(line.contains("/chat/completions"), "{line}");
+        let mut length = None;
+        loop {
+            line.clear();
+            assert_ne!(input.read_line(&mut line).unwrap(), 0, "incomplete headers");
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((key, value)) = line.split_once(':') {
+                if key.eq_ignore_ascii_case("content-length") {
+                    length = Some(value.trim().parse::<usize>().expect("content length"));
+                }
+            }
+        }
+        let mut body = [0; 8192];
+        let len = length.expect("JSON request length");
+        assert!((1..=body.len()).contains(&len));
+        input.read_exact(&mut body[..len]).expect("request body");
+    }
+
+    #[test]
+    fn provider_reads_the_complete_request_across_short_reads() {
+        let mut data = &b"POST /v1/chat/completions HTTP/1.1\r\ncontent-length: 2\r\n\r\n{}"[..];
+        read_provider_request(BufReader::with_capacity(1, &mut data));
+        assert!(data.is_empty());
+    }
+
     #[test]
     fn configured_inference_provider_enriches_missing_descriptions() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("mock provider");
@@ -275,13 +306,12 @@ mod tests {
             while std::time::Instant::now() < deadline {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        // Windows can inherit the listener's nonblocking mode.
+                        stream.set_nonblocking(false).expect("blocking provider");
                         stream
                             .set_read_timeout(Some(Duration::from_secs(2)))
                             .unwrap();
-                        let mut request = [0_u8; 8192];
-                        let read = stream.read(&mut request).expect("provider request");
-                        let request = String::from_utf8_lossy(&request[..read]);
-                        assert!(request.contains("/chat/completions"), "{request}");
+                        read_provider_request(BufReader::new((&stream).take(8192)));
                         let body = r#"{"choices":[{"message":{"content":"{\"collection\":\"Reading contacts\",\"columns\":{\"email\":\"Contact email\",\"amount\":\"Suggested amount\"}}"}}],"model":"gpt-test"}"#;
                         let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                         stream

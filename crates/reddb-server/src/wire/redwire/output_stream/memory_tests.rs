@@ -283,13 +283,20 @@ async fn cancelling_a_full_queue_send_releases_only_its_own_buffer() {
 #[tokio::test]
 async fn socket_blocked_by_slow_reader_retains_charge_then_drains_on_clean_close() {
     let runtime = runtime();
+    // A one-byte duplex requires over 131,000 reader/writer handoffs. Measure
+    // the original five-second budget only on the controlled host.
+    let budget = if std::env::var_os("REDDB_TEST_WALL_BUDGETS").is_some() {
+        Duration::from_secs(5)
+    } else {
+        Duration::from_secs(300)
+    };
     let (tx, rx) = tokio::sync::mpsc::channel(4);
     let sender = FrameTx::new(tx, Arc::clone(&runtime));
     let (writer, mut peer) = tokio::io::duplex(1);
     let task = sender.spawn_writer(rx, writer);
     sender.send_frame(reply(128 * 1024)).await.unwrap();
     let mut received = vec![0; 1];
-    timeout(Duration::from_secs(5), peer.read_exact(&mut received))
+    timeout(budget, peer.read_exact(&mut received))
         .await
         .unwrap()
         .unwrap();
@@ -299,14 +306,11 @@ async fn socket_blocked_by_slow_reader_retains_charge_then_drains_on_clean_close
         "socket cannot write the rest until peer reads"
     );
     drop(sender);
-    timeout(Duration::from_secs(5), peer.read_to_end(&mut received))
+    timeout(budget, peer.read_to_end(&mut received))
         .await
         .unwrap()
         .unwrap();
-    timeout(Duration::from_secs(5), task)
-        .await
-        .unwrap()
-        .unwrap();
+    timeout(budget, task).await.unwrap().unwrap();
     let (decoded, used) = decode_frame(&received).unwrap();
     assert_eq!(used, received.len());
     assert_eq!(decoded.payload, vec![b'x'; 128 * 1024]);

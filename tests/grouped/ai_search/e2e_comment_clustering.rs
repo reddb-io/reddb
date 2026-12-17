@@ -9,7 +9,7 @@ use std::net::{TcpListener, TcpStream};
 use std::thread;
 use std::time::Duration;
 
-use super::support::{env_lock, PersistentRuntime};
+use super::support::{with_provider_process, PersistentRuntime};
 
 const COMMENTS_PER_TOPIC: usize = 20;
 const TOPIC_COUNT: usize = 10;
@@ -75,71 +75,21 @@ fn rt() -> PersistentRuntime {
     super::support::persistent_test_runtime("ai-comment-clustering")
 }
 
-struct EnvGuard {
-    saved: Vec<(&'static str, Option<String>)>,
-}
-
-impl EnvGuard {
-    fn set(vars: &[(&'static str, String)]) -> Self {
-        let mut saved = Vec::new();
-        for (key, value) in vars {
-            saved.push((*key, std::env::var(key).ok()));
-            unsafe {
-                std::env::set_var(key, value);
-            }
-        }
-        Self { saved }
-    }
-}
-
-impl Drop for EnvGuard {
-    fn drop(&mut self) {
-        for (key, value) in self.saved.drain(..).rev() {
-            match value {
-                Some(value) => unsafe {
-                    std::env::set_var(key, value);
-                },
-                None => unsafe {
-                    std::env::remove_var(key);
-                },
-            }
-        }
-    }
-}
-
-fn spawn_reddb_http(rt: RedDBRuntime) -> String {
-    let server = RedDBServer::new(rt);
-    let listener = TcpListener::bind("127.0.0.1:0").expect("http listener should bind");
-    let addr = listener
-        .local_addr()
-        .expect("http listener should expose a local addr");
-
-    thread::spawn(move || {
-        let _ = server.serve_on(listener);
-    });
-
-    format!("http://{addr}")
-}
-
-fn http_post_json(url: &str, payload: &JsonValue) -> JsonValue {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(15)))
-        .http_status_as_error(false)
-        .build()
-        .into();
+fn http_post_json(agent: &ureq::Agent, url: &str, payload: &JsonValue) -> JsonValue {
     let body = to_string(payload).expect("payload should serialize");
     let response = agent
         .post(url)
         .header("content-type", "application/json")
         .send(body);
 
-    let body = match response {
-        Ok(mut resp) => resp
-            .body_mut()
-            .read_to_string()
-            .expect("response body should read"),
-        Err(err) => panic!("http request failed: {url}\nerror: {err}"),
-    };
+    let mut response =
+        response.unwrap_or_else(|err| panic!("http request failed: {url}\nerror: {err}"));
+    let status = response.status().as_u16();
+    let body = response
+        .body_mut()
+        .read_to_string()
+        .expect("response body should read");
+    assert_eq!(status, 200, "{url}: {body}");
     from_str(&body).expect("response should be valid json")
 }
 
@@ -432,22 +382,38 @@ fn grouped_cluster_prompts(assignments: &[ClusterAssignment]) -> (Vec<i32>, Vec<
 
 #[test]
 fn e2e_comments_embedding_cluster_label_and_writeback() {
-    let _env_lock = env_lock().lock().expect("env lock should be available");
-    let (api_base, mock_ai) = spawn_mock_openai_server();
-    let _env = EnvGuard::set(&[
-        ("REDDB_AI_PROVIDER", "openai".to_string()),
-        ("REDDB_OPENAI_API_BASE", api_base),
-        ("REDDB_OPENAI_API_KEY", "test-key".to_string()),
-        (
-            "REDDB_OPENAI_EMBEDDING_MODEL",
-            "text-embedding-3-small".to_string(),
-        ),
-        ("REDDB_OPENAI_PROMPT_MODEL", "gpt-4.1-mini".to_string()),
-    ]);
+    with_provider_process(Some(spawn_mock_openai_server), check_comment_pipeline);
+}
 
+fn check_comment_pipeline() {
     let rt = rt();
     seed_comments(rt.runtime());
-    let http_base = spawn_reddb_http(rt.clone_runtime());
+    let listener = TcpListener::bind("127.0.0.1:0").expect("local HTTP listener");
+    let http_base = format!("http://{}", listener.local_addr().unwrap());
+    let server = RedDBServer::new(rt.clone_runtime());
+    // Use the normal server deadline and original client budget when measuring.
+    // In the concurrent suite both ends use only a deadlock watchdog.
+    let (server, request_limit) = if std::env::var_os("REDDB_TEST_WALL_BUDGETS").is_some() {
+        (server, Duration::from_secs(15))
+    } else {
+        let watchdog = Duration::from_secs(300);
+        (server.with_handler_timeout(watchdog), watchdog)
+    };
+    let edge = thread::spawn(move || server.serve_one_on(listener));
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(request_limit))
+        .build()
+        .into();
+    // Use the same real HTTP connection for readiness and all three requests.
+    // Server startup must finish before the embedding request starts.
+    let mut ready = agent
+        .get(format!("{http_base}/health/ready"))
+        .call()
+        .expect("HTTP ready");
+    assert_eq!(ready.status().as_u16(), 200);
+    ready.body_mut().read_to_vec().expect("readiness body");
+    drop(ready);
     let query = rt.runtime();
 
     let embedding_payload: JsonValue = from_str(
@@ -468,7 +434,11 @@ fn e2e_comments_embedding_cluster_label_and_writeback() {
         }"#,
     )
     .expect("embedding payload json");
-    let embeddings = http_post_json(&format!("{http_base}/ai/embeddings"), &embedding_payload);
+    let embeddings = http_post_json(
+        &agent,
+        &format!("{http_base}/ai/embeddings"),
+        &embedding_payload,
+    );
     assert_eq!(
         embeddings.get("ok").and_then(JsonValue::as_bool),
         Some(true),
@@ -492,7 +462,11 @@ fn e2e_comments_embedding_cluster_label_and_writeback() {
         }"#,
     )
     .expect("cluster payload json");
-    let clusters = http_post_json(&format!("{http_base}/vectors/cluster"), &cluster_payload);
+    let clusters = http_post_json(
+        &agent,
+        &format!("{http_base}/vectors/cluster"),
+        &cluster_payload,
+    );
     assert_eq!(
         clusters.get("ok").and_then(JsonValue::as_bool),
         Some(true),
@@ -521,7 +495,9 @@ fn e2e_comments_embedding_cluster_label_and_writeback() {
             JsonValue::Array(prompts.into_iter().map(JsonValue::String).collect()),
         ),
     ]);
-    let labels = http_post_json(&format!("{http_base}/ai/prompt"), &prompt_payload);
+    let labels = http_post_json(&agent, &format!("{http_base}/ai/prompt"), &prompt_payload);
+    drop(agent);
+    edge.join().expect("HTTP thread").expect("serve pipeline");
     let outputs = labels
         .get("outputs")
         .and_then(JsonValue::as_array)
@@ -589,8 +565,4 @@ fn e2e_comments_embedding_cluster_label_and_writeback() {
     expected_categories.sort();
 
     assert_eq!(seen_categories, expected_categories);
-
-    mock_ai
-        .join()
-        .expect("mock ai server thread should exit cleanly");
 }

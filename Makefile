@@ -17,7 +17,8 @@ help:
 	@echo "  make release       - Build optimized release version"
 	@echo "  make test          - Run the fast local test layer"
 	@echo "  make test-fast     - Run unit/bin tests plus curated smoke/regression integration targets"
-	@echo "  make test-full     - Run all non-ignored Rust tests"
+	@echo "  make test-full     - Run Rust tests and the isolated latency checks"
+	@echo "  make test-wall-budgets - Run the latency checks alone on an idle host"
 	@echo "  make test-nextest  - Run the whole suite under cargo-nextest (per-test timeout)"
 	@echo "  make test-nextest-lib - Run the fast lib (unit) lane under cargo-nextest"
 	@echo "  make test-nextest-e2e - Run the e2e (integration) lane under cargo-nextest"
@@ -86,12 +87,18 @@ test-fast:
 
 test-full:
 	./scripts/cargo-fast.sh test --locked
+	$(MAKE) test-wall-budgets
+
+.PHONY: test-wall-budgets
+test-wall-budgets:
+	bash scripts/test-wall-budgets.sh
 
 # cargo-nextest lanes (issue #973). nextest enforces per-test process isolation
 # and a hard per-test timeout (see .config/nextest.toml) so a hung test is
 # killed and reported instead of stalling the run. See docs/legacy/testing/nextest-lanes.md.
 test-nextest:
 	./scripts/cargo-fast.sh nextest run --workspace --locked
+	$(MAKE) test-wall-budgets
 
 # Lib lane: fast in-crate unit tests only.
 test-nextest-lib:
