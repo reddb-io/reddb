@@ -1,4 +1,4 @@
-use super::{LiveClusterCoordinator, WireRangeOwnership};
+use super::{CollectionId, LiveClusterCoordinator, RangeId, RangeRole, WireRangeOwnership};
 use parking_lot::{Mutex, RwLock};
 use reddb_file::control_store::{
     load_range_installs, persist_range_installs, PendingRangeInstalls,
@@ -125,6 +125,23 @@ impl LiveClusterCoordinator {
             .read()
             .pending
             .contains_key(collection)
+    }
+
+    // Displacement leaves the fence in place for a future reassignment.
+    // A new mirror may already be installing before catalog admission.
+    pub(super) fn only_displaced_installs(&self, collection: &CollectionId) -> bool {
+        let catalog = self.catalog.read();
+        let state = self.snapshot_installs.state.read();
+        let Some(pending) = state.pending.get(collection.as_str()) else {
+            return false;
+        };
+        let mirrors = self.range_mirrors.lock();
+        pending.keys().all(|&id| {
+            catalog
+                .range(collection, RangeId::new(id))
+                .is_some_and(|range| range.role_of(&self.local_identity) == RangeRole::NoCopy)
+                && !mirrors.contains_key(&(collection.as_str().to_owned(), id))
+        })
     }
 
     pub(crate) fn collection_read_generation(&self, collection: &str) -> ReadGeneration {

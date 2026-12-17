@@ -6753,7 +6753,9 @@ impl LiveClusterCoordinator {
                 };
                 // A projection can omit (or alias another column as) the shard
                 // key. During a reset we must prove every row belongs to us.
-                if generation.pending || generation != self.collection_read_generation(coll_name) {
+                let needs_explicit_key = generation.pending
+                    && (hidden.is_none() || !self.only_displaced_installs(coll_id));
+                if needs_explicit_key || generation != self.collection_read_generation(coll_name) {
                     let projects_key = parsed_tq.as_ref().is_some_and(|tq| {
                         tq.select_items.iter().any(|item| match item {
                             SelectItem::Wildcard => true,
@@ -13964,6 +13966,61 @@ mod tests {
         installs.finish(None, "kv", 0, split).unwrap();
         assert!(peer.range_install_incomplete("kv", 2));
         assert!(!peer.range_install_incomplete("kv", 0));
+    }
+
+    #[test]
+    fn displaced_mirror_fence_does_not_block_document_projections() {
+        let rt = RedDBRuntime::in_memory().unwrap();
+        rt.execute_query(r#"CREATE DOCUMENT "kv""#).unwrap();
+        rt.execute_query(r#"INSERT INTO "kv" DOCUMENT VALUES ({"pet":1,"anexo":"Luna"})"#)
+            .unwrap();
+        let (peer, lower, upper) = two_mirrored_ranges(rt.clone());
+        assert!(peer.runtime.set(rt).is_ok());
+        peer.shard_columns
+            .write()
+            .insert("kv".into(), DOCUMENT_SHARD_COLUMN.into());
+        // A document without an explicit id routes by the null key.
+        let slot = hash_shard_key_to_slot(&native_document_key(&Value::Null)).value();
+        let (owned, mirror) = if slot < 8192 {
+            (lower, upper)
+        } else {
+            (upper, lower)
+        };
+        let apply = |range: &RangeOwnership| {
+            peer.apply_catalog_event(ClusterCatalogEvent::UpdateRange {
+                range: WireRangeOwnership::from_range(range),
+            });
+        };
+        let other = node_identity_for_id("node-3");
+        apply(&owned.transfer_to(peer.local_identity.clone(), [other.clone()]));
+        let wire = WireRangeOwnership::from_range(&mirror);
+        peer.snapshot_installs
+            .begin(None, "kv", wire.range_id, wire.slot_end)
+            .unwrap();
+        let read = |sql: &str| peer.intercept_query(sql, &[], None, 0, true);
+        let scan = r#"SELECT anexo FROM "kv" LIMIT 5"#;
+        let blocked = || {
+            assert!(matches!(
+                read(scan),
+                Err(RedDBError::Query(msg)) if msg == SCATTER_UNAVAILABLE
+            ));
+        };
+        blocked();
+        let removed = mirror.update_replicas([other.clone()]);
+        apply(&removed);
+        let count = read(r#"SELECT COUNT(*) FROM "kv""#).unwrap().unwrap();
+        assert_eq!(extract_count_star(&count), Some(1));
+        for sql in [scan, r#"SELECT anexo FROM "kv" WHERE pet = 1 LIMIT 5"#] {
+            let result = read(sql).unwrap().unwrap().result;
+            assert_eq!(result.records.len(), 1);
+            assert_eq!(result.records[0].get("anexo"), Some(&Value::text("Luna")));
+            assert_eq!(result.columns, ["anexo"]);
+        }
+        assert!(peer.range_install_incomplete("kv", wire.range_id));
+        let _staged = peer.range_mirror_state("kv", wire.range_id);
+        blocked();
+        apply(&removed.update_replicas([peer.local_identity.clone(), other]));
+        blocked();
     }
 
     #[test]
