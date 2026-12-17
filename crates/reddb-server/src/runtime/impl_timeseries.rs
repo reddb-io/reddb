@@ -461,10 +461,15 @@ impl RedDBRuntime {
         let registry = db.hypertables();
         for spec in registry.list() {
             let name = &spec.name;
+            let Some(contract) = db.collection_contract_arc(name) else {
+                continue;
+            };
             if spec.default_ttl_ns.is_some()
-                || !db.collection_contract(name).is_some_and(|c| {
-                    c.append_only && c.analytical_storage.is_some_and(|cfg| cfg.columnar)
-                })
+                || !contract.append_only
+                || !contract
+                    .analytical_storage
+                    .as_ref()
+                    .is_some_and(|cfg| cfg.columnar)
             {
                 continue;
             }
@@ -489,7 +494,7 @@ impl RedDBRuntime {
                 continue;
             }
             if let Some((proof, seal)) =
-                verified_projection(self, &registry, &spec, &chunks, &manager)
+                verified_projection(self, &registry, &spec, &chunks, &manager, &contract)
             {
                 if let Some(seal) = seal {
                     registry.remember_projection_seal(name, seal);
@@ -1264,16 +1269,21 @@ fn projection_seal(
     image: (u32, [u8; 32]),
     spec: &crate::storage::timeseries::HypertableSpec,
     chunks: &[crate::storage::timeseries::ChunkMeta],
-    manager: &crate::storage::unified::SegmentManager,
+    contract: &crate::physical::CollectionContract,
     proof: &SqlProjection,
 ) -> Option<ProjectionSeal> {
     let mut hash = blake3::Hasher::new_derive_key("RedDB paged SQL projection v1");
     hash.update(&image.0.to_le_bytes());
     hash.update(&image.1);
-    let schema = manager.column_schema();
-    let columns = schema.as_deref().map(Vec::as_slice).unwrap_or_default();
-    hash.update(&(columns.len() as u64).to_le_bytes());
-    for name in [&spec.name, &spec.time_column].into_iter().chain(columns) {
+    // Paged records carry their own names. The manager's inferred column
+    // cache is populated by writes and can be empty on a clean reopen.
+    hash.update(&contract.version.to_le_bytes());
+    hash.update(&(contract.declared_columns.len() as u64).to_le_bytes());
+    let fields = contract
+        .declared_columns
+        .iter()
+        .flat_map(|col| [&col.name, &col.data_type]);
+    for name in [&spec.name, &spec.time_column].into_iter().chain(fields) {
         hash.update(&(name.len() as u64).to_le_bytes());
         hash.update(name.as_bytes());
     }
@@ -1309,6 +1319,7 @@ fn verified_projection(
     spec: &crate::storage::timeseries::HypertableSpec,
     chunks: &[crate::storage::timeseries::ChunkMeta],
     manager: &Arc<crate::storage::unified::SegmentManager>,
+    contract: &crate::physical::CollectionContract,
 ) -> Option<(SqlProjection, Option<ProjectionSeal>)> {
     let backing_revision = manager.has_backing().then(|| manager.backing_revision());
     let pin = if backing_revision.is_some() {
@@ -1344,7 +1355,7 @@ fn verified_projection(
     if let (Some(image), Some(saved)) = (image, registry.projection_seal(&spec.name)) {
         proof.writer_range = saved.writer_range;
         proof.sum_exact = saved.sum_exact;
-        if projection_seal(image, spec, chunks, manager, &proof)? == saved {
+        if projection_seal(image, spec, chunks, contract, &proof)? == saved {
             return current(&proof).then_some((proof, None));
         }
         proof.writer_range = None;
@@ -1417,7 +1428,7 @@ fn verified_projection(
     if !remaining.is_empty() || !current(&proof) {
         return None;
     }
-    let seal = image.and_then(|id| projection_seal(id, spec, chunks, manager, &proof));
+    let seal = image.and_then(|id| projection_seal(id, spec, chunks, contract, &proof));
     Some((proof, seal))
 }
 
