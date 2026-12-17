@@ -20,7 +20,7 @@ const VALID: u32 = u32::MAX;
 const EXACT: u64 = 1 << 53;
 
 #[derive(Clone, Serialize, Deserialize)]
-pub(super) struct Frame {
+pub(super) struct ProjectionFrame {
     page: u32,
     len: u32,
     hash: String,
@@ -39,7 +39,7 @@ pub(super) struct Column {
     pub name: String,
     id: u32,
     pub exact: bool,
-    pub frames: Vec<Frame>,
+    pub frames: Vec<ProjectionFrame>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -151,7 +151,7 @@ impl Manifest {
     }
 }
 
-impl Frame {
+impl ProjectionFrame {
     fn location(&self) -> Option<PageLocation> {
         (self.page != 0 && self.len as usize <= MAX_FRAME_BYTES)
             .then(|| PageLocation::new(self.page, 0, self.len))
@@ -239,7 +239,7 @@ impl Buffer {
             return None;
         }
         let loc = db.write_column_block_page(&bytes).ok()?;
-        col.frames.push(Frame {
+        col.frames.push(ProjectionFrame {
             page: loc.page_id,
             len: loc.length,
             hash: blake3::hash(&bytes).to_hex().to_string(),
