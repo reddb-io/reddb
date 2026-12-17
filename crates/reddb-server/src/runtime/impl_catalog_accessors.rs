@@ -300,6 +300,7 @@ impl RedDBRuntime {
                 .persist_metadata()
                 .map_err(|err| RedDBError::Engine(err.to_string()))?;
         }
+        self.project_sql_tables();
         checkpoint_phase(started, "complete");
         Ok(())
     }

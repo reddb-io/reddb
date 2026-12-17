@@ -11,6 +11,9 @@
 //! `execute_runtime_table_query` when any projection is an aggregate
 //! function.
 
+#[path = "table_scan.rs"]
+pub(crate) mod table_scan;
+
 use reddb_engine::query::planning::aggregation::{
     prepare_aggregate_runtime_plan, validate_aggregate_projection_shape_with_host,
     AggregateGroupBinding, AggregateShapeHost,
@@ -831,7 +834,7 @@ fn aggregate_rows(
         }
     }
 
-    if columnar
+    if (columnar || (declared_table && declared_schema))
         && !has_group_by
         && !sensitive_query
         && indexed.is_none()
@@ -842,7 +845,12 @@ fn aggregate_rows(
         && query.expand.is_none()
         && !crate::runtime::function_budget::stored_function_active()
     {
-        if let Some(state) = columnar_range_state(
+        let scan = if columnar {
+            columnar_range_state
+        } else {
+            table_scan::execute
+        };
+        if let Some(state) = scan(
             db,
             query,
             &manager,

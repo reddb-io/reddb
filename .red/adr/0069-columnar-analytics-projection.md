@@ -38,6 +38,23 @@ concatenation. Mutable `table` collections require delete-vector/visibility
 reconciliation over columnar segments and are a later extension, not part of
 the initial contract.
 
+**Mutable table extension (2026-12-17).** Ordinary CREATE TABLE can use a
+complete, clean primary image on embedded standalone paged databases. The
+checkpoint may derive independent signed integer RDCC frames in groups of
+2,048 rows. Tables below 4,096 rows are skipped. The existing projection
+floor can raise this threshold, and a zero checkpoint emission budget disables
+the optimization. A checkpoint considers at most 32,768 frames. The extra
+scan, compression, metadata, and page space are costs of enabling it.
+
+The runtime verifies schema, tree identity, counts, writer visibility, and
+frame digests on demand. Scalar COUNT and exact SUM may use these vectors
+with a simple range predicate. Any overlay, unsupported expression, policy
+or uncertain snapshot returns the whole query to the row executor. Discard
+partial aggregates on a read failure. Inserts and updates retain their
+existing WAL path. There is no visibility merge for a mutable tail yet.
+Remote backends, primary/replica roles and attached cluster coordinators
+stay on the existing execution paths.
+
 **4. One consistency class: the LSN-pinned analytical scan.** An analytical
 read is an ordinary MVCC read: pin the current snapshot/LSN, scan columnar
 segments up to the last materialized LSN, concatenate the tail through the
