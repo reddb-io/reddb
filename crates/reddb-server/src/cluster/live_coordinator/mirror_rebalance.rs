@@ -235,14 +235,16 @@ impl LiveClusterCoordinator {
         }
     }
 
+    /// True only when the planner found no work on the initial catalog.
     pub(super) async fn rebalance_hot_mirrors(
         self: &Arc<Self>,
         filter: Option<&str>,
         peers: &[String],
         moved: &mut Vec<WireRangeOwnership>,
-    ) {
+        limit: usize,
+    ) -> bool {
         let mut attempted = BTreeMap::new();
-        for _ in 0..64 {
+        for _ in 0..limit {
             self.sync_from_supervisor_log();
             if self.supervisor.is_control_leader() {
                 let recent = self.supervisor.recently_seen_peers(Duration::from_millis(
@@ -262,7 +264,7 @@ impl LiveClusterCoordinator {
                 &attempted,
                 &self.failure_domains,
             ) else {
-                break;
+                return attempted.is_empty();
             };
             attempted
                 .entry(req.collection.clone())
@@ -304,14 +306,15 @@ impl LiveClusterCoordinator {
                     break;
                 }
                 if current.is_none_or(|r| r.version() >= expected.version()) {
-                    return;
+                    return false;
                 }
                 if Instant::now() >= deadline {
-                    return;
+                    return false;
                 }
                 tokio::time::sleep(Duration::from_millis(15)).await;
             }
         }
+        false
     }
 
     // The first snapshot chunk resets the target. Check the owner's existing

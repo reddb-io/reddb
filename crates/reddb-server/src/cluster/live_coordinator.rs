@@ -1588,6 +1588,13 @@ impl LiveClusterCoordinator {
         evictions: &mut Evictions,
     ) {
         let mut resume_epochs = Vec::new();
+        // Remember committed displacements on followers too. The control
+        // leader can change between the outage and the member's return.
+        let members = if failover && self.supervisor.inventory_id().is_none() {
+            self.peers.read().values().filter(|p| !p.is_witness).count()
+        } else {
+            0
+        };
         {
             let mut catalog = self.catalog.write();
             for range in ranges {
@@ -1610,6 +1617,9 @@ impl LiveClusterCoordinator {
                     let rid = entry.range_id().value();
                     if catalog.apply_update(entry).is_err() {
                         continue;
+                    }
+                    if members > usize::from(range.replication_factor) {
+                        self.managed.note_displacement(&coll_name);
                     }
                     let key = (coll_name, rid);
                     if current != RangeRole::NoCopy {
@@ -3321,6 +3331,10 @@ impl LiveClusterCoordinator {
             .map(|p| p.node_id.clone())
             .collect();
         let live_set: BTreeSet<String> = live_data_ids.iter().cloned().collect();
+        let all_present = live_data_ids.len() == all_data_peers.len();
+        if !all_present {
+            self.managed.reset_stability();
+        }
         if !self.repair_slots.start_pass(elapsed_ms, &live_set) || live_data_ids.len() < 2 {
             return;
         }
@@ -3512,6 +3526,11 @@ impl LiveClusterCoordinator {
         // Serialize membership proposals, and discard a plan if the leader
         // or placement changed during I/O.
         let repairs_this_pass = repairs.len();
+        let replacement_members = if !all_present && self.supervisor.inventory_id().is_none() {
+            all_data_peers.len()
+        } else {
+            0
+        };
         let catalog_writer = tokio::sync::Mutex::new(());
         let transfer = |(key, range, repair): ((String, String, u64), RangeOwnership, Repair)| {
             let writer = &catalog_writer;
@@ -3593,6 +3612,9 @@ impl LiveClusterCoordinator {
                             return;
                         }
                         self.sync_from_supervisor_log();
+                        if replacement_members > range.placement().replication_factor() {
+                            self.managed.note_displacement(collection);
+                        }
                         tracing::info!(
                             target: "reddb::cluster", %collection, range_id = *rid, %owner,
                             added_replica = %replica, copy_ms, "self-healing restored hot-mirror replica"
@@ -3612,7 +3634,7 @@ impl LiveClusterCoordinator {
         self.repair_slots
             .run(
                 repairs,
-                live_data_ids.len() == all_data_peers.len() && live_data_ids.len() >= 3,
+                all_present && live_data_ids.len() >= 3,
                 |(key, range, _)| self.blocks_live_wal(key) || self.blocks_batch(range),
                 transfer,
             )
@@ -3624,6 +3646,8 @@ impl LiveClusterCoordinator {
         if repairs_this_pass == 0 && self.supervisor.is_control_leader() {
             if self.supervisor.inventory_id().is_some() {
                 self.reconcile_membership(&live_set).await;
+            } else if all_present && self.supervisor.current_term() == term {
+                self.reconcile_return(&live_data_ids, term).await;
             }
             self.reconcile_tiering_and_auto_split(&live_set, &local_wms, &peer_wms)
                 .await;
@@ -5520,7 +5544,7 @@ impl LiveClusterCoordinator {
             }
         }
 
-        self.rebalance_hot_mirrors(filter_collection, &data_peers, &mut moved_ranges)
+        self.rebalance_hot_mirrors(filter_collection, &data_peers, &mut moved_ranges, 64)
             .await;
         Ok(moved_ranges)
     }
