@@ -440,10 +440,14 @@ impl RedDBRuntime {
     }
 
     fn result_cache_ttl_secs(&self) -> u64 {
+        #[cfg(test)]
+        crash_tests::invalidate_on_config_read(self, RESULT_CACHE_TTL_KEY);
         self.config_u64(RESULT_CACHE_TTL_KEY, RESULT_CACHE_TTL_SECS)
     }
 
     fn result_cache_capacity(&self) -> usize {
+        #[cfg(test)]
+        crash_tests::invalidate_on_config_read(self, RESULT_CACHE_CAPACITY_KEY);
         self.config_u64(RESULT_CACHE_CAPACITY_KEY, RESULT_CACHE_MAX_ENTRIES as u64) as usize
     }
 
@@ -612,20 +616,25 @@ impl RedDBRuntime {
         key: &str,
         epoch: u64,
     ) -> Option<RuntimeQueryResult> {
-        {
+        // Backed configuration reads can take the publication fence. Writers
+        // already hold that fence when invalidating the map. Drop the map
+        // first and check its revision again after reading the TTL or capacity.
+        let (revision, volatile) = {
             let cache = self.inner.result_blob_entries.read();
-            if cache.4.contains(key) {
-                let entry = cache.0.get(key)?;
-                return (self.result_cache_entry_reusable(entry)
-                    && entry.cached_at.elapsed().as_secs() < self.result_cache_ttl_secs())
-                .then(|| entry.result.clone());
+            (cache.3, cache.4.contains(key))
+        };
+        if volatile {
+            let ttl = self.result_cache_ttl_secs();
+            let cache = self.inner.result_blob_entries.read();
+            if cache.3 != revision {
+                return None;
             }
+            let entry = cache.0.get(key)?;
+            return (self.result_cache_entry_reusable(entry)
+                && entry.cached_at.elapsed().as_secs() < ttl)
+                .then(|| entry.result.clone());
         }
-        // Do not retain the result-map lock while L2 may reclaim an expired
-        // entry through the store publication fence. Writers enter that fence
-        // before invalidating this map; retaining the map lock here would
-        // invert the canonical order.
-        let revision = self.inner.result_blob_entries.read().3;
+        // L2 can also reclaim an expired entry through the publication fence.
         let hit = self
             .inner
             .result_blob_cache
@@ -659,6 +668,7 @@ impl RedDBRuntime {
         if !self.result_cache_entry_reusable(&new_entry) {
             return None;
         }
+        let capacity = self.result_cache_capacity();
         let mut cache = self.inner.result_blob_entries.write();
         if cache.3 != revision {
             return None;
@@ -674,7 +684,7 @@ impl RedDBRuntime {
                 slot.insert(new_entry);
             }
         }
-        let evicted = trim_result_cache(map, order, self.result_cache_capacity());
+        let evicted = trim_result_cache(map, order, capacity);
         *untracked |= evicted > 0;
         if evicted > 0 {
             let (ref map, _, _, _, ref mut volatile_keys, ..) = *cache;
@@ -1059,6 +1069,77 @@ mod crash_tests {
 
     const CHILD_PATH: &str = "REDDB_RESULT_CACHE_COMMIT_GAP_TEST_PATH";
     const CHILD_OPERATION: &str = "REDDB_RESULT_CACHE_COMMIT_GAP_TEST_OPERATION";
+
+    thread_local! {
+        static INVALIDATE_ON_CONFIG: std::cell::Cell<Option<&'static str>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn invalidate_on_config_read(runtime: &RedDBRuntime, key: &str) {
+        let Some(expected) = INVALIDATE_ON_CONFIG.take() else {
+            return;
+        };
+        assert_eq!(key, expected);
+        // A writer owning the publication fence must be free to invalidate
+        // the map while the reader waits for backed configuration metadata.
+        let store = runtime.db().store();
+        let _publication = store.vault_publication_lock.lock();
+        assert!(
+            runtime.inner.result_blob_entries.try_write().is_some(),
+            "result map locked while reading {key}"
+        );
+        runtime.invalidate_result_cache();
+    }
+
+    fn invalidate_during_lookup(config: &'static str) {
+        let mut runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        runtime.stop_background_tasks_for_test();
+        runtime
+            .execute_query("CREATE TABLE cached (id INT)")
+            .unwrap();
+        runtime.execute_query("SELECT id FROM cached").unwrap();
+        let epoch = runtime.result_cache_snapshot().0.unwrap();
+        let key = runtime
+            .inner
+            .result_blob_entries
+            .read()
+            .4
+            .iter()
+            .next()
+            .unwrap()
+            .clone();
+        if config == super::RESULT_CACHE_CAPACITY_KEY {
+            runtime.inner.result_blob_entries.write().5 = Some(std::time::Instant::now());
+            runtime.promote_volatile_result_cache_entry();
+            let mut cache = runtime.inner.result_blob_entries.write();
+            assert!(!cache.4.contains(&key));
+            assert!(cache.0.remove(&key).is_some());
+            cache.1.retain(|k| k != &key);
+        }
+        INVALIDATE_ON_CONFIG.set(Some(config));
+        let hit = runtime.get_blob_result_cache_entry(&key, epoch);
+        assert!(
+            INVALIDATE_ON_CONFIG.take().is_none(),
+            "missing {config} read"
+        );
+        assert!(hit.is_none(), "returned an invalidated result");
+        assert!(!runtime
+            .inner
+            .result_blob_entries
+            .read()
+            .0
+            .contains_key(&key));
+    }
+
+    #[test]
+    fn cache_config_ttl_read_allows_invalidation_of_a_volatile_hit() {
+        invalidate_during_lookup(super::RESULT_CACHE_TTL_KEY);
+    }
+
+    #[test]
+    fn cache_config_capacity_read_allows_invalidation_during_rehydration() {
+        invalidate_during_lookup(super::RESULT_CACHE_CAPACITY_KEY);
+    }
 
     #[test]
     fn payload_without_a_data_epoch_is_not_rehydrated() {
