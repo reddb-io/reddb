@@ -1389,6 +1389,7 @@ fn verified_projection(
             true
         })
         .ok()?;
+    reddb_engine::storage::scan_metrics::record_projection_rows(points.len() as u64);
     if points.is_empty() || points.len() as u64 != proof.rows {
         return None;
     }

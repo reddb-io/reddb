@@ -12,6 +12,8 @@ pub struct ScanMetrics {
     pub sealed_rows_pruned: u64,
     /// Expansions of packed block codec streams on this thread.
     pub sealed_block_decompressions: u64,
+    /// Primary rows collected to verify a sealed SQL projection.
+    pub projection_rows_checked: u64,
     /// Totals for observed, ungrouped count scans on this statement thread.
     pub count_scan: Option<CountScan>,
 }
@@ -53,6 +55,10 @@ pub(crate) fn record(update: impl FnOnce(&mut ScanMetrics)) {
             state.set(Some(metrics));
         }
     });
+}
+
+pub fn record_projection_rows(rows: u64) {
+    record(|metrics| metrics.projection_rows_checked += rows);
 }
 
 pub fn record_count(scan: CountScan) {

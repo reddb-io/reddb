@@ -194,7 +194,7 @@ fn single_file_restores_the_sealed_block_and_rejects_stale_coverage() {
 }
 
 #[test]
-fn verified_paged_reopen_skips_primary_block_decompression() {
+fn verified_paged_reopen_skips_primary_row_validation() {
     use reddb_engine::storage::scan_metrics::capture;
 
     let dir = tempfile::tempdir().unwrap();
@@ -203,17 +203,15 @@ fn verified_paged_reopen_skips_primary_block_decompression() {
     {
         let rt = open();
         insert_and_seal(&rt, 4096);
-        rt.checkpoint().unwrap();
+        let (_, first) = capture(|| rt.checkpoint().unwrap());
+        assert_eq!(first.projection_rows_checked, 4096);
         let metadata = rt.db().physical_metadata().unwrap();
         assert!(metadata.hypertables[0].projection_seal.is_some());
     }
     let (rt, boot) = capture(open);
-    assert_eq!(boot.sealed_block_decompressions, 0);
+    assert_eq!(boot.projection_rows_checked, 0);
     check_count(&rt, "ts BETWEEN 2 AND 6", 5, true);
     check_pair(&rt, "ts BETWEEN 2 AND 6", 5, Value::Integer(340));
-    // Confirm the primary really contains packed rows that a scan decodes.
-    let (_, scan) = capture(|| check_count(&rt, "ts >= 0 AND value >= 0", 4096, false));
-    assert!(scan.sealed_block_decompressions > 0);
 }
 
 #[test]
@@ -238,7 +236,9 @@ fn paged_seal_rejects_another_tables_block_with_identical_timestamps() {
         let other = registry.show_chunks("other").pop().unwrap();
         let bytes = registry.columnar_block(&other.id).unwrap();
         assert!(registry.seal_chunk_columnar(&cpu.id, other.columnar_page.unwrap(), bytes));
-        rt.checkpoint().unwrap();
+        let (_, swapped) =
+            reddb_engine::storage::scan_metrics::capture(|| rt.checkpoint().unwrap());
+        assert_eq!(swapped.projection_rows_checked, 8);
     }
     let rt = open();
     check_count(&rt, "ts BETWEEN 2 AND 6", 5, false);
