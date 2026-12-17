@@ -1,6 +1,6 @@
 [package]
 name = "reddb-mcu-nano-esp32"
-version = "1.61.5"
+version = "1.61.6"
 edition = "2021"
 publish = false
 
