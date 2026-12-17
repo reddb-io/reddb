@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.61.5
+
+### Patch Changes
+
+- [#3459](https://github.com/reddb-io/reddb/pull/3459) [`d8a699c`](https://github.com/reddb-io/reddb/commit/d8a699cc7eae85855461d54dc62ed584b1cbf5b5) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Accept unquoted `hash` column names in SQL schema and data statements, including the password table in NetBird's embedded Dex migrations. Keep HASH index and partition syntax unchanged.
+  Resolve zero-argument NOW() at execution time in INSERT values, including parameterized migration records.
+  Accept refresh column names and UTF-8 literal convert_to defaults on BYTEA columns without evaluating arbitrary functions.
+  Handle a trailing statement terminator in PostgreSQL prepared queries while rejecting multiple commands.
+  Describe direct columns of a prepared SELECT before lib/pq binds it, including queries with no matching rows.
+
+- [#3458](https://github.com/reddb-io/reddb/pull/3458) [`112edf4`](https://github.com/reddb-io/reddb/commit/112edf41f5f3ed3a804e72aad2e9ebfd85ab3a7a) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Speed up eligible COUNT and SUM queries over signed integer columns on standalone paged databases. Explicit checkpoints can now build selective columnar projections for ordinary SQL tables and reuse unchanged groups. Queries fall back to row execution when the projection cannot safely serve the current snapshot.
+
 ## 1.61.4
 
 ### Patch Changes
