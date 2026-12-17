@@ -270,6 +270,11 @@ impl LiveClusterCoordinator {
         let mut attempted = BTreeMap::new();
         for _ in 0..limit {
             self.sync_from_supervisor_log();
+            // A later join queued a fresh plan. Do not copy the remaining
+            // mirrors to a placement that already excludes new data peers.
+            if self.peers.read().values().filter(|p| !p.is_witness).count() != peers.len() {
+                return false;
+            }
             if self.supervisor.is_control_leader() {
                 let recent = self.supervisor.recently_seen_peers(Duration::from_millis(
                     self.config.failover_unreachable_ms,
@@ -513,6 +518,33 @@ mod tests {
         }
         let new = old.update_replicas(old.hot_mirror_replicas().to_vec());
         assert!(state.targets(&coord, &new, CommitPolicy::Quorum).is_ok());
+    }
+
+    #[tokio::test]
+    async fn newer_membership_supersedes_the_previous_mirror_pass() {
+        let coord = coordinator();
+        let peers: Vec<_> = coord
+            .peers
+            .read()
+            .values()
+            .filter(|p| !p.is_witness)
+            .map(|p| p.node_id.clone())
+            .collect();
+        let mut moved = Vec::new();
+        assert!(
+            coord
+                .rebalance_hot_mirrors(None, &peers, &mut moved, 1)
+                .await
+        );
+        coord.apply_catalog_event(ClusterCatalogEvent::JoinMember {
+            peer: ClusterPeerInfo::data("new", "127.0.0.1:5010", "", ""),
+        });
+        assert!(
+            !coord
+                .rebalance_hot_mirrors(None, &peers, &mut moved, 1)
+                .await
+        );
+        assert!(moved.is_empty());
     }
 
     #[test]
