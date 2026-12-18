@@ -241,6 +241,23 @@ impl reddb_file::VfsFile for NativePagerFile {
         });
         Ok(count)
     }
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Option<std::io::Result<()>> {
+        let result = reddb_file::vfs::file_read_exact_at(&self.0, offset, buf)?;
+        #[cfg(test)]
+        if result.is_ok() {
+            PAGER_READ_BYTES.with(|bytes| {
+                let Some(current) = bytes.get() else {
+                    return;
+                };
+                bytes.set(Some(
+                    current
+                        .checked_add(u64::try_from(buf.len()).expect("read size fits u64"))
+                        .expect("test pager read byte counter does not overflow"),
+                ));
+            });
+        }
+        Some(result)
+    }
     fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
         std::io::Seek::seek(&mut self.0, pos)
     }

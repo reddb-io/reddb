@@ -69,6 +69,48 @@ impl From<PageError> for PagerIoError {
     }
 }
 
+pub fn decode_page(
+    buffer: [u8; PAGE_SIZE],
+    page_id: u32,
+    verify_checksum: bool,
+) -> Result<Page, PagerIoError> {
+    let page = Page::from_bytes(buffer);
+    // Page 0 contains independently sealed superblocks, not a page checksum.
+    if verify_checksum && page_id != 0 {
+        page.verify_checksum()?;
+        check_page_identity(&page, page_id)?;
+    }
+    Ok(page)
+}
+
+/// Attempt a shared-handle positional page read without relying on the file's
+/// implicit cursor. Returns `None` if `file` does not support positional I/O,
+/// allowing callers to fall back to exclusive `seek` + `read_exact`.
+pub fn try_read_page_bytes_at<F: VfsFile>(
+    file: &F,
+    page_id: u32,
+) -> Option<Result<[u8; PAGE_SIZE], PagerIoError>> {
+    let offset = u64::from(page_id) * PAGE_SIZE as u64;
+    let mut buffer = [0u8; PAGE_SIZE];
+    match file.read_exact_at(offset, &mut buffer)? {
+        Ok(()) => Some(Ok(buffer)),
+        Err(error) => Some(Err(PagerIoError::Io(error))),
+    }
+}
+
+/// Attempt a shared-handle positional page read and optional CRC32/identity
+/// verification. Returns `None` if `file` does not support positional I/O.
+pub fn try_read_page_at<F: VfsFile>(
+    file: &F,
+    page_id: u32,
+    verify_checksum: bool,
+) -> Option<Result<Page, PagerIoError>> {
+    match try_read_page_bytes_at(file, page_id)? {
+        Ok(buffer) => Some(decode_page(buffer, page_id, verify_checksum)),
+        Err(error) => Some(Err(error)),
+    }
+}
+
 pub fn read_page<F: VfsFile>(
     file: &mut F,
     page_id: u32,
@@ -77,13 +119,7 @@ pub fn read_page<F: VfsFile>(
     file.seek(SeekFrom::Start(u64::from(page_id) * PAGE_SIZE as u64))?;
     let mut buffer = [0u8; PAGE_SIZE];
     file.read_exact(&mut buffer)?;
-    let page = Page::from_bytes(buffer);
-    // Page 0 contains independently sealed superblocks, not a page checksum.
-    if verify_checksum && page_id != 0 {
-        page.verify_checksum()?;
-        check_page_identity(&page, page_id)?;
-    }
-    Ok(page)
+    decode_page(buffer, page_id, verify_checksum)
 }
 
 /// Check plaintext identity only; encrypted envelopes are authenticated by the host.
