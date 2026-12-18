@@ -11,8 +11,11 @@ use reddb_wire::replication::ChangeRecordJsonValue;
 mod mirror_digest;
 pub(super) use mirror_digest::MirrorBase;
 
-const CACHE_BYTES: usize = 32 * 1024 * 1024;
-const CACHE_BATCHES: usize = 4096;
+const CACHE_BYTES: usize = 64 * 1024 * 1024;
+const CACHE_BATCHES: usize = 16_384;
+// Protect a bounded tail per active range so hot ranges in a multi-collection
+// cluster cannot evict quiet ranges' position anchors during partitions.
+const MIN_PROTECTED_BATCHES_PER_RANGE: usize = 8;
 const MAX_SUFFIX: usize = 4 * 1024 * 1024;
 const MAX_RECORDS: u64 = 4096;
 
@@ -38,6 +41,7 @@ fn position_guard(lock: &Mutex<RangeWriteState>) -> parking_lot::MutexGuard<'_, 
 }
 
 struct Batch {
+    seq: u64,
     collection: String,
     range: u64,
     epoch: u64,
@@ -45,6 +49,7 @@ struct Batch {
     last: u64,
     records: u64,
     inserts: u64,
+    has_delete: bool,
     // Payload hash of the record at `last`. A mirror stores the same hash
     // with its position, which ties that position to this retained record.
     tail: [u8; 32],
@@ -67,19 +72,64 @@ impl Batch {
 
 #[derive(Default)]
 pub(super) struct RecoveryWal {
-    batches: VecDeque<Batch>,
+    ranges: HashMap<(String, u64), VecDeque<Batch>>,
+    total_batches: usize,
     bytes: usize,
+    next_seq: u64,
 }
 
 impl RecoveryWal {
     pub(super) fn forget_range(&mut self, collection: &str, range: u64) {
-        self.batches.retain(|batch| {
-            if batch.range == range && batch.collection == collection {
-                self.bytes -= batch.bytes();
-                return false;
+        if let Some(removed) = self.ranges.remove(&(collection.to_owned(), range)) {
+            self.total_batches = self.total_batches.saturating_sub(removed.len());
+            for batch in removed {
+                self.bytes = self.bytes.saturating_sub(batch.bytes());
             }
-            true
-        });
+        }
+    }
+
+    pub(super) fn has_tip(&self, collection: &str, range: u64, lsn: u64) -> bool {
+        self.ranges
+            .get(&(collection.to_owned(), range))
+            .is_some_and(|queue| queue.iter().rev().any(|b| b.last == lsn))
+    }
+
+    fn evict_one(&mut self) -> bool {
+        // Prefer evicting the globally oldest batch from a range that holds
+        // more than `MIN_PROTECTED_BATCHES_PER_RANGE` batches, so quiet ranges
+        // retain their position anchors under heavy load on unrelated ranges.
+        let victim = self
+            .ranges
+            .iter()
+            .filter_map(|(key, queue)| {
+                if queue.len() > MIN_PROTECTED_BATCHES_PER_RANGE {
+                    Some((queue.front()?.seq, key.clone()))
+                } else {
+                    None
+                }
+            })
+            .min_by_key(|(seq, _)| *seq)
+            .or_else(|| {
+                self.ranges
+                    .iter()
+                    .filter_map(|(key, queue)| Some((queue.front()?.seq, key.clone())))
+                    .min_by_key(|(seq, _)| *seq)
+            });
+        let Some((_, key)) = victim else {
+            return false;
+        };
+        let mut empty = false;
+        if let Some(queue) = self.ranges.get_mut(&key) {
+            if let Some(old) = queue.pop_front() {
+                self.bytes = self.bytes.saturating_sub(old.bytes());
+                self.total_batches = self.total_batches.saturating_sub(1);
+            }
+            empty = queue.is_empty();
+        }
+        if empty {
+            self.ranges.remove(&key);
+        }
+        true
     }
 
     fn retain(&mut self, records: &[ChangeRecord], fragments: Arc<Vec<u8>>, from_replica: bool) {
@@ -88,7 +138,10 @@ impl RecoveryWal {
         if fragments.len() > MAX_SUFFIX || records.len() as u64 > MAX_RECORDS {
             return;
         }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
         let batch = Batch {
+            seq,
             collection: last.collection.clone(),
             range,
             epoch: last.ownership_epoch.unwrap_or_default(),
@@ -99,15 +152,20 @@ impl RecoveryWal {
                 .iter()
                 .filter(|r| r.operation == ChangeOperation::Insert)
                 .count() as u64,
+            has_delete: records
+                .iter()
+                .any(|r| r.operation == ChangeOperation::Delete),
             tail: crate::replication::logical::range_position_hash(last),
             fragments,
             from_replica,
         };
+        let key = (last.collection.clone(), range);
         self.bytes += batch.bytes();
-        self.batches.push_back(batch);
-        while self.bytes > CACHE_BYTES || self.batches.len() > CACHE_BATCHES {
-            if let Some(old) = self.batches.pop_front() {
-                self.bytes -= old.bytes();
+        self.total_batches += 1;
+        self.ranges.entry(key).or_default().push_back(batch);
+        while self.bytes > CACHE_BYTES || self.total_batches > CACHE_BATCHES {
+            if !self.evict_one() {
+                break;
             }
         }
     }
@@ -119,13 +177,19 @@ impl RecoveryWal {
         let mut bytes = 0;
         let mut needed = missing;
         req.base_lsn = req.target_lsn;
-        for b in self.batches.iter().rev() {
+        if needed == 0 {
+            return Some(suffix);
+        }
+        let queue = self.ranges.get(&(req.collection.clone(), req.range_id))?;
+        for b in queue.iter().rev() {
             if needed == 0 {
                 break;
             }
-            if b.range != req.range_id || b.collection != req.collection || b.last > req.target_lsn
-            {
+            if b.last > req.target_lsn {
                 continue;
+            }
+            if b.has_delete {
+                return None;
             }
             bytes += b.fragments.len();
             if bytes > MAX_SUFFIX || b.last != req.base_lsn {
@@ -155,12 +219,12 @@ impl RecoveryWal {
         if req.target_lsn.checked_sub(from)? > MAX_RECORDS {
             return None;
         }
+        let queue = self.ranges.get(&(req.collection.clone(), req.range_id))?;
         let mut suffix = Suffix::default();
         let mut bytes = 0;
         let mut next = req.target_lsn;
-        for b in self.batches.iter().rev() {
-            if b.range != req.range_id || b.collection != req.collection || b.last > req.target_lsn
-            {
+        for b in queue.iter().rev() {
+            if b.last > req.target_lsn {
                 continue;
             }
             if b.last != next || b.term == 0 || b.term > req.term || b.epoch == 0 {
@@ -209,11 +273,12 @@ impl RecoveryWal {
         if target_lsn < from_lsn || target_lsn - from_lsn > MAX_RECORDS {
             return None;
         }
+        let queue = self.ranges.get(&(collection.to_owned(), range_id))?;
         let mut out = Vec::new();
         let mut bytes = 0usize;
         let mut next = target_lsn;
-        for b in self.batches.iter().rev() {
-            if b.range != range_id || b.collection != collection || b.last > target_lsn {
+        for b in queue.iter().rev() {
+            if b.last > target_lsn {
                 continue;
             }
             if b.last != next || b.from_replica || b.epoch != epoch || b.term != term {
@@ -241,19 +306,76 @@ impl RecoveryWal {
     }
 }
 
-// Restrict recovery to simple live table rows. A versioned successor can
-// supersede a different physical ID, possibly outside the range being repaired.
+fn entity_kind_matches_data(entity: &crate::storage::UnifiedEntity) -> bool {
+    matches!(
+        (&entity.kind, &entity.data),
+        (
+            crate::storage::EntityKind::TableRow { .. },
+            crate::storage::EntityData::Row(_)
+        ) | (
+            crate::storage::EntityKind::TimeSeriesPoint(_),
+            crate::storage::EntityData::TimeSeries(_)
+        ) | (
+            crate::storage::EntityKind::Vector { .. },
+            crate::storage::EntityData::Vector(_)
+        ) | (
+            crate::storage::EntityKind::GraphNode(_),
+            crate::storage::EntityData::Node(_)
+        ) | (
+            crate::storage::EntityKind::GraphEdge(_),
+            crate::storage::EntityData::Edge(_)
+        ) | (
+            crate::storage::EntityKind::QueueMessage { .. },
+            crate::storage::EntityData::QueueMessage(_)
+        )
+    )
+}
+
+/// Admissible live, unbranched entities for WAL-delta recovery and digest
+/// verification across all 6 `EntityKind` variants (backing all 11 RedDB data
+/// models: SQL Table, Hypertable, Document, KV, Config, Probabilistic,
+/// TimeSeries, Vector, Graph Node/Edge, and Queue).
+///
+/// Soundness invariants enforced for every allowed kind:
+/// - `entity.kind.collection() == collection` pins the entity to this collection.
+/// - `entity_kind_matches_data` ensures kind/data variant consistency.
+/// - `entity.logical_id() == entity.id` excludes MVCC versioned successors whose
+///   supersession could touch a different physical ID (admitted separately on
+///   exact-authority position-anchored WAL resume).
+/// - `entity.xmax == 0` excludes tombstones and deleted versions.
+/// - `entity.branch_version().is_none()` excludes branched V14 provenance rows.
+/// - Prometheus remote-write metrics (`__reddb_kind`) use the legacy V10 codec
+///   and remain excluded from V11..V14 digest recovery.
 fn plain_entity(entity: &crate::storage::UnifiedEntity, collection: &str) -> bool {
-    matches!(&entity.kind, crate::storage::EntityKind::TableRow { table, .. }
-        if table.as_ref() == collection)
-        && entity.logical_id() == entity.id
-        && entity.xmax == 0
-        && entity.branch_version().is_none()
+    if entity.kind.collection() != collection
+        || !entity_kind_matches_data(entity)
+        || entity.logical_id() != entity.id
+        || entity.xmax != 0
+        || entity.branch_version().is_some()
+    {
+        return false;
+    }
+    if let crate::storage::EntityData::TimeSeries(point) = &entity.data {
+        if point.tags.contains_key("__reddb_kind") {
+            return false;
+        }
+    }
+    true
 }
 
 fn plain_row(row: &ChangeRecord, version: u32) -> Option<crate::storage::UnifiedEntity> {
     let entity = UnifiedStore::deserialize_entity(row.entity_bytes.as_deref()?, version).ok()?;
-    (entity.id.raw() == row.entity_id && plain_entity(&entity, &row.collection)).then_some(entity)
+    if entity.id.raw() != row.entity_id || !plain_entity(&entity, &row.collection) {
+        return None;
+    }
+    // Cross-node TimeSeries WAL payloads must carry inline tags (series_id == None)
+    // because series IDs are node-local dictionary indices.
+    if let crate::storage::EntityData::TimeSeries(point) = &entity.data {
+        if point.series_id.is_some() {
+            return None;
+        }
+    }
+    Some(entity)
 }
 
 fn meaningful_metadata(value: &Option<ChangeRecordJsonValue>) -> Option<&ChangeRecordJsonValue> {
@@ -267,9 +389,10 @@ fn digests(
     rows: &[ChangeRecord],
     inserted: &BTreeSet<u64>,
 ) -> Option<(Vec<u8>, Vec<u8>)> {
-    // A checkpoint can upgrade the local store. Use one canonical format
-    // even when the live source and the reopened mirror use different tails.
-    let version = reddb_file::STORE_VERSION_CURRENT;
+    // Decode rows using the local store format version they were serialized
+    // with (e.g. V11 vs V14 differ in TimeSeries fields layout), then normalize
+    // and hash every entity in canonical `STORE_VERSION_CURRENT` inside `row_hash`.
+    let version = runtime.db().store().format_version();
     let entities = rows
         .iter()
         .map(|row| Some((plain_row(row, version)?, &row.metadata)));
@@ -306,6 +429,14 @@ fn row_hash(
     let manager = runtime.snapshot_manager();
     if manager.is_active(entity.xmin) || manager.is_aborted(entity.xmin) {
         return None;
+    }
+    // Callers must resolve interned TimeSeries series IDs to inline tags before
+    // hashing so independent nodes with different local series dictionaries
+    // compute identical BLAKE3 digests.
+    if let crate::storage::EntityData::TimeSeries(point) = &entity.data {
+        if point.series_id.is_some() {
+            return None;
+        }
     }
     entity.set_xmin(0);
     entity.sequence_id = 0;
@@ -356,15 +487,17 @@ fn owner_suffix(
     req: &mut ClusterRangeWalRequest,
     snapshot: &[ChangeRecord],
     predecessor_lsn: u64,
+    version: u32,
 ) -> Option<BTreeSet<u64>> {
     let checked = checked_suffix(req, predecessor_lsn)?;
-    finish_owner_suffix(req, snapshot, predecessor_lsn, checked)
+    finish_owner_suffix(req, snapshot, predecessor_lsn, version, checked)
 }
 
 fn finish_owner_suffix(
     req: &mut ClusterRangeWalRequest,
     snapshot: &[ChangeRecord],
     predecessor_lsn: u64,
+    version: u32,
     (mut rows, ids): (Vec<ChangeRecord>, BTreeSet<u64>),
 ) -> Option<BTreeSet<u64>> {
     if predecessor_lsn == 0 && rows.iter().all(|r| r.term == req.term) {
@@ -382,7 +515,8 @@ fn finish_owner_suffix(
         if row.term == 0
             || row.term > req.term
             || image.term != req.term
-            || image.entity_kind != row.entity_kind
+            || (image.entity_kind == RANGE_METRICS_KIND) != (row.entity_kind == RANGE_METRICS_KIND)
+            || (image.entity_kind == "queue_message") != (row.entity_kind == "queue_message")
             || image.ownership_epoch != Some(req.ownership_epoch)
         {
             return None;
@@ -390,13 +524,12 @@ fn finish_owner_suffix(
         if row.lsn <= predecessor_lsn {
             // The promoted copy assigned local MVCC and sequence numbers.
             // Compare every other field, then ship the current owner's image.
-            let version = reddb_file::STORE_VERSION_CURRENT;
             let mut old = plain_row(row, version)?;
             let current = plain_row(image, version)?;
             old.set_xmin(current.xmin);
             old.sequence_id = current.sequence_id;
-            if UnifiedStore::serialize_entity(&old, version)
-                != UnifiedStore::serialize_entity(&current, version)
+            if UnifiedStore::serialize_entity(&old, reddb_file::STORE_VERSION_CURRENT)
+                != UnifiedStore::serialize_entity(&current, reddb_file::STORE_VERSION_CURRENT)
                 || meaningful_metadata(&image.metadata) != meaningful_metadata(&row.metadata)
             {
                 return None;
@@ -459,6 +592,56 @@ fn checked_suffix(
         }
     }
     Some((rows, inserted))
+}
+
+/// Decode and validate a position-anchored WAL suffix for an exact-authority
+/// (`held.epoch == req.ownership_epoch && held.term == req.term`) resume.
+///
+/// Soundness: unlike digest-only `try_range_wal`, the receiver already proved
+/// via its atomically-committed `RangeCursor` (`held.lsn == req.base_lsn`,
+/// `held.tail == req.base_digest`) that its storage through `base_lsn` is
+/// bit-for-bit identical to the owner's WAL prefix, and the owner proved every
+/// batch in `(base_lsn..=target_lsn]` is contiguous in the exact same
+/// `(epoch, term)`. Replaying `Insert`, `Update` (including MVCC table-row
+/// updates), and `Delete` through `apply_range_batch` therefore executes the
+/// exact same state transitions as uninterrupted live replication.
+fn decode_position_suffix(req: &ClusterRangeWalRequest) -> Option<Vec<ChangeRecord>> {
+    let count = req.target_lsn.checked_sub(req.base_lsn)?;
+    if count > MAX_RECORDS
+        || req.wal.len() > MAX_SUFFIX + 14
+        || u32::from_le_bytes(req.wal.get(6..10)?.try_into().ok()?) as u64 != count
+        || (req.wal[5] != 0
+            && u32::from_le_bytes(req.wal.get(10..14)?.try_into().ok()?) as usize > MAX_SUFFIX)
+    {
+        return None;
+    }
+    #[cfg(test)]
+    tests::SUFFIX_DECODES.with(|count| count.set(count.get() + 1));
+    let rows = decode_change_batch_binary(&req.wal).ok()?;
+    if rows.len() as u64 != count {
+        return None;
+    }
+    for (offset, r) in rows.iter().enumerate() {
+        if r.collection != req.collection
+            || r.range_id != Some(req.range_id)
+            || r.ownership_epoch != Some(req.ownership_epoch)
+            || r.term != req.term
+            || r.lsn != req.base_lsn + offset as u64 + 1
+            || r.entity_id == 0
+            || r.old_key.is_some()
+            || r.publication.is_some()
+            || r.refresh_records.is_some()
+            || r.entity_kind == RANGE_METRICS_KIND
+        {
+            return None;
+        }
+        match r.operation {
+            ChangeOperation::Insert | ChangeOperation::Update if r.entity_bytes.is_some() => (),
+            ChangeOperation::Delete if r.entity_bytes.is_none() => (),
+            _ => return None,
+        }
+    }
+    Some(rows)
 }
 
 impl LiveClusterCoordinator {
@@ -533,7 +716,7 @@ impl LiveClusterCoordinator {
             || rows.iter().any(|r| {
                 !matches!(
                     r.operation,
-                    ChangeOperation::Insert | ChangeOperation::Update
+                    ChangeOperation::Insert | ChangeOperation::Update | ChangeOperation::Delete
                 )
             })
             || rows
@@ -622,8 +805,10 @@ impl LiveClusterCoordinator {
         );
         let (ids, (base, expected)) = match snapshot {
             WalBase::Rows(rows) => {
-                let ids = owner_suffix(&mut req, rows, suffix.predecessor_lsn)?;
-                let hashes = digests(self.runtime_ref().ok()?, rows, &ids)?;
+                let runtime = self.runtime_ref().ok()?;
+                let version = runtime.db().store().format_version();
+                let ids = owner_suffix(&mut req, rows, suffix.predecessor_lsn, version)?;
+                let hashes = digests(runtime, rows, &ids)?;
                 (ids, hashes)
             }
             WalBase::Verified(range, hashes) => {
@@ -770,14 +955,33 @@ impl LiveClusterCoordinator {
             return None;
         }
         let mut images = Vec::with_capacity(ids.len());
+        let mut series_tags: Option<HashMap<u64, HashMap<String, String>>> = None;
         for &id in &ids {
-            let entity = coll.try_get(EntityId::new(id), usize::MAX).ok()??;
+            let mut entity = coll.try_get(EntityId::new(id), usize::MAX).ok()??;
             if entity.id.raw() != id
                 || !plain_entity(&entity, &req.collection)
                 || manager.is_active(entity.xmin)
                 || manager.is_aborted(entity.xmin)
             {
                 return None;
+            }
+            if let crate::storage::EntityData::TimeSeries(point) = &mut entity.data {
+                if let Some(series_id) = point.series_id.take() {
+                    if point.tags.is_empty() {
+                        let map = match &series_tags {
+                            Some(map) => map,
+                            None => {
+                                let loaded = crate::runtime::load_timeseries_series_tags_map(
+                                    &store,
+                                    &req.collection,
+                                )
+                                .ok()?;
+                                series_tags.insert(loaded)
+                            }
+                        };
+                        point.tags = map.get(&series_id)?.clone();
+                    }
+                }
             }
             let (entity_kind, bytes) = snapshot_entity(&entity, store.format_version());
             images.push(ChangeRecord {
@@ -797,9 +1001,128 @@ impl LiveClusterCoordinator {
                 refresh_records: None,
             });
         }
+        let version = store.format_version();
         drop(catalog);
         drop(guard);
-        finish_owner_suffix(req, &images, predecessor_lsn, (rows, ids))
+        finish_owner_suffix(req, &images, predecessor_lsn, version, (rows, ids))
+    }
+
+    // Validate every record of an exact-authority position-anchored WAL suffix
+    // before mutating storage: all 6 `EntityKind` variants plus `Insert`,
+    // `Update` (including MVCC table-row successors), and `Delete` are admitted
+    // only when every touched entity belongs strictly to this range's slots.
+    fn validate_position_rows(
+        &self,
+        store: &UnifiedStore,
+        wire: &WireRangeOwnership,
+        records: &[ChangeRecord],
+    ) -> Option<()> {
+        let shard = self.shard_column_for(&wire.collection);
+        let bucket = self.time_bucket_ns_for(&wire.collection);
+        let version = store.format_version();
+        let bounds = wire.slot_start..wire.slot_end;
+        let mut seen_in_suffix = std::collections::HashSet::new();
+        for r in records {
+            match r.operation {
+                ChangeOperation::Insert => {
+                    let entity = plain_row(r, version)?;
+                    let key = extract_entity_shard_key_for_collection(&entity, &shard, bucket)?;
+                    let slot = hash_shard_key_to_slot(&key).value();
+                    if !bounds.contains(&slot)
+                        || !seen_in_suffix.insert(r.entity_id)
+                        || store
+                            .try_get(&wire.collection, entity.id, usize::MAX)
+                            .ok()?
+                            .is_some()
+                    {
+                        return None;
+                    }
+                }
+                ChangeOperation::Update => {
+                    let entity =
+                        UnifiedStore::deserialize_entity(r.entity_bytes.as_deref()?, version)
+                            .ok()?;
+                    if entity.id.raw() != r.entity_id
+                        || entity.kind.collection() != wire.collection
+                        || !entity_kind_matches_data(&entity)
+                        || entity.xmax != 0
+                        || entity.branch_version().is_some()
+                    {
+                        return None;
+                    }
+                    if let crate::storage::EntityData::TimeSeries(point) = &entity.data {
+                        if point.series_id.is_some() || point.tags.contains_key("__reddb_kind") {
+                            return None;
+                        }
+                    }
+                    let key = extract_entity_shard_key_for_collection(&entity, &shard, bucket)?;
+                    let slot = hash_shard_key_to_slot(&key).value();
+                    if !bounds.contains(&slot) {
+                        return None;
+                    }
+                    if entity.logical_id() != entity.id {
+                        // MVCC TableRow successor: the new physical version ID
+                        // must not collide with an existing entity, and any
+                        // prior version sharing `logical_id` must belong to
+                        // this same range so supersession cannot cross ranges.
+                        if !matches!(&entity.kind, crate::storage::EntityKind::TableRow { .. })
+                            || store
+                                .try_get(&wire.collection, entity.id, usize::MAX)
+                                .ok()?
+                                .is_some()
+                        {
+                            return None;
+                        }
+                        let mut cross_range = false;
+                        store
+                            .try_for_each_table_row_version(
+                                &wire.collection,
+                                entity.logical_id(),
+                                |prior| {
+                                    let prior_ok = prior.branch_version().is_none()
+                                        && extract_entity_shard_key_for_collection(
+                                            prior, &shard, bucket,
+                                        )
+                                        .is_some_and(|k| {
+                                            bounds.contains(&hash_shard_key_to_slot(&k).value())
+                                        });
+                                    if !prior_ok {
+                                        cross_range = true;
+                                        return false;
+                                    }
+                                    true
+                                },
+                            )
+                            .ok()?;
+                        if cross_range {
+                            return None;
+                        }
+                    }
+                    seen_in_suffix.insert(r.entity_id);
+                }
+                ChangeOperation::Delete => {
+                    if !seen_in_suffix.contains(&r.entity_id) {
+                        if let Some(existing) = store
+                            .try_get(&wire.collection, EntityId::new(r.entity_id), usize::MAX)
+                            .ok()?
+                        {
+                            if existing.branch_version().is_some() {
+                                return None;
+                            }
+                            let key = extract_entity_shard_key_for_collection(
+                                &existing, &shard, bucket,
+                            )?;
+                            let slot = hash_shard_key_to_slot(&key).value();
+                            if !bounds.contains(&slot) {
+                                return None;
+                            }
+                        }
+                    }
+                }
+                _ => return None,
+            }
+        }
+        Some(())
     }
 
     // Only fresh plain rows of this range may enter through a WAL suffix.
@@ -811,8 +1134,9 @@ impl LiveClusterCoordinator {
     ) -> Option<()> {
         let shard = self.shard_column_for(&wire.collection);
         let bucket = self.time_bucket_ns_for(&wire.collection);
+        let version = store.format_version();
         for r in records {
-            let entity = plain_row(r, reddb_file::STORE_VERSION_CURRENT)?;
+            let entity = plain_row(r, version)?;
             // An update can supersede an older physical version with the
             // same logical ID. Do not touch any pre-existing version here.
             if r.operation == ChangeOperation::Update {
@@ -1011,12 +1335,19 @@ impl LiveClusterCoordinator {
             if req.base_digest != tail || req.base_lsn != held.lsn {
                 return None;
             }
+            let exact_same_authority =
+                held.epoch == req.ownership_epoch && held.term == req.term;
             let records = if req.target_lsn == req.base_lsn && req.wal.is_empty() {
                 Vec::new()
+            } else if exact_same_authority {
+                let records = decode_position_suffix(req)?;
+                self.validate_position_rows(&store, &wire, &records)?;
+                records
             } else {
-                decode_suffix(req)?.0
+                let records = decode_suffix(req)?.0;
+                self.fresh_range_rows(&store, &wire, &records)?;
+                records
             };
-            self.fresh_range_rows(&store, &wire, &records)?;
             let authority = RangeAuthority {
                 range_id: req.range_id,
                 min_term: req.term,
@@ -1045,12 +1376,14 @@ impl LiveClusterCoordinator {
                     .apply_range_batch(&db, &records, &authority)
                     .ok()?;
                 for rec in &records {
-                    runtime.sync_replicated_aux_state(
-                        &rec.collection,
-                        rec.entity_id,
-                        &rec.entity_kind,
-                        rec.operation,
-                    );
+                    if needs_replicated_aux_sync(&rec.entity_kind) {
+                        runtime.sync_replicated_aux_state(
+                            &rec.collection,
+                            rec.entity_id,
+                            &rec.entity_kind,
+                            rec.operation,
+                        );
+                    }
                 }
             }
             let catalog = self.catalog.read();
@@ -1116,12 +1449,14 @@ impl LiveClusterCoordinator {
                 .apply_fenced_batch(&db, &records, ApplyMode::Replica, Some(&authority))
                 .ok()?;
             for rec in &records {
-                runtime.sync_replicated_aux_state(
-                    &rec.collection,
-                    rec.entity_id,
-                    &rec.entity_kind,
-                    rec.operation,
-                );
+                if needs_replicated_aux_sync(&rec.entity_kind) {
+                    runtime.sync_replicated_aux_state(
+                        &rec.collection,
+                        rec.entity_id,
+                        &rec.entity_kind,
+                        rec.operation,
+                    );
+                }
             }
         }
         let applied = Instant::now();
@@ -1386,17 +1721,17 @@ mod tests {
         let mut images = [old.with_term(2).with_range_authority(0, 2), fresh];
         images[0].entity_bytes = Some(UnifiedStore::serialize_entity(&image, version));
         assert!(decode_suffix(&req).is_none());
-        assert!(owner_suffix(&mut req, &images, 0).is_none());
-        assert!(owner_suffix(&mut req, &images, 2).is_none());
+        assert!(owner_suffix(&mut req, &images, 0, version).is_none());
+        assert!(owner_suffix(&mut req, &images, 2, version).is_none());
         let mut skipped = req.clone();
         skipped.ownership_epoch = 3;
-        assert!(owner_suffix(&mut skipped, &images, 1).is_none());
+        assert!(owner_suffix(&mut skipped, &images, 1, version).is_none());
         let mut changed = images.clone();
         image.updated_at += 1;
         changed[0].entity_bytes = Some(UnifiedStore::serialize_entity(&image, version));
-        assert!(owner_suffix(&mut req, &changed, 1).is_none());
+        assert!(owner_suffix(&mut req, &changed, 1, version).is_none());
         assert_eq!(
-            owner_suffix(&mut req, &images, 1).unwrap(),
+            owner_suffix(&mut req, &images, 1, version).unwrap(),
             BTreeSet::from([1, 2])
         );
         let (rows, _) = decode_suffix(&req).unwrap();
@@ -1426,7 +1761,7 @@ mod tests {
             let rows = [mirror_row(lsn, 1)];
             wal.retain(&rows, Arc::new(encode_change_record_fragments(&rows)), false);
         }
-        assert_eq!(wal.batches.len(), CACHE_BATCHES);
+        assert_eq!(wal.total_batches, CACHE_BATCHES);
         assert!(wal.suffix(&mut req, 1).is_none());
     }
 
@@ -1443,10 +1778,11 @@ mod tests {
             wal: encode_change_batch_binary(&[row, current(2)]),
             ..probe()
         };
+        let version = reddb_file::STORE_VERSION_CURRENT;
         let mut req = request(old.clone());
         assert!(decode_suffix(&req).is_none());
         assert_eq!(
-            owner_suffix(&mut req, &images, 0).unwrap(),
+            owner_suffix(&mut req, &images, 0, version).unwrap(),
             BTreeSet::from([1, 2])
         );
         let (rows, _) = decode_suffix(&req).unwrap();
@@ -1474,9 +1810,9 @@ mod tests {
                 ..old.clone()
             },
         ] {
-            assert!(owner_suffix(&mut request(invalid), &images, 0).is_none());
+            assert!(owner_suffix(&mut request(invalid), &images, 0, version).is_none());
         }
-        assert!(owner_suffix(&mut request(old), &images[..1], 0).is_none());
+        assert!(owner_suffix(&mut request(old), &images[..1], 0, version).is_none());
     }
 
     #[test]
@@ -1492,25 +1828,25 @@ mod tests {
             wal: encode_change_batch_binary(&[insert.clone(), update]),
             ..probe()
         };
+        let version = reddb_file::STORE_VERSION_CURRENT;
         let mut images = [insert.clone().with_term(2)];
         let mut req = request(replay.clone());
         assert!(decode_suffix(&req).is_none());
         assert_eq!(
-            owner_suffix(&mut req, &images, 0).unwrap(),
+            owner_suffix(&mut req, &images, 0, version).unwrap(),
             BTreeSet::from([1])
         );
         let (rows, _) = decode_suffix(&req).unwrap();
         assert_eq!(rows[1].operation, ChangeOperation::Update);
         assert_eq!(rows[1].entity_bytes, insert.entity_bytes);
 
-        let version = reddb_file::STORE_VERSION_CURRENT;
         let mut changed = plain_row(&replay, version).unwrap();
         changed.updated_at += 1;
         replay.entity_bytes = Some(UnifiedStore::serialize_entity(&changed, version));
         let mut req = request(replay.clone());
-        assert!(owner_suffix(&mut req, &images, 0).is_none());
+        assert!(owner_suffix(&mut req, &images, 0, version).is_none());
         images[0].entity_bytes = replay.entity_bytes;
-        assert!(owner_suffix(&mut req, &images, 0).is_none());
+        assert!(owner_suffix(&mut req, &images, 0, version).is_none());
         assert!(decode_suffix(&req).is_none());
     }
 
@@ -1546,7 +1882,7 @@ mod tests {
         elected.term = 2;
         assert!(wal.since(&elected, 2, &hash(2)).unwrap().reissue);
         let mut promoted = retained(&[&[1, 2], &[3], &[4, 5]]);
-        for batch in &mut promoted.batches {
+        for batch in promoted.ranges.values_mut().flat_map(|q| q.iter_mut()) {
             batch.from_replica = true;
         }
         assert!(promoted.since(&elected, 2, &hash(2)).is_none());
@@ -1576,7 +1912,13 @@ mod tests {
             .fragments
             .is_empty());
         let mut predecessor = retained(&[&[1], &[2]]);
-        predecessor.batches.front_mut().unwrap().from_replica = true;
+        predecessor
+            .ranges
+            .get_mut(&("kv".to_owned(), 0))
+            .unwrap()
+            .front_mut()
+            .unwrap()
+            .from_replica = true;
         assert!(predecessor.since(&to(2), 1, &hash(1)).is_none());
         let overlap = retained(&[&[1], &[2, 3], &[3, 4]]);
         assert!(overlap.since(&to(4), 1, &hash(1)).is_none());
@@ -2135,5 +2477,574 @@ mod tests {
                 assert_eq!(peer.evicted_range_rows_total(), 0);
             }
         }
+    }
+
+    #[test]
+    fn recovery_wal_fair_eviction_protects_quiet_ranges_from_hot_range() {
+        use crate::replication::logical::range_position_hash;
+        let mut wal = RecoveryWal::default();
+        let mut quiet = mirror_row(1, 1);
+        quiet.collection = "cloud_metrics".into();
+        let quiet_tail = range_position_hash(&quiet);
+        wal.retain(
+            std::slice::from_ref(&quiet),
+            Arc::new(encode_change_record_fragments(std::slice::from_ref(&quiet))),
+            false,
+        );
+        for lsn in 1..=(CACHE_BATCHES as u64 + 128) {
+            let mut hot = mirror_row(lsn, 1);
+            hot.collection = "hot_table".into();
+            wal.retain(
+                std::slice::from_ref(&hot),
+                Arc::new(encode_change_record_fragments(std::slice::from_ref(&hot))),
+                false,
+            );
+        }
+        assert_eq!(wal.total_batches, CACHE_BATCHES);
+        let quiet_req = ClusterRangeWalRequest {
+            collection: "cloud_metrics".into(),
+            range_id: 0,
+            owner_id: "node-2".into(),
+            slot_end: 8192,
+            term: 1,
+            ownership_epoch: 1,
+            target_lsn: 1,
+            by_position: true,
+            ..Default::default()
+        };
+        assert!(wal.since(&quiet_req, 1, &quiet_tail).is_some());
+    }
+
+    #[tokio::test]
+    async fn restarted_mirror_resumes_timeseries_via_position_and_digest_with_different_series_ids()
+    {
+        use crate::replication::logical::range_position_hash;
+        let dir = tempfile::tempdir().unwrap();
+        let ddl = "CREATE TIMESERIES cloud_metrics";
+
+        // Owner writes 2 TimeSeries points with distinct inline tag sets.
+        let owner_rt = RedDBRuntime::with_options(crate::RedDBOptions::persistent(
+            dir.path().join("ts-owner.rdb"),
+        ))
+        .unwrap();
+        owner_rt.execute_query(ddl).unwrap();
+        owner_rt
+            .execute_query(
+                r#"INSERT INTO cloud_metrics (metric,value,tags,timestamp)
+                   VALUES ('cpu',42,{"host":"east","env":"prod"},1796601600000000000)"#,
+            )
+            .unwrap();
+        owner_rt
+            .execute_query(
+                r#"INSERT INTO cloud_metrics (metric,value,tags,timestamp)
+                   VALUES ('cpu',99,{"host":"north","env":"prod"},1796601601000000000)"#,
+            )
+            .unwrap();
+
+        let (owner_coord, base_lower, _) = two_mirrored_ranges(owner_rt.clone());
+        let mut wire = WireRangeOwnership::from_range(&base_lower);
+        wire.collection = "cloud_metrics".into();
+        wire.slot_start = 0;
+        wire.slot_end = PRODUCTION_HASH_SLOT_COUNT;
+        let ts_range = wire.to_range_ownership().unwrap();
+
+        let owner_store = owner_rt.db().store();
+        let mut snap = owner_coord.snapshot_rows(&owner_store, &wire, 1).unwrap();
+        assert_eq!(snap.len(), 2);
+        snap.sort_by_key(|r| r.entity_id);
+        snap[0].lsn = 1;
+        snap[1].lsn = 2;
+
+        let authority = RangeAuthority {
+            range_id: 0,
+            min_term: 1,
+            min_ownership_epoch: 1,
+        };
+        let held_hash = range_position_hash(&snap[0]);
+
+        for by_position in [true, false] {
+            let path = dir.path().join(format!("ts-mirror-{by_position}.rdb"));
+            let open =
+                || RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).unwrap();
+            {
+                let rt = open();
+                rt.execute_query(ddl).unwrap();
+                // Pre-allocate series_id 0 for a DIFFERENT host on the mirror so
+                // owner and mirror hold distinct local series_id numbers for the
+                // exact same logical series.
+                crate::runtime::intern_timeseries_series(
+                    &rt.db().store(),
+                    "cloud_metrics",
+                    "cpu",
+                    &HashMap::from([("host".to_string(), "west".to_string())]),
+                )
+                .unwrap();
+                LogicalChangeApplier::new(0)
+                    .apply_range_batch(&rt.db(), &snap[..1], &authority)
+                    .unwrap();
+                rt.checkpoint().unwrap();
+            }
+
+            let rt = open();
+            let (peer, _, _) = two_mirrored_ranges(rt.clone());
+            peer.catalog.write().apply_update(ts_range.clone()).unwrap();
+            peer.applied_cp_index.store(1, Ordering::Release);
+            peer.attach_runtime(rt.clone(), tokio::runtime::Handle::current())
+                .unwrap();
+            peer.supervisor.persist_self_vote_and_term(1).unwrap();
+
+            let base_req = ClusterRangeWalRequest {
+                collection: "cloud_metrics".into(),
+                range_id: 0,
+                owner_id: "node-2".into(),
+                slot_start: 0,
+                slot_end: PRODUCTION_HASH_SLOT_COUNT.into(),
+                term: 1,
+                ownership_epoch: 1,
+                target_lsn: 2,
+                by_position,
+                ..Default::default()
+            };
+
+            if by_position {
+                let probed = peer.handle_recover_range_wal(base_req.clone());
+                assert_eq!(probed.position_lsn, 1);
+                assert_eq!(probed.position_hash, held_hash);
+
+                // Corrupt position_hash must be rejected fail-closed.
+                let mut bad_hash = held_hash.to_vec();
+                bad_hash[0] ^= 0xff;
+                let corrupt_req = ClusterRangeWalRequest {
+                    base_lsn: 1,
+                    base_digest: bad_hash,
+                    wal: encode_change_batch_binary(&snap[1..]),
+                    ..base_req.clone()
+                };
+                assert!(!peer.handle_recover_range_wal(corrupt_req).applied);
+                assert!(peer.range_install_incomplete("cloud_metrics", 0));
+
+                let resume = ClusterRangeWalRequest {
+                    base_lsn: 1,
+                    base_digest: held_hash.to_vec(),
+                    wal: encode_change_batch_binary(&snap[1..]),
+                    ..base_req
+                };
+                let reply = peer.handle_recover_range_wal(resume);
+                assert!(reply.applied);
+                assert_eq!(reply.rows, 1);
+            } else {
+                // Digest-based WAL-delta resume must match despite different local series_id.
+                let probed = peer.handle_recover_range_wal(base_req.clone());
+                assert_eq!(probed.rows, 1);
+                assert_eq!(probed.digest.len(), 32);
+                let (expected_base, expected_target) =
+                    digests(&owner_rt, &snap, &BTreeSet::from([snap[1].entity_id])).unwrap();
+                assert_eq!(probed.digest, expected_base);
+
+                let resume = ClusterRangeWalRequest {
+                    base_lsn: 1,
+                    base_digest: expected_base,
+                    target_digest: expected_target.clone(),
+                    wal: encode_change_batch_binary(&snap[1..]),
+                    ..base_req
+                };
+                let reply = peer.handle_recover_range_wal(resume);
+                assert!(reply.applied);
+                assert_eq!(reply.rows, 2);
+                assert_eq!(reply.digest, expected_target);
+            }
+
+            assert!(!peer.range_install_incomplete("cloud_metrics", 0));
+            assert_eq!(peer.evicted_range_rows_total(), 0);
+            assert_eq!(peer.local_range_applied_lsn("cloud_metrics", 0), 2);
+            for (host, expected_count) in [("east", 1), ("north", 1), ("west", 0)] {
+                let res = rt
+                    .execute_query(&format!(
+                        "SELECT metric, value FROM cloud_metrics WHERE tags.host = '{host}'"
+                    ))
+                    .unwrap();
+                assert_eq!(res.result.records.len(), expected_count);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn restarted_mirror_resumes_table_and_document_updates_and_deletes_by_position() {
+        use crate::replication::logical::range_position_hash;
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. SQL Table with INSERT + MVCC UPDATE (new physical entity_id) + DELETE.
+        let owner_rt = RedDBRuntime::with_options(crate::RedDBOptions::persistent(
+            dir.path().join("dml-owner.rdb"),
+        ))
+        .unwrap();
+        let table_ddl = r#"CREATE TABLE "items" (id INT PRIMARY KEY, val INT)"#;
+        owner_rt.execute_query(table_ddl).unwrap();
+        owner_rt
+            .execute_query(r#"INSERT INTO "items" (id, val) VALUES (1, 10), (2, 20)"#)
+            .unwrap();
+        let (owner_coord, base_lower, _) = two_mirrored_ranges(owner_rt.clone());
+        let mut wire = WireRangeOwnership::from_range(&base_lower);
+        wire.collection = "items".into();
+        wire.slot_start = 0;
+        wire.slot_end = PRODUCTION_HASH_SLOT_COUNT;
+        let items_range = wire.to_range_ownership().unwrap();
+
+        let owner_store = owner_rt.db().store();
+        let mut initial = owner_coord.snapshot_rows(&owner_store, &wire, 1).unwrap();
+        initial.sort_by_key(|r| r.entity_id);
+        assert_eq!(initial.len(), 2);
+        initial[0].lsn = 1;
+        initial[1].lsn = 2;
+        let row1_id = initial[0].entity_id;
+        let row2_id = initial[1].entity_id;
+
+        // Perform an MVCC UPDATE on id=1, a DELETE on id=2, and an INSERT of id=3.
+        owner_rt
+            .execute_query(r#"UPDATE "items" SET val = 111 WHERE id = 1"#)
+            .unwrap();
+        owner_rt
+            .execute_query(r#"DELETE FROM "items" WHERE id = 2"#)
+            .unwrap();
+        owner_rt
+            .execute_query(r#"INSERT INTO "items" (id, val) VALUES (3, 30)"#)
+            .unwrap();
+
+        let updated_entity = owner_store
+            .try_get_table_row_by_logical_id("items", EntityId::new(row1_id))
+            .unwrap()
+            .expect("live updated row");
+        assert_eq!(updated_entity.logical_id().raw(), row1_id);
+        assert_ne!(updated_entity.id.raw(), row1_id);
+        let after_rows = owner_coord.snapshot_rows(&owner_store, &wire, 1).unwrap();
+        let row3 = after_rows
+            .iter()
+            .find(|r| r.entity_id != updated_entity.id.raw())
+            .expect("inserted row 3")
+            .clone();
+
+        let version = owner_store.format_version();
+        let update_rec = ChangeRecord {
+            term: 1,
+            lsn: 3,
+            timestamp: 1,
+            operation: ChangeOperation::Update,
+            collection: "items".into(),
+            entity_id: updated_entity.id.raw(),
+            entity_kind: "row".into(),
+            entity_bytes: Some(UnifiedStore::serialize_entity(&updated_entity, version)),
+            metadata: None,
+            publication: None,
+            old_key: None,
+            refresh_records: None,
+            range_id: Some(0),
+            ownership_epoch: Some(1),
+        };
+        let delete_rec = ChangeRecord {
+            term: 1,
+            lsn: 4,
+            timestamp: 1,
+            operation: ChangeOperation::Delete,
+            collection: "items".into(),
+            entity_id: row2_id,
+            entity_kind: "row".into(),
+            entity_bytes: None,
+            metadata: None,
+            publication: None,
+            old_key: None,
+            refresh_records: None,
+            range_id: Some(0),
+            ownership_epoch: Some(1),
+        };
+        let insert_rec = ChangeRecord {
+            lsn: 5,
+            ..row3
+        };
+        let dml_suffix = vec![update_rec, delete_rec, insert_rec];
+
+        let authority = RangeAuthority {
+            range_id: 0,
+            min_term: 1,
+            min_ownership_epoch: 1,
+        };
+        let seed_mirror = |name: &str| {
+            let path = dir.path().join(name);
+            let rt = RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).unwrap();
+            rt.execute_query(table_ddl).unwrap();
+            LogicalChangeApplier::new(0)
+                .apply_range_batch(&rt.db(), &initial, &authority)
+                .unwrap();
+            rt.checkpoint().unwrap();
+            drop(rt);
+            RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).unwrap()
+        };
+
+        let mirror_rt = seed_mirror("dml-mirror-cross.rdb");
+        let (peer, _, _) = two_mirrored_ranges(mirror_rt.clone());
+        peer.catalog.write().apply_update(items_range).unwrap();
+        peer.applied_cp_index.store(1, Ordering::Release);
+        peer.attach_runtime(mirror_rt.clone(), tokio::runtime::Handle::current())
+            .unwrap();
+        peer.supervisor.persist_self_vote_and_term(1).unwrap();
+
+        let held_hash = range_position_hash(&initial[1]);
+        let probe_req = ClusterRangeWalRequest {
+            collection: "items".into(),
+            range_id: 0,
+            owner_id: "node-2".into(),
+            slot_start: 0,
+            slot_end: PRODUCTION_HASH_SLOT_COUNT.into(),
+            term: 1,
+            ownership_epoch: 1,
+            target_lsn: 5,
+            by_position: true,
+            ..Default::default()
+        };
+        let probed = peer.handle_recover_range_wal(probe_req.clone());
+        assert_eq!(probed.position_lsn, 2);
+        assert_eq!(probed.position_hash, held_hash);
+
+        // Cross-term reissue MUST fail closed for pre-existing UPDATE/DELETE.
+        let cross_term_suffix: Vec<_> = dml_suffix.iter().cloned().map(|r| r.with_term(2)).collect();
+        peer.supervisor.persist_self_vote_and_term(2).unwrap();
+        let cross_term_req = ClusterRangeWalRequest {
+            term: 2,
+            base_lsn: 2,
+            base_digest: held_hash.to_vec(),
+            wal: encode_change_batch_binary(&cross_term_suffix),
+            ..probe_req.clone()
+        };
+        assert!(!peer.handle_recover_range_wal(cross_term_req).applied);
+        assert!(peer.range_install_incomplete("items", 0));
+
+        // Exact same (epoch, term) + matching position_hash succeeds with 0 resets.
+        let mirror_rt_same = seed_mirror("dml-mirror-same.rdb");
+        let (peer_same, _, _) = two_mirrored_ranges(mirror_rt_same.clone());
+        peer_same
+            .catalog
+            .write()
+            .apply_update(wire.to_range_ownership().unwrap())
+            .unwrap();
+        peer_same.applied_cp_index.store(1, Ordering::Release);
+        peer_same
+            .attach_runtime(mirror_rt_same.clone(), tokio::runtime::Handle::current())
+            .unwrap();
+        peer_same.supervisor.persist_self_vote_and_term(1).unwrap();
+        let resume_req = ClusterRangeWalRequest {
+            base_lsn: 2,
+            base_digest: held_hash.to_vec(),
+            wal: encode_change_batch_binary(&dml_suffix),
+            ..probe_req
+        };
+        let reply = peer_same.handle_recover_range_wal(resume_req);
+        assert!(reply.applied);
+        assert_eq!(reply.rows, 3);
+        assert!(!peer_same.range_install_incomplete("items", 0));
+        assert_eq!(peer_same.evicted_range_rows_total(), 0);
+        assert_eq!(peer_same.local_range_applied_lsn("items", 0), 5);
+
+        let rows = mirror_rt_same
+            .execute_query(r#"SELECT id, val FROM "items" ORDER BY id"#)
+            .unwrap();
+        assert_eq!(
+            rows.result.records.len(),
+            2,
+            "unexpected rows: {:?}",
+            rows.result.records
+        );
+        assert_eq!(rows.result.records[0].get("id"), Some(&Value::Integer(1)));
+        assert_eq!(
+            rows.result.records[0].get("val"),
+            Some(&Value::Integer(111))
+        );
+        assert_eq!(rows.result.records[1].get("id"), Some(&Value::Integer(3)));
+        assert_eq!(rows.result.records[1].get("val"), Some(&Value::Integer(30)));
+
+        // 2. Document collection (`CREATE DOCUMENT`) with INSERT + UPDATE + DELETE by position.
+        let doc_owner = RedDBRuntime::with_options(crate::RedDBOptions::persistent(
+            dir.path().join("doc-owner.rdb"),
+        ))
+        .unwrap();
+        let doc_ddl = "CREATE DOCUMENT notes";
+        doc_owner.execute_query(doc_ddl).unwrap();
+        doc_owner
+            .execute_query(r#"INSERT INTO notes DOCUMENT VALUES ({"id":"d1","text":"v1"})"#)
+            .unwrap();
+        let (doc_coord, doc_base, _) = two_mirrored_ranges(doc_owner.clone());
+        let mut doc_wire = WireRangeOwnership::from_range(&doc_base);
+        doc_wire.collection = "notes".into();
+        doc_wire.slot_start = 0;
+        doc_wire.slot_end = PRODUCTION_HASH_SLOT_COUNT;
+        let doc_store = doc_owner.db().store();
+        let mut doc_initial = doc_coord.snapshot_rows(&doc_store, &doc_wire, 1).unwrap();
+        assert_eq!(doc_initial.len(), 1);
+        doc_initial[0].lsn = 1;
+
+        doc_owner
+            .execute_query(r#"INSERT INTO notes DOCUMENT VALUES ({"id":"d2","text":"v2"})"#)
+            .unwrap();
+        let doc_after = doc_coord.snapshot_rows(&doc_store, &doc_wire, 1).unwrap();
+        let doc2 = doc_after
+            .iter()
+            .find(|r| r.entity_id != doc_initial[0].entity_id)
+            .expect("second document")
+            .clone();
+        let doc_suffix = vec![
+            ChangeRecord { lsn: 2, ..doc2 },
+            ChangeRecord {
+                term: 1,
+                lsn: 3,
+                timestamp: 1,
+                operation: ChangeOperation::Delete,
+                collection: "notes".into(),
+                entity_id: doc_initial[0].entity_id,
+                entity_kind: "row".into(),
+                entity_bytes: None,
+                metadata: None,
+                publication: None,
+                old_key: None,
+                refresh_records: None,
+                range_id: Some(0),
+                ownership_epoch: Some(1),
+            },
+        ];
+
+        let doc_mirror_path = dir.path().join("doc-mirror.rdb");
+        let open_doc_mirror = || {
+            RedDBRuntime::with_options(crate::RedDBOptions::persistent(&doc_mirror_path)).unwrap()
+        };
+        {
+            let rt = open_doc_mirror();
+            rt.execute_query(doc_ddl).unwrap();
+            LogicalChangeApplier::new(0)
+                .apply_range_batch(&rt.db(), &doc_initial, &authority)
+                .unwrap();
+            rt.checkpoint().unwrap();
+        }
+        let doc_mirror_rt = open_doc_mirror();
+        let (doc_peer, _, _) = two_mirrored_ranges(doc_mirror_rt.clone());
+        doc_peer
+            .catalog
+            .write()
+            .apply_update(doc_wire.to_range_ownership().unwrap())
+            .unwrap();
+        doc_peer.applied_cp_index.store(1, Ordering::Release);
+        doc_peer
+            .attach_runtime(doc_mirror_rt.clone(), tokio::runtime::Handle::current())
+            .unwrap();
+        doc_peer.supervisor.persist_self_vote_and_term(1).unwrap();
+
+        let doc_held = range_position_hash(&doc_initial[0]);
+        let doc_req = ClusterRangeWalRequest {
+            collection: "notes".into(),
+            range_id: 0,
+            owner_id: "node-2".into(),
+            slot_start: 0,
+            slot_end: PRODUCTION_HASH_SLOT_COUNT.into(),
+            term: 1,
+            ownership_epoch: 1,
+            base_lsn: 1,
+            target_lsn: 3,
+            base_digest: doc_held.to_vec(),
+            wal: encode_change_batch_binary(&doc_suffix),
+            by_position: true,
+            ..Default::default()
+        };
+        let doc_reply = doc_peer.handle_recover_range_wal(doc_req);
+        assert!(doc_reply.applied);
+        assert_eq!(doc_reply.rows, 2);
+        assert_eq!(doc_peer.evicted_range_rows_total(), 0);
+        let remaining_docs = doc_mirror_rt
+            .execute_query("SELECT body FROM notes")
+            .unwrap();
+        assert_eq!(remaining_docs.result.records.len(), 1);
+    }
+
+    #[test]
+    fn timeseries_snapshot_and_batch_interner_preserve_all_series_and_tags_at_scale() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner_rt = RedDBRuntime::with_options(crate::RedDBOptions::persistent(
+            dir.path().join("ts-scale-owner.rdb"),
+        ))
+        .unwrap();
+        let ddl = "CREATE TIMESERIES cloud_metrics";
+        owner_rt.execute_query(ddl).unwrap();
+        // 1,000 points across 100 distinct series (matching cloud_metrics scale).
+        for batch in 0..20 {
+            let mut values = Vec::with_capacity(50);
+            for offset in 0..50 {
+                let idx = batch * 50 + offset;
+                let host = idx % 100;
+                let env = if host % 2 == 0 { "prod" } else { "staging" };
+                let ts = 1_796_601_600_000_000_000u64 + idx as u64 * 1_000_000;
+                values.push(format!(
+                    r#"('cpu',{idx},{{"host":"h{host}","env":"{env}"}},{ts})"#
+                ));
+            }
+            owner_rt
+                .execute_query(&format!(
+                    "INSERT INTO cloud_metrics (metric,value,tags,timestamp) VALUES {}",
+                    values.join(",")
+                ))
+                .unwrap();
+        }
+
+        let (owner_coord, base_lower, _) = two_mirrored_ranges(owner_rt.clone());
+        let mut wire = WireRangeOwnership::from_range(&base_lower);
+        wire.collection = "cloud_metrics".into();
+        wire.slot_start = 0;
+        wire.slot_end = PRODUCTION_HASH_SLOT_COUNT;
+        let owner_store = owner_rt.db().store();
+        let snap = owner_coord.snapshot_rows(&owner_store, &wire, 1).unwrap();
+        assert_eq!(snap.len(), 1_000);
+
+        let target_rt = RedDBRuntime::with_options(crate::RedDBOptions::persistent(
+            dir.path().join("ts-scale-target.rdb"),
+        ))
+        .unwrap();
+        target_rt.execute_query(ddl).unwrap();
+        let authority = RangeAuthority {
+            range_id: 0,
+            min_term: 1,
+            min_ownership_epoch: 1,
+        };
+        let batches = snapshot_batches::stream(
+            snap,
+            ClusterRangeBatchRequest {
+                collection: "cloud_metrics".into(),
+                range_id: 0,
+                term: 1,
+                ownership_epoch: 1,
+                owner_id: "node-1".into(),
+                snapshot_watermark_lsn: 1_000,
+                ..Default::default()
+            },
+            crate::transport::grpc_max_message_bytes(),
+        )
+        .unwrap();
+        let mut chunk_count = 0usize;
+        for batch_res in batches {
+            let req = batch_res.unwrap();
+            let decoded = decode_change_batch_binary(&req.change_records_binary).unwrap();
+            let offset = chunk_count as u64 * 512;
+            LogicalChangeApplier::new(offset)
+                .apply_fenced_batch(&target_rt.db(), &decoded, ApplyMode::Replica, Some(&authority))
+                .unwrap();
+            chunk_count += 1;
+        }
+        assert_eq!(chunk_count, 2);
+
+        let total = target_rt
+            .execute_query("SELECT metric FROM cloud_metrics")
+            .unwrap();
+        assert_eq!(total.result.records.len(), 1_000);
+        let h42 = target_rt
+            .execute_query("SELECT metric FROM cloud_metrics WHERE tags.host = 'h42'")
+            .unwrap();
+        assert_eq!(h42.result.records.len(), 10);
+        let prod = target_rt
+            .execute_query("SELECT metric FROM cloud_metrics WHERE tags.env = 'prod'")
+            .unwrap();
+        assert_eq!(prod.result.records.len(), 500);
     }
 }

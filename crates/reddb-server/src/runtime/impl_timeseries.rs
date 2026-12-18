@@ -731,6 +731,241 @@ fn series_catalog_rows(
     Ok(rows)
 }
 
+/// Per-batch cache for [`intern_timeseries_series`] used inside
+/// `LogicalChangeApplier::apply_batch` while `store.vault_publication_lock` is
+/// already held for the entire batch.
+///
+/// Turns O(N * S) full scans of `red.timeseries.series` + O(S * K * T) full
+/// scans of `red.timeseries.tag_index` + O(S) full scans of `red.config` into
+/// O(1) hash lookups after a single lazy scan per collection.
+#[derive(Default)]
+pub(crate) struct TimeseriesBatchInterner {
+    collections: HashMap<String, CollectionSeriesCache>,
+    tag_index: Option<HashMap<(String, String, String), UnifiedEntity>>,
+}
+
+struct CollectionSeriesCache {
+    by_metric: HashMap<String, HashMap<String, u64>>,
+    next_id: u64,
+    count: usize,
+    ceiling: Option<usize>,
+}
+
+impl TimeseriesBatchInterner {
+    pub(crate) fn intern(
+        &mut self,
+        store: &crate::storage::unified::UnifiedStore,
+        collection: &str,
+        metric: &str,
+        tags: &HashMap<String, String>,
+    ) -> RedDBResult<u64> {
+        let canonical_tags = canonical_timeseries_tags(tags);
+        let _publication = store.vault_publication_lock.lock();
+        if !self.collections.contains_key(collection) {
+            let _ = store.get_or_create_collection(TIMESERIES_SERIES_COLLECTION);
+            let manager = store
+                .get_collection(TIMESERIES_SERIES_COLLECTION)
+                .ok_or_else(|| {
+                    RedDBError::Internal("timeseries series dictionary missing".to_string())
+                })?;
+            let mut by_metric: HashMap<String, HashMap<String, u64>> = HashMap::new();
+            let mut next_id = 0u64;
+            let mut count = 0usize;
+            manager
+                .try_for_each_entity(usize::MAX, |entity| {
+                    if let Some(row) = entity.data.as_row() {
+                        if row_text(row, "collection") == Some(collection) {
+                            count += 1;
+                            if let Some(existing_id) = row_u64(row, "series_id") {
+                                next_id = next_id.max(existing_id.saturating_add(1));
+                                if let (Some(m), Some(ct)) = (
+                                    row_text(row, "metric"),
+                                    row_text(row, "canonical_tags"),
+                                ) {
+                                    by_metric
+                                        .entry(m.to_string())
+                                        .or_default()
+                                        .entry(ct.to_string())
+                                        .or_insert(existing_id);
+                                }
+                            }
+                        }
+                    }
+                    true
+                })
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            self.collections.insert(
+                collection.to_string(),
+                CollectionSeriesCache {
+                    by_metric,
+                    next_id,
+                    count,
+                    ceiling: None,
+                },
+            );
+        }
+
+        let cache = self
+            .collections
+            .get_mut(collection)
+            .expect("inserted collection series cache");
+        if let Some(&existing_id) = cache
+            .by_metric
+            .get(metric)
+            .and_then(|by_tags| by_tags.get(&canonical_tags))
+        {
+            return Ok(existing_id);
+        }
+
+        let ceiling = *cache
+            .ceiling
+            .get_or_insert_with(|| timeseries_max_series_per_collection(store, collection));
+        if cache.count >= ceiling {
+            return Err(RedDBError::Query(format!(
+                "timeseries collection '{collection}' has reached its distinct series ceiling of {ceiling}"
+            )));
+        }
+
+        let series_id = cache.next_id;
+        let mut fields = HashMap::new();
+        fields.insert(
+            "collection".to_string(),
+            Value::text(collection.to_string()),
+        );
+        fields.insert("series_id".to_string(), Value::UnsignedInteger(series_id));
+        fields.insert("metric".to_string(), Value::text(metric.to_string()));
+        fields.insert(
+            "canonical_tags".to_string(),
+            Value::text(canonical_tags.clone()),
+        );
+        fields.insert("tags".to_string(), encoded_timeseries_tags_value(tags));
+
+        store
+            .insert_auto(
+                TIMESERIES_SERIES_COLLECTION,
+                UnifiedEntity::new(
+                    EntityId::new(0),
+                    EntityKind::TableRow {
+                        table: Arc::from(TIMESERIES_SERIES_COLLECTION),
+                        row_id: 0,
+                    },
+                    EntityData::Row(crate::storage::RowData {
+                        columns: Vec::new(),
+                        named: Some(Box::new(fields)),
+                        schema: None,
+                    }),
+                ),
+            )
+            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+
+        cache.next_id = series_id.saturating_add(1);
+        cache.count += 1;
+        cache
+            .by_metric
+            .entry(metric.to_string())
+            .or_default()
+            .insert(canonical_tags, series_id);
+
+        if !tags.is_empty() {
+            self.maintain_tag_index(store, collection, series_id, tags)?;
+        }
+
+        Ok(series_id)
+    }
+
+    fn maintain_tag_index(
+        &mut self,
+        store: &crate::storage::unified::UnifiedStore,
+        collection: &str,
+        series_id: u64,
+        tags: &HashMap<String, String>,
+    ) -> RedDBResult<()> {
+        let _ = store.get_or_create_collection(TIMESERIES_TAG_INDEX_COLLECTION);
+        let manager = store
+            .get_collection(TIMESERIES_TAG_INDEX_COLLECTION)
+            .ok_or_else(|| RedDBError::Internal("timeseries tag index missing".to_string()))?;
+
+        if self.tag_index.is_none() {
+            let mut loaded = HashMap::new();
+            manager
+                .try_for_each_entity(usize::MAX, |entity| {
+                    if let Some(row) = entity.data.as_row() {
+                        if let (Some(c), Some(k), Some(v)) = (
+                            row_text(row, "collection"),
+                            row_text(row, "tag_key"),
+                            row_text(row, "tag_value"),
+                        ) {
+                            loaded
+                                .entry((c.to_string(), k.to_string(), v.to_string()))
+                                .or_insert_with(|| entity.clone());
+                        }
+                    }
+                    true
+                })
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            self.tag_index = Some(loaded);
+        }
+        let tag_index = self.tag_index.as_mut().expect("loaded tag index");
+
+        for (tag_key, tag_value) in tags {
+            let key = (collection.to_string(), tag_key.clone(), tag_value.clone());
+            if let Some(entity) = tag_index.get_mut(&key) {
+                let EntityData::Row(row) = &mut entity.data else {
+                    continue;
+                };
+                let mut ids = row
+                    .get_field("series_ids")
+                    .map(series_ids_from_value)
+                    .unwrap_or_default();
+                if !ids.contains(&series_id) {
+                    ids.push(series_id);
+                    ids.sort_unstable();
+                    set_row_field(row, "series_ids", series_ids_value(&ids));
+                    manager
+                        .update(entity.clone())
+                        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                    store
+                        .persist_entity_refs_to_pager_wal_only(
+                            TIMESERIES_TAG_INDEX_COLLECTION,
+                            &[entity],
+                        )
+                        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                }
+                continue;
+            }
+
+            let mut fields = HashMap::new();
+            fields.insert(
+                "collection".to_string(),
+                Value::text(collection.to_string()),
+            );
+            fields.insert("tag_key".to_string(), Value::text(tag_key.clone()));
+            fields.insert("tag_value".to_string(), Value::text(tag_value.clone()));
+            fields.insert("series_ids".to_string(), series_ids_value(&[series_id]));
+
+            let mut entity = UnifiedEntity::new(
+                EntityId::new(0),
+                EntityKind::TableRow {
+                    table: Arc::from(TIMESERIES_TAG_INDEX_COLLECTION),
+                    row_id: 0,
+                },
+                EntityData::Row(crate::storage::RowData {
+                    columns: Vec::new(),
+                    named: Some(Box::new(fields)),
+                    schema: None,
+                }),
+            );
+            let inserted_id = store
+                .insert_auto(TIMESERIES_TAG_INDEX_COLLECTION, entity.clone())
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            entity.id = inserted_id;
+            tag_index.insert(key, entity);
+        }
+
+        Ok(())
+    }
+}
+
 pub(crate) fn intern_timeseries_series(
     store: &crate::storage::unified::UnifiedStore,
     collection: &str,
@@ -1113,6 +1348,35 @@ pub(crate) fn hydrate_timeseries_entity_ref<'a>(
         point.tags = tags;
     }
     std::borrow::Cow::Owned(hydrated)
+}
+
+/// Load `series_id -> tags` for a single time-series collection in one pass
+/// over `red.timeseries.series` so snapshot/digest/replication paths avoid
+/// O(N * S) full dictionary scans.
+pub(crate) fn load_timeseries_series_tags_map(
+    store: &crate::storage::unified::UnifiedStore,
+    collection: &str,
+) -> RedDBResult<HashMap<u64, HashMap<String, String>>> {
+    let mut map = HashMap::new();
+    let Some(manager) = store.get_collection(TIMESERIES_SERIES_COLLECTION) else {
+        return Ok(map);
+    };
+    manager
+        .try_for_each_entity(usize::MAX, |entity| {
+            if let Some(row) = entity.data.as_row() {
+                if row_text(row, "collection") == Some(collection) {
+                    if let (Some(series_id), Some(tags)) = (
+                        row_u64(row, "series_id"),
+                        row.get_field("tags").and_then(encoded_tags_from_value),
+                    ) {
+                        map.entry(series_id).or_insert(tags);
+                    }
+                }
+            }
+            true
+        })
+        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+    Ok(map)
 }
 
 pub(crate) fn resolve_timeseries_series_tags(

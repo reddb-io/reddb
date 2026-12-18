@@ -70,10 +70,31 @@ impl LiveClusterCoordinator {
         self.scan_snapshot_range(&coll, wire, |entity| rows.push(entity.clone()))
             .ok()?;
         let count = rows.len() as u64;
+        // Resolve interned TimeSeries tags once after scan locks release so
+        // nodes with different local series dictionaries compute identical digests.
+        let mut series_tags: Option<HashMap<u64, HashMap<String, String>>> = None;
+        for entity in &mut rows {
+            if let crate::storage::EntityData::TimeSeries(point) = &mut entity.data {
+                if let Some(series_id) = point.series_id.take() {
+                    if point.tags.is_empty() {
+                        let map = match &series_tags {
+                            Some(map) => map,
+                            None => {
+                                let loaded = crate::runtime::load_timeseries_series_tags_map(
+                                    store,
+                                    &wire.collection,
+                                )
+                                .ok()?;
+                                series_tags.insert(loaded)
+                            }
+                        };
+                        point.tags = map.get(&series_id)?.clone();
+                    }
+                }
+            }
+        }
         let entities = rows.into_iter().map(|entity| {
-            if !plain_entity(&entity, &wire.collection)
-                || !matches!(&entity.data, crate::storage::EntityData::Row(_))
-            {
+            if !plain_entity(&entity, &wire.collection) {
                 return None;
             }
             let metadata = Self::snapshot_metadata(&coll, entity.id).ok()?;
@@ -131,6 +152,7 @@ impl LiveClusterCoordinator {
         };
         let bounds = wire.slot_start..wire.slot_end;
         let mut resident = Vec::new();
+        let mut interned_cold = Vec::new();
         let mut bytes = Vec::new();
         let mut sorted = BTreeMap::new();
         let mut valid = true;
@@ -151,7 +173,6 @@ impl LiveClusterCoordinator {
                     let hash = if (bounds.contains(&slot) || (large && cache))
                         && entity.id == id
                         && plain_entity(&entity, &wire.collection)
-                        && matches!(&entity.data, crate::storage::EntityData::Row(_))
                     {
                         // Never re-enter the manager from a borrowed row.
                         // A seal holds growing before requesting sealed.
@@ -159,6 +180,16 @@ impl LiveClusterCoordinator {
                             resident.push((id, slot));
                             return true;
                         };
+                        if matches!(
+                            &entity.data,
+                            crate::storage::EntityData::TimeSeries(point)
+                                if point.series_id.is_some()
+                        ) {
+                            // Resolve the local series dictionary after the scan
+                            // releases segment locks so we never nest collection locks.
+                            interned_cold.push((id, slot, entity, metadata));
+                            return true;
+                        }
                         let metadata = metadata.map(|m| {
                             crate::replication::cdc::server_json_to_wire_json(
                                 crate::application::entity::metadata_to_json(&m),
@@ -190,15 +221,67 @@ impl LiveClusterCoordinator {
         if !valid {
             return None;
         }
+        let store = runtime.db().store();
+        let mut series_tags: Option<HashMap<u64, HashMap<String, String>>> = None;
+        for (id, slot, mut entity, metadata) in interned_cold {
+            if let crate::storage::EntityData::TimeSeries(point) = &mut entity.data {
+                if let Some(series_id) = point.series_id.take() {
+                    if point.tags.is_empty() {
+                        let map = match &series_tags {
+                            Some(map) => map,
+                            None => {
+                                let loaded = crate::runtime::load_timeseries_series_tags_map(
+                                    &store,
+                                    &wire.collection,
+                                )
+                                .ok()?;
+                                series_tags.insert(loaded)
+                            }
+                        };
+                        point.tags = map.get(&series_id)?.clone();
+                    }
+                }
+            }
+            let metadata = metadata.map(|m| {
+                crate::replication::cdc::server_json_to_wire_json(
+                    crate::application::entity::metadata_to_json(&m),
+                )
+            });
+            let hash = row_hash(runtime, entity, &metadata, &mut bytes)?;
+            if bounds.contains(&slot) && sorted.insert(id.raw(), hash).is_some() {
+                return None;
+            }
+            if cache
+                && (next.slots.len() >= MAX_PAGED_SLOTS
+                    || next.slots.insert(id, (slot, Some(hash))).is_some())
+            {
+                return None;
+            }
+        }
         // Resolve one resident record at a time after dropping the scan guards.
         // A move into the paged base or a concurrent mutation invalidates the cut.
         for (id, slot) in resident {
-            let entity = coll.get_with(id, Clone::clone)?;
-            if entity.id != id
-                || !plain_entity(&entity, &wire.collection)
-                || !matches!(&entity.data, crate::storage::EntityData::Row(_))
-            {
+            let mut entity = coll.get_with(id, Clone::clone)?;
+            if entity.id != id || !plain_entity(&entity, &wire.collection) {
                 return None;
+            }
+            if let crate::storage::EntityData::TimeSeries(point) = &mut entity.data {
+                if let Some(series_id) = point.series_id.take() {
+                    if point.tags.is_empty() {
+                        let map = match &series_tags {
+                            Some(map) => map,
+                            None => {
+                                let loaded = crate::runtime::load_timeseries_series_tags_map(
+                                    &store,
+                                    &wire.collection,
+                                )
+                                .ok()?;
+                                series_tags.insert(loaded)
+                            }
+                        };
+                        point.tags = map.get(&series_id)?.clone();
+                    }
+                }
             }
             let metadata = Self::snapshot_metadata(coll, id).ok()?;
             let hash = row_hash(runtime, entity, &metadata, &mut bytes)?;
@@ -314,9 +397,10 @@ impl LiveClusterCoordinator {
             // This is a hint. The owner still has to prove the full suffix.
             let lsn = self.local_range_applied_lsn(&wire.collection, wire.range_id);
             if lsn == 0
-                || !self.recovery_wal.lock().batches.iter().rev().any(|b| {
-                    b.range == wire.range_id && b.collection == wire.collection && b.last == lsn
-                })
+                || !self
+                    .recovery_wal
+                    .lock()
+                    .has_tip(&wire.collection, wire.range_id, lsn)
             {
                 return None;
             }
