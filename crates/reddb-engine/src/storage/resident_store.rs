@@ -651,42 +651,46 @@ impl ResidentStore {
         manager_config: &ManagerConfig,
     ) -> Result<EntityId, StoreError> {
         self.create_collection_in_memory(collection, manager_config)?;
-        let (entity, metadata) =
+        let (mut entity, metadata) =
             super::metadata_codec::deserialize_entity_record(record, format_version)
                 .map_err(StoreError::Serialization)?;
         let manager = self
             .get_collection(collection)
             .ok_or_else(|| StoreError::CollectionNotFound(collection.to_string()))?;
 
-        self.register_entity_id(entity.id);
+        let entity_id = entity.id;
+        self.register_entity_id(entity_id);
         if let EntityKind::TableRow { row_id, .. } = &entity.kind {
             manager.register_row_id(*row_id);
         }
 
         // Resolve backing I/O before mutating indexes or deciding insert vs update.
-        let existing = manager.try_get(entity.id, usize::MAX)?.is_some();
-        self.context_index.remove_entity(entity.id);
-        let _ = self.unindex_cross_refs(entity.id);
-        self.remove_from_graph_label_index(collection, entity.id);
+        let existing = manager.try_get(entity_id, usize::MAX)?.is_some();
+        self.context_index.remove_entity(entity_id);
+        let _ = self.unindex_cross_refs(entity_id);
+        self.remove_from_graph_label_index(collection, entity_id);
 
-        if existing {
-            manager
-                .update_with_metadata(entity.clone(), metadata.as_ref())
-                .map_err(StoreError::from)?;
-        } else {
-            manager.restore_snapshot_entity(entity.clone())?;
-            if let Some(metadata) = metadata.as_ref() {
-                manager.set_metadata(entity.id, metadata.clone())?;
-            }
-        }
-
+        // Index while `entity` is still owned locally so we move it directly into
+        // `manager` without a redundant `UnifiedEntity::clone()`.
         self.context_index.index_entity(collection, &entity);
         if let EntityKind::GraphNode(node) = &entity.kind {
-            self.update_graph_label_index(collection, &node.label, entity.id);
+            self.update_graph_label_index(collection, &node.label, entity_id);
         }
         self.index_cross_refs(&entity, collection)?;
 
-        Ok(entity.id)
+        if existing {
+            manager.restore_snapshot_row_layout(&mut entity);
+            manager
+                .update_with_metadata(entity, metadata.as_ref())
+                .map_err(StoreError::from)?;
+        } else {
+            manager.restore_snapshot_entity(entity)?;
+            if let Some(metadata) = metadata {
+                manager.set_metadata(entity_id, metadata)?;
+            }
+        }
+
+        Ok(entity_id)
     }
 }
 
