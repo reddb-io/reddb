@@ -580,6 +580,9 @@ fn frame_pages(rt: &RedDBRuntime) -> Vec<Vec<u64>> {
     let Some(Value::Text(record)) = store.try_get_storage_metadata(&key).unwrap() else {
         return Vec::new();
     };
+    if record.is_empty() {
+        return Vec::new();
+    }
     let manifest: serde_json::Value =
         serde_json::from_str(record.split_once(':').unwrap().1).unwrap();
     manifest["columns"]
@@ -595,6 +598,113 @@ fn frame_pages(rt: &RedDBRuntime) -> Vec<Vec<u64>> {
                 .collect()
         })
         .collect()
+}
+
+#[test]
+fn offline_scrub_and_compaction_account_for_projection_frames() {
+    use reddb_server::storage::compact::{compact_paged, scrub_paged};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("source.rdb");
+    let destination = dir.path().join("compact");
+    let copy = destination.join("source.rdb");
+    {
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        seed(&rt, 5000);
+        rt.checkpoint().unwrap();
+        let pages = frame_pages(&rt);
+        assert_eq!(pages.len(), 4);
+        assert!(pages.iter().all(|column| column.len() == 3));
+        rt.graceful_shutdown(false).unwrap();
+    }
+    let verify = |path: &std::path::Path| {
+        let report = scrub_paged(path).unwrap();
+        assert!(report.trees.findings.is_empty());
+        assert!(report.assets_verified);
+        assert_eq!(report.unclassified_pages, 0);
+    };
+    verify(&path);
+    let before = std::fs::read(&path).unwrap();
+    compact_paged(&path, &destination).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    verify(&copy);
+    {
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&copy)).unwrap();
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .unwrap();
+        let query = "SELECT SUM(total) AS s FROM vendas";
+        let sum = Value::Integer((0..5000).map(|i| i % 1009).sum());
+        assert!(frame_pages(&rt).is_empty());
+        assert_eq!(
+            rt.execute_query(query).unwrap().result.records[0].get("s"),
+            Some(&sum)
+        );
+        rt.checkpoint().unwrap();
+        assert_eq!(plan(&rt, query), "columnar");
+        assert_eq!(
+            rt.execute_query(query).unwrap().result.records[0].get("s"),
+            Some(&sum)
+        );
+        rt.graceful_shutdown(false).unwrap();
+    }
+    verify(&copy);
+}
+
+#[test]
+fn offline_scrub_rejects_invalid_or_overlapping_projection_ownership() {
+    use reddb_server::storage::compact::scrub_paged;
+
+    for case in ["orphan", "seal", "shared", "digest"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scrub.rdb");
+        {
+            let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+            seed(&rt, 5000);
+            rt.checkpoint().unwrap();
+            let store = rt.db().store();
+            let key = format!("table.rdcc.v1.{}", blake3::hash(b"vendas").to_hex());
+            let Some(Value::Text(record)) = store.try_get_storage_metadata(&key).unwrap() else {
+                panic!("missing manifest")
+            };
+            let json = record.split_once(':').unwrap().1;
+            let replacement = match case {
+                "orphan" => String::new(),
+                "seal" => format!("invalid:{json}"),
+                "shared" | "digest" => {
+                    let mut manifest: serde_json::Value = serde_json::from_str(json).unwrap();
+                    let frames = &mut manifest["columns"][0]["frames"];
+                    if case == "shared" {
+                        frames[1] = frames[0].clone();
+                    } else {
+                        frames[0]["hash"] = serde_json::Value::String("0".repeat(64));
+                    }
+                    let json = manifest.to_string();
+                    format!("{}:{json}", blake3::hash(json.as_bytes()).to_hex())
+                }
+                _ => unreachable!(),
+            };
+            store
+                .try_set_storage_metadata(
+                    &key,
+                    &reddb_server::serde_json::Value::String(replacement),
+                )
+                .unwrap();
+            rt.graceful_shutdown(false).unwrap();
+        }
+        let report = scrub_paged(&path);
+        if case == "orphan" {
+            assert_eq!(report.unwrap().unclassified_pages, 12);
+        } else {
+            let error = report.unwrap_err().to_string();
+            let expected = match case {
+                "seal" => "invalid SQL projection manifest",
+                "shared" => "overlaps",
+                "digest" => "invalid SQL projection frame",
+                _ => unreachable!(),
+            };
+            assert!(error.contains(expected), "{case}: {error}");
+        }
+    }
 }
 
 #[test]

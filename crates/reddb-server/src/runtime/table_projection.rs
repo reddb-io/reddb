@@ -20,7 +20,7 @@ const VALID: u32 = u32::MAX;
 const EXACT: u64 = 1 << 53;
 
 #[derive(Clone, Serialize, Deserialize)]
-pub(super) struct Frame {
+pub(super) struct ProjectionFrame {
     page: u32,
     len: u32,
     hash: String,
@@ -39,7 +39,7 @@ pub(super) struct Column {
     pub name: String,
     id: u32,
     pub exact: bool,
-    pub frames: Vec<Frame>,
+    pub frames: Vec<ProjectionFrame>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -61,7 +61,7 @@ pub(super) struct Manifest {
     pub columns: Vec<Column>,
 }
 
-fn key(name: &str) -> String {
+pub(crate) fn key(name: &str) -> String {
     format!("table.rdcc.v1.{}", blake3::hash(name.as_bytes()).to_hex())
 }
 
@@ -134,6 +134,10 @@ impl Manifest {
         let Value::Text(record) = db.store().try_get_storage_metadata(&key(name)).ok()?? else {
             return None;
         };
+        Self::decode(&record)
+    }
+
+    fn decode(record: &str) -> Option<Self> {
         if record.len() > MAX_MANIFEST_BYTES {
             return None;
         }
@@ -151,7 +155,7 @@ impl Manifest {
     }
 }
 
-impl Frame {
+impl ProjectionFrame {
     fn location(&self) -> Option<PageLocation> {
         (self.page != 0 && self.len as usize <= MAX_FRAME_BYTES)
             .then(|| PageLocation::new(self.page, 0, self.len))
@@ -166,10 +170,14 @@ impl Frame {
 
     pub fn read(&self, db: &RedDB, col: &Column, rows: usize) -> Option<(Vec<i64>, Vec<i64>)> {
         let bytes = db.read_column_block_page(self.location()?).ok()??;
-        if blake3::hash(&bytes).to_hex().as_str() != self.hash {
+        self.decode(&bytes, col, rows)
+    }
+
+    fn decode(&self, bytes: &[u8], col: &Column, rows: usize) -> Option<(Vec<i64>, Vec<i64>)> {
+        if blake3::hash(bytes).to_hex().as_str() != self.hash {
             return None;
         }
-        let mut batch = column_batch_from_block(&bytes, &[col.id, VALID]).ok()?;
+        let mut batch = column_batch_from_block(bytes, &[col.id, VALID]).ok()?;
         let ColumnVector::Int64 { data: valid, .. } = batch.columns.pop()? else {
             return None;
         };
@@ -178,6 +186,26 @@ impl Frame {
         };
         (valid.len() == rows && data.len() == rows).then_some((data, valid))
     }
+}
+
+/// An older image can still own its frames until the next publication. Verify
+/// their physical integrity without treating the projection as current for SQL.
+pub(crate) fn verify_table_projection(
+    record: &str,
+    mut read: impl FnMut(PageLocation) -> Result<Vec<u8>, Box<dyn std::error::Error>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let manifest = Manifest::decode(record).ok_or("invalid SQL projection manifest")?;
+    for column in &manifest.columns {
+        for (group, frame) in column.frames.iter().enumerate() {
+            let location = frame.location().ok_or("invalid SQL projection extent")?;
+            let bytes = read(location)?;
+            let rows = (manifest.rows - group * BATCH_SIZE).min(BATCH_SIZE);
+            frame
+                .decode(&bytes, column, rows)
+                .ok_or("invalid SQL projection frame")?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -239,7 +267,7 @@ impl Buffer {
             return None;
         }
         let loc = db.write_column_block_page(&bytes).ok()?;
-        col.frames.push(Frame {
+        col.frames.push(ProjectionFrame {
             page: loc.page_id,
             len: loc.length,
             hash: blake3::hash(&bytes).to_hex().to_string(),

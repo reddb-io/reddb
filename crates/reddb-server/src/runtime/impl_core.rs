@@ -752,10 +752,26 @@ impl RedDBRuntime {
             // Cap each wait slice at 50ms so even synthetic tests that mutate
             // `red.config` directly without `publish_replica_watermark` still
             // observe progress while real replicas wake in microseconds.
-            signal_cvar.wait_for(
-                &mut guard,
-                remaining.min(std::time::Duration::from_millis(50)),
-            );
+            let slice = remaining.min(std::time::Duration::from_millis(50));
+            #[cfg(test)]
+            let parking = impl_replica_loop::REPLAY_PARKING.take();
+            #[cfg(test)]
+            let slice = if let Some(ready) = &parking {
+                // The publisher needs this same lock, so it cannot notify before
+                // wait_for parks. Disable the polling fallback for this one wait.
+                ready.send(()).expect("publisher listening");
+                remaining
+            } else {
+                slice
+            };
+            let _wake = signal_cvar.wait_for(&mut guard, slice);
+            #[cfg(test)]
+            if parking.is_some() {
+                assert!(
+                    !_wake.timed_out(),
+                    "replica publication did not notify the reader"
+                );
+            }
         }
     }
 

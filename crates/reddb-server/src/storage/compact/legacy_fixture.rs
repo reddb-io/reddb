@@ -72,17 +72,17 @@ pub(crate) fn rewrite(source_path: &Path, destination: &Path) -> Result<()> {
     assets.vault()?;
     let physical = assets.physical()?;
     let internal = internal_metadata::read(&source, &catalog)?;
-    let document = assets.metadata(
-        source_path,
-        Some(destination),
-        internal.as_ref().map(|record| record.document.as_str()),
-    )?;
-    if let (Some(record), Some(document)) = (internal, document) {
-        let root = record.root;
-        let key = record.key.clone();
-        let value = record.rewrite(document)?;
+    let document = assets.metadata(source_path, Some(destination), internal.document()?)?;
+    let mut rewritten = internal.cleared_projections;
+    if let (Some(record), Some(document)) = (internal.physical, document) {
+        rewritten.insert(record.key.clone(), record.rewrite(document)?);
+    }
+    if !rewritten.is_empty() {
+        let root = internal.root;
         let tree = BTree::with_root(Arc::clone(&target), roots[&root]);
-        tree.upsert(&key, &legacy_record(&value, version)?)?;
+        for (key, value) in rewritten {
+            tree.upsert(&key, &legacy_record(&value, version)?)?;
+        }
         roots.insert(root, tree.root_page_id());
     }
     // Keep a genuine detached legacy tree in the durable retirement ledger,
