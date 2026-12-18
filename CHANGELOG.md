@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.61.9
+
+### Patch Changes
+
+- [#3473](https://github.com/reddb-io/reddb/pull/3473) [`addc2a0`](https://github.com/reddb-io/reddb/commit/addc2a041274be1d866b2d0450985d8003978e54) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Allow idempotent forwarded point and scatter reads in managed clusters to wait for owner reassignment instead of returning `HTTP 504 forward_uncertain` during node stop/failover, and gate cluster coordinator detection cleanly for WASM browser builds.
+
 ## 1.61.8
 
 ### Patch Changes
