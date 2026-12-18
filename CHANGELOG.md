@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.61.7
+
+### Patch Changes
+
+- [#3467](https://github.com/reddb-io/reddb/pull/3467) [`40c337c`](https://github.com/reddb-io/reddb/commit/40c337c4df815339a97cb314991616ede34e2c43) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Short-circuit idempotent `CREATE TABLE IF NOT EXISTS` and `CREATE [UNIQUE] INDEX [CONCURRENTLY] IF NOT EXISTS` statements when the target table or index already exists, probing under `Catalog(IS)` instead of acquiring exclusive DDL, publication, or topology locks.
+
+- [#3466](https://github.com/reddb-io/reddb/pull/3466) [`64ab49a`](https://github.com/reddb-io/reddb/commit/64ab49a3a5492dca7e2802995759173a954106cd) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Redistribute ranges after a displaced data member returns to a stable sharded cluster.
+  Avoid persisting large one-off SQL results in the cache WAL and batch new overflow
+  rows during protected incremental checkpoints.
+  Keep the original quorum acknowledgement open for large sharded inserts during
+  checkpoint stalls. Make vector content and dimension predicates match SELECT output.
+
 ## 1.61.6
 
 ### Patch Changes
