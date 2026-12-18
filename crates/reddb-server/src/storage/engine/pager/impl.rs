@@ -527,9 +527,9 @@ impl Pager {
         Ok(())
     }
 
-    /// Issue a best-effort OS read-ahead hint under the page-I/O lock.
+    /// Issue a best-effort OS read-ahead hint under the shared file read lock.
     pub fn prefetch_hint(&self, page_id: u32) {
-        let _ = self.core.with_file(|file| {
+        let _ = self.core.with_file_shared(|file| {
             super::super::prefetch::prefetch_page(&file.0, u64::from(page_id), PAGE_SIZE as u32)
         });
     }

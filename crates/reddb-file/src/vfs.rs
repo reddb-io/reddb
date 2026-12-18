@@ -146,6 +146,15 @@ pub trait VfsFile: Sized {
         }
         Ok(())
     }
+    /// Read exactly `buf.len()` bytes starting at `offset` through a shared
+    /// handle without relying on the file's implicit seek cursor.
+    ///
+    /// Returns `Some(result)` when the backend supports concurrent positional
+    /// reads (`pread` on Unix, `seek_read` loop on Windows), or `None` when
+    /// the caller must fall back to exclusive `&mut self` `seek` + `read_exact`.
+    fn read_exact_at(&self, _offset: u64, _buf: &mut [u8]) -> Option<io::Result<()>> {
+        None
+    }
     /// Reposition the cursor.
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64>;
     /// Force the file's contents durable.
@@ -251,6 +260,60 @@ pub(crate) fn windows_file_id(file: &std::fs::File) -> io::Result<(u64, [u8; 16]
     Ok((info.VolumeSerialNumber, info.FileId.Identifier))
 }
 
+/// Read exactly `buf.len()` bytes at `offset` from an OS [`std::fs::File`]
+/// using positional I/O (`pread` on Unix, `seek_read` loop on Windows).
+///
+/// Returns `None` on targets without OS positional file I/O (e.g. WASI/WASM)
+/// so callers fall back to exclusive `seek` + `read_exact`.
+///
+/// Note: on Windows, `FileExt::seek_read` updates the synchronous handle's
+/// implicit file pointer, so callers must still ensure exclusive `&mut`
+/// `seek` + `read`/`write` sequences do not overlap with concurrent
+/// `file_read_exact_at` calls (e.g. via an `RwLock`) and always seek
+/// explicitly before cursor-based operations.
+pub fn file_read_exact_at(
+    file: &std::fs::File,
+    offset: u64,
+    buf: &mut [u8],
+) -> Option<io::Result<()>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        Some(file.read_exact_at(buf, offset))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let mut remaining = buf;
+        let mut pos = offset;
+        while !remaining.is_empty() {
+            match file.seek_read(remaining, pos) {
+                Ok(0) => return Some(Err(io::ErrorKind::UnexpectedEof.into())),
+                Ok(count) => {
+                    remaining = &mut remaining[count..];
+                    pos = match pos.checked_add(count as u64) {
+                        Some(next) => next,
+                        None => {
+                            return Some(Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "positional read offset overflow",
+                            )));
+                        }
+                    };
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Some(Err(error)),
+            }
+        }
+        Some(Ok(()))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (file, offset, buf);
+        None
+    }
+}
+
 impl VfsFile for StdFile {
     fn try_clone(&self) -> io::Result<Self> {
         // WASI preview 1 cannot duplicate a descriptor. Sharing it retains
@@ -308,6 +371,10 @@ impl VfsFile for StdFile {
 
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         io::Read::read(&mut self.file, buf)
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Option<io::Result<()>> {
+        file_read_exact_at(&self.file, offset, buf)
     }
 
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
@@ -374,6 +441,9 @@ impl VfsFile for BorrowedStdFile<'_> {
     }
     fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
         std::io::Read::read(self.0, bytes)
+    }
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Option<std::io::Result<()>> {
+        file_read_exact_at(self.0, offset, buf)
     }
     fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
         std::io::Seek::seek(self.0, position)
