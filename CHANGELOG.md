@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.61.10
+
+### Patch Changes
+
+- [#3475](https://github.com/reddb-io/reddb/pull/3475) [`76be98b`](https://github.com/reddb-io/reddb/commit/76be98b28037b096d4741e8117e3854e6344fad7) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Prevent cluster-prefixed `EntityId`s from higher-tagged peers (`tag << 48 | seq`) from overwriting a lower-tagged node's 48-bit sequence counter during boot/WAL recovery and manifest restore, eliminating post-restart `Segment(AlreadyExists(EntityId))` collisions.
+
 ## 1.61.9
 
 ### Patch Changes
