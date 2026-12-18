@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.61.12
+
+### Patch Changes
+
+- [#3480](https://github.com/reddb-io/reddb/pull/3480) [`252774e`](https://github.com/reddb-io/reddb/commit/252774ec2cbf0f7216c168fd4d72532e99f7485a) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Replace the global pager file mutex on cold page reads with `RwLock<F>` and lock-free positional disk I/O (`pread` on Unix via `FileExt::read_exact_at`, `seek_read` loop on Windows via `FileExt::seek_read`) through an optional `VfsFile::read_exact_at` path, falling back seamlessly to exclusive `seek` + `read_exact` for non-positional/WASM/in-memory backends.
+
+- [#3479](https://github.com/reddb-io/reddb/pull/3479) [`3cf1ad8`](https://github.com/reddb-io/reddb/commit/3cf1ad8e8cec6b722dac8f35ddc50c42a990629e) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Speed up shard routing and HTTP parameterized query execution with O(log R_coll) binary-search routing in `ShardOwnershipCatalog` and `reddb-client`'s `RoutingCache`, plus a shared bounded DDL-epoch-invalidated prepared AST cache on HTTP `/query`.
+
+- [#3481](https://github.com/reddb-io/reddb/pull/3481) [`128226a`](https://github.com/reddb-io/reddb/commit/128226aa3a1e8f550ffd89a456c9d9a184ec6618) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Eliminate global `vault_publication_lock` write stalls during checkpoints via non-blocking two-phase checkpoint preparation: stage all large dirty collections plus their key, count, and secondary indexes off-lock with streaming memory bounds, and apply only the bounded post-cutoff delta under the final publication lock instead of invalidating on concurrent writes.
+
 ## 1.61.11
 
 ### Patch Changes
