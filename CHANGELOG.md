@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.61.14
+
+### Patch Changes
+
+- [#3487](https://github.com/reddb-io/reddb/pull/3487) [`ca1aee0`](https://github.com/reddb-io/reddb/commit/ca1aee049ac2ad4217d153a5ff5ce4aafc9d8cf9) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Preserve cluster-replicated HLL/Sketch/Filter collection state across restarts and avoid mutating replicated probabilistic collections during local checkpoints, and enable `TCP_NODELAY` on unified service-router, gRPC server, and Rust client sockets.
+
 ## 1.61.13
 
 ### Patch Changes

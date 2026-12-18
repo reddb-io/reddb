@@ -1,6 +1,6 @@
 [package]
 name = "reddb-io-engine"
-version = "1.61.13"
+version = "1.61.14"
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
