@@ -78,8 +78,9 @@ impl HttpClient {
         ca: Option<&[u8]>,
         identity: Option<&[u8]>,
     ) -> Result<Self> {
-        let mut builder =
-            ClientBuilder::new().user_agent(format!("reddb-rs/{}", env!("CARGO_PKG_VERSION")));
+        let mut builder = ClientBuilder::new()
+            .tcp_nodelay(true)
+            .user_agent(format!("reddb-rs/{}", env!("CARGO_PKG_VERSION")));
         if let Some(ca) = ca {
             for certificate in reqwest::Certificate::from_pem_bundle(ca)
                 .map_err(|error| ClientError::new(ErrorCode::InvalidArgument, error.to_string()))?

@@ -108,7 +108,7 @@ impl Endpoint {
         let n = pool_size.max(1);
         let head = if let Some(tls) = tls {
             let endpoint = tonic::transport::Endpoint::from_shared(url.clone())
-                .and_then(|endpoint| endpoint.tls_config(tls))
+                .and_then(|endpoint| endpoint.tcp_nodelay(true).tls_config(tls))
                 .map_err(|error| ClientError::new(ErrorCode::IoError, error.to_string()))?;
             let channel = endpoint
                 .connect()

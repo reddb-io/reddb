@@ -343,9 +343,12 @@ impl RedDBGrpcServer {
         let telemetry = Arc::clone(self.runtime.node_load_telemetry());
         telemetry.listen(ConnectionTransport::Grpc);
         let incoming = incoming.map(move |item| {
-            item.map(|stream| IngressConnection {
-                stream,
-                _connection: telemetry.accept(ConnectionTransport::Grpc),
+            item.map(|stream| {
+                let _ = stream.set_nodelay(true);
+                IngressConnection {
+                    stream,
+                    _connection: telemetry.accept(ConnectionTransport::Grpc),
+                }
             })
         });
         if let Some(supervisor) = &self.supervisor {
