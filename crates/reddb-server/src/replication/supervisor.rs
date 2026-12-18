@@ -360,13 +360,114 @@ struct SupervisorTracker {
     peer_heartbeat_seq: HashMap<String, u64>,
     peer_range_watermarks: HashMap<(String, String, u64), (u64, u64, u64, bool)>,
     peer_watermark_requested_at: HashMap<String, Instant>,
+    /// Per-peer acknowledged control-plane log progress on the leader:
+    /// `peer_id -> (term, matched_last_index)`. Cleared on term/leadership
+    /// transitions so every term begins with a full-prefix sync before
+    /// switching to O(1) delta/empty heartbeats.
+    peer_control_match_index: HashMap<String, (u64, u64)>,
+    /// Tracks consecutive same-term rejections of delta/empty heartbeats from
+    /// an already-synced peer (`peer_id -> (term, reject_count)`) so we
+    /// distinguish a one-time peer restart from an older managed follower.
+    peer_delta_rejects: HashMap<String, (u64, u8)>,
+    /// Peers pinned to full-log heartbeats for `term` for wire compatibility
+    /// with older managed followers that reject delta/empty heartbeats.
+    peer_requires_full_control_log: HashMap<String, u64>,
+    /// Follower-side record of `(leader_id, term)` whose full control-plane
+    /// prefix has already been validated and accepted during this process
+    /// lifetime.
+    synced_control_leader: Option<(String, u64)>,
     election_round: u64,
     commit_watermark_cache: u64,
     ownership_epoch: u64,
     received_signals: VecDeque<ReceivedSignal>,
 }
 
+struct PeerHeartbeatPlan {
+    request: SupervisorHeartbeatRequest,
+    sent_is_delta: bool,
+    sent_matched_base: u64,
+    sent_last_index: u64,
+}
+
 impl SupervisorTracker {
+    fn clear_leader_control_sync(&mut self) {
+        self.peer_control_match_index.clear();
+        self.peer_delta_rejects.clear();
+        self.peer_requires_full_control_log.clear();
+    }
+
+    fn reset_control_sync_for_term(&mut self, new_term: u64) {
+        self.clear_leader_control_sync();
+        if self
+            .synced_control_leader
+            .as_ref()
+            .is_some_and(|(_, t)| *t < new_term)
+        {
+            self.synced_control_leader = None;
+        }
+    }
+
+    fn record_peer_control_outcome(
+        &mut self,
+        peer_id: &str,
+        term: u64,
+        sent_is_delta: bool,
+        sent_matched_base: u64,
+        sent_last_index: u64,
+        reply: Option<&SupervisorHeartbeatReply>,
+        enforce_peer_id: bool,
+    ) {
+        let Some(reply) = reply else {
+            // Transport failure / timeout: force a full-prefix resync when the
+            // peer reconnects so a restarted/wiped node converges in 1 RTT.
+            self.peer_control_match_index.remove(peer_id);
+            return;
+        };
+        if enforce_peer_id && reply.peer_id != peer_id {
+            return;
+        }
+        if reply.peer_term != term {
+            self.peer_control_match_index.remove(peer_id);
+            return;
+        }
+        if reply.accepted {
+            if reply.peer_control_plane_last_index >= sent_last_index {
+                if sent_is_delta {
+                    self.peer_delta_rejects.remove(peer_id);
+                }
+                let should_advance = match self.peer_control_match_index.get(peer_id).copied() {
+                    Some((t, prev)) if t == term => sent_last_index > prev,
+                    _ => true,
+                };
+                if should_advance {
+                    self.peer_control_match_index
+                        .insert(peer_id.to_owned(), (term, sent_last_index));
+                }
+            } else {
+                // Peer accepted liveness but did not persist up to
+                // `sent_last_index` (e.g. disk error or gap): force full resync.
+                self.peer_control_match_index.remove(peer_id);
+            }
+        } else {
+            self.peer_control_match_index.remove(peer_id);
+            if sent_is_delta
+                && sent_matched_base > 0
+                && reply.peer_control_plane_last_index >= sent_matched_base
+            {
+                let next_count = match self.peer_delta_rejects.get(peer_id).copied() {
+                    Some((t, c)) if t == term => c.saturating_add(1),
+                    _ => 1,
+                };
+                self.peer_delta_rejects
+                    .insert(peer_id.to_owned(), (term, next_count));
+                if next_count >= 2 {
+                    self.peer_requires_full_control_log
+                        .insert(peer_id.to_owned(), term);
+                }
+            }
+        }
+    }
+
     fn record_peer_watermarks(
         &mut self,
         peer: &str,
@@ -488,10 +589,7 @@ impl SupervisorNode {
         let standalone_heartbeat_lsn = (config.mode == SupervisorMode::ShardedCluster
             && matches!(runtime.replication_role(), ReplicationRole::Standalone))
         .then(|| runtime.current_durable_logical_lsn());
-        let initial_cp_commit_index = control_log
-            .load_state()
-            .map(|s| s.commit_index)
-            .unwrap_or(0);
+        let initial_cp_commit_index = control_log.commit_index().unwrap_or(0);
         let (initial_leader_id, initial_leader_addr, is_control_leader) =
             if config.mode == SupervisorMode::ShardedCluster && inventory_id.is_none() {
                 // Deterministic initial Supervisor leader at bootstrap: lowest
@@ -576,6 +674,10 @@ impl SupervisorNode {
                 peer_heartbeat_seq: HashMap::new(),
                 peer_range_watermarks: HashMap::new(),
                 peer_watermark_requested_at: HashMap::new(),
+                peer_control_match_index: HashMap::new(),
+                peer_delta_rejects: HashMap::new(),
+                peer_requires_full_control_log: HashMap::new(),
+                synced_control_leader: None,
                 election_round: 0,
                 commit_watermark_cache: persisted_wm,
                 ownership_epoch: 1,
@@ -622,10 +724,7 @@ impl SupervisorNode {
             let _ = term_store.persist_file(vote_term);
         }
         let persisted_wm = watermark_store.load_file().unwrap_or(0);
-        let initial_cp_commit_index = control_log
-            .load_state()
-            .map(|s| s.commit_index)
-            .unwrap_or(0);
+        let initial_cp_commit_index = control_log.commit_index().unwrap_or(0);
         let outbound_auth = ReplicaRequestAuth::from_env().unwrap_or_default();
 
         Ok(Arc::new(Self {
@@ -651,6 +750,10 @@ impl SupervisorNode {
                 peer_heartbeat_seq: HashMap::new(),
                 peer_range_watermarks: HashMap::new(),
                 peer_watermark_requested_at: HashMap::new(),
+                peer_control_match_index: HashMap::new(),
+                peer_delta_rejects: HashMap::new(),
+                peer_requires_full_control_log: HashMap::new(),
+                synced_control_leader: None,
                 election_round: 0,
                 commit_watermark_cache: persisted_wm,
                 ownership_epoch: 0,
@@ -972,15 +1075,16 @@ impl SupervisorNode {
     }
 
     fn adopt_term(&self, new_term: u64) -> Result<u64, String> {
-        match &self.profile {
+        let adopted = match &self.profile {
             SupervisorProfileInner::Data { runtime, .. } => {
                 let rt_term = runtime.current_replication_term();
                 if new_term > rt_term {
-                    runtime
+                    let res = runtime
                         .adopt_replication_term(new_term)
-                        .map_err(|err| err.to_string())
+                        .map_err(|err| err.to_string())?;
+                    Some(res)
                 } else {
-                    Ok(rt_term)
+                    return Ok(rt_term);
                 }
             }
             SupervisorProfileInner::Witness { term_store, .. } => {
@@ -989,11 +1093,17 @@ impl SupervisorNode {
                     term_store
                         .persist_file(new_term)
                         .map_err(|err| err.to_string())?;
-                    Ok(new_term)
+                    Some(new_term)
                 } else {
-                    Ok(stored)
+                    return Ok(stored);
                 }
             }
+        };
+        if let Some(term) = adopted {
+            self.tracker.lock().reset_control_sync_for_term(term);
+            Ok(term)
+        } else {
+            Ok(new_term)
         }
     }
 
@@ -1058,7 +1168,11 @@ impl SupervisorNode {
                 if let Some(mut last) = ballot {
                     *last = Some((new_term, Instant::now()));
                 }
-                self.tracker.lock().last_leader_contact = Instant::now();
+                {
+                    let mut tracker = self.tracker.lock();
+                    tracker.last_leader_contact = Instant::now();
+                    tracker.reset_control_sync_for_term(new_term);
+                }
                 Ok(())
             }
             SupervisorProfileInner::Witness { .. } => {
@@ -1080,6 +1194,10 @@ impl SupervisorNode {
     }
 
     fn advance_watermark(&self, watermark: u64) -> u64 {
+        let cached = self.tracker.lock().commit_watermark_cache;
+        if watermark <= cached {
+            return cached;
+        }
         let store = match &self.profile {
             SupervisorProfileInner::Data {
                 watermark_store, ..
@@ -1104,10 +1222,7 @@ impl SupervisorNode {
     }
 
     pub fn control_plane_commit_index(&self) -> u64 {
-        self.control_log()
-            .load_state()
-            .map(|s| s.commit_index)
-            .unwrap_or(0)
+        self.control_log().commit_index().unwrap_or(0)
     }
 
     pub fn drain_received_signals(&self) -> Vec<ReceivedSignal> {
@@ -1244,12 +1359,14 @@ impl SupervisorNode {
                 let (term, index) = v.to_str().ok()?.split_once('/')?;
                 Some((term.parse::<u64>().ok()?, index.parse::<u64>().ok()?))
             });
-            let covered = self.control_log().load_state().is_ok_and(|local| {
-                tip.map_or(local.last_index() == 0, |(term, index)| {
-                    index >= local.commit_index
-                        && (term, index) >= (local.last_term(), local.last_index())
-                })
-            });
+            let covered =
+                self.control_log()
+                    .summary()
+                    .is_ok_and(|(commit_index, last_index, last_term)| {
+                        tip.map_or(last_index == 0, |(term, index)| {
+                            index >= commit_index && (term, index) >= (last_term, last_index)
+                        })
+                    });
             if !covered {
                 return SupervisorVoteReply {
                     voter_id: self.config.node_id.clone(),
@@ -1373,6 +1490,7 @@ impl SupervisorNode {
                     if let Some(mut last) = ballot {
                         *last = Some((req.term, tracker.last_leader_contact));
                         tracker.is_control_leader = false;
+                        tracker.clear_leader_control_sync();
                     }
                 }
                 SupervisorVoteReply {
@@ -1435,16 +1553,53 @@ impl SupervisorNode {
         let local_term = self.current_term();
         let local_applied = self.heartbeat_applied_lsn();
 
+        let (local_commit_index, local_last_index, _) =
+            self.control_log().summary().unwrap_or((0, 0, 0));
         let entries = &req.control_plane_entries;
-        let behind = managed
-            && ((entries.len() as u64) < self.cached_control_plane_commit_index()
+        let req_entries_empty = entries.is_empty();
+        let is_full_prefix = entries.first().is_some_and(|e| e.index == 1);
+        let malformed_entries = entries.first().is_some_and(|first| {
+            first.index == 0
                 || entries.iter().enumerate().any(|(i, e)| {
-                    e.index != i as u64 + 1
+                    e.index != first.index.saturating_add(i as u64)
                         || u8::try_from(e.kind)
                             .ok()
                             .and_then(|kind| DurableControlPlaneKind::from_u8(kind).ok())
                             .is_none()
-                }));
+                })
+        });
+        let has_gap = entries
+            .first()
+            .is_some_and(|first| first.index > local_last_index.saturating_add(1));
+        let synced_with_leader = {
+            let tracker = self.tracker.lock();
+            tracker
+                .synced_control_leader
+                .as_ref()
+                .is_some_and(|(id, t)| id == &req.leader_id && *t == req.term)
+        };
+        let committed_floor = self
+            .cached_control_plane_commit_index()
+            .max(local_commit_index);
+        let behind = if malformed_entries || has_gap {
+            true
+        } else if managed {
+            if is_full_prefix {
+                (entries.len() as u64) < committed_floor
+            } else if req_entries_empty {
+                // Empty delta heartbeat is safe in managed mode only when the
+                // log is empty OR this leader has already proven its full
+                // control-plane prefix in this exact term.
+                committed_floor > 0 && !synced_with_leader
+            } else {
+                // Delta suffix (first.index > 1): requires prior full-prefix
+                // sync with this leader in this term AND coverage of committed_floor.
+                !synced_with_leader
+                    || entries.last().map(|e| e.index).unwrap_or(0) < committed_floor
+            }
+        } else {
+            false
+        };
         if req.term < local_term || !self.is_voter(&req.leader_id) || behind {
             let (known_leader_id, known_leader_addr) = {
                 let tracker = self.tracker.lock();
@@ -1458,11 +1613,7 @@ impl SupervisorNode {
                 peer_term: local_term,
                 peer_applied_lsn: local_applied,
                 peer_watermark: self.heartbeat_watermark(),
-                peer_control_plane_last_index: self
-                    .control_log()
-                    .load_state()
-                    .map(|s| s.last_index())
-                    .unwrap_or(0),
+                peer_control_plane_last_index: local_last_index,
                 peer_id: self.config.node_id.clone(),
                 known_leader_id,
                 known_leader_addr,
@@ -1475,38 +1626,71 @@ impl SupervisorNode {
         let new_watermark = self.advance_watermark(req.commit_watermark);
 
         // Replicate control-plane log entries durably (idempotent).
-        let mut cp_entries = Vec::with_capacity(req.control_plane_entries.len());
-        for raw in req.control_plane_entries {
-            if let Ok(kind_u8) = u8::try_from(raw.kind) {
-                if let Ok(kind) = DurableControlPlaneKind::from_u8(kind_u8) {
-                    cp_entries.push(DurableControlPlaneEntry {
-                        index: raw.index,
-                        term: raw.term,
-                        kind,
-                        payload: raw.payload,
-                    });
+        // Steady-state empty heartbeats with no commit advance perform ZERO disk I/O.
+        let (cp_last_index, cp_ok) = if req.control_plane_entries.is_empty()
+            && req.control_plane_commit_index <= local_commit_index
+        {
+            self.cached_cp_commit_index
+                .fetch_max(local_commit_index, Ordering::AcqRel);
+            (local_last_index, true)
+        } else if req.control_plane_entries.is_empty() {
+            match self
+                .control_log()
+                .advance_commit_index(req.control_plane_commit_index)
+            {
+                Ok(new_commit) => {
+                    self.cached_cp_commit_index
+                        .fetch_max(new_commit, Ordering::AcqRel);
+                    (
+                        self.control_log().last_index().unwrap_or(local_last_index),
+                        true,
+                    )
+                }
+                Err(err) if ballot.is_some() => {
+                    tracing::warn!(target: "reddb::replication::supervisor", %err,
+                        "declined heartbeat with incompatible control log");
+                    return SupervisorHeartbeatReply {
+                        peer_term: self.current_term(),
+                        peer_id: self.config.node_id.clone(),
+                        ..Default::default()
+                    };
+                }
+                Err(_) => (0, false),
+            }
+        } else {
+            let mut cp_entries = Vec::with_capacity(req.control_plane_entries.len());
+            for raw in req.control_plane_entries {
+                if let Ok(kind_u8) = u8::try_from(raw.kind) {
+                    if let Ok(kind) = DurableControlPlaneKind::from_u8(kind_u8) {
+                        cp_entries.push(DurableControlPlaneEntry {
+                            index: raw.index,
+                            term: raw.term,
+                            kind,
+                            payload: raw.payload,
+                        });
+                    }
                 }
             }
-        }
-        let cp_last_index = match self
-            .control_log()
-            .replicate_entries(&cp_entries, req.control_plane_commit_index)
-        {
-            Ok(state) => {
-                self.cached_cp_commit_index
-                    .fetch_max(state.commit_index, Ordering::AcqRel);
-                state.last_index()
+            match self
+                .control_log()
+                .replicate_entries(&cp_entries, req.control_plane_commit_index)
+            {
+                Ok(state) => {
+                    self.cached_cp_commit_index
+                        .fetch_max(state.commit_index, Ordering::AcqRel);
+                    (state.last_index(), true)
+                }
+                Err(err) if ballot.is_some() => {
+                    tracing::warn!(target: "reddb::replication::supervisor", %err,
+                        "declined heartbeat with incompatible control log");
+                    return SupervisorHeartbeatReply {
+                        peer_term: self.current_term(),
+                        peer_id: self.config.node_id.clone(),
+                        ..Default::default()
+                    };
+                }
+                Err(_) => (0, false),
             }
-            Err(err) if ballot.is_some() => {
-                tracing::warn!(target: "reddb::replication::supervisor", %err,
-                    "declined heartbeat with incompatible control log");
-                return SupervisorHeartbeatReply {
-                    peer_term: self.current_term(),
-                    peer_id: self.config.node_id.clone(),
-                    ..Default::default()
-                };
-            }
-            Err(_) => 0,
         };
         drop(ballot);
 
@@ -1538,8 +1722,16 @@ impl SupervisorNode {
             if !req.leader_id.is_empty() {
                 if req.leader_id != self.config.node_id {
                     tracker.is_control_leader = false;
+                    tracker.clear_leader_control_sync();
                 }
                 tracker.leader_id = Some(req.leader_id.clone());
+                if cp_ok
+                    && (is_full_prefix
+                        || (req_entries_empty && local_last_index == 0)
+                        || synced_with_leader)
+                {
+                    tracker.synced_control_leader = Some((req.leader_id.clone(), req.term));
+                }
             }
             if !req.leader_addr.is_empty() {
                 tracker.leader_addr = Some(req.leader_addr.clone());
@@ -2427,6 +2619,107 @@ impl SupervisorNode {
         self.broadcast_heartbeat(None, false).await
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_peer_heartbeat(
+        &self,
+        peer_id: &str,
+        term: u64,
+        watermark: u64,
+        head_lsn: u64,
+        lease_duration_ms: u64,
+        cp_commit_index: u64,
+        cp_last_index: u64,
+        full_entries_cache: &mut Option<(u64, Vec<SupervisorControlPlaneEntry>)>,
+    ) -> PeerHeartbeatPlan {
+        let since_index: Option<u64> = if cp_last_index == 0 {
+            Some(0)
+        } else {
+            let tracker = self.tracker.lock();
+            if tracker.peer_requires_full_control_log.get(peer_id) == Some(&term) {
+                None
+            } else {
+                match tracker.peer_control_match_index.get(peer_id).copied() {
+                    Some((matched_term, matched_idx))
+                        if matched_term == term && matched_idx <= cp_last_index =>
+                    {
+                        Some(matched_idx)
+                    }
+                    _ => None,
+                }
+            }
+        };
+
+        let (effective_commit, cp_entries, sent_is_delta, sent_matched_base, sent_last_index) =
+            match since_index {
+                Some(matched) if matched >= cp_last_index => (
+                    cp_commit_index,
+                    Vec::new(),
+                    cp_last_index > 0,
+                    matched,
+                    matched,
+                ),
+                Some(matched) if matched > 0 => {
+                    let (delta_commit, _delta_last, delta) = self
+                        .control_log()
+                        .entries_after(matched)
+                        .unwrap_or((cp_commit_index, cp_last_index, Vec::new()));
+                    let last = delta.last().map(|e| e.index).unwrap_or(matched);
+                    let proto_entries = delta
+                        .into_iter()
+                        .map(|e| SupervisorControlPlaneEntry {
+                            index: e.index,
+                            term: e.term,
+                            kind: e.kind.as_u8() as u32,
+                            payload: e.payload,
+                        })
+                        .collect();
+                    (
+                        delta_commit.max(cp_commit_index),
+                        proto_entries,
+                        true,
+                        matched,
+                        last,
+                    )
+                }
+                _ => {
+                    let (full_commit, full_entries) = full_entries_cache.get_or_insert_with(|| {
+                        let (commit, _last, entries) = self
+                            .control_log()
+                            .entries_after(0)
+                            .unwrap_or((cp_commit_index, cp_last_index, Vec::new()));
+                        let proto = entries
+                            .into_iter()
+                            .map(|e| SupervisorControlPlaneEntry {
+                                index: e.index,
+                                term: e.term,
+                                kind: e.kind.as_u8() as u32,
+                                payload: e.payload,
+                            })
+                            .collect();
+                        (commit.max(cp_commit_index), proto)
+                    });
+                    let last = full_entries.last().map(|e| e.index).unwrap_or(0);
+                    (*full_commit, full_entries.clone(), false, 0, last)
+                }
+            };
+
+        PeerHeartbeatPlan {
+            request: SupervisorHeartbeatRequest {
+                leader_id: self.config.node_id.clone(),
+                leader_addr: self.config.advertise_addr.clone(),
+                term,
+                commit_watermark: watermark,
+                lease_duration_ms,
+                control_plane_commit_index: effective_commit,
+                control_plane_entries: cp_entries,
+                leader_head_lsn: head_lsn,
+            },
+            sent_is_delta,
+            sent_matched_base,
+            sent_last_index,
+        }
+    }
+
     async fn broadcast_heartbeat(
         self: &Arc<Self>,
         proposal: Option<&DurableControlPlaneEntry>,
@@ -2435,45 +2728,24 @@ impl SupervisorNode {
         let term = self.current_term();
         let watermark = self.advance_watermark(self.heartbeat_watermark());
         let head_lsn = self.heartbeat_applied_lsn();
-        let cp_state = match self.control_log().load_state() {
-            Ok(log) => log,
+        let (cp_commit_index, cp_last_index, _) = match self.control_log().summary() {
+            Ok(summary) => summary,
             Err(_) if self.inventory_id.is_some() => return 0,
-            Err(_) => Default::default(),
+            Err(_) => (0, 0, 0),
         };
         if proposal.is_some_and(|entry| {
             entry.term != term
                 || (!activating && !self.is_control_leader())
-                || !cp_state.entries.contains(entry)
+                || !self.control_log().contains_entry(entry).unwrap_or(false)
         }) {
             return 0;
         }
-        let cp_entries: Vec<SupervisorControlPlaneEntry> = cp_state
-            .entries
-            .into_iter()
-            .map(|e| SupervisorControlPlaneEntry {
-                index: e.index,
-                term: e.term,
-                kind: e.kind.as_u8() as u32,
-                payload: e.payload,
-            })
-            .collect();
-
-        let request = SupervisorHeartbeatRequest {
-            leader_id: self.config.node_id.clone(),
-            leader_addr: self.config.advertise_addr.clone(),
-            term,
-            commit_watermark: watermark,
-            lease_duration_ms: if activating
-                || (self.inventory_id.is_some() && !self.has_valid_cluster_lease())
-            {
+        let lease_duration_ms =
+            if activating || (self.inventory_id.is_some() && !self.has_valid_cluster_lease()) {
                 0
             } else {
                 self.config.lease_window_ms
-            },
-            control_plane_commit_index: cp_state.commit_index,
-            control_plane_entries: cp_entries,
-            leader_head_lsn: head_lsn,
-        };
+            };
 
         let peers = self.remote_peers();
         // Raft §5.6: a single dead or slow peer must never stall leader lease
@@ -2487,37 +2759,66 @@ impl SupervisorNode {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let spawned = peers.len();
         let requested_at = Instant::now();
+        let mut full_entries_cache: Option<(u64, Vec<SupervisorControlPlaneEntry>)> = None;
         for peer in peers {
             let node = Arc::clone(self);
-            let req = request.clone();
+            let plan = self.prepare_peer_heartbeat(
+                &peer.id,
+                term,
+                watermark,
+                head_lsn,
+                lease_duration_ms,
+                cp_commit_index,
+                cp_last_index,
+                &mut full_entries_cache,
+            );
             let tx_peer = tx.clone();
             tokio::spawn(async move {
+                let PeerHeartbeatPlan {
+                    request,
+                    sent_is_delta,
+                    sent_matched_base,
+                    sent_last_index,
+                } = plan;
                 let res = node
-                    .send_heartbeat_rpc(&peer.addr, req, peer_rpc_timeout)
+                    .send_heartbeat_rpc(&peer.addr, request, peer_rpc_timeout)
                     .await;
-                if let Ok(ref reply) = res {
-                    // Always record liveness and range watermarks even if
-                    // `broadcast_heartbeat_once` already returned after quorum_grace!
+                {
                     let mut tracker = node.tracker.lock();
-                    if node.config.mode == SupervisorMode::ShardedCluster {
-                        tracker.record_peer_watermarks(&peer.id, requested_at, term, reply);
+                    tracker.record_peer_control_outcome(
+                        &peer.id,
+                        term,
+                        sent_is_delta,
+                        sent_matched_base,
+                        sent_last_index,
+                        res.as_ref().ok(),
+                        node.inventory_id.is_some(),
+                    );
+                    if let Ok(ref reply) = res {
+                        // Always record liveness and range watermarks even if
+                        // `broadcast_heartbeat_once` already returned after quorum_grace!
+                        if node.config.mode == SupervisorMode::ShardedCluster {
+                            tracker.record_peer_watermarks(&peer.id, requested_at, term, reply);
+                        }
+                        if node.inventory_id.is_some()
+                            && (!reply.accepted || reply.peer_id != peer.id)
+                        {
+                            drop(tracker);
+                            let _ = tx_peer.send((peer, res));
+                            return;
+                        }
+                        let responder_id = if reply.peer_id.is_empty() {
+                            peer.id.clone()
+                        } else {
+                            reply.peer_id.clone()
+                        };
+                        tracker.heartbeat_seq = tracker.heartbeat_seq.wrapping_add(1);
+                        let seq = tracker.heartbeat_seq;
+                        tracker.peer_heartbeat_seq.insert(responder_id.clone(), seq);
+                        tracker
+                            .peer_last_seen
+                            .insert(responder_id.clone(), Instant::now());
                     }
-                    if node.inventory_id.is_some() && (!reply.accepted || reply.peer_id != peer.id)
-                    {
-                        let _ = tx_peer.send((peer, res));
-                        return;
-                    }
-                    let responder_id = if reply.peer_id.is_empty() {
-                        peer.id.clone()
-                    } else {
-                        reply.peer_id.clone()
-                    };
-                    tracker.heartbeat_seq = tracker.heartbeat_seq.wrapping_add(1);
-                    let seq = tracker.heartbeat_seq;
-                    tracker.peer_heartbeat_seq.insert(responder_id.clone(), seq);
-                    tracker
-                        .peer_last_seen
-                        .insert(responder_id.clone(), Instant::now());
                 }
                 let _ = tx_peer.send((peer, res));
             });
@@ -2608,6 +2909,7 @@ impl SupervisorNode {
             if self.config.mode == SupervisorMode::ShardedCluster {
                 let mut tracker = self.tracker.lock();
                 tracker.is_control_leader = false;
+                tracker.clear_leader_control_sync();
                 if !new_leader_addr.is_empty() {
                     tracker.leader_addr = Some(new_leader_addr);
                 }
@@ -2739,11 +3041,11 @@ impl SupervisorNode {
     ) -> Result<Request<SupervisorVoteRequest>, String> {
         let mut request = self.decorate_outbound(req);
         if self.inventory_id.is_some() && self.config.mode == SupervisorMode::ShardedCluster {
-            let log = self
+            let (_, last_index, last_term) = self
                 .control_log()
-                .load_state()
+                .summary()
                 .map_err(|err| err.to_string())?;
-            let tip = format!("{}/{}", log.last_term(), log.last_index());
+            let tip = format!("{last_term}/{last_index}");
             request.metadata_mut().insert(
                 "x-reddb-control-tip",
                 tip.parse().map_err(|_| "invalid control log tip")?,
@@ -3467,6 +3769,7 @@ impl ElectionTransport for GrpcElectionTransport {
             let now = Instant::now();
             let mut tracker = self.node.tracker.lock();
             tracker.is_control_leader = true;
+            tracker.reset_control_sync_for_term(new_term);
             tracker.leader_id = Some(self.node.config.node_id.clone());
             tracker.leader_addr = Some(self.node.config.advertise_addr.clone());
             tracker.lease_deadline = Some(deadline);
@@ -3504,6 +3807,7 @@ impl ElectionTransport for GrpcElectionTransport {
                     payload,
                 );
                 let mut tracker = self.node.tracker.lock();
+                tracker.reset_control_sync_for_term(outcome.term);
                 tracker.leader_id = Some(self.node.config.node_id.clone());
                 tracker.leader_addr = Some(self.node.config.advertise_addr.clone());
                 tracker.lease_deadline = Some(deadline);
@@ -4717,5 +5021,378 @@ mod tests {
         });
         assert!(!lagging_real_vote.granted);
         assert_eq!(lagging_real_vote.refusal_reason, "watermark_not_covered");
+    }
+
+    #[test]
+    fn delta_heartbeats_send_zero_entries_in_steady_state_and_only_missing_suffix_on_lag() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let open = |id: &str| {
+            let rt = RedDBRuntime::with_options(RedDBOptions::persistent(
+                dir.path().join(format!("{id}.rdb")),
+            ))
+            .expect("runtime");
+            let cfg = SupervisorConfig::from_failover_profile(
+                id,
+                format!("http://{id}:5001"),
+                vec![
+                    SupervisorPeer::data("leader", "http://leader:5001"),
+                    SupervisorPeer::data("follower", "http://follower:5001"),
+                ],
+                FailoverProfile::AGGRESSIVE,
+            )
+            .with_mode(SupervisorMode::ShardedCluster);
+            SupervisorNode::new_data_with_inventory(rt, cfg, Some("inv-delta".into()))
+        };
+
+        let leader = open("leader");
+        let follower = open("follower");
+        let term = leader.current_term();
+        let kind = DurableControlPlaneKind::OwnershipTransition;
+
+        // Seed 3 committed entries on leader.
+        for i in 1..=3u8 {
+            let entry = leader.control_log().append(term, kind, vec![i]).unwrap();
+            leader.control_log().commit_entry(&entry).unwrap();
+        }
+        let leader_reads_after_seed = leader.control_log().disk_read_count();
+        let follower_reads_before = follower.control_log().disk_read_count();
+
+        // First heartbeat in `term` sends the full prefix [1, 2, 3].
+        let mut full_cache = None;
+        let (commit_idx, last_idx, _) = leader.control_log().summary().unwrap();
+        let plan1 = leader.prepare_peer_heartbeat(
+            "follower",
+            term,
+            0,
+            0,
+            5_000,
+            commit_idx,
+            last_idx,
+            &mut full_cache,
+        );
+        assert!(!plan1.sent_is_delta);
+        assert_eq!(
+            plan1
+                .request
+                .control_plane_entries
+                .iter()
+                .map(|e| e.index)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        let reply1 = follower.handle_heartbeat(plan1.request);
+        assert!(reply1.accepted);
+        assert_eq!(reply1.peer_control_plane_last_index, 3);
+        leader.tracker.lock().record_peer_control_outcome(
+            "follower",
+            term,
+            plan1.sent_is_delta,
+            plan1.sent_matched_base,
+            plan1.sent_last_index,
+            Some(&reply1),
+            true,
+        );
+
+        let follower_writes_after_sync = follower.control_log().disk_write_count();
+        assert_eq!(follower_writes_after_sync, 1);
+
+        // Steady-state heartbeat sends 0 entries and performs 0 disk reads/writes on both nodes!
+        for _ in 0..5 {
+            let mut cache = None;
+            let (commit_idx, last_idx, _) = leader.control_log().summary().unwrap();
+            let steady = leader.prepare_peer_heartbeat(
+                "follower", term, 0, 0, 5_000, commit_idx, last_idx, &mut cache,
+            );
+            assert!(steady.sent_is_delta);
+            assert!(
+                steady.request.control_plane_entries.is_empty(),
+                "steady-state heartbeat must send 0 control-plane entries"
+            );
+            let reply = follower.handle_heartbeat(steady.request);
+            assert!(reply.accepted);
+            assert_eq!(reply.peer_control_plane_last_index, 3);
+            leader.tracker.lock().record_peer_control_outcome(
+                "follower",
+                term,
+                steady.sent_is_delta,
+                steady.sent_matched_base,
+                steady.sent_last_index,
+                Some(&reply),
+                true,
+            );
+        }
+        assert_eq!(
+            leader.control_log().disk_read_count(),
+            leader_reads_after_seed
+        );
+        assert_eq!(
+            follower.control_log().disk_read_count(),
+            follower_reads_before
+        );
+        assert_eq!(
+            follower.control_log().disk_write_count(),
+            follower_writes_after_sync,
+            "steady-state heartbeats must perform 0 disk rewrites"
+        );
+
+        // Append 2 new entries on leader; lagging follower must receive ONLY [4, 5].
+        let e4 = leader.control_log().append(term, kind, vec![4]).unwrap();
+        let e5 = leader.control_log().append(term, kind, vec![5]).unwrap();
+        let mut cache = None;
+        let (commit_idx, last_idx, _) = leader.control_log().summary().unwrap();
+        let delta_plan = leader.prepare_peer_heartbeat(
+            "follower", term, 0, 0, 5_000, commit_idx, last_idx, &mut cache,
+        );
+        assert!(delta_plan.sent_is_delta);
+        assert_eq!(
+            delta_plan
+                .request
+                .control_plane_entries
+                .iter()
+                .map(|e| e.index)
+                .collect::<Vec<_>>(),
+            vec![4, 5],
+            "lagging follower must receive ONLY the missing delta suffix"
+        );
+        let delta_reply = follower.handle_heartbeat(delta_plan.request);
+        assert!(delta_reply.accepted);
+        assert_eq!(delta_reply.peer_control_plane_last_index, 5);
+        leader.tracker.lock().record_peer_control_outcome(
+            "follower",
+            term,
+            delta_plan.sent_is_delta,
+            delta_plan.sent_matched_base,
+            delta_plan.sent_last_index,
+            Some(&delta_reply),
+            true,
+        );
+        assert_eq!(
+            follower.control_log().entries().unwrap(),
+            leader.control_log().entries().unwrap()
+        );
+        assert_eq!(follower.control_log().commit_index().unwrap(), 3);
+
+        // Leader commits up to 5 and sends commit-only 0-entry heartbeat.
+        leader.control_log().commit_entry(&e4).unwrap();
+        leader.control_log().commit_entry(&e5).unwrap();
+        let mut cache = None;
+        let (commit_idx, last_idx, _) = leader.control_log().summary().unwrap();
+        let commit_hb = leader.prepare_peer_heartbeat(
+            "follower", term, 0, 0, 5_000, commit_idx, last_idx, &mut cache,
+        );
+        assert!(commit_hb.request.control_plane_entries.is_empty());
+        assert_eq!(commit_hb.request.control_plane_commit_index, 5);
+        let commit_reply = follower.handle_heartbeat(commit_hb.request);
+        assert!(commit_reply.accepted);
+        assert_eq!(follower.control_log().commit_index().unwrap(), 5);
+        assert_eq!(follower.cached_control_plane_commit_index(), 5);
+    }
+
+    #[test]
+    fn delta_heartbeats_resync_conflicting_or_gapped_followers_and_support_legacy_full_only_peers()
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let open = |id: &str| {
+            let rt = RedDBRuntime::with_options(RedDBOptions::persistent(
+                dir.path().join(format!("{id}.rdb")),
+            ))
+            .expect("runtime");
+            let cfg = SupervisorConfig::from_failover_profile(
+                id,
+                format!("http://{id}:5001"),
+                vec![
+                    SupervisorPeer::data("leader", "http://leader:5001"),
+                    SupervisorPeer::data("follower", "http://follower:5001"),
+                    SupervisorPeer::data("legacy", "http://legacy:5001"),
+                ],
+                FailoverProfile::AGGRESSIVE,
+            )
+            .with_mode(SupervisorMode::ShardedCluster);
+            SupervisorNode::new_data_with_inventory(rt, cfg, Some("inv-resync".into()))
+        };
+
+        let leader = open("leader");
+        let follower = open("follower");
+        let kind = DurableControlPlaneKind::OwnershipTransition;
+
+        // Shared committed entry 1 in term 1; follower also has conflicting uncommitted [2(t1), 3(t1)].
+        let e1 = leader.control_log().append(1, kind, vec![1]).unwrap();
+        leader.control_log().commit_entry(&e1).unwrap();
+        follower
+            .control_log()
+            .replicate_entries(
+                &[
+                    e1.clone(),
+                    DurableControlPlaneEntry {
+                        index: 2,
+                        term: 1,
+                        kind,
+                        payload: b"stale-2".to_vec(),
+                    },
+                    DurableControlPlaneEntry {
+                        index: 3,
+                        term: 1,
+                        kind,
+                        payload: b"stale-3".to_vec(),
+                    },
+                ],
+                1,
+            )
+            .unwrap();
+
+        // Leader advances to term 2 (clearing peer_control_match_index) and appends 2(t2).
+        leader.adopt_term(2).unwrap();
+        let e2 = leader
+            .control_log()
+            .append(2, kind, b"new-2".to_vec())
+            .unwrap();
+        leader.control_log().commit_entry(&e2).unwrap();
+
+        let mut cache = None;
+        let (commit_idx, last_idx, _) = leader.control_log().summary().unwrap();
+        let resync = leader
+            .prepare_peer_heartbeat("follower", 2, 0, 0, 5_000, commit_idx, last_idx, &mut cache);
+        assert!(!resync.sent_is_delta);
+        assert_eq!(resync.request.control_plane_entries.len(), 2);
+        let reply = follower.handle_heartbeat(resync.request);
+        assert!(reply.accepted);
+        assert_eq!(reply.peer_control_plane_last_index, 2);
+        assert_eq!(
+            follower.control_log().load_state().unwrap(),
+            leader.control_log().load_state().unwrap()
+        );
+        leader.tracker.lock().record_peer_control_outcome(
+            "follower",
+            2,
+            resync.sent_is_delta,
+            resync.sent_matched_base,
+            resync.sent_last_index,
+            Some(&reply),
+            true,
+        );
+
+        // Simulate a gap: leader thinks follower is at 4 while follower is still at 2.
+        let e3 = leader
+            .control_log()
+            .append(2, kind, b"new-3".to_vec())
+            .unwrap();
+        let e4 = leader
+            .control_log()
+            .append(2, kind, b"new-4".to_vec())
+            .unwrap();
+        let e5 = leader
+            .control_log()
+            .append(2, kind, b"new-5".to_vec())
+            .unwrap();
+        leader.control_log().commit_entry(&e3).unwrap();
+        leader.control_log().commit_entry(&e4).unwrap();
+        leader.control_log().commit_entry(&e5).unwrap();
+        leader
+            .tracker
+            .lock()
+            .peer_control_match_index
+            .insert("follower".into(), (2, 4));
+
+        let mut cache = None;
+        let (commit_idx, last_idx, _) = leader.control_log().summary().unwrap();
+        let gap_plan = leader
+            .prepare_peer_heartbeat("follower", 2, 0, 0, 5_000, commit_idx, last_idx, &mut cache);
+        assert_eq!(
+            gap_plan
+                .request
+                .control_plane_entries
+                .iter()
+                .map(|e| e.index)
+                .collect::<Vec<_>>(),
+            vec![5]
+        );
+        let gap_reply = follower.handle_heartbeat(gap_plan.request);
+        assert!(
+            !gap_reply.accepted,
+            "follower must reject delta heartbeat with a missing index gap"
+        );
+        assert_eq!(gap_reply.peer_control_plane_last_index, 2);
+        leader.tracker.lock().record_peer_control_outcome(
+            "follower",
+            2,
+            gap_plan.sent_is_delta,
+            gap_plan.sent_matched_base,
+            gap_plan.sent_last_index,
+            Some(&gap_reply),
+            true,
+        );
+
+        // Next heartbeat automatically falls back to full resync and converges cleanly.
+        let mut cache = None;
+        let (commit_idx, last_idx, _) = leader.control_log().summary().unwrap();
+        let catchup = leader
+            .prepare_peer_heartbeat("follower", 2, 0, 0, 5_000, commit_idx, last_idx, &mut cache);
+        assert!(!catchup.sent_is_delta);
+        assert_eq!(catchup.request.control_plane_entries.len(), 5);
+        let catchup_reply = follower.handle_heartbeat(catchup.request);
+        assert!(catchup_reply.accepted);
+        assert_eq!(catchup_reply.peer_control_plane_last_index, 5);
+        assert_eq!(
+            follower.control_log().load_state().unwrap(),
+            leader.control_log().load_state().unwrap()
+        );
+
+        // Simulate a legacy managed follower that rejects delta/empty heartbeats
+        // even when caught up: after 2 rejections in the same term, leader pins
+        // that peer to full-log compatibility mode without ping-ponging.
+        let legacy_reply = |accepted: bool| SupervisorHeartbeatReply {
+            accepted,
+            peer_term: 2,
+            peer_control_plane_last_index: 5,
+            peer_id: "legacy".into(),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let mut cache = None;
+            let full = leader.prepare_peer_heartbeat("legacy", 2, 0, 0, 5_000, 5, 5, &mut cache);
+            assert!(!full.sent_is_delta);
+            assert_eq!(full.request.control_plane_entries.len(), 5);
+            leader.tracker.lock().record_peer_control_outcome(
+                "legacy",
+                2,
+                full.sent_is_delta,
+                full.sent_matched_base,
+                full.sent_last_index,
+                Some(&legacy_reply(true)),
+                true,
+            );
+
+            let mut cache = None;
+            let delta = leader.prepare_peer_heartbeat("legacy", 2, 0, 0, 5_000, 5, 5, &mut cache);
+            assert!(delta.sent_is_delta);
+            assert!(delta.request.control_plane_entries.is_empty());
+            leader.tracker.lock().record_peer_control_outcome(
+                "legacy",
+                2,
+                delta.sent_is_delta,
+                delta.sent_matched_base,
+                delta.sent_last_index,
+                Some(&legacy_reply(false)),
+                true,
+            );
+        }
+        // Now pinned to full-log mode for term 2 even after accepting a full heartbeat.
+        let mut cache = None;
+        let pinned1 = leader.prepare_peer_heartbeat("legacy", 2, 0, 0, 5_000, 5, 5, &mut cache);
+        assert!(!pinned1.sent_is_delta);
+        assert_eq!(pinned1.request.control_plane_entries.len(), 5);
+        leader.tracker.lock().record_peer_control_outcome(
+            "legacy",
+            2,
+            pinned1.sent_is_delta,
+            pinned1.sent_matched_base,
+            pinned1.sent_last_index,
+            Some(&legacy_reply(true)),
+            true,
+        );
+        let mut cache = None;
+        let pinned2 = leader.prepare_peer_heartbeat("legacy", 2, 0, 0, 5_000, 5, 5, &mut cache);
+        assert!(!pinned2.sent_is_delta);
+        assert_eq!(pinned2.request.control_plane_entries.len(), 5);
     }
 }
