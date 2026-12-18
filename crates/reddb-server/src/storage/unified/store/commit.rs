@@ -465,6 +465,11 @@ pub(crate) struct StoreCommitCoordinator {
     /// Serverless remote WAL archive. Captures frames before a checkpoint
     /// discards them; commits never touch it.
     archive_tap: parking_lot::Mutex<Option<Arc<super::wal_archive_tap::WalArchiveTap>>>,
+    /// Incremental mid-replay checkpoints executed to keep WAL recovery memory
+    /// bounded under `resident_memory_bytes_max`.
+    replay_checkpoint_flushes: AtomicU64,
+    /// Peak resident segment bytes observed during WAL replay.
+    replay_peak_segment_bytes: AtomicU64,
 }
 
 /// Connects a fenced pager ownership epoch to the store's durable WAL.
@@ -712,6 +717,8 @@ impl StoreCommitCoordinator {
             }),
             runtime_wal_state: AtomicU8::new(if wal_starts_empty { 1 } else { 0 }),
             archive_tap: parking_lot::Mutex::new(None),
+            replay_checkpoint_flushes: AtomicU64::new(0),
+            replay_peak_segment_bytes: AtomicU64::new(0),
         })
     }
 
@@ -1922,11 +1929,145 @@ impl StoreCommitCoordinator {
         Self::replay_from_wal(store, wal_path, None)
     }
 
+    /// Before the first mid-replay incremental checkpoint appends new
+    /// `PageOwnership` records and allocates/retires pager pages, scan the
+    /// remainder of the original WAL to collect any later ownership records,
+    /// validate and truncate any incomplete torn tail at EOF, and recover any
+    /// unfinished prior ownership epoch. Returns the exclusive end LSN of the
+    /// original WAL stream.
+    fn prepare_wal_for_mid_replay_flush(
+        coordinator: &Self,
+        store: &UnifiedStore,
+        wal_path: &Path,
+        resume_lsn: u64,
+        ownership_journal: &mut Vec<u8>,
+        latest_ownership_epoch: &mut u64,
+    ) -> io::Result<u64> {
+        let mut tail_records = WalReader::open_at(wal_path, resume_lsn)?.iter();
+        let mut incomplete_wal_tail = None;
+        while let Some(item) = tail_records.next() {
+            let (_, record) = match item {
+                Ok(record) => record,
+                Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                    validate_incomplete_wal_tail(&mut tail_records, ownership_journal)?;
+                    incomplete_wal_tail = Some(tail_records.next_record_lsn());
+                    break;
+                }
+                Err(err) => return Err(err),
+            };
+            if let WalRecord::PageOwnership { record } = record {
+                *latest_ownership_epoch = (*latest_ownership_epoch).max(record.epoch());
+                coordinator
+                    .ownership_last_epoch
+                    .fetch_max(record.epoch(), Ordering::AcqRel);
+                ownership_journal
+                    .extend_from_slice(&reddb_file::page_ownership_journal::encode(record)?);
+            }
+        }
+        let end_lsn = incomplete_wal_tail.unwrap_or_else(|| tail_records.next_record_lsn());
+        drop(tail_records);
+        if let Some(valid_lsn) = incomplete_wal_tail {
+            coordinator.truncate_incomplete_tail(valid_lsn)?;
+            store.carry_replayed_rows_past_tail_cut(
+                coordinator.wal_generation.load(Ordering::Acquire),
+            );
+        }
+        Self::recover_page_ownership(Some(coordinator), store, ownership_journal)?;
+        ownership_journal.clear();
+        Ok(end_lsn)
+    }
+
     fn replay_from_wal(
         store: &UnifiedStore,
         wal_path: &Path,
         coordinator: Option<&Self>,
     ) -> io::Result<()> {
+        const REPLAY_FLUSH_CHECK_INTERVAL_ACTIONS: usize = 32;
+
+        struct ReplayFlushState<'a> {
+            coordinator: Option<&'a StoreCommitCoordinator>,
+            store: &'a UnifiedStore,
+            wal_path: &'a Path,
+            watermark: Option<u64>,
+            check_bytes: u64,
+            dirty_since_flush: bool,
+            actions_since_check: usize,
+            bytes_since_check: u64,
+            ownership_recovered: bool,
+            replay_end_lsn: Option<u64>,
+        }
+
+        impl ReplayFlushState<'_> {
+            fn note_action(&mut self, payload_bytes: u64) {
+                self.dirty_since_flush = true;
+                self.actions_since_check = self.actions_since_check.saturating_add(1);
+                self.bytes_since_check = self.bytes_since_check.saturating_add(payload_bytes);
+            }
+
+            fn maybe_flush(
+                &mut self,
+                resume_lsn: u64,
+                ownership_journal: &mut Vec<u8>,
+                latest_ownership_epoch: &mut u64,
+            ) -> io::Result<(bool, bool)> {
+                let (Some(coordinator), Some(watermark)) = (self.coordinator, self.watermark)
+                else {
+                    return Ok((false, false));
+                };
+                if !self.dirty_since_flush {
+                    return Ok((false, false));
+                }
+                if self.actions_since_check < REPLAY_FLUSH_CHECK_INTERVAL_ACTIONS
+                    && self.bytes_since_check < self.check_bytes
+                {
+                    return Ok((false, false));
+                }
+                self.actions_since_check = 0;
+                self.bytes_since_check = 0;
+
+                let resident = self.store.segment_memory_bytes();
+                coordinator
+                    .replay_peak_segment_bytes
+                    .fetch_max(resident, Ordering::Relaxed);
+                if resident < watermark {
+                    return Ok((false, false));
+                }
+
+                let mut prepared_now = false;
+                if !self.ownership_recovered {
+                    let end_lsn = StoreCommitCoordinator::prepare_wal_for_mid_replay_flush(
+                        coordinator,
+                        self.store,
+                        self.wal_path,
+                        resume_lsn,
+                        ownership_journal,
+                        latest_ownership_epoch,
+                    )?;
+                    self.replay_end_lsn = Some(end_lsn);
+                    self.ownership_recovered = true;
+                    prepared_now = true;
+                }
+
+                self.store.persist_replay_checkpoint().map_err(|err| {
+                    io::Error::other(format!("mid-replay incremental checkpoint failed: {err}"))
+                })?;
+                let flushes = coordinator
+                    .replay_checkpoint_flushes
+                    .fetch_add(1, Ordering::Relaxed)
+                    + 1;
+                self.dirty_since_flush = false;
+                let resident_after = self.store.segment_memory_bytes();
+                tracing::info!(
+                    resident_before = resident,
+                    resident_after,
+                    watermark,
+                    flushes,
+                    "mid-replay incremental checkpoint evicted resident segments"
+                );
+                Ok((true, prepared_now))
+            }
+        }
+
         if !wal_path.exists() {
             return Ok(());
         }
@@ -1945,6 +2086,25 @@ impl StoreCommitCoordinator {
         let mut applied = false;
         let replay_coordinator =
             coordinator.filter(|_| store.config.resident_memory_bytes_max.is_some());
+        let replay_watermark = coordinator
+            .filter(|_| store.is_paged() && !store.is_read_only())
+            .and_then(|_| store.config.resident_memory_bytes_max)
+            .map(|budget| (budget / 2).max(1));
+        let check_bytes = replay_watermark
+            .map(|wm| (wm / 16).clamp(32 * 1024, 1 * 1024 * 1024))
+            .unwrap_or(u64::MAX);
+        let mut flush_state = ReplayFlushState {
+            coordinator,
+            store,
+            wal_path,
+            watermark: replay_watermark,
+            check_bytes,
+            dirty_since_flush: false,
+            actions_since_check: 0,
+            bytes_since_check: 0,
+            ownership_recovered: false,
+            replay_end_lsn: None,
+        };
 
         let mut records = reader.iter();
         while let Some(record) = records.next() {
@@ -1957,37 +2117,109 @@ impl StoreCommitCoordinator {
                 }
                 Err(err) => return Err(err),
             };
+            if flush_state.replay_end_lsn.is_some_and(|end| lsn >= end) {
+                break;
+            }
             match record {
                 WalRecord::PageOwnership { record } => {
-                    latest_ownership_epoch = latest_ownership_epoch.max(record.epoch());
-                    if let Some(coordinator) = coordinator {
-                        coordinator
-                            .ownership_last_epoch
-                            .fetch_max(record.epoch(), Ordering::AcqRel);
+                    if !flush_state.ownership_recovered {
+                        latest_ownership_epoch = latest_ownership_epoch.max(record.epoch());
+                        if let Some(coordinator) = coordinator {
+                            coordinator
+                                .ownership_last_epoch
+                                .fetch_max(record.epoch(), Ordering::AcqRel);
+                        }
+                        ownership_journal.extend_from_slice(
+                            &reddb_file::page_ownership_journal::encode(record)?,
+                        );
                     }
-                    ownership_journal
-                        .extend_from_slice(&reddb_file::page_ownership_journal::encode(record)?);
                 }
                 WalRecord::TxCommitBatch { actions, .. } => {
+                    let next_lsn = records.next_record_lsn();
                     if let Some(coordinator) = replay_coordinator {
                         // The iterator advances only after a complete frame passes its CRC.
                         let references = super::checkpoint_wal::CheckpointWalBatch::replayed(
-                            lsn..records.next_record_lsn(),
+                            lsn..next_lsn,
                             &actions,
                             coordinator.wal_generation.load(Ordering::Acquire),
                         );
                         store.remember_replayed_rows(references);
                     }
+                    let mut reopen_reader = false;
                     for payload in actions {
+                        let payload_bytes = payload.len() as u64;
                         let action = StoreWalAction::decode(&payload)?;
                         applied = true;
-                        store.apply_replayed_action(&action, false).map_err(|err| {
-                            io::Error::other(format!("failed to replay store wal action: {err}"))
-                        })?;
-                        // Retain only the existing bounded exact-row proof.
-                        // These images came from a complete committed WAL batch;
-                        // replay need not rebuild a whole tree for a sparse edit.
-                        store.remember_checkpoint_rows(vec![action], Default::default());
+                        match action {
+                            StoreWalAction::BulkUpsertEntityRecords {
+                                collection,
+                                mut records,
+                            } if flush_state.watermark.is_some()
+                                && records.len() > REPLAY_FLUSH_CHECK_INTERVAL_ACTIONS =>
+                            {
+                                let mut tail_start = 0usize;
+                                for (idx, rec) in records.iter().enumerate() {
+                                    store
+                                        .apply_replayed_upsert(&collection, rec, false)
+                                        .map_err(|err| {
+                                            io::Error::other(format!(
+                                                "failed to replay store wal action: {err}"
+                                            ))
+                                        })?;
+                                    flush_state.note_action(rec.len() as u64);
+                                    let (flushed, prepared_now) = flush_state.maybe_flush(
+                                        next_lsn,
+                                        &mut ownership_journal,
+                                        &mut latest_ownership_epoch,
+                                    )?;
+                                    reopen_reader |= prepared_now;
+                                    if flushed {
+                                        tail_start = idx + 1;
+                                    }
+                                }
+                                if tail_start < records.len() {
+                                    let retained = if tail_start == 0 {
+                                        records
+                                    } else {
+                                        records.split_off(tail_start)
+                                    };
+                                    store.remember_checkpoint_rows(
+                                        vec![StoreWalAction::BulkUpsertEntityRecords {
+                                            collection,
+                                            records: retained,
+                                        }],
+                                        Default::default(),
+                                    );
+                                }
+                            }
+                            other => {
+                                store.apply_replayed_action(&other, false).map_err(|err| {
+                                    io::Error::other(format!(
+                                        "failed to replay store wal action: {err}"
+                                    ))
+                                })?;
+                                // Retain only the existing bounded exact-row proof.
+                                // These images came from a complete committed WAL batch;
+                                // replay need not rebuild a whole tree for a sparse edit.
+                                store.remember_checkpoint_rows(vec![other], Default::default());
+                                flush_state.note_action(payload_bytes);
+                                let (_, prepared_now) = flush_state.maybe_flush(
+                                    next_lsn,
+                                    &mut ownership_journal,
+                                    &mut latest_ownership_epoch,
+                                )?;
+                                reopen_reader |= prepared_now;
+                            }
+                        }
+                    }
+                    if reopen_reader {
+                        if flush_state
+                            .replay_end_lsn
+                            .is_some_and(|end| next_lsn >= end)
+                        {
+                            break;
+                        }
+                        records = WalReader::open_at(wal_path, next_lsn)?.iter();
                     }
                 }
                 WalRecord::Begin { tx_id } => {
@@ -2039,37 +2271,59 @@ impl StoreCommitCoordinator {
             }
         }
 
-        if let (Some(coordinator), Some(valid_lsn)) = (coordinator, incomplete_wal_tail) {
-            coordinator.truncate_incomplete_tail(valid_lsn)?;
-            store.carry_replayed_rows_past_tail_cut(
-                coordinator.wal_generation.load(Ordering::Acquire),
-            );
+        if !flush_state.ownership_recovered {
+            let final_lsn = incomplete_wal_tail.unwrap_or_else(|| records.next_record_lsn());
+            if let (Some(coordinator), Some(valid_lsn)) = (coordinator, incomplete_wal_tail) {
+                coordinator.truncate_incomplete_tail(valid_lsn)?;
+                store.carry_replayed_rows_past_tail_cut(
+                    coordinator.wal_generation.load(Ordering::Acquire),
+                );
+            }
+            Self::recover_page_ownership(coordinator, store, &ownership_journal)?;
+            flush_state.ownership_recovered = true;
+            flush_state.replay_end_lsn = Some(final_lsn);
         }
-        Self::recover_page_ownership(coordinator, store, &ownership_journal)?;
 
         if has_page_writes {
             // Do not retain every transaction's page payload while scanning a
             // large WAL. The writer remains open and ownership recovery may
             // append a Finish record, but it does not truncate the journal.
             for item in WalReader::open(wal_path)?.iter() {
-                let record = match item {
-                    Ok((_, record)) => record,
+                let (lsn, record) = match item {
+                    Ok(record) => record,
                     Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => break,
                     Err(err) => return Err(err),
                 };
+                if flush_state.replay_end_lsn.is_some_and(|end| lsn >= end) {
+                    break;
+                }
                 let WalRecord::PageWrite { tx_id, data, .. } = record else {
                     continue;
                 };
                 if !tx_states.get(&tx_id).copied().unwrap_or(false) {
                     continue;
                 }
+                let payload_bytes = data.len() as u64;
                 let action = StoreWalAction::decode(&data)?;
                 applied = true;
                 store.apply_replayed_action(&action, false).map_err(|err| {
                     io::Error::other(format!("failed to replay store wal action: {err}"))
                 })?;
                 store.remember_checkpoint_rows(vec![action], Default::default());
+                flush_state.note_action(payload_bytes);
+                let _ = flush_state.maybe_flush(
+                    lsn,
+                    &mut ownership_journal,
+                    &mut latest_ownership_epoch,
+                )?;
             }
+        }
+
+        if let Some(coordinator) = coordinator {
+            let resident = store.segment_memory_bytes();
+            coordinator
+                .replay_peak_segment_bytes
+                .fetch_max(resident, Ordering::Relaxed);
         }
 
         let Some(coordinator) = coordinator else {
@@ -3086,6 +3340,20 @@ impl UnifiedStore {
             },
             action,
         )
+    }
+
+    /// Number of incremental mid-replay checkpoints executed during WAL replay.
+    pub fn replay_checkpoint_flushes(&self) -> u64 {
+        self.commit.as_ref().map_or(0, |commit| {
+            commit.replay_checkpoint_flushes.load(Ordering::Relaxed)
+        })
+    }
+
+    /// Peak resident segment memory sampled during WAL replay.
+    pub fn replay_peak_segment_bytes(&self) -> u64 {
+        self.commit.as_ref().map_or(0, |commit| {
+            commit.replay_peak_segment_bytes.load(Ordering::Relaxed)
+        })
     }
 
     /// Atomic full-collection replace — issue #595 slice 9c.
@@ -5950,5 +6218,404 @@ mod tests {
 
         drop(coord);
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod bounded_wal_replay_tests {
+    use super::*;
+    use crate::api::DurabilityMode;
+
+    fn make_named_row(
+        collection: &str,
+        id: u64,
+        tag: &str,
+        payload_bytes: usize,
+        xmin: u64,
+        xmax: u64,
+    ) -> UnifiedEntity {
+        let mut payload = format!("{collection}:{id}:{tag}:");
+        let mut state = id
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .wrapping_add(tag.len() as u64 * 131)
+            .wrapping_add(collection.len() as u64 * 17)
+            ^ 0xA5A5_5A5A_1234_5678;
+        while payload.len() < payload_bytes {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            payload.push(char::from(b'!' + (state % 90) as u8));
+        }
+        payload.truncate(payload_bytes);
+        let mut entity = UnifiedEntity::table_row(EntityId::new(id), collection, id, vec![]);
+        entity.data = EntityData::Row(RowData::with_names(
+            vec![
+                Value::Integer(id as i64),
+                Value::text(tag),
+                Value::text(payload),
+            ],
+            vec!["id".into(), "tag".into(), "payload".into()],
+        ));
+        entity.xmin = xmin;
+        entity.xmax = xmax;
+        entity
+    }
+
+    #[test]
+    fn bounded_streaming_wal_replay_evicts_stays_under_budget_and_is_idempotent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("bounded_replay.rdb");
+        let budget: u64 = 4 * 1024 * 1024; // 4 MiB tight cap -> 2 MiB replay watermark
+        let config = UnifiedStoreConfig {
+            resident_memory_bytes_max: Some(budget),
+            page_cache_slots: Some(64),
+            durability_mode: DurabilityMode::WalDurableGrouped,
+            ..UnifiedStoreConfig::default()
+        };
+
+        // Baseline persisted state (G0) so replay exercises both existing backing
+        // collections and brand-new collections.
+        {
+            let store = UnifiedStore::open_with_config(&path, config.clone()).expect("open G0");
+            store.create_collection("seed_col").expect("create seed_col");
+            for id in 1..=20u64 {
+                store
+                    .insert(
+                        "seed_col",
+                        make_named_row("seed_col", id, "v0", 2048, 10 + id, 0),
+                    )
+                    .expect("seed insert");
+            }
+            store.persist().expect("persist G0");
+        }
+
+        // Write a multi-megabyte uncheckpointed WAL (~12+ MiB resident footprint)
+        // across multiple collections with inserts, updates, deletes, MVCC xmin/xmax,
+        // and a large bulk upsert batch — then drop WITHOUT persist().
+        let unbounded_resident_bytes: u64;
+        {
+            let store = UnifiedStore::open_with_config(&path, config.clone()).expect("open writer");
+            store.create_collection("events").expect("create events");
+            store
+                .create_collection("documents")
+                .expect("create documents");
+
+            // 1,200 x 8 KiB = ~9.6+ MiB raw payload in `events` (individual batches)
+            for id in 1..=1200u64 {
+                let xmax = if id % 10 == 0 { 5000 + id } else { 0 };
+                store
+                    .insert(
+                        "events",
+                        make_named_row("events", id, "initial", 8 * 1024, 100 + id, xmax),
+                    )
+                    .expect("insert event");
+            }
+
+            // Large single BulkUpsertEntityRecords batch (400 x 8 KiB = ~3.2+ MiB)
+            let bulk_docs: Vec<UnifiedEntity> = (1..=400u64)
+                .map(|id| make_named_row("documents", id, "bulk", 8 * 1024, 2000 + id, 0))
+                .collect();
+            store
+                .bulk_insert("documents", bulk_docs)
+                .expect("bulk insert documents");
+
+            // Cross-flush-boundary updates and deletes on `events` and `seed_col`
+            let events_mgr = store.get_collection("events").expect("events manager");
+            for id in 1..=50u64 {
+                let updated =
+                    make_named_row("events", id, "updated_v2", 8 * 1024, 3000 + id, 0);
+                events_mgr.update(updated.clone()).expect("update event");
+                store
+                    .persist_entities_to_pager("events", &[updated])
+                    .expect("log updated event");
+            }
+            for id in 51..=100u64 {
+                assert!(
+                    store.delete("events", EntityId::new(id)).expect("delete event"),
+                    "expected event {id} to exist"
+                );
+            }
+            let seed_mgr = store.get_collection("seed_col").expect("seed manager");
+            for id in 1..=10u64 {
+                let updated =
+                    make_named_row("seed_col", id, "seed_v2", 2048, 4000 + id, 4500 + id);
+                seed_mgr.update(updated.clone()).expect("update seed");
+                store
+                    .persist_entities_to_pager("seed_col", &[updated])
+                    .expect("log updated seed");
+            }
+            for id in 11..=15u64 {
+                assert!(
+                    store
+                        .delete("seed_col", EntityId::new(id))
+                        .expect("delete seed"),
+                    "expected seed {id} to exist"
+                );
+            }
+
+            unbounded_resident_bytes = store.segment_memory_bytes();
+            assert!(
+                unbounded_resident_bytes > budget * 2,
+                "fixture must exceed 2x budget ({budget}); got {unbounded_resident_bytes}"
+            );
+            // Intentionally drop WITHOUT persist() to leave the full WAL on disk.
+        }
+
+        let wal_path = reddb_file::layout::unified_wal_path(&path);
+        let wal_size_before = std::fs::metadata(&wal_path).expect("wal exists").len();
+        assert!(wal_size_before > budget, "WAL should be multi-MB");
+
+        let verify_all = |store: &UnifiedStore, label: &str| {
+            assert_eq!(
+                store.get_collection("events").expect("events").count(),
+                1150,
+                "{label}: events count"
+            );
+            assert_eq!(
+                store.get_collection("documents").expect("documents").count(),
+                400,
+                "{label}: documents count"
+            );
+            assert_eq!(
+                store.get_collection("seed_col").expect("seed_col").count(),
+                15,
+                "{label}: seed_col count"
+            );
+
+            // Updated events (1..=50)
+            for id in [1u64, 25, 50] {
+                let e = store
+                    .get("events", EntityId::new(id))
+                    .expect("updated event");
+                assert_eq!(e.xmin, 3000 + id, "{label}: event {id} xmin");
+                assert_eq!(e.xmax, 0, "{label}: event {id} xmax");
+                assert_eq!(
+                    e.data.as_row().expect("row").get_field("tag"),
+                    Some(&Value::text("updated_v2")),
+                    "{label}: event {id} tag"
+                );
+            }
+            // Deleted events (51..=100)
+            for id in [51u64, 75, 100] {
+                assert!(
+                    store.get("events", EntityId::new(id)).is_none(),
+                    "{label}: event {id} should be deleted"
+                );
+            }
+            // Intact & MVCC-stamped events (101..=1200)
+            for id in [101u64, 110, 600, 1200] {
+                let e = store
+                    .get("events", EntityId::new(id))
+                    .expect("intact event");
+                assert_eq!(e.xmin, 100 + id, "{label}: event {id} xmin");
+                let expected_xmax = if id % 10 == 0 { 5000 + id } else { 0 };
+                assert_eq!(e.xmax, expected_xmax, "{label}: event {id} xmax");
+                assert_eq!(
+                    e.data.as_row().expect("row").get_field("tag"),
+                    Some(&Value::text("initial")),
+                    "{label}: event {id} tag"
+                );
+            }
+            // Bulk-inserted documents
+            for id in [1u64, 200, 400] {
+                let d = store.get("documents", EntityId::new(id)).expect("document");
+                assert_eq!(d.xmin, 2000 + id, "{label}: doc {id} xmin");
+                assert_eq!(
+                    d.data.as_row().expect("row").get_field("tag"),
+                    Some(&Value::text("bulk")),
+                    "{label}: doc {id} tag"
+                );
+            }
+            // seed_col updates, deletes, and untouched G0 rows
+            for id in [1u64, 10] {
+                let s = store
+                    .get("seed_col", EntityId::new(id))
+                    .expect("seed updated");
+                assert_eq!(s.xmin, 4000 + id, "{label}: seed {id} xmin");
+                assert_eq!(s.xmax, 4500 + id, "{label}: seed {id} xmax");
+                assert_eq!(
+                    s.data.as_row().expect("row").get_field("tag"),
+                    Some(&Value::text("seed_v2"))
+                );
+            }
+            for id in 11..=15u64 {
+                assert!(
+                    store.get("seed_col", EntityId::new(id)).is_none(),
+                    "{label}: seed {id} deleted"
+                );
+            }
+            for id in [16u64, 20] {
+                let s = store
+                    .get("seed_col", EntityId::new(id))
+                    .expect("seed untouched");
+                assert_eq!(s.xmin, 10 + id, "{label}: seed {id} xmin");
+                assert_eq!(s.xmax, 0, "{label}: seed {id} xmax");
+                assert_eq!(
+                    s.data.as_row().expect("row").get_field("tag"),
+                    Some(&Value::text("v0"))
+                );
+            }
+        };
+
+        // Pass 1: Cold recovery from uncut multi-MB WAL under tight 4 MiB cap.
+        let (pass1_flushes, pass1_peak) = {
+            let reopened =
+                UnifiedStore::open_with_config(&path, config.clone()).expect("recovery pass 1");
+            let flushes = reopened.replay_checkpoint_flushes();
+            let peak = reopened.replay_peak_segment_bytes();
+            let post_open = reopened.segment_memory_bytes();
+            eprintln!(
+                "bounded replay pass 1: unbounded={unbounded_resident_bytes}B peak={peak}B post_open={post_open}B flushes={flushes} budget={budget}B"
+            );
+            assert!(
+                flushes >= 2,
+                "expected multiple mid-replay incremental flushes, got {flushes}"
+            );
+            assert!(
+                peak < budget,
+                "peak replay resident bytes ({peak}) must stay below budget ({budget}); unbounded was {unbounded_resident_bytes}"
+            );
+            assert!(
+                post_open < budget,
+                "post-open resident bytes ({post_open}) must stay below budget ({budget})"
+            );
+            // WAL must NOT have been truncated mid-replay!
+            let wal_size_after_p1 = std::fs::metadata(&wal_path)
+                .expect("wal still exists")
+                .len();
+            assert!(
+                wal_size_after_p1 >= wal_size_before,
+                "mid-replay flush must never truncate the WAL (before={wal_size_before}, after={wal_size_after_p1})"
+            );
+            verify_all(&reopened, "pass1");
+            // Drop WITHOUT persist() to simulate a crash right after mid-replay flushes!
+            (flushes, peak)
+        };
+
+        // Pass 2: Crash-after-mid-replay-flush idempotency check!
+        // Replays the ENTIRE uncut WAL from LSN 0 over the already-flushed B-trees.
+        {
+            let reopened2 =
+                UnifiedStore::open_with_config(&path, config.clone()).expect("recovery pass 2");
+            let flushes2 = reopened2.replay_checkpoint_flushes();
+            let peak2 = reopened2.replay_peak_segment_bytes();
+            eprintln!(
+                "bounded replay pass 2 (idempotent re-replay): peak={peak2}B flushes={flushes2} budget={budget}B (pass1: peak={pass1_peak}B flushes={pass1_flushes})"
+            );
+            assert!(
+                peak2 < budget,
+                "re-replay peak resident bytes ({peak2}) must stay below budget ({budget})"
+            );
+            verify_all(&reopened2, "pass2");
+
+            // Now cleanly checkpoint and truncate the WAL.
+            reopened2.persist().expect("final persist after recovery");
+        }
+
+        // Offline scrub must report 0 unclassified pages and 0 integrity findings!
+        let scrub = crate::storage::compact::scrub_paged(&path).expect("scrub_paged");
+        assert!(
+            scrub.trees.findings.is_empty(),
+            "scrub findings: {:?}",
+            scrub.trees.findings
+        );
+        assert_eq!(
+            scrub.unclassified_pages, 0,
+            "scrub reported unclassified pages after bounded replay + idempotent re-replay"
+        );
+
+        // Pass 3: Clean reopen after persist().
+        {
+            let clean =
+                UnifiedStore::open_with_config(&path, config).expect("clean reopen after persist");
+            assert_eq!(clean.replay_checkpoint_flushes(), 0);
+            verify_all(&clean, "pass3");
+        }
+    }
+
+    #[test]
+    fn bounded_streaming_wal_replay_truncates_torn_tail_before_mid_replay_flush() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("torn_tail_bounded_replay.rdb");
+        let budget: u64 = 2 * 1024 * 1024; // 2 MiB -> 1 MiB watermark
+        let config = UnifiedStoreConfig {
+            resident_memory_bytes_max: Some(budget),
+            page_cache_slots: Some(32),
+            durability_mode: DurabilityMode::Strict,
+            ..UnifiedStoreConfig::default()
+        };
+
+        {
+            let store = UnifiedStore::open_with_config(&path, config.clone()).expect("open");
+            store.create_collection("logs").expect("create logs");
+            for id in 1..=450u64 {
+                store
+                    .insert(
+                        "logs",
+                        make_named_row("logs", id, "ok", 8 * 1024, 50 + id, 0),
+                    )
+                    .expect("insert log");
+            }
+            // Drop without persist() so ~3.6+ MiB sits in the WAL.
+        }
+
+        // Append a torn/incomplete TxCommitBatch frame right at the WAL append offset
+        // (before any V4 zero padding).
+        let wal_path = reddb_file::layout::unified_wal_path(&path);
+        let append_offset = WalReader::open(&wal_path)
+            .expect("wal reader")
+            .append_offset_for_test()
+            .expect("append offset");
+        {
+            use std::io::{Seek, SeekFrom};
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&wal_path)
+                .expect("open wal for torn tail");
+            file.seek(SeekFrom::Start(append_offset)).expect("seek");
+            // Write just the MainWalRecordType::TxCommitBatch tag + partial header bytes.
+            file.write_all(&[
+                reddb_file::MainWalRecordType::TxCommitBatch as u8,
+                0x10,
+                0x00,
+                0x00,
+            ])
+            .expect("write torn frame");
+            file.sync_all().expect("sync torn tail");
+        }
+
+        // Reopen: mid-replay flush must pre-scan & truncate the torn tail BEFORE
+        // appending PageOwnership records, then recover all 450 complete rows.
+        {
+            let reopened =
+                UnifiedStore::open_with_config(&path, config.clone()).expect("recover torn tail");
+            assert!(
+                reopened.replay_checkpoint_flushes() >= 1,
+                "expected mid-replay flush on torn-tail WAL"
+            );
+            assert!(
+                reopened.replay_peak_segment_bytes() < budget,
+                "peak ({}) must stay under budget ({budget})",
+                reopened.replay_peak_segment_bytes()
+            );
+            assert_eq!(reopened.get_collection("logs").expect("logs").count(), 450);
+            for id in [1u64, 225, 450] {
+                let row = reopened.get("logs", EntityId::new(id)).expect("log row");
+                assert_eq!(row.xmin, 50 + id);
+            }
+            reopened
+                .persist()
+                .expect("persist after torn tail recovery");
+        }
+
+        let scrub = crate::storage::compact::scrub_paged(&path).expect("scrub torn tail");
+        assert!(
+            scrub.trees.findings.is_empty(),
+            "{:?}",
+            scrub.trees.findings
+        );
+        assert_eq!(scrub.unclassified_pages, 0);
     }
 }

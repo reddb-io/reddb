@@ -2783,13 +2783,13 @@ impl UnifiedStore {
                                     continue;
                                 }
                                 self.resident.context_index.index_entity(&name, &entity);
-                                m.restore_snapshot_entity(entity.clone())?;
-                                if let Some(metadata) = metadata {
-                                    let _ = m.set_metadata(id, metadata);
-                                }
                                 self.register_entity_id(id);
                                 if self.config.auto_index_refs {
                                     self.index_cross_refs(&entity, &name)?;
+                                }
+                                m.restore_snapshot_entity(entity)?;
+                                if let Some(metadata) = metadata {
+                                    let _ = m.set_metadata(id, metadata);
                                 }
                             }
                         }
@@ -3265,6 +3265,7 @@ impl UnifiedStore {
                 super::checkpoint_delta::ReaderDeferral::Never,
                 pass_scope,
                 &HashMap::new(),
+                true,
             )?;
             for _ in 0..2 {
                 let has_retired = !self.retired_btrees.lock().is_empty();
@@ -3424,6 +3425,23 @@ impl UnifiedStore {
             deferral,
             scope,
             row_blocks,
+            true,
+        )
+    }
+
+    /// Incremental recovery checkpoint used during bounded streaming WAL
+    /// replay (`resident_memory_bytes_max.is_some()`). Publishes dirty
+    /// collections to paged B-trees and evicts their resident segments
+    /// (`publish_checkpoint_backing`), while retaining the WAL uncut so a
+    /// crash before replay finishes can re-replay idempotently.
+    pub(super) fn persist_replay_checkpoint(&self) -> Result<(), StoreError> {
+        self.persist_checkpoint_scoped(
+            false,
+            None,
+            super::checkpoint_delta::ReaderDeferral::Never,
+            RepackScope::None,
+            &HashMap::new(),
+            false,
         )
     }
 
@@ -3434,6 +3452,7 @@ impl UnifiedStore {
         deferral: super::checkpoint_delta::ReaderDeferral,
         repack_scope: RepackScope<'_>,
         row_blocks: &HashMap<String, reddb_engine::storage::metadata_codec::AppendOnlyBlockPolicy>,
+        truncate_wal: bool,
     ) -> Result<(), StoreError> {
         if self.is_read_only() {
             return Ok(());
@@ -3450,6 +3469,7 @@ impl UnifiedStore {
         let auto_prepared = if prepared.is_none()
             && matches!(repack_scope, RepackScope::None)
             && row_blocks.is_empty()
+            && truncate_wal
             && !self.vault_publication_lock.is_owned_by_current_thread()
             && self.commit.is_some()
         {
@@ -4182,7 +4202,7 @@ impl UnifiedStore {
             // whole WAL over the catalog published here, as it does after a
             // crash between that publication and the cut. The next
             // checkpoint that publishes every collection cuts it.
-            if deferred_for_readers.is_empty() {
+            if truncate_wal && deferred_for_readers.is_empty() {
                 commit
                     .truncate_through(boundary, runtime_snapshots_durable)
                     .map_err(StoreError::Io)?;
