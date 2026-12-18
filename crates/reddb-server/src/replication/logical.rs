@@ -955,6 +955,7 @@ impl LogicalChangeApplier {
                 }
             }
             let apply_res = (|| -> Result<(), LogicalApplyError> {
+                let mut ts_interner = crate::runtime::TimeseriesBatchInterner::default();
                 for rec in &to_apply {
                     let has_idx = indexed_collections
                         .binary_search_by_key(&rec.collection.as_str(), |(c, _)| *c)
@@ -966,7 +967,7 @@ impl LogicalChangeApplier {
                         &self.metrics,
                         None,
                         None,
-                        Some((runtime.as_ref(), has_idx)),
+                        Some((runtime.as_ref(), has_idx, &mut ts_interner)),
                     )
                     .map_err(|source| LogicalApplyError::Apply {
                         lsn: rec.lsn,
@@ -1126,7 +1127,11 @@ impl LogicalChangeApplier {
         metrics: &ReplicaApplyMetrics,
         transaction_xid: Option<u64>,
         publish_progress: Option<&mut ReplicaProgressPublisher<'_>>,
-        batch_ctx: Option<(Option<&crate::RedDBRuntime>, bool)>,
+        mut batch_ctx: Option<(
+            Option<&crate::RedDBRuntime>,
+            bool,
+            &mut crate::runtime::TimeseriesBatchInterner,
+        )>,
     ) -> RedDBResult<()> {
         if db.options().read_only {
             return Err(RedDBError::InvalidOperation(
@@ -1163,8 +1168,8 @@ impl LogicalChangeApplier {
         } else {
             None
         };
-        let runtime: Option<&crate::RedDBRuntime> = match batch_ctx {
-            Some((rt, _)) => rt,
+        let runtime: Option<&crate::RedDBRuntime> = match &batch_ctx {
+            Some((rt, _, _)) => *rt,
             None => owned_runtime.as_ref(),
         };
         let indexes = runtime.map(|runtime| runtime.index_store_ref());
@@ -1186,8 +1191,8 @@ impl LogicalChangeApplier {
         } else {
             None
         };
-        let has_indexes = match batch_ctx {
-            Some((_, has_idx)) => has_idx,
+        let has_indexes = match &batch_ctx {
+            Some((_, has_idx, _)) => *has_idx,
             None => indexes.is_some_and(|idx| idx.has_any_index_for_collection(&record.collection)),
         };
         // Decode before changing either data or indexes. Collect only affected
@@ -1227,12 +1232,16 @@ impl LogicalChangeApplier {
                         "range replication requires inline time series tags".into(),
                     ));
                 }
-                point.series_id = Some(crate::runtime::intern_timeseries_series(
-                    &store,
-                    &record.collection,
-                    &point.metric,
-                    &point.tags,
-                )?);
+                point.series_id = Some(if let Some((_, _, interner)) = batch_ctx.as_mut() {
+                    interner.intern(&store, &record.collection, &point.metric, &point.tags)?
+                } else {
+                    crate::runtime::intern_timeseries_series(
+                        &store,
+                        &record.collection,
+                        &point.metric,
+                        &point.tags,
+                    )?
+                });
                 point.tags.clear();
             }
         }
@@ -1276,18 +1285,26 @@ impl LogicalChangeApplier {
                 && (record.operation == ChangeOperation::Update
                     || entity.logical_id() != entity.id)
             {
-                previous.extend(
-                    store
-                        .table_row_versions_by_logical_id(&record.collection, entity.logical_id())
-                        .into_iter()
-                        .filter(|version| {
-                            version.id != entity.id
+                // Scan both resident segments AND the paged disk base so MVCC
+                // updates after a checkpoint/restart still supersede the prior
+                // cold physical version instead of leaving duplicate live rows.
+                store
+                    .try_for_each_table_row_version(
+                        &record.collection,
+                        entity.logical_id(),
+                        |version| {
+                            if version.id != entity.id
                                 && (version.xmax == 0
                                     || runtime.is_some_and(|runtime| {
                                         runtime.snapshot_manager().is_aborted(version.xmax)
                                     }))
-                        }),
-                );
+                            {
+                                previous.push(version.clone());
+                            }
+                            true
+                        },
+                    )
+                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
             }
         }
         // Only stage fresh rows in an existing collection. A failed combined

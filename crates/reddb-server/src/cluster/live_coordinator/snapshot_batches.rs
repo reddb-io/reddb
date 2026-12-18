@@ -29,35 +29,78 @@ pub(super) fn receipt(records: &mut [ChangeRecord]) -> blake3::Hash {
     hash.finalize()
 }
 
-pub(super) fn prepare(
-    records: Vec<ChangeRecord>,
-    mut header: ClusterRangeBatchRequest,
+pub(super) struct SnapshotBatchStream {
+    records: std::iter::Peekable<std::vec::IntoIter<ChangeRecord>>,
+    pending_encoded: Option<Vec<u8>>,
+    header: ClusterRangeBatchRequest,
     message_limit: usize,
-) -> RedDBResult<Vec<ClusterRangeBatchRequest>> {
-    header.is_range_snapshot = true;
-    // Reserve room for the RDCB header, bytes field tag/length and both flags.
-    // The final check below uses the actual compressed or raw protobuf.
-    let target = TARGET_BYTES.min(message_limit.saturating_sub(header.encoded_len() + 32));
-    let mut records = records
-        .into_iter()
-        .map(|record| record.encode_binary())
-        .peekable();
-    let mut batches = Vec::new();
-    loop {
+    target: usize,
+    chunk_index: usize,
+    done: bool,
+}
+
+impl SnapshotBatchStream {
+    fn validate_solo_chunk(
+        header: &ClusterRangeBatchRequest,
+        chunk_index: usize,
+        is_final: bool,
+        encoded_row: &[u8],
+        message_limit: usize,
+    ) -> RedDBResult<()> {
+        let mut request = header.clone();
+        request.reset_range_before_apply = chunk_index == 0;
+        request.snapshot_final = is_final;
+        request.change_records_binary = frame_change_record_fragments(
+            1,
+            &[encoded_row],
+            DEFAULT_CHANGE_BATCH_COMPRESS_THRESHOLD,
+        );
+        let size = request.encoded_len();
+        if size > message_limit {
+            return Err(RedDBError::InvalidOperation(format!(
+                "snapshot {}/{} chunk {chunk_index} (1 records) requires {size} bytes, gRPC limit is {message_limit} bytes",
+                request.collection, request.range_id
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl Iterator for SnapshotBatchStream {
+    type Item = RedDBResult<ClusterRangeBatchRequest>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
         let mut fragments = Vec::new();
-        let mut bytes = 0;
+        let mut bytes = 0usize;
         while fragments.len() < MAX_RECORDS {
-            let Some(next) =
-                records.next_if(|row| fragments.is_empty() || bytes + row.len() <= target)
-            else {
-                break;
+            let next = if let Some(encoded) = self.pending_encoded.take() {
+                if fragments.is_empty() || bytes + encoded.len() <= self.target {
+                    encoded
+                } else {
+                    self.pending_encoded = Some(encoded);
+                    break;
+                }
+            } else {
+                let Some(record) = self.records.next() else {
+                    break;
+                };
+                let encoded = record.encode_binary();
+                if fragments.is_empty() || bytes + encoded.len() <= self.target {
+                    encoded
+                } else {
+                    self.pending_encoded = Some(encoded);
+                    break;
+                }
             };
             bytes += next.len();
             fragments.push(next);
         }
-        let mut request = header.clone();
-        request.reset_range_before_apply = batches.is_empty();
-        request.snapshot_final = records.peek().is_none();
+        let mut request = self.header.clone();
+        request.reset_range_before_apply = self.chunk_index == 0;
+        request.snapshot_final = self.pending_encoded.is_none() && self.records.peek().is_none();
         if !fragments.is_empty() {
             let slices: Vec<_> = fragments.iter().map(Vec::as_slice).collect();
             request.change_records_binary = frame_change_record_fragments(
@@ -67,18 +110,96 @@ pub(super) fn prepare(
             );
         }
         let size = request.encoded_len();
+        if size > self.message_limit {
+            self.done = true;
+            return Some(Err(RedDBError::InvalidOperation(format!(
+                "snapshot {}/{} chunk {} ({} records) requires {size} bytes, gRPC limit is {} bytes",
+                request.collection,
+                request.range_id,
+                self.chunk_index,
+                fragments.len(),
+                self.message_limit
+            ))));
+        }
+        self.chunk_index += 1;
+        self.done = request.snapshot_final;
+        Some(Ok(request))
+    }
+}
+
+/// Validate that every chunk of `records` fits within `message_limit` BEFORE
+/// returning a lazy iterator that encodes only one chunk (<= 512 rows / 4 MiB)
+/// at a time and drops consumed `ChangeRecord`s as they are streamed.
+pub(super) fn stream(
+    records: Vec<ChangeRecord>,
+    mut header: ClusterRangeBatchRequest,
+    message_limit: usize,
+) -> RedDBResult<SnapshotBatchStream> {
+    header.is_range_snapshot = true;
+    // Reserve room for the RDCB header, bytes field tag/length and both flags.
+    // The final check below uses the actual compressed or raw protobuf.
+    let target = TARGET_BYTES.min(message_limit.saturating_sub(header.encoded_len() + 32));
+    if records.is_empty() {
+        let mut request = header.clone();
+        request.reset_range_before_apply = true;
+        request.snapshot_final = true;
+        let size = request.encoded_len();
         if size > message_limit {
             return Err(RedDBError::InvalidOperation(format!(
-                "snapshot {}/{} chunk {} ({} records) requires {size} bytes, gRPC limit is {message_limit} bytes",
-                request.collection, request.range_id, batches.len(), fragments.len()
+                "snapshot {}/{} chunk 0 (0 records) requires {size} bytes, gRPC limit is {message_limit} bytes",
+                request.collection, request.range_id
             )));
         }
-        let done = request.snapshot_final;
-        batches.push(request);
-        if done {
-            return Ok(batches);
+    } else {
+        // Pre-validate using a single reusable scratch buffer (O(max_row) RAM,
+        // zero per-chunk retention) so an oversized late row always rejects the
+        // entire snapshot before chunk 0 resets the receiver.
+        let mut scratch = Vec::new();
+        let mut chunk_index = 0usize;
+        let mut chunk_records = 0usize;
+        let mut chunk_bytes = 0usize;
+        let last_idx = records.len() - 1;
+        for (idx, record) in records.iter().enumerate() {
+            scratch.clear();
+            record.encode_binary_into(&mut scratch);
+            let row_len = scratch.len();
+            if chunk_records == MAX_RECORDS
+                || (chunk_records > 0 && chunk_bytes + row_len > target)
+            {
+                chunk_index += 1;
+                chunk_records = 0;
+                chunk_bytes = 0;
+            }
+            if chunk_records == 0 && row_len > target {
+                SnapshotBatchStream::validate_solo_chunk(
+                    &header,
+                    chunk_index,
+                    idx == last_idx,
+                    &scratch,
+                    message_limit,
+                )?;
+            }
+            chunk_records += 1;
+            chunk_bytes += row_len;
         }
     }
+    Ok(SnapshotBatchStream {
+        records: records.into_iter().peekable(),
+        pending_encoded: None,
+        header,
+        message_limit,
+        target,
+        chunk_index: 0,
+        done: false,
+    })
+}
+
+pub(super) fn prepare(
+    records: Vec<ChangeRecord>,
+    header: ClusterRangeBatchRequest,
+    message_limit: usize,
+) -> RedDBResult<Vec<ClusterRangeBatchRequest>> {
+    stream(records, header, message_limit)?.collect()
 }
 
 #[cfg(test)]
@@ -200,5 +321,24 @@ mod tests {
             })
             .collect();
         assert_eq!(sizes, [512, 2, 1]);
+    }
+
+    #[test]
+    fn lazy_stream_matches_prepare_and_validates_before_first_chunk() {
+        let rows: Vec<_> = (1..=515).map(|lsn| row(lsn, 32)).collect();
+        let expected = prepare(rows.clone(), header(), 64 * 1024).expect("prepare");
+        let mut iter = stream(rows, header(), 64 * 1024).expect("stream");
+        let mut streamed = Vec::new();
+        while let Some(batch) = iter.next() {
+            streamed.push(batch.expect("chunk"));
+        }
+        assert_eq!(streamed, expected);
+        assert!(iter.next().is_none());
+
+        // Oversized late row must fail in `stream()` before chunk 0 is ever yielded.
+        let err = stream(vec![row(1, 20), row(2, 1024)], header(), 1024)
+            .err()
+            .expect("oversized late row must reject before chunk 0");
+        assert!(err.to_string().contains("attachments/42 chunk 1"));
     }
 }

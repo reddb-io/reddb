@@ -1442,8 +1442,9 @@ impl LiveClusterCoordinator {
                 .and_then(|rt| rt.db().collection_contract_arc(collection))
             {
                 match contract.declared_model {
-                    CollectionModel::Kv => return "key".into(),
+                    CollectionModel::Kv | CollectionModel::Config => return "key".into(),
                     CollectionModel::Graph => return "label".into(),
+                    CollectionModel::Document => return DOCUMENT_SHARD_COLUMN.into(),
                     _ => {}
                 }
             }
@@ -3006,42 +3007,84 @@ impl LiveClusterCoordinator {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
+        let shard = self.shard_column_for(collection);
+        let bucket = self.time_bucket_ns_for(collection);
         let mut records = Vec::new();
         let mut interned = Vec::new();
-        self.scan_snapshot_range(&coll, range, |entity| {
-            let (entity_kind, bytes) = match &entity.data {
-                crate::storage::EntityData::TimeSeries(point) if point.series_id.is_some() => {
-                    // Resolve the local dictionary only after the scan releases its locks.
-                    interned.push((records.len(), entity.clone()));
-                    ("timeseries".to_string(), Vec::new())
+        let mut resident_meta_indices = Vec::new();
+        coll.try_for_each_projected_record(
+            usize::MAX,
+            |_| false,
+            |_, entity_opt, cold_meta| {
+                let Some(entity) = entity_opt else {
+                    return true;
+                };
+                if !crate::storage::SegmentManager::scan_entity_visible(None, &entity) {
+                    return true;
                 }
-                _ => snapshot_entity(entity, version),
-            };
-            records.push(ChangeRecord {
-                term,
-                lsn: records.len() as u64 + 1,
-                timestamp,
-                operation: ChangeOperation::Insert,
-                collection: collection.clone(),
-                entity_id: entity.id.raw(),
-                entity_kind,
-                entity_bytes: Some(bytes),
-                metadata: None,
-                publication: None,
-                old_key: None,
-                refresh_records: None,
-                range_id: Some(range.range_id),
-                ownership_epoch: Some(range.ownership_epoch),
-            });
-        })?;
+                let Some(key) = extract_entity_shard_key_for_collection(&entity, &shard, bucket)
+                else {
+                    return true;
+                };
+                let slot = hash_shard_key_to_slot(&key).value();
+                if !(range.slot_start..range.slot_end).contains(&slot) {
+                    return true;
+                }
+                let record_index = records.len();
+                let entity_id = entity.id.raw();
+                let is_resident = matches!(entity, std::borrow::Cow::Borrowed(_));
+                let metadata = if is_resident {
+                    resident_meta_indices.push(record_index);
+                    None
+                } else {
+                    cold_meta.map(|m| {
+                        crate::replication::cdc::server_json_to_wire_json(
+                            crate::application::entity::metadata_to_json(&m),
+                        )
+                    })
+                };
+                let (entity_kind, bytes) = match &entity.data {
+                    crate::storage::EntityData::TimeSeries(point) if point.series_id.is_some() => {
+                        // Resolve the local dictionary once after the scan releases its locks.
+                        interned.push((record_index, entity.into_owned()));
+                        ("timeseries".to_string(), Vec::new())
+                    }
+                    _ => snapshot_entity(&entity, version),
+                };
+                records.push(ChangeRecord {
+                    term,
+                    lsn: record_index as u64 + 1,
+                    timestamp,
+                    operation: ChangeOperation::Insert,
+                    collection: collection.clone(),
+                    entity_id,
+                    entity_kind,
+                    entity_bytes: Some(bytes),
+                    metadata,
+                    publication: None,
+                    old_key: None,
+                    refresh_records: None,
+                    range_id: Some(range.range_id),
+                    ownership_epoch: Some(range.ownership_epoch),
+                });
+                true
+            },
+        )
+        .map_err(|err| RedDBError::Internal(format!("scan snapshot {collection}: {err}")))?;
         // The scan callback cannot re-enter the collection. The caller still
         // holds both the range write lock and the mirror installation lock.
-        for (index, mut entity) in interned {
-            inline_mirror_series_tags(store, &mut entity)?;
-            records[index].entity_bytes = Some(UnifiedStore::serialize_entity(&entity, version));
+        if !interned.is_empty() {
+            let mut series_tags = Some(crate::runtime::load_timeseries_series_tags_map(
+                store, collection,
+            )?);
+            for (index, mut entity) in interned {
+                inline_mirror_series_tags_cached(store, &mut entity, &mut series_tags)?;
+                records[index].entity_bytes = Some(UnifiedStore::serialize_entity(&entity, version));
+            }
         }
-        for record in &mut records {
-            record.metadata = Self::snapshot_metadata(&coll, EntityId::new(record.entity_id))?;
+        for index in resident_meta_indices {
+            let id = EntityId::new(records[index].entity_id);
+            records[index].metadata = Self::snapshot_metadata(&coll, id)?;
         }
         Ok(records)
     }
@@ -3234,7 +3277,7 @@ impl LiveClusterCoordinator {
                 return Ok((sent, snapshot_lsn));
             }
         }
-        let batches = snapshot_batches::prepare(
+        let batches = snapshot_batches::stream(
             snapshot_records,
             ClusterRangeBatchRequest {
                 collection: collection.to_string(),
@@ -3247,7 +3290,8 @@ impl LiveClusterCoordinator {
             },
             crate::transport::grpc_max_message_bytes(),
         )?;
-        for (idx, req) in batches.into_iter().enumerate() {
+        for (idx, req) in batches.enumerate() {
+            let req = req?;
             let is_final = req.snapshot_final;
             let reply = self
                 .supervisor
@@ -6543,9 +6587,16 @@ impl LiveClusterCoordinator {
             let mut records = Vec::new();
             let mut inserted_ids = Vec::new();
             let mut highest_lsn = 0u64;
+            let mut series_tags_cache: Option<HashMap<u64, HashMap<String, String>>> = None;
             for (operation, entity_id, entity_kind) in changes {
-                let entity_opt =
-                    mirror_change_entity(&store, &coll_name, operation, entity_id, &entity_kind)?;
+                let entity_opt = mirror_change_entity_cached(
+                    &store,
+                    &coll_name,
+                    operation,
+                    entity_id,
+                    &entity_kind,
+                    &mut series_tags_cache,
+                )?;
                 let entity_id = entity_opt.as_ref().map_or(entity_id, |e| e.id.raw());
                 // Filter out concurrent writes to OTHER ranges of the same
                 // collection on this node so range streams never cross-contaminate.
@@ -8446,16 +8497,18 @@ impl LiveClusterCoordinator {
                 (0..admitted.len()).map(|_| Vec::new()).collect();
             let mut per_range_highest: Vec<u64> = vec![0u64; admitted.len()];
 
+            let mut series_tags_cache: Option<HashMap<u64, HashMap<String, String>>> = None;
             for event in events {
                 if event.collection != coll_name {
                     continue;
                 }
-                let entity_opt = mirror_change_entity(
+                let entity_opt = mirror_change_entity_cached(
                     &store,
                     &coll_name,
                     event.operation,
                     event.entity_id,
                     &event.entity_kind,
+                    &mut series_tags_cache,
                 )?;
                 let entity_id = entity_opt.as_ref().map_or(event.entity_id, |e| e.id.raw());
                 let target_idx = if let Some(ref entity) = entity_opt {
@@ -9257,12 +9310,14 @@ impl LiveClusterCoordinator {
                     };
                 }
                 for rec in &decoded {
-                    runtime.sync_replicated_aux_state(
-                        &rec.collection,
-                        rec.entity_id,
-                        &rec.entity_kind,
-                        rec.operation,
-                    );
+                    if needs_replicated_aux_sync(&rec.entity_kind) {
+                        runtime.sync_replicated_aux_state(
+                            &rec.collection,
+                            rec.entity_id,
+                            &rec.entity_kind,
+                            rec.operation,
+                        );
+                    }
                 }
             }
             if !req.snapshot_final {
@@ -9362,12 +9417,14 @@ impl LiveClusterCoordinator {
                 {
                     Ok(_) => {
                         for rec in &ready_batch {
-                            runtime.sync_replicated_aux_state(
-                                &rec.collection,
-                                rec.entity_id,
-                                &rec.entity_kind,
-                                rec.operation,
-                            );
+                            if needs_replicated_aux_sync(&rec.entity_kind) {
+                                runtime.sync_replicated_aux_state(
+                                    &rec.collection,
+                                    rec.entity_id,
+                                    &rec.entity_kind,
+                                    rec.operation,
+                                );
+                            }
                         }
                         if req.ownership_epoch > state.last_epoch {
                             state.applied_tail.clear();
@@ -10783,12 +10840,36 @@ fn check_replication_coverage(
     Ok(())
 }
 
+/// Fast guard before calling `runtime.sync_replicated_aux_state`: TimeSeries,
+/// Vector, Graph, and Metrics entities never own Config, Queue, or Probabilistic
+/// auxiliary state, so skipping the per-row `store.get()` avoids hundreds of
+/// redundant lookups during snapshot and WAL replay.
+fn needs_replicated_aux_sync(entity_kind: &str) -> bool {
+    !matches!(
+        entity_kind,
+        "timeseries" | "vector" | "node" | "edge" | RANGE_METRICS_KIND
+    )
+}
+
+#[cfg(test)]
 fn mirror_change_entity(
     store: &UnifiedStore,
     collection: &str,
     operation: ChangeOperation,
     entity_id: u64,
     kind: &str,
+) -> RedDBResult<Option<crate::storage::UnifiedEntity>> {
+    let mut cache = None;
+    mirror_change_entity_cached(store, collection, operation, entity_id, kind, &mut cache)
+}
+
+fn mirror_change_entity_cached(
+    store: &UnifiedStore,
+    collection: &str,
+    operation: ChangeOperation,
+    entity_id: u64,
+    kind: &str,
+    series_tags_cache: &mut Option<HashMap<u64, HashMap<String, String>>>,
 ) -> RedDBResult<Option<crate::storage::UnifiedEntity>> {
     let id = EntityId::new(entity_id);
     match operation {
@@ -10807,7 +10888,7 @@ fn mirror_change_entity(
         _ => {
             let mut entity = store.get(collection, id);
             if let Some(entity) = &mut entity {
-                inline_mirror_series_tags(store, entity)?;
+                inline_mirror_series_tags_cached(store, entity, series_tags_cache)?;
             }
             Ok(entity)
         }
@@ -10815,15 +10896,29 @@ fn mirror_change_entity(
 }
 
 // A series ID is meaningful only in the dictionary of the node that allocated it.
-fn inline_mirror_series_tags(
+fn inline_mirror_series_tags_cached(
     store: &UnifiedStore,
     entity: &mut crate::storage::UnifiedEntity,
+    series_tags_cache: &mut Option<HashMap<u64, HashMap<String, String>>>,
 ) -> RedDBResult<()> {
     if let crate::storage::EntityData::TimeSeries(point) = &mut entity.data {
         if let Some(id) = point.series_id.take() {
             if point.tags.is_empty() {
                 let collection = entity.kind.collection();
-                point.tags = crate::runtime::resolve_timeseries_series_tags(store, collection, id)
+                let map = match series_tags_cache {
+                    Some(map) => map,
+                    None => {
+                        let loaded =
+                            crate::runtime::load_timeseries_series_tags_map(store, collection)?;
+                        series_tags_cache.insert(loaded)
+                    }
+                };
+                point.tags = map
+                    .get(&id)
+                    .cloned()
+                    .or_else(|| {
+                        crate::runtime::resolve_timeseries_series_tags(store, collection, id)
+                    })
                     .ok_or_else(|| {
                         RedDBError::Internal(format!("missing series {id} for {collection}"))
                     })?;
@@ -10843,6 +10938,7 @@ fn snapshot_entity(
         {
             (RANGE_METRICS_KIND, RANGE_METRICS_FORMAT)
         }
+        crate::storage::EntityData::TimeSeries(_) => ("timeseries", format_version),
         crate::storage::EntityData::QueueMessage(_) => ("queue_message", format_version),
         _ => ("row", format_version),
     };
