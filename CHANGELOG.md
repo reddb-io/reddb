@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.61.11
+
+### Patch Changes
+
+- [#3477](https://github.com/reddb-io/reddb/pull/3477) [`33bd203`](https://github.com/reddb-io/reddb/commit/33bd203326c845966d690b065fba451b1e4edee3) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Eliminate self-healing mirror backfill livelock under continuous live writes by shipping contiguous local WAL deltas `(snapshot_lsn..=cur_lsn]` atomically onto the target's ordered FIFO shipper channel before joint-write cutover (`replace_hot_mirror`).
+
 ## 1.61.10
 
 ### Patch Changes
