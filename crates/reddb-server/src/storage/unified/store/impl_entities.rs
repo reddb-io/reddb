@@ -1040,9 +1040,7 @@ impl UnifiedStore {
         let t0 = std::time::Instant::now();
         let ids = manager.bulk_insert(entities)?;
         let t_manager = t0.elapsed();
-        if let Some(&max_id) = ids.iter().max() {
-            self.register_entity_id(max_id);
-        }
+        self.register_entity_ids(&ids);
 
         // Compute `immutable_base` and `skip_btree` BEFORE serializing so
         // WAL-only batches (`serverless` with tree proofs and `embedded`) skip

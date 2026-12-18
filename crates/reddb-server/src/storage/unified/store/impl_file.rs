@@ -47,6 +47,14 @@ impl UnifiedStore {
         self.resident.register_entity_id(id)
     }
 
+    pub(crate) fn register_entity_ids(&self, ids: &[EntityId]) {
+        self.resident.register_entity_ids(ids)
+    }
+
+    pub(crate) fn observe_cluster_entity_seq(&self, seq_next: u64) {
+        self.resident.observe_cluster_entity_seq(seq_next)
+    }
+
     /// Assign a 16-bit node prefix (`1..=65535`) so concurrent cluster writers
     /// allocate globally collision-free `EntityId`s.
     pub fn set_cluster_entity_id_prefix(&self, node_tag: u16) {

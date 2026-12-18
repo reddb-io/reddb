@@ -996,6 +996,7 @@ impl UnifiedStore {
             };
             let mut states = std::collections::BTreeMap::new();
             let mut entity_id_next = self.resident.next_entity_id.load(Ordering::SeqCst);
+            let cluster_prefix = self.resident.cluster_entity_id_prefix();
             let metadata_expiry_prepared = collections
                 .values()
                 .all(|manager| manager.metadata_expiry_projection_ready());
@@ -1030,7 +1031,22 @@ impl UnifiedStore {
             for (name, manager) in collections.iter() {
                 let tree = live.get(name);
                 let (entity_next, row_id_next) = manager.identity_counters();
-                entity_id_next = entity_id_next.max(entity_next);
+                let normalized_entity_next = if cluster_prefix != 0 {
+                    // In cluster mode, `ResidentStore.next_entity_id` holds the
+                    // clean 48-bit local sequence. Never let a higher-tagged
+                    // remote peer's raw ID (`node-3 << 48 | small_seq`) from a
+                    // collection manager overwrite `CatalogResume.entity_id_next`.
+                    let tag = entity_next >> 48;
+                    if tag == 0 || tag == cluster_prefix {
+                        entity_next
+                            & reddb_engine::storage::resident_store::ResidentStore::CLUSTER_SEQ_MASK
+                    } else {
+                        0
+                    }
+                } else {
+                    entity_next
+                };
+                entity_id_next = entity_id_next.max(normalized_entity_next);
                 let root_page = tree.map_or(0, |tree| tree.root_page_id());
                 let entities = if root_page == 0 {
                     0
@@ -2447,6 +2463,8 @@ impl UnifiedStore {
                 self.resident
                     .next_entity_id
                     .fetch_max(resume.entity_id_next, Ordering::SeqCst);
+                self.resident
+                    .observe_cluster_entity_seq(resume.entity_id_next);
             }
             *self.recovery_xid_summary.write() = resume.as_ref().and_then(|resume| {
                 resume.xid_high_water_mark.map(|high_water_mark| {
