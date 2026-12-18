@@ -189,6 +189,56 @@ impl RecoveryWal {
         }
         None
     }
+
+    /// Return the exact contiguous local owner batches `(record_count, fragments)`
+    /// for `(collection, range_id)` in `(from_lsn..=target_lsn]` written in the
+    /// exact `(epoch, term)` so a newly-snapshotted mirror can catch up live
+    /// concurrent writes atomically at cutover without livelocking on busy ranges.
+    pub(super) fn delta_after(
+        &self,
+        collection: &str,
+        range_id: u64,
+        epoch: u64,
+        term: u64,
+        from_lsn: u64,
+        target_lsn: u64,
+    ) -> Option<Vec<(u32, Arc<Vec<u8>>)>> {
+        if target_lsn == from_lsn {
+            return Some(Vec::new());
+        }
+        if target_lsn < from_lsn || target_lsn - from_lsn > MAX_RECORDS {
+            return None;
+        }
+        let mut out = Vec::new();
+        let mut bytes = 0usize;
+        let mut next = target_lsn;
+        for b in self.batches.iter().rev() {
+            if b.range != range_id || b.collection != collection || b.last > target_lsn {
+                continue;
+            }
+            if b.last != next || b.from_replica || b.epoch != epoch || b.term != term {
+                return None;
+            }
+            let count = u32::try_from(b.records).ok()?;
+            if count == 0 {
+                return None;
+            }
+            bytes = bytes.saturating_add(b.fragments.len());
+            if bytes > MAX_SUFFIX {
+                return None;
+            }
+            next = b.last.checked_sub(b.records)?;
+            if next < from_lsn {
+                return None;
+            }
+            out.push((count, Arc::clone(&b.fragments)));
+            if next == from_lsn {
+                out.reverse();
+                return Some(out);
+            }
+        }
+        None
+    }
 }
 
 // Restrict recovery to simple live table rows. A versioned successor can
@@ -1278,6 +1328,34 @@ mod tests {
             *parts.fragments[0],
             encode_change_record_fragments(&records[1..])
         );
+    }
+
+    #[test]
+    fn delta_after_extracts_exact_contiguous_local_owner_batches_and_rejects_gaps() {
+        let (peer, _, _) = two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
+        let r1 = mirror_row(1, 1);
+        let r2 = mirror_row(2, 1);
+        let r3 = mirror_row(3, 1);
+        peer.encode_for_mirrors(std::slice::from_ref(&r1), 1);
+        peer.encode_for_mirrors(&[r2.clone(), r3.clone()], 2);
+
+        let wal = peer.recovery_wal.lock();
+        // Empty delta when already caught up.
+        assert!(wal.delta_after("kv", 0, 1, 1, 3, 3).unwrap().is_empty());
+        // Exact contiguous delta (1..=3] returns the single 2-record batch.
+        let delta = wal.delta_after("kv", 0, 1, 1, 1, 3).unwrap();
+        assert_eq!(delta.len(), 1);
+        assert_eq!(delta[0].0, 2);
+        // Full contiguous delta (0..=3] returns both batches in ascending LSN order.
+        let full = wal.delta_after("kv", 0, 1, 1, 0, 3).unwrap();
+        assert_eq!(full.len(), 2);
+        assert_eq!(full[0].0, 1);
+        assert_eq!(full[1].0, 2);
+        // Mismatched epoch, mismatched term, mid-batch cut, or missing target rejected.
+        assert!(wal.delta_after("kv", 0, 2, 1, 1, 3).is_none());
+        assert!(wal.delta_after("kv", 0, 1, 2, 1, 3).is_none());
+        assert!(wal.delta_after("kv", 0, 1, 1, 2, 3).is_none());
+        assert!(wal.delta_after("kv", 0, 1, 1, 1, 4).is_none());
     }
 
     #[test]
