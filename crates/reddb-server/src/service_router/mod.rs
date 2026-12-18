@@ -82,6 +82,7 @@ pub(crate) async fn serve_tcp_router(
     let router = Arc::new(Router::default_tcp());
     loop {
         let (stream, peer) = listener.accept().await?;
+        configure_router_tcp_stream(&stream);
         let router = router.clone();
         let http_server = http_server.clone();
         let grpc_tx = grpc_tx.clone();
@@ -100,6 +101,13 @@ pub(crate) async fn serve_tcp_router(
             }
         });
     }
+}
+
+/// Disable Nagle's algorithm immediately upon accepting a connection on the
+/// unified port so demultiplexed gRPC, HTTP, and RedWire RPC responses do not
+/// hit Linux's 40 ms delayed-ACK stall.
+fn configure_router_tcp_stream(stream: &TcpStream) {
+    let _ = stream.set_nodelay(true);
 }
 
 /// Classify one accepted connection and hand it to the matching handler
@@ -197,5 +205,19 @@ mod tests {
             classify_opening_bytes(&[0x10, 0x00, 0x00, 0x00, 0x01, b'S', b'E', b'L']).await,
             Protocol::Wire
         );
+    }
+
+    #[tokio::test]
+    async fn router_tcp_stream_enables_nodelay() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let client = tokio::spawn(async move { TcpStream::connect(addr).await.expect("connect") });
+        let (server_stream, _peer) = listener.accept().await.expect("accept");
+        super::configure_router_tcp_stream(&server_stream);
+        assert!(
+            server_stream.nodelay().expect("nodelay query"),
+            "service router must enable TCP_NODELAY on accepted sockets"
+        );
+        let _client = client.await.expect("client");
     }
 }

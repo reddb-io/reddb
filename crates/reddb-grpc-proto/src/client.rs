@@ -27,7 +27,11 @@ impl RedDBClient {
         } else {
             format!("http://{addr}")
         };
-        let inner = RedDbClient::connect(endpoint.clone()).await?;
+        let channel = tonic::transport::Endpoint::from_shared(endpoint.clone())?
+            .tcp_nodelay(true)
+            .connect()
+            .await?;
+        let inner = RedDbClient::new(channel);
         Ok(Self {
             inner,
             token,
