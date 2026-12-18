@@ -994,6 +994,14 @@ impl LiveClusterCoordinator {
                 LogicalChangeApplier::new(req.base_lsn)
                     .apply_range_batch(&db, &records, &authority)
                     .ok()?;
+                for rec in &records {
+                    runtime.sync_replicated_aux_state(
+                        &rec.collection,
+                        rec.entity_id,
+                        &rec.entity_kind,
+                        rec.operation,
+                    );
+                }
             }
             let catalog = self.catalog.read();
             if !still_assigned(&catalog) {
@@ -1057,6 +1065,14 @@ impl LiveClusterCoordinator {
             applier
                 .apply_fenced_batch(&db, &records, ApplyMode::Replica, Some(&authority))
                 .ok()?;
+            for rec in &records {
+                runtime.sync_replicated_aux_state(
+                    &rec.collection,
+                    rec.entity_id,
+                    &rec.entity_kind,
+                    rec.operation,
+                );
+            }
         }
         let applied = Instant::now();
         let (final_rows, final_digest) = if records.is_empty() {
