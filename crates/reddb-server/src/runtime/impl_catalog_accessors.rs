@@ -87,10 +87,13 @@ impl RedDBRuntime {
     }
 
     pub fn checkpoint(&self) -> RedDBResult<()> {
+        let started = std::time::Instant::now();
         self.checkpoint_and_publish(None)?;
         // A pressure flush may run synchronously inside INSERT. Never
         // rescan the growing table on every such flush.
+        checkpoint_phase(started, "project_sql_tables");
         self.project_sql_tables();
+        checkpoint_phase(started, "sql_tables_complete");
         Ok(())
     }
 

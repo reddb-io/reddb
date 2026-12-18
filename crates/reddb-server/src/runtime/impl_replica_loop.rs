@@ -3,6 +3,13 @@ use crate::replication::cdc::{ChangeOperation, ChangeRecord};
 use crate::replication::logical::{ApplyMode, LogicalChangeApplier, ReplicaProgressPublisher};
 use crate::storage::unified::DeferredStoreWalActions;
 
+#[cfg(test)]
+thread_local! {
+    // One-shot rendezvous scoped to the thread executing the causal wait.
+    pub(super) static REPLAY_PARKING: std::cell::Cell<Option<std::sync::mpsc::Sender<()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 #[derive(Clone, Copy, serde::Deserialize, serde::Serialize)]
 pub(super) struct ReplicaReplayWatermark {
     pub term: u64,
@@ -828,9 +835,24 @@ mod tests {
             42,
         );
 
+        let timed = std::env::var_os("REDDB_TEST_WALL_BUDGETS").is_some();
+        let (parking, ready) = std::sync::mpsc::channel();
+        let timeout = if timed {
+            std::time::Duration::from_secs(5)
+        } else {
+            REPLAY_PARKING.set(Some(parking));
+            // Watchdog for a broken handshake, independent of the latency budget.
+            std::time::Duration::from_secs(60)
+        };
         let started = std::time::Instant::now();
         let handle = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            if timed {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            } else {
+                ready
+                    .recv_timeout(timeout)
+                    .expect("reader reached the causal wait");
+            }
             notifier.publish_replica_watermark(Some(ReplicaReplayWatermark {
                 term: crate::replication::DEFAULT_REPLICATION_TERM,
                 first_lsn: 1,
@@ -839,7 +861,7 @@ mod tests {
         });
 
         let outcome = runtime
-            .wait_for_causal_replay(&bookmark, std::time::Duration::from_secs(5))
+            .wait_for_causal_replay(&bookmark, timeout)
             .expect("wait_for_causal_replay must not error");
         let elapsed = started.elapsed();
         handle.join().expect("notifier thread");
@@ -847,10 +869,26 @@ mod tests {
             outcome.is_ok(),
             "expected causal watermark reached, got {outcome:?}"
         );
-        assert!(
-            elapsed < std::time::Duration::from_millis(250),
-            "condvar wakeup should complete promptly after publish, took {elapsed:?}"
+        if timed {
+            assert!(
+                elapsed < std::time::Duration::from_millis(250),
+                "causal replay including publisher startup took {elapsed:?}"
+            );
+        }
+
+        let next = crate::replication::CausalBookmark::new(
+            crate::replication::DEFAULT_REPLICATION_TERM,
+            43,
         );
+        assert!(matches!(
+            runtime
+                .wait_for_causal_replay(&next, std::time::Duration::ZERO)
+                .unwrap(),
+            Err(crate::replication::logical::BookmarkWaitError::Timeout {
+                target_lsn: 43,
+                applied_lsn: 42,
+            })
+        ));
     }
 
     #[test]

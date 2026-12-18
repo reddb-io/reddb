@@ -46,11 +46,7 @@ pub fn scrub_paged(path: &Path) -> Result<PagedScrubReport> {
     let mut assets = super::assets::Assets::for_verification(&source);
     assets.vault()?;
     assets.physical()?;
-    assets.metadata(
-        path,
-        None,
-        internal.as_ref().map(|record| record.document.as_str()),
-    )?;
+    assets.metadata(path, None, internal.document()?)?;
     catalog.claim_retired(&source)?;
     Ok(PagedScrubReport {
         trees,
@@ -71,11 +67,7 @@ pub(super) fn verify_recovery_vector_pages(path: &Path) -> Result<()> {
     let mut assets = super::assets::Assets::for_verification(&source);
     assets.vault()?;
     assets.physical()?;
-    assets.metadata(
-        path,
-        None,
-        internal.as_ref().map(|record| record.document.as_str()),
-    )?;
+    assets.metadata(path, None, internal.document()?)?;
     catalog.claim_retired(&source)?;
     source.verify_unclaimed_vector_pages()
 }

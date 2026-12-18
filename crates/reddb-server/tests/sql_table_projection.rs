@@ -365,6 +365,128 @@ fn non_standalone_roles_keep_the_row_path() {
 }
 
 #[test]
+fn operational_checkpoint_only_projects_the_current_image() {
+    use reddb_server::storage::StoragePackaging;
+    let dir = tempfile::tempdir().unwrap();
+    let mut options = RedDBOptions::persistent(dir.path().join("operational.rdb"));
+    options.storage_profile.packaging = StoragePackaging::OperationalDirectory;
+    let sql = "SELECT SUM(total) AS s FROM vendas WHERE dia BETWEEN 10 AND 20";
+    let open = || RedDBRuntime::with_options(options.clone()).unwrap();
+    {
+        let rt = open();
+        seed(&rt, 5000);
+        rt.checkpoint().unwrap();
+        assert_eq!(plan(&rt, sql), "columnar");
+        rt.execute_query("UPDATE vendas SET total=0 WHERE id=10")
+            .unwrap();
+        assert_eq!(plan(&rt, sql), "rows");
+        rt.checkpoint().unwrap();
+        assert_eq!(
+            rt.execute_query(sql).unwrap().result.records[0].get("s"),
+            Some(&Value::Integer(155))
+        );
+    }
+    let rt = open();
+    assert_eq!(
+        rt.execute_query(sql).unwrap().result.records[0].get("s"),
+        Some(&Value::Integer(155))
+    );
+}
+
+#[test]
+fn replica_projects_its_local_checkpoint_without_enabling_primary_reads() {
+    use reddb_server::replication::{
+        cdc::{change_record_from_entity, ChangeOperation},
+        logical::{ApplyMode, LogicalChangeApplier},
+    };
+    use reddb_server::storage::{EntityData, EntityId, EntityKind, RowData, UnifiedEntity};
+    use reddb_server::{
+        storage::{DeployProfile, StoragePackaging},
+        ReplicationRole,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let sql = "SELECT SUM(total) AS s FROM vendas WHERE dia BETWEEN 10 AND 20";
+    for packaging in [
+        StoragePackaging::SingleFile,
+        StoragePackaging::OperationalDirectory,
+    ] {
+        let mut options = RedDBOptions::persistent(dir.path().join(format!("{packaging:?}.rdb")));
+        options.storage_profile.deploy_profile = DeployProfile::PrimaryReplica;
+        options.storage_profile.packaging = packaging;
+        options.replication.role = ReplicationRole::Primary;
+        {
+            let primary = RedDBRuntime::with_options(options.clone()).unwrap();
+            seed(&primary, 5000);
+            primary.checkpoint().unwrap();
+            assert_eq!(plan(&primary, sql), "rows");
+        }
+        let mut replica = options.clone();
+        replica.replication.role = ReplicationRole::Replica {
+            primary_addr: "http://127.0.0.1:1".into(),
+        };
+        {
+            let rt = RedDBRuntime::with_options(replica.clone()).unwrap();
+            assert_eq!(plan(&rt, sql), "rows");
+            rt.checkpoint().unwrap();
+            assert_eq!(plan(&rt, sql), "columnar");
+            assert!(rt
+                .execute_query("INSERT INTO vendas (id, dia) VALUES (6000, 10)")
+                .is_err());
+            let db = rt.db();
+            let row = UnifiedEntity::new(
+                EntityId::new(6001),
+                EntityKind::TableRow {
+                    table: "vendas".into(),
+                    row_id: 6001,
+                },
+                EntityData::Row(RowData::with_names(
+                    vec![
+                        Value::Integer(6001),
+                        Value::Integer(10),
+                        Value::Integer(1),
+                        Value::Integer(42),
+                        Value::text("pedido"),
+                    ],
+                    ["id", "dia", "loja", "total", "nota"]
+                        .map(String::from)
+                        .to_vec(),
+                )),
+            );
+            let record = change_record_from_entity(
+                1,
+                1,
+                ChangeOperation::Insert,
+                "vendas",
+                "row",
+                &row,
+                db.store().format_version(),
+                None,
+            );
+            let applier = LogicalChangeApplier::new(0);
+            applier.apply(&db, &record, ApplyMode::Replica).unwrap();
+            assert_eq!(plan(&rt, sql), "rows");
+            assert_eq!(
+                rt.execute_query(sql).unwrap().result.records[0].get("s"),
+                Some(&Value::Integer(207))
+            );
+            rt.checkpoint().unwrap();
+            assert_eq!(applier.last_applied_lsn(), 1);
+            assert_eq!(plan(&rt, sql), "columnar");
+        }
+        {
+            let rt = RedDBRuntime::with_options(replica).unwrap();
+            assert_eq!(plan(&rt, sql), "columnar");
+            assert_eq!(
+                rt.execute_query(sql).unwrap().result.records[0].get("s"),
+                Some(&Value::Integer(207))
+            );
+        }
+        let primary = RedDBRuntime::with_options(options).unwrap();
+        assert_eq!(plan(&primary, sql), "rows");
+    }
+}
+
+#[test]
 fn policies_hide_projection_and_io() {
     let dir = tempfile::tempdir().unwrap();
     let rt = RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join("policy.rdb")))
@@ -580,6 +702,9 @@ fn frame_pages(rt: &RedDBRuntime) -> Vec<Vec<u64>> {
     let Some(Value::Text(record)) = store.try_get_storage_metadata(&key).unwrap() else {
         return Vec::new();
     };
+    if record.is_empty() {
+        return Vec::new();
+    }
     let manifest: serde_json::Value =
         serde_json::from_str(record.split_once(':').unwrap().1).unwrap();
     manifest["columns"]
@@ -595,6 +720,113 @@ fn frame_pages(rt: &RedDBRuntime) -> Vec<Vec<u64>> {
                 .collect()
         })
         .collect()
+}
+
+#[test]
+fn offline_scrub_and_compaction_account_for_projection_frames() {
+    use reddb_server::storage::compact::{compact_paged, scrub_paged};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("source.rdb");
+    let destination = dir.path().join("compact");
+    let copy = destination.join("source.rdb");
+    {
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+        seed(&rt, 5000);
+        rt.checkpoint().unwrap();
+        let pages = frame_pages(&rt);
+        assert_eq!(pages.len(), 4);
+        assert!(pages.iter().all(|column| column.len() == 3));
+        rt.graceful_shutdown(false).unwrap();
+    }
+    let verify = |path: &std::path::Path| {
+        let report = scrub_paged(path).unwrap();
+        assert!(report.trees.findings.is_empty());
+        assert!(report.assets_verified);
+        assert_eq!(report.unclassified_pages, 0);
+    };
+    verify(&path);
+    let before = std::fs::read(&path).unwrap();
+    compact_paged(&path, &destination).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    verify(&copy);
+    {
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&copy)).unwrap();
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .unwrap();
+        let query = "SELECT SUM(total) AS s FROM vendas";
+        let sum = Value::Integer((0..5000).map(|i| i % 1009).sum());
+        assert!(frame_pages(&rt).is_empty());
+        assert_eq!(
+            rt.execute_query(query).unwrap().result.records[0].get("s"),
+            Some(&sum)
+        );
+        rt.checkpoint().unwrap();
+        assert_eq!(plan(&rt, query), "columnar");
+        assert_eq!(
+            rt.execute_query(query).unwrap().result.records[0].get("s"),
+            Some(&sum)
+        );
+        rt.graceful_shutdown(false).unwrap();
+    }
+    verify(&copy);
+}
+
+#[test]
+fn offline_scrub_rejects_invalid_or_overlapping_projection_ownership() {
+    use reddb_server::storage::compact::scrub_paged;
+
+    for case in ["orphan", "seal", "shared", "digest"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scrub.rdb");
+        {
+            let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
+            seed(&rt, 5000);
+            rt.checkpoint().unwrap();
+            let store = rt.db().store();
+            let key = format!("table.rdcc.v1.{}", blake3::hash(b"vendas").to_hex());
+            let Some(Value::Text(record)) = store.try_get_storage_metadata(&key).unwrap() else {
+                panic!("missing manifest")
+            };
+            let json = record.split_once(':').unwrap().1;
+            let replacement = match case {
+                "orphan" => String::new(),
+                "seal" => format!("invalid:{json}"),
+                "shared" | "digest" => {
+                    let mut manifest: serde_json::Value = serde_json::from_str(json).unwrap();
+                    let frames = &mut manifest["columns"][0]["frames"];
+                    if case == "shared" {
+                        frames[1] = frames[0].clone();
+                    } else {
+                        frames[0]["hash"] = serde_json::Value::String("0".repeat(64));
+                    }
+                    let json = manifest.to_string();
+                    format!("{}:{json}", blake3::hash(json.as_bytes()).to_hex())
+                }
+                _ => unreachable!(),
+            };
+            store
+                .try_set_storage_metadata(
+                    &key,
+                    &reddb_server::serde_json::Value::String(replacement),
+                )
+                .unwrap();
+            rt.graceful_shutdown(false).unwrap();
+        }
+        let report = scrub_paged(&path);
+        if case == "orphan" {
+            assert_eq!(report.unwrap().unclassified_pages, 12);
+        } else {
+            let error = report.unwrap_err().to_string();
+            let expected = match case {
+                "seal" => "invalid SQL projection manifest",
+                "shared" => "overlaps",
+                "digest" => "invalid SQL projection frame",
+                _ => unreachable!(),
+            };
+            assert!(error.contains(expected), "{case}: {error}");
+        }
+    }
 }
 
 #[test]

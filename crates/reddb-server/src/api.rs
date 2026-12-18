@@ -763,6 +763,23 @@ impl RedDBOptions {
             && self.remote_backend_atomic.is_none()
     }
 
+    pub(crate) fn supports_sql_projection(&self) -> bool {
+        use crate::replication::ReplicationRole;
+        use crate::storage::DeployProfile;
+
+        self.mode == StorageMode::Persistent
+            && self.remote_backend.is_none()
+            && self.remote_backend_atomic.is_none()
+            && matches!(
+                (&self.replication.role, self.storage_profile.deploy_profile),
+                (ReplicationRole::Standalone, DeployProfile::Embedded)
+                    | (
+                        ReplicationRole::Replica { .. },
+                        DeployProfile::PrimaryReplica
+                    )
+            )
+    }
+
     pub fn with_storage_profile(
         mut self,
         selection: crate::storage::profile::StorageProfileSelection,

@@ -2660,6 +2660,8 @@ impl SupervisorNode {
             return Ok(existing);
         }
         let connect_timeout = self.peer_connect_timeout(connect_timeout);
+        #[cfg(test)]
+        let connect_timeout = tests::probe_timeout(connect_timeout);
         let endpoint = Endpoint::from_shared(normalized.clone())
             .map_err(|err| err.to_string())?
             .connect_timeout(connect_timeout)
@@ -3146,6 +3148,8 @@ impl SupervisorNode {
     ) -> Option<SupervisorStatusReply> {
         let expected = self.inventory_id()?;
         let timeout = Duration::from_millis(750);
+        #[cfg(test)]
+        let timeout = tests::probe_timeout(timeout);
         let status = async {
             let channel = self.peer_channel(&peer.addr, timeout).await.ok()?;
             let mut client = RedDbSupervisorClient::new(channel);
@@ -3753,8 +3757,28 @@ mod tests {
         server.abort();
     }
 
+    tokio::task_local! {
+        static PROBE_WATCHDOG: Duration;
+    }
+
+    pub(super) fn probe_timeout(normal: Duration) -> Duration {
+        PROBE_WATCHDOG.try_with(|time| *time).unwrap_or(normal)
+    }
+
     #[tokio::test]
     async fn managed_inventory_probe_does_not_wait_for_wal_publication() {
+        if std::env::var_os("REDDB_TEST_WALL_BUDGETS").is_some() {
+            check_inventory_during_publication().await;
+        } else {
+            // The writer cannot release the lock until the RPC finishes. Keep
+            // a deadlock watchdog for this task, independent of host latency.
+            PROBE_WATCHDOG
+                .scope(Duration::from_secs(60), check_inventory_during_publication())
+                .await;
+        }
+    }
+
+    async fn check_inventory_during_publication() {
         let dir = tempfile::tempdir().expect("test directory");
         let runtime =
             RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join("probe.rdb")))

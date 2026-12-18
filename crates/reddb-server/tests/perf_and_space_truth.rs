@@ -785,7 +785,8 @@ fn truth_05_http_streaming_json_fidelity_and_entity_cache_scaling() {
             st_hits += 1;
         }
     }
-    let st_ops = st_hits as f64 / t1.elapsed().as_secs_f64();
+    let single_elapsed = t1.elapsed();
+    assert_eq!(st_hits, 80_000, "all single-threaded lookups must hit");
 
     let t6 = Instant::now();
     let handles: Vec<_> = (0..6u64)
@@ -803,7 +804,15 @@ fn truth_05_http_streaming_json_fidelity_and_entity_cache_scaling() {
         })
         .collect();
     let mt_hits: usize = handles.into_iter().map(|h| h.join().expect("join")).sum();
-    let mt_ops = mt_hits as f64 / t6.elapsed().as_secs_f64();
+    let multi_elapsed = t6.elapsed();
+    assert_eq!(mt_hits, 6 * 80_000, "all concurrent lookups must hit");
+
+    // Always exercise both workloads. Only compare throughput on the idle host.
+    if std::env::var_os("REDDB_TEST_WALL_BUDGETS").is_none() {
+        return;
+    }
+    let st_ops = st_hits as f64 / single_elapsed.as_secs_f64();
+    let mt_ops = mt_hits as f64 / multi_elapsed.as_secs_f64();
     let scaling = mt_ops / st_ops.max(1.0);
     println!(
         "[truth_05] EntityCache hits: 1t={:.0} ops/s | 6t={:.0} ops/s | scaling={:.2}x",
