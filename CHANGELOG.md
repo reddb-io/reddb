@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.61.13
+
+### Patch Changes
+
+- [#3483](https://github.com/reddb-io/reddb/pull/3483) [`0378d28`](https://github.com/reddb-io/reddb/commit/0378d2828b2f6cd272b70e0e3d8ccd42b0484f9a) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Bound WAL recovery resident memory under `resident_memory_bytes_max` via incremental mid-replay micro-checkpoints and segment eviction without truncating the WAL until replay completes, and eliminate redundant per-row entity clones during WAL replay and paged loading.
+
+- [#3485](https://github.com/reddb-io/reddb/pull/3485) [`a1682a4`](https://github.com/reddb-io/reddb/commit/a1682a453459fb6828fa4f36ff712d9ee9dd945e) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Generalize cluster WAL-delta recovery (`try_range_position`, `try_range_wal`, and `mirror_digest`) across all 6 `EntityKind` variants (SQL Table, Hypertable, Document, KV, Config, Probabilistic, TimeSeries, Vector, Graph, and Queue) plus exact-authority `UPDATE`/`DELETE` resume, add per-range fair-share `RecoveryWal` retention (`16,384` batches / `64 MiB`), eliminate O(N\*S) TimeSeries series-dictionary and tag-index scans during snapshot capture and replica batch apply (`load_timeseries_series_tags_map` + `TimeseriesBatchInterner`), fix paged-base MVCC supersession during replicated updates, and stream snapshot batches lazily without sender-side double buffering.
+
+- [#3484](https://github.com/reddb-io/reddb/pull/3484) [`33f2b73`](https://github.com/reddb-io/reddb/commit/33f2b73a28642928a6a935ecc04a694832f7be44) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Enable `TCP_NODELAY` on accepted HTTP/HTTPS edge sockets in `axum_edge` to eliminate the 40 ms Linux Nagle/delayed-ACK tail latency floor, cache `FileControlPlaneLog` in memory with O(1) metadata/delta queries while preserving atomic fsync writes, and switch supervisor Raft heartbeats to wire-compatible per-peer O(1) delta/empty replication with automatic full-log resync and legacy-follower fallback.
+
 ## 1.61.12
 
 ### Patch Changes
