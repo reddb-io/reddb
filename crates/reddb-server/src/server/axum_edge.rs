@@ -251,6 +251,13 @@ impl RedDBServer {
         })
     }
 
+    /// Disable Nagle's algorithm on accepted HTTP/HTTPS sockets so small
+    /// responses never stall behind Linux's 40 ms delayed-ACK floor (matching
+    /// gRPC, RedWire, and Postgres listeners).
+    fn configure_edge_tcp_stream(stream: &tokio::net::TcpStream) {
+        let _ = stream.set_nodelay(true);
+    }
+
     /// Serve the async HTTP edge on an already-bound tokio listener until
     /// the listener errors fatally. One cheap tokio task per accepted
     /// connection; hyper owns keep-alive so an idle connection is a parked
@@ -273,6 +280,7 @@ impl RedDBServer {
                     continue;
                 }
             };
+            Self::configure_edge_tcp_stream(&stream);
             let service =
                 TowerToHyperService::new(router.clone().layer(axum::Extension(peer.ip())));
             let connection = telemetry.accept(ConnectionTransport::Http);
@@ -305,6 +313,7 @@ impl RedDBServer {
                     continue;
                 }
             };
+            Self::configure_edge_tcp_stream(&stream);
             let acceptor = acceptor.clone();
             let service =
                 TowerToHyperService::new(router.clone().layer(axum::Extension(peer.ip())));
@@ -376,6 +385,7 @@ impl RedDBServer {
     /// `serve_one_on`). The connection may carry multiple keep-alive
     /// requests; it returns when the peer closes.
     pub(crate) async fn serve_edge_one(self, stream: tokio::net::TcpStream) {
+        Self::configure_edge_tcp_stream(&stream);
         let _connection = self
             .runtime
             .node_load_telemetry()
@@ -1833,5 +1843,24 @@ mod tests {
             }
             EdgeStreamResponse::Buffered { .. } => panic!("SSE must stream"),
         }
+    }
+
+    #[tokio::test]
+    async fn edge_tcp_stream_enables_nodelay() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let connect =
+            tokio::spawn(
+                async move { tokio::net::TcpStream::connect(addr).await.expect("connect") },
+            );
+        let (server_stream, _) = listener.accept().await.expect("accept");
+        RedDBServer::configure_edge_tcp_stream(&server_stream);
+        assert!(
+            server_stream.nodelay().expect("nodelay query"),
+            "HTTP/HTTPS edge sockets must enable TCP_NODELAY"
+        );
+        let _client_stream = connect.await.expect("join client");
     }
 }

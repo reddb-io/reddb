@@ -2,7 +2,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 
 use serde_json::Value as JsonValue;
 
@@ -153,21 +153,60 @@ impl DurableControlPlaneLogState {
     }
 }
 
+#[derive(Debug, Clone)]
+struct CachedControlPlaneLog {
+    state: DurableControlPlaneLogState,
+    dense: bool,
+}
+
+impl CachedControlPlaneLog {
+    fn from_state(state: DurableControlPlaneLogState) -> Self {
+        let dense = is_dense_entries(&state.entries);
+        Self { state, dense }
+    }
+
+    fn contains_entry(&self, entry: &DurableControlPlaneEntry) -> bool {
+        if self.dense {
+            entry
+                .index
+                .checked_sub(1)
+                .and_then(|idx| usize::try_from(idx).ok())
+                .and_then(|pos| self.state.entries.get(pos))
+                .is_some_and(|existing| existing == entry)
+        } else {
+            self.state.entries.contains(entry)
+        }
+    }
+}
+
+fn is_dense_entries(entries: &[DurableControlPlaneEntry]) -> bool {
+    entries
+        .iter()
+        .enumerate()
+        .all(|(pos, entry)| entry.index == pos as u64 + 1)
+}
+
 /// Durable, crash-safe file-backed control-plane consensus log.
 ///
-/// Every mutation serializes through a mutex and atomically writes
+/// Reads are served from an in-memory `RwLock` cache populated on first access
+/// and updated atomically only after durable persistence succeeds. Every
+/// mutation serializes through the write lock and atomically writes
 /// temp-file -> `sync_all` -> rename -> parent-dir sync, matching
 /// [`FileTermStore`] and [`FileLastVoteStore`].
 pub struct FileControlPlaneLog {
     path: PathBuf,
-    lock: Mutex<()>,
+    cache: RwLock<Option<CachedControlPlaneLog>>,
+    disk_reads: AtomicU64,
+    disk_writes: AtomicU64,
 }
 
 impl FileControlPlaneLog {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self {
             path: path.into(),
-            lock: Mutex::new(()),
+            cache: RwLock::new(None),
+            disk_reads: AtomicU64::new(0),
+            disk_writes: AtomicU64::new(0),
         }
     }
 
@@ -175,12 +214,109 @@ impl FileControlPlaneLog {
         &self.path
     }
 
-    pub fn load_state(&self) -> RdbFileResult<DurableControlPlaneLogState> {
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.load_unlocked()
+    /// Number of full disk reads performed by this handle (1 on cold boot, 0
+    /// on cached hot-path reads).
+    pub fn disk_read_count(&self) -> u64 {
+        self.disk_reads.load(Ordering::Relaxed)
     }
 
-    fn load_unlocked(&self) -> RdbFileResult<DurableControlPlaneLogState> {
+    /// Number of durable atomic disk writes (`sync_all` + rename) performed by
+    /// this handle.
+    pub fn disk_write_count(&self) -> u64 {
+        self.disk_writes.load(Ordering::Relaxed)
+    }
+
+    fn with_cached<T>(&self, f: impl FnOnce(&CachedControlPlaneLog) -> T) -> RdbFileResult<T> {
+        {
+            let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = guard.as_ref() {
+                return Ok(f(cached));
+            }
+        }
+        let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            let loaded = self.load_from_disk_unlocked()?;
+            *guard = Some(CachedControlPlaneLog::from_state(loaded));
+        }
+        Ok(f(guard.as_ref().expect("control-plane cache initialized")))
+    }
+
+    pub fn load_state(&self) -> RdbFileResult<DurableControlPlaneLogState> {
+        self.with_cached(|cached| cached.state.clone())
+    }
+
+    /// Return all entries in the control-plane log from the in-memory cache.
+    pub fn entries(&self) -> RdbFileResult<Vec<DurableControlPlaneEntry>> {
+        self.with_cached(|cached| cached.state.entries.clone())
+    }
+
+    /// Return `(commit_index, last_index, last_term)` in O(1) without cloning
+    /// any entries or touching disk once cached.
+    pub fn summary(&self) -> RdbFileResult<(u64, u64, u64)> {
+        self.with_cached(|cached| {
+            (
+                cached.state.commit_index,
+                cached.state.last_index(),
+                cached.state.last_term(),
+            )
+        })
+    }
+
+    /// Return the highest entry index in the log in O(1) from cache.
+    pub fn last_index(&self) -> RdbFileResult<u64> {
+        self.with_cached(|cached| cached.state.last_index())
+    }
+
+    /// Return the term of the highest entry in the log in O(1) from cache.
+    pub fn last_term(&self) -> RdbFileResult<u64> {
+        self.with_cached(|cached| cached.state.last_term())
+    }
+
+    /// Return the committed entry index in O(1) from cache.
+    pub fn commit_index(&self) -> RdbFileResult<u64> {
+        self.with_cached(|cached| cached.state.commit_index)
+    }
+
+    /// Check whether `entry` is present identically in the log (O(1) for dense
+    /// 1-based logs, zero disk I/O).
+    pub fn contains_entry(&self, entry: &DurableControlPlaneEntry) -> RdbFileResult<bool> {
+        self.with_cached(|cached| cached.contains_entry(entry))
+    }
+
+    /// Return `(commit_index, last_index, delta_entries)` containing only
+    /// entries with `index > since_index`. When `since_index >= last_index`,
+    /// returns an empty `Vec` in O(1) with zero entry allocations and zero disk
+    /// I/O.
+    pub fn entries_after(
+        &self,
+        since_index: u64,
+    ) -> RdbFileResult<(u64, u64, Vec<DurableControlPlaneEntry>)> {
+        self.with_cached(|cached| {
+            let commit_index = cached.state.commit_index;
+            let last_index = cached.state.last_index();
+            if since_index >= last_index {
+                return (commit_index, last_index, Vec::new());
+            }
+            let delta = if cached.dense {
+                let start = usize::try_from(since_index)
+                    .unwrap_or(cached.state.entries.len())
+                    .min(cached.state.entries.len());
+                cached.state.entries[start..].to_vec()
+            } else {
+                cached
+                    .state
+                    .entries
+                    .iter()
+                    .filter(|e| e.index > since_index)
+                    .cloned()
+                    .collect()
+            };
+            (commit_index, last_index, delta)
+        })
+    }
+
+    fn load_from_disk_unlocked(&self) -> RdbFileResult<DurableControlPlaneLogState> {
+        self.disk_reads.fetch_add(1, Ordering::Relaxed);
         match fs::read(&self.path) {
             Ok(bytes) => DurableControlPlaneLogState::decode(&bytes),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -192,7 +328,9 @@ impl FileControlPlaneLog {
 
     fn persist_unlocked(&self, state: &DurableControlPlaneLogState) -> RdbFileResult<()> {
         let bytes = state.encode()?;
-        write_bytes_atomically(&self.path, CONTROL_PLANE_LOG_TEMP_EXTENSION, &bytes)
+        write_bytes_atomically(&self.path, CONTROL_PLANE_LOG_TEMP_EXTENSION, &bytes)?;
+        self.disk_writes.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Append a new entry with the next monotonic 1-based index and sync to disk.
@@ -202,17 +340,24 @@ impl FileControlPlaneLog {
         kind: DurableControlPlaneKind,
         payload: Vec<u8>,
     ) -> RdbFileResult<DurableControlPlaneEntry> {
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut state = self.load_unlocked()?;
-        let index = state.last_index().saturating_add(1);
+        let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            let loaded = self.load_from_disk_unlocked()?;
+            *guard = Some(CachedControlPlaneLog::from_state(loaded));
+        }
+        let cached = guard.as_ref().expect("control-plane cache initialized");
+        let mut next = cached.state.clone();
+        let index = next.last_index().saturating_add(1);
         let entry = DurableControlPlaneEntry {
             index,
             term,
             kind,
             payload,
         };
-        state.entries.push(entry.clone());
-        self.persist_unlocked(&state)?;
+        next.entries.push(entry.clone());
+        self.persist_unlocked(&next)?;
+        let dense = cached.dense && index == next.entries.len() as u64;
+        *guard = Some(CachedControlPlaneLog { state: next, dense });
         Ok(entry)
     }
 
@@ -224,18 +369,62 @@ impl FileControlPlaneLog {
         incoming: &[DurableControlPlaneEntry],
         leader_commit: u64,
     ) -> RdbFileResult<DurableControlPlaneLogState> {
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut state = self.load_unlocked()?;
+        if incoming.is_empty() {
+            let read = self.cache.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = read.as_ref() {
+                let bounded_commit = leader_commit.min(cached.state.last_index());
+                if bounded_commit <= cached.state.commit_index {
+                    return Ok(cached.state.clone());
+                }
+            }
+        }
+
+        let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            let loaded = self.load_from_disk_unlocked()?;
+            *guard = Some(CachedControlPlaneLog::from_state(loaded));
+        }
+        let cached = guard.as_ref().expect("control-plane cache initialized");
+
+        // Fast-path no-op check without cloning the existing log when every
+        // incoming entry already matches and commit_index will not advance.
+        let mut needs_mutation =
+            leader_commit.min(cached.state.last_index()) > cached.state.commit_index;
+        if !needs_mutation {
+            for entry in incoming {
+                if entry.index == 0 {
+                    return Err(RdbFileError::InvalidOperation(
+                        "control-plane log indices are 1-based".into(),
+                    ));
+                }
+                let position = if cached.dense {
+                    usize::try_from(entry.index - 1)
+                        .ok()
+                        .filter(|&pos| pos < cached.state.entries.len())
+                } else {
+                    cached
+                        .state
+                        .entries
+                        .iter()
+                        .position(|e| e.index == entry.index)
+                };
+                match position {
+                    Some(pos) if cached.state.entries[pos] == *entry => {}
+                    _ => {
+                        needs_mutation = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !needs_mutation {
+            return Ok(cached.state.clone());
+        }
+
+        let mut state = cached.state.clone();
+        let dense = cached.dense;
         let mut changed = false;
 
-        // Heartbeats replay the entire log. Check the dense, one-based
-        // layout once instead of scanning from the start for each entry.
-        // Preserve the index search for noncanonical snapshots on disk.
-        let dense = state
-            .entries
-            .iter()
-            .enumerate()
-            .all(|(pos, entry)| entry.index == pos as u64 + 1);
         for entry in incoming {
             if entry.index == 0 {
                 return Err(RdbFileError::InvalidOperation(
@@ -281,6 +470,15 @@ impl FileControlPlaneLog {
 
         if changed {
             self.persist_unlocked(&state)?;
+            let next_dense = if dense {
+                true
+            } else {
+                is_dense_entries(&state.entries)
+            };
+            *guard = Some(CachedControlPlaneLog {
+                state: state.clone(),
+                dense: next_dense,
+            });
         }
         Ok(state)
     }
@@ -304,19 +502,29 @@ impl FileControlPlaneLog {
         target_index: u64,
         expected: Option<&DurableControlPlaneEntry>,
     ) -> RdbFileResult<DurableControlPlaneLogState> {
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut state = self.load_unlocked()?;
-        if expected.is_some_and(|entry| !state.entries.contains(entry)) {
+        let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            let loaded = self.load_from_disk_unlocked()?;
+            *guard = Some(CachedControlPlaneLog::from_state(loaded));
+        }
+        let cached = guard.as_ref().expect("control-plane cache initialized");
+        if expected.is_some_and(|entry| !cached.contains_entry(entry)) {
             return Err(RdbFileError::InvalidOperation(format!(
                 "control-plane proposal changed at index {target_index}"
             )));
         }
-        let bounded = target_index.min(state.last_index());
-        if bounded > state.commit_index {
-            state.commit_index = bounded;
-            self.persist_unlocked(&state)?;
+        let bounded = target_index.min(cached.state.last_index());
+        if bounded > cached.state.commit_index {
+            let mut next = cached.state.clone();
+            next.commit_index = bounded;
+            self.persist_unlocked(&next)?;
+            *guard = Some(CachedControlPlaneLog {
+                state: next.clone(),
+                dense: cached.dense,
+            });
+            return Ok(next);
         }
-        Ok(state)
+        Ok(cached.state.clone())
     }
 }
 
@@ -854,6 +1062,154 @@ mod tests {
             .expect("reopen");
         assert_eq!(reopened.commit_index, 2);
         assert_eq!(reopened.entries.len(), 2);
+
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn control_plane_log_caches_reads_serves_deltas_and_skips_noop_disk_io() {
+        let path = temp_path("cplog-cache");
+        let log = FileControlPlaneLog::new(&path);
+
+        // Initial cold read hits disk once.
+        assert_eq!(log.last_index().expect("cold last_index"), 0);
+        assert_eq!(log.disk_read_count(), 1);
+        assert_eq!(log.disk_write_count(), 0);
+
+        // Appends update the cache atomically after fsync without re-reading disk.
+        let e1 = log
+            .append(
+                1,
+                DurableControlPlaneKind::LeaderConfiguration,
+                b"e1".to_vec(),
+            )
+            .expect("append e1");
+        let e2 = log
+            .append(
+                1,
+                DurableControlPlaneKind::OwnershipTransition,
+                b"e2".to_vec(),
+            )
+            .expect("append e2");
+        let e3 = log
+            .append(2, DurableControlPlaneKind::MembershipChange, b"e3".to_vec())
+            .expect("append e3");
+        assert_eq!(log.disk_read_count(), 1);
+        assert_eq!(log.disk_write_count(), 3);
+
+        assert_eq!(log.advance_commit_index(2).expect("commit 2"), 2);
+        assert_eq!(log.disk_write_count(), 4);
+        // Repeating the same commit index performs 0 disk writes and 0 disk reads.
+        assert_eq!(log.advance_commit_index(2).expect("noop commit"), 2);
+        assert_eq!(log.disk_read_count(), 1);
+        assert_eq!(log.disk_write_count(), 4);
+
+        // Cached read helpers perform 0 additional disk reads.
+        assert_eq!(log.summary().expect("summary"), (2, 3, 2));
+        assert_eq!(log.commit_index().expect("commit_index"), 2);
+        assert_eq!(log.last_index().expect("last_index"), 3);
+        assert_eq!(log.last_term().expect("last_term"), 2);
+        assert!(log.contains_entry(&e2).expect("contains e2"));
+        assert_eq!(
+            log.entries().expect("entries"),
+            vec![e1.clone(), e2.clone(), e3.clone()]
+        );
+
+        // Delta slices return only entries strictly after `since_index`.
+        assert_eq!(
+            log.entries_after(0).expect("full"),
+            (2, 3, vec![e1.clone(), e2.clone(), e3.clone()])
+        );
+        assert_eq!(
+            log.entries_after(1).expect("delta after 1"),
+            (2, 3, vec![e2.clone(), e3.clone()])
+        );
+        assert_eq!(
+            log.entries_after(2).expect("delta after 2"),
+            (2, 3, vec![e3.clone()])
+        );
+        assert_eq!(
+            log.entries_after(3).expect("empty delta"),
+            (2, 3, Vec::new())
+        );
+        assert_eq!(
+            log.entries_after(99).expect("beyond tail"),
+            (2, 3, Vec::new())
+        );
+
+        // No-op empty or replay replicate_entries performs 0 disk reads and 0 disk writes.
+        let writes_before = log.disk_write_count();
+        assert_eq!(
+            log.replicate_entries(&[], 2)
+                .expect("noop empty")
+                .last_index(),
+            3
+        );
+        assert_eq!(
+            log.replicate_entries(&[e1.clone(), e2.clone(), e3.clone()], 2)
+                .expect("noop replay")
+                .last_index(),
+            3
+        );
+        assert_eq!(log.disk_read_count(), 1);
+        assert_eq!(log.disk_write_count(), writes_before);
+
+        // Delta append via replicate_entries appends cleanly in O(1).
+        let e4 = DurableControlPlaneEntry {
+            index: 4,
+            term: 2,
+            kind: DurableControlPlaneKind::OwnershipTransition,
+            payload: b"e4".to_vec(),
+        };
+        let state = log
+            .replicate_entries(&[e4.clone()], 3)
+            .expect("delta append");
+        assert_eq!(state.last_index(), 4);
+        assert_eq!(state.commit_index, 3);
+        assert_eq!(log.disk_read_count(), 1);
+        assert_eq!(log.disk_write_count(), writes_before + 1);
+
+        // Reopen from disk confirms durability of cached updates.
+        let reopened = FileControlPlaneLog::new(&path);
+        assert_eq!(reopened.summary().expect("reopened summary"), (3, 4, 2));
+        assert_eq!(
+            reopened.entries().expect("reopened entries"),
+            vec![e1, e2, e3, e4]
+        );
+        assert_eq!(reopened.disk_read_count(), 1);
+
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn control_plane_log_cache_is_not_corrupted_when_persist_fails() {
+        let path = temp_path("cplog-persist-fail");
+        let log = FileControlPlaneLog::new(&path);
+        assert_eq!(log.last_index().expect("warm empty cache"), 0);
+
+        // Block atomic rename by placing a directory at the target file path.
+        fs::create_dir(&path).expect("create blocking dir");
+        assert!(log
+            .append(
+                1,
+                DurableControlPlaneKind::LeaderConfiguration,
+                b"blocked".to_vec()
+            )
+            .is_err());
+        assert_eq!(log.last_index().expect("cache stays clean"), 0);
+        assert_eq!(log.disk_write_count(), 0);
+
+        fs::remove_dir(&path).expect("remove blocking dir");
+        let persisted = log
+            .append(
+                1,
+                DurableControlPlaneKind::LeaderConfiguration,
+                b"ok".to_vec(),
+            )
+            .expect("append succeeds once unblocked");
+        assert_eq!(persisted.index, 1);
+        assert_eq!(log.last_index().expect("updated cache"), 1);
+        assert_eq!(log.disk_write_count(), 1);
 
         let _ = fs::remove_file(path);
     }
