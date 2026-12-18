@@ -268,6 +268,139 @@ fn migration_lock_timeout_rejects_the_statement_without_creating_its_table() {
 }
 
 #[test]
+fn create_if_not_exists_does_not_block_on_active_dml() {
+    use reddb_server::runtime::lock_manager::LockMode;
+    use reddb_server::runtime::locking::{LockerGuard, Resource};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let directory = tempfile::tempdir().expect("tempdir");
+    let runtime = open_paged(&directory.path().join("data.rdb"));
+    runtime
+        .execute_query("CREATE TABLE busy_table (id TEXT, payload TEXT)")
+        .expect("create busy_table");
+    runtime
+        .execute_query("CREATE UNIQUE INDEX busy_table_id ON busy_table (id)")
+        .expect("create unique index");
+    runtime
+        .execute_query("CREATE INDEX busy_table_payload ON busy_table (payload)")
+        .expect("create btree index");
+
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let blocker_rt = runtime.clone();
+    let blocker = std::thread::spawn(move || {
+        let _fast_dml = blocker_rt
+            .lock_manager()
+            .try_acquire_fast_intent(2)
+            .expect("acquire fast intent guard");
+        let mut collection_dml = LockerGuard::new(blocker_rt.lock_manager());
+        collection_dml
+            .acquire(
+                Resource::Collection("busy_table".into()),
+                LockMode::IntentExclusive,
+            )
+            .expect("hold IX on busy_table");
+        ready_tx.send(()).expect("signal ready");
+        let _ = release_rx.recv_timeout(Duration::from_secs(30));
+    });
+    ready_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("blocker acquired locks");
+
+    // Existing objects must short-circuit without taking ddl_fence, Collection(X),
+    // or Catalog(X).
+    for sql in [
+        "CREATE TABLE IF NOT EXISTS busy_table (id TEXT, payload TEXT)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS busy_table_id ON busy_table (id)",
+        "CREATE INDEX IF NOT EXISTS busy_table_payload ON busy_table (payload)",
+        "CREATE INDEX CONCURRENTLY IF NOT EXISTS busy_table_payload ON busy_table (payload)",
+    ] {
+        let res = runtime
+            .execute_query(sql)
+            .unwrap_or_else(|err| panic!("`{sql}` must not block on active DML: {err}"));
+        assert!(
+            res.result
+                .records
+                .first()
+                .and_then(|r| r.get("message"))
+                .is_some_and(|m| m.to_string().contains("already exists")),
+            "`{sql}` returned unexpected result: {:?}",
+            res.result.records
+        );
+    }
+
+    // Validation and write-gate errors must still fire on the fast path.
+    assert!(
+        runtime
+            .execute_query("CREATE TABLE IF NOT EXISTS busy_table (id NOT_A_REAL_TYPE)")
+            .is_err(),
+        "invalid column type must still be rejected"
+    );
+    assert!(
+        runtime
+            .execute_query("CREATE TABLE IF NOT EXISTS busy_table (rid TEXT)")
+            .is_err(),
+        "reserved system field must still be rejected"
+    );
+    runtime.write_gate().set_read_only(true);
+    assert!(
+        runtime
+            .execute_query("CREATE TABLE IF NOT EXISTS busy_table (id TEXT)")
+            .is_err(),
+        "read-only gate must still reject CREATE TABLE IF NOT EXISTS"
+    );
+    assert!(
+        runtime
+            .execute_query("CREATE INDEX IF NOT EXISTS busy_table_payload ON busy_table (payload)")
+            .is_err(),
+        "read-only gate must still reject CREATE INDEX IF NOT EXISTS"
+    );
+    runtime.write_gate().set_read_only(false);
+
+    let _ = release_tx.send(());
+    blocker.join().expect("blocker thread");
+}
+
+#[test]
+fn create_if_not_exists_waits_for_concurrent_catalog_ddl() {
+    use reddb_server::runtime::lock_manager::LockMode;
+    use reddb_server::runtime::locking::{LockerGuard, Resource};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let directory = tempfile::tempdir().expect("tempdir");
+    let runtime = open_paged(&directory.path().join("data.rdb"));
+    runtime
+        .execute_query("CREATE TABLE catalog_wait (id TEXT)")
+        .expect("create catalog_wait");
+
+    let mut catalog_guard = LockerGuard::new(runtime.lock_manager());
+    catalog_guard
+        .acquire(Resource::Catalog, LockMode::Exclusive)
+        .expect("hold Catalog(X)");
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let worker_rt = runtime.clone();
+    let worker = std::thread::spawn(move || {
+        let res = worker_rt.execute_query("CREATE TABLE IF NOT EXISTS catalog_wait (id TEXT)");
+        let _ = done_tx.send(res.map(|_| ()));
+    });
+
+    assert!(
+        done_rx.recv_timeout(Duration::from_millis(150)).is_err(),
+        "CREATE TABLE IF NOT EXISTS must wait while Catalog(X) is held"
+    );
+
+    drop(catalog_guard);
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("worker completes once Catalog(X) releases")
+        .expect("CREATE TABLE IF NOT EXISTS succeeds");
+    worker.join().expect("worker thread");
+}
+
+#[test]
 fn interleaved_key_ranges_survive_split_delete_and_reinsert() {
     use reddb_server::storage::engine::{BTree, Pager};
     let directory = tempfile::tempdir().expect("tempdir");

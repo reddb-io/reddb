@@ -386,6 +386,11 @@ pub(super) struct PreparedStatement {
     pub(super) mode: QueryMode,
 }
 
+pub(super) enum DispatchPreparation {
+    Proceed(Option<crate::runtime::locking::LockerGuard>),
+    ShortCircuit(super::RuntimeQueryResult),
+}
+
 /// What a `StatementExecutionFrame` is built from.
 ///
 /// The frame derives the statement snapshot (including any `AS OF`
@@ -942,12 +947,63 @@ impl StatementExecutionFrame {
     pub(super) fn prepare_dispatch(
         &self,
         runtime: &RedDBRuntime,
+        raw_query: &str,
         expr: &QueryExpr,
-    ) -> RedDBResult<Option<crate::runtime::locking::LockerGuard>> {
+    ) -> RedDBResult<DispatchPreparation> {
         runtime.validate_model_operations_before_auth(expr)?;
         self.check_query_privilege(runtime, expr)?;
         self.release_snapshot_for_maintenance(expr);
-        self.acquire_intent_locks(runtime, expr)
+        if let Some(result) = self.try_short_circuit_if_not_exists(runtime, raw_query, expr)? {
+            return Ok(DispatchPreparation::ShortCircuit(result));
+        }
+        Ok(DispatchPreparation::Proceed(
+            self.acquire_intent_locks(runtime, expr)?,
+        ))
+    }
+
+    fn try_short_circuit_if_not_exists(
+        &self,
+        runtime: &RedDBRuntime,
+        raw_query: &str,
+        expr: &QueryExpr,
+    ) -> RedDBResult<Option<super::RuntimeQueryResult>> {
+        use crate::runtime::lock_manager::LockMode;
+        use crate::runtime::locking::{LockerGuard, Resource};
+
+        let is_candidate = matches!(
+            expr,
+            QueryExpr::CreateTable(q) if q.if_not_exists && !q.temporary
+        ) || matches!(expr, QueryExpr::CreateIndex(q) if q.if_not_exists);
+        if !is_candidate {
+            return Ok(None);
+        }
+
+        // Probe under Catalog(IS) rather than Catalog(X) + Collection(X):
+        // - IS is intent-only, so it never triggers LockManager::ddl_fence or
+        //   blocks behind active DML (SELECT/INSERT/UPDATE/DELETE) on the table.
+        // - IS conflicts with Catalog(X), so it still waits for any in-flight
+        //   CREATE/DROP/ALTER DDL to finish publishing before checking existence.
+        let _probe_guard = if runtime.config_bool("concurrency.locking.enabled", true) {
+            let mut guard = LockerGuard::new(runtime.inner.lock_manager.clone());
+            guard
+                .acquire(Resource::Catalog, LockMode::IntentShared)
+                .map_err(|err| {
+                    RedDBError::Query(format!(
+                        "could not acquire {:?} lock on {:?}: {err}; retry the statement",
+                        LockMode::IntentShared,
+                        Resource::Catalog
+                    ))
+                })?;
+            Some(guard)
+        } else {
+            None
+        };
+
+        match expr {
+            QueryExpr::CreateTable(q) => runtime.try_noop_create_table_if_not_exists(raw_query, q),
+            QueryExpr::CreateIndex(q) => runtime.try_noop_create_index_if_not_exists(raw_query, q),
+            _ => Ok(None),
+        }
     }
 
     pub(super) fn release_snapshot_for_maintenance(&self, expr: &QueryExpr) {
@@ -2593,6 +2649,56 @@ mod tests {
             !frame.can_read_result_cache(),
             "expr frame must never serve from the result cache"
         );
+    }
+
+    #[test]
+    fn create_if_not_exists_bypasses_publication_and_topology_locks_when_present() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        reset_thread_locals();
+        let rt = fresh_runtime();
+        rt.execute_query("CREATE TABLE busy_pub (id TEXT, note TEXT)")
+            .expect("create table");
+        rt.execute_query("CREATE UNIQUE INDEX busy_pub_id ON busy_pub (id)")
+            .expect("create index");
+
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let blocker_rt = rt.clone();
+        let blocker = std::thread::spawn(move || {
+            let store = blocker_rt.db().store();
+            let _publication = store.vault_publication_lock.lock();
+            let topology = blocker_rt
+                .index_store_ref()
+                .collection_topology_lock("busy_pub");
+            let _topology_guard = topology.write();
+            ready_tx.send(()).expect("signal ready");
+            let _ = release_rx.recv_timeout(Duration::from_secs(30));
+        });
+        ready_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("blocker acquired locks");
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker_rt = rt.clone();
+        let worker = std::thread::spawn(move || {
+            let r1 = worker_rt
+                .execute_query("CREATE TABLE IF NOT EXISTS busy_pub (id TEXT, note TEXT)");
+            let r2 = worker_rt
+                .execute_query("CREATE UNIQUE INDEX IF NOT EXISTS busy_pub_id ON busy_pub (id)");
+            let _ = done_tx.send((r1.map(|_| ()), r2.map(|_| ())));
+        });
+
+        let (r1, r2) = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("IF NOT EXISTS must not block on vault_publication_lock or topology_lock");
+        r1.expect("CREATE TABLE IF NOT EXISTS succeeds");
+        r2.expect("CREATE UNIQUE INDEX IF NOT EXISTS succeeds");
+
+        let _ = release_tx.send(());
+        blocker.join().expect("blocker thread");
+        worker.join().expect("worker thread");
     }
 }
 
