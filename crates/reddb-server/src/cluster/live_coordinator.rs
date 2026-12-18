@@ -1033,6 +1033,53 @@ struct MirrorShipItem {
 
 /// Live multi-writer sharded cluster coordinator mounted on [`RedDBRuntime`] and
 /// [`SupervisorNode`].
+/// Upper bound on concurrent non-empty full-range snapshot chunk decodes and
+/// storage applies on a single receiver node. Bounding concurrency keeps peak
+/// RSS and WAL burst pressure predictable inside tight memory limits (e.g.
+/// 2 GiB Docker/K3s containers) when many ranges stream during node join or
+/// recovery, while leaving live replication batches and empty snapshots free.
+const MAX_CONCURRENT_SNAPSHOT_APPLIES: usize = 2;
+
+struct SnapshotApplyGate {
+    active: Mutex<usize>,
+    cv: Condvar,
+    limit: usize,
+}
+
+struct SnapshotApplyGuard<'a> {
+    gate: &'a SnapshotApplyGate,
+}
+
+impl SnapshotApplyGate {
+    fn new(limit: usize) -> Self {
+        Self {
+            active: Mutex::new(0),
+            cv: Condvar::new(),
+            limit: limit.max(1),
+        }
+    }
+
+    fn acquire(&self, timeout: Duration) -> Option<SnapshotApplyGuard<'_>> {
+        let deadline = Instant::now() + timeout;
+        let mut active = self.active.lock();
+        while *active >= self.limit {
+            if self.cv.wait_until(&mut active, deadline).timed_out() && *active >= self.limit {
+                return None;
+            }
+        }
+        *active += 1;
+        Some(SnapshotApplyGuard { gate: self })
+    }
+}
+
+impl Drop for SnapshotApplyGuard<'_> {
+    fn drop(&mut self) {
+        let mut active = self.gate.active.lock();
+        *active = active.saturating_sub(1);
+        self.gate.cv.notify_one();
+    }
+}
+
 pub struct LiveClusterCoordinator {
     config: ClusterConfig,
     cluster_id: ClusterId,
@@ -1098,6 +1145,11 @@ pub struct LiveClusterCoordinator {
     lag_first_seen: Mutex<HashMap<(String, String, u64), (Instant, u64)>>,
     /// Total rows evicted locally after this node left a range's replica set.
     evicted_range_rows_total: Arc<AtomicU64>,
+    /// Serializes background unowned-range eviction tasks so multi-range
+    /// rebalances do not saturate the blocking pool or spike RAM/WAL at once.
+    background_eviction_lock: Arc<Mutex<()>>,
+    /// Bounds concurrent inbound full-range snapshot chunk decodes/applies.
+    snapshot_apply_gate: SnapshotApplyGate,
     /// Total range repairs/catch-ups completed by automatic self-healing.
     healed_ranges_total: AtomicU64,
     /// Replicated catalog of sealed cold-tier erasure-coded range archives keyed
@@ -1178,6 +1230,8 @@ impl LiveClusterCoordinator {
             blocked_batches: Mutex::default(),
             lag_first_seen: Mutex::new(HashMap::new()),
             evicted_range_rows_total: Arc::new(AtomicU64::new(0)),
+            background_eviction_lock: Arc::new(Mutex::new(())),
+            snapshot_apply_gate: SnapshotApplyGate::new(MAX_CONCURRENT_SNAPSHOT_APPLIES),
             healed_ranges_total: AtomicU64::new(0),
             range_archives: RwLock::new(BTreeMap::new()),
             tiering_policies: RwLock::new(BTreeMap::new()),
@@ -1608,6 +1662,7 @@ impl LiveClusterCoordinator {
         evictions: &mut Evictions,
     ) {
         let mut resume_epochs = Vec::new();
+        let mut release_displaced = Vec::new();
         // Remember committed displacements on followers too. The control
         // leader can change between the outage and the member's return.
         // At RF == member count repair restores the copies, but it cannot
@@ -1663,8 +1718,47 @@ impl LiveClusterCoordinator {
                         {
                             *pending = range;
                         }
+                    } else if range.hot_mirror_replicas.len() + 1
+                        >= usize::from(range.replication_factor)
+                        && self.range_install_incomplete(&key.0, rid)
+                    {
+                        // Another node (e.g. a newly joined dynamic member)
+                        // filled the open vacancy while this node retained a
+                        // displaced base. Release the fence after dropping the
+                        // catalog lock and schedule normal eviction.
+                        release_displaced.push((key, range));
                     }
                 }
+            }
+        }
+        // Release retained displaced-owner fences whose vacancy was filled by
+        // another member. Only clear unstarted displaced fences (NeedsReset +
+        // resume_epoch), never an active or interrupted durable snapshot.
+        for (key, range) in release_displaced {
+            let displaced_fence = self
+                .range_mirrors
+                .lock()
+                .get(&key)
+                .cloned()
+                .is_some_and(|mirror| {
+                    mirror.state.try_lock().is_some_and(|state| {
+                        state.resume_epoch.is_some()
+                            && matches!(state.snapshot, SnapshotInstall::NeedsReset)
+                    })
+                });
+            if displaced_fence {
+                self.range_mirrors.lock().remove(&key);
+                let data_path = self
+                    .runtime
+                    .get()
+                    .and_then(|rt| rt.db().options().data_path.clone());
+                let _ = self.snapshot_installs.finish(
+                    data_path.as_deref(),
+                    &key.0,
+                    key.1,
+                    range.slot_end,
+                );
+                evictions.insert(key, (range, false));
             }
         }
         // Carry only an already armed WAL probe across promotion. Never wait
@@ -2698,9 +2792,11 @@ impl LiveClusterCoordinator {
         let shard_col = self.shard_column_for(&wire.collection);
         let time_bucket = self.time_bucket_ns_for(&wire.collection);
         let counter = Arc::clone(&self.evicted_range_rows_total);
+        let bg_lock = background.map(|_| Arc::clone(&self.background_eviction_lock));
         let range_lock = self.range_write_lock(&wire.collection, wire.range_id);
         let mirrors = Arc::clone(&self.range_mirrors);
         let evict = move || {
+            let _bg_guard = bg_lock.as_ref().map(|lock| lock.lock());
             // Same lock order as snapshot and WAL installation. Never wait
             // for an active install while applying a control-log prefix.
             let Some(_write) = range_lock.try_lock() else {
@@ -8787,6 +8883,32 @@ impl LiveClusterCoordinator {
             } else {
                 (1, 1, None)
             }
+        };
+
+        // Bound concurrent full-range snapshot chunk decodes and storage
+        // applies BEFORE allocating decoded `Vec<ChangeRecord>` buffers or
+        // taking range/mirror locks. Live replication batches and empty
+        // snapshots bypass this gate completely.
+        let _snapshot_apply_permit = if req.is_range_snapshot
+            && (!req.change_records_binary.is_empty() || !req.change_records_json.is_empty())
+        {
+            match self.snapshot_apply_gate.acquire(SNAPSHOT_CHUNK_TIMEOUT) {
+                Some(guard) => Some(guard),
+                None => {
+                    return ClusterRangeBatchReply {
+                        accepted: false,
+                        range_applied_lsn: self
+                            .local_range_applied_lsn(&req.collection, req.range_id),
+                        fenced: false,
+                        error: format!(
+                            "inbound snapshot concurrency limit reached for {}/{}",
+                            req.collection, req.range_id
+                        ),
+                    };
+                }
+            }
+        } else {
+            None
         };
 
         let mut decoded = Vec::with_capacity(req.change_records_json.len());
@@ -14944,5 +15066,31 @@ mod tests {
             .count_local_owned_rows(&runtime, &coll, "host", None)
             .expect("total owned");
         assert!(total_owned > 0 && total_owned < 108);
+    }
+
+    #[test]
+    fn snapshot_apply_gate_bounds_concurrency_and_unblocks_on_drop() {
+        let gate = Arc::new(SnapshotApplyGate::new(2));
+        let p1 = gate
+            .acquire(Duration::from_millis(50))
+            .expect("first permit");
+        let p2 = gate
+            .acquire(Duration::from_millis(50))
+            .expect("second permit");
+        assert!(
+            gate.acquire(Duration::from_millis(30)).is_none(),
+            "third concurrent snapshot apply must wait/timeout when saturated"
+        );
+        let gate_bg = Arc::clone(&gate);
+        let handle = std::thread::spawn(move || {
+            let _p3 = gate_bg
+                .acquire(Duration::from_secs(2))
+                .expect("unblocked once a permit drops");
+        });
+        std::thread::sleep(Duration::from_millis(25));
+        drop(p1);
+        handle.join().unwrap();
+        drop(p2);
+        assert_eq!(*gate.active.lock(), 0);
     }
 }
