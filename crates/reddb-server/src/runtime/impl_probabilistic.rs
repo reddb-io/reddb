@@ -536,7 +536,7 @@ impl RedDBRuntime {
         self.compact_config_key(&key)?;
         self.insert_config_value(&key, Value::Blob(bytes.to_vec()))?;
         self.persist_probabilistic_encoding_marker()?;
-        if self.cluster_coordinator().is_some() {
+        if self.has_cluster_coordinator() {
             if let Some(kind_tag) = prob_kind_tag_for_prefix(prefix) {
                 self.persist_probabilistic_collection_state(kind_tag, name, bytes)?;
             }
@@ -1272,7 +1272,7 @@ impl RedDBRuntime {
                             .map(|element| element.as_bytes().to_vec())
                             .collect(),
                     )?;
-                    if self.primary_replication().is_some() || self.cluster_coordinator().is_some()
+                    if self.primary_replication().is_some() || self.has_cluster_coordinator()
                     {
                         self.persist_probabilistic_blob(
                             PROB_HLL_STATE_PREFIX,
@@ -1549,7 +1549,7 @@ impl RedDBRuntime {
                         name,
                         vec![element.as_bytes().to_vec(), count.to_le_bytes().to_vec()],
                     )?;
-                    if self.primary_replication().is_some() || self.cluster_coordinator().is_some()
+                    if self.primary_replication().is_some() || self.has_cluster_coordinator()
                     {
                         self.persist_probabilistic_blob(
                             PROB_SKETCH_STATE_PREFIX,
@@ -1762,7 +1762,7 @@ impl RedDBRuntime {
                         name,
                         vec![element.as_bytes().to_vec()],
                     )?;
-                    if self.primary_replication().is_some() || self.cluster_coordinator().is_some()
+                    if self.primary_replication().is_some() || self.has_cluster_coordinator()
                     {
                         self.persist_probabilistic_blob(
                             PROB_FILTER_STATE_PREFIX,
@@ -1811,7 +1811,7 @@ impl RedDBRuntime {
                         name,
                         vec![element.as_bytes().to_vec()],
                     )?;
-                    if self.primary_replication().is_some() || self.cluster_coordinator().is_some()
+                    if self.primary_replication().is_some() || self.has_cluster_coordinator()
                     {
                         self.persist_probabilistic_blob(
                             PROB_FILTER_STATE_PREFIX,

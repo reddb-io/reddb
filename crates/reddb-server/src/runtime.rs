@@ -1770,6 +1770,22 @@ impl RedDBRuntime {
         }
         self.inner.cluster_coordinator.read().clone()
     }
+
+    /// Return whether a live sharded cluster coordinator is attached without
+    /// pulling in cluster transport types on WASM targets.
+    #[inline]
+    pub(crate) fn has_cluster_coordinator(&self) -> bool {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.inner
+                .has_cluster_coordinator
+                .load(AtomicOrdering::Acquire)
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            false
+        }
+    }
 }
 
 pub struct RuntimeConnection {
