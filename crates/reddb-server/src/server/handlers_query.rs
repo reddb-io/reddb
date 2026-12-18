@@ -1,5 +1,199 @@
 use super::*;
-use crate::runtime::query_request::{PreparedRegistry, QueryRequest, QueryRequestExecutor};
+use crate::runtime::query_request::{
+    PreparedId, PreparedRegistry, QueryRequest, QueryRequestExecutor,
+};
+use std::collections::VecDeque;
+
+const HTTP_PREPARED_CACHE_CAPACITY: usize = 512;
+const HTTP_PREPARED_MAX_SQL_BYTES: usize = 4_096;
+
+#[derive(Debug, Clone, Copy)]
+struct CachedHttpPrepared {
+    id: PreparedId,
+    ddl_epoch: u64,
+    parameter_count: usize,
+}
+
+#[derive(Default)]
+struct HttpPreparedIndex {
+    by_sql: HashMap<String, CachedHttpPrepared>,
+    fifo: VecDeque<(PreparedId, String)>,
+}
+
+/// Bounded server-wide prepared-statement AST cache for HTTP `/query` requests.
+///
+/// Caches only the unbound parser syntax tree (via [`PreparedRegistry::prepare`])
+/// keyed by exact SQL text and stamped with `runtime.ddl_epoch()`. Tenant,
+/// authorization, RLS, view resolution, and MVCC snapshot isolation remain
+/// per-request inside `StatementExecutionFrame`. Any DDL bumps `ddl_epoch`,
+/// immediately invalidating stale entries.
+pub(crate) struct HttpPreparedPlanCache {
+    registry: PreparedRegistry,
+    index: parking_lot::RwLock<HttpPreparedIndex>,
+    capacity: usize,
+    #[cfg(test)]
+    hits: AtomicU64,
+    #[cfg(test)]
+    misses: AtomicU64,
+}
+
+impl HttpPreparedPlanCache {
+    pub(crate) fn new() -> Arc<Self> {
+        Self::with_capacity(HTTP_PREPARED_CACHE_CAPACITY)
+    }
+
+    pub(crate) fn with_capacity(capacity: usize) -> Arc<Self> {
+        let capacity = capacity.max(1);
+        let registry_capacity = capacity.saturating_mul(2).max(2);
+        let registry = PreparedRegistry::with_capacity(registry_capacity)
+            .expect("invariant: HTTP prepared cache capacity is non-zero");
+        Arc::new(Self {
+            registry,
+            index: parking_lot::RwLock::new(HttpPreparedIndex::default()),
+            capacity,
+            #[cfg(test)]
+            hits: AtomicU64::new(0),
+            #[cfg(test)]
+            misses: AtomicU64::new(0),
+        })
+    }
+
+    pub(crate) fn registry(&self) -> &PreparedRegistry {
+        &self.registry
+    }
+
+    fn lookup_or_prepare(&self, runtime: &RedDBRuntime, sql: &str) -> Option<CachedHttpPrepared> {
+        if !self.registry.is_enabled() {
+            return None;
+        }
+        let current_epoch = runtime.ddl_epoch();
+        {
+            let index = self.index.read();
+            if let Some(&entry) = index.by_sql.get(sql) {
+                if entry.ddl_epoch == current_epoch {
+                    #[cfg(test)]
+                    self.hits.fetch_add(1, Ordering::Relaxed);
+                    return Some(entry);
+                }
+            }
+        }
+
+        let prepared = self.registry.prepare(runtime, sql).ok()?;
+        let prepared_epoch = self
+            .registry
+            .ddl_epoch(prepared.id)
+            .unwrap_or(current_epoch);
+        let new_entry = CachedHttpPrepared {
+            id: prepared.id,
+            ddl_epoch: prepared_epoch,
+            parameter_count: prepared.parameter_count,
+        };
+
+        let mut index = self.index.write();
+        if let Some(&existing) = index.by_sql.get(sql) {
+            if existing.ddl_epoch >= new_entry.ddl_epoch
+                && existing.ddl_epoch == runtime.ddl_epoch()
+            {
+                self.registry.release(new_entry.id);
+                #[cfg(test)]
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                return Some(existing);
+            }
+            self.registry.release(existing.id);
+        }
+
+        while index.by_sql.len() >= self.capacity {
+            let Some((old_id, old_sql)) = index.fifo.pop_front() else {
+                break;
+            };
+            let should_remove = index
+                .by_sql
+                .get(&old_sql)
+                .is_some_and(|entry| entry.id == old_id);
+            if should_remove {
+                index.by_sql.remove(&old_sql);
+            }
+        }
+        if index.fifo.len() > self.capacity.saturating_mul(4) {
+            let HttpPreparedIndex { by_sql, fifo } = &mut *index;
+            fifo.retain(|(id, cached_sql)| {
+                by_sql.get(cached_sql).is_some_and(|entry| entry.id == *id)
+            });
+        }
+
+        let owned_sql = sql.to_string();
+        index.by_sql.insert(owned_sql.clone(), new_entry);
+        index.fifo.push_back((new_entry.id, owned_sql));
+        #[cfg(test)]
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        Some(new_entry)
+    }
+
+    fn invalidate(&self, sql: &str) {
+        let mut index = self.index.write();
+        if let Some(old) = index.by_sql.remove(sql) {
+            self.registry.release(old.id);
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.index.read().by_sql.len()
+    }
+
+    #[cfg(test)]
+    fn stats(&self) -> (u64, u64) {
+        (
+            self.hits.load(Ordering::Relaxed),
+            self.misses.load(Ordering::Relaxed),
+        )
+    }
+}
+
+fn is_http_prepared_cache_eligible(
+    sql: &str,
+    params_len: usize,
+    stream_ask: bool,
+    clustered: bool,
+) -> bool {
+    if stream_ask || params_len == 0 || sql.len() > HTTP_PREPARED_MAX_SQL_BYTES {
+        return false;
+    }
+    let trimmed = sql.trim_start();
+    let first_word = trimmed
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .next()
+        .unwrap_or("");
+    let is_select = first_word.eq_ignore_ascii_case("SELECT");
+    if !is_select
+        && !first_word.eq_ignore_ascii_case("INSERT")
+        && !first_word.eq_ignore_ascii_case("UPDATE")
+        && !first_word.eq_ignore_ascii_case("DELETE")
+    {
+        return false;
+    }
+    // Preserve the single-node compiled hash-index point lookup fast path
+    // (`try_fast_param_indexed_lookup`), which handles 1-param local SELECTs.
+    if !clustered && is_select && params_len == 1 {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.contains(&b'$') {
+        let contains_ci = |needle: &[u8]| {
+            bytes
+                .windows(needle.len())
+                .any(|window| window.eq_ignore_ascii_case(needle))
+        };
+        if contains_ci(b"$config")
+            || contains_ci(b"$secret")
+            || contains_ci(b"$red.secret")
+            || contains_ci(b"$kv")
+        {
+            return false;
+        }
+    }
+    true
+}
 
 impl RedDBServer {
     pub(crate) fn handle_query(&self, body: Vec<u8>) -> HttpResponse {
@@ -15,16 +209,71 @@ impl RedDBServer {
             params,
         } = request;
         let stream_ask = is_stream_ask_query(&query);
+        let params = params.unwrap_or_default();
 
-        let prepared = PreparedRegistry::new();
-        let mut query_request = QueryRequest::sql(query, params.unwrap_or_default());
-        if let Some(commit_policy) = commit_policy {
-            query_request = query_request.with_commit_policy(commit_policy);
-        }
         let started = tracing::enabled!(target: "reddb::http::query", tracing::Level::TRACE)
             .then(std::time::Instant::now);
+        let executor = QueryRequestExecutor::new(&self.runtime, self.http_prepared_cache.registry());
+
+        #[cfg(not(target_family = "wasm"))]
+        let clustered = self.runtime.cluster_coordinator().is_some();
+        #[cfg(target_family = "wasm")]
+        let clustered = false;
+
         let exec_result =
-            QueryRequestExecutor::new(&self.runtime, &prepared).execute(query_request);
+            if is_http_prepared_cache_eligible(&query, params.len(), stream_ask, clustered) {
+                if let Some(cached) = self
+                    .http_prepared_cache
+                    .lookup_or_prepare(&self.runtime, &query)
+                {
+                    if cached.parameter_count == params.len() {
+                        let mut prepared_req = QueryRequest::prepared(cached.id, params);
+                        if let Some(commit_policy) = commit_policy {
+                            prepared_req = prepared_req.with_commit_policy(commit_policy);
+                        }
+                        match executor.bind(prepared_req) {
+                            Ok(bound) => executor.execute_bound(bound),
+                            Err(bind_err) => {
+                                if matches!(
+                                    &bind_err,
+                                    RedDBError::Query(msg)
+                                        if msg == "prepared_needs_replan"
+                                            || msg == "prepared statement not found or expired"
+                                ) {
+                                    self.http_prepared_cache.invalidate(&query);
+                                }
+                                let retry_params = extract_query_request(&body)
+                                    .ok()
+                                    .and_then(|req| req.params)
+                                    .unwrap_or_default();
+                                let mut sql_req = QueryRequest::sql(query, retry_params);
+                                if let Some(commit_policy) = commit_policy {
+                                    sql_req = sql_req.with_commit_policy(commit_policy);
+                                }
+                                executor.execute(sql_req)
+                            }
+                        }
+                    } else {
+                        let mut sql_req = QueryRequest::sql(query, params);
+                        if let Some(commit_policy) = commit_policy {
+                            sql_req = sql_req.with_commit_policy(commit_policy);
+                        }
+                        executor.execute(sql_req)
+                    }
+                } else {
+                    let mut sql_req = QueryRequest::sql(query, params);
+                    if let Some(commit_policy) = commit_policy {
+                        sql_req = sql_req.with_commit_policy(commit_policy);
+                    }
+                    executor.execute(sql_req)
+                }
+            } else {
+                let mut sql_req = QueryRequest::sql(query, params);
+                if let Some(commit_policy) = commit_policy {
+                    sql_req = sql_req.with_commit_policy(commit_policy);
+                }
+                executor.execute(sql_req)
+            };
         if let Some(started) = started {
             tracing::trace!(
                 target: "reddb::http::query",
@@ -4588,5 +4837,65 @@ mod tests {
         stream
             .write_all(response.as_bytes())
             .expect("write stub response");
+    }
+
+    #[test]
+    fn http_prepared_plan_cache_reuses_parameterized_statements_and_invalidates_on_ddl() {
+        let server = make_server();
+        assert_eq!(
+            server
+                .handle_query(
+                    br#"{"query": "CREATE TABLE items (id INTEGER, category TEXT, qty INTEGER)"}"#
+                        .to_vec()
+                )
+                .status,
+            200
+        );
+
+        let insert_sql = "INSERT INTO items (id, category, qty) VALUES ($1, $2, $3)";
+        let req1 = format!(r#"{{"query": "{insert_sql}", "params": [1, "books", 10]}}"#);
+        let req2 = format!(r#"{{"query": "{insert_sql}", "params": [2, "books", 25]}}"#);
+        assert_eq!(server.handle_query(req1.into_bytes()).status, 200);
+        assert_eq!(server.http_prepared_cache.stats(), (0, 1));
+        assert_eq!(server.handle_query(req2.into_bytes()).status, 200);
+        assert_eq!(server.http_prepared_cache.stats(), (1, 1));
+
+        let select_sql = "SELECT id, qty FROM items WHERE category = $1 AND qty >= $2";
+        let q1 = format!(r#"{{"query": "{select_sql}", "params": ["books", 20]}}"#);
+        let q2 = format!(r#"{{"query": "{select_sql}", "params": ["books", 5]}}"#);
+        let r1 = server.handle_query(q1.into_bytes());
+        assert_eq!(r1.status, 200, "{}", body_str(&r1));
+        assert_eq!(server.http_prepared_cache.stats(), (1, 2));
+        let r2 = server.handle_query(q2.into_bytes());
+        assert_eq!(r2.status, 200, "{}", body_str(&r2));
+        assert_eq!(server.http_prepared_cache.stats(), (2, 2));
+
+        // DDL bumps runtime.ddl_epoch(), immediately invalidating cached entries.
+        assert_eq!(
+            server
+                .handle_query(
+                    br#"{"query": "CREATE TABLE other_ddl_trigger (id INTEGER)"}"#.to_vec()
+                )
+                .status,
+            200
+        );
+        let req3 = format!(r#"{{"query": "{insert_sql}", "params": [3, "books", 30]}}"#);
+        assert_eq!(server.handle_query(req3.into_bytes()).status, 200);
+        assert_eq!(server.http_prepared_cache.stats(), (2, 3));
+        let req4 = format!(r#"{{"query": "{insert_sql}", "params": [4, "books", 40]}}"#);
+        assert_eq!(server.handle_query(req4.into_bytes()).status, 200);
+        assert_eq!(server.http_prepared_cache.stats(), (3, 3));
+    }
+
+    #[test]
+    fn http_prepared_plan_cache_is_strictly_bounded() {
+        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let cache = HttpPreparedPlanCache::with_capacity(4);
+        for i in 0..10 {
+            let sql = format!("SELECT * FROM t_{i} WHERE a = $1 AND b = $2");
+            assert!(cache.lookup_or_prepare(&runtime, &sql).is_some());
+            assert!(cache.len() <= 4, "cache exceeded capacity: {}", cache.len());
+        }
+        assert_eq!(cache.len(), 4);
     }
 }

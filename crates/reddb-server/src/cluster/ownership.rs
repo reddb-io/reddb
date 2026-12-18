@@ -956,11 +956,6 @@ impl RangeOwnership {
         &self.placement
     }
 
-    /// The catalog key for this entry: `(collection, range_id)`.
-    fn key(&self) -> (CollectionId, RangeId) {
-        (self.collection.clone(), self.range_id)
-    }
-
     pub fn with_collection_group(mut self, collection_group: CollectionGroupId) -> Self {
         self.collection_group = collection_group;
         self
@@ -1378,8 +1373,26 @@ impl std::error::Error for RangeWriteReject {}
 /// [`apply_update`](Self::apply_update), so the stale-version rejection that
 /// makes leader writes versioned is the *same* rule that makes replica
 /// application order-independent. Nothing here needs user-data sharding to find
-/// an entry: ranges are addressed directly by `(collection, range_id)`, and
-/// routing ([`route`](Self::route)) is a local scan of the replica.
+/// an entry: ranges are indexed per collection by `RangeId` and by sorted
+/// non-overlapping bounds so routing ([`route`](Self::route)) and overlap checks
+/// run in `O(log R_coll)` via binary search.
+#[derive(Debug, Clone)]
+struct IndexedRangeBound {
+    bounds: RangeBounds,
+    range_id: RangeId,
+}
+
+#[derive(Debug, Clone, Default)]
+struct CollectionRanges {
+    /// Ranges keyed by `RangeId` so `ranges_for` and `entries` iterate in
+    /// exact `RangeId` order without scanning unrelated collections.
+    by_id: BTreeMap<RangeId, RangeOwnership>,
+    /// Non-overlapping range bounds sorted by `bounds.lower` (and therefore
+    /// strictly increasing in `bounds.upper`) for `O(log R_coll)` routing and
+    /// `O(log R_coll)` sibling-overlap checks.
+    by_bounds: Vec<IndexedRangeBound>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ShardOwnershipCatalog {
     /// Declared shard key mode per collection. A collection is recorded here the
@@ -1387,7 +1400,8 @@ pub struct ShardOwnershipCatalog {
     ///
     /// [`declare_collection`]: Self::declare_collection
     collections: BTreeMap<CollectionId, ShardKeyMode>,
-    ranges: BTreeMap<(CollectionId, RangeId), RangeOwnership>,
+    ranges: BTreeMap<CollectionId, CollectionRanges>,
+    total_ranges: usize,
 }
 
 impl ShardOwnershipCatalog {
@@ -1452,13 +1466,17 @@ impl ShardOwnershipCatalog {
             _ => {}
         }
 
-        let key = entry.key();
-        match self.ranges.get(&key) {
+        let range_id = entry.range_id();
+        let existing_current = self
+            .ranges
+            .get(entry.collection())
+            .and_then(|coll| coll.by_id.get(&range_id));
+        match existing_current {
             Some(current) => {
                 if entry.version() <= current.version() {
                     return Err(CatalogError::StaleVersion {
                         collection: entry.collection().clone(),
-                        range_id: entry.range_id(),
+                        range_id,
                         current: current.version(),
                         attempted: entry.version(),
                     });
@@ -1467,12 +1485,39 @@ impl ShardOwnershipCatalog {
                     return Err(CatalogError::OverlappingRange {
                         collection: entry.collection().clone(),
                         existing,
-                        attempted: entry.range_id(),
+                        attempted: range_id,
                     });
                 }
-                self.collections
-                    .insert(entry.collection().clone(), entry.shard_key_mode());
-                self.ranges.insert(key, entry);
+                let old_lower = (current.bounds() != entry.bounds())
+                    .then(|| current.bounds().lower().clone());
+                let collection = entry.collection().clone();
+                let mode = entry.shard_key_mode();
+                self.collections.insert(collection.clone(), mode);
+                let coll = self.ranges.entry(collection).or_default();
+                if let Some(old_lower) = old_lower {
+                    let old_pos = old_lower.position();
+                    let old_idx = coll
+                        .by_bounds
+                        .binary_search_by(|b| b.bounds.lower().position().cmp(&old_pos))
+                        .ok()
+                        .filter(|&idx| coll.by_bounds[idx].range_id == range_id)
+                        .or_else(|| coll.by_bounds.iter().position(|b| b.range_id == range_id));
+                    if let Some(idx) = old_idx {
+                        coll.by_bounds.remove(idx);
+                    }
+                    let new_bounds = entry.bounds().clone();
+                    let insert_idx = coll.by_bounds.partition_point(|b| {
+                        b.bounds.lower().position() < new_bounds.lower().position()
+                    });
+                    coll.by_bounds.insert(
+                        insert_idx,
+                        IndexedRangeBound {
+                            bounds: new_bounds,
+                            range_id,
+                        },
+                    );
+                }
+                coll.by_id.insert(range_id, entry);
                 Ok(UpdateOutcome::Updated)
             }
             None => {
@@ -1482,29 +1527,57 @@ impl ShardOwnershipCatalog {
                     return Err(CatalogError::OverlappingRange {
                         collection: entry.collection().clone(),
                         existing,
-                        attempted: entry.range_id(),
+                        attempted: range_id,
                     });
                 }
-                self.collections
-                    .insert(entry.collection().clone(), entry.shard_key_mode());
-                self.ranges.insert(key, entry);
+                let collection = entry.collection().clone();
+                let mode = entry.shard_key_mode();
+                let new_bounds = entry.bounds().clone();
+                self.collections.insert(collection.clone(), mode);
+                let coll = self.ranges.entry(collection).or_default();
+                let insert_idx = coll.by_bounds.partition_point(|b| {
+                    b.bounds.lower().position() < new_bounds.lower().position()
+                });
+                coll.by_bounds.insert(
+                    insert_idx,
+                    IndexedRangeBound {
+                        bounds: new_bounds,
+                        range_id,
+                    },
+                );
+                coll.by_id.insert(range_id, entry);
+                self.total_ranges += 1;
                 Ok(UpdateOutcome::Created)
             }
         }
     }
 
     fn overlapping_sibling(&self, entry: &RangeOwnership) -> Option<RangeId> {
-        self.ranges_for(entry.collection())
-            .find(|range| {
-                range.range_id() != entry.range_id() && range.bounds().overlaps(entry.bounds())
-            })
-            .map(RangeOwnership::range_id)
+        let coll = self.ranges.get(entry.collection())?;
+        let new_lower = entry.bounds().lower().position();
+        let new_upper = entry.bounds().upper().position();
+        // Existing ranges are non-overlapping and sorted by `lower`, so their
+        // `upper` bounds are strictly increasing. Skip every range ending at or
+        // before `new_lower`, then stop at the first range starting at or after
+        // `new_upper`.
+        let start = coll
+            .by_bounds
+            .partition_point(|existing| existing.bounds.upper().position() <= new_lower);
+        for existing in &coll.by_bounds[start..] {
+            if existing.bounds.lower().position() >= new_upper {
+                break;
+            }
+            if existing.range_id != entry.range_id() {
+                return Some(existing.range_id);
+            }
+        }
+        None
     }
 
     /// The current ownership of one range, addressed directly by identity — no
     /// routing required, because the catalog is what routing is built on.
     pub fn range(&self, collection: &CollectionId, range_id: RangeId) -> Option<&RangeOwnership> {
-        self.ranges.get(&(collection.clone(), range_id))
+        self.ranges.get(collection)?.by_id.get(&range_id)
     }
 
     /// Every range of `collection`, in range-id order.
@@ -1512,11 +1585,10 @@ impl ShardOwnershipCatalog {
         &'a self,
         collection: &CollectionId,
     ) -> impl Iterator<Item = &'a RangeOwnership> {
-        let collection = collection.clone();
         self.ranges
-            .iter()
-            .filter(move |((c, _), _)| *c == collection)
-            .map(|(_, r)| r)
+            .get(collection)
+            .into_iter()
+            .flat_map(|coll| coll.by_id.values())
     }
 
     /// Route a normalized range key to the range that owns it — the catalog read
@@ -1524,8 +1596,16 @@ impl ShardOwnershipCatalog {
     /// `owner`, `epoch`, and `replicas` the caller uses to send and fence the
     /// write), or `None` if no range covers the key yet.
     pub fn route(&self, collection: &CollectionId, key: &[u8]) -> Option<&RangeOwnership> {
-        self.ranges_for(collection)
-            .find(|r| r.bounds().contains(key))
+        let coll = self.ranges.get(collection)?;
+        let idx = coll
+            .by_bounds
+            .partition_point(|entry| entry.bounds.lower().position() <= Position::Key(key));
+        let candidate = coll.by_bounds.get(idx.checked_sub(1)?)?;
+        if candidate.bounds.contains(key) {
+            coll.by_id.get(&candidate.range_id)
+        } else {
+            None
+        }
     }
 
     /// Route a logical shard key according to the collection's declared mode.
@@ -1610,14 +1690,14 @@ impl ShardOwnershipCatalog {
 
     /// Total number of owned ranges across all collections.
     pub fn range_count(&self) -> usize {
-        self.ranges.len()
+        self.total_ranges
     }
 
     /// All ranges, in `(collection, range_id)` order — the full catalog content
     /// a joining member adopts as its starting replica
     /// (see [`ControlPlaneSnapshot`](super::join::ControlPlaneSnapshot)).
     pub fn entries(&self) -> impl Iterator<Item = &RangeOwnership> {
-        self.ranges.values()
+        self.ranges.values().flat_map(|coll| coll.by_id.values())
     }
 }
 
@@ -2841,5 +2921,192 @@ mod tests {
             fence.admit(&record).is_ok(),
             "replica internal apply must remain privileged for the owner's changes"
         );
+    }
+
+    #[test]
+    fn binary_search_hash_routing_matches_linear_scan_across_1024_ranges_and_splits() {
+        use super::super::slot::{HashSlot, PRODUCTION_HASH_SLOT_COUNT};
+
+        let mut catalog = ShardOwnershipCatalog::new();
+        let orders = collection("orders");
+        let events = collection("events");
+        let range_count: u16 = 1_024;
+        let width: u16 = PRODUCTION_HASH_SLOT_COUNT / range_count; // 16 slots per range
+
+        // Insert 1,024 ranges for `orders` in non-monotonic order to exercise sorted
+        // index insertion, plus 128 ranges for a second collection `events`.
+        for idx in (0..range_count).rev() {
+            let start = idx * width;
+            let end = start + width;
+            let lower = if start == 0 {
+                RangeBound::Min
+            } else {
+                RangeBound::key(HashSlot::new(start).unwrap().range_key())
+            };
+            let upper = if end == PRODUCTION_HASH_SLOT_COUNT {
+                RangeBound::Max
+            } else {
+                RangeBound::key(HashSlot::new(end).unwrap().range_key())
+            };
+            let owner = format!("CN=node-{}", idx % 7);
+            catalog
+                .apply_update(hash_range(
+                    &orders,
+                    u64::from(idx) + 1,
+                    RangeBounds::new(lower, upper).unwrap(),
+                    &owner,
+                ))
+                .unwrap();
+        }
+        for idx in 0..128u16 {
+            let start = idx * 128;
+            let end = start + 128;
+            let lower = RangeBound::key(HashSlot::new(start).unwrap().range_key());
+            let upper = if end == PRODUCTION_HASH_SLOT_COUNT {
+                RangeBound::Max
+            } else {
+                RangeBound::key(HashSlot::new(end).unwrap().range_key())
+            };
+            catalog
+                .apply_update(hash_range(
+                    &events,
+                    u64::from(idx) + 1,
+                    RangeBounds::new(lower, upper).unwrap(),
+                    "CN=events-owner",
+                ))
+                .unwrap();
+        }
+
+        assert_eq!(catalog.range_count(), 1_024 + 128);
+        assert_eq!(catalog.ranges_for(&orders).count(), 1_024);
+        assert_eq!(catalog.ranges_for(&events).count(), 128);
+
+        // Verify exact equivalence to linear scan on boundary slots 0, 16_383,
+        // every range edge, and thousands of logical shard keys.
+        for slot_val in [
+            0u16,
+            1,
+            15,
+            16,
+            17,
+            8_191,
+            8_192,
+            16_367,
+            16_368,
+            PRODUCTION_HASH_SLOT_COUNT - 1,
+        ] {
+            let key = HashSlot::new(slot_val).unwrap().range_key();
+            let binary = catalog.route(&orders, &key).expect("slot must route");
+            let linear = catalog
+                .ranges_for(&orders)
+                .find(|r| r.bounds().contains(&key))
+                .expect("linear scan must route");
+            assert_eq!(binary.range_id(), linear.range_id());
+            assert_eq!(binary.owner(), linear.owner());
+        }
+
+        for k in 0..2_048u32 {
+            let shard_key = format!("order-key-{k}");
+            let range_key = hash_shard_key_to_range_key(shard_key.as_bytes());
+            let binary = catalog
+                .route_shard_key(&orders, shard_key.as_bytes())
+                .expect("shard key must route");
+            let linear = catalog
+                .ranges_for(&orders)
+                .find(|r| r.bounds().contains(&range_key))
+                .expect("linear must route");
+            assert_eq!(binary.range_id(), linear.range_id());
+        }
+
+        // Split range 513 ([8192, 8208)) at slot 8200 into retained [8192, 8200)
+        // and carved sibling range 5000 [8200, 8208).
+        let target_id = RangeId::new(513);
+        let original = catalog.range(&orders, target_id).unwrap().clone();
+        let split_key = HashSlot::new(8_200).unwrap().range_key();
+        let (retained_bounds, carved_bounds) = original.bounds().split_at(&split_key).unwrap();
+        catalog
+            .apply_update(original.with_bounds(retained_bounds))
+            .unwrap();
+        catalog
+            .apply_update(hash_range(&orders, 5_000, carved_bounds, "CN=split-owner"))
+            .unwrap();
+
+        assert_eq!(catalog.range_count(), 1_025 + 128);
+        assert_eq!(
+            catalog
+                .route(&orders, &HashSlot::new(8_199).unwrap().range_key())
+                .unwrap()
+                .range_id(),
+            target_id
+        );
+        let carved = catalog
+            .route(&orders, &HashSlot::new(8_200).unwrap().range_key())
+            .unwrap();
+        assert_eq!(carved.range_id(), RangeId::new(5_000));
+        assert_eq!(carved.owner(), &ident("CN=split-owner"));
+        assert_eq!(
+            catalog
+                .route(&orders, &HashSlot::new(8_207).unwrap().range_key())
+                .unwrap()
+                .range_id(),
+            RangeId::new(5_000)
+        );
+        assert_eq!(
+            catalog
+                .route(&orders, &HashSlot::new(8_208).unwrap().range_key())
+                .unwrap()
+                .range_id(),
+            RangeId::new(514)
+        );
+
+        // Overlapping sibling creation and widening must still be rejected.
+        let overlap_new = hash_range(
+            &orders,
+            9_999,
+            RangeBounds::new(
+                RangeBound::key(HashSlot::new(8_198).unwrap().range_key()),
+                RangeBound::key(HashSlot::new(8_202).unwrap().range_key()),
+            )
+            .unwrap(),
+            "CN=rogue",
+        );
+        assert!(matches!(
+            catalog.apply_update(overlap_new),
+            Err(CatalogError::OverlappingRange {
+                attempted,
+                ..
+            }) if attempted == RangeId::new(9_999)
+        ));
+
+        let widened_retained = catalog
+            .range(&orders, target_id)
+            .unwrap()
+            .with_bounds(
+                RangeBounds::new(
+                    RangeBound::key(HashSlot::new(8_192).unwrap().range_key()),
+                    RangeBound::key(HashSlot::new(8_201).unwrap().range_key()),
+                )
+                .unwrap(),
+            );
+        assert!(matches!(
+            catalog.apply_update(widened_retained),
+            Err(CatalogError::OverlappingRange {
+                existing,
+                attempted,
+                ..
+            }) if existing == RangeId::new(5_000) && attempted == target_id
+        ));
+
+        // Verify `ranges_for` yields RangeId order and `entries` yields (collection, range_id) order.
+        let order_ids: Vec<u64> = catalog
+            .ranges_for(&orders)
+            .map(|r| r.range_id().value())
+            .collect();
+        assert!(order_ids.windows(2).all(|w| w[0] < w[1]));
+        let entry_keys: Vec<(String, u64)> = catalog
+            .entries()
+            .map(|r| (r.collection().as_str().to_string(), r.range_id().value()))
+            .collect();
+        assert!(entry_keys.windows(2).all(|w| w[0] < w[1]));
     }
 }

@@ -380,6 +380,9 @@ pub struct RedDBServer {
     /// that let a client resume or reference a streamed read. Shared via
     /// `Arc` so cloned server handles see one registry.
     pub(crate) cursor_registry: Arc<output_stream::CursorRegistry>,
+    /// Bounded, DDL-epoch-checked parsed-statement cache shared across HTTP
+    /// `/query` requests to avoid re-parsing repeated parameterized SQL.
+    pub(crate) http_prepared_cache: Arc<handlers_query::HttpPreparedPlanCache>,
 }
 
 /// Default per-handler total-time budget (issue #571 slice 2).
@@ -478,6 +481,7 @@ impl RedDBServer {
             stream_capacity: output_stream::StreamCapacityRegistry::new(),
             lease_registry: output_stream::LeaseRegistry::new(),
             cursor_registry: output_stream::CursorRegistry::new(),
+            http_prepared_cache: handlers_query::HttpPreparedPlanCache::new(),
         }
     }
 

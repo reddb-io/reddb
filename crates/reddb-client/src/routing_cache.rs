@@ -135,13 +135,19 @@ impl RoutingCache {
     }
 
     /// Resolve a logical `(collection, shard_key)` directly to its cached range
-    /// owner in O(ranges_per_collection) without any network hop.
+    /// owner in O(log ranges_per_collection) without any network hop.
     pub fn route_key(&self, collection: &str, shard_key: &[u8]) -> Option<&ClusterRangeRoute> {
         let slot = hash_shard_key_to_slot(shard_key);
-        self.slot_ranges
-            .get(collection)?
-            .iter()
-            .find(|route| route.contains_slot(slot))
+        self.route_slot(collection, slot)
+    }
+
+    /// Resolve a pre-computed hash `slot` in `0..PRODUCTION_HASH_SLOT_COUNT` to
+    /// its cached range owner in O(log ranges_per_collection).
+    pub fn route_slot(&self, collection: &str, slot: u16) -> Option<&ClusterRangeRoute> {
+        let routes = self.slot_ranges.get(collection)?;
+        let idx = routes.partition_point(|route| route.slot_start <= slot);
+        let candidate = routes.get(idx.checked_sub(1)?)?;
+        candidate.contains_slot(slot).then_some(candidate)
     }
 
     pub fn ranges_for_collection(&self, collection: &str) -> &[ClusterRangeRoute] {
@@ -268,5 +274,93 @@ mod tests {
             cache.route_key("orders", b"order-42").unwrap().owner_addr,
             "http://127.0.0.1:8003"
         );
+    }
+
+    #[test]
+    fn binary_search_routing_handles_boundaries_gaps_and_512_ranges() {
+        let mut cache = RoutingCache::new();
+        assert!(cache.route_key("missing", b"k").is_none());
+        assert!(cache.route_slot("missing", 0).is_none());
+
+        // 512 contiguous ranges covering 0..16_384 (width 32), supplied in reverse order.
+        let mut routes = Vec::with_capacity(512);
+        for idx in (0..512u16).rev() {
+            let slot_start = idx * 32;
+            let slot_end = slot_start + 32;
+            routes.push(ClusterRangeRoute {
+                collection: "orders".into(),
+                range_id: u64::from(idx) + 1,
+                slot_start,
+                slot_end,
+                owner_id: format!("node-{}", idx % 5),
+                owner_addr: format!("http://127.0.0.1:{}", 8000 + (idx % 5)),
+                ownership_epoch: 1,
+                catalog_version: 1,
+                shard_column: "id".into(),
+            });
+        }
+        cache.apply_topology_ranges(routes);
+
+        // Verify boundary slots 0, mid, and 16_383, plus all 16,384 slots match linear scan.
+        assert_eq!(cache.route_slot("orders", 0).unwrap().range_id, 1);
+        assert_eq!(cache.route_slot("orders", 8_191).unwrap().range_id, 256);
+        assert_eq!(cache.route_slot("orders", 8_192).unwrap().range_id, 257);
+        assert_eq!(
+            cache
+                .route_slot("orders", PRODUCTION_HASH_SLOT_COUNT - 1)
+                .unwrap()
+                .range_id,
+            512
+        );
+
+        let all_routes = cache.ranges_for_collection("orders");
+        for slot in 0..PRODUCTION_HASH_SLOT_COUNT {
+            let binary = cache.route_slot("orders", slot);
+            let linear = all_routes.iter().find(|r| r.contains_slot(slot));
+            assert_eq!(binary, linear, "mismatch at slot {slot}");
+        }
+        for i in 0..1_024u32 {
+            let key = format!("customer:{i}");
+            let slot = hash_shard_key_to_slot(key.as_bytes());
+            let binary = cache.route_key("orders", key.as_bytes());
+            let linear = all_routes.iter().find(|r| r.contains_slot(slot));
+            assert_eq!(binary, linear, "mismatch for key {key}");
+        }
+
+        // Verify leading, middle, and trailing gaps return None.
+        cache.apply_topology_ranges(vec![
+            ClusterRangeRoute {
+                collection: "gapped".into(),
+                range_id: 10,
+                slot_start: 100,
+                slot_end: 200,
+                owner_id: "node-a".into(),
+                owner_addr: "http://127.0.0.1:9001".into(),
+                ownership_epoch: 1,
+                catalog_version: 1,
+                shard_column: "id".into(),
+            },
+            ClusterRangeRoute {
+                collection: "gapped".into(),
+                range_id: 20,
+                slot_start: 500,
+                slot_end: 600,
+                owner_id: "node-b".into(),
+                owner_addr: "http://127.0.0.1:9002".into(),
+                ownership_epoch: 1,
+                catalog_version: 1,
+                shard_column: "id".into(),
+            },
+        ]);
+        for missing_slot in [0u16, 99, 200, 350, 499, 600, PRODUCTION_HASH_SLOT_COUNT - 1] {
+            assert!(
+                cache.route_slot("gapped", missing_slot).is_none(),
+                "expected gap at slot {missing_slot}"
+            );
+        }
+        assert_eq!(cache.route_slot("gapped", 100).unwrap().range_id, 10);
+        assert_eq!(cache.route_slot("gapped", 199).unwrap().range_id, 10);
+        assert_eq!(cache.route_slot("gapped", 500).unwrap().range_id, 20);
+        assert_eq!(cache.route_slot("gapped", 599).unwrap().range_id, 20);
     }
 }
