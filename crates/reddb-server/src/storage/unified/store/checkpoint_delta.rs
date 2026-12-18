@@ -286,7 +286,7 @@ pub(super) fn deferrable_backing_wait(due: bool) -> std::time::Duration {
 }
 
 /// Index entries one incremental checkpoint may change across a collection.
-pub(super) const POSTING_CHANGES_MAX: usize = 65_536;
+pub(super) const POSTING_CHANGES_MAX: usize = 131_072;
 
 /// Whether a delta of `changed` rows is one the incremental checkpoint takes:
 /// within the mutation journal and within the index entries it may change.

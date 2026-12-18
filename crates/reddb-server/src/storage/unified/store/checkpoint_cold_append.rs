@@ -5,7 +5,7 @@ use reddb_engine::storage::segment_key_lookup::SegmentKeyLookup;
 use super::secondary_index::{SecondaryIndexProjector, SECONDARY_KEY_BYTES_MAX};
 use reddb_engine::storage::collection_read::{EncodedRecord, PagedCollection};
 
-fn posting(
+pub(super) fn posting(
     projector: &dyn SecondaryIndexProjector,
     entity: &UnifiedEntity,
 ) -> Result<Option<Vec<u8>>, StoreError> {
@@ -22,7 +22,7 @@ fn posting(
     Ok(Some(posting))
 }
 
-fn classified_row(entity: &UnifiedEntity) -> bool {
+pub(super) fn classified_row(entity: &UnifiedEntity) -> bool {
     matches!(&entity.data, EntityData::Row(row)
         if row.named.is_some() || row.schema.is_some() || row.columns.is_empty())
         && entity.branch_version().is_none()
@@ -42,7 +42,7 @@ enum PublishedImage {
     Deferred,
 }
 
-fn key_posting(row: &UnifiedEntity) -> Option<Vec<u8>> {
+pub(super) fn key_posting(row: &UnifiedEntity) -> Option<Vec<u8>> {
     let key = SegmentKeyLookup::key(row)?;
     let fingerprint = reddb_file::native_key_index::fingerprint(key);
     Some(reddb_file::native_key_index::encode_candidate(&fingerprint, row.id.raw()).to_vec())
@@ -51,21 +51,21 @@ fn key_posting(row: &UnifiedEntity) -> Option<Vec<u8>> {
 type PostingChange<'a> = (&'a Arc<BTree>, Option<Vec<u8>>, Option<Vec<u8>>);
 
 #[derive(Default)]
-struct PostingPlan<'a> {
-    changes: Vec<PostingChange<'a>>,
+pub(super) struct PostingPlan<'a> {
+    pub(super) changes: Vec<PostingChange<'a>>,
     payload_bytes: usize,
 }
 
 #[derive(Default)]
-struct PostingApplyTiming {
-    inserted: usize,
-    removed: usize,
-    insert: std::time::Duration,
-    remove: std::time::Duration,
+pub(super) struct PostingApplyTiming {
+    pub(super) inserted: usize,
+    pub(super) removed: usize,
+    pub(super) insert: std::time::Duration,
+    pub(super) remove: std::time::Duration,
 }
 
 impl<'a> PostingPlan<'a> {
-    fn add(
+    pub(super) fn add(
         &mut self,
         tree: &'a Arc<BTree>,
         before: Option<Vec<u8>>,
@@ -76,7 +76,7 @@ impl<'a> PostingPlan<'a> {
         }
         if self.changes.len() >= super::checkpoint_delta::POSTING_CHANGES_MAX {
             return Ok(super::checkpoint_delta::refused(
-                "more than 65536 index entries changed",
+                "more than 131072 index entries changed",
             ));
         }
         self.payload_bytes = self
@@ -89,9 +89,9 @@ impl<'a> PostingPlan<'a> {
             .capacity()
             .saturating_mul(std::mem::size_of::<PostingChange>())
             .saturating_add(self.payload_bytes);
-        if retained > 8 * 1024 * 1024 {
+        if retained > 16 * 1024 * 1024 {
             return Ok(super::checkpoint_delta::refused(
-                "the changed index entries exceed 8 MiB",
+                "the changed index entries exceed 16 MiB",
             ));
         }
         self.changes.push((tree, before, after));
@@ -112,7 +112,7 @@ impl<'a> PostingPlan<'a> {
     /// Whether every entry to remove is in its tree and every entry to add is
     /// not. Asked per tree in key order, so a leaf answers for its
     /// neighbours: one descent per entry was a quarter of a delta's time.
-    fn matches_its_trees(&self) -> Result<bool, StoreError> {
+    pub(super) fn matches_its_trees(&self) -> Result<bool, StoreError> {
         for tree in self.trees() {
             let mut expected: Vec<(&[u8], bool)> = Vec::new();
             for (owner, before, after) in &self.changes {
@@ -139,7 +139,7 @@ impl<'a> PostingPlan<'a> {
 
     /// Add and remove the planned entries, each tree's additions in one
     /// sorted pass instead of a descent and a leaf write for every entry.
-    fn apply(self, batch_removals: bool) -> Result<PostingApplyTiming, StoreError> {
+    pub(super) fn apply(self, batch_removals: bool) -> Result<PostingApplyTiming, StoreError> {
         let failed = |e: BTreeError| StoreError::Io(std::io::Error::other(e.to_string()));
         let missing = || StoreError::Serialization("validated index posting disappeared".into());
         let mut timing = PostingApplyTiming::default();
@@ -336,9 +336,13 @@ impl UnifiedStore {
                         // `ids` ascend, and so do their keys: one leaf answers
                         // for the rows that follow it.
                         let mut published = tree.sorted_probe();
+                        let mut secondary_after: Vec<Option<Vec<u8>>> =
+                            Vec::with_capacity(keys.secondary.len());
                         for id in &ids {
                             let mut after_key = None;
                             let mut image = PublishedImage::Row;
+                            secondary_after.clear();
+                            let mut secondary_error: Option<StoreError> = None;
                             let eligible = manager.get_with(*id, |entity| {
                                 changed_xid_high_water_mark =
                                     changed_xid_high_water_mark.max(entity.max_transaction_id());
@@ -351,14 +355,42 @@ impl UnifiedStore {
                                     && current.excluded_xids.contains(&entity.xmax)
                                 {
                                     image = PublishedImage::WithoutPendingDelete;
-                                    let mut published = entity.clone();
-                                    published.xmax = 0;
-                                    after_key = key_posting(&published);
+                                    let mut normalized = entity.clone();
+                                    normalized.xmax = 0;
+                                    after_key = key_posting(&normalized);
+                                    if let Some(specs) = specs {
+                                        for (name, _) in &keys.secondary {
+                                            match posting(
+                                                specs[name].projector.as_ref(),
+                                                &normalized,
+                                            ) {
+                                                Ok(p) => secondary_after.push(p),
+                                                Err(err) => {
+                                                    secondary_error = Some(err);
+                                                    return false;
+                                                }
+                                            }
+                                        }
+                                    }
                                 } else {
                                     after_key = key_posting(entity);
+                                    if let Some(specs) = specs {
+                                        for (name, _) in &keys.secondary {
+                                            match posting(specs[name].projector.as_ref(), entity) {
+                                                Ok(p) => secondary_after.push(p),
+                                                Err(err) => {
+                                                    secondary_error = Some(err);
+                                                    return false;
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                                 true
                             });
+                            if let Some(err) = secondary_error {
+                                return Err(err);
+                            }
                             let deleting = removed.contains(id);
                             if eligible != (if deleting { None } else { Some(true) }) {
                                 return super::checkpoint_delta::declined(
@@ -412,7 +444,7 @@ impl UnifiedStore {
                                 }
                             }
                             if let Some(specs) = specs {
-                                for (name, index) in &keys.secondary {
+                                for (idx_pos, (name, index)) in keys.secondary.iter().enumerate() {
                                     let projector = specs[name].projector.as_ref();
                                     let before = old
                                         .as_ref()
@@ -422,16 +454,8 @@ impl UnifiedStore {
                                     let after = match image {
                                         _ if deleting => None,
                                         PublishedImage::Deferred => before.clone(),
-                                        PublishedImage::WithoutPendingDelete => manager
-                                            .get_with(*id, |row| {
-                                                let mut published = row.clone();
-                                                published.xmax = 0;
-                                                posting(projector, &published)
-                                            })
-                                            .ok_or(StoreError::EntityNotFound(*id))??,
-                                        PublishedImage::Row => manager
-                                            .get_with(*id, |row| posting(projector, row))
-                                            .ok_or(StoreError::EntityNotFound(*id))??,
+                                        PublishedImage::WithoutPendingDelete
+                                        | PublishedImage::Row => secondary_after[idx_pos].take(),
                                     };
                                     if !postings.add(&index.tree, before, after)? {
                                         return super::checkpoint_delta::declined(

@@ -105,6 +105,7 @@ struct CheckpointTreeBuilder<'a> {
     bytes_since_writeback: usize,
     batch_bytes: usize,
     writeback_bytes: usize,
+    count: u64,
 }
 
 impl<'a> CheckpointTreeBuilder<'a> {
@@ -137,6 +138,7 @@ impl<'a> CheckpointTreeBuilder<'a> {
             records: Vec::new(),
             bytes: 0,
             bytes_since_writeback: 0,
+            count: 0,
         })
     }
 
@@ -150,6 +152,7 @@ impl<'a> CheckpointTreeBuilder<'a> {
         }
         self.bytes += bytes;
         self.records.push(record);
+        self.count += 1;
         #[cfg(test)]
         CHECKPOINT_BUFFERED_BYTES.with(|peak| peak.set(peak.get().max(self.bytes)));
         Ok(())
@@ -281,6 +284,14 @@ pub(super) fn note_staged_copy(collection: &str) {
         log.borrow_mut()
             .push(format!("{collection}: copied in staged batches"))
     });
+}
+
+#[cfg(test)]
+static LAST_CHECKPOINT_LOCK_HOLD_MS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+pub(crate) fn last_checkpoint_lock_hold_ms() -> u64 {
+    LAST_CHECKPOINT_LOCK_HOLD_MS.load(Ordering::Acquire)
 }
 
 #[cfg(test)]
@@ -444,7 +455,12 @@ fn switch_paged_catalog(
     })?;
     let publish_ms = (started.elapsed().as_millis() as u64).saturating_sub(sync_ms);
     if prepare_ms + sync_ms + publish_ms >= CHECKPOINT_PHASES_REPORTED_FROM_MS {
-        tracing::info!(prepare_ms, sync_ms, publish_ms, "checkpoint catalog barriers");
+        tracing::info!(
+            prepare_ms,
+            sync_ms,
+            publish_ms,
+            "checkpoint catalog barriers"
+        );
     }
     #[cfg(test)]
     if std::env::var_os("REDDB_TEST_EXIT_AFTER_CATALOG_ROOT_PUBLICATION").is_some() {
@@ -744,7 +760,7 @@ impl UnifiedStore {
         previous: Option<&Arc<BTree>>,
         row_blocks: Option<&reddb_engine::storage::metadata_codec::AppendOnlyBlockPolicy>,
         mut encode: impl FnMut(&UnifiedEntity, Option<Metadata>) -> Option<Vec<u8>>,
-    ) -> Result<Arc<BTree>, StoreError> {
+    ) -> Result<(Arc<BTree>, Option<u64>), StoreError> {
         let previous = previous.filter(|tree| tree.has_page_proofs());
         if let Some((base, overlay)) = manager.backing_overlay(&mut encode) {
             use reddb_engine::storage::collection_read::{CollectionRead, MergedCollection};
@@ -758,7 +774,7 @@ impl UnifiedStore {
                 builder.push((record.id.raw().to_be_bytes().to_vec(), record.bytes))?;
             }
             builder.flush()?;
-            return Ok(builder.tree);
+            return Ok((builder.tree, Some(builder.count)));
         }
         let mut cursor = previous
             .map(|tree| tree.cursor_first())
@@ -813,7 +829,7 @@ impl UnifiedStore {
                     .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?
                     .is_none()
                 {
-                    return Ok(Arc::clone(previous));
+                    return Ok((Arc::clone(previous), None));
                 }
             }
             let mut replacement =
@@ -825,7 +841,7 @@ impl UnifiedStore {
         }
         let mut builder = builder.expect("replacement or reused tree");
         builder.flush()?;
-        Ok(builder.tree)
+        Ok((builder.tree, Some(builder.count)))
     }
 
     /// Publication first, reuse second. The immediately preceding generation
@@ -841,6 +857,7 @@ impl UnifiedStore {
         live: &HashMap<String, Arc<BTree>>,
         keys: &HashMap<String, PublishedKeyIndex>,
         reserved: &HashMap<String, reddb_engine::storage::manager::BackingReservation<'_>>,
+        known_counts: &HashMap<String, u64>,
     ) -> Result<(), StoreError> {
         // Publication is most of what a checkpoint costs the writers on a store
         // with many collections; its own steps say where that time goes.
@@ -1050,6 +1067,8 @@ impl UnifiedStore {
                 let root_page = tree.map_or(0, |tree| tree.root_page_id());
                 let entities = if root_page == 0 {
                     0
+                } else if let Some(&count) = known_counts.get(name) {
+                    count
                 } else if let Some(count) = match reserved.get(name) {
                     Some(reservation) => reservation.count_at_root(root_page),
                     None => manager.backing_count_at_root(root_page),
@@ -1612,6 +1631,7 @@ impl UnifiedStore {
             &btree_indices,
             &self.key_indices.read(),
             &HashMap::new(),
+            &HashMap::new(),
         )?;
         if let Some(epoch) = epoch {
             self.commit
@@ -2124,21 +2144,24 @@ impl UnifiedStore {
             }
             let tree = match reusable {
                 Some(tree) => tree,
-                None => self.checkpoint_tree(
-                    pager,
-                    manager,
-                    indices.get(name),
-                    None,
-                    |entity, metadata| {
-                        #[cfg(test)]
-                        REPLAY_SERIALIZED_ROWS.with(|count| count.set(count.get() + 1));
-                        Some(Self::serialize_entity_record(
-                            entity,
-                            metadata.as_ref(),
-                            self.format_version(),
-                        ))
-                    },
-                )?,
+                None => {
+                    self.checkpoint_tree(
+                        pager,
+                        manager,
+                        indices.get(name),
+                        None,
+                        |entity, metadata| {
+                            #[cfg(test)]
+                            REPLAY_SERIALIZED_ROWS.with(|count| count.set(count.get() + 1));
+                            Some(Self::serialize_entity_record(
+                                entity,
+                                metadata.as_ref(),
+                                self.format_version(),
+                            ))
+                        },
+                    )?
+                    .0
+                }
             };
             if indices
                 .get(name)
@@ -3419,6 +3442,32 @@ impl UnifiedStore {
             self.full_compact_clean.store(false, Ordering::Release);
         }
         self.ensure_pager_writeback_available()?;
+        // When invoked directly without a caller-supplied `PreparedPrimary`
+        // (for example `store.persist()`) and the caller does not already hold
+        // `vault_publication_lock`, run the off-lock staging phase before
+        // acquiring the global publication lock so foreground writers are not
+        // stalled by large collection or index rebuilds.
+        let auto_prepared = if prepared.is_none()
+            && matches!(repack_scope, RepackScope::None)
+            && row_blocks.is_empty()
+            && !self.vault_publication_lock.is_owned_by_current_thread()
+            && self.commit.is_some()
+        {
+            if let Some(limit) = self.config.resident_memory_bytes_max {
+                let budget =
+                    usize::try_from((limit / 16).min(32 * 1024 * 1024)).unwrap_or(32 * 1024 * 1024);
+                if budget >= 1024 * 1024 {
+                    self.prepare_paced_primary(budget)?
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let prepared = prepared.or(auto_prepared.as_ref());
         let _vault_guard = self.vault_publication_lock.lock();
         // Writers wait from here to the end. Each lap is one phase of that
         // wait, reported below when the whole of it was long enough to feel.
@@ -3515,6 +3564,8 @@ impl UnifiedStore {
         // Build unpublished replacements. Deleting from the current trees here
         // would destroy the last checkpoint if a write fails before publication.
         let mut rebuilt_indices = HashMap::with_capacity(collections.len());
+        let mut prepared_keys: HashMap<String, PublishedKeyIndex> = HashMap::new();
+        let mut known_entity_counts: HashMap<String, u64> = HashMap::new();
         let previous_versions = self.checkpoint_versions.read();
         let mut checkpoint_versions = HashMap::with_capacity(collections.len());
         let mut unchanged_bases = HashMap::new();
@@ -3640,21 +3691,31 @@ impl UnifiedStore {
                     continue;
                 }
             }
-            if let Some(prepared) = prepared.filter(|p| p.collection == *name && !repack) {
-                if hidden_graph_ids.is_empty()
-                    && prepared.still_matches(self, manager, &excluded, &pending_vault_versions)
-                {
+            if let Some(prepared_col) = prepared
+                .and_then(|p| p.get(name))
+                .filter(|_| !repack && !row_blocks.contains_key(name))
+            {
+                if let Some(caught_up) = prepared_col.catch_up_in_checkpoint(
+                    self,
+                    manager,
+                    &excluded,
+                    &pending_vault_versions,
+                    untracked_visibility_revision,
+                    &hidden_graph_ids,
+                    &mut version,
+                )? {
                     if reader_waits.is_some() {
                         pending_installs.push((name.clone(), true));
                     }
-                    collection_roots.push((name.clone(), prepared.tree.root_page_id()));
-                    rebuilt_indices.insert(name.clone(), Arc::clone(&prepared.tree));
+                    known_entity_counts.insert(name.clone(), caught_up.entity_count);
+                    if let Some(key_index) = caught_up.key_index {
+                        prepared_keys.insert(name.clone(), key_index);
+                    }
+                    collection_roots.push((name.clone(), caught_up.tree.root_page_id()));
+                    rebuilt_indices.insert(name.clone(), caught_up.tree);
                     checkpoint_versions.insert(name.clone(), version);
                     continue;
                 }
-                // A stale copy is not published; holding its base would make
-                // this checkpoint take its own copy for a reader.
-                prepared.release_base();
             }
             if let (Some(previous), Some(tree)) = (
                 previous_versions.get(name).filter(|_| !repack),
@@ -3799,7 +3860,7 @@ impl UnifiedStore {
                 );
             }
             let dense_rows = self.dense_checkpoint_rows(name);
-            let btree = self.checkpoint_tree(
+            let (btree, built_count) = self.checkpoint_tree(
                 pager,
                 manager,
                 btree_indices.get(name).filter(|_| !repack),
@@ -3849,6 +3910,9 @@ impl UnifiedStore {
                     ))
                 },
             )?;
+            if let Some(count) = built_count {
+                known_entity_counts.insert(name.clone(), count);
+            }
             let replaced = btree_indices
                 .get(name)
                 .is_some_and(|published| !Arc::ptr_eq(published, &btree));
@@ -3920,10 +3984,15 @@ impl UnifiedStore {
                     due,
                 );
                 if let Some(copy) = rebuilt_indices.insert(name.clone(), Arc::clone(published)) {
-                    // An unpublished copy goes back with the retired trees; a
-                    // staged one is owned by their ledger already.
-                    if !staged {
-                        self.retire_btree(copy);
+                    // Always retire an unpublished copy (deduplicated if already
+                    // registered in `retired_btrees` during staging).
+                    let _ = staged;
+                    self.retire_btree(copy);
+                }
+                known_entity_counts.remove(&name);
+                if let Some(unused_keys) = prepared_keys.remove(&name) {
+                    for tree in unused_keys.trees() {
+                        self.retire_btree(Arc::clone(tree));
                     }
                 }
                 if let Some(root) = collection_roots.iter_mut().find(|(root, _)| *root == name) {
@@ -4020,7 +4089,36 @@ impl UnifiedStore {
             std::process::exit(183);
         }
         let catalog_ms = phase();
-        let rebuilt_keys = self.checkpoint_key_indices(pager, &rebuilt_indices)?;
+        let rebuilt_keys = if prepared_keys.is_empty() {
+            self.checkpoint_key_indices(pager, &rebuilt_indices)?
+        } else {
+            // Only pass collections not already covered by off-lock staged
+            // key & secondary indexes into `checkpoint_key_indices`. Old index
+            // trees of replaced staged collections are retired by
+            // `checkpoint_key_indices` automatically because they are absent
+            // from `remaining_live`.
+            let mut valid_prepared = HashMap::with_capacity(prepared_keys.len());
+            for (name, key_idx) in prepared_keys {
+                if rebuilt_indices
+                    .get(&name)
+                    .is_some_and(|tree| key_idx.source.ptr_eq(&Arc::downgrade(tree)))
+                {
+                    valid_prepared.insert(name, key_idx);
+                } else {
+                    for tree in key_idx.trees() {
+                        self.retire_btree(Arc::clone(tree));
+                    }
+                }
+            }
+            let remaining_live: HashMap<String, Arc<BTree>> = rebuilt_indices
+                .iter()
+                .filter(|(name, _)| !valid_prepared.contains_key(*name))
+                .map(|(name, tree)| (name.clone(), Arc::clone(tree)))
+                .collect();
+            let mut keys = self.checkpoint_key_indices(pager, &remaining_live)?;
+            keys.extend(valid_prepared);
+            keys
+        };
         let indexes_ms = phase();
         #[cfg(test)]
         if std::env::var_os("REDDB_TEST_EXIT_AFTER_SECONDARY_INDEX_BUILD").is_some() {
@@ -4036,6 +4134,7 @@ impl UnifiedStore {
             &rebuilt_indices,
             &rebuilt_keys,
             &reservations,
+            &known_entity_counts,
         )?;
         let publication_ms = phase();
         #[cfg(test)]
@@ -4193,6 +4292,8 @@ impl UnifiedStore {
         let bases_ms = phase();
 
         let held_ms = held.elapsed().as_millis() as u64;
+        #[cfg(test)]
+        LAST_CHECKPOINT_LOCK_HOLD_MS.store(held_ms, Ordering::Release);
         if held_ms >= CHECKPOINT_PHASES_REPORTED_FROM_MS {
             tracing::info!(
                 held_ms,
@@ -4969,7 +5070,10 @@ mod checkpoint_work_tests {
         BATCH_PAGE_READS.with(|reads| reads.set(Some(0)));
         store.persist().unwrap();
         let reads = BATCH_PAGE_READS.with(|reads| reads.take().unwrap());
-        assert!((1..24 * 6).contains(&reads), "{reads} reads for 24 new rows");
+        assert!(
+            (1..24 * 6).contains(&reads),
+            "{reads} reads for 24 new rows"
+        );
         drop(store);
 
         let reopened = UnifiedStore::open(&path).unwrap();
