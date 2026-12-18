@@ -454,7 +454,12 @@ impl LiveClusterCoordinator {
             })?
         };
         let term = self.supervisor.current_term();
+        let write_term = term.max(1);
         let pending = lock.lock().pending.clone();
+        let resuming_pending = matches!(
+            &pending,
+            Some((version, _)) if *version == req.expected_catalog_version
+        );
         let snapshot = match pending {
             Some((version, addr)) if version == req.expected_catalog_version => {
                 // An earlier proposal timed out. Re-propose the same target
@@ -480,17 +485,70 @@ impl LiveClusterCoordinator {
         };
         // Keep the per-range transfer guard through the reply. The leader
         // serializes placement commits, so another range need not wait here.
-        {
+        let (synced_sent, synced_lsn, delta_rx) = {
             let mut state = lock.lock();
             self.sync_from_supervisor_log();
+            let cur_lsn = self.local_range_applied_lsn(&req.collection, req.range_id);
             if self.catalog.read().range(&coll, id) != Some(&range)
-                || self.local_range_applied_lsn(&req.collection, req.range_id) != snapshot.1
                 || term != self.supervisor.current_term()
                 || !self.supervisor.has_valid_cluster_lease()
+                || cur_lsn < snapshot.1
             {
                 return Err(stale());
             }
-            state.pending = Some((req.expected_catalog_version, target.grpc_addr));
+            let mut extra_records = 0u64;
+            let mut rx = None;
+            if !resuming_pending && cur_lsn > snapshot.1 {
+                // Concurrent live writes landed on this owner while the base
+                // snapshot streamed to `target`. Ship the exact contiguous WAL
+                // delta `(snapshot.1..=cur_lsn]` onto `target`'s ordered FIFO
+                // shipper channel while holding `lock`, and install `state.pending`
+                // atomically so `cur_lsn + 1` enters the exact same FIFO channel
+                // strictly behind the delta with zero gaps and zero livelock.
+                let Some(delta_batches) = self.recovery_wal.lock().delta_after(
+                    &req.collection,
+                    req.range_id,
+                    range.epoch().value(),
+                    write_term,
+                    snapshot.1,
+                    cur_lsn,
+                ) else {
+                    return Err(stale());
+                };
+                for (batch_records, fragments) in delta_batches {
+                    extra_records = extra_records.saturating_add(u64::from(batch_records));
+                    rx = self.enqueue_mirror_batch(
+                        &req.collection,
+                        req.range_id,
+                        &target.grpc_addr,
+                        write_term,
+                        range.epoch().value(),
+                        batch_records,
+                        fragments,
+                        true,
+                    );
+                }
+                if rx.is_none() {
+                    return Err(stale());
+                }
+            }
+            state.pending = Some((req.expected_catalog_version, target.grpc_addr.clone()));
+            (snapshot.0.saturating_add(extra_records), cur_lsn, rx)
+        };
+        if let Some(rx) = delta_rx {
+            let delivered = matches!(
+                tokio::time::timeout(Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS), rx).await,
+                Ok(Ok(MirrorShipOutcome::Accepted))
+            );
+            if !delivered {
+                let mut state = lock.lock();
+                if state.pending.as_ref().is_some_and(|(v, addr)| {
+                    *v == req.expected_catalog_version && addr == &target.grpc_addr
+                }) {
+                    state.pending = None;
+                }
+                return Err(stale());
+            }
         }
         let reply = self
             .supervisor
@@ -500,7 +558,7 @@ impl LiveClusterCoordinator {
         if !reply.committed {
             return Err(RedDBError::Internal(reply.error));
         }
-        Ok(snapshot)
+        Ok((synced_sent, synced_lsn))
     }
 }
 
