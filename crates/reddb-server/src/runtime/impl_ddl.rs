@@ -23,6 +23,142 @@ fn vault_master_key_ref(collection: &str) -> String {
 }
 
 impl RedDBRuntime {
+    fn validate_create_table_prechecks(&self, query: &CreateTableQuery) -> RedDBResult<()> {
+        self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        if is_system_schema_name(&query.name) {
+            return Err(RedDBError::Query("system schema is read-only".to_string()));
+        }
+        analyze_create_table(query).map_err(|err| RedDBError::Query(err.to_string()))?;
+        // Reject an AI policy that wires a provider/model to a modality it
+        // cannot serve — fail at DDL time, before the collection exists,
+        // using the capability matrix from #1269.
+        if let Some(policy) = &query.ai_policy {
+            validate_ai_policy_modalities(policy)?;
+        }
+        crate::reserved_fields::ensure_no_reserved_public_item_fields(
+            query
+                .columns
+                .iter()
+                .map(|column| column.name.as_str())
+                .filter(|name| !crate::reserved_fields::is_sql_timestamp_column(name)),
+            &format!("table '{}'", query.name),
+        )?;
+        Ok(())
+    }
+
+    fn validate_create_keyed_collection_prechecks(
+        &self,
+        query: &CreateTableQuery,
+    ) -> RedDBResult<()> {
+        if query.columns.iter().any(|column| {
+            column.generated.is_some() || column.check.is_some() || column.identity.is_some()
+        }) {
+            return Err(RedDBError::Query(
+                "schema expressions currently require TABLE collections".to_string(),
+            ));
+        }
+        if !query.foreign_keys.is_empty() {
+            return Err(RedDBError::Query(
+                "foreign keys require a declared SQL table".into(),
+            ));
+        }
+        self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        if is_system_schema_name(&query.name) {
+            return Err(RedDBError::Query("system schema is read-only".to_string()));
+        }
+        Ok(())
+    }
+
+    /// Short-circuit `CREATE TABLE IF NOT EXISTS` (and keyed collection forms)
+    /// when the collection already exists, avoiding exclusive DDL / publication
+    /// locks on busy tables.
+    ///
+    /// Callers must hold at least `Resource::Catalog (IntentShared)` so a
+    /// concurrent mutating DDL cannot expose a half-created collection.
+    pub(super) fn try_noop_create_table_if_not_exists(
+        &self,
+        raw_query: &str,
+        query: &CreateTableQuery,
+    ) -> RedDBResult<Option<RuntimeQueryResult>> {
+        if query.temporary || !query.if_not_exists {
+            return Ok(None);
+        }
+        if query.collection_model != CollectionModel::Table {
+            self.validate_create_keyed_collection_prechecks(query)?;
+            let store = self.inner.db.snapshot().store();
+            if store.get_collection(&query.name).is_some() {
+                let label = polymorphic_resolver::model_name(query.collection_model);
+                return Ok(Some(RuntimeQueryResult::ok_message(
+                    raw_query.to_string(),
+                    &format!("{label} '{}' already exists", query.name),
+                    "create",
+                )));
+            }
+            return Ok(None);
+        }
+        self.validate_create_table_prechecks(query)?;
+        let store = self.inner.db.snapshot().store();
+        if store.get_collection(&query.name).is_some() {
+            return Ok(Some(RuntimeQueryResult::ok_message(
+                raw_query.to_string(),
+                &format!("table '{}' already exists", query.name),
+                "create",
+            )));
+        }
+        Ok(None)
+    }
+
+    /// Short-circuit `CREATE [UNIQUE] INDEX [CONCURRENTLY] IF NOT EXISTS` when
+    /// both the target table and the named index already exist, avoiding
+    /// exclusive DDL / topology locks on busy tables.
+    ///
+    /// Callers must hold at least `Resource::Catalog (IntentShared)` so a
+    /// concurrent `CREATE INDEX` / `DROP INDEX` / `DROP TABLE` cannot race.
+    pub(super) fn try_noop_create_index_if_not_exists(
+        &self,
+        raw_query: &str,
+        query: &CreateIndexQuery,
+    ) -> RedDBResult<Option<RuntimeQueryResult>> {
+        if !query.if_not_exists {
+            return Ok(None);
+        }
+        self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
+        self.check_legacy_uuid_writable(&query.table)?;
+        if query.concurrently
+            && self.connection_in_transaction(crate::runtime::mvcc::current_connection_id())
+        {
+            return Err(RedDBError::Query(
+                "CREATE INDEX CONCURRENTLY cannot run inside a transaction block".into(),
+            ));
+        }
+        let store = self.inner.db.snapshot().store();
+        if store.get_collection(&query.table).is_none() {
+            return Ok(None);
+        }
+        let exists = self
+            .inner
+            .index_store
+            .list_indices(&query.table)
+            .iter()
+            .any(|index| index.name == query.name);
+        if !exists {
+            return Ok(None);
+        }
+        let msg = if query.concurrently {
+            format!("index '{}' already exists; skipped", query.name)
+        } else {
+            format!(
+                "index '{}' already exists on '{}'; skipped",
+                query.name, query.table
+            )
+        };
+        Ok(Some(RuntimeQueryResult::ok_message(
+            raw_query.to_string(),
+            &msg,
+            "create",
+        )))
+    }
+
     /// Execute CREATE TABLE
     ///
     /// Creates a new collection in the store.  Column definitions are
@@ -39,40 +175,11 @@ impl RedDBRuntime {
             ));
         }
         if query.collection_model != CollectionModel::Table {
-            if query.columns.iter().any(|column| {
-                column.generated.is_some() || column.check.is_some() || column.identity.is_some()
-            }) {
-                return Err(RedDBError::Query(
-                    "schema expressions currently require TABLE collections".to_string(),
-                ));
-            }
-            if !query.foreign_keys.is_empty() {
-                return Err(RedDBError::Query(
-                    "foreign keys require a declared SQL table".into(),
-                ));
-            }
+            self.validate_create_keyed_collection_prechecks(query)?;
             return self.execute_create_keyed_collection(raw_query, query);
         }
-        self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
-        if is_system_schema_name(&query.name) {
-            return Err(RedDBError::Query("system schema is read-only".to_string()));
-        }
+        self.validate_create_table_prechecks(query)?;
         let store = self.inner.db.snapshot().store();
-        analyze_create_table(query).map_err(|err| RedDBError::Query(err.to_string()))?;
-        // Reject an AI policy that wires a provider/model to a modality it
-        // cannot serve — fail at DDL time, before the collection exists,
-        // using the capability matrix from #1269.
-        if let Some(policy) = &query.ai_policy {
-            validate_ai_policy_modalities(policy)?;
-        }
-        crate::reserved_fields::ensure_no_reserved_public_item_fields(
-            query
-                .columns
-                .iter()
-                .map(|column| column.name.as_str())
-                .filter(|name| !crate::reserved_fields::is_sql_timestamp_column(name)),
-            &format!("table '{}'", query.name),
-        )?;
         // Check if the collection already exists.
         let publication = store.vault_publication_lock.lock();
         let exists = store.get_collection(&query.name).is_some();

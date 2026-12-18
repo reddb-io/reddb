@@ -599,8 +599,11 @@ impl RedDBRuntime {
         let expr = self.rewrite_view_refs(expr);
         let mode = detect_mode(execution_query);
         let control_event_specs = query_control_event_specs(&expr);
-        let _lock_guard = match frame.prepare_dispatch(self, &expr) {
-            Ok(guard) => guard,
+        let _lock_guard = match frame.prepare_dispatch(self, query, &expr) {
+            Ok(super::statement_frame::DispatchPreparation::Proceed(guard)) => guard,
+            Ok(super::statement_frame::DispatchPreparation::ShortCircuit(result)) => {
+                return Ok(result);
+            }
             Err(err) => {
                 let outcome = control_event_outcome_for_error(&err);
                 for spec in &control_event_specs {
@@ -969,8 +972,20 @@ impl RedDBRuntime {
         let control_event_specs = query_control_event_specs(&expr);
         let query_audit_plan = query_audit_plan(&expr);
 
-        let _lock_guard = match frame.prepare_dispatch(self, &expr) {
-            Ok(guard) => guard,
+        let query_audit_started = std::time::Instant::now();
+        let _lock_guard = match frame.prepare_dispatch(self, query, &expr) {
+            Ok(super::statement_frame::DispatchPreparation::Proceed(guard)) => guard,
+            Ok(super::statement_frame::DispatchPreparation::ShortCircuit(result)) => {
+                if let Some(plan) = &query_audit_plan {
+                    self.emit_query_audit(
+                        query,
+                        plan,
+                        query_audit_started.elapsed().as_millis() as u64,
+                        &result,
+                    );
+                }
+                return Ok(result);
+            }
             Err(err) => {
                 let outcome = control_event_outcome_for_error(&err);
                 for spec in &control_event_specs {
@@ -986,7 +1001,6 @@ impl RedDBRuntime {
                 return Err(err);
             }
         };
-        let query_audit_started = std::time::Instant::now();
 
         let query_result = match expr {
             QueryExpr::Function(ref command) => self.execute_function(query, command),
