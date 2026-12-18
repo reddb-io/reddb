@@ -412,12 +412,13 @@ fn checked_suffix(
 }
 
 impl LiveClusterCoordinator {
-    // With a fixed inventory and RF equal to the data member count, this
-    // former owner is the only possible replacement. Keep its rows fenced
-    // and outside placement until the owner verifies and admits the copy.
+    // When RF equals the admitted data member count, this former owner is the
+    // only candidate to fill the open vacancy (in both managed and dynamic
+    // clusters). Keep its rows fenced and outside placement until the owner
+    // verifies and admits the copy, or until another newly joined member fills
+    // the vacancy and triggers fence release + eviction.
     pub(super) fn retain_displaced_base(&self, wire: &WireRangeOwnership) -> bool {
-        if self.supervisor.inventory_id().is_none()
-            || wire.hot_mirror_replicas.len() + 2 != usize::from(wire.replication_factor)
+        if wire.hot_mirror_replicas.len() + 2 != usize::from(wire.replication_factor)
             || !self
                 .runtime
                 .get()
@@ -1933,6 +1934,112 @@ mod tests {
                 pending.get("kv").is_some_and(|m| m.contains_key(&0)),
                 corrupt
             );
+        }
+    }
+
+    #[test]
+    fn dynamic_cluster_retains_displaced_owner_base_until_resume_or_vacancy_fill() {
+        let dir = tempfile::tempdir().unwrap();
+        let lower_id = (1u64..1024)
+            .find(|&id| {
+                let key = value_to_shard_key_bytes(&Value::Integer(id as i64));
+                hash_shard_key_to_slot(&key).value() < 8192
+            })
+            .expect("key in lower range");
+        let mut row = mirror_row(lower_id, 1);
+        row.lsn = 1;
+
+        for filled_by_fourth_node in [false, true] {
+            let path = dir
+                .path()
+                .join(format!("dynamic-displaced-{filled_by_fourth_node}.rdb"));
+            let open =
+                || RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).unwrap();
+            {
+                let rt = open();
+                rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
+                    .unwrap();
+                LogicalChangeApplier::new(0)
+                    .apply_fenced_batch(
+                        &rt.db(),
+                        std::slice::from_ref(&row),
+                        ApplyMode::Replica,
+                        None,
+                    )
+                    .unwrap();
+                rt.checkpoint().unwrap();
+            }
+            let rt = open();
+            // Dynamic cluster: inventory_id is None, 3 admitted data nodes, RF=3.
+            let (peer, mut lower, _) = mirrored_ranges_with_inventory(rt.clone(), None, None);
+            assert!(peer.supervisor.inventory_id().is_none());
+            assert!(peer.runtime.set(rt.clone()).is_ok());
+
+            let third = node_identity_for_id("node-3");
+            let prior = lower.transfer_to(
+                peer.local_identity.clone(),
+                [lower.owner().clone(), third.clone()],
+            );
+            peer.apply_catalog_event(ClusterCatalogEvent::UpdateRange {
+                range: WireRangeOwnership::from_range(&prior),
+            });
+            lower = prior.transfer_to(lower.owner().clone(), [third.clone()]);
+            peer.apply_catalog_event(ClusterCatalogEvent::FailoverRanges {
+                ranges: vec![WireRangeOwnership::from_range(&lower)],
+            });
+
+            // Former owner must retain its local rows fenced while the RF=3 vacancy is open.
+            assert_eq!(peer.evicted_range_rows_total(), 0);
+            assert!(peer.range_install_incomplete("kv", 0));
+            assert_eq!(
+                peer.range_mirror_state("kv", 0).state.lock().resume_epoch,
+                Some(lower.epoch().value())
+            );
+            let wire = WireRangeOwnership::from_range(&lower);
+            assert_eq!(
+                peer.snapshot_rows(&rt.db().store(), &wire, 1).unwrap().len(),
+                1
+            );
+
+            if filled_by_fourth_node {
+                // A 4th node joins dynamically and takes the open vacancy.
+                // The displaced base fence must release and evict cleanly.
+                let filled = lower.update_replicas([third, node_identity_for_id("node-4")]);
+                peer.apply_catalog_event(ClusterCatalogEvent::UpdateRange {
+                    range: WireRangeOwnership::from_range(&filled),
+                });
+                assert!(!peer.range_install_incomplete("kv", 0));
+                assert!(!peer.range_mirrors.lock().contains_key(&("kv".into(), 0)));
+                assert_eq!(peer.evicted_range_rows_total(), 1);
+                assert_eq!(
+                    peer.snapshot_rows(&rt.db().store(), &wire, 1).unwrap().len(),
+                    0
+                );
+            } else {
+                // Owner resumes the retained former owner with zero rows transferred.
+                let epoch = lower.epoch().value();
+                peer.supervisor.persist_self_vote_and_term(epoch).unwrap();
+                let mut req = ClusterRangeWalRequest {
+                    ownership_epoch: epoch,
+                    term: epoch,
+                    target_lsn: 1,
+                    ..probe()
+                };
+                let base = peer.handle_recover_range_wal(req.clone());
+                assert_eq!(base.rows, 1);
+                assert!(!base.applied);
+                assert_eq!(base.digest.len(), 32);
+                req.base_lsn = 1;
+                req.base_digest = base.digest.clone();
+                req.target_digest = base.digest;
+                req.wal = encode_change_batch_binary(&[]);
+                let resumed = peer.handle_recover_range_wal(req);
+                assert!(resumed.applied);
+                assert_eq!(resumed.rows, 1);
+                assert!(!peer.range_install_incomplete("kv", 0));
+                assert_eq!(peer.local_range_applied_lsn("kv", 0), 1);
+                assert_eq!(peer.evicted_range_rows_total(), 0);
+            }
         }
     }
 }
