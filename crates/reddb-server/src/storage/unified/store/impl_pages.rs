@@ -2822,8 +2822,15 @@ impl UnifiedStore {
                         ) {
                             manager.remember_verified_uuid(*signature);
                         }
+                        // A fully hydrated, proof-verified operational tree also
+                        // has a known baseline on newer codecs. Capture it before
+                        // WAL replay so replayed changes invalidate the baseline.
+                        let hydrated = format_version > STORE_VERSION_V11
+                            && counters.is_none()
+                            && self.config.resident_memory_bytes_max.is_none()
+                            && btree.has_page_proofs();
                         self.btree_indices.write().insert(name.clone(), btree);
-                        if format_version == STORE_VERSION_V11 {
+                        if format_version == STORE_VERSION_V11 || hydrated {
                             if let Some(manager) = &manager {
                                 self.checkpoint_versions.write().insert(
                                     name,
@@ -4687,7 +4694,7 @@ mod checkpoint_work_tests {
     #[test]
     fn bounded_cold_create_does_not_checkpoint_an_unrelated_exhausted_wal_collection() {
         const BASE_ROWS: u64 = 2_048;
-        const WAL_ROWS: u64 = 8_193;
+        const WAL_ROWS: u64 = crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX as u64 + 1;
         const PAYLOAD_BYTES: usize = 1_024;
 
         let directory = tempfile::tempdir().expect("DDL checkpoint fixture");
@@ -5142,8 +5149,14 @@ mod checkpoint_work_tests {
             CHECKPOINT_REPUBLISHED.with(|log| log.borrow().clone())
         );
 
+        // A burst beyond the old journal limit must still use verified WAL rows.
+        change(&store, 1..=16_000, 8);
+        store.persist().expect("burst checkpoint");
+        assert_eq!(CHECKPOINT_SERIALIZED_ROWS.with(|count| count.get()), 0);
+
         // More rows than the mutation journal holds republish, and say so.
-        change(&store, 1..=9_000, 7);
+        let overflow = crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX as u64 + 1;
+        change(&store, 1..=overflow, 7);
         store.persist().expect("republishing checkpoint");
         assert!(CHECKPOINT_SERIALIZED_ROWS.with(|count| count.get()) > 0);
         assert_eq!(
@@ -5152,7 +5165,7 @@ mod checkpoint_work_tests {
         );
         drop(store);
         let reopened = UnifiedStore::open(&directory.path().join("data.rdb")).expect("reopen");
-        for (id, value) in [(1, 7), (9_000, 7), (9_001, 1), (20_000, 1)] {
+        for (id, value) in [(1, 7), (overflow, 7), (overflow + 1, 1), (20_000, 1)] {
             assert_eq!(
                 reopened
                     .get("rows", EntityId::new(id))

@@ -1291,7 +1291,8 @@ fn deferral_scenario(directory: &Path, stage: Option<&str>, profile: Profile, de
     scenario.insert("doomed", 0..100, |id| id);
     // Large enough that changing every row overflows a delta: copied.
     scenario.create("copied");
-    scenario.insert("copied", 0..9_000, |id| id % 5);
+    let copied = crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX as i64 + 1;
+    scenario.insert("copied", 0..copied, |id| id % 5);
     scenario.sql("CREATE INDEX copied_score ON copied (score)");
     scenario.sql("CREATE TABLE concurrent (id INTEGER PRIMARY KEY, score INTEGER, payload TEXT)");
     checkpoint(&scenario, "baseline", false);
@@ -1364,7 +1365,7 @@ fn deferral_scenario(directory: &Path, stage: Option<&str>, profile: Profile, de
     scenario.drop_table("transient");
     scenario.drop_table("doomed");
     // Every row of `copied` changes: the next checkpoint copies it.
-    scenario.add_score("copied", 0..9_000, 1);
+    scenario.add_score("copied", 0..copied, 1);
     // A table created and indexed between the deferrals, first published by
     // the second one while a scan holds it.
     scenario.create("late");
@@ -2387,6 +2388,7 @@ pub(super) fn record_reader_wait(budget: super::ReaderWaits, wait: Duration) {
 #[test]
 fn a_due_checkpoint_waits_for_many_held_tables_within_one_budget() {
     const TABLES: usize = 6;
+    const CHANGED: u64 = crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX as u64 + 1;
     let _deadline = Deadline::new("due budget", Duration::from_secs(600));
     let directory = tempfile::tempdir().expect("temporary store");
     // Room for every change before the first deferring checkpoint: a
@@ -2406,7 +2408,7 @@ fn a_due_checkpoint_waits_for_many_held_tables_within_one_budget() {
                 "CREATE TABLE {table} (id INTEGER PRIMARY KEY, score INTEGER, payload TEXT)"
             ))
             .expect("create table");
-        load(&runtime, table, 0, 10_000);
+        load(&runtime, table, 0, CHANGED + 1_000);
     }
     runtime.checkpoint().expect("baseline checkpoint");
     let change = |round: u64| {
@@ -2414,7 +2416,7 @@ fn a_due_checkpoint_waits_for_many_held_tables_within_one_budget() {
             runtime
                 .execute_query(&format!(
                     "UPDATE {table} SET score = score + 1 WHERE id < {}",
-                    if round == 0 { 9_000 } else { 10 + round }
+                    if round == 0 { CHANGED } else { 10 + round }
                 ))
                 .expect("change rows");
         }

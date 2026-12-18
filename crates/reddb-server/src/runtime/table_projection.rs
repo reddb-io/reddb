@@ -65,8 +65,14 @@ pub(crate) fn key(name: &str) -> String {
     format!("table.rdcc.v1.{}", blake3::hash(name.as_bytes()).to_hex())
 }
 
-fn source(contract: &CollectionContract, manager: &SegmentManager) -> Option<String> {
-    let image = manager.clean_backing_cut()?.sealed_primary_image()?;
+fn source(db: &RedDB, contract: &CollectionContract, manager: &SegmentManager) -> Option<String> {
+    let image = if manager.has_backing() {
+        manager.clean_backing_cut()?.sealed_primary_image()?
+    } else {
+        db.store()
+            .projection_tree(&contract.name, manager)?
+            .sealed_primary_image()?
+    };
     Some(image_source(contract, image))
 }
 
@@ -102,10 +108,16 @@ pub(super) fn eligible(rt: &RedDBRuntime, c: &CollectionContract, rows: usize) -
     rows >= options.columnar_projection_size_floor_rows.max(4096)
         && options.checkpoint_columnar_emission_budget_chunks > 0
         && db.is_paged()
-        && options.supports_disk_residency()
+        && options.supports_sql_projection()
         && matches!(
-            rt.replication_role(),
-            crate::replication::ReplicationRole::Standalone
+            (rt.replication_role(), &options.replication.role),
+            (
+                crate::replication::ReplicationRole::Standalone,
+                crate::replication::ReplicationRole::Standalone
+            ) | (
+                crate::replication::ReplicationRole::Replica { .. },
+                crate::replication::ReplicationRole::Replica { .. }
+            )
         )
         && c.declared_model == crate::catalog::CollectionModel::Table
         && !c.declared_columns.is_empty()
@@ -125,7 +137,7 @@ pub(super) fn eligible(rt: &RedDBRuntime, c: &CollectionContract, rows: usize) -
 
 impl Manifest {
     pub fn load(db: &RedDB, c: &CollectionContract, manager: &SegmentManager) -> Option<Self> {
-        let identity = source(c, manager)?;
+        let identity = source(db, c, manager)?;
         let manifest = Self::stored(db, &c.name)?;
         (manifest.source == identity && manifest.rows == manager.count()).then_some(manifest)
     }
@@ -287,7 +299,7 @@ impl Buffer {
 impl RedDBRuntime {
     pub(super) fn project_sql_tables(&self) {
         let db = self.db();
-        if !db.is_paged() || !db.options().supports_disk_residency() || db.options().read_only {
+        if !db.is_paged() || !db.options().supports_sql_projection() || db.options().read_only {
             return;
         }
         let store = db.store();
@@ -327,7 +339,11 @@ impl RedDBRuntime {
             if frames == 0 || frames > MAX_FRAMES {
                 continue;
             }
-            let Some(identity) = source(&c, &manager) else {
+            let identity = {
+                let _publication = store.vault_publication_lock.lock();
+                source(&db, &c, &manager)
+            };
+            let Some(identity) = identity else {
                 continue;
             };
             let Some(_scratch) = self.try_reserve_query_buffer(
@@ -377,7 +393,7 @@ impl RedDBRuntime {
                 .is_some_and(|m| Arc::ptr_eq(&manager, &m))
                 || db
                     .collection_contract(&c.name)
-                    .and_then(|current| source(&current, &manager))
+                    .and_then(|current| source(&db, &current, &manager))
                     .as_ref()
                     != Some(&manifest.source)
                 // A competing publisher may have retired our borrowed pages.
@@ -455,7 +471,7 @@ fn replace(db: &RedDB, name: &str, record: String, next: Option<&Manifest>) {
 
 impl RedDB {
     pub(crate) fn remove_table_projection(&self, name: &str) {
-        if self.options().supports_disk_residency() {
+        if self.options().supports_sql_projection() {
             replace(self, name, String::new(), None);
         }
     }
@@ -475,14 +491,18 @@ impl Manifest {
         let store = db.store();
         let (base, limit, revision) = {
             let _publication = store.vault_publication_lock.lock();
-            if source(contract, manager)? != self.source {
+            if source(db, contract, manager)? != self.source {
                 return None;
             }
-            (
-                manager.backing_source()?,
-                manager.backing_read_bytes_max()?,
-                manager.backing_revision(),
-            )
+            let (base, limit) = if manager.has_backing() {
+                (manager.backing_source()?, manager.backing_read_bytes_max()?)
+            } else {
+                (
+                    store.projection_tree(&contract.name, manager)?,
+                    GROUP_BUFFER,
+                )
+            };
+            (base, limit, manager.backing_revision())
         };
         // Bind both sides of the delta to their authenticated primary images
         // and the current schema. Missing history falls back to fingerprinting.
