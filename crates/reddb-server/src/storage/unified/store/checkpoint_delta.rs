@@ -21,6 +21,8 @@ pub(super) struct Declined {
 thread_local! {
     /// Why the incremental checkpoint of the collection at hand gave up.
     static DECLINED: std::cell::Cell<Option<Declined>> = const { std::cell::Cell::new(None) };
+    #[cfg(test)]
+    pub(super) static BATCH_PAGE_READS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 /// The incremental checkpoint gives up in many places and the collection is
@@ -1237,6 +1239,7 @@ impl UnifiedStore {
         let dense_rows = self.dense_checkpoint_rows(collection);
         let retained = self.checkpoint_durable_rows.read();
         let mut upserts = Vec::new();
+        let mut inserts_only = true;
         // Record only the validated physical writes. Cold deletes are applied
         // by the caller and may not appear in the segment journal.
         let mut changes = tree.sealed_primary_image().map(|before| PrimaryChanges {
@@ -1371,6 +1374,7 @@ impl UnifiedStore {
             } else {
                 source
             };
+            inserts_only &= existing.is_none();
             if let Some(delta) = &mut changes {
                 if existing.is_none() {
                     delta.shifted_from =
@@ -1415,8 +1419,15 @@ impl UnifiedStore {
                 // The ownership epoch records each old page before its first
                 // overwrite. Recovery restores those images before reading
                 // roots, then releases new pages and replays committed rows.
-                tree.upsert_batch_sorted(items)
-                    .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
+                // The sorted probe proved these distinct keys absent. Bulk
+                // insertion encodes overflow chains once and shares a leaf
+                // descent instead of retrying each spill as a single upsert.
+                if protected && inserts_only && items.len() > 1 {
+                    tree.bulk_insert_sorted(items)
+                } else {
+                    tree.upsert_batch_sorted(items)
+                }
+                .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
             }
             #[cfg(debug_assertions)]
             if std::env::var_os("REDDB_TEST_EXIT_AFTER_SPARSE_BATCH").is_some() {
@@ -1428,6 +1439,17 @@ impl UnifiedStore {
                 std::process::exit(193);
             }
             Ok(())
+        };
+        #[cfg(test)]
+        let apply = |items: &[(Vec<u8>, Vec<u8>)]| {
+            BATCH_PAGE_READS.with(|reads| {
+                let Some(before) = reads.get() else {
+                    return apply(items);
+                };
+                let (result, work) = reddb_engine::storage::scan_metrics::capture(|| apply(items));
+                reads.set(Some(before + work.logical_page_reads));
+                result
+            })
         };
         let mut batch = Vec::new();
         let mut batch_bytes = 0_usize;

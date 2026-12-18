@@ -4911,6 +4911,61 @@ mod checkpoint_work_tests {
     }
 
     #[test]
+    fn sparse_overflow_inserts_share_leaf_reads_and_survive_reopen() {
+        use super::super::checkpoint_delta::BATCH_PAGE_READS;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("data.rdb");
+        let store = UnifiedStore::open(&path).unwrap();
+        store.insert_auto("rows", row(1, 1)).unwrap();
+        store.persist().unwrap();
+
+        // Stage durable rows without eagerly updating the published tree.
+        let manager = store.get_collection("rows").unwrap();
+        let payload = replay_test_payload(4 * PAGE_SIZE);
+        let mut actions = Vec::new();
+        for id in 2..=25 {
+            let key = EntityId::new(id);
+            let columns = vec![Value::Integer(id as i64), Value::text(payload.clone())];
+            manager
+                .insert(UnifiedEntity::table_row(key, "rows", id, columns))
+                .unwrap();
+            actions.push(StoreWalAction::upsert_entity(
+                "rows",
+                &manager.get(key).unwrap(),
+                None,
+                store.format_version(),
+            ));
+        }
+        let references = store
+            .commit
+            .as_ref()
+            .unwrap()
+            .append_checkpoint_actions(&actions)
+            .unwrap();
+        store.remember_checkpoint_rows(actions, references);
+        drop(manager);
+
+        // Each value spans five verified overflow pages. Two bounded batches
+        // share one leaf, so their tree walks should cost less than a read per row.
+        BATCH_PAGE_READS.with(|reads| reads.set(Some(0)));
+        store.persist().unwrap();
+        let reads = BATCH_PAGE_READS.with(|reads| reads.take().unwrap());
+        assert!((1..24 * 6).contains(&reads), "{reads} reads for 24 new rows");
+        drop(store);
+
+        let reopened = UnifiedStore::open(&path).unwrap();
+        assert_eq!(reopened.get_collection("rows").unwrap().count(), 25);
+        for id in 2..=25 {
+            let entity = reopened.get("rows", EntityId::new(id)).unwrap();
+            assert_eq!(
+                entity.data.as_row().unwrap().columns,
+                vec![Value::Integer(id as i64), Value::text(payload.clone())]
+            );
+        }
+    }
+
+    #[test]
     fn wal_replay_with_exhausted_row_proof_keeps_full_validation() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("data.rdb");

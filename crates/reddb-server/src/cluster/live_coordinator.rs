@@ -113,6 +113,7 @@ use failure_domains::FailureDomains;
 use mirror_rebalance::RangeWriteState;
 
 const CLUSTER_RPC_TIMEOUT_MS: u64 = 5_000;
+const MIRROR_DELIVERY_TIMEOUT: Duration = Duration::from_secs(30);
 // Full snapshots cross multiple durable batches. A checkpoint on a slow
 // disk can outlive the normal write deadline. Keep connection, heartbeat,
 // foreground write and election timeouts independent of bulk transfer.
@@ -965,12 +966,14 @@ enum MirrorShipOutcome {
 async fn wait_for_mirror_acks(
     mut waiters: Vec<tokio::sync::oneshot::Receiver<MirrorShipOutcome>>,
     needed: usize,
+    timeout: Duration,
     mut on_failure: impl FnMut(String),
 ) -> (usize, Option<String>) {
     use std::task::Poll;
 
     let mut acks = 0;
     let mut fence = None;
+    let mut uncertain = false;
     let replies = std::future::poll_fn(|cx| {
         waiters.retain_mut(|rx| {
             if acks >= needed {
@@ -978,15 +981,27 @@ async fn wait_for_mirror_acks(
             }
             match std::pin::Pin::new(rx).poll(cx) {
                 Poll::Pending => return true,
-                Poll::Ready(Err(_)) => {}
+                Poll::Ready(Err(_)) => uncertain = true,
                 Poll::Ready(Ok(MirrorShipOutcome::Accepted)) => acks += 1,
                 Poll::Ready(Ok(MirrorShipOutcome::Fenced(msg))) => fence = Some(msg),
-                Poll::Ready(Ok(MirrorShipOutcome::Failed(err))) => on_failure(err),
+                Poll::Ready(Ok(MirrorShipOutcome::Failed(err))) => {
+                    uncertain = true;
+                    on_failure(err);
+                }
             }
             false
         });
         if acks >= needed || waiters.is_empty() {
-            Poll::Ready((acks, fence.take()))
+            // A lost reply is not proof of rejection. A fence from another
+            // mirror must not authorize rollback of a possibly durable row.
+            Poll::Ready((
+                acks,
+                if uncertain && acks == 0 {
+                    None
+                } else {
+                    fence.take()
+                },
+            ))
         } else {
             Poll::Pending
         }
@@ -994,7 +1009,7 @@ async fn wait_for_mirror_acks(
     // A slow mirror can still apply this LSN after the writer stops waiting.
     // An outstanding reply makes the result uncertain, even if another
     // mirror fenced. Never roll back a possibly replicated insert here.
-    match tokio::time::timeout(Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS), replies).await {
+    match tokio::time::timeout(timeout, replies).await {
         Ok(result) => result,
         Err(_) => {
             on_failure("mirror acknowledgement timeout".into());
@@ -1048,6 +1063,7 @@ pub struct LiveClusterCoordinator {
     /// CDC delta capture and monotonic per-range LSN assignment never race on
     /// the same range while different ranges run 100% concurrently.
     range_write_locks: Mutex<HashMap<(String, u64), Arc<Mutex<RangeWriteState>>>>,
+    handoff_fences: Mutex<reddb_file::control_store::PendingRangeHandoffs>,
     /// Monotonic per-range LSN generator for ranges owned by this node.
     range_lsn_counters: Mutex<HashMap<(String, u64), u64>>,
     /// Per-range hot-mirror applier + reorder buffer for inbound `ReplicateRangeBatch`.
@@ -1092,6 +1108,7 @@ pub struct LiveClusterCoordinator {
     tiering_policies: RwLock<BTreeMap<String, WireTieringPolicy>>,
     /// Serialize policy changes with first placement on the control leader.
     placement_proposal: tokio::sync::Mutex<()>,
+    rebalance_pass: tokio::sync::Mutex<()>,
     /// Monotonic sequence suffix for auto-sealed archive IDs.
     auto_seal_seq: AtomicU64,
     /// Total cold-tier erasure archives sealed automatically by policy.
@@ -1142,6 +1159,7 @@ impl LiveClusterCoordinator {
             catalog_applied: tokio::sync::Notify::new(),
             active_writes: Arc::new(AtomicU64::new(0)),
             range_write_locks: Mutex::new(HashMap::new()),
+            handoff_fences: Mutex::default(),
             range_lsn_counters: Mutex::new(HashMap::new()),
             range_mirrors: Default::default(),
             snapshot_installs: Default::default(),
@@ -1164,6 +1182,7 @@ impl LiveClusterCoordinator {
             range_archives: RwLock::new(BTreeMap::new()),
             tiering_policies: RwLock::new(BTreeMap::new()),
             placement_proposal: tokio::sync::Mutex::new(()),
+            rebalance_pass: tokio::sync::Mutex::new(()),
             auto_seal_seq: AtomicU64::new(0),
             auto_sealed_archives_total: AtomicU64::new(0),
             auto_splits_total: AtomicU64::new(0),
@@ -1183,6 +1202,7 @@ impl LiveClusterCoordinator {
     ) -> Result<(), String> {
         if let Some(path) = runtime.db().options().data_path.as_deref() {
             self.snapshot_installs.load(path)?;
+            self.restore_handoff_fences(path)?;
         }
         let tag = self.config.entity_id_node_tag();
         runtime.db().store().set_cluster_entity_id_prefix(tag);
@@ -1588,6 +1608,11 @@ impl LiveClusterCoordinator {
         evictions: &mut Evictions,
     ) {
         let mut resume_epochs = Vec::new();
+        // Remember committed displacements on followers too. The control
+        // leader can change between the outage and the member's return.
+        // At RF == member count repair restores the copies, but it cannot
+        // restore the displaced owner's share of primary ranges.
+        let rebalance_on_return = failover && self.supervisor.inventory_id().is_none();
         {
             let mut catalog = self.catalog.write();
             for range in ranges {
@@ -1611,6 +1636,9 @@ impl LiveClusterCoordinator {
                     if catalog.apply_update(entry).is_err() {
                         continue;
                     }
+                    if rebalance_on_return {
+                        self.managed.note_displacement(&coll_name);
+                    }
                     let key = (coll_name, rid);
                     if current != RangeRole::NoCopy {
                         evictions.remove(&key);
@@ -1624,6 +1652,17 @@ impl LiveClusterCoordinator {
                         self.range_mirrors.lock().remove(&key);
                         let displaced = failover && previous == RangeRole::Owner;
                         evictions.insert(key, (range, displaced));
+                    } else if let Some((pending, _)) = evictions.get_mut(&key) {
+                        // The vacancy may already have been filled elsewhere
+                        // while we were offline. Keep the final mirror list for
+                        // this departure, never authorize a different interval.
+                        if pending.ownership_epoch == range.ownership_epoch
+                            && pending.owner_id == range.owner_id
+                            && pending.slot_start == range.slot_start
+                            && pending.slot_end == range.slot_end
+                        {
+                            *pending = range;
+                        }
                     }
                 }
             }
@@ -2031,10 +2070,18 @@ impl LiveClusterCoordinator {
         // is replacing the target's rows. Keep the guard through commit.
         if let FailoverRanges { ranges } = proposal {
             let active = self.active_backfills.lock();
-            if ranges.into_iter().any(|range| {
-                active.contains(&(range.owner_id, range.collection, range.range_id))
-            }) {
-                return Err("cannot transfer ownership to an active backfill target".into());
+            let catalog = self.catalog.read();
+            for range in ranges {
+                let id = CollectionId::new(&range.collection).map_err(|e| e.to_string())?;
+                let current = catalog
+                    .range(&id, RangeId::new(range.range_id))
+                    .ok_or("missing predecessor for range update")?;
+                if current.version().value().checked_add(1) != Some(range.catalog_version) {
+                    return Err("stale placement proposal".into());
+                }
+                if active.contains(&(range.owner_id, range.collection, range.range_id)) {
+                    return Err("cannot transfer ownership to an active backfill target".into());
+                }
             }
             return Ok(Some(guard));
         }
@@ -2624,6 +2671,13 @@ impl LiveClusterCoordinator {
                     .await;
             }
             if auto_rebalance {
+                // A committed join survives a failed or timed-out copy. Have
+                // the next quiet health passes check any remaining imbalance.
+                if self.supervisor.inventory_id().is_none() {
+                    for range in self.catalog.read().entries() {
+                        self.managed.note_displacement(range.collection().as_str());
+                    }
+                }
                 let _ = self.rebalance_cluster_online(None).await?;
             }
         }
@@ -2835,7 +2889,7 @@ impl LiveClusterCoordinator {
                 "cannot backfill the current owner of {collection}/{range_id}"
             )));
         }
-        self.stream_snapshot(&range, target_node_id, target_grpc_addr, false)
+        self.stream_snapshot(&range, target_node_id, target_grpc_addr, false, None)
             .await
     }
 
@@ -2938,6 +2992,7 @@ impl LiveClusterCoordinator {
         target_node_id: &str,
         target_grpc_addr: &str,
         filling_vacancy: bool,
+        handoff_revision: Option<u64>,
     ) -> RedDBResult<(u64, u64)> {
         let collection = range.collection().as_str();
         let range_id = range.range_id().value();
@@ -2965,7 +3020,8 @@ impl LiveClusterCoordinator {
         let cur_epoch = range.epoch().value();
 
         // A restarted mirror that recorded its position needs no capture.
-        if range.owner() == &self.local_identity
+        if handoff_revision.is_none()
+            && range.owner() == &self.local_identity
             && range.role_of(&node_identity_for_id(target_node_id)) == RangeRole::Replica
             && self.supervisor.has_valid_cluster_lease()
         {
@@ -3012,7 +3068,16 @@ impl LiveClusterCoordinator {
         let range_lock = self.range_write_lock(collection, range_id);
         let capture = || {
             let waiting = Instant::now();
-            let _lock = range_lock.lock();
+            let write_state = range_lock.lock();
+            // A transfer may have waited on DDL since its first observation.
+            // Ordinary repair must still run to unblock a waiting writer.
+            if let Some(revision) = handoff_revision {
+                if write_state.handoff_revision()? != revision {
+                    return Err(RedDBError::InvalidOperation(
+                        "range changed during handoff".into(),
+                    ));
+                }
+            }
             if self
                 .catalog
                 .read()
@@ -3150,6 +3215,7 @@ impl LiveClusterCoordinator {
         expected: &RangeOwnership,
         target_node_id: &str,
         fill_version: Option<u64>,
+        handoff_revision: Option<u64>,
     ) -> RedDBResult<(u64, u64)> {
         let collection = expected.collection().as_str();
         let range_id = expected.range_id().value();
@@ -3206,6 +3272,17 @@ impl LiveClusterCoordinator {
         if source_node_id == self.config.node_id {
             if fill_version.is_some() {
                 return self.replace_hot_mirror(&req).await;
+            }
+            if handoff_revision.is_some() {
+                return self
+                    .stream_snapshot(
+                        expected,
+                        target_node_id,
+                        &req.target_grpc_addr,
+                        false,
+                        handoff_revision,
+                    )
+                    .await;
             }
             return self
                 .stream_range_snapshot_to_peer(
@@ -3321,6 +3398,10 @@ impl LiveClusterCoordinator {
             .map(|p| p.node_id.clone())
             .collect();
         let live_set: BTreeSet<String> = live_data_ids.iter().cloned().collect();
+        let all_present = live_data_ids.len() == all_data_peers.len();
+        if !all_present {
+            self.managed.reset_stability();
+        }
         if !self.repair_slots.start_pass(elapsed_ms, &live_set) || live_data_ids.len() < 2 {
             return;
         }
@@ -3512,6 +3593,11 @@ impl LiveClusterCoordinator {
         // Serialize membership proposals, and discard a plan if the leader
         // or placement changed during I/O.
         let repairs_this_pass = repairs.len();
+        let replacement_members = if !all_present && self.supervisor.inventory_id().is_none() {
+            all_data_peers.len()
+        } else {
+            0
+        };
         let catalog_writer = tokio::sync::Mutex::new(());
         let transfer = |(key, range, repair): ((String, String, u64), RangeOwnership, Repair)| {
             let writer = &catalog_writer;
@@ -3550,7 +3636,7 @@ impl LiveClusterCoordinator {
                         < range.placement().replication_factor())
                     .then(|| range.version().value());
                 let result = self
-                    .backfill_range_from_source(&range, replica, fill_version)
+                    .backfill_range_from_source(&range, replica, fill_version, None)
                     .await;
                 self.lag_first_seen.lock().remove(&key);
                 if let Err(error) = result {
@@ -3593,6 +3679,9 @@ impl LiveClusterCoordinator {
                             return;
                         }
                         self.sync_from_supervisor_log();
+                        if replacement_members > range.placement().replication_factor() {
+                            self.managed.note_displacement(collection);
+                        }
                         tracing::info!(
                             target: "reddb::cluster", %collection, range_id = *rid, %owner,
                             added_replica = %replica, copy_ms, "self-healing restored hot-mirror replica"
@@ -3612,7 +3701,7 @@ impl LiveClusterCoordinator {
         self.repair_slots
             .run(
                 repairs,
-                live_data_ids.len() == all_data_peers.len() && live_data_ids.len() >= 3,
+                all_present && live_data_ids.len() >= 3,
                 |(key, range, _)| self.blocks_live_wal(key) || self.blocks_batch(range),
                 transfer,
             )
@@ -3624,6 +3713,8 @@ impl LiveClusterCoordinator {
         if repairs_this_pass == 0 && self.supervisor.is_control_leader() {
             if self.supervisor.inventory_id().is_some() {
                 self.reconcile_membership(&live_set).await;
+            } else if all_present && self.supervisor.current_term() == term {
+                self.reconcile_return(&live_data_ids, term).await;
             }
             self.reconcile_tiering_and_auto_split(&live_set, &local_wms, &peer_wms)
                 .await;
@@ -5296,6 +5387,26 @@ impl LiveClusterCoordinator {
         range_id: u64,
         new_owner_id: &str,
     ) -> RedDBResult<WireRangeOwnership> {
+        self.transfer_range(collection, range_id, new_owner_id, None).await
+    }
+
+    pub(crate) async fn transfer_range_as_owner(
+        self: &Arc<Self>,
+        collection: &str,
+        range_id: u64,
+        new_owner_id: &str,
+        version: u64,
+    ) -> RedDBResult<WireRangeOwnership> {
+        self.transfer_range(collection, range_id, new_owner_id, Some(version)).await
+    }
+
+    async fn transfer_range(
+        self: &Arc<Self>,
+        collection: &str,
+        range_id: u64,
+        new_owner_id: &str,
+        expected_version: Option<u64>,
+    ) -> RedDBResult<WireRangeOwnership> {
         self.sync_from_supervisor_log();
         let coll_id = CollectionId::new(collection)
             .map_err(|e| RedDBError::InvalidOperation(e.to_string()))?;
@@ -5320,10 +5431,45 @@ impl LiveClusterCoordinator {
                 })?
         };
         let old_owner_id = node_id_from_identity(range.owner());
+        let stale = || RedDBError::InvalidOperation("range changed during owner transfer".into());
+        if expected_version.is_some_and(|version| {
+            version != range.version().value() || range.owner() != &self.local_identity
+        }) {
+            return Err(stale());
+        }
         if old_owner_id == new_owner_id {
             return Ok(WireRangeOwnership::from_range(&range));
         }
+        if range.owner() != &self.local_identity {
+            let source = self.peer_info(&old_owner_id).ok_or_else(stale)?;
+            self.supervisor
+                .send_transfer_range_rpc(
+                    &source.grpc_addr,
+                    ClusterBackfillRangeRequest {
+                        collection: collection.to_string(),
+                        range_id,
+                        target_node_id: new_owner_id.to_string(),
+                        expected_catalog_version: range.version().value(),
+                        ..Default::default()
+                    },
+                    BACKFILL_TIMEOUT * 3,
+                )
+                .await
+                .map_err(RedDBError::Internal)?;
+            self.sync_from_supervisor_log();
+            return self
+                .catalog
+                .read()
+                .range(&coll_id, RangeId::new(range_id))
+                .filter(|current| {
+                    current.epoch() > range.epoch()
+                        && current.owner() == &node_identity_for_id(new_owner_id)
+                })
+                .map(WireRangeOwnership::from_range)
+                .ok_or_else(stale);
+        }
 
+        let term = self.supervisor.current_term();
         let new_owner_identity = node_identity_for_id(new_owner_id);
         let already_replica = range
             .hot_mirror_replicas()
@@ -5357,18 +5503,27 @@ impl LiveClusterCoordinator {
         // Backfill directly from `old_owner_id` (never a potentially lagging
         // mirror) whenever catch-up is not proven so zero committed rows can
         // ever be lost across an online ownership transfer.
-        let proven = self
+        let revision = self
+            .range_write_lock(collection, range_id)
+            .lock()
+            .handoff_revision()?;
+        let proven_lsn = self
             .promotion_watermark(&range, &old_owner_id)
             .zip(self.promotion_watermark(&range, new_owner_id))
-            .is_some_and(|((owner_term, owner_lsn), (target_term, target_lsn))| {
-                target_term >= owner_term
+            .filter(|&((owner_term, owner_lsn), (target_term, target_lsn))| {
+                revision == 0
+                    && target_term >= owner_term
                     && rebalance_target_proven_caught_up(already_replica, owner_lsn, target_lsn)
-            });
-        if !proven {
-            let _ = self
-                .backfill_range_from_source(&range, new_owner_id, None)
-                .await?;
-        }
+            })
+            .map(|((_, lsn), _)| lsn);
+        let copied_lsn = match proven_lsn {
+            Some(lsn) => lsn,
+            None => {
+                self.backfill_range_from_source(&range, new_owner_id, None, Some(revision))
+                    .await?
+                    .1
+            }
+        };
 
         // Build updated replica set of size `min(rf - 1, live_data_peers - 1)`,
         // keeping `old_owner_id` as the first hot-mirror replica so RF=3 never drops.
@@ -5405,13 +5560,36 @@ impl LiveClusterCoordinator {
         }
 
         let updated = range.transfer_to(new_owner_identity, new_replicas);
-        let target_epoch = updated.epoch().value();
         let updated_wire = WireRangeOwnership::from_range(&updated);
         let event = ClusterCatalogEvent::UpdateRange {
             range: updated_wire.clone(),
         };
         let payload = serde_json::to_vec(&event)
             .map_err(|err| RedDBError::Internal(format!("serialize UpdateRange: {err}")))?;
+        // A quorum write can finish on the other mirror while the snapshot
+        // streams. Check the owner's actual LSN under the same lock used by
+        // both write paths, then close admission until the catalog advances.
+        {
+            let lock = self.range_write_lock(collection, range_id);
+            let mut state = lock.lock();
+            self.sync_from_supervisor_log();
+            if self.catalog.read().range(&coll_id, RangeId::new(range_id)) != Some(&range)
+                || self.supervisor.current_term() != term
+                || !self.supervisor.has_valid_cluster_lease()
+                || self.supervisor.is_stopped()
+            {
+                return Err(stale());
+            }
+            state.fence_handoff(
+                range.version().value(),
+                revision,
+                copied_lsn,
+                self.local_range_applied_lsn(collection, range_id),
+            )?;
+            if let Some(path) = self.runtime_ref()?.db().options().data_path.as_deref() {
+                self.persist_handoff_fence(path, collection, range_id, range.version().value())?;
+            }
+        }
         let reply = self
             .supervisor
             .propose_to_leader(DurableControlPlaneKind::OwnershipTransition, payload)
@@ -5424,24 +5602,26 @@ impl LiveClusterCoordinator {
             )));
         }
 
+        // Only log order can decide between two proposals based on the
+        // same version. A timeout never authorizes a local placement change.
         let deadline = Instant::now() + Duration::from_millis(CATALOG_SYNC_WAIT_MS);
-        while Instant::now() < deadline {
+        loop {
             self.sync_from_supervisor_log();
-            if self
-                .catalog
-                .read()
-                .range(&coll_id, RangeId::new(range_id))
-                .is_some_and(|r| r.epoch().value() >= target_epoch)
-            {
-                break;
+            let current = self.catalog.read().range(&coll_id, RangeId::new(range_id)).cloned();
+            if let Some(current) = current.filter(|r| r.version() > range.version()) {
+                if current.owner() != updated.owner() || current.epoch() != updated.epoch() {
+                    return Err(stale());
+                }
+                if self.supervisor.is_control_leader() {
+                    let _ = self.supervisor.broadcast_heartbeat_once().await;
+                }
+                return Ok(WireRangeOwnership::from_range(&current));
+            }
+            if Instant::now() >= deadline {
+                return Err(stale());
             }
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
-        self.apply_catalog_event(event);
-        if self.supervisor.is_control_leader() {
-            let _ = self.supervisor.broadcast_heartbeat_once().await;
-        }
-        Ok(updated_wire)
     }
 
     /// Rebalance all placed collections (or one specific `filter_collection`)
@@ -5453,6 +5633,9 @@ impl LiveClusterCoordinator {
         self: &Arc<Self>,
         filter_collection: Option<&str>,
     ) -> RedDBResult<Vec<WireRangeOwnership>> {
+        // HTTP joins acknowledge membership before copying data. Overlapping
+        // joins must plan against the final catalog of the preceding pass.
+        let _pass = self.rebalance_pass.lock().await;
         self.sync_from_supervisor_log();
         let data_peers: Vec<String> = self
             .peers
@@ -5520,7 +5703,7 @@ impl LiveClusterCoordinator {
             }
         }
 
-        self.rebalance_hot_mirrors(filter_collection, &data_peers, &mut moved_ranges)
+        self.rebalance_hot_mirrors(filter_collection, &data_peers, &mut moved_ranges, 64)
             .await;
         Ok(moved_ranges)
     }
@@ -5779,6 +5962,11 @@ impl LiveClusterCoordinator {
                     && !local_only
                     && incoming_hops == 0
                     && policy.forwarding_enabled();
+                let read_until = (can_retry_transition
+                    && !is_write
+                    && matches!(parsed_expr, Some(QueryExpr::Table(_)))
+                    && self.supervisor.inventory_id().is_none())
+                .then(|| self.read_reassignment_deadline());
                 let mut attempt = 0;
                 loop {
                     if attempt > 0 {
@@ -5816,12 +6004,14 @@ impl LiveClusterCoordinator {
                                 params,
                                 requested_commit_policy,
                                 incoming_hops,
+                                read_until,
                             ) {
-                            // No RPC was dispatched. Re-plan against the new catalog,
-                            // including a possible promotion to local owner.
+                            // Either no mutation was sent, or a SELECT has a new owner.
                             Ok(None)
                                 if can_retry_transition
-                                    && deadline.is_some_and(|t| Instant::now() < t) =>
+                                    && deadline
+                                        .or(read_until)
+                                        .is_some_and(|t| Instant::now() < t) =>
                             {
                                 continue
                             }
@@ -5934,6 +6124,7 @@ impl LiveClusterCoordinator {
                                 params,
                                 requested_commit_policy,
                                 incoming_hops,
+                                None,
                             )?
                             .ok_or_else(|| RedDBError::Query(OWNER_UNAVAILABLE.into()))?,
                         )),
@@ -6072,6 +6263,7 @@ impl LiveClusterCoordinator {
             range_id,
             epoch,
             requested_commit_policy,
+            batch_insert::owner_ack_budget(self.supervisor.inventory_id().is_some(), sql.len()),
             || {
                 let before = runtime.cdc_current_lsn();
                 let capture = runtime.current_xid().is_none()
@@ -6127,6 +6319,7 @@ impl LiveClusterCoordinator {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn execute_local_range_write<R, I>(
         self: &Arc<Self>,
         coll_id: &CollectionId,
@@ -6134,6 +6327,7 @@ impl LiveClusterCoordinator {
         range_id: RangeId,
         epoch: OwnershipEpoch,
         requested_commit_policy: Option<CommitPolicy>,
+        ack_timeout: Duration,
         write: impl FnOnce() -> RedDBResult<(R, u64, I)>,
     ) -> RedDBResult<R>
     where
@@ -6326,9 +6520,11 @@ impl LiveClusterCoordinator {
                 new_records,
             )
         };
+        let waiting = needed_remote_acks > 0 && highest_range_lsn > 0;
+        let _pending = waiting.then(|| write_state.await_ack());
         drop(write_state);
 
-        if needed_remote_acks > 0 && highest_range_lsn > 0 {
+        if waiting {
             // Wait for `needed_remote_acks` ordered shippers to confirm durable
             // mirror application. Dropping remaining `oneshot::Receiver`s does
             // NOT cancel the remaining shipper tasks — every RF=3 mirror still
@@ -6336,6 +6532,7 @@ impl LiveClusterCoordinator {
             let (acks, fenced_err) = self.block_on_cluster(wait_for_mirror_acks(
                 ack_waiters,
                 needed_remote_acks,
+                ack_timeout,
                 |error| {
                     tracing::warn!(
                         collection = %coll_name,
@@ -6352,14 +6549,29 @@ impl LiveClusterCoordinator {
                     // roll back uncommitted local inserts so a transparent retry
                     // on the new epoch+1 owner never leaves ghost duplicate rows.
                     if !inserted_entity_ids.is_empty() {
+                        let mut state = range_lock.lock();
+                        state.note_rollback();
+                        self.recovery_wal
+                            .lock()
+                            .forget_range(&coll_name, range_id.value());
                         let _guard = LocalExecGuard::enter();
-                        let removed = runtime
-                            .db()
-                            .store()
-                            .delete_batch(&coll_name, &inserted_entity_ids);
+                        let db = runtime.db();
+                        let store = db.store();
+                        store
+                            .stage_range_cursor(&coll_name, range_id.value(), None)
+                            .map_err(|error| RedDBError::CommitUncertain {
+                                lsn: highest_range_lsn,
+                                detail: format!("invalidate rollback cursor: {error}"),
+                            })?;
+                        let removed = store
+                            .delete_batch(&coll_name, &inserted_entity_ids)
+                            .map_err(|error| RedDBError::CommitUncertain {
+                                lsn: highest_range_lsn,
+                                detail: format!("rollback fenced inserts: {error}"),
+                            })?;
                         tracing::warn!(target: "reddb::cluster", collection = %coll_name,
                             range_id = range_id.value(), epoch = epoch.value(), lsn = highest_range_lsn,
-                            result = ?removed.as_ref().map(Vec::len), "rolled back fenced range inserts");
+                            removed = removed.len(), "rolled back fenced range inserts");
                     }
                     self.sync_from_supervisor_log();
                     return Err(RedDBError::ReadOnly(format!(
@@ -6391,6 +6603,44 @@ impl LiveClusterCoordinator {
         Ok(result)
     }
 
+    // A dynamic cluster may elect a supervisor before it detects the missing
+    // owner. Share one bounded wait across the entire read and leave an RPC
+    // for the new owner within the default 30 s handler budget.
+    fn read_reassignment_deadline(&self) -> Instant {
+        let ms = self.config.failover_unreachable_ms.saturating_mul(2);
+        Instant::now() + Duration::from_millis(ms.clamp(CLUSTER_RPC_TIMEOUT_MS, 25_000))
+    }
+
+    async fn wait_for_read_reassignment(
+        &self,
+        collection: &CollectionId,
+        ranges: &[u64],
+        owner: &NodeIdentity,
+        until: Instant,
+    ) -> bool {
+        while Instant::now() < until && !self.supervisor.is_stopped() {
+            let applied = self.catalog_applied.notified();
+            let changed = {
+                let catalog = self.catalog.read();
+                ranges.iter().any(|&id| {
+                    catalog
+                        .range(collection, RangeId::new(id))
+                        .is_some_and(|r| r.owner() != owner)
+                })
+            };
+            if changed {
+                return true;
+            }
+            if tokio::time::timeout_at(until.into(), applied)
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+        false
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn forward_single_key_to_owner(
         self: &Arc<Self>,
@@ -6402,6 +6652,7 @@ impl LiveClusterCoordinator {
         params: &[Value],
         requested_commit_policy: Option<CommitPolicy>,
         incoming_hops: u8,
+        read_until: Option<Instant>,
     ) -> RedDBResult<Option<RuntimeQueryResult>> {
         let params_json = encode_values_json(params)?;
         let commit_policy_str = requested_commit_policy
@@ -6449,6 +6700,17 @@ impl LiveClusterCoordinator {
                     return Err(RedDBError::Query(FORWARD_UNCERTAIN.into()));
                 }
                 Err(ForwardQueryError::Connect(err) | ForwardQueryError::Dispatched(err)) => {
+                    if let Some(until) = read_until {
+                        if self.block_on_cluster(self.wait_for_read_reassignment(
+                            hint.collection(),
+                            &[hint.range_id().value()],
+                            hint.owner(),
+                            until,
+                        ))? {
+                            return Ok(None);
+                        }
+                        return Err(RedDBError::Query(OWNER_UNAVAILABLE.into()));
+                    }
                     return Err(RedDBError::Internal(format!(
                         "forward RPC to {owner_id}: {err}"
                     )));
@@ -6567,7 +6829,9 @@ impl LiveClusterCoordinator {
                 };
                 // A projection can omit (or alias another column as) the shard
                 // key. During a reset we must prove every row belongs to us.
-                if generation.pending || generation != self.collection_read_generation(coll_name) {
+                let needs_explicit_key = generation.pending
+                    && (hidden.is_none() || !self.only_displaced_installs(coll_id));
+                if needs_explicit_key || generation != self.collection_read_generation(coll_name) {
                     let projects_key = parsed_tq.as_ref().is_some_and(|tq| {
                         tq.select_items.iter().any(|item| match item {
                             SelectItem::Wildcard => true,
@@ -6617,6 +6881,10 @@ impl LiveClusterCoordinator {
         };
         let params_json = encode_values_json(params)?;
         let mut completed = None;
+        let read_until = (self.supervisor.inventory_id().is_none()
+            && runtime.current_xid().is_none()
+            && parsed_tq.is_some())
+        .then(|| self.read_reassignment_deadline());
 
         for scatter_round in 0..8usize {
             if scatter_round > 0 {
@@ -6703,7 +6971,7 @@ impl LiveClusterCoordinator {
                     let coord = Arc::clone(self);
                     let sql_owned = sql.to_string();
                     let params_owned = params_json.clone();
-                    let coll = coll_name.to_string();
+                    let coll = coll_id.clone();
                     set.spawn(async move {
                         let peer = coord.peer_info(&owner_id).ok_or_else(|| {
                             RedDBError::Internal(format!("unknown scatter peer `{owner_id}`"))
@@ -6718,7 +6986,7 @@ impl LiveClusterCoordinator {
                                         params_json: params_owned.clone(),
                                         commit_policy: String::new(),
                                         hop: 1,
-                                        collection: coll.clone(),
+                                        collection: coll.as_str().to_string(),
                                         expected_range_id: 0,
                                         expected_epoch: 0,
                                         local_only: true,
@@ -6727,12 +6995,31 @@ impl LiveClusterCoordinator {
                                     },
                                     timeout,
                                 )
-                                .await
-                                .map_err(|err| {
-                                    RedDBError::Internal(format!(
-                                        "scatter read leg to {owner_id}: {err}"
-                                    ))
-                                })?;
+                                .await;
+                            let reply = match reply {
+                                Ok(reply) => reply,
+                                Err(err) => {
+                                    let Some(until) = read_until else {
+                                        return Err(RedDBError::Internal(format!(
+                                            "scatter read leg to {owner_id}: {err}"
+                                        )));
+                                    };
+                                    if coord
+                                        .wait_for_read_reassignment(
+                                            &coll,
+                                            &expected_ranges,
+                                            &peer.identity(),
+                                            until,
+                                        )
+                                        .await
+                                    {
+                                        // Discard this round. The next plan must cover
+                                        // every range exactly once under its new owner.
+                                        break;
+                                    }
+                                    return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
+                                }
+                            };
                             if !reply.ok {
                                 if reply.error == SCATTER_UNAVAILABLE {
                                     break;
@@ -8011,6 +8298,7 @@ impl LiveClusterCoordinator {
             usize,
             u64,
             Vec<tokio::sync::oneshot::Receiver<MirrorShipOutcome>>,
+            mirror_rebalance::PendingRangeAck,
         )> = Vec::new();
         let inserted: u64 = {
             let term = self.supervisor.current_term().max(1);
@@ -8143,6 +8431,7 @@ impl LiveClusterCoordinator {
                         rinfo.needed_remote_acks,
                         highest_lsn,
                         waiters,
+                        guards[idx].await_ack(),
                     ));
                 }
             }
@@ -8154,10 +8443,13 @@ impl LiveClusterCoordinator {
         if !pending_quorum.is_empty() {
             self.block_on_cluster(async {
                 let mut outer = JoinSet::new();
-                for (range_id, needed, highest_lsn, waiters) in pending_quorum {
+                for (range_id, needed, highest_lsn, waiters, pending) in pending_quorum {
                     let coll = coll_name.clone();
                     outer.spawn(async move {
-                        let (acks, fenced_msg) = wait_for_mirror_acks(waiters, needed, |_| {}).await;
+                        let _pending = pending;
+                        let (acks, fenced_msg) = wait_for_mirror_acks(
+                            waiters, needed, Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS), |_| {},
+                        ).await;
                         if let Some(msg) = fenced_msg {
                             return Err(RedDBError::ReadOnly(format!(
                                 "range {coll}/{} fenced by hot-mirror replica: {msg}",
@@ -8237,7 +8529,8 @@ impl LiveClusterCoordinator {
         let runtime = self.runtime_ref()?;
         let policy =
             runtime.validated_request_commit_policy(Some(self.config.default_commit_policy))?;
-        self.execute_local_range_write(&id, &key, range_id, epoch, Some(policy), || {
+        let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
+        self.execute_local_range_write(&id, &key, range_id, epoch, Some(policy), timeout, || {
             // Use exactly the IDs returned by this WAL batch. A CDC poll can include
             // concurrent writers or truncate a large Prometheus request.
             let ids = runtime.insert_cluster_metrics(collection, write)?;
@@ -9207,7 +9500,7 @@ impl LiveClusterCoordinator {
             // Keep the ordered RPC alive across a slow peer checkpoint. Cancelling
             // at the writer deadline could leave a hole before the next LSN.
             // Bound the wait for a hung peer independently of quorum admission.
-            let timeout = Duration::from_secs(30);
+            let timeout = MIRROR_DELIVERY_TIMEOUT;
             let flush = |sup: &Arc<SupervisorNode>,
                          coll: &str,
                          addr: &str,
@@ -12148,6 +12441,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn overlapping_join_rebalances_wait_and_refresh_membership_before_planning() {
+        let (peer, _, _) = two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
+        let first = peer.rebalance_pass.lock().await;
+        let queued = peer.rebalance_cluster_online(None);
+        tokio::pin!(queued);
+        tokio::select! {
+            biased;
+            result = &mut queued => panic!("concurrent join planned a second copy: {result:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
+        // A stale snapshot would attempt to split two ranges over three
+        // members. When the second pass starts there is only one data peer.
+        peer.peers.write().retain(|id, _| id == "node-1");
+        drop(first);
+        assert!(queued.await.unwrap().is_empty());
+        assert_eq!(peer.catalog_snapshot().range_count(), 2);
+    }
+
+    #[tokio::test]
     async fn managed_leader_waits_for_missing_data_peer_before_quiet_checkpoint() {
         use crate::replication::supervisor::{SupervisorConfig, SupervisorMode};
 
@@ -12216,7 +12528,9 @@ mod tests {
             slow.send(MirrorShipOutcome::Accepted).is_err()
         });
         let mut failures = Vec::new();
-        let wait = wait_for_mirror_acks(vec![first, second], 1, |e| failures.push(e));
+        let wait = wait_for_mirror_acks(vec![first, second], 1, Duration::from_millis(50), |e| {
+            failures.push(e)
+        });
         let result = tokio::time::timeout(Duration::from_secs(10), wait)
             .await
             .expect("the writer must stop waiting before the delayed mirror replies");
@@ -12227,13 +12541,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn one_epoch_fence_cannot_authorize_rollback_after_another_ack_was_lost() {
+        use tokio::sync::oneshot::channel;
+        for outcome in [
+            None,
+            Some(MirrorShipOutcome::Failed("lost reply".into())),
+            Some(MirrorShipOutcome::Fenced("epoch".into())),
+        ] {
+            let definite = matches!(outcome, Some(MirrorShipOutcome::Fenced(_)));
+            let (a, first) = channel();
+            let (b, second) = channel();
+            a.send(MirrorShipOutcome::Fenced("epoch".into())).unwrap();
+            if let Some(msg) = outcome {
+                b.send(msg).unwrap();
+            } else {
+                drop(b);
+            }
+            let (acks, fence) =
+                wait_for_mirror_acks(vec![first, second], 1, Duration::from_secs(1), |_| {}).await;
+            assert_eq!(acks, 0);
+            assert_eq!(fence.is_some(), definite);
+        }
+    }
+
+    #[tokio::test]
     async fn mirror_quorum_accepts_any_peer_and_preserves_failures_and_fences() {
         use tokio::sync::oneshot::channel;
 
         let (slow, first) = channel();
         let (fast, second) = channel();
         fast.send(MirrorShipOutcome::Accepted).unwrap();
-        let result = wait_for_mirror_acks(vec![first, second], 1, |_| unreachable!()).await;
+        let timeout = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
+        let result =
+            wait_for_mirror_acks(vec![first, second], 1, timeout, |_| unreachable!()).await;
         assert_eq!(result, (1, None));
         assert!(slow.is_closed());
 
@@ -12249,8 +12589,9 @@ mod tests {
             .send(MirrorShipOutcome::Fenced("epoch".into()))
             .unwrap();
         let mut failures = Vec::new();
-        let wait =
-            wait_for_mirror_acks(vec![first, second, third, fourth], 2, |e| failures.push(e));
+        let wait = wait_for_mirror_acks(vec![first, second, third, fourth], 2, timeout, |e| {
+            failures.push(e)
+        });
         let (result, ()) = tokio::join!(wait, async {
             tokio::task::yield_now().await;
             ok.send(MirrorShipOutcome::Accepted).unwrap();
@@ -12902,6 +13243,54 @@ mod tests {
         assert!(image(&lower).is_empty());
         assert_eq!(image(&upper), before_upper);
         assert_eq!(peer.evicted_range_rows_total(), before_lower.len() as u64);
+    }
+
+    #[test]
+    fn replaying_a_departure_and_its_replacement_evicts_only_the_displaced_rows() {
+        let rt = RedDBRuntime::in_memory().unwrap();
+        rt.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
+            .unwrap();
+        rt.execute_query(r#"INSERT INTO "kv" (id) VALUES (2),(3),(6),(12)"#)
+            .unwrap();
+        let (peer, lower, upper) = two_mirrored_ranges(rt.clone());
+        assert!(peer.runtime.set(rt.clone()).is_ok());
+        let local_owner = lower.transfer_to(
+            peer.local_identity.clone(),
+            [lower.owner().clone(), node_identity_for_id("node-3")],
+        );
+        peer.apply_catalog_event(ClusterCatalogEvent::UpdateRange {
+            range: WireRangeOwnership::from_range(&local_owner),
+        });
+        let departed =
+            local_owner.transfer_to(lower.owner().clone(), [node_identity_for_id("node-3")]);
+        let full = departed.update_replicas([
+            node_identity_for_id("node-3"),
+            node_identity_for_id("node-4"),
+        ]);
+        // Both commits arrived while this node was offline. It owns neither
+        // placement, and no longer has a vacancy to fill.
+        let mut pending = Evictions::new();
+        peer.apply_catalog_change(
+            ClusterCatalogEvent::FailoverRanges {
+                ranges: vec![WireRangeOwnership::from_range(&departed)],
+            },
+            &mut pending,
+        );
+        peer.apply_catalog_change(
+            ClusterCatalogEvent::UpdateRange {
+                range: WireRangeOwnership::from_range(&full),
+            },
+            &mut pending,
+        );
+        peer.schedule_evictions(pending);
+        let rows = |range| {
+            peer.snapshot_rows(&rt.db().store(), &WireRangeOwnership::from_range(range), 1)
+                .unwrap()
+                .len()
+        };
+        assert_eq!(rows(&lower), 0);
+        assert_eq!(rows(&upper), 2);
+        assert_eq!(peer.evicted_range_rows_total(), 2);
     }
 
     #[test]
@@ -13707,6 +14096,61 @@ mod tests {
     }
 
     #[test]
+    fn displaced_mirror_fence_does_not_block_document_projections() {
+        let rt = RedDBRuntime::in_memory().unwrap();
+        rt.execute_query(r#"CREATE DOCUMENT "kv""#).unwrap();
+        rt.execute_query(r#"INSERT INTO "kv" DOCUMENT VALUES ({"pet":1,"anexo":"Luna"})"#)
+            .unwrap();
+        let (peer, lower, upper) = two_mirrored_ranges(rt.clone());
+        assert!(peer.runtime.set(rt).is_ok());
+        peer.shard_columns
+            .write()
+            .insert("kv".into(), DOCUMENT_SHARD_COLUMN.into());
+        // A document without an explicit id routes by the null key.
+        let slot = hash_shard_key_to_slot(&native_document_key(&Value::Null)).value();
+        let (owned, mirror) = if slot < 8192 {
+            (lower, upper)
+        } else {
+            (upper, lower)
+        };
+        let apply = |range: &RangeOwnership| {
+            peer.apply_catalog_event(ClusterCatalogEvent::UpdateRange {
+                range: WireRangeOwnership::from_range(range),
+            });
+        };
+        let other = node_identity_for_id("node-3");
+        apply(&owned.transfer_to(peer.local_identity.clone(), [other.clone()]));
+        let wire = WireRangeOwnership::from_range(&mirror);
+        peer.snapshot_installs
+            .begin(None, "kv", wire.range_id, wire.slot_end)
+            .unwrap();
+        let read = |sql: &str| peer.intercept_query(sql, &[], None, 0, true);
+        let scan = r#"SELECT anexo FROM "kv" LIMIT 5"#;
+        let blocked = || {
+            assert!(matches!(
+                read(scan),
+                Err(RedDBError::Query(msg)) if msg == SCATTER_UNAVAILABLE
+            ));
+        };
+        blocked();
+        let removed = mirror.update_replicas([other.clone()]);
+        apply(&removed);
+        let count = read(r#"SELECT COUNT(*) FROM "kv""#).unwrap().unwrap();
+        assert_eq!(extract_count_star(&count), Some(1));
+        for sql in [scan, r#"SELECT anexo FROM "kv" WHERE pet = 1 LIMIT 5"#] {
+            let result = read(sql).unwrap().unwrap().result;
+            assert_eq!(result.records.len(), 1);
+            assert_eq!(result.records[0].get("anexo"), Some(&Value::text("Luna")));
+            assert_eq!(result.columns, ["anexo"]);
+        }
+        assert!(peer.range_install_incomplete("kv", wire.range_id));
+        let _staged = peer.range_mirror_state("kv", wire.range_id);
+        blocked();
+        apply(&removed.update_replicas([peer.local_identity.clone(), other]));
+        blocked();
+    }
+
+    #[test]
     fn partial_snapshot_fences_only_the_affected_owner_range() {
         let peer = mirror_replica();
         let snapshot = ClusterRangeBatchRequest {
@@ -13777,6 +14221,7 @@ mod tests {
             RangeId::new(0),
             epoch,
             None,
+            Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS),
             || panic!("partial owner mutated storage"),
         );
         assert!(matches!(result, Err(RedDBError::Query(msg)) if msg == OWNER_UNAVAILABLE));
@@ -14097,6 +14542,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delayed_owner_proposal_cannot_override_a_committed_mirror_change() {
+        let (peer, lower, _) = two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
+        let transfer = lower.transfer_to(
+            node_identity_for_id("node-3"),
+            [peer.local_identity.clone()],
+        );
+        let payload = serde_json::to_vec(&ClusterCatalogEvent::UpdateRange {
+            range: WireRangeOwnership::from_range(&transfer),
+        })
+        .unwrap();
+        let newer = lower.update_replicas(lower.hot_mirror_replicas().to_vec());
+        peer.apply_catalog_event(ClusterCatalogEvent::UpdateRange {
+            range: WireRangeOwnership::from_range(&newer),
+        });
+        assert!(peer.guard_placement_proposal(&payload).await.is_err());
+    }
+
+    #[tokio::test]
     async fn ownership_proposal_cannot_publish_an_active_backfill_target() {
         let (peer, lower, upper) = two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
         let transfer = |range: &RangeOwnership| {
@@ -14192,7 +14655,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let copy = peer.backfill_range_from_source(&lower, "node-3", None);
+        let copy = peer.backfill_range_from_source(&lower, "node-3", None, None);
         tokio::pin!(copy);
         tokio::select! {
             biased;

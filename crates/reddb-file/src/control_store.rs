@@ -598,10 +598,26 @@ pub type PendingRangeInstalls =
     std::collections::BTreeMap<String, std::collections::BTreeMap<u64, u16>>;
 
 pub fn load_range_installs(data_path: &Path) -> RdbFileResult<PendingRangeInstalls> {
+    load_range_fences(data_path, "range-installs.json")
+}
+
+/// Highest placement version fenced by each local owner before requesting
+/// a transfer. A later committed version supersedes the marker.
+pub type PendingRangeHandoffs =
+    std::collections::BTreeMap<String, std::collections::BTreeMap<u64, u64>>;
+
+pub fn load_range_handoffs(data_path: &Path) -> RdbFileResult<PendingRangeHandoffs> {
+    load_range_fences(data_path, "range-handoffs.json")
+}
+
+fn load_range_fences<T: serde::de::DeserializeOwned + Default>(
+    data_path: &Path,
+    name: &str,
+) -> RdbFileResult<T> {
     let root = crate::primary_replica_root(data_path);
-    match fs::read(root.join("range-installs.json")) {
+    match fs::read(root.join(name)) {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(|err| {
-            RdbFileError::InvalidOperation(format!("invalid range install state: {err}"))
+            RdbFileError::InvalidOperation(format!("invalid range state {name}: {err}"))
         }),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             // Windows also reports NotFound for a path through a regular file.
@@ -623,10 +639,25 @@ pub fn persist_range_installs(
     data_path: &Path,
     pending: &PendingRangeInstalls,
 ) -> RdbFileResult<()> {
+    persist_range_fences(data_path, "range-installs.json", pending)
+}
+
+pub fn persist_range_handoffs(
+    data_path: &Path,
+    pending: &PendingRangeHandoffs,
+) -> RdbFileResult<()> {
+    persist_range_fences(data_path, "range-handoffs.json", pending)
+}
+
+fn persist_range_fences(
+    data_path: &Path,
+    name: &str,
+    pending: &impl serde::Serialize,
+) -> RdbFileResult<()> {
     let root = crate::primary_replica_root(data_path);
     let bytes = serde_json::to_vec(pending)
         .map_err(|err| RdbFileError::InvalidOperation(err.to_string()))?;
-    write_bytes_atomically(&root.join("range-installs.json"), "install.tmp", &bytes)?;
+    write_bytes_atomically(&root.join(name), "install.tmp", &bytes)?;
     // An eviction must never follow an unconfirmed directory publication.
     #[cfg(unix)]
     {

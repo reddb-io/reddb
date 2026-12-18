@@ -108,6 +108,30 @@ pub(super) struct Reconciliation {
     cursor: AtomicU64,
     stable_since: AtomicU64,
     next_balance: AtomicU64,
+    displaced: Mutex<BTreeSet<String>>,
+    stable_term: AtomicU64,
+}
+
+impl Reconciliation {
+    pub(super) fn reset_stability(&self) {
+        self.stable_since.store(0, Ordering::Relaxed);
+        self.next_balance.store(0, Ordering::Relaxed);
+    }
+
+    pub(super) fn note_displacement(&self, collection: &str) {
+        self.displaced.lock().insert(collection.to_owned());
+        self.reset_stability();
+    }
+
+    fn balance_due(&self, now: u64, window: u64, term: u64) -> bool {
+        let since = self.stable_since.load(Ordering::Relaxed);
+        if since == 0 || self.stable_term.load(Ordering::Relaxed) != term {
+            self.stable_term.store(term, Ordering::Relaxed);
+            self.stable_since.store(now, Ordering::Relaxed);
+            return false;
+        }
+        now.saturating_sub(since) >= window && now >= self.next_balance.load(Ordering::Relaxed)
+    }
 }
 
 impl LiveClusterCoordinator {
@@ -197,31 +221,81 @@ impl LiveClusterCoordinator {
                     .is_ok()
                 {
                     tracing::info!(node_id = %peer.node_id, "cluster member admitted");
-                    state.stable_since.store(0, Ordering::Relaxed);
-                    state.next_balance.store(0, Ordering::Relaxed);
+                    state.reset_stability();
                     return;
                 }
             }
         }
         // Repair missing copies first. Avoid handing an owner back to a flapping pod.
         if live.len() != self.peers.read().len() {
-            state.stable_since.store(0, Ordering::Relaxed);
-            state.next_balance.store(0, Ordering::Relaxed);
+            state.reset_stability();
             return;
         }
-        let since = state.stable_since.load(Ordering::Relaxed);
-        if since == 0 {
-            state.stable_since.store(now, Ordering::Relaxed);
-            return;
-        }
-        if now.saturating_sub(since) < self.config.failover_unreachable_ms
-            || now < state.next_balance.load(Ordering::Relaxed)
-        {
+        if !state.balance_due(
+            now,
+            self.config.failover_unreachable_ms,
+            self.supervisor.current_term(),
+        ) {
             return;
         }
         state.next_balance.store(now + 10_000, Ordering::Relaxed);
         if let Err(error) = self.rebalance_cluster_online(None).await {
             tracing::warn!(%error, "automatic cluster rebalance deferred");
+        }
+    }
+
+    /// Dynamic membership does not imply continuous balancing. After the
+    /// missing copies are restored, move at most one existing range per quiet
+    /// repair pass. Never split a range or admit a peer on this path.
+    pub(super) async fn reconcile_return(self: &Arc<Self>, peers: &[String], term: u64) {
+        let state = &self.managed;
+        if state.displaced.lock().is_empty() {
+            return;
+        }
+        let Ok(_pass) = self.rebalance_pass.try_lock() else {
+            return;
+        };
+        if !self.supervisor.has_valid_cluster_lease() || self.supervisor.is_stopped() {
+            state.reset_stability();
+            return;
+        }
+        let now = self.booted_at.elapsed().as_millis() as u64;
+        if !state.balance_due(now, self.config.failover_unreachable_ms, term) {
+            return;
+        }
+        let Some(name) = state.displaced.lock().pop_first() else {
+            return;
+        };
+        let Ok(collection) = CollectionId::new(&name) else {
+            return;
+        };
+        let owner_move = next_rebalance_move(&self.catalog.read(), &collection, peers);
+        let progressed = if let Some((rid, target)) = owner_move {
+            match self.rebalance_range_online(&name, rid, &target).await {
+                Ok(_) => true,
+                Err(error) => {
+                    tracing::warn!(%error, collection = %name, "returning member rebalance deferred");
+                    false
+                }
+            }
+        } else {
+            // A later owner handoff can change the copy counts for a peer
+            // whose earlier collections already looked balanced. Finish all
+            // owner plans first, then use the whole catalog for mirror moves.
+            if !state.displaced.lock().is_empty() {
+                return;
+            }
+            let mut moved = Vec::new();
+            if self.rebalance_hot_mirrors(None, peers, &mut moved, 1).await {
+                return;
+            }
+            !moved.is_empty()
+        };
+        // Recheck against the next committed catalog, including after a
+        // transient failure. Avoid a tight RPC retry loop on a slow member.
+        state.displaced.lock().insert(name);
+        if !progressed {
+            state.next_balance.store(now + 10_000, Ordering::Relaxed);
         }
     }
 }
@@ -232,6 +306,35 @@ mod tests {
     use crate::replication::FailoverProfile;
 
     const PLACEMENT: &str = "a=h1/d1,b=h2/d2,c=h3/d3,d=h1/d4";
+
+    #[test]
+    fn returning_member_must_stay_live_in_one_leader_term() {
+        let state = Reconciliation::default();
+        state.note_displacement("events");
+        assert!(!state.balance_due(100, 450, 3));
+        state.reset_stability();
+        assert!(!state.balance_due(550, 450, 3));
+        assert!(!state.balance_due(1000, 450, 4));
+        assert!(!state.balance_due(1449, 450, 4));
+        assert!(state.balance_due(1450, 450, 4));
+        assert_eq!(state.displaced.lock().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn interrupted_auto_join_leaves_a_recheck_but_opt_out_does_not() {
+        let (peer, _, _) =
+            super::super::tests::two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
+        let joining = ClusterPeerInfo::data("node-4", "127.0.0.1:5004", "", "");
+        peer.prepare_joined_member(&joining, false).await.unwrap();
+        assert!(peer.managed.displaced.lock().is_empty());
+        let _pass = peer.rebalance_pass.lock().await;
+        tokio::select! {
+            biased;
+            result = peer.prepare_joined_member(&joining, true) => panic!("unexpected join: {result:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
+        assert_eq!(*peer.managed.displaced.lock(), BTreeSet::from(["kv".into()]));
+    }
 
     fn config() -> (ClusterConfig, SupervisorConfig) {
         let peers = ["a", "b", "c", "d"]

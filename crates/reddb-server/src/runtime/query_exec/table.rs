@@ -4989,6 +4989,31 @@ mod tests {
     }
 
     #[test]
+    fn vector_filters_match_projected_content() {
+        let rt = rt();
+        exec(&rt, "CREATE VECTOR products DIM 4 METRIC cosine");
+        let content = format!("sku-1|{}", "x".repeat(200_000));
+        for text in ["sku-10|other", content.as_str()] {
+            exec(
+                &rt,
+                &format!("INSERT INTO products VECTOR (dense,content) VALUES ([2,2,2,2],'{text}')"),
+            );
+        }
+        for predicate in [
+            format!("content = '{content}'"),
+            "content LIKE 'sku-1|%'".to_string(),
+            "dimension = 4 AND content LIKE 'sku-1|%'".to_string(),
+        ] {
+            let sql = format!("SELECT content FROM products WHERE {predicate} LIMIT 5");
+            let rows = text_values(&rt, &sql, "content");
+            assert_eq!(rows.len(), 1);
+            assert!(rows[0] == content);
+        }
+        let sql = "SELECT content FROM products WHERE content LIKE 'sku%'";
+        assert_eq!(text_values(&rt, sql, "content").len(), 2);
+    }
+
+    #[test]
     fn global_attribute_candidates_use_declared_columns_but_keep_dynamic_collections() {
         let rt = rt();
         exec(&rt, "CREATE TABLE travelers (passport TEXT, name TEXT)");

@@ -16,6 +16,7 @@ const RESULT_CACHE_TTL_KEY: &str = "runtime.result_cache.ttl_seconds";
 const RESULT_CACHE_CAPACITY_KEY: &str = "runtime.result_cache.capacity_entries";
 const RESULT_CACHE_PAYLOAD_MAGIC: &[u8; 8] = b"RDRC0003";
 const RESULT_CACHE_WRITE_QUIET_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
+pub(super) const FIRST_READ_L2_BYTES_MAX: usize = 64 * 1024;
 
 fn trim_result_cache(
     map: &mut HashMap<String, RuntimeResultCacheEntry>,
@@ -632,7 +633,10 @@ impl RedDBRuntime {
             let entry = cache.0.get(key)?;
             return (self.result_cache_entry_reusable(entry)
                 && entry.cached_at.elapsed().as_secs() < ttl)
-                .then(|| entry.result.clone());
+                .then(|| {
+                    entry.l2_ready.get_or_init(|| ());
+                    entry.result.clone()
+                });
         }
         // L2 can also reclaim an expired entry through the publication fence.
         let hit = self
@@ -661,6 +665,7 @@ impl RedDBRuntime {
             scopes,
             range: None,
             data_epoch,
+            l2_ready: std::sync::OnceLock::from(()),
         };
         // The lifecycle gate may close while the durable cache read is in
         // flight.  Re-check the decoded dependencies before publishing the
@@ -720,6 +725,7 @@ impl RedDBRuntime {
             }
             cache.4.iter().find_map(|key| {
                 let entry = cache.0.get(key)?;
+                entry.l2_ready.get()?;
                 (entry.data_epoch == epoch && entry.cached_at.elapsed().as_secs() < ttl)
                     .then(|| (key.clone(), entry.clone()))
             })
@@ -808,7 +814,7 @@ impl RedDBRuntime {
         // The statement keeps its result in memory only. Writing it to the
         // durable tier is a WAL append that waits for an fsync under the
         // publication fence, which a read must not pay for; the sweeper
-        // promotes the entry once writes have been quiet.
+        // promotes eligible entries once writes have been quiet.
         if cache.5.is_none() {
             cache.5 = Some(std::time::Instant::now() + RESULT_CACHE_WRITE_QUIET_PERIOD);
         }
@@ -1275,6 +1281,79 @@ mod crash_tests {
             runtime.inner.result_cache_hits.load(Ordering::Relaxed),
             hits + 2
         );
+    }
+
+    #[test]
+    fn large_result_needs_reuse_before_a_cache_wal_append() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        // checkpoint_delta_progress counts the external commit WAL. The
+        // default embedded, single-file profile stores its WAL elsewhere.
+        let mut runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(directory.path().join("attachments.rdb"))
+                .with_storage_profile(crate::StorageDeployPreset::Cluster.selection())
+                .expect("cluster storage")
+                .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped),
+        )
+        .expect("runtime");
+        runtime.stop_background_tasks_for_test();
+        runtime
+            .execute_query("CREATE TABLE attachments (id INT, payload TEXT)")
+            .expect("create table");
+        let payload = "x".repeat(250_000);
+        runtime
+            .execute_query(&format!(
+                "INSERT INTO attachments (id, payload) VALUES (1, '{payload}')"
+            ))
+            .expect("insert attachment");
+        let sql = "SELECT payload FROM attachments ORDER BY id";
+        let store = runtime.db().store();
+        let l2_bytes = || runtime.result_blob_cache().stats().l2_bytes_in_use();
+        let wal_bytes = || {
+            store
+                .checkpoint_delta_progress(0, None)
+                .expect("WAL progress")
+                .1
+        };
+        let sweep = || {
+            runtime.inner.result_blob_entries.write().5 = Some(std::time::Instant::now());
+            runtime.promote_volatile_result_cache_entry();
+        };
+
+        let first = runtime.execute_query(sql).expect("cold read");
+        assert_eq!(first.result.records.len(), 1);
+        assert!(first.result.retained_memory_bytes() >= payload.len());
+        let before = wal_bytes();
+        assert!(before > 0, "fixture needs the external cluster WAL");
+        assert_eq!(l2_bytes(), 0);
+        sweep();
+        assert_eq!(
+            (l2_bytes(), wal_bytes()),
+            (0, before),
+            "one-off read reached L2 or appended to the cluster WAL"
+        );
+
+        let hits = runtime.result_cache_metrics().0;
+        let second = runtime.execute_query(sql).expect("memory hit");
+        assert_eq!(runtime.result_cache_metrics().0, hits + 1);
+        assert_eq!(
+            second.result.records[0].get("payload"),
+            Some(&reddb_types::Value::Text(payload.into()))
+        );
+        assert_eq!(l2_bytes(), 0, "read synchronously promoted the result");
+        assert_eq!(wal_bytes(), before);
+        sweep();
+        assert!(l2_bytes() > 0, "sweeper skipped a reused result");
+        assert!(wal_bytes() > before, "no WAL append on L2 publication");
+
+        runtime
+            .execute_query("DELETE FROM attachments WHERE id = 1")
+            .expect("invalidate dependency");
+        assert!(runtime
+            .execute_query(sql)
+            .expect("fresh read")
+            .result
+            .records
+            .is_empty());
     }
 
     #[test]

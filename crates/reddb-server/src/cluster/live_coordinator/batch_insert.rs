@@ -41,13 +41,31 @@ async fn await_inventory(checks: impl Future<Output = bool>, stale: impl Fn() ->
     }
 }
 
+// Large SQL attachments can overlap a catalog sync on the owner and on
+// a mirror. Keep the dispatch deadline separate from both durability waits.
+pub(super) fn owner_ack_budget(managed: bool, sql_bytes: usize) -> Duration {
+    if !managed && sql_bytes > 64 * 1024 {
+        // Both mirrors can be checkpointing. Let the original delivery
+        // answer before declaring the outcome uncertain.
+        MIRROR_DELIVERY_TIMEOUT
+    } else {
+        Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS)
+    }
+}
+
 // The owner waits for a mirror *after* its local commit. Keep the original
-// reply alive for that nested wait on a managed, keyed DO NOTHING batch.
+// reply alive for that nested wait on unmanaged batches and managed
+// batches with a keyed DO NOTHING clause.
 // This budget never admits another attempt or extends the inventory probe.
-fn insert_reply_budget(deadline: Option<Instant>, keyed: bool, now: Instant) -> Option<Duration> {
+fn insert_reply_budget(
+    deadline: Option<Instant>,
+    keyed: bool,
+    now: Instant,
+    sql_bytes: usize,
+) -> Option<Duration> {
     let rpc = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
     let Some(end) = deadline else {
-        return Some(rpc);
+        return Some(owner_ack_budget(false, sql_bytes) * 2);
     };
     let remaining = end.checked_duration_since(now).filter(|d| !d.is_zero())?;
     Some(if keyed { remaining + rpc } else { remaining })
@@ -506,10 +524,11 @@ impl LiveClusterCoordinator {
         let timeout = deadline.map_or(Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS), |end| {
             end.saturating_duration_since(Instant::now())
         });
+        let sql_bytes = request.sql.len();
         let reply = self
             .supervisor
             .forward_query_with_budget(&peer.grpc_addr, request, timeout, || {
-                insert_reply_budget(deadline, keyed, Instant::now())
+                insert_reply_budget(deadline, keyed, Instant::now(), sql_bytes)
             })
             .await
             // Other fragments may have committed even on a connect error.
@@ -592,19 +611,50 @@ mod tests {
     }
 
     #[test]
+    fn unmanaged_batch_keeps_the_original_reply_for_one_mirror_wait() {
+        let rpc = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
+        for keyed in [false, true] {
+            assert_eq!(
+                insert_reply_budget(None, keyed, Instant::now(), 1024),
+                Some(rpc + rpc)
+            );
+        }
+    }
+
+    #[test]
+    fn attachment_ack_survives_overlapping_mirror_checkpoints() {
+        let rpc = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
+        // Both mirrors held writers during the same 250 kB insert. The second
+        // reply matters when the first mirror is unavailable.
+        let held = Duration::from_millis(11_487);
+        assert_eq!(owner_ack_budget(false, 64 * 1024), rpc);
+        assert_eq!(owner_ack_budget(true, 250_000), rpc);
+        // A 900 kB batch can be split into individual 100 kB receipts.
+        for bytes in [64 * 1024 + 1, 100_000, 128 * 1024, 250_000] {
+            let ack = owner_ack_budget(false, bytes);
+            assert!(ack > held);
+            assert_eq!(ack, MIRROR_DELIVERY_TIMEOUT);
+            for keyed in [false, true] {
+                let reply = insert_reply_budget(None, keyed, Instant::now(), bytes).unwrap();
+                assert!(reply >= Duration::from_millis(20_684) + ack);
+            }
+        }
+    }
+
+    #[test]
     fn keyed_batch_reserves_a_mirror_wait_without_reopening_admission() {
         let end = Instant::now();
         let before = end - Duration::from_millis(1);
         let rpc = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
-        let budget = insert_reply_budget(Some(end), true, before).unwrap();
+        let budget = insert_reply_budget(Some(end), true, before, 250_000).unwrap();
         assert_eq!(budget, rpc + Duration::from_millis(1));
         assert_eq!(
-            insert_reply_budget(Some(end), false, before),
+            insert_reply_budget(Some(end), false, before, 250_000),
             Some(Duration::from_millis(1))
         );
-        assert_eq!(insert_reply_budget(None, true, before), Some(rpc));
-        assert!(insert_reply_budget(Some(end), true, end).is_none());
-        assert!(insert_reply_budget(Some(end), true, end + rpc).is_none());
+        assert!(insert_reply_budget(Some(end), false, end, 250_000).is_none());
+        assert!(insert_reply_budget(Some(end), true, end, 250_000).is_none());
+        assert!(insert_reply_budget(Some(end), true, end + rpc, 250_000).is_none());
     }
 
     #[tokio::test]

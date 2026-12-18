@@ -356,6 +356,8 @@ struct SupervisorTracker {
     cluster_lease_deadline: Option<Instant>,
     peers_reachable: u32,
     peer_last_seen: HashMap<String, Instant>,
+    heartbeat_seq: u64,
+    peer_heartbeat_seq: HashMap<String, u64>,
     peer_range_watermarks: HashMap<(String, String, u64), (u64, u64, u64, bool)>,
     peer_watermark_requested_at: HashMap<String, Instant>,
     election_round: u64,
@@ -531,13 +533,16 @@ impl SupervisorNode {
                 }
             };
         let now = Instant::now();
-        let initial_cluster_lease = if config.mode == SupervisorMode::ShardedCluster
-            && inventory_id.is_none()
-        {
-            Some(now + Duration::from_millis(config.lease_window_ms.max(config.lease_safety_margin_ms)))
-        } else {
-            None
-        };
+        let initial_cluster_lease =
+            if config.mode == SupervisorMode::ShardedCluster && inventory_id.is_none() {
+                Some(
+                    now + Duration::from_millis(
+                        config.lease_window_ms.max(config.lease_safety_margin_ms),
+                    ),
+                )
+            } else {
+                None
+            };
         let mut initial_peer_seen = HashMap::new();
         for peer in &config.peers {
             if peer.id != config.node_id {
@@ -567,6 +572,8 @@ impl SupervisorNode {
                 cluster_lease_deadline: initial_cluster_lease,
                 peers_reachable: 0,
                 peer_last_seen: initial_peer_seen,
+                heartbeat_seq: 0,
+                peer_heartbeat_seq: HashMap::new(),
                 peer_range_watermarks: HashMap::new(),
                 peer_watermark_requested_at: HashMap::new(),
                 election_round: 0,
@@ -640,6 +647,8 @@ impl SupervisorNode {
                 cluster_lease_deadline: None,
                 peers_reachable: 0,
                 peer_last_seen: HashMap::new(),
+                heartbeat_seq: 0,
+                peer_heartbeat_seq: HashMap::new(),
                 peer_range_watermarks: HashMap::new(),
                 peer_watermark_requested_at: HashMap::new(),
                 election_round: 0,
@@ -866,12 +875,15 @@ impl SupervisorNode {
 
         for attempt in 0..5usize {
             if self.is_control_leader() {
-                let reply = self.handle_propose_control_plane_entry(proposal.clone()).await;
+                let reply = self
+                    .handle_propose_control_plane_entry(proposal.clone())
+                    .await;
                 if reply.committed {
                     return Ok(reply);
                 }
                 let is_not_leader = reply.error.contains("not leader");
-                if !reply.leader_addr.is_empty() && reply.leader_addr != self.config.advertise_addr {
+                if !reply.leader_addr.is_empty() && reply.leader_addr != self.config.advertise_addr
+                {
                     hint_addr = reply.leader_addr.clone();
                 }
                 last_reply = Some(reply);
@@ -1000,7 +1012,10 @@ impl SupervisorNode {
     /// This prevents a crashed-and-restarted candidate from forgetting its
     /// own self-vote and double-voting in `new_term`.
     pub fn persist_self_vote_and_term(&self, new_term: u64) -> Result<(), String> {
-        let ballot = self.inventory_id.as_ref().map(|_| self.managed_ballot.lock());
+        let ballot = self
+            .inventory_id
+            .as_ref()
+            .map(|_| self.managed_ballot.lock());
         if ballot
             .as_ref()
             .is_some_and(|last| self.competing_ballot(**last, new_term))
@@ -1159,7 +1174,8 @@ impl SupervisorNode {
     fn decorate_outbound<T>(&self, message: T) -> Request<T> {
         let mut req = self.outbound_auth.request(message);
         if let Some(id) = self.inventory_id() {
-            req.metadata_mut().insert("x-reddb-inventory", id.parse().expect("hex digest"));
+            req.metadata_mut()
+                .insert("x-reddb-inventory", id.parse().expect("hex digest"));
         }
         if let Some(secret) = &self.config.shared_secret {
             if let Ok(mut value) =
@@ -1195,7 +1211,10 @@ impl SupervisorNode {
                 ..Default::default()
             };
         }
-        let ballot = self.inventory_id.as_ref().map(|_| self.managed_ballot.lock());
+        let ballot = self
+            .inventory_id
+            .as_ref()
+            .map(|_| self.managed_ballot.lock());
         if ballot
             .as_ref()
             .is_some_and(|last| self.competing_ballot(**last, req.term))
@@ -1551,8 +1570,10 @@ impl SupervisorNode {
                                     new_leader_addr = %req.leader_addr,
                                     "heartbeat from higher-term leader received on primary; auto-demoting in-process"
                                 );
-                                let _ = runtime
-                                    .demote_to_replica_in_process(req.leader_addr.clone(), req.term);
+                                let _ = runtime.demote_to_replica_in_process(
+                                    req.leader_addr.clone(),
+                                    req.term,
+                                );
                             }
                         }
                         ReplicationRole::Replica { primary_addr } => {
@@ -1993,7 +2014,12 @@ impl SupervisorNode {
 
     fn voting_members(&self) -> Vec<Member> {
         if self.inventory_id.is_some() {
-            return self.config.peers.iter().map(SupervisorPeer::to_member).collect();
+            return self
+                .config
+                .peers
+                .iter()
+                .map(SupervisorPeer::to_member)
+                .collect();
         }
         let remotes = self.remote_peers();
         let mut members = Vec::with_capacity(remotes.len() + 1);
@@ -2064,7 +2090,7 @@ impl SupervisorNode {
         let mut last_seen_applied_lsn = self.heartbeat_applied_lsn();
         let mut current_election_timeout = self.next_election_timeout();
         let mut retry_after = Instant::now();
-        let mut predecessor: Option<(String, Instant, Instant)> = None;
+        let mut predecessor: Option<(String, Instant, u64)> = None;
         let mut prepared_contact = None;
         let mut preparation: Option<tokio::task::JoinHandle<()>> = None;
 
@@ -2081,8 +2107,8 @@ impl SupervisorNode {
                     let needed = quorum_threshold(&self.voting_members());
                     let now = Instant::now();
                     if acks >= needed {
-                        if let Some((ref id, contact, first_poll)) = predecessor {
-                            if self.retain_leader_contact(id, contact, first_poll) {
+                        if let Some((ref id, contact, baseline_seq)) = predecessor {
+                            if self.retain_leader_contact(id, contact, baseline_seq) {
                                 predecessor = None;
                             }
                         }
@@ -2190,22 +2216,17 @@ impl SupervisorNode {
                                     term,
                                     "cluster supervisor leader elected"
                                 );
-                                if self.inventory_id.is_some() {
-                                    predecessor = previous.map(|id| (id, contact, Instant::now()));
-                                    // Process the first quorum and peer reports in the leader path.
-                                    continue;
-                                }
-                                let _ = self.broadcast_heartbeat_once().await;
+                                let baseline_seq = self.tracker.lock().heartbeat_seq;
+                                predecessor = previous.map(|id| (id, contact, baseline_seq));
+                                // Process the first quorum and peer reports in the leader path.
+                                continue;
                             }
                             _ => {
                                 current_election_timeout = self.next_election_timeout();
-                                if self.inventory_id.is_some() {
-                                    // A failed pre-vote is not evidence that the old leader
-                                    // is alive. Back off only our own next campaign.
-                                    retry_after = Instant::now() + current_election_timeout;
-                                } else {
-                                    self.tracker.lock().last_leader_contact = Instant::now();
-                                }
+                                // A failed pre-vote is not evidence that the old leader
+                                // is alive. Back off only our own next campaign so we do
+                                // not falsify `last_leader_contact` for peer pre-votes.
+                                retry_after = Instant::now() + current_election_timeout;
                             }
                         }
                     }
@@ -2304,23 +2325,24 @@ impl SupervisorNode {
     // Count its silence during the election only after every other member
     // has reported fresh watermarks. Otherwise keep the full grace period.
     // Return false while a slow peer's report is still outstanding.
-    fn retain_leader_contact(&self, previous: &str, contact: Instant, first_poll: Instant) -> bool {
+    fn retain_leader_contact(&self, previous: &str, contact: Instant, baseline_seq: u64) -> bool {
         let peers = self.remote_peers();
         let mut tracker = self.tracker.lock();
         if !tracker.is_control_leader
+            || !tracker.peer_last_seen.contains_key(previous)
             || tracker
-                .peer_last_seen
+                .peer_heartbeat_seq
                 .get(previous)
-                .is_none_or(|t| *t >= first_poll)
+                .is_some_and(|&seq| seq > baseline_seq)
         {
             return true;
         }
         if peers.iter().any(|p| {
             p.id != previous
                 && tracker
-                    .peer_last_seen
+                    .peer_heartbeat_seq
                     .get(&p.id)
-                    .is_none_or(|t| *t < first_poll)
+                    .is_none_or(|&seq| seq <= baseline_seq)
         }) {
             return false;
         }
@@ -2373,7 +2395,10 @@ impl SupervisorNode {
         )
     }
 
-    async fn confirm_control_leadership(self: &Arc<Self>, marker: &DurableControlPlaneEntry) -> bool {
+    async fn confirm_control_leadership(
+        self: &Arc<Self>,
+        marker: &DurableControlPlaneEntry,
+    ) -> bool {
         let acks = self.broadcast_heartbeat(Some(marker), true).await;
         if acks < quorum_threshold(&self.voting_members()) {
             return false;
@@ -2477,7 +2502,8 @@ impl SupervisorNode {
                     if node.config.mode == SupervisorMode::ShardedCluster {
                         tracker.record_peer_watermarks(&peer.id, requested_at, term, reply);
                     }
-                    if node.inventory_id.is_some() && (!reply.accepted || reply.peer_id != peer.id) {
+                    if node.inventory_id.is_some() && (!reply.accepted || reply.peer_id != peer.id)
+                    {
                         let _ = tx_peer.send((peer, res));
                         return;
                     }
@@ -2486,7 +2512,12 @@ impl SupervisorNode {
                     } else {
                         reply.peer_id.clone()
                     };
-                    tracker.peer_last_seen.insert(responder_id.clone(), Instant::now());
+                    tracker.heartbeat_seq = tracker.heartbeat_seq.wrapping_add(1);
+                    let seq = tracker.heartbeat_seq;
+                    tracker.peer_heartbeat_seq.insert(responder_id.clone(), seq);
+                    tracker
+                        .peer_last_seen
+                        .insert(responder_id.clone(), Instant::now());
                 }
                 let _ = tx_peer.send((peer, res));
             });
@@ -2976,6 +3007,26 @@ impl SupervisorNode {
         }
     }
 
+    pub(crate) async fn send_transfer_range_rpc(
+        &self,
+        addr: &str,
+        req: ClusterBackfillRangeRequest,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let channel = self.peer_channel(addr, timeout).await?;
+        let mut client = RedDbSupervisorClient::new(channel);
+        let response =
+            tokio::time::timeout(timeout, client.transfer_range(self.decorate_outbound(req)))
+                .await
+                .map_err(|_| "owner transfer timed out".to_string())?
+                .map_err(|err| err.to_string())?
+                .into_inner();
+        if !response.ok {
+            return Err(response.error);
+        }
+        Ok(())
+    }
+
     pub async fn send_backfill_range_rpc(
         &self,
         addr: &str,
@@ -3246,8 +3297,11 @@ impl GrpcElectionTransport {
                         }
                         Ok(reply) if reply.granted => "granted",
                         Ok(reply) => match reply.refusal_reason.as_str() {
-                            r @ ("leader_alive" | "already_voted" | "watermark_not_covered"
-                            | "stale_term" | "not_voter") => r,
+                            r @ ("leader_alive"
+                            | "already_voted"
+                            | "watermark_not_covered"
+                            | "stale_term"
+                            | "not_voter") => r,
                             _ => "other_refusal",
                         },
                     };
@@ -3262,8 +3316,10 @@ impl GrpcElectionTransport {
                         "election vote response"
                     );
                     let decision = match response {
-                        Ok(reply) if reply.granted && reply.voter_term <= req_term
-                            && (n.inventory_id.is_none() || reply.voter_id == peer.id) =>
+                        Ok(reply)
+                            if reply.granted
+                                && reply.voter_term <= req_term
+                                && (n.inventory_id.is_none() || reply.voter_id == peer.id) =>
                         {
                             VoteDecision::Granted
                         }
@@ -3684,7 +3740,9 @@ mod tests {
 
     #[tokio::test]
     async fn committed_placement_unlocks_before_followers_finish_notification() {
-        use crate::cluster::live_coordinator::{ClusterCatalogEvent, ClusterConfig, LiveClusterCoordinator};
+        use crate::cluster::live_coordinator::{
+            ClusterCatalogEvent, ClusterConfig, LiveClusterCoordinator,
+        };
 
         let dir = tempfile::tempdir().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3754,7 +3812,10 @@ mod tests {
             // The writer cannot release the lock until the RPC finishes. Keep
             // a deadlock watchdog for this task, independent of host latency.
             PROBE_WATCHDOG
-                .scope(Duration::from_secs(60), check_inventory_during_publication())
+                .scope(
+                    Duration::from_secs(60),
+                    check_inventory_during_publication(),
+                )
                 .await;
         }
     }
@@ -3890,7 +3951,9 @@ mod tests {
             assert!(!node.has_valid_cluster_lease());
             assert!(!node.is_control_leader());
             assert!(node.verify_inbound_auth(&Default::default()).is_err());
-            assert!(node.verify_inbound_auth(node.decorate_outbound(()).metadata()).is_ok());
+            assert!(node
+                .verify_inbound_auth(node.decorate_outbound(()).metadata())
+                .is_ok());
             node.add_dynamic_peer(SupervisorPeer::data("worker", "http://worker:5001"));
             assert_eq!(node.voting_members().len(), 3);
             assert!(!node.is_voter("worker"));
@@ -4161,7 +4224,10 @@ mod tests {
             assert_eq!(reply.voter_term, 7);
         }
         assert!(node.persist_self_vote_and_term(6).is_err());
-        let SupervisorProfileInner::Data { last_vote_store, .. } = &node.profile else {
+        let SupervisorProfileInner::Data {
+            last_vote_store, ..
+        } = &node.profile
+        else {
             unreachable!()
         };
         let last = last_vote_store.load().unwrap();
@@ -4189,20 +4255,76 @@ mod tests {
         let poll = Instant::now();
         let grace = poll - Duration::from_millis(1);
         let contact = poll - Duration::from_secs(2);
+        let baseline_seq = 5;
         {
             let mut tracker = node.tracker.lock();
             tracker.is_control_leader = true;
+            tracker.heartbeat_seq = baseline_seq;
             tracker.peer_last_seen.insert("b".into(), grace);
             tracker.peer_last_seen.insert("c".into(), grace);
+            tracker.peer_heartbeat_seq.insert("b".into(), baseline_seq);
+            tracker.peer_heartbeat_seq.insert("c".into(), baseline_seq);
         }
-        assert!(!node.retain_leader_contact("b", contact, poll));
+        assert!(!node.retain_leader_contact("b", contact, baseline_seq));
         assert_eq!(node.tracker.lock().peer_last_seen["b"], grace);
-        node.tracker.lock().peer_last_seen.insert("c".into(), poll);
-        assert!(node.retain_leader_contact("b", contact, poll));
+        {
+            let mut tracker = node.tracker.lock();
+            tracker.peer_last_seen.insert("c".into(), poll);
+            tracker
+                .peer_heartbeat_seq
+                .insert("c".into(), baseline_seq + 1);
+        }
+        assert!(node.retain_leader_contact("b", contact, baseline_seq));
         assert_eq!(node.tracker.lock().peer_last_seen["b"], contact);
-        node.tracker.lock().peer_last_seen.insert("b".into(), poll);
-        assert!(node.retain_leader_contact("b", contact, poll));
+        {
+            let mut tracker = node.tracker.lock();
+            tracker.peer_last_seen.insert("b".into(), poll);
+            tracker
+                .peer_heartbeat_seq
+                .insert("b".into(), baseline_seq + 2);
+        }
+        assert!(node.retain_leader_contact("b", contact, baseline_seq));
         assert_eq!(node.tracker.lock().peer_last_seen["b"], poll);
+    }
+
+    #[tokio::test]
+    async fn dynamic_cluster_leader_failover_credits_predecessor_silence_without_clock_skew() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime =
+            RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join("dyn-leader.rdb")))
+                .unwrap();
+        let cfg = SupervisorConfig::from_failover_profile(
+            "node-1",
+            "http://node-1:5001",
+            ["node-1", "node-2", "node-3"]
+                .map(|id| SupervisorPeer::data(id, format!("http://{id}:5001")))
+                .into(),
+            FailoverProfile::AGGRESSIVE,
+        )
+        .with_mode(SupervisorMode::ShardedCluster);
+        let node = SupervisorNode::new_data(runtime, cfg);
+        assert!(node.inventory_id().is_none());
+        let same_tick = Instant::now();
+        let contact = same_tick - Duration::from_secs(12);
+        let baseline_seq = 0;
+        {
+            let mut tracker = node.tracker.lock();
+            tracker.is_control_leader = true;
+            tracker.peer_last_seen.insert("node-2".into(), same_tick);
+            tracker.peer_last_seen.insert("node-3".into(), same_tick);
+        }
+        // Surviving peer has not reported yet: keep full grace window.
+        assert!(!node.retain_leader_contact("node-3", contact, baseline_seq));
+        assert_eq!(node.tracker.lock().peer_last_seen["node-3"], same_tick);
+        // Surviving peer reports even on the same Instant tick: credit predecessor silence.
+        {
+            let mut tracker = node.tracker.lock();
+            tracker.heartbeat_seq = 1;
+            tracker.peer_heartbeat_seq.insert("node-2".into(), 1);
+            tracker.peer_last_seen.insert("node-2".into(), same_tick);
+        }
+        assert!(node.retain_leader_contact("node-3", contact, baseline_seq));
+        assert_eq!(node.tracker.lock().peer_last_seen["node-3"], contact);
     }
 
     #[test]

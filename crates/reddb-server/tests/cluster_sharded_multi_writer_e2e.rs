@@ -1135,6 +1135,21 @@ async fn three_node_automatic_hot_mirror_failover_zero_loss_and_stale_epoch_fenc
     let dead_node2 = nodes.remove(1);
     dead_node2.kill();
 
+    // Start both reads before the new catalog is available. Neither client
+    // retries. A partial scatter over the two surviving owners must not win.
+    let key = keys_n2[0];
+    let point_rt = nodes[0].runtime.clone();
+    let point = tokio::task::spawn_blocking(move || {
+        let sql = format!("SELECT id, balance FROM accounts WHERE id = {key}");
+        exec_sql(&point_rt, &sql)
+            .expect("point read during owner loss")
+            .result
+            .records
+            .len()
+    });
+    let scan_rt = nodes[1].runtime.clone();
+    let scan = tokio::task::spawn_blocking(move || read_count_star(&scan_rt, "accounts"));
+
     // Wait for automatic per-range hot-mirror failover on surviving nodes (node-1 & node-3).
     let failover_deadline = Instant::now() + Duration::from_secs(6);
     let mut promoted_owner = String::new();
@@ -1176,6 +1191,9 @@ async fn three_node_automatic_hot_mirror_failover_zero_loss_and_stale_epoch_fenc
 
     // 1. ZERO COMMITTED LOSS: verify EVERY single one of node-2's 30 rows is
     //    readable through surviving node-1 AND total COUNT(*) == 90!
+    let (found, total) = tokio::join!(point, scan);
+    assert_eq!(found.expect("point task"), 1);
+    assert_eq!(total.expect("scatter task"), 90);
     let rt0 = nodes[0].runtime.clone();
     let check_keys = keys_n2.clone();
     tokio::task::spawn_blocking(move || {
@@ -3056,6 +3074,275 @@ async fn auto_rebalance_on_join_eviction_and_four_node_rf3_self_healing() {
     }
 }
 
+struct GrpcOnlyNode {
+    stop: tokio::sync::oneshot::Sender<()>,
+    grpc_port: u16,
+    db_path: std::path::PathBuf,
+    runtime: RedDBRuntime,
+    supervisor: Arc<SupervisorNode>,
+    coordinator: Arc<LiveClusterCoordinator>,
+    grpc_task: tokio::task::JoinHandle<()>,
+}
+
+impl GrpcOnlyNode {
+    async fn shutdown(self) {
+        self.supervisor.stop();
+        let _ = self.stop.send(());
+        self.grpc_task.await.unwrap();
+        drop(self.coordinator);
+        drop(self.supervisor);
+        drop(self.runtime);
+        // Allow OS TCP listener & Windows file handle cleanup before re-binding.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+}
+
+async fn spawn_node(
+    node_id: &str,
+    grpc_port: u16,
+    grpc_listener: std::net::TcpListener,
+    db_path: std::path::PathBuf,
+    peers: Vec<ClusterPeerInfo>,
+) -> GrpcOnlyNode {
+    let grpc_addr = format!("http://127.0.0.1:{grpc_port}");
+    std::fs::create_dir_all(db_path.parent().unwrap()).expect("mkdir node");
+    let db_open = db_path.clone();
+    let runtime = tokio::task::spawn_blocking(move || {
+        RedDBRuntime::with_options(RedDBOptions::persistent(&db_open))
+    })
+    .await
+    .expect("join open")
+    .expect("open runtime");
+
+    let sup_peers: Vec<_> = peers
+        .iter()
+        .map(ClusterPeerInfo::to_supervisor_peer)
+        .collect();
+    let sup_cfg = SupervisorConfig::from_failover_profile(
+        node_id,
+        grpc_addr.clone(),
+        sup_peers,
+        FailoverProfile::AGGRESSIVE,
+    )
+    .with_mode(SupervisorMode::ShardedCluster)
+    .with_timings(40, 320, 60, 1800, 1300);
+    let supervisor = SupervisorNode::new_data(runtime.clone(), sup_cfg);
+    let cluster_cfg = ClusterConfig::new(
+        "chaos-cluster",
+        node_id,
+        grpc_addr,
+        String::new(),
+        String::new(),
+        peers,
+    )
+    .with_replication_factor(3)
+    .with_ranges_per_collection(6)
+    .with_default_commit_policy(CommitPolicy::Quorum)
+    .with_failover_unreachable_ms(450);
+    let coordinator = LiveClusterCoordinator::new(cluster_cfg, Arc::clone(&supervisor));
+    coordinator
+        .attach_runtime(runtime.clone(), tokio::runtime::Handle::current())
+        .unwrap();
+
+    let auth_store = Arc::new(AuthStore::new(AuthConfig {
+        require_auth: false,
+        ..AuthConfig::default()
+    }));
+    let grpc_server = RedDBGrpcServer::with_options(
+        runtime.clone(),
+        GrpcServerOptions {
+            bind_addr: format!("127.0.0.1:{grpc_port}"),
+            tls: None,
+        },
+        auth_store,
+    )
+    .with_supervisor(Arc::clone(&supervisor));
+    // Tonic spawns each accepted connection separately. Stopping just the
+    // listener leaves live channels holding the old runtime and database lock.
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let grpc_task = tokio::task::spawn_blocking(move || {
+        let server = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        server.block_on(async move {
+            tokio::select! {
+                result = grpc_server.serve_on(grpc_listener) => result.unwrap(),
+                _ = stopped => {}
+            }
+        });
+    });
+
+    GrpcOnlyNode {
+        stop,
+        grpc_port,
+        db_path,
+        runtime,
+        supervisor,
+        coordinator,
+        grpc_task,
+    }
+}
+
+/// A spare member makes RF3 whole before the failed owner returns. Recovery
+/// still needs to redistribute the existing ranges after the outage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn restored_rf3_rebalances_after_displaced_member_returns() {
+    check_return_balance(&["events"]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn restored_rf3_finishes_owner_moves_before_balancing_mirrors_across_collections() {
+    check_return_balance(&["events", "logs", "orders", "receipts"]).await;
+}
+
+async fn check_return_balance(tables: &'static [&'static str]) {
+    let dir = tempfile::tempdir().unwrap();
+    let listeners: Vec<_> = (0..4).map(|_| bind_free_tcp()).collect();
+    let peers: Vec<_> = listeners
+        .iter()
+        .enumerate()
+        .map(|(i, (_, port))| {
+            ClusterPeerInfo::data(
+                format!("node-{}", i + 1),
+                format!("http://127.0.0.1:{port}"),
+                "",
+                "",
+            )
+        })
+        .collect();
+    let mut nodes = Vec::new();
+    for ((listener, port), peer) in listeners.into_iter().zip(&peers) {
+        let path = dir.path().join(&peer.node_id).join("data.rdb");
+        nodes.push(spawn_node(&peer.node_id, port, listener, path, peers.clone()).await);
+    }
+    let mut deadline = Instant::now() + Duration::from_secs(8);
+    while !nodes.iter().any(|n| {
+        n.supervisor.is_control_leader() && n.supervisor.handle_status().peers_reachable == 3
+    }) {
+        assert!(
+            Instant::now() < deadline,
+            "four peers did not form a quorum"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let rt = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        for table in tables {
+            let ddl = format!(
+                "CREATE TABLE {table} (id BIGINT PRIMARY KEY, body TEXT) PARTITION BY HASH (id)"
+            );
+            exec_sql(&rt, &ddl).unwrap();
+        }
+        for id in 1..=60 {
+            exec_sql(
+                &rt,
+                &format!("INSERT INTO events (id, body) VALUES ({id}, 'initial')"),
+            )
+            .unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    let old = nodes.pop().unwrap();
+    let port = old.grpc_port;
+    let path = old.db_path.clone();
+    assert!(old
+        .coordinator
+        .build_topology_reply("events")
+        .ranges
+        .iter()
+        .any(|r| r.owner_id == "node-4"));
+    old.shutdown().await;
+    deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let placement = nodes[0].coordinator.build_topology_reply("");
+        if placement.ranges.len() == 6 * tables.len()
+            && placement.ranges.iter().all(|r| {
+                r.owner_id != "node-4"
+                    && r.hot_mirror_replicas.len() == 2
+                    && !r.hot_mirror_replicas.iter().any(|m| m == "node-4")
+            })
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "RF3 did not heal during the outage"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let rt = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        exec_sql(&rt, "INSERT INTO events (id, body) VALUES (61, 'down')").unwrap();
+        exec_sql(&rt, "DELETE FROM events WHERE id = 1").unwrap();
+    })
+    .await
+    .unwrap();
+    let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    nodes.push(spawn_node("node-4", port, listener, path, peers).await);
+    deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let balanced = nodes.iter().all(|n| {
+            let mut copies = [0usize; 4];
+            for table in tables {
+                let placement = n.coordinator.build_topology_reply(table);
+                let mut owners = [0usize; 4];
+                for r in &placement.ranges {
+                    if r.hot_mirror_replicas.len() != 2 {
+                        return false;
+                    }
+                    for (i, peer) in n.coordinator.config().peers.iter().enumerate() {
+                        let owns = r.owner_id == peer.node_id;
+                        owners[i] += usize::from(owns);
+                        copies[i] +=
+                            usize::from(owns || r.hot_mirror_replicas.contains(&peer.node_id));
+                    }
+                }
+                owners.sort_unstable();
+                if owners != [1, 1, 2, 2] {
+                    return false;
+                }
+            }
+            copies.sort_unstable();
+            copies[3] - copies[0] <= 1
+        });
+        if balanced {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "healthy RF3 left a returning member idle"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for node in &nodes {
+        let rt = node.runtime.clone();
+        tokio::task::spawn_blocking(move || {
+            assert_eq!(read_count_star(&rt, "events"), 60);
+            assert!(exec_sql(&rt, "SELECT id FROM events WHERE id = 1")
+                .unwrap()
+                .result
+                .records
+                .is_empty());
+            assert_eq!(
+                exec_sql(&rt, "SELECT id FROM events WHERE id = 61")
+                    .unwrap()
+                    .result
+                    .records
+                    .len(),
+                1
+            );
+        })
+        .await
+        .unwrap();
+    }
+    for node in nodes {
+        node.shutdown().await;
+    }
+}
+
 /// Phase F Pillar 2B (Node Crash & Restart Chaos Test):
 /// 3-node RF=3 QUORUM cluster -> write 60 rows -> hard-kill `node-2` ->
 /// keep writing 40 NEW rows AND deleting 10 OLD rows while `node-2` is down ->
@@ -3066,99 +3353,6 @@ async fn auto_rebalance_on_join_eviction_and_four_node_rf3_self_healing() {
 /// kill of `node-3` with 0 data loss!
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn chaos_kill_write_while_down_restart_and_auto_rejoin_catchup() {
-    struct GrpcOnlyNode {
-        grpc_port: u16,
-        db_path: std::path::PathBuf,
-        runtime: RedDBRuntime,
-        supervisor: Arc<SupervisorNode>,
-        coordinator: Arc<LiveClusterCoordinator>,
-        grpc_task: tokio::task::JoinHandle<()>,
-    }
-
-    impl GrpcOnlyNode {
-        async fn shutdown(self) {
-            self.supervisor.stop();
-            self.grpc_task.abort();
-            let _ = self.grpc_task.await;
-            drop(self.coordinator);
-            drop(self.supervisor);
-            drop(self.runtime);
-            // Allow OS TCP listener & Windows file handle cleanup before re-binding.
-            tokio::time::sleep(Duration::from_millis(120)).await;
-        }
-    }
-
-    async fn spawn_node(
-        node_id: &str,
-        grpc_port: u16,
-        grpc_listener: std::net::TcpListener,
-        db_path: std::path::PathBuf,
-        peers: Vec<ClusterPeerInfo>,
-    ) -> GrpcOnlyNode {
-        let grpc_addr = format!("http://127.0.0.1:{grpc_port}");
-        std::fs::create_dir_all(db_path.parent().unwrap()).expect("mkdir node");
-        let db_open = db_path.clone();
-        let runtime = tokio::task::spawn_blocking(move || {
-            RedDBRuntime::with_options(RedDBOptions::persistent(&db_open))
-        })
-        .await
-        .expect("join open")
-        .expect("open runtime");
-
-        let sup_peers: Vec<_> = peers.iter().map(ClusterPeerInfo::to_supervisor_peer).collect();
-        let sup_cfg = SupervisorConfig::from_failover_profile(
-            node_id,
-            grpc_addr.clone(),
-            sup_peers,
-            FailoverProfile::AGGRESSIVE,
-        )
-        .with_mode(SupervisorMode::ShardedCluster)
-        .with_timings(40, 320, 60, 1800, 1300);
-        let supervisor = SupervisorNode::new_data(runtime.clone(), sup_cfg);
-        let cluster_cfg = ClusterConfig::new(
-            "chaos-cluster",
-            node_id,
-            grpc_addr,
-            String::new(),
-            String::new(),
-            peers,
-        )
-        .with_replication_factor(3)
-        .with_ranges_per_collection(6)
-        .with_default_commit_policy(CommitPolicy::Quorum)
-        .with_failover_unreachable_ms(450);
-        let coordinator = LiveClusterCoordinator::new(cluster_cfg, Arc::clone(&supervisor));
-        coordinator
-            .attach_runtime(runtime.clone(), tokio::runtime::Handle::current())
-            .unwrap();
-
-        let auth_store = Arc::new(AuthStore::new(AuthConfig {
-            require_auth: false,
-            ..AuthConfig::default()
-        }));
-        let grpc_server = RedDBGrpcServer::with_options(
-            runtime.clone(),
-            GrpcServerOptions {
-                bind_addr: format!("127.0.0.1:{grpc_port}"),
-                tls: None,
-            },
-            auth_store,
-        )
-        .with_supervisor(Arc::clone(&supervisor));
-        let grpc_task = tokio::spawn(async move {
-            let _ = grpc_server.serve_on(grpc_listener).await;
-        });
-
-        GrpcOnlyNode {
-            grpc_port,
-            db_path,
-            runtime,
-            supervisor,
-            coordinator,
-            grpc_task,
-        }
-    }
-
     let dir = tempfile::tempdir().expect("tempdir");
     let mut listeners = Vec::new();
     let mut peers = Vec::new();
@@ -3296,7 +3490,16 @@ async fn chaos_kill_write_while_down_restart_and_auto_rejoin_catchup() {
                 cnt
             })
             .unwrap_or(0);
-        if rf3_ok && n2_physical_rows == 90 {
+        // With no spare peer, all three members can have every row while
+        // the returning peer is left serving zero primary ranges.
+        let balanced = peers.iter().all(|peer| {
+            topo.ranges
+                .iter()
+                .filter(|r| r.owner_id == peer.node_id)
+                .count()
+                == 2
+        });
+        if rf3_ok && n2_physical_rows == 90 && balanced {
             healed_exact = true;
             break;
         }
@@ -3319,7 +3522,7 @@ async fn chaos_kill_write_while_down_restart_and_auto_rejoin_catchup() {
         .unwrap_or(0);
     assert!(
         healed_exact,
-        "restarted node-2 must auto-heal back to RF=3 and exact 90 physical rows (no deleted-row resurrection!); \
+        "restarted node-2 must reach two primary ranges, RF=3 and exactly 90 physical rows (no deleted-row resurrection!); \
          n2_rows={last_n2_rows}, leaders=[{},{},{}], healed=[{},{},{}], n1_rf={:?}, n3_rf={:?}, n2_wms={:?}, ranges={:?}",
         nodes[0].supervisor.is_control_leader(),
         nodes[1].supervisor.is_control_leader(),

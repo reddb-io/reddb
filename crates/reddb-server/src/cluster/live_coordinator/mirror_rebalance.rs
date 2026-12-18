@@ -13,14 +13,62 @@ fn same_grpc_authority(left: &str, right: &str) -> bool {
 
 #[derive(Default)]
 pub(super) struct RangeWriteState {
+    // Registered under the range lock. A writer can finish its remote wait
+    // (including any rollback) without reacquiring that lock on success.
+    awaiting_acks: Arc<AtomicU64>,
+    rollbacks: u64,
     // Serialize snapshot streams for the same range, not unrelated vacancies.
     replacement: Arc<tokio::sync::Mutex<()>>,
     // Keep shipping to both sets if a proposal's outcome is unknown. A
     // committed version change resolves the ambiguity, including after a retry.
     pending: Option<(u64, String)>,
+    // A lost proposal reply does not prove that the old owner can write.
+    // Only a committed placement change releases the fence.
+    handoff: Option<(u64, Instant)>,
+}
+
+pub(super) struct PendingRangeAck(Arc<AtomicU64>);
+
+impl Drop for PendingRangeAck {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
 }
 
 impl RangeWriteState {
+    pub(super) fn await_ack(&self) -> PendingRangeAck {
+        self.awaiting_acks.fetch_add(1, Ordering::Relaxed);
+        PendingRangeAck(Arc::clone(&self.awaiting_acks))
+    }
+
+    pub(super) fn note_rollback(&mut self) {
+        // Deleting an aborted insert changes the image without advancing LSN.
+        self.rollbacks += 1;
+    }
+
+    pub(super) fn handoff_revision(&self) -> RedDBResult<u64> {
+        if self.awaiting_acks.load(Ordering::Acquire) != 0 {
+            return Err(RedDBError::InvalidOperation(
+                "range writes awaiting mirror acknowledgement".into(),
+            ));
+        }
+        Ok(self.rollbacks)
+    }
+
+    pub(super) fn fence_handoff(
+        &mut self,
+        version: u64,
+        revision: u64,
+        copied_lsn: u64,
+        current_lsn: u64,
+    ) -> RedDBResult<()> {
+        if self.handoff_revision()? != revision || copied_lsn != current_lsn {
+            return Err(RedDBError::InvalidOperation("range changed during handoff".into()));
+        }
+        self.handoff = Some((version, Instant::now()));
+        Ok(())
+    }
+
     pub(super) fn required_acks(
         range: &RangeOwnership,
         policy: CommitPolicy,
@@ -42,6 +90,23 @@ impl RangeWriteState {
         range: &RangeOwnership,
         policy: CommitPolicy,
     ) -> RedDBResult<(Vec<String>, usize)> {
+        if let Some((version, last)) = &mut self.handoff {
+            if range.version().value() <= *version {
+                // If the proposal was cancelled or rejected, re-propose the
+                // current placement at v+1. Only log replay can release v.
+                if range.version().value() == *version
+                    && last.elapsed() >= Duration::from_millis(CATALOG_SYNC_WAIT_MS)
+                    && coord.supervisor.has_valid_cluster_lease()
+                {
+                    *last = Instant::now();
+                    coord.resolve_handoff(range);
+                }
+                return Err(RedDBError::ReadOnly(
+                    "stale ownership epoch during range transfer".into(),
+                ));
+            }
+            self.handoff = None;
+        }
         let peers = coord.peers.read();
         let mut addrs: Vec<String> = Vec::with_capacity(range.hot_mirror_replicas().len());
         for id in range.hot_mirror_replicas() {
@@ -213,7 +278,7 @@ impl LiveClusterCoordinator {
             }
             let target = &coord.config.node_id;
             let result = coord
-                .backfill_range_from_source(&range, target, Some(range.version().value()))
+                .backfill_range_from_source(&range, target, Some(range.version().value()), None)
                 .await;
             let range_id = range.range_id().value();
             match result {
@@ -235,15 +300,22 @@ impl LiveClusterCoordinator {
         }
     }
 
+    /// True only when the planner found no work on the initial catalog.
     pub(super) async fn rebalance_hot_mirrors(
         self: &Arc<Self>,
         filter: Option<&str>,
         peers: &[String],
         moved: &mut Vec<WireRangeOwnership>,
-    ) {
+        limit: usize,
+    ) -> bool {
         let mut attempted = BTreeMap::new();
-        for _ in 0..64 {
+        for _ in 0..limit {
             self.sync_from_supervisor_log();
+            // A later join queued a fresh plan. Do not copy the remaining
+            // mirrors to a placement that already excludes new data peers.
+            if self.peers.read().values().filter(|p| !p.is_witness).count() != peers.len() {
+                return false;
+            }
             if self.supervisor.is_control_leader() {
                 let recent = self.supervisor.recently_seen_peers(Duration::from_millis(
                     self.config.failover_unreachable_ms,
@@ -262,7 +334,7 @@ impl LiveClusterCoordinator {
                 &attempted,
                 &self.failure_domains,
             ) else {
-                break;
+                return attempted.is_empty();
             };
             attempted
                 .entry(req.collection.clone())
@@ -282,7 +354,9 @@ impl LiveClusterCoordinator {
                     .send_backfill_range_rpc(
                         &owner.grpc_addr,
                         req,
-                        Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS * 2),
+                        // This RPC includes the complete snapshot stream and
+                        // the owner's catalog proposal, not just one chunk.
+                        BACKFILL_TIMEOUT,
                     )
                     .await
             };
@@ -304,14 +378,15 @@ impl LiveClusterCoordinator {
                     break;
                 }
                 if current.is_none_or(|r| r.version() >= expected.version()) {
-                    return;
+                    return false;
                 }
                 if Instant::now() >= deadline {
-                    return;
+                    return false;
                 }
                 tokio::time::sleep(Duration::from_millis(15)).await;
             }
         }
+        false
     }
 
     // The first snapshot chunk resets the target. Check the owner's existing
@@ -398,6 +473,7 @@ impl LiveClusterCoordinator {
                     &target.node_id,
                     &target.grpc_addr,
                     req.replace_mirror_id.is_empty(),
+                    None,
                 )
                 .await?
             }
@@ -425,6 +501,56 @@ impl LiveClusterCoordinator {
             return Err(RedDBError::Internal(reply.error));
         }
         Ok(snapshot)
+    }
+}
+
+impl LiveClusterCoordinator {
+    pub(super) fn persist_handoff_fence(
+        &self,
+        path: &std::path::Path,
+        collection: &str,
+        range_id: u64,
+        version: u64,
+    ) -> RedDBResult<()> {
+        let mut fences = self.handoff_fences.lock();
+        fences.entry(collection.to_owned()).or_default().insert(range_id, version);
+        reddb_file::control_store::persist_range_handoffs(path, &fences)
+            .map_err(|e| RedDBError::Internal(format!("persist owner fence: {e}")))
+    }
+
+    pub(super) fn restore_handoff_fences(&self, path: &std::path::Path) -> Result<(), String> {
+        let fences = reddb_file::control_store::load_range_handoffs(path)
+            .map_err(|e| e.to_string())?;
+        for (collection, entries) in &fences {
+            for (&id, &version) in entries {
+                self.range_write_lock(collection, id).lock().handoff =
+                    Some((version, Instant::now()));
+            }
+        }
+        *self.handoff_fences.lock() = fences;
+        Ok(())
+    }
+
+    fn resolve_handoff(&self, range: &RangeOwnership) {
+        let Some(handle) = self.tokio_handle.get() else {
+            return;
+        };
+        if range.owner() != &self.local_identity || self.supervisor.is_stopped() {
+            return;
+        }
+        let barrier = range.update_replicas(range.hot_mirror_replicas().to_vec());
+        let event = ClusterCatalogEvent::UpdateRange {
+            range: WireRangeOwnership::from_range(&barrier),
+        };
+        let supervisor = Arc::clone(&self.supervisor);
+        handle.spawn(async move {
+            let Ok(payload) = serde_json::to_vec(&event) else {
+                return;
+            };
+            let _ = supervisor
+                .propose_to_leader(DurableControlPlaneKind::OwnershipTransition, payload)
+                .await;
+        });
     }
 }
 
@@ -466,6 +592,93 @@ mod tests {
             mirrors.iter().copied().map(node_identity_for_id),
             PlacementMetadata::with_replication_factor(rf),
         )
+    }
+
+    #[test]
+    fn restart_retains_an_uncertain_owner_fence_until_a_committed_version_supersedes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("owner.rdb");
+        let old = range(3, &["b", "c"]);
+        let id = old.range_id().value();
+        let name = old.collection().as_str();
+        let version = old.version().value();
+        let source = coordinator();
+        source.persist_handoff_fence(&path, name, id, version).unwrap();
+        drop(source);
+
+        let recovered = coordinator();
+        recovered.restore_handoff_fences(&path).unwrap();
+        let lock = recovered.range_write_lock(name, id);
+        let mut state = lock.lock();
+        for policy in [CommitPolicy::Quorum, CommitPolicy::Local] {
+            let err = state.targets(&recovered, &old, policy).unwrap_err();
+            assert!(is_transient_epoch_transition_error(&err));
+        }
+        let barrier = old.update_replicas(old.hot_mirror_replicas().to_vec());
+        assert_eq!(barrier.epoch(), old.epoch());
+        assert!(state.targets(&recovered, &barrier, CommitPolicy::Quorum).is_ok());
+    }
+
+    #[test]
+    fn handoff_rejects_writes_after_snapshot_and_fences_an_uncertain_commit() {
+        let coord = coordinator();
+        let old = range(3, &["b", "c"]);
+        let version = old.version().value();
+        let mut state = RangeWriteState::default();
+        // A write to the old quorum advanced LSN after the snapshot was taken.
+        assert!(state.fence_handoff(version, 0, 60, 61).is_err());
+        assert!(state.targets(&coord, &old, CommitPolicy::Quorum).is_ok());
+        state.fence_handoff(version, 0, 61, 61).unwrap();
+        for policy in [CommitPolicy::Quorum, CommitPolicy::Local] {
+            let err = state.targets(&coord, &old, policy).unwrap_err();
+            assert!(is_transient_epoch_transition_error(&err));
+        }
+        let new = old.update_replicas(old.hot_mirror_replicas().to_vec());
+        assert!(state.targets(&coord, &new, CommitPolicy::Quorum).is_ok());
+    }
+
+    #[test]
+    fn handoff_waits_for_every_ack_and_rejects_a_rolled_back_snapshot_at_the_same_lsn() {
+        let mut state = RangeWriteState::default();
+        let before = state.handoff_revision().unwrap();
+        let first = state.await_ack();
+        let second = state.await_ack();
+        assert!(state.handoff_revision().is_err());
+        drop(first);
+        assert!(state.fence_handoff(1, before, 61, 61).is_err());
+        state.note_rollback();
+        drop(second);
+        assert!(state.fence_handoff(1, before, 61, 61).is_err());
+        assert!(state.handoff.is_none());
+        let fresh = state.handoff_revision().unwrap();
+        state.fence_handoff(1, fresh, 61, 61).unwrap();
+    }
+
+    #[tokio::test]
+    async fn newer_membership_supersedes_the_previous_mirror_pass() {
+        let coord = coordinator();
+        let peers: Vec<_> = coord
+            .peers
+            .read()
+            .values()
+            .filter(|p| !p.is_witness)
+            .map(|p| p.node_id.clone())
+            .collect();
+        let mut moved = Vec::new();
+        assert!(
+            coord
+                .rebalance_hot_mirrors(None, &peers, &mut moved, 1)
+                .await
+        );
+        coord.apply_catalog_event(ClusterCatalogEvent::JoinMember {
+            peer: ClusterPeerInfo::data("new", "127.0.0.1:5010", "", ""),
+        });
+        assert!(
+            !coord
+                .rebalance_hot_mirrors(None, &peers, &mut moved, 1)
+                .await
+        );
+        assert!(moved.is_empty());
     }
 
     #[test]

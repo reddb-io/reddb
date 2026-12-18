@@ -948,6 +948,9 @@ struct RuntimeResultCacheEntry {
     scopes: HashSet<String>,
     range: Option<crate::storage::unified::store::ResultCacheRange>,
     data_epoch: u64,
+    // Large results need a valid memory hit before background persistence.
+    // Keep the marker on the entry so replacement or eviction resets it.
+    l2_ready: std::sync::OnceLock<()>,
 }
 
 /// Stable metric names for the query/graph-analytics result cache
