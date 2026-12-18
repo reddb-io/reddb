@@ -3946,7 +3946,12 @@ impl RedDBRuntime {
             QueryExpr::QueueCommand(ref cmd) => self.with_deferred_store_wal_if_transaction(|| {
                 self.execute_queue_command(query_str, cmd)
             }),
+            QueryExpr::QueueSelect(ref q) => self.execute_queue_select(query_str, q),
             QueryExpr::KvCommand(ref cmd) => self.execute_kv_command(query_str, cmd),
+            QueryExpr::ConfigCommand(ref cmd) => self.execute_config_command(query_str, cmd),
+            QueryExpr::ProbabilisticCommand(ref cmd) => {
+                self.execute_probabilistic_command(query_str, cmd)
+            }
             QueryExpr::SearchCommand(ref cmd) => self.execute_search_command(query_str, cmd),
             QueryExpr::Ask(ref ask) => self.execute_ask(query_str, ask),
             _ => Err(RedDBError::Query(format!(

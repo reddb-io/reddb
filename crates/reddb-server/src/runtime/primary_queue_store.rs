@@ -914,6 +914,12 @@ fn delete_message_with_state(
         .delete(queue, entity_id)
         .map_err(|_| QueueStoreError::UnknownQueue(queue.to_string()))?;
     if let Some(runtime) = runtime {
+        let _ = runtime.cdc_emit(
+            crate::replication::cdc::ChangeOperation::Delete,
+            queue,
+            entity_id.raw(),
+            "queue_message",
+        );
         super::impl_queue::forget_queue_message_lock(runtime, queue, entity_id);
     }
     Ok(())

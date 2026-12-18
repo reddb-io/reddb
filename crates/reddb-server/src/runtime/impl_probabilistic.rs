@@ -11,6 +11,16 @@ const PROB_HLL_STATE_PREFIX: &str = "probabilistic.hll.";
 const PROB_SKETCH_STATE_PREFIX: &str = "probabilistic.sketch.";
 const PROB_FILTER_STATE_PREFIX: &str = "probabilistic.filter.";
 const PROB_ENCODING_MARKER_KEY: &str = "probabilistic.state_encoding";
+const PROB_STATE_KIND_FIELD: &str = "prob_kind";
+
+fn prob_kind_tag_for_prefix(prefix: &str) -> Option<&'static str> {
+    match prefix {
+        PROB_HLL_STATE_PREFIX => Some("hll"),
+        PROB_SKETCH_STATE_PREFIX => Some("sketch"),
+        PROB_FILTER_STATE_PREFIX => Some("filter"),
+        _ => None,
+    }
+}
 const PROB_ENCODING_RAW_V1: &str = "raw-v1";
 const PROB_WAL_KIND_HLL: u8 = 1;
 const PROB_WAL_KIND_SKETCH: u8 = 2;
@@ -195,8 +205,213 @@ impl RedDBRuntime {
         if migrated_legacy_hex {
             self.persist_probabilistic_encoding_marker()?;
         }
+        self.load_probabilistic_collection_states()?;
         self.apply_replayed_probabilistic_deltas()?;
         Ok(())
+    }
+
+    fn load_probabilistic_collection_states(&self) -> RedDBResult<()> {
+        let db = self.inner.db.snapshot();
+        let store = db.store();
+        let snapshot = db.catalog_model_snapshot();
+        for coll in snapshot.collections {
+            let model = coll.declared_model.unwrap_or(coll.model);
+            if !matches!(
+                model,
+                crate::catalog::CollectionModel::Hll
+                    | crate::catalog::CollectionModel::Sketch
+                    | crate::catalog::CollectionModel::Filter
+            ) {
+                continue;
+            }
+            let Some(manager) = store.get_collection(&coll.name) else {
+                continue;
+            };
+            let mut latest: Option<(u64, String, Vec<u8>)> = None;
+            manager.try_for_each_entity(usize::MAX, |entity| {
+                let EntityData::Row(row) = &entity.data else {
+                    return true;
+                };
+                let Some(named) = &row.named else {
+                    return true;
+                };
+                let Some(Value::Text(kind)) = named.get(PROB_STATE_KIND_FIELD) else {
+                    return true;
+                };
+                let Some(Value::Blob(bytes)) = named.get("value") else {
+                    return true;
+                };
+                let id = entity.id.raw();
+                if latest.as_ref().is_none_or(|(prev, _, _)| id > *prev) {
+                    latest = Some((id, kind.to_string(), bytes.clone()));
+                }
+                true
+            })?;
+            if let Some((_, kind, bytes)) = latest {
+                self.install_probabilistic_state(&kind, &coll.name, Some(&bytes));
+            }
+        }
+        Ok(())
+    }
+
+    fn install_probabilistic_state(&self, kind: &str, name: &str, bytes: Option<&[u8]>) {
+        match (kind, bytes) {
+            ("hll", Some(raw)) => {
+                if let Some(hll) =
+                    crate::storage::primitives::hyperloglog::HyperLogLog::from_bytes(raw.to_vec())
+                {
+                    let mut hlls = probabilistic_write(
+                        &self.inner.probabilistic.hlls,
+                        "probabilistic HLL store",
+                    );
+                    hlls.insert(name.to_string(), hll);
+                    if self.inner.db.snapshot().collection_contract(name).is_none() {
+                        let _ = self.create_probabilistic_catalog_entry(
+                            name,
+                            crate::catalog::CollectionModel::Hll,
+                        );
+                    }
+                }
+            }
+            ("hll", None) => {
+                let mut hlls =
+                    probabilistic_write(&self.inner.probabilistic.hlls, "probabilistic HLL store");
+                hlls.remove(name);
+                let _ = self.drop_probabilistic_catalog_entry(name);
+            }
+            ("sketch", Some(raw)) => {
+                if let Some(sketch) =
+                    crate::storage::primitives::count_min_sketch::CountMinSketch::from_bytes(raw)
+                {
+                    let mut sketches = probabilistic_write(
+                        &self.inner.probabilistic.sketches,
+                        "probabilistic sketch store",
+                    );
+                    sketches.insert(name.to_string(), sketch);
+                    if self.inner.db.snapshot().collection_contract(name).is_none() {
+                        let _ = self.create_probabilistic_catalog_entry(
+                            name,
+                            crate::catalog::CollectionModel::Sketch,
+                        );
+                    }
+                }
+            }
+            ("sketch", None) => {
+                let mut sketches = probabilistic_write(
+                    &self.inner.probabilistic.sketches,
+                    "probabilistic sketch store",
+                );
+                sketches.remove(name);
+                let _ = self.drop_probabilistic_catalog_entry(name);
+            }
+            ("filter", Some(raw)) => {
+                if let Some(filter) =
+                    crate::storage::primitives::cuckoo_filter::CuckooFilter::from_bytes(raw)
+                {
+                    let mut filters = probabilistic_write(
+                        &self.inner.probabilistic.filters,
+                        "probabilistic filter store",
+                    );
+                    filters.insert(name.to_string(), filter);
+                    if self.inner.db.snapshot().collection_contract(name).is_none() {
+                        let _ = self.create_probabilistic_catalog_entry(
+                            name,
+                            crate::catalog::CollectionModel::Filter,
+                        );
+                    }
+                }
+            }
+            ("filter", None) => {
+                let mut filters = probabilistic_write(
+                    &self.inner.probabilistic.filters,
+                    "probabilistic filter store",
+                );
+                filters.remove(name);
+                let _ = self.drop_probabilistic_catalog_entry(name);
+            }
+            _ => {}
+        }
+    }
+
+    /// Synchronize replica / hot-mirror in-memory auxiliary state and collection
+    /// contracts whenever logical replication or cluster mirroring applies a
+    /// `Config`, `Queue`, `HLL`, `Sketch`, or `Filter` record.
+    pub(crate) fn sync_replicated_aux_state(
+        &self,
+        collection: &str,
+        entity_id: u64,
+        entity_kind: &str,
+        operation: crate::replication::cdc::ChangeOperation,
+    ) {
+        if operation == crate::replication::cdc::ChangeOperation::Delete {
+            return;
+        }
+        if entity_kind == "config_row" {
+            let _ = self.ensure_config_collection(collection);
+            return;
+        }
+        if entity_kind == "queue_meta" || collection == super::queue_storage_index::META_COLLECTION {
+            self.sync_replicated_queue_meta(entity_id);
+            return;
+        }
+        if entity_kind == "queue_message" {
+            self.ensure_replicated_queue_contract(collection);
+            return;
+        }
+        let store = self.inner.db.snapshot().store();
+        let Some(entity) = store.get(collection, EntityId::new(entity_id)) else {
+            return;
+        };
+        if matches!(&entity.data, EntityData::QueueMessage(_)) {
+            self.ensure_replicated_queue_contract(collection);
+            return;
+        }
+        let EntityData::Row(row) = &entity.data else {
+            return;
+        };
+        let Some(named) = &row.named else {
+            return;
+        };
+        if collection == "red.config" {
+            let Some(Value::Text(key)) = named.get("key") else {
+                return;
+            };
+            let (kind, encoded_name) = if let Some(rest) = key.strip_prefix(PROB_HLL_STATE_PREFIX) {
+                ("hll", rest)
+            } else if let Some(rest) = key.strip_prefix(PROB_SKETCH_STATE_PREFIX) {
+                ("sketch", rest)
+            } else if let Some(rest) = key.strip_prefix(PROB_FILTER_STATE_PREFIX) {
+                ("filter", rest)
+            } else {
+                return;
+            };
+            let Some(name) = hex::decode(encoded_name)
+                .ok()
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+            else {
+                return;
+            };
+            match named.get("value") {
+                Some(Value::Blob(bytes)) => self.install_probabilistic_state(kind, &name, Some(bytes)),
+                Some(Value::Null) => self.install_probabilistic_state(kind, &name, None),
+                _ => {}
+            }
+            return;
+        }
+        if let (Some(Value::Text(kind)), Some(Value::Blob(bytes))) =
+            (named.get(PROB_STATE_KIND_FIELD), named.get("value"))
+        {
+            self.install_probabilistic_state(kind, collection, Some(bytes));
+            return;
+        }
+        if named.contains_key("key")
+            && named.contains_key("version")
+            && named.contains_key("value_type")
+            && named.contains_key("tombstone")
+            && named.contains_key("schema_version")
+        {
+            let _ = self.ensure_config_collection(collection);
+        }
     }
 
     fn latest_probabilistic_state_entries(
@@ -321,6 +536,78 @@ impl RedDBRuntime {
         self.compact_config_key(&key)?;
         self.insert_config_value(&key, Value::Blob(bytes.to_vec()))?;
         self.persist_probabilistic_encoding_marker()?;
+        if self.cluster_coordinator().is_some() {
+            if let Some(kind_tag) = prob_kind_tag_for_prefix(prefix) {
+                self.persist_probabilistic_collection_state(kind_tag, name, bytes)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn persist_probabilistic_collection_state(
+        &self,
+        kind_tag: &str,
+        name: &str,
+        bytes: &[u8],
+    ) -> RedDBResult<()> {
+        let store = self.inner.db.snapshot().store();
+        let Some(manager) = store.get_collection(name) else {
+            return Ok(());
+        };
+        let mut old_ids = Vec::new();
+        manager.try_for_each_entity(usize::MAX, |entity| {
+            if let EntityData::Row(row) = &entity.data {
+                if row
+                    .named
+                    .as_ref()
+                    .is_some_and(|named| named.contains_key(PROB_STATE_KIND_FIELD))
+                {
+                    old_ids.push(entity.id);
+                }
+            }
+            true
+        })?;
+        for id in old_ids {
+            store.delete(name, id)?;
+            self.cdc_emit(
+                crate::replication::cdc::ChangeOperation::Delete,
+                name,
+                id.raw(),
+                "probabilistic_state",
+            )?;
+        }
+        let entity = UnifiedEntity::new(
+            EntityId::new(0),
+            EntityKind::TableRow {
+                table: std::sync::Arc::from(name),
+                row_id: 0,
+            },
+            EntityData::Row(crate::storage::RowData {
+                columns: Vec::new(),
+                named: Some(Box::new(
+                    [
+                        ("key".to_string(), Value::text(name.to_string())),
+                        (
+                            PROB_STATE_KIND_FIELD.to_string(),
+                            Value::text(kind_tag.to_string()),
+                        ),
+                        ("value".to_string(), Value::Blob(bytes.to_vec())),
+                    ]
+                    .into_iter()
+                    .collect(),
+                )),
+                schema: None,
+            }),
+        );
+        let id = store
+            .insert_auto(name, entity)
+            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        self.cdc_emit(
+            crate::replication::cdc::ChangeOperation::Insert,
+            name,
+            id.raw(),
+            "probabilistic_state",
+        )?;
         Ok(())
     }
 
@@ -721,6 +1008,12 @@ impl RedDBRuntime {
         })?;
         for id in ids {
             store.delete("red.config", id)?;
+            self.cdc_emit(
+                crate::replication::cdc::ChangeOperation::Delete,
+                "red.config",
+                id.raw(),
+                "probabilistic_state",
+            )?;
         }
         Ok(())
     }
@@ -747,9 +1040,15 @@ impl RedDBRuntime {
                 schema: None,
             }),
         );
-        store
+        let id = store
             .insert_auto("red.config", entity)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        self.cdc_emit(
+            crate::replication::cdc::ChangeOperation::Insert,
+            "red.config",
+            id.raw(),
+            "probabilistic_state",
+        )?;
         Ok(())
     }
 
@@ -973,6 +1272,14 @@ impl RedDBRuntime {
                             .map(|element| element.as_bytes().to_vec())
                             .collect(),
                     )?;
+                    if self.primary_replication().is_some() || self.cluster_coordinator().is_some()
+                    {
+                        self.persist_probabilistic_blob(
+                            PROB_HLL_STATE_PREFIX,
+                            name,
+                            hll.as_bytes(),
+                        )?;
+                    }
                 }
                 Ok(RuntimeQueryResult::ok_message(
                     raw_query.to_string(),
@@ -1242,6 +1549,14 @@ impl RedDBRuntime {
                         name,
                         vec![element.as_bytes().to_vec(), count.to_le_bytes().to_vec()],
                     )?;
+                    if self.primary_replication().is_some() || self.cluster_coordinator().is_some()
+                    {
+                        self.persist_probabilistic_blob(
+                            PROB_SKETCH_STATE_PREFIX,
+                            name,
+                            &sketch.as_bytes(),
+                        )?;
+                    }
                 }
                 Ok(RuntimeQueryResult::ok_message(
                     raw_query.to_string(),
@@ -1447,6 +1762,14 @@ impl RedDBRuntime {
                         name,
                         vec![element.as_bytes().to_vec()],
                     )?;
+                    if self.primary_replication().is_some() || self.cluster_coordinator().is_some()
+                    {
+                        self.persist_probabilistic_blob(
+                            PROB_FILTER_STATE_PREFIX,
+                            name,
+                            &filter.as_bytes(),
+                        )?;
+                    }
                 }
                 Ok(RuntimeQueryResult::ok_message(
                     raw_query.to_string(),
@@ -1488,6 +1811,14 @@ impl RedDBRuntime {
                         name,
                         vec![element.as_bytes().to_vec()],
                     )?;
+                    if self.primary_replication().is_some() || self.cluster_coordinator().is_some()
+                    {
+                        self.persist_probabilistic_blob(
+                            PROB_FILTER_STATE_PREFIX,
+                            name,
+                            &filter.as_bytes(),
+                        )?;
+                    }
                 }
                 Ok(RuntimeQueryResult::ok_message(
                     raw_query.to_string(),

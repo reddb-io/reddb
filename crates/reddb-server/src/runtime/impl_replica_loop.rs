@@ -1907,6 +1907,12 @@ impl RedDBRuntime {
                                     publisher,
                                 ) {
                                     Ok(crate::replication::logical::ApplyOutcome::Applied) => {
+                                        self.sync_replicated_aux_state(
+                                            &change.collection,
+                                            change.entity_id,
+                                            &change.entity_kind,
+                                            change.operation,
+                                        );
                                         self.invalidate_result_cache_for_table(&change.collection);
                                         replayed_wal = Some(next_watermark);
                                     }

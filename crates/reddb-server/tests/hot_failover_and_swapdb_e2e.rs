@@ -340,3 +340,157 @@ async fn live_grpc_online_swapdb_rebootstrap_recovers_lagging_replica_without_re
 
     primary_task.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn primary_replica_replicates_all_five_aux_models_at_identical_lsn() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let primary_path = dir.path().join("primary_aux.rdb");
+    let replica_path = dir.path().join("replica_aux.rdb");
+
+    let primary = RedDBRuntime::with_options(
+        RedDBOptions::persistent(&primary_path).with_replication(ReplicationConfig::primary()),
+    )
+    .expect("primary boots");
+    let (primary_port, primary_task) = spawn_grpc(primary.clone());
+    wait_for_port(primary_port).await;
+
+    let mut replica_cfg = ReplicationConfig::replica(format!("http://127.0.0.1:{primary_port}"));
+    replica_cfg.poll_interval_ms = 20;
+    let replica = tokio::task::spawn_blocking(move || {
+        RedDBRuntime::with_options(
+            RedDBOptions::persistent(&replica_path).with_replication(replica_cfg),
+        )
+        .expect("replica boots")
+    })
+    .await
+    .expect("join replica boot");
+
+    // Mutate all 5 auxiliary models on Primary: Config, Queue, HLL, Sketch, Filter.
+    for q in [
+        "PUT CONFIG preferencias moeda = 'BRL'",
+        "PUT CONFIG preferencias idioma = 'pt-BR'",
+        "ROTATE CONFIG preferencias moeda = 'USD'",
+        "CREATE QUEUE expedicao",
+        "QUEUE PUSH expedicao '{\"order\":1}'",
+        "QUEUE PUSH expedicao '{\"order\":2}'",
+        "QUEUE PUSH expedicao '{\"order\":3}'",
+        "CREATE HLL clientes_unicos",
+        "HLL ADD clientes_unicos 'c1' 'c2' 'c3' 'c4' 'c5'",
+        "CREATE SKETCH popularidade",
+        "SKETCH ADD popularidade 'racao' 7",
+        "SKETCH ADD popularidade 'petisco' 3",
+        "CREATE FILTER processados CAPACITY 1000",
+        "FILTER ADD processados 'pedido-42'",
+        "FILTER ADD processados 'pedido-99'",
+    ] {
+        primary
+            .execute_query(q)
+            .unwrap_or_else(|err| panic!("primary query `{q}` failed: {err}"));
+    }
+    // Also exercise Queue POP (delete) and Filter DELETE so removals replicate too.
+    primary
+        .execute_query("QUEUE POP expedicao")
+        .expect("primary queue pop");
+    primary
+        .execute_query("FILTER DELETE processados 'pedido-99'")
+        .expect("primary filter delete");
+
+    let target_lsn = primary.primary_logical_head_lsn();
+    assert!(
+        target_lsn > 0,
+        "aux model writes must advance primary logical LSN"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if replica.current_durable_logical_lsn() >= target_lsn {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for replica LSN {} to reach primary LSN {}",
+            replica.current_durable_logical_lsn(),
+            target_lsn
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let cfg = replica
+        .execute_query("GET CONFIG preferencias moeda")
+        .expect("replica config get");
+    assert_eq!(
+        cfg.result.records[0]
+            .get("value")
+            .expect("config value")
+            .display_string()
+            .trim_matches('\''),
+        "USD"
+    );
+    let cfg_lang = replica
+        .execute_query("GET CONFIG preferencias idioma")
+        .expect("replica config idioma");
+    assert_eq!(
+        cfg_lang.result.records[0]
+            .get("value")
+            .expect("idioma value")
+            .display_string()
+            .trim_matches('\''),
+        "pt-BR"
+    );
+
+    let qlen = replica
+        .execute_query("QUEUE LEN expedicao")
+        .expect("replica queue len");
+    assert_eq!(
+        qlen.result.records[0]
+            .get("len")
+            .expect("queue len")
+            .display_string(),
+        "2"
+    );
+
+    let hll = replica
+        .execute_query("HLL COUNT clientes_unicos")
+        .expect("replica hll count");
+    assert_eq!(
+        hll.result.records[0]
+            .get("count")
+            .expect("hll count")
+            .display_string(),
+        "5"
+    );
+
+    let sketch = replica
+        .execute_query("SKETCH COUNT popularidade 'racao'")
+        .expect("replica sketch count");
+    assert_eq!(
+        sketch.result.records[0]
+            .get("estimate")
+            .expect("sketch estimate")
+            .display_string(),
+        "7"
+    );
+
+    let filter_present = replica
+        .execute_query("FILTER CHECK processados 'pedido-42'")
+        .expect("replica filter check present");
+    assert_eq!(
+        filter_present.result.records[0]
+            .get("exists")
+            .expect("filter exists")
+            .display_string(),
+        "true"
+    );
+    let filter_deleted = replica
+        .execute_query("FILTER CHECK processados 'pedido-99'")
+        .expect("replica filter check deleted");
+    assert_eq!(
+        filter_deleted.result.records[0]
+            .get("exists")
+            .expect("filter deleted exists")
+            .display_string(),
+        "false"
+    );
+
+    primary_task.abort();
+}

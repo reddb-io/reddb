@@ -4469,3 +4469,199 @@ async fn automated_cold_tiering_policy_seals_rotates_and_auto_splits_hot_ranges(
         n.kill();
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn cluster_replicates_and_fails_over_all_five_aux_models() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 3).await;
+
+    let rt0 = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        for q in [
+            "PUT CONFIG preferencias moeda = 'BRL'",
+            "PUT CONFIG preferencias idioma = 'pt-BR'",
+            "ROTATE CONFIG preferencias moeda = 'USD'",
+            "CREATE QUEUE expedicao",
+            "QUEUE PUSH expedicao '{\"order\":1}'",
+            "QUEUE PUSH expedicao '{\"order\":2}'",
+            "QUEUE PUSH expedicao '{\"order\":3}'",
+            "CREATE HLL clientes_unicos",
+            "HLL ADD clientes_unicos 'c1' 'c2' 'c3' 'c4' 'c5'",
+            "CREATE SKETCH popularidade",
+            "SKETCH ADD popularidade 'racao' 7",
+            "SKETCH ADD popularidade 'petisco' 3",
+            "CREATE FILTER processados CAPACITY 1000",
+            "FILTER ADD processados 'pedido-42'",
+            "FILTER ADD processados 'pedido-99'",
+        ] {
+            exec_sql(&rt0, q).unwrap_or_else(|err| panic!("node-0 query `{q}` failed: {err}"));
+        }
+    })
+    .await
+    .expect("join initial aux writes");
+
+    let assert_all_five = |rt: &RedDBRuntime,
+                           label: &str,
+                           expected_moeda: &str,
+                           expected_qlen: &str,
+                           expected_hll: &str,
+                           expected_sketch: &str,
+                           expected_p99: &str| {
+        let cfg = exec_sql(rt, "GET CONFIG preferencias moeda")
+            .unwrap_or_else(|e| panic!("{label}: config get failed: {e}"));
+        assert_eq!(
+            cfg.result.records[0]
+                .get("value")
+                .expect("config value")
+                .display_string()
+                .trim_matches('\''),
+            expected_moeda,
+            "{label}: config moeda mismatch"
+        );
+        let qlen = exec_sql(rt, "QUEUE LEN expedicao")
+            .unwrap_or_else(|e| panic!("{label}: queue len failed: {e}"));
+        assert_eq!(
+            qlen.result.records[0]
+                .get("len")
+                .expect("queue len")
+                .display_string(),
+            expected_qlen,
+            "{label}: queue len mismatch"
+        );
+        let qcount = exec_sql(rt, "SELECT COUNT(*) FROM expedicao")
+            .unwrap_or_else(|e| panic!("{label}: queue count(*) failed: {e}"));
+        assert_eq!(
+            qcount.result.records[0]
+                .get("count")
+                .or_else(|| qcount.result.records[0].get("COUNT(*)"))
+                .expect("queue count")
+                .display_string(),
+            expected_qlen,
+            "{label}: queue SELECT COUNT(*) mismatch"
+        );
+        let hll = exec_sql(rt, "HLL COUNT clientes_unicos")
+            .unwrap_or_else(|e| panic!("{label}: hll count failed: {e}"));
+        assert_eq!(
+            hll.result.records[0]
+                .get("count")
+                .expect("hll count")
+                .display_string(),
+            expected_hll,
+            "{label}: hll count mismatch"
+        );
+        let sketch = exec_sql(rt, "SKETCH COUNT popularidade 'racao'")
+            .unwrap_or_else(|e| panic!("{label}: sketch count failed: {e}"));
+        assert_eq!(
+            sketch.result.records[0]
+                .get("estimate")
+                .expect("sketch estimate")
+                .display_string(),
+            expected_sketch,
+            "{label}: sketch estimate mismatch"
+        );
+        let f42 = exec_sql(rt, "FILTER CHECK processados 'pedido-42'")
+            .unwrap_or_else(|e| panic!("{label}: filter check 42 failed: {e}"));
+        assert_eq!(
+            f42.result.records[0]
+                .get("exists")
+                .expect("filter 42 exists")
+                .display_string(),
+            "true",
+            "{label}: filter pedido-42 mismatch"
+        );
+        let f99 = exec_sql(rt, "FILTER CHECK processados 'pedido-99'")
+            .unwrap_or_else(|e| panic!("{label}: filter check 99 failed: {e}"));
+        assert_eq!(
+            f99.result.records[0]
+                .get("exists")
+                .expect("filter 99 exists")
+                .display_string(),
+            expected_p99,
+            "{label}: filter pedido-99 mismatch"
+        );
+    };
+
+    // Every single cluster node must observe identical state across all 5 models.
+    for (idx, node) in nodes.iter().enumerate() {
+        let rt = node.runtime.clone();
+        let label = format!("pre-failover node-{idx}");
+        tokio::task::spawn_blocking(move || {
+            assert_all_five(&rt, &label, "USD", "3", "5", "7", "true");
+        })
+        .await
+        .expect("join pre-failover check");
+    }
+
+    // Kill node-0 and wait for surviving nodes to fail over and accept new mutations.
+    let dead = nodes.remove(0);
+    let dead_id = dead.node_id.clone();
+    dead.kill();
+
+    let failover_deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let rt_check = nodes[0].runtime.clone();
+        let ok = tokio::task::spawn_blocking(move || {
+            exec_sql(&rt_check, "GET CONFIG preferencias moeda").is_ok()
+                && exec_sql(&rt_check, "QUEUE LEN expedicao").is_ok()
+                && exec_sql(&rt_check, "HLL COUNT clientes_unicos").is_ok()
+                && exec_sql(&rt_check, "SKETCH COUNT popularidade 'racao'").is_ok()
+                && exec_sql(&rt_check, "FILTER CHECK processados 'pedido-42'").is_ok()
+        })
+        .await
+        .expect("join failover probe");
+        let catalog = nodes[0].coordinator.catalog_snapshot();
+        let still_owner = [
+            "preferencias",
+            "expedicao",
+            "clientes_unicos",
+            "popularidade",
+            "processados",
+        ]
+        .iter()
+        .any(|coll| {
+            let cid = CollectionId::new(coll).expect("collection id");
+            catalog
+                .ranges_for(&cid)
+                .any(|r| r.owner().as_str().contains(&dead_id))
+        });
+        if ok && !still_owner {
+            break;
+        }
+        assert!(
+            Instant::now() < failover_deadline,
+            "timed out waiting for failover away from {dead_id}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Mutate all 5 models while degraded (2-of-3 nodes alive) via surviving node-1.
+    let rt1 = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        for q in [
+            "PUT CONFIG preferencias moeda = 'EUR'",
+            "QUEUE POP expedicao",
+            "HLL ADD clientes_unicos 'c6'",
+            "SKETCH ADD popularidade 'racao' 5",
+            "FILTER DELETE processados 'pedido-99'",
+        ] {
+            exec_sql(&rt1, q)
+                .unwrap_or_else(|err| panic!("degraded query `{q}` failed: {err}"));
+        }
+    })
+    .await
+    .expect("join degraded writes");
+
+    for (idx, node) in nodes.iter().enumerate() {
+        let rt = node.runtime.clone();
+        let label = format!("post-failover survivor-{idx}");
+        tokio::task::spawn_blocking(move || {
+            assert_all_five(&rt, &label, "EUR", "2", "6", "12", "false");
+        })
+        .await
+        .expect("join post-failover check");
+    }
+
+    for n in nodes {
+        n.kill();
+    }
+}

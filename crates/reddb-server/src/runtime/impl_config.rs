@@ -585,6 +585,12 @@ impl RedDBRuntime {
             &evidence,
         ) {
             let _ = self.inner.db.snapshot().store().delete(collection, id);
+            let _ = self.cdc_emit(
+                crate::replication::cdc::ChangeOperation::Delete,
+                collection,
+                id.raw(),
+                "config_row",
+            );
             self.invalidate_result_cache();
             return Err(err);
         }
@@ -749,6 +755,12 @@ impl RedDBRuntime {
             &evidence,
         ) {
             let _ = self.inner.db.snapshot().store().delete(collection, id);
+            let _ = self.cdc_emit(
+                crate::replication::cdc::ChangeOperation::Delete,
+                collection,
+                id.raw(),
+                "config_row",
+            );
             self.invalidate_result_cache();
             return Err(err);
         }
@@ -993,7 +1005,7 @@ impl RedDBRuntime {
         })
     }
 
-    fn ensure_config_collection(&self, collection: &str) -> RedDBResult<()> {
+    pub(crate) fn ensure_config_collection(&self, collection: &str) -> RedDBResult<()> {
         let store = self.inner.db.snapshot().store();
         if store.get_collection(collection).is_none() {
             store
@@ -1095,11 +1107,20 @@ impl RedDBRuntime {
                 .map(|version| version.id);
             return self.insert_vcs_state_version(collection, entity, previous);
         }
-        self.inner
-            .db.snapshot()
+        let id = self
+            .inner
+            .db
+            .snapshot()
             .store()
             .insert(collection, entity)
-            .map_err(|err| RedDBError::Internal(err.to_string()))
+            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        self.cdc_emit(
+            crate::replication::cdc::ChangeOperation::Insert,
+            collection,
+            id.raw(),
+            "config_row",
+        )?;
+        Ok(id)
     }
 
     fn latest_config_version(
@@ -1213,6 +1234,12 @@ impl RedDBRuntime {
             store
                 .delete(collection, id)
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            self.cdc_emit(
+                crate::replication::cdc::ChangeOperation::Delete,
+                collection,
+                id.raw(),
+                "config_row",
+            )?;
         }
         Ok(())
     }

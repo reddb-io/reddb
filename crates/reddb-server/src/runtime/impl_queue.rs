@@ -906,6 +906,12 @@ impl RedDBRuntime {
                 .set_metadata(queue, id, queue_message_ttl_metadata(ttl_ms))
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
+        self.cdc_emit(
+            crate::replication::cdc::ChangeOperation::Insert,
+            queue,
+            id.raw(),
+            "queue_message",
+        )?;
         self.invalidate_result_cache_for_table(queue);
         Ok(id)
     }
@@ -958,7 +964,7 @@ impl RedDBRuntime {
                 query.ttl_ms,
             ))
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        save_queue_config(
+        let meta_id = save_queue_config(
             store.as_ref(),
             &query.name,
             &QueueRuntimeConfig {
@@ -973,6 +979,12 @@ impl RedDBRuntime {
                 retry_delay_ms: query.retry_delay_ms,
                 dedup_window_ms: query.dedup_window_ms,
             },
+        )?;
+        self.cdc_emit(
+            crate::replication::cdc::ChangeOperation::Insert,
+            QUEUE_META_COLLECTION,
+            meta_id.raw(),
+            "queue_meta",
         )?;
 
         if let Some(dlq) = &query.dlq {
@@ -1098,7 +1110,13 @@ impl RedDBRuntime {
             summary.push(format!("dedup_window_ms={dedup_window_ms}"));
         }
 
-        save_queue_config(store.as_ref(), &query.name, &config)?;
+        let meta_id = save_queue_config(store.as_ref(), &query.name, &config)?;
+        self.cdc_emit(
+            crate::replication::cdc::ChangeOperation::Insert,
+            QUEUE_META_COLLECTION,
+            meta_id.raw(),
+            "queue_meta",
+        )?;
 
         self.invalidate_result_cache();
         self.inner
@@ -1219,7 +1237,13 @@ impl RedDBRuntime {
         raw_query: &str,
         cmd: &QueueCommand,
     ) -> RedDBResult<RuntimeQueryResult> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        let is_read_only = matches!(
+            cmd,
+            QueueCommand::Peek { .. } | QueueCommand::Len { .. } | QueueCommand::Pending { .. }
+        );
+        if !is_read_only {
+            self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
+        }
         match cmd {
             QueueCommand::Push {
                 queue,
@@ -1389,6 +1413,12 @@ impl RedDBRuntime {
                         )
                         .map_err(|err| RedDBError::Internal(err.to_string()))?;
                 }
+                self.cdc_emit(
+                    crate::replication::cdc::ChangeOperation::Insert,
+                    queue,
+                    id.raw(),
+                    "queue_message",
+                )?;
                 // Slice C of PRD #718 — wake `QUEUE READ … WAIT` waiters.
                 // Under autocommit this fires immediately; inside a txn
                 // the wake is buffered and replayed on COMMIT (rollback
@@ -2445,7 +2475,7 @@ fn save_queue_config(
     store: &UnifiedStore,
     queue: &str,
     config: &QueueRuntimeConfig,
-) -> RedDBResult<()> {
+) -> RedDBResult<EntityId> {
     match super::queue_storage_index::subject_rows_store(store, "queue_config", queue, None, None)?
     {
         Some(rows) => {
@@ -2511,7 +2541,54 @@ fn save_queue_config(
             .map(Value::UnsignedInteger)
             .unwrap_or(Value::Null),
     );
-    insert_meta_row(store, fields).map(|_| ())
+    insert_meta_row(store, fields)
+}
+
+impl RedDBRuntime {
+    pub(crate) fn sync_replicated_queue_meta(&self, entity_id: u64) {
+        let store = self.inner.db.snapshot().store();
+        let Some(entity) = store.get(QUEUE_META_COLLECTION, EntityId::new(entity_id)) else {
+            return;
+        };
+        let EntityData::Row(row) = &entity.data else {
+            return;
+        };
+        if row_text(row, "kind").as_deref() != Some("queue_config") {
+            return;
+        }
+        let Some(queue) = row_text(row, "queue") else {
+            return;
+        };
+        let priority = row_bool(row, "priority").unwrap_or(false);
+        let ttl_ms = row_u64(row, "ttl_ms");
+        let _ = store.get_or_create_collection(&queue);
+        let _ = super::queue_storage_index::prepare_queue(self, &queue);
+        if let Some(ttl) = ttl_ms {
+            self.inner
+                .db
+                .snapshot()
+                .set_collection_default_ttl_ms(&queue, ttl);
+        }
+        let _ = self
+            .inner
+            .db
+            .snapshot()
+            .save_collection_contract(queue_collection_contract(&queue, priority, ttl_ms));
+    }
+
+    pub(crate) fn ensure_replicated_queue_contract(&self, queue: &str) {
+        if self.inner.db.snapshot().collection_contract(queue).is_some() {
+            return;
+        }
+        let store = self.inner.db.snapshot().store();
+        let cfg = load_queue_config(store.as_ref(), queue);
+        let _ = super::queue_storage_index::prepare_queue(self, queue);
+        let _ = self
+            .inner
+            .db
+            .snapshot()
+            .save_collection_contract(queue_collection_contract(queue, cfg.priority, cfg.ttl_ms));
+    }
 }
 
 fn remove_queue_metadata(store: &UnifiedStore, queue: &str) {

@@ -5988,11 +5988,24 @@ impl LiveClusterCoordinator {
             } => {
                 let coll_id = CollectionId::new(&collection)
                     .map_err(|e| RedDBError::InvalidOperation(e.to_string()))?;
-                // Auto-place collection on first access if created out-of-band.
+                // Auto-place collection on first access if created out-of-band
+                // (or on first write for auto-creating key models such as Config/KV).
                 if self.catalog.read().ranges_for(&coll_id).next().is_none() {
                     self.require_complete_local_collection(&collection)?;
-                    if runtime.db().store().get_collection(&collection).is_some() && !local_only {
-                        let col = self.shard_column_for(&collection);
+                    let auto_place_keyed_write = is_write
+                        && matches!(
+                            parsed_expr,
+                            Some(QueryExpr::ConfigCommand(_) | QueryExpr::KvCommand(_))
+                        );
+                    if !local_only
+                        && (runtime.db().store().get_collection(&collection).is_some()
+                            || auto_place_keyed_write)
+                    {
+                        let col = if auto_place_keyed_write {
+                            "key".to_string()
+                        } else {
+                            self.shard_column_for(&collection)
+                        };
                         self.block_on_cluster(self.ensure_collection_placed(&collection, &col))??;
                     } else {
                         return Ok(None);
@@ -6060,7 +6073,17 @@ impl LiveClusterCoordinator {
                     && policy.forwarding_enabled();
                 let read_until = (can_retry_transition
                     && !is_write
-                    && matches!(parsed_expr, Some(QueryExpr::Table(_)))
+                    && matches!(
+                        parsed_expr,
+                        Some(
+                            QueryExpr::Table(_)
+                                | QueryExpr::KvCommand(_)
+                                | QueryExpr::ConfigCommand(_)
+                                | QueryExpr::QueueCommand(_)
+                                | QueryExpr::QueueSelect(_)
+                                | QueryExpr::ProbabilisticCommand(_)
+                        )
+                    )
                     && self.supervisor.inventory_id().is_none())
                 .then(|| self.read_reassignment_deadline());
                 let mut attempt = 0;
@@ -9234,6 +9257,14 @@ impl LiveClusterCoordinator {
                         error: format!("apply snapshot batch failed: {err}"),
                     };
                 }
+                for rec in &decoded {
+                    runtime.sync_replicated_aux_state(
+                        &rec.collection,
+                        rec.entity_id,
+                        &rec.entity_kind,
+                        rec.operation,
+                    );
+                }
             }
             if !req.snapshot_final {
                 // At most 8 KiB per partial transfer. Beyond this limit a retry
@@ -9331,6 +9362,14 @@ impl LiveClusterCoordinator {
                     .apply_range_batch(&db, &ready_batch, &authority)
                 {
                     Ok(_) => {
+                        for rec in &ready_batch {
+                            runtime.sync_replicated_aux_state(
+                                &rec.collection,
+                                rec.entity_id,
+                                &rec.entity_kind,
+                                rec.operation,
+                            );
+                        }
                         if req.ownership_epoch > state.last_epoch {
                             state.applied_tail.clear();
                         }
@@ -9920,7 +9959,7 @@ where
             } else {
                 use crate::catalog::CollectionModel;
                 let shard_col = match ct.collection_model {
-                    CollectionModel::Kv => Some("key".into()),
+                    CollectionModel::Kv | CollectionModel::Config => Some("key".into()),
                     CollectionModel::Graph => Some("label".into()),
                     CollectionModel::Document => Some(DOCUMENT_SHARD_COLUMN.into()),
                     _ => ct.partition_by.as_ref().map(|p| p.column.clone()),
@@ -10013,6 +10052,8 @@ where
                 ClusterStatement::Ddl {
                     collection: cc.name.clone(),
                     shard_column: match cc.kind.as_str() {
+                        "config" | "kv" => "key",
+                        "queue" => "queue",
                         "graph" => "label",
                         "document" => DOCUMENT_SHARD_COLUMN,
                         "vector.turbo" => "content",
@@ -10102,6 +10143,174 @@ where
             },
             _ => ClusterStatement::LocalOnly,
         },
+        QueryExpr::ConfigCommand(cfg) => {
+            use reddb_rql::ast::ConfigCommand;
+            match cfg {
+                ConfigCommand::Put {
+                    collection, key, ..
+                }
+                | ConfigCommand::Rotate {
+                    collection, key, ..
+                }
+                | ConfigCommand::Delete { collection, key }
+                    if !is_system_collection(collection) =>
+                {
+                    ClusterStatement::SingleKeyOp {
+                        collection: collection.clone(),
+                        shard_key: key.as_bytes().to_vec(),
+                        is_write: true,
+                    }
+                }
+                ConfigCommand::Get { collection, key }
+                | ConfigCommand::Resolve { collection, key }
+                | ConfigCommand::History { collection, key }
+                    if !is_system_collection(collection) =>
+                {
+                    ClusterStatement::SingleKeyOp {
+                        collection: collection.clone(),
+                        shard_key: key.as_bytes().to_vec(),
+                        is_write: false,
+                    }
+                }
+                _ => ClusterStatement::LocalOnly,
+            }
+        }
+        QueryExpr::CreateQueue(q) if !is_system_collection(&q.name) => ClusterStatement::Ddl {
+            collection: q.name.clone(),
+            shard_column: "queue".into(),
+            time_bucket_ns: None,
+            is_create: true,
+        },
+        QueryExpr::AlterQueue(q) if !is_system_collection(&q.name) => ClusterStatement::Ddl {
+            collection: q.name.clone(),
+            shard_column: String::new(),
+            time_bucket_ns: None,
+            is_create: false,
+        },
+        QueryExpr::DropQueue(q) if !is_system_collection(&q.name) => ClusterStatement::Ddl {
+            collection: q.name.clone(),
+            shard_column: String::new(),
+            time_bucket_ns: None,
+            is_create: false,
+        },
+        QueryExpr::QueueCommand(q) => {
+            use reddb_rql::ast::QueueCommand;
+            match q {
+                QueueCommand::Push { queue, .. }
+                | QueueCommand::Pop { queue, .. }
+                | QueueCommand::Purge { queue }
+                | QueueCommand::GroupCreate { queue, .. }
+                | QueueCommand::GroupRead { queue, .. }
+                | QueueCommand::Claim { queue, .. }
+                | QueueCommand::Ack { queue, .. }
+                | QueueCommand::AckBatch { queue, .. }
+                | QueueCommand::Extend { queue, .. }
+                | QueueCommand::Nack { queue, .. }
+                    if !is_system_collection(queue) =>
+                {
+                    ClusterStatement::SingleKeyOp {
+                        collection: queue.clone(),
+                        shard_key: queue.as_bytes().to_vec(),
+                        is_write: true,
+                    }
+                }
+                QueueCommand::Peek { queue, .. }
+                | QueueCommand::Len { queue }
+                | QueueCommand::Pending { queue, .. }
+                    if !is_system_collection(queue) =>
+                {
+                    ClusterStatement::SingleKeyOp {
+                        collection: queue.clone(),
+                        shard_key: queue.as_bytes().to_vec(),
+                        is_write: false,
+                    }
+                }
+                QueueCommand::Move {
+                    source,
+                    destination,
+                    ..
+                } if source == destination && !is_system_collection(source) => {
+                    ClusterStatement::SingleKeyOp {
+                        collection: source.clone(),
+                        shard_key: source.as_bytes().to_vec(),
+                        is_write: true,
+                    }
+                }
+                _ => ClusterStatement::LocalOnly,
+            }
+        }
+        QueryExpr::QueueSelect(q) if !is_system_collection(&q.queue) => {
+            ClusterStatement::SingleKeyOp {
+                collection: q.queue.clone(),
+                shard_key: q.queue.as_bytes().to_vec(),
+                is_write: false,
+            }
+        }
+        QueryExpr::ProbabilisticCommand(p) => {
+            use reddb_rql::ast::ProbabilisticCommand;
+            match p {
+                ProbabilisticCommand::CreateHll { name, .. }
+                | ProbabilisticCommand::CreateSketch { name, .. }
+                | ProbabilisticCommand::CreateFilter { name, .. }
+                    if !is_system_collection(name) =>
+                {
+                    ClusterStatement::Ddl {
+                        collection: name.clone(),
+                        shard_column: "key".into(),
+                        time_bucket_ns: None,
+                        is_create: true,
+                    }
+                }
+                ProbabilisticCommand::DropHll { name, .. }
+                | ProbabilisticCommand::DropSketch { name, .. }
+                | ProbabilisticCommand::DropFilter { name, .. }
+                    if !is_system_collection(name) =>
+                {
+                    ClusterStatement::Ddl {
+                        collection: name.clone(),
+                        shard_column: String::new(),
+                        time_bucket_ns: None,
+                        is_create: false,
+                    }
+                }
+                ProbabilisticCommand::HllAdd { name, .. }
+                | ProbabilisticCommand::SketchAdd { name, .. }
+                | ProbabilisticCommand::FilterAdd { name, .. }
+                | ProbabilisticCommand::FilterDelete { name, .. }
+                    if !is_system_collection(name) =>
+                {
+                    ClusterStatement::SingleKeyOp {
+                        collection: name.clone(),
+                        shard_key: name.as_bytes().to_vec(),
+                        is_write: true,
+                    }
+                }
+                ProbabilisticCommand::HllCount { names }
+                    if names.len() == 1 && !is_system_collection(&names[0]) =>
+                {
+                    ClusterStatement::SingleKeyOp {
+                        collection: names[0].clone(),
+                        shard_key: names[0].as_bytes().to_vec(),
+                        is_write: false,
+                    }
+                }
+                ProbabilisticCommand::HllInfo { name }
+                | ProbabilisticCommand::SketchCount { name, .. }
+                | ProbabilisticCommand::SketchInfo { name }
+                | ProbabilisticCommand::FilterCheck { name, .. }
+                | ProbabilisticCommand::FilterCount { name }
+                | ProbabilisticCommand::FilterInfo { name }
+                    if !is_system_collection(name) =>
+                {
+                    ClusterStatement::SingleKeyOp {
+                        collection: name.clone(),
+                        shard_key: name.as_bytes().to_vec(),
+                        is_write: false,
+                    }
+                }
+                _ => ClusterStatement::LocalOnly,
+            }
+        }
         _ => ClusterStatement::LocalOnly,
     };
     (classified, Some(bound_expr))
@@ -10635,6 +10844,7 @@ fn snapshot_entity(
         {
             (RANGE_METRICS_KIND, RANGE_METRICS_FORMAT)
         }
+        crate::storage::EntityData::QueueMessage(_) => ("queue_message", format_version),
         _ => ("row", format_version),
     };
     (
@@ -10717,6 +10927,9 @@ fn extract_entity_shard_key_for_collection(
         crate::storage::EntityData::Node(_) | crate::storage::EntityData::Edge(_)
             if shard_col == "label" =>
         {
+            Some(entity.kind.collection().as_bytes().to_vec())
+        }
+        crate::storage::EntityData::QueueMessage(_) => {
             Some(entity.kind.collection().as_bytes().to_vec())
         }
         crate::storage::EntityData::Vector(vector) if shard_col == "content" => Some(
