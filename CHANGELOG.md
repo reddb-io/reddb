@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.61.8
+
+### Patch Changes
+
+- [#3470](https://github.com/reddb-io/reddb/pull/3470) [`4dca006`](https://github.com/reddb-io/reddb/commit/4dca006bc62f2f053aa482f2aba6ac46e4ccbc6e) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Replicate and route `Config`, `Queue`, `HLL`, `Sketch`, and `Filter` deterministically across Primary/Replica and sharded Cluster nodes (including read-only `QUEUE LEN`/`PEEK`/`PENDING` on replicas and prepared-statement execution), retain displaced owner bases during open dynamic-cluster RF vacancies, and bound concurrent inbound range snapshot applies.
+
 ## 1.61.7
 
 ### Patch Changes
