@@ -264,13 +264,18 @@ fn recover_paged_wal_inner(
                     .get_collection(&name)
                     .ok_or("recovered collection disappeared")?;
                 let mut max_entity = 0u64;
+                let mut max_cluster_seq = 0u64;
                 let mut max_row = 0u64;
                 let mut max_sequence = 0u64;
                 let mut has_entity = false;
                 manager.try_for_each_entity(32 * 1024 * 1024, |entity| {
                     has_entity = true;
                     high = high.max(entity.max_transaction_id());
-                    max_entity = max_entity.max(entity.id.raw());
+                    let raw = entity.id.raw();
+                    max_entity = max_entity.max(raw);
+                    max_cluster_seq = max_cluster_seq.max(
+                        raw & reddb_engine::storage::resident_store::ResidentStore::CLUSTER_SEQ_MASK,
+                    );
                     max_sequence = max_sequence.max(entity.sequence_id);
                     if let crate::storage::EntityKind::TableRow { row_id, .. } = &entity.kind {
                         max_row = max_row.max(*row_id);
@@ -292,6 +297,7 @@ fn recover_paged_wal_inner(
                 manager.restore_identity_counters(entity_next, row_next);
                 manager.restore_sequence_id_next(sequence_next);
                 store.register_entity_id(crate::storage::EntityId::new(max_entity));
+                store.observe_cluster_entity_seq(max_cluster_seq.saturating_add(1));
             }
             ensure(
                 high < u64::MAX,

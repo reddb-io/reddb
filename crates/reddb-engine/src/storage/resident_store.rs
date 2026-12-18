@@ -44,6 +44,14 @@ pub struct ResidentStore {
     /// globally disjoint `EntityId`s (`0` in standalone / primary-replica).
     #[doc(hidden)]
     pub entity_id_node_prefix: AtomicU64,
+    /// Monotonic low-48-bit sequence high-water mark observed across all
+    /// recovered/registered entities. Kept separate from `next_entity_id` so
+    /// standalone 64-bit entity IDs (`prefix == 0`, e.g. `1 << 60`) are
+    /// preserved unchanged while cluster boot (`set_cluster_entity_id_prefix`)
+    /// can never rewind behind local sequences when a higher-tagged remote
+    /// peer entity (`node-3` > `node-1`) was replayed before prefix attachment.
+    #[doc(hidden)]
+    pub cluster_seq_high_water: AtomicU64,
     /// Collections by name
     #[doc(hidden)]
     pub collections: RwLock<HashMap<String, Arc<SegmentManager>>>,
@@ -82,6 +90,7 @@ impl ResidentStore {
             unindex_cross_refs_fast_path: AtomicU64::new(0),
             next_entity_id: AtomicU64::new(1),
             entity_id_node_prefix: AtomicU64::new(0),
+            cluster_seq_high_water: AtomicU64::new(1),
             collections: RwLock::new(HashMap::new()),
             cross_refs: RwLock::new(HashMap::new()),
             reverse_refs: RwLock::new(HashMap::new()),
@@ -92,11 +101,46 @@ impl ResidentStore {
         }
     }
 
+    /// Lower 48-bit sequence mask used when a 16-bit cluster node tag is stored
+    /// in bits 48..64 of an `EntityId`.
+    pub const CLUSTER_SEQ_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+
+    /// Returns the currently installed 16-bit cluster node tag (`0` when running
+    /// in standalone or primary/replica mode).
+    #[inline]
+    pub fn cluster_entity_id_prefix(&self) -> u64 {
+        self.entity_id_node_prefix.load(Ordering::Acquire)
+    }
+
+    /// Record a low-48-bit cluster sequence high-water mark (`next` value, i.e.
+    /// `max_seen_seq + 1`) so attaching a cluster prefix never rewinds behind it.
+    pub fn observe_cluster_entity_seq(&self, seq_next: u64) {
+        let masked = (seq_next & Self::CLUSTER_SEQ_MASK).max(1);
+        self.cluster_seq_high_water
+            .fetch_max(masked, Ordering::SeqCst);
+        if self.entity_id_node_prefix.load(Ordering::Acquire) != 0 {
+            self.next_entity_id.fetch_max(masked, Ordering::SeqCst);
+        }
+    }
+
     /// Configure a non-zero 16-bit cluster node prefix (`1..=65535`) so this
     /// node allocates globally collision-free `EntityId`s (`(tag << 48) | seq`).
     pub fn set_cluster_entity_id_prefix(&self, node_tag: u16) {
         self.entity_id_node_prefix
             .store(u64::from(node_tag), Ordering::Release);
+        if node_tag != 0 {
+            let seq_hw = self.cluster_seq_high_water.load(Ordering::SeqCst);
+            // Strip any stale top-16-bit node tag that could have been restored
+            // from an older manifest or pre-prefix WAL replay, and ensure the
+            // 48-bit local sequence starts at least at `cluster_seq_high_water`.
+            let _ = self
+                .next_entity_id
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+                    let cur_seq = cur & Self::CLUSTER_SEQ_MASK;
+                    let target = cur_seq.max(seq_hw).max(1);
+                    (cur != target).then_some(target)
+                });
+        }
     }
 
     pub fn next_entity_id(&self) -> EntityId {
@@ -105,7 +149,7 @@ impl ResidentStore {
         if prefix == 0 {
             EntityId::new(seq)
         } else {
-            EntityId::new((prefix << 48) | (seq & 0x0000_FFFF_FFFF_FFFF))
+            EntityId::new((prefix << 48) | (seq & Self::CLUSTER_SEQ_MASK))
         }
     }
 
@@ -115,7 +159,7 @@ impl ResidentStore {
         if prefix == 0 {
             start..start + n
         } else {
-            let base = (prefix << 48) | (start & 0x0000_FFFF_FFFF_FFFF);
+            let base = (prefix << 48) | (start & Self::CLUSTER_SEQ_MASK);
             base..base.saturating_add(n)
         }
     }
@@ -123,28 +167,58 @@ impl ResidentStore {
     pub fn register_entity_id(&self, id: EntityId) {
         let prefix = self.entity_id_node_prefix.load(Ordering::Acquire);
         let raw = id.raw();
-        if prefix != 0 && (raw >> 48) != prefix {
+        let tag = raw >> 48;
+        if prefix != 0 && tag != 0 && tag != prefix {
             // Replicated entity from a remote cluster owner: never advance
             // this node's local sequence namespace.
             return;
         }
-        let local_raw = if prefix == 0 {
-            raw
+        let seq_candidate = (raw & Self::CLUSTER_SEQ_MASK)
+            .saturating_add(1)
+            .min(Self::CLUSTER_SEQ_MASK);
+        self.cluster_seq_high_water
+            .fetch_max(seq_candidate, Ordering::SeqCst);
+
+        let candidate = if prefix == 0 {
+            raw.saturating_add(1)
         } else {
-            raw & 0x0000_FFFF_FFFF_FFFF
+            seq_candidate
         };
-        let candidate = local_raw.saturating_add(1);
-        let mut current = self.next_entity_id.load(Ordering::SeqCst);
-        while candidate > current {
-            match self.next_entity_id.compare_exchange(
-                current,
-                candidate,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ) {
-                Ok(_) => break,
-                Err(updated) => current = updated,
+        self.next_entity_id.fetch_max(candidate, Ordering::SeqCst);
+    }
+
+    /// Batch variant of [`Self::register_entity_id`] that scans a slice of IDs
+    /// in one pass without per-entity atomic contention, preserving both raw
+    /// standalone high-water marks and 48-bit cluster sequence high-water marks.
+    pub fn register_entity_ids(&self, ids: &[EntityId]) {
+        if ids.is_empty() {
+            return;
+        }
+        let prefix = self.entity_id_node_prefix.load(Ordering::Acquire);
+        let mut max_raw = 0u64;
+        let mut max_seq = 0u64;
+        for &id in ids {
+            let raw = id.raw();
+            let tag = raw >> 48;
+            if prefix != 0 && tag != 0 && tag != prefix {
+                continue;
             }
+            max_raw = max_raw.max(raw);
+            max_seq = max_seq.max(raw & Self::CLUSTER_SEQ_MASK);
+        }
+        if max_seq > 0 {
+            let seq_candidate = max_seq.saturating_add(1).min(Self::CLUSTER_SEQ_MASK);
+            self.cluster_seq_high_water
+                .fetch_max(seq_candidate, Ordering::SeqCst);
+            if prefix != 0 {
+                self.next_entity_id
+                    .fetch_max(seq_candidate, Ordering::SeqCst);
+                return;
+            }
+        }
+        if prefix == 0 && max_raw > 0 {
+            self.next_entity_id
+                .fetch_max(max_raw.saturating_add(1), Ordering::SeqCst);
         }
     }
 
@@ -1003,5 +1077,65 @@ impl ResidentStore {
         }
 
         Ok(registry_dirty)
+    }
+}
+
+#[cfg(test)]
+mod entity_id_prefix_tests {
+    use super::*;
+
+    #[test]
+    fn pre_prefix_recovery_never_rewinds_lower_tagged_node_sequence() {
+        // Reproduces B-19: during boot/WAL replay before `set_cluster_entity_id_prefix(1)`
+        // is attached, a mirrored entity from node-3 (`3 << 48 | 100`) has a larger raw
+        // u64 than node-1's own entity (`1 << 48 | 11_520`). Previously `register_entity_id`
+        // overwrote `next_entity_id` with `3 << 48 | 101`, causing node-1 to rewind to 101
+        // and collide with `Segment(AlreadyExists)` after `set_cluster_entity_id_prefix(1)`.
+        let store = ResidentStore::new();
+        let node1_high = EntityId::new((1u64 << 48) | 11_520);
+        let node3_low = EntityId::new((3u64 << 48) | 100);
+        store.register_entity_id(node1_high);
+        store.register_entity_id(node3_low);
+        store.set_cluster_entity_id_prefix(1);
+
+        let allocated = store.next_entity_id();
+        assert_eq!(allocated, EntityId::new((1u64 << 48) | 11_521));
+
+        // Remote-tagged entities registered after prefix attachment never move local seq.
+        store.register_entity_id(EntityId::new((3u64 << 48) | 99_999));
+        let next = store.next_entity_id();
+        assert_eq!(next, EntityId::new((1u64 << 48) | 11_522));
+    }
+
+    #[test]
+    fn set_cluster_entity_id_prefix_strips_stale_high_tag_bits() {
+        let store = ResidentStore::new();
+        store
+            .next_entity_id
+            .store((3u64 << 48) | 42_000, Ordering::SeqCst);
+        store.set_cluster_entity_id_prefix(1);
+        assert_eq!(store.next_entity_id(), EntityId::new((1u64 << 48) | 42_000));
+    }
+
+    #[test]
+    fn standalone_large_64bit_entity_ids_are_preserved() {
+        let store = ResidentStore::new();
+        let high_water = 1_u64 << 60;
+        store.register_entity_id(EntityId::new(high_water));
+        assert_eq!(store.next_entity_id(), EntityId::new(high_water + 1));
+    }
+
+    #[test]
+    fn bulk_register_entity_ids_preserves_local_seq_over_higher_remote_tag() {
+        let store = ResidentStore::new();
+        store.register_entity_ids(&[
+            EntityId::new((1u64 << 48) | 11_520),
+            EntityId::new((3u64 << 48) | 100),
+        ]);
+        store.set_cluster_entity_id_prefix(1);
+        assert_eq!(
+            store.next_entity_id(),
+            EntityId::new((1u64 << 48) | 11_521)
+        );
     }
 }
