@@ -6,15 +6,19 @@ use crate::storage::unified::entity::UnifiedEntity;
 use reddb_types::Value;
 
 // Keep each replica's publication well inside the mutation journal, leaving
-// room for a large statement and writes between maintenance ticks.
-pub(super) const CLUSTER_DELTA_ROWS: usize =
-    crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX / 4;
+// room for a large statement and writes between maintenance ticks without
+// growing cluster checkpoint pauses when the standalone journal cap rises.
+pub(super) const CLUSTER_DELTA_ROWS: usize = 2_048;
+const _: () =
+    assert!(CLUSTER_DELTA_ROWS <= crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX / 4);
 const CLUSTER_DELTA_WAL_BYTES: u64 = 256 * 1024 * 1024;
 
-// Use a quarter of the WAL cap for large rows. Scale the first cut by
-// the same node rank as the row trigger to stagger catalog syncs.
+// Use an eighth of the WAL cap (32 MiB at the normal row threshold) for large
+// rows so checkpoints stay well within the 30 s HTTP handler deadline even on
+// slow storage. Scale the first cut by the same node rank as the row trigger to
+// stagger catalog syncs (16 MiB to ~37 MiB across nodes).
 fn cluster_large_delta_bytes(threshold: usize) -> u64 {
-    (CLUSTER_DELTA_WAL_BYTES / 4) * threshold as u64 / CLUSTER_DELTA_ROWS as u64
+    (CLUSTER_DELTA_WAL_BYTES / 8) * threshold as u64 / CLUSTER_DELTA_ROWS as u64
 }
 
 /// Owned by the maintenance thread. Sampling the WAL also sees overwrites
@@ -863,15 +867,16 @@ mod tests {
         let first = CLUSTER_DELTA_ROWS / 2;
         let mib = 1024 * 1024;
         // Continuous writes. None of the nodes should have had to accumulate
-        // the 215 to 256 MiB observed with 250 kB attachments.
-        assert!(!ready(first, 160, 32 * mib - 1));
-        assert!(ready(first, 160, 32 * mib));
-        assert!(!ready(CLUSTER_DELTA_ROWS, 160, 32 * mib));
-        assert!(ready(CLUSTER_DELTA_ROWS, 360, 64 * mib));
+        // 64+ MiB on slow storage where large-row checkpoints threaten the 30 s
+        // HTTP handler deadline.
+        assert!(!ready(first, 160, 16 * mib - 1));
+        assert!(ready(first, 160, 16 * mib));
+        assert!(!ready(CLUSTER_DELTA_ROWS, 160, 16 * mib));
+        assert!(ready(CLUSTER_DELTA_ROWS, 320, 32 * mib));
         assert!(ready(first, 1278, 225_663_863));
         // The lower sampling limit must not admit ordinary rows or an empty WAL delta.
-        assert!(!ready(first, 512, 32 * mib));
-        assert!(!ready(first, 0, 32 * mib));
+        assert!(!ready(first, 256, 16 * mib));
+        assert!(!ready(first, 0, 16 * mib));
     }
 
     #[test]
@@ -887,10 +892,13 @@ mod tests {
                 false,
             )
         };
-        let cut = 64 * 1024 * 1024;
-        assert!(!ready(880, cut - 1));
-        assert!(ready(880, cut));
-        assert!(!ready(1024, cut));
+        let cut = 32 * 1024 * 1024;
+        assert!(!ready(440, cut - 1));
+        assert!(ready(440, cut));
+        assert!(!ready(512, cut));
+        // 100 KiB receipt batches (~370 rows) cut by 32 MiB instead of accumulating
+        // past 64 MiB and stalling overlapping writers past the 30 s HTTP deadline.
+        assert!(ready(320, cut));
         // Samples from the two checkpoints overlapping the 100 kB receipt
         // timeout and the 200 kB document timeout, respectively.
         assert!(ready(2881, 216_232_461));
@@ -913,10 +921,10 @@ mod tests {
                 repairing,
             )
         };
-        assert!(!ready(0, 64 * 1024 * 1024, true));
-        assert!(!ready(1, 65 * 1024 * 1024, false));
-        assert!(!ready(61, 66 * 1024 * 1024, true));
-        assert!(!ready(62, 67 * 1024 * 1024, false));
+        assert!(!ready(0, 32 * 1024 * 1024, true));
+        assert!(!ready(1, 33 * 1024 * 1024, false));
+        assert!(!ready(61, 34 * 1024 * 1024, true));
+        assert!(!ready(62, 35 * 1024 * 1024, false));
         assert!(ready(63, CLUSTER_DELTA_WAL_BYTES, true));
     }
 
