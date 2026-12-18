@@ -6083,8 +6083,7 @@ impl LiveClusterCoordinator {
                                 | QueryExpr::QueueSelect(_)
                                 | QueryExpr::ProbabilisticCommand(_)
                         )
-                    )
-                    && self.supervisor.inventory_id().is_none())
+                    ))
                 .then(|| self.read_reassignment_deadline());
                 let mut attempt = 0;
                 loop {
@@ -6810,11 +6809,13 @@ impl LiveClusterCoordinator {
         let reply = match forward_result {
             Ok(outcome) => match outcome.into_response()? {
                 Ok(reply) => reply,
-                Err(ForwardQueryError::Connect(_)) if self.supervisor.inventory_id().is_some() => {
+                Err(ForwardQueryError::Connect(_))
+                    if self.supervisor.inventory_id().is_some() && read_until.is_none() =>
+                {
                     return Ok(None);
                 }
                 Err(ForwardQueryError::Dispatched(_))
-                    if self.supervisor.inventory_id().is_some() =>
+                    if self.supervisor.inventory_id().is_some() && read_until.is_none() =>
                 {
                     return Err(RedDBError::Query(FORWARD_UNCERTAIN.into()));
                 }
@@ -7000,10 +7001,8 @@ impl LiveClusterCoordinator {
         };
         let params_json = encode_values_json(params)?;
         let mut completed = None;
-        let read_until = (self.supervisor.inventory_id().is_none()
-            && runtime.current_xid().is_none()
-            && parsed_tq.is_some())
-        .then(|| self.read_reassignment_deadline());
+        let read_until = (runtime.current_xid().is_none() && parsed_tq.is_some())
+            .then(|| self.read_reassignment_deadline());
 
         for scatter_round in 0..8usize {
             if scatter_round > 0 {
