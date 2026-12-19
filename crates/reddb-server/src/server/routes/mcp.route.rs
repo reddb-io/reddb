@@ -86,7 +86,13 @@ fn mcp_rpc(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse>
         }))
     });
     let capability = capability_for_http_caller();
-    let mut mcp = McpServer::from_shared(server.runtime().clone(), auth_store, capability);
+    let default_format =
+        crate::presentation::query_result_toon::QueryResponseFormat::from_http_request(
+            req.headers,
+            req.query,
+        );
+    let mut mcp = McpServer::from_shared(server.runtime().clone(), auth_store, capability)
+        .with_default_format(default_format);
 
     match payload {
         JsonValue::Object(_) => match mcp.handle_json_rpc(&payload) {
@@ -231,8 +237,7 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#,
         );
         assert_eq!(init.status, 200);
-        let init_json: JsonValue =
-            json_from_str(&String::from_utf8_lossy(&init.body)).unwrap();
+        let init_json: JsonValue = json_from_str(&String::from_utf8_lossy(&init.body)).unwrap();
         assert_eq!(
             init_json["result"]["protocolVersion"].as_str(),
             Some("2025-03-26")
@@ -298,5 +303,38 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":7,"method":"tools/list"}"#,
         );
         assert!(String::from_utf8_lossy(&list_admin.body).contains("reddb_vault_unseal"));
+    }
+
+    #[test]
+    fn http_mcp_accept_text_toon_negotiates_toon_rpc_tool_output() {
+        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        runtime
+            .execute_query("CREATE TABLE metrics (id BIGINT PRIMARY KEY, label TEXT, val BIGINT)")
+            .expect("create table");
+        runtime
+            .execute_query("INSERT INTO metrics (id, label, val) VALUES (1, 'cpu', 42)")
+            .expect("seed");
+        let server = RedDBServer::new(runtime);
+
+        let mut headers = BTreeMap::new();
+        headers.insert("content-type".to_string(), "application/json".to_string());
+        headers.insert("accept".to_string(), "text/toon".to_string());
+        let resp = server.route(HttpRequest {
+            method: "POST".to_string(),
+            path: "/v1/mcp".to_string(),
+            query: BTreeMap::new(),
+            headers,
+            body: br#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"reddb_query","arguments":{"sql":"SELECT id, label, val FROM metrics"}}}"#.to_vec(),
+        });
+        assert_eq!(resp.status, 200);
+        let body = String::from_utf8_lossy(&resp.body);
+        let parsed: JsonValue = json_from_str(&body).expect("json-rpc envelope");
+        let text = parsed["result"]["content"]
+            .as_array()
+            .and_then(|items| items.first())
+            .and_then(|item| item.get("text"))
+            .and_then(JsonValue::as_str)
+            .expect("tool content text");
+        assert_eq!(text, "[1]{id,label,val}:\n  1,cpu,42\n");
     }
 }

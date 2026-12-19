@@ -193,7 +193,11 @@ fn query_contract(server: &RedDBServer, _req: &RouteRequest<'_>) -> Option<HttpR
 }
 
 fn query_execute(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
-    Some(server.handle_query(req.body.to_vec()))
+    let format = crate::presentation::query_result_toon::QueryResponseFormat::from_http_request(
+        req.headers,
+        req.query,
+    );
+    Some(server.handle_query_with_format(req.body.to_vec(), format))
 }
 
 fn query_explain(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<HttpResponse> {
