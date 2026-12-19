@@ -1,6 +1,6 @@
 # RedDB — LLM Reference (llms.txt)
 
-> RedDB is a multi-model database (documents, key-value, queues, graph, vault, config, and RQL-tabular collections) with its own SQL-family query language (RQL). RedWire (`red://` / `reds://`) is the principal transport.
+> RedDB is a multi-model database organized around 8 core collection models (table [standard/ledger], document, kv [standard/config/vault], graph [standard/tree], vector, time_series [standard/metrics], queue, and stream), composable contract traits (universal TTL, append-only, hypertable/columnar, events, AI policies, VCS), Tier B statistical SQL analytics, and auxiliary engine services (`red.sketches`, L1/L2 BlobCache). RedWire (`red://` / `reds://`) is the principal transport.
 
 This file is generated from the engine's own authorities — do not edit by hand. See `AGENTS.md` for the human/agent overview. Each section below is emitted from source so it cannot drift from the engine.
 
@@ -9,7 +9,7 @@ New to RedDB? Every data model has a runnable, five-minute quickstart under `doc
 <!-- BEGIN GENERATED: rql -->
 # RedDB RQL Reference
 
-RQL (RedDB Query Language) is RedDB's SQL-family query surface across its multi-model store (documents, key-value, queues, graph, vault, config, and RQL-tabular collections).
+RQL (RedDB Query Language) is RedDB's SQL-family query surface across its 8 core collection models (table, document, kv [standard/config/vault], graph [standard/tree], vector, time_series [standard/metrics], queue, and stream), plus auxiliary `red.sketches` synopses and Tier B approximate SQL analytics.
 
 This reference is generated from the `reddb-io-rql` lexer (keyword authority) and the `reddb-io-types` function catalog. Do not edit by hand — regenerate from the engine.
 

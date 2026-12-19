@@ -25,9 +25,12 @@ fn generate_llms_txt() -> String {
     let mut out = String::new();
     out.push_str("# RedDB — LLM Reference (llms.txt)\n\n");
     out.push_str(
-        "> RedDB is a multi-model database (documents, key-value, queues, graph, \
-vault, config, and RQL-tabular collections) with its own SQL-family query \
-language (RQL). RedWire (`red://` / `reds://`) is the principal transport.\n\n",
+        "> RedDB is a multi-model database organized around 8 core collection models \
+(table [standard/ledger], document, kv [standard/config/vault], graph [standard/tree], \
+vector, time_series [standard/metrics], queue, and stream), composable contract traits \
+(universal TTL, append-only, hypertable/columnar, events, AI policies, VCS), Tier B \
+statistical SQL analytics, and auxiliary engine services (`red.sketches`, L1/L2 BlobCache). \
+RedWire (`red://` / `reds://`) is the principal transport.\n\n",
     );
     out.push_str(
         "This file is generated from the engine's own authorities — do not edit by \

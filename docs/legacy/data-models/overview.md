@@ -57,22 +57,30 @@ item has a RedDB ID, exposed as `rid`, plus the standard envelope fields
 `collection`, `kind`, `tenant`, `created_at`, and `updated_at`. The public item
 `kind` values are `row`, `document`, `kv`, `node`, `edge`, and `vector`.
 
-## The Three Layers
+## The Four-Layer Architecture (ADR 0087)
+
+RedDB organizes everything it persists into four explicit layers so models stay
+orthogonal and every `CollectionContract` has one unambiguous storage, routing,
+and TTL semantics:
 
 | Layer | What it means | Examples |
 |:------|:--------------|:---------|
-| User-facing data models | The structures application code and query authors work with directly | Tables, Documents, KV, Cache, Graphs, Vectors, Time-Series, Queues |
-| Native persisted entity kinds | The core entity shapes stored by the unified engine | `TableRow`, `GraphNode`, `GraphEdge`, `Vector`, `TimeSeriesPoint`, `QueueMessage` |
-| Supporting engine structures | Persistent or runtime objects that accelerate or extend the engine, but are not collection entities | Indexes, Blob Cache, HyperLogLog, Count-Min Sketch, Cuckoo Filter |
+| **Layer 1: 8 Core Collection Models (+ Profiles)** | The canonical `CollectionModel` ADT stored in `red.collections` (`model` + `profile`) | `Table(Standard \| Ledger)`, `Document`, `KV(Standard \| Config \| Vault)`, `Graph(Standard \| Tree)`, `Vector`, `TimeSeries(Standard \| Metrics)`, `Queue`, `Stream` |
+| **Layer 2: Universal Composable Traits** | Orthogonal capabilities attached to `CollectionContract` (`red.collections.traits`) | Universal `TTL` / `retention`, `append_only`, `signed_by`, `hypertable` / `columnar`, `WITH EVENTS`, `ai_policy`, `vcs`, `ec`, RLS / tenancy |
+| **Layer 3: Rich & Mergeable Data Types** | Value/column types and SQL aggregates with associative merge semantics | Spatial (`GeoPoint`, H3), Tier B SQL statistical sketches (`APPROX_COUNT_DISTINCT`, `APPROX_PERCENTILE`, `APPROX_TOP_K`, `HLL_STATE`/`HLL_MERGE`/`HLL_COUNT`, `TDIGEST_STATE`/`TDIGEST_MERGE`/`TDIGEST_QUANTILE`), CRDT / EC reducers |
+| **Layer 4: Auxiliary Engine Services** | Structures that accelerate, cache, summarize, or project data — not `CollectionModel`s | `red.sketches` (standalone HLL/CMS/Cuckoo), `BlobCache` (L1 RAM + L2 `red.cache.blob_l2`), Indexes, Views / Continuous Aggregates, Ephemeral Notifications |
+
+`CollectionModel::Mixed` is retired; every collection declares a single core model and profile.
 
 ## Collection First Mental Model
 
 Use this mental model throughout the docs:
 
-- `users` is a collection that you might use as a table.
-- `events` is a collection that you might use for documents.
-- `config` is a collection that you might use as KV.
-- Some collection combinations can mix shapes, depending on the model.
+- `users` is a collection with `model = 'table', profile = 'standard'` (or `profile = 'ledger'` for hash-chained audit logs).
+- `events` is a collection with `model = 'stream'` (append-only, timestamped, ordered retention) or `model = 'document'`.
+- `config` and `secrets` are `model = 'kv'` collections specialized with `profile = 'config'` and `profile = 'vault'`.
+- `telemetry` and `app_metrics` are `model = 'time_series'` collections with `profile = 'standard'` and `profile = 'metrics'`.
+- Standalone probabilistic sketches (`CREATE HLL / SKETCH / FILTER`) live in `red.sketches` rather than `red.collections`.
 
 This is why many APIs are shaped like `/collections/{name}/rows`, `/collections/{name}/documents`, or
 `/collections/{name}/vectors`: the collection name stays stable, while the endpoint expresses the model
@@ -93,6 +101,7 @@ These are the main structures most users mean when they ask "what can I build in
 | Metrics | `CREATE METRICS`, Prometheus `remote_write` | Prometheus query API subset, native metrics plans, SQL follow-up | SRE dashboards, Prometheus/Grafana backend, retained rollups | Operational telemetry model over time-series internals |
 | Time-Series | `CREATE TIMESERIES`, `INSERT INTO cpu_metrics (...)` | `SELECT`, `time_bucket(...)`, range filters | Metrics, telemetry, sensor data | Native `TimeSeriesPoint` |
 | Queues & Deques | `CREATE QUEUE`, `QUEUE PUSH`, `QUEUE READ`, `QUEUE ACK` | Queue commands and consumer-group flow | Job queues, retries, DLQ, work distribution | Native `QueueMessage` |
+| Streams | `CREATE COLLECTION ... KIND stream`, `INSERT INTO ...` | `SELECT`, ordered retention (`SET RETENTION`) | Append-only event logs with automatic timestamps | Append-only time-ordered `TableRow` |
 | Events | `WITH EVENTS`, `ALTER TABLE ... ADD SUBSCRIPTION` | Queue reads over event payloads | CDC, audit, cache invalidation, downstream sync | Event envelope stored as queue messages |
 
 ## Native Persisted Entity Kinds
@@ -145,16 +154,21 @@ Indexes accelerate reads and are attached to collections / columns rather than s
 | H3 | `CREATE INDEX idx_location ON sites (location) USING H3` | Spatial search |
 | Context Index | `CREATE TABLE ... WITH CONTEXT INDEX ON (host, email)` | Cross-model context search and identity resolution |
 
-### Probabilistic Structures
+### Probabilistic Structures (`red.sketches` & Tier B SQL Analytics)
 
-These are first-class commands and durable engine objects, but they are not collection entity kinds. In
-Analytics v0 they are approximate execution sidecars for questions such as distinct count, frequency, and
-membership; they are not source-of-truth metric storage.
+Standalone synopses (`CREATE HLL / SKETCH / FILTER`) are durable auxiliary engine
+objects persisted in the single range-sharded replicated `red.sketches.state`
+collection and surfaced via `SELECT * FROM red.sketches` — they do not appear in
+user `red.collections`. For analytics over regular tables and time-series
+collections, use Tier B SQL approximate aggregates (`APPROX_COUNT_DISTINCT`,
+`APPROX_PERCENTILE`, `APPROX_TOP_K`) and mergeable rollup functions
+(`HLL_STATE`/`HLL_MERGE`/`HLL_COUNT`, `TDIGEST_STATE`/`TDIGEST_MERGE`/`TDIGEST_QUANTILE`).
 
 | Structure | Syntax | Best for |
 |:----------|:-------|:---------|
-| HyperLogLog | `CREATE HLL visitors` | Approximate distinct counts |
-| Count-Min Sketch | `CREATE SKETCH clicks WIDTH 2000 DEPTH 7` | Approximate frequency estimation |
+| HyperLogLog | `CREATE HLL visitors` / `APPROX_COUNT_DISTINCT(col)` / `HLL_STATE(col)` | Approximate distinct counts & mergeable rollups |
+| T-Digest | `APPROX_PERCENTILE(col, 0.99)` / `TDIGEST_STATE(col)` | Bounded-memory tail quantiles & mergeable rollups |
+| Count-Min Sketch / Top-K | `CREATE SKETCH clicks WIDTH 2000 DEPTH 7` / `APPROX_TOP_K(col, 10)` | Approximate frequency estimation & heavy hitters |
 | Cuckoo Filter | `CREATE FILTER sessions CAPACITY 500000` | Approximate membership with deletion |
 
 ## Quick Selection Guide

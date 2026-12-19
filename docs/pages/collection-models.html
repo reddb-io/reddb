@@ -4,8 +4,8 @@
 <p>Use an empty tutorial database on RedDB server {{serverVersion}} for the declarations below. To run queries against prepared collections, jump to the <a href="#browser-examples">airport examples in your browser</a>.</p>
 <aside data-model-tour aria-label="Collection examples"></aside>
 <h2 id="catalog">Inspect the catalog</h2>
-<p>The <code>model</code> column identifies the collection contract. For a table, <code>DESCRIBE flight_airport_points</code> in the airport sample shows each column and its type, including <code>GEOPOINT</code> for <code>position</code>. See the <a href="{{page:types}}">column type reference</a> for the values each type accepts. The catalog can also report <code>mixed</code>, for example for an older collection containing both rows and vectors without a declared model. To find those collections, add <code>AND model = 'mixed'</code> before <code>ORDER BY</code>.</p>
-<pre><code class="language-sql">SELECT name, model FROM red.collections WHERE internal = false ORDER BY name;</code></pre>
+<p>The <code>model</code> column identifies one of RedDB’s 8 core collection models (<code>table</code>, <code>document</code>, <code>kv</code>, <code>graph</code>, <code>vector</code>, <code>time_series</code>, <code>queue</code>, <code>stream</code>), <code>profile</code> identifies any model-scoped specialization (<code>standard</code>, <code>ledger</code>, <code>config</code>, <code>vault</code>, <code>tree</code>, <code>metrics</code>), and <code>traits</code> lists active orthogonal contract traits (<code>append_only</code>, <code>hypertable</code>, <code>columnar</code>, <code>ttl</code>, <code>retention</code>, <code>events</code>, <code>ai</code>, <code>turbo</code>). For a table, <code>DESCRIBE flight_airport_points</code> in the airport sample shows each column and its type, including <code>GEOPOINT</code> for <code>position</code>. See the <a href="{{page:types}}">column type reference</a> for the values each type accepts.</p>
+<pre><code class="language-sql">SELECT name, model, profile, traits FROM red.collections WHERE internal = false ORDER BY name;</code></pre>
 <h2 id="records">Tables and documents</h2>
 <p>A <strong>table</strong> gives each airport the same columns. A <strong>document</strong> can carry a nested arrival guide whose fields vary by airport. To see the difference, <a href="#airport-tables">read a Lisbon airport row</a>, then <a href="#airport-documents">inspect its arrival document</a>.</p>
 <pre><code class="language-sql">CREATE TABLE airports (code TEXT, city TEXT);
@@ -44,19 +44,22 @@ VALUES ('fare_cents', 16000, {"route":"LIS-FCO"}, 1704067200000000000);</code></
 <pre><code class="language-sql">CREATE METRICS planner_metrics;</code></pre>
 <pre><code class="language-sql">CREATE HYPERTABLE flight_movements TIME_COLUMN ts CHUNK_INTERVAL '1d';
 SELECT LIST_HYPERTABLES();</code></pre>
-<h2 id="delivery">Queues and event delivery</h2>
-<p>A <strong>work queue</strong> hands a job to a consumer, which acknowledges it after processing. Here the job asks a worker to refresh a route’s fare. A fanout queue distributes a message to independent consumer groups. Table event subscriptions can feed changes into a queue. For replay by offset, the engine also has a durable stream primitive; an ephemeral notification is suitable for a live UI hint such as “fare refreshed”.</p>
+<h2 id="delivery">Queues, streams, and event delivery</h2>
+<p>A <strong>work queue</strong> hands a job to a consumer, which acknowledges it after processing. Here the job asks a worker to refresh a route’s fare. A fanout queue distributes a message to independent consumer groups. Table event subscriptions can feed changes into a queue. For replayable, append-only event logs with automatic timestamps and ordered retention sweeps, use the first-class <strong>stream</strong> collection model (<code>CREATE COLLECTION ... KIND stream</code>); an ephemeral notification is suitable for a live UI hint such as “fare refreshed”.</p>
 <pre><code class="language-sql">CREATE QUEUE fare_jobs WORK;
 QUEUE PUSH fare_jobs '{"route":"LIS-FCO"}';</code></pre>
+<pre><code class="language-sql">CREATE COLLECTION fare_stream KIND stream;
+INSERT INTO fare_stream (route, fare_cents) VALUES ('LIS-FCO', 16000);</code></pre>
 <p>The queue’s deque operations can place an urgent job at the front. A table can also publish an event envelope when a row changes, for example each time a gate assignment is inserted.</p>
 <pre><code class="language-sql">QUEUE LPUSH fare_jobs '{"route":"LIS-MAD","urgent":true}';
 CREATE TABLE gate_assignments (flight TEXT, gate TEXT) WITH EVENTS;
 INSERT INTO gate_assignments (flight, gate) VALUES ('LIS-FCO', 'A3');</code></pre>
-<h2 id="estimates">Counts and membership</h2>
-<p><strong>HyperLogLog</strong> estimates how many distinct travelers appeared. A <strong>Count-Min Sketch</strong> estimates how often a route appeared. A <strong>Cuckoo filter</strong> checks whether a booking reference might have appeared. A positive membership result can be a false positive, so consult the booking record before taking action.</p>
+<h2 id="estimates">Statistical analytics and sketches (<code>red.sketches</code>)</h2>
+<p>RedDB supports statistical sketches in two ways: inline SQL approximate aggregates over any table or time series (<code>APPROX_COUNT_DISTINCT</code>, <code>APPROX_PERCENTILE</code>, <code>APPROX_TOP_K</code>, plus mergeable <code>HLL_STATE</code>/<code>HLL_MERGE</code>/<code>HLL_COUNT</code> and <code>TDIGEST_STATE</code>/<code>TDIGEST_MERGE</code>/<code>TDIGEST_QUANTILE</code> for rollups), and standalone live synopses registered in <code>red.sketches</code> rather than <code>red.collections</code>. <strong>HyperLogLog</strong> estimates distinct count, a <strong>Count-Min Sketch</strong> estimates frequency, and a <strong>Cuckoo filter</strong> checks membership with deletion. A positive filter check can be a false positive, so consult the source record before taking action.</p>
 <pre><code class="language-sql">CREATE HLL travelers;
 HLL ADD travelers 'traveler-1' 'traveler-1';
-HLL COUNT travelers;</code></pre>
+HLL COUNT travelers;
+SELECT name, kind, estimate, memory_bytes FROM red.sketches ORDER BY name;</code></pre>
 <pre><code class="language-sql">CREATE SKETCH searches;
 SKETCH ADD searches 'LIS-FCO' 2;</code></pre>
 <pre><code class="language-sql">CREATE FILTER seen_bookings;
