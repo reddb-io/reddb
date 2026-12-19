@@ -41,8 +41,8 @@ use reddb_grpc_proto::supervisor::{
     ClusterBulkForwardReply, ClusterBulkForwardRequest, ClusterDdlSyncReply, ClusterDdlSyncRequest,
     ClusterExportRangeArchiveReply, ClusterExportRangeArchiveRequest, ClusterForwardReply,
     ClusterForwardRequest, ClusterMetricsWrite, ClusterPeerEndpoint, ClusterRangeBatchReply,
-    ClusterRangeBatchRequest, ClusterTopologyRange, ClusterTopologyReply, ClusterTopologyRequest,
-    RangeWatermark,
+    ClusterRangeBatchRequest, ClusterRangeStreamAck, ClusterRangeStreamFrame, ClusterTopologyRange,
+    ClusterTopologyReply, ClusterTopologyRequest, RangeWatermark,
 };
 use reddb_rql::ast::{
     BinOp, CompareOp, Expr, Filter, InsertEntityType, InsertQuery, KvCommand, Projection,
@@ -91,7 +91,8 @@ use crate::cluster::routing::{
 };
 use crate::cluster::slot::{hash_shard_key_to_slot, HashSlot, PRODUCTION_HASH_SLOT_COUNT};
 use crate::replication::logical::{
-    ApplyMode, LogicalApplyError, LogicalChangeApplier, RANGE_METRICS_FORMAT, RANGE_METRICS_KIND,
+    ApplyMode, LogicalApplyError, LogicalChangeApplier, PendingRangeAppliedPublish,
+    RANGE_METRICS_FORMAT, RANGE_METRICS_KIND,
 };
 use crate::replication::supervisor::{ForwardQueryError, SupervisorNode, SupervisorPeer};
 use crate::replication::CommitPolicy;
@@ -869,14 +870,24 @@ struct RangeMirrorState {
 
 impl RangeMirrorState {
     fn remember_applied(&mut self, records: Vec<ChangeRecord>, req: &ClusterRangeBatchRequest) {
+        self.remember_applied_for(records, &req.collection, req.range_id, req.ownership_epoch);
+    }
+
+    fn remember_applied_for(
+        &mut self,
+        records: Vec<ChangeRecord>,
+        collection: &str,
+        range_id: u64,
+        ownership_epoch: u64,
+    ) {
         // Move the decoded rows, never retain pending writes or an unbounded payload.
         // Larger gaps and complex payloads still use the existing snapshot repair.
         const KEEP: usize = 16;
         let skip = records.len().saturating_sub(KEEP);
         for rec in records.into_iter().skip(skip) {
-            if rec.collection != req.collection
-                || rec.range_id != Some(req.range_id)
-                || rec.ownership_epoch != Some(req.ownership_epoch)
+            if rec.collection != collection
+                || rec.range_id != Some(range_id)
+                || rec.ownership_epoch != Some(ownership_epoch)
                 || rec.entity_bytes.as_ref().map_or(0, Vec::capacity)
                     + rec.collection.capacity()
                     + rec.entity_kind.capacity()
@@ -1030,6 +1041,8 @@ async fn wait_for_mirror_acks(
 /// `QUORUM`/`AckN`/`RemoteWal` via `ack_tx = Some(..)` and asynchronous
 /// `CommitPolicy::Local` via `ack_tx = None`).
 struct MirrorShipItem {
+    collection: String,
+    range_id: u64,
     term: u64,
     ownership_epoch: u64,
     record_count: u32,
@@ -1160,10 +1173,10 @@ pub struct LiveClusterCoordinator {
     recovery_wal: Mutex<wal_recovery::RecoveryWal>,
     mirror_base: Mutex<Option<Arc<wal_recovery::MirrorBase>>>,
     paged_proof_scan: Mutex<()>,
-    /// Ordered, coalescing hot-mirror shippers keyed by `(collection, range_id, peer_addr)`
-    /// shared by BOTH `QUORUM`/`AckN`/`RemoteWal` and `CommitPolicy::Local`.
-    mirror_shippers:
-        Mutex<HashMap<(String, u64, String), tokio::sync::mpsc::UnboundedSender<MirrorShipItem>>>,
+    /// Persistent pipelined bidirectional hot-mirror streams keyed by `peer_addr`,
+    /// multiplexed across all `(collection, range_id)` pairs owned by this node
+    /// (`M-08`), shared by BOTH `QUORUM`/`AckN`/`RemoteWal` and `CommitPolicy::Local`.
+    mirror_shippers: Mutex<HashMap<String, tokio::sync::mpsc::UnboundedSender<MirrorShipItem>>>,
     /// Per-range applied watermark `(term, applied_lsn, epoch)` on this node
     /// (both as owner and as hot-mirror replica) — reported in heartbeats for
     /// zero-RPO `plan_hot_mirror_failover`.
@@ -9892,6 +9905,427 @@ impl LiveClusterCoordinator {
         }
     }
 
+    /// Process a drained batch of pipelined `ReplicateRangeStream` frames in
+    /// one pass: merges consecutive same-range frames, applies all ready ranges
+    /// under a single `DeferredFsyncScope` so every range in the batch shares
+    /// ONE coalesced `.rdb` WAL `fdatasync`, and defers `retain_applied_wal`
+    /// until AFTER the caller sends all `ClusterRangeStreamAck`s on the wire.
+    pub(crate) fn handle_replicate_range_stream_batch(
+        &self,
+        frames: Vec<ClusterRangeStreamFrame>,
+    ) -> (Vec<ClusterRangeStreamAck>, Vec<Vec<ChangeRecord>>) {
+        if frames.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let _write = self.track_write();
+        self.sync_from_supervisor_log();
+        let runtime = match self.runtime_ref() {
+            Ok(rt) => rt,
+            Err(err) => {
+                let msg = err.to_string();
+                let acks = frames
+                    .into_iter()
+                    .map(|f| ClusterRangeStreamAck {
+                        seq: f.seq,
+                        accepted: false,
+                        range_applied_lsn: 0,
+                        fenced: false,
+                        error: msg.clone(),
+                    })
+                    .collect();
+                return (acks, Vec::new());
+            }
+        };
+
+        let mut acks: Vec<Option<ClusterRangeStreamAck>> = vec![None; frames.len()];
+        let mut fallback_frames: Vec<(usize, ClusterRangeStreamFrame)> = Vec::new();
+
+        struct DecodedStreamGroup {
+            collection: String,
+            range_id: u64,
+            term: u64,
+            ownership_epoch: u64,
+            authority: RangeAuthority,
+            member_seqs: Vec<(usize, u64)>,
+            records: Vec<ChangeRecord>,
+            raw_frames: Vec<(usize, ClusterRangeStreamFrame)>,
+        }
+
+        let mut groups: Vec<DecodedStreamGroup> = Vec::new();
+        {
+            let catalog = self.catalog.read();
+            let current_term = self.supervisor.current_term();
+            for (idx, frame) in frames.into_iter().enumerate() {
+                let (min_epoch, min_term) =
+                    if let Ok(coll_id) = CollectionId::new(&frame.collection) {
+                        if let Some(range) = catalog.range(&coll_id, RangeId::new(frame.range_id)) {
+                            let catalog_epoch = range.epoch().value();
+                            if frame.ownership_epoch < catalog_epoch {
+                                acks[idx] = Some(ClusterRangeStreamAck {
+                                    seq: frame.seq,
+                                    accepted: false,
+                                    range_applied_lsn: self
+                                        .local_range_applied_lsn(&frame.collection, frame.range_id),
+                                    fenced: true,
+                                    error: format!(
+                                        "stale ownership epoch {} < catalog epoch {} for {}/{}",
+                                        frame.ownership_epoch,
+                                        catalog_epoch,
+                                        frame.collection,
+                                        frame.range_id
+                                    ),
+                                });
+                                continue;
+                            }
+                            (catalog_epoch, current_term.min(frame.term.max(1)))
+                        } else {
+                            (1, 1)
+                        }
+                    } else {
+                        (1, 1)
+                    };
+
+                let decoded = if frame.change_records_binary.is_empty() {
+                    Vec::new()
+                } else {
+                    match decode_change_batch_binary(&frame.change_records_binary) {
+                        Ok(recs) => recs,
+                        Err(err) => {
+                            acks[idx] = Some(ClusterRangeStreamAck {
+                                seq: frame.seq,
+                                accepted: false,
+                                range_applied_lsn: self
+                                    .local_range_applied_lsn(&frame.collection, frame.range_id),
+                                fenced: false,
+                                error: format!("decode binary ChangeRecord batch: {err}"),
+                            });
+                            continue;
+                        }
+                    }
+                };
+
+                let authority = RangeAuthority {
+                    range_id: frame.range_id,
+                    min_term,
+                    min_ownership_epoch: min_epoch.max(frame.ownership_epoch),
+                };
+
+                if let Some(existing) = groups
+                    .iter_mut()
+                    .rev()
+                    .find(|g| g.collection == frame.collection && g.range_id == frame.range_id)
+                {
+                    if existing.term == frame.term
+                        && existing.ownership_epoch == frame.ownership_epoch
+                    {
+                        existing.member_seqs.push((idx, frame.seq));
+                        existing.records.extend(decoded);
+                        existing.raw_frames.push((idx, frame));
+                    } else {
+                        // Mid-drain term/epoch bump for the same range: run
+                        // sequentially via fallback after the current batch commits.
+                        fallback_frames.push((idx, frame));
+                    }
+                } else {
+                    let seq = frame.seq;
+                    groups.push(DecodedStreamGroup {
+                        collection: frame.collection.clone(),
+                        range_id: frame.range_id,
+                        term: frame.term,
+                        ownership_epoch: frame.ownership_epoch,
+                        authority,
+                        member_seqs: vec![(idx, seq)],
+                        records: decoded,
+                        raw_frames: vec![(idx, frame)],
+                    });
+                }
+            }
+        }
+
+        struct StagedMirrorGroup {
+            mirror: Arc<RangeMirror>,
+            collection: String,
+            range_id: u64,
+            term: u64,
+            ownership_epoch: u64,
+            max_rec_term: u64,
+            member_seqs: Vec<(usize, u64)>,
+            ready_batch: Vec<ChangeRecord>,
+            pending_publish: Option<PendingRangeAppliedPublish>,
+        }
+
+        let db = runtime.db();
+        let store = db.store();
+        let mut staged_groups: Vec<StagedMirrorGroup> = Vec::with_capacity(groups.len());
+        let pending_fsyncs = {
+            let fsync_scope = store.begin_deferred_fsync_scope();
+            for group in groups {
+                let mirror = self.range_mirror_state(&group.collection, group.range_id);
+                let mut state = mirror.state.lock();
+                if !matches!(state.snapshot, SnapshotInstall::Idle) {
+                    drop(state);
+                    fallback_frames.extend(group.raw_frames);
+                    continue;
+                }
+                if group.ownership_epoch > state.last_epoch && state.last_epoch > 0 {
+                    state.pending.clear();
+                }
+                let mut target_lsn = 0u64;
+                let mut fenced_err: Option<String> = None;
+                let applied_before = state.applier.last_applied_lsn();
+                let mut admitted_lsns: Vec<u64> = Vec::with_capacity(group.records.len());
+                for rec in group.records {
+                    if let Err(reason) = group.authority.admit(&rec) {
+                        fenced_err =
+                            Some(format!("range authority fence rejected record: {reason:?}"));
+                        break;
+                    }
+                    target_lsn = target_lsn.max(rec.lsn);
+                    if rec.lsn > applied_before {
+                        admitted_lsns.push(rec.lsn);
+                        state.pending.insert(rec.lsn, rec);
+                    }
+                }
+                if let Some(err) = fenced_err {
+                    for lsn in admitted_lsns {
+                        state.pending.remove(&lsn);
+                    }
+                    let applied = state.applier.last_applied_lsn();
+                    drop(state);
+                    for (idx, seq) in group.member_seqs {
+                        acks[idx] = Some(ClusterRangeStreamAck {
+                            seq,
+                            accepted: false,
+                            range_applied_lsn: applied,
+                            fenced: true,
+                            error: err.clone(),
+                        });
+                    }
+                    continue;
+                }
+
+                let mut ready_batch: Vec<ChangeRecord> = Vec::new();
+                let mut cursor_lsn = applied_before;
+                while let Some((&next_lsn, _)) = state.pending.iter().next() {
+                    if next_lsn > cursor_lsn.saturating_add(1) {
+                        break;
+                    }
+                    let rec = state.pending.remove(&next_lsn).expect("checked");
+                    cursor_lsn = cursor_lsn.max(rec.lsn);
+                    ready_batch.push(rec);
+                }
+
+                if target_lsn > 0 && cursor_lsn < target_lsn {
+                    // Gap before `target_lsn`: restore ready_batch + fall back
+                    // to the full `applied_cv.wait_until` handler after fsync.
+                    for rec in ready_batch {
+                        state.pending.insert(rec.lsn, rec);
+                    }
+                    for lsn in admitted_lsns {
+                        state.pending.remove(&lsn);
+                    }
+                    drop(state);
+                    fallback_frames.extend(group.raw_frames);
+                    continue;
+                }
+
+                if ready_batch.is_empty() {
+                    let applied = state.applier.last_applied_lsn();
+                    let term_seen = state.last_term.max(group.term);
+                    let epoch_seen = state.last_epoch.max(group.ownership_epoch);
+                    drop(state);
+                    self.record_local_range_watermark(
+                        &group.collection,
+                        group.range_id,
+                        term_seen,
+                        applied,
+                        epoch_seen,
+                    );
+                    for (idx, seq) in group.member_seqs {
+                        acks[idx] = Some(ClusterRangeStreamAck {
+                            seq,
+                            accepted: true,
+                            range_applied_lsn: applied,
+                            fenced: false,
+                            error: String::new(),
+                        });
+                    }
+                    continue;
+                }
+
+                let max_rec_term = ready_batch.iter().map(|r| r.term).max().unwrap_or(0);
+                match state
+                    .applier
+                    .apply_range_batch_staged(&db, &ready_batch, &group.authority)
+                {
+                    Ok((_, pending_publish)) => {
+                        for rec in &ready_batch {
+                            if needs_replicated_aux_sync(&rec.entity_kind) {
+                                runtime.sync_replicated_aux_state(
+                                    &rec.collection,
+                                    rec.entity_id,
+                                    &rec.entity_kind,
+                                    rec.operation,
+                                );
+                            }
+                        }
+                        drop(state);
+                        staged_groups.push(StagedMirrorGroup {
+                            mirror,
+                            collection: group.collection,
+                            range_id: group.range_id,
+                            term: group.term,
+                            ownership_epoch: group.ownership_epoch,
+                            max_rec_term,
+                            member_seqs: group.member_seqs,
+                            ready_batch,
+                            pending_publish,
+                        });
+                    }
+                    Err(err) => {
+                        let applied = state.applier.last_applied_lsn();
+                        state.pending.extend(
+                            ready_batch
+                                .into_iter()
+                                .filter(|r| r.lsn > applied)
+                                .map(|r| (r.lsn, r)),
+                        );
+                        drop(state);
+                        let fenced = matches!(
+                            err,
+                            LogicalApplyError::RangeFenced { .. }
+                                | LogicalApplyError::StaleTermFenced { .. }
+                        );
+                        let msg = err.to_string();
+                        for (idx, seq) in group.member_seqs {
+                            acks[idx] = Some(ClusterRangeStreamAck {
+                                seq,
+                                accepted: false,
+                                range_applied_lsn: applied,
+                                fenced,
+                                error: msg.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+            fsync_scope.finish()
+        };
+
+        let mut deferred_retain: Vec<Vec<ChangeRecord>> = Vec::with_capacity(staged_groups.len());
+        match store.complete_deferred_fsyncs(pending_fsyncs) {
+            Ok(()) => {
+                for group in staged_groups {
+                    let (applied, term_seen, epoch_seen) = {
+                        let mut state = group.mirror.state.lock();
+                        if let Some(pending_publish) = group.pending_publish {
+                            state.applier.commit_pending_applied(pending_publish);
+                        }
+                        if group.ownership_epoch > state.last_epoch {
+                            state.applied_tail.clear();
+                        }
+                        let tail_slice_start = group.ready_batch.len().saturating_sub(16);
+                        let tail_clones = group.ready_batch[tail_slice_start..].to_vec();
+                        state.remember_applied_for(
+                            tail_clones,
+                            &group.collection,
+                            group.range_id,
+                            group.ownership_epoch,
+                        );
+                        state.last_epoch = state.last_epoch.max(group.ownership_epoch);
+                        state.last_term = state.last_term.max(group.max_rec_term);
+                        group.mirror.applied_cv.notify_all();
+                        (
+                            state.applier.last_applied_lsn(),
+                            state.last_term.max(group.term),
+                            state.last_epoch.max(group.ownership_epoch),
+                        )
+                    };
+                    deferred_retain.push(group.ready_batch);
+                    self.record_local_range_watermark(
+                        &group.collection,
+                        group.range_id,
+                        term_seen,
+                        applied,
+                        epoch_seen,
+                    );
+                    for (idx, seq) in group.member_seqs {
+                        acks[idx] = Some(ClusterRangeStreamAck {
+                            seq,
+                            accepted: true,
+                            range_applied_lsn: applied,
+                            fenced: false,
+                            error: String::new(),
+                        });
+                    }
+                }
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                for group in staged_groups {
+                    let applied = {
+                        let mut state = group.mirror.state.lock();
+                        let applied = state.applier.last_applied_lsn();
+                        state.pending.extend(
+                            group
+                                .ready_batch
+                                .into_iter()
+                                .filter(|r| r.lsn > applied)
+                                .map(|r| (r.lsn, r)),
+                        );
+                        applied
+                    };
+                    for (idx, seq) in group.member_seqs {
+                        acks[idx] = Some(ClusterRangeStreamAck {
+                            seq,
+                            accepted: false,
+                            range_applied_lsn: applied,
+                            fenced: false,
+                            error: msg.clone(),
+                        });
+                    }
+                }
+            }
+        }
+
+        // Handle any out-of-order / concurrent-snapshot frames via the full
+        // unary path after the batched fast-path fsync completes.
+        for (idx, frame) in fallback_frames {
+            let seq = frame.seq;
+            let reply = self.handle_replicate_range_batch(ClusterRangeBatchRequest {
+                collection: frame.collection,
+                range_id: frame.range_id,
+                term: frame.term,
+                ownership_epoch: frame.ownership_epoch,
+                owner_id: frame.owner_id,
+                change_records_json: Vec::new(),
+                change_records_binary: frame.change_records_binary,
+                is_range_snapshot: false,
+                reset_range_before_apply: false,
+                snapshot_final: false,
+                snapshot_watermark_lsn: 0,
+            });
+            acks[idx] = Some(ClusterRangeStreamAck {
+                seq,
+                accepted: reply.accepted,
+                range_applied_lsn: reply.range_applied_lsn,
+                fenced: reply.fenced,
+                error: reply.error,
+            });
+        }
+
+        (acks.into_iter().flatten().collect(), deferred_retain)
+    }
+
+    /// Retain applied WAL suffixes AFTER the mirror stream has already emitted
+    /// durable ACKs on the wire, keeping `recovery_wal` bookkeeping off the
+    /// critical write ACK latency path.
+    pub(crate) fn retain_applied_wal_batches(&self, batches: Vec<Vec<ChangeRecord>>) {
+        for batch in batches {
+            self.retain_applied_wal(&batch);
+        }
+    }
+
     /// Handle inbound `RedDbSupervisor::ReplicateRangeDdl` RPC idempotently.
     pub fn handle_replicate_range_ddl(&self, req: ClusterDdlSyncRequest) -> ClusterDdlSyncReply {
         if !req.collection.is_empty() && !req.shard_column.is_empty() {
@@ -10010,15 +10444,16 @@ impl LiveClusterCoordinator {
         )
     }
 
-    /// Enqueue encoded `ChangeRecord`s onto the per-`(collection, range_id, peer_addr)`
-    /// ordered coalescing hot-mirror shipper (shared by BOTH `QUORUM`/`AckN`/`RemoteWal`
-    /// and `CommitPolicy::Local`).
+    /// Enqueue pre-encoded binary `ChangeRecord` fragments into this node's
+    /// persistent pipelined bidirectional `ReplicateRangeStream` for `peer_addr`
+    /// (`M-08`).
     ///
     /// Called while holding `range_write_lock` so records enter the channel in
-    /// strict monotonic LSN order; the dedicated background task drains up to 64
-    /// queued items (256 records) per RPC, ships them sequentially so the mirror
-    /// never hits out-of-order `Condvar` stalls, and resolves all coalesced
-    /// `oneshot` waiters simultaneously on RPC completion!
+    /// strict per-range monotonic LSN order; multiplexes all `(collection, range_id)`
+    /// streams onto 1 pipelined HTTP/2 bidi stream per peer (up to 64 in-flight
+    /// frames with zero HoL wait), merges consecutive same-range items before
+    /// framing, and falls back transparently to unary `ReplicateRangeBatch` if
+    /// an older peer returns `UNIMPLEMENTED`.
     #[allow(clippy::too_many_arguments)]
     fn enqueue_mirror_batch(
         &self,
@@ -10038,8 +10473,10 @@ impl LiveClusterCoordinator {
         } else {
             (None, None)
         };
-        let key = (collection.to_string(), range_id, peer_addr.to_string());
+        let key = peer_addr.to_string();
         let item = MirrorShipItem {
+            collection: collection.to_string(),
+            range_id,
             term,
             ownership_epoch,
             record_count,
@@ -10055,13 +10492,11 @@ impl LiveClusterCoordinator {
                     let recovered = send_err.0;
                     let (new_tx, rx) = tokio::sync::mpsc::unbounded_channel::<MirrorShipItem>();
                     let _ = new_tx.send(recovered);
-                    shippers.insert(key, new_tx);
-                    Self::spawn_mirror_shipper_task(
+                    shippers.insert(key.clone(), new_tx);
+                    Self::spawn_peer_mirror_stream_task(
                         handle,
                         Arc::clone(&self.supervisor),
-                        collection.to_string(),
-                        range_id,
-                        peer_addr.to_string(),
+                        key,
                         self.config.node_id.clone(),
                         rx,
                     );
@@ -10071,151 +10506,362 @@ impl LiveClusterCoordinator {
         }
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<MirrorShipItem>();
         let _ = tx.send(item);
-        shippers.insert(key, tx);
-        Self::spawn_mirror_shipper_task(
+        shippers.insert(key.clone(), tx);
+        Self::spawn_peer_mirror_stream_task(
             handle,
             Arc::clone(&self.supervisor),
-            collection.to_string(),
-            range_id,
-            peer_addr.to_string(),
+            key,
             self.config.node_id.clone(),
             rx,
         );
         ack_rx
     }
 
-    fn spawn_mirror_shipper_task(
+    fn spawn_peer_mirror_stream_task(
         handle: &tokio::runtime::Handle,
         sup: Arc<SupervisorNode>,
-        coll: String,
-        range_id: u64,
         addr: String,
         owner_id: String,
         mut rx: tokio::sync::mpsc::UnboundedReceiver<MirrorShipItem>,
     ) {
-        handle.spawn(async move {
-            // Keep the ordered RPC alive across a slow peer checkpoint. Cancelling
-            // at the writer deadline could leave a hole before the next LSN.
-            // Bound the wait for a hung peer independently of quorum admission.
-            let timeout = MIRROR_DELIVERY_TIMEOUT;
-            let flush =
-                |sup: &Arc<SupervisorNode>,
-                 coll: &str,
-                 addr: &str,
-                 owner_id: &str,
-                 term: u64,
-                 epoch: u64,
-                 total_records: u32,
-                 fragments: Vec<Arc<Vec<u8>>>,
-                 waiters: Vec<tokio::sync::oneshot::Sender<MirrorShipOutcome>>| {
-                    let sup = Arc::clone(sup);
-                    let slices: Vec<&[u8]> = fragments.iter().map(|f| f.as_slice()).collect();
-                    let binary = frame_change_record_fragments(
-                        total_records,
-                        &slices,
-                        DEFAULT_CHANGE_BATCH_COMPRESS_THRESHOLD,
-                    );
-                    let req = ClusterRangeBatchRequest {
-                        collection: coll.to_string(),
-                        range_id,
-                        term,
-                        ownership_epoch: epoch,
-                        owner_id: owner_id.to_string(),
-                        change_records_json: Vec::new(),
-                        change_records_binary: binary,
-                        is_range_snapshot: false,
-                        reset_range_before_apply: false,
-                        snapshot_final: false,
-                        snapshot_watermark_lsn: 0,
-                    };
-                    let addr = addr.to_string();
-                    async move {
-                        let outcome = match sup
-                            .send_replicate_range_batch_rpc(&addr, req, timeout)
-                            .await
-                        {
-                            Ok(reply) if reply.accepted => MirrorShipOutcome::Accepted,
-                            Ok(reply) if reply.fenced => MirrorShipOutcome::Fenced(reply.error),
-                            Ok(reply) => MirrorShipOutcome::Failed(reply.error),
-                            Err(err) => MirrorShipOutcome::Failed(err),
-                        };
-                        for tx in waiters {
-                            let _ = tx.send(outcome.clone());
+        const MAX_INFLIGHT_STREAM_FRAMES: usize = 64;
+
+        struct MergedFrame {
+            collection: String,
+            range_id: u64,
+            term: u64,
+            ownership_epoch: u64,
+            total_records: u32,
+            fragments: Vec<Arc<Vec<u8>>>,
+            waiters: Vec<tokio::sync::oneshot::Sender<MirrorShipOutcome>>,
+        }
+
+        struct ActivePeerStream {
+            out_tx: tokio::sync::mpsc::Sender<ClusterRangeStreamFrame>,
+            inflight:
+                Arc<Mutex<HashMap<u64, Vec<tokio::sync::oneshot::Sender<MirrorShipOutcome>>>>>,
+            permits: Arc<tokio::sync::Semaphore>,
+            dead_rx: tokio::sync::oneshot::Receiver<String>,
+            reader_task: tokio::task::JoinHandle<()>,
+        }
+
+        fn fail_inflight(
+            inflight: &Mutex<HashMap<u64, Vec<tokio::sync::oneshot::Sender<MirrorShipOutcome>>>>,
+            reason: &str,
+        ) {
+            let drained: Vec<_> = inflight.lock().drain().collect();
+            for (_, waiters) in drained {
+                for tx in waiters {
+                    let _ = tx.send(MirrorShipOutcome::Failed(reason.to_string()));
+                }
+            }
+        }
+
+        fn drain_and_merge(
+            first: MirrorShipItem,
+            rx: &mut tokio::sync::mpsc::UnboundedReceiver<MirrorShipItem>,
+        ) -> Vec<MergedFrame> {
+            let mut merged: Vec<MergedFrame> = Vec::with_capacity(4);
+            let mut push_item = |item: MirrorShipItem| {
+                if let Some(last) = merged.last_mut() {
+                    if last.collection == item.collection
+                        && last.range_id == item.range_id
+                        && last.term == item.term
+                        && last.ownership_epoch == item.ownership_epoch
+                        && last.total_records < 4096
+                    {
+                        last.total_records = last.total_records.saturating_add(item.record_count);
+                        last.fragments.push(item.encoded_fragments);
+                        if let Some(tx) = item.ack_tx {
+                            last.waiters.push(tx);
                         }
+                        return;
+                    }
+                }
+                let mut waiters = Vec::with_capacity(4);
+                if let Some(tx) = item.ack_tx {
+                    waiters.push(tx);
+                }
+                merged.push(MergedFrame {
+                    collection: item.collection,
+                    range_id: item.range_id,
+                    term: item.term,
+                    ownership_epoch: item.ownership_epoch,
+                    total_records: item.record_count,
+                    fragments: vec![item.encoded_fragments],
+                    waiters,
+                });
+            };
+            let mut total_items = 1usize;
+            let mut total_records = first.record_count;
+            push_item(first);
+            while total_items < 64 && total_records < 4096 {
+                match rx.try_recv() {
+                    Ok(next) => {
+                        total_items += 1;
+                        total_records = total_records.saturating_add(next.record_count);
+                        push_item(next);
+                    }
+                    Err(_) => break,
+                }
+            }
+            merged
+        }
+
+        async fn flush_unary(
+            sup: &Arc<SupervisorNode>,
+            addr: &str,
+            owner_id: &str,
+            batch: MergedFrame,
+        ) {
+            let slices: Vec<&[u8]> = batch.fragments.iter().map(|f| f.as_slice()).collect();
+            let binary = frame_change_record_fragments(
+                batch.total_records,
+                &slices,
+                DEFAULT_CHANGE_BATCH_COMPRESS_THRESHOLD,
+            );
+            let req = ClusterRangeBatchRequest {
+                collection: batch.collection,
+                range_id: batch.range_id,
+                term: batch.term,
+                ownership_epoch: batch.ownership_epoch,
+                owner_id: owner_id.to_string(),
+                change_records_json: Vec::new(),
+                change_records_binary: binary,
+                is_range_snapshot: false,
+                reset_range_before_apply: false,
+                snapshot_final: false,
+                snapshot_watermark_lsn: 0,
+            };
+            let outcome = match sup
+                .send_replicate_range_batch_rpc(addr, req, MIRROR_DELIVERY_TIMEOUT)
+                .await
+            {
+                Ok(reply) if reply.accepted => MirrorShipOutcome::Accepted,
+                Ok(reply) if reply.fenced => MirrorShipOutcome::Fenced(reply.error),
+                Ok(reply) => MirrorShipOutcome::Failed(reply.error),
+                Err(err) => MirrorShipOutcome::Failed(err),
+            };
+            for tx in batch.waiters {
+                let _ = tx.send(outcome.clone());
+            }
+        }
+
+        handle.spawn(async move {
+            let mut next_seq: u64 = 1;
+            let mut active: Option<ActivePeerStream> = None;
+            let mut use_unary_fallback = false;
+
+            loop {
+                let first = if let Some(stream) = active.as_mut() {
+                    tokio::select! {
+                        biased;
+                        dead = &mut stream.dead_rx => {
+                            let reason = dead.unwrap_or_else(|_| "mirror stream closed".to_string());
+                            let old = active.take().expect("active");
+                            old.reader_task.abort();
+                            fail_inflight(&old.inflight, &reason);
+                            continue;
+                        }
+                        item = rx.recv() => match item {
+                            Some(it) => it,
+                            None => break,
+                        }
+                    }
+                } else {
+                    match rx.recv().await {
+                        Some(it) => it,
+                        None => break,
                     }
                 };
 
-            while let Some(first) = rx.recv().await {
                 if sup.is_stopped() {
                     if let Some(tx) = first.ack_tx {
                         let _ = tx.send(MirrorShipOutcome::Failed("node stopped".into()));
                     }
                     break;
                 }
-                let mut cur_term = first.term;
-                let mut cur_epoch = first.ownership_epoch;
-                let mut total_records = first.record_count;
-                let mut fragments = Vec::with_capacity(8);
-                fragments.push(first.encoded_fragments);
-                let mut waiters = Vec::with_capacity(8);
-                if let Some(tx) = first.ack_tx {
-                    waiters.push(tx);
+
+                let batches = drain_and_merge(first, &mut rx);
+                if use_unary_fallback {
+                    for batch in batches {
+                        flush_unary(&sup, &addr, &owner_id, batch).await;
+                    }
+                    continue;
                 }
-                let mut coalesced = 1usize;
-                // Coalesce bursts up to 64 items / 4096 records of the same (term, epoch)
-                // into 1 binary (+ opportunistic zstd) RPC + 1 durable mirror WAL commit!
-                while coalesced < 64 && total_records < 4096 {
-                    match rx.try_recv() {
-                        Ok(next) if next.term == cur_term && next.ownership_epoch == cur_epoch => {
-                            total_records = total_records.saturating_add(next.record_count);
-                            fragments.push(next.encoded_fragments);
-                            if let Some(tx) = next.ack_tx {
-                                waiters.push(tx);
-                            }
-                            coalesced += 1;
+
+                // Lazily open persistent bidirectional stream on first write or
+                // after a peer restart/network partition recovery.
+                if active.is_none() {
+                    let (out_tx, out_rx) =
+                        tokio::sync::mpsc::channel::<ClusterRangeStreamFrame>(128);
+                    match sup
+                        .open_replicate_range_stream(
+                            &addr,
+                            tokio_stream::wrappers::ReceiverStream::new(out_rx),
+                            MIRROR_DELIVERY_TIMEOUT,
+                        )
+                        .await
+                    {
+                        Ok(mut ack_stream) => {
+                            let inflight: Arc<
+                                Mutex<HashMap<u64, Vec<tokio::sync::oneshot::Sender<MirrorShipOutcome>>>>,
+                            > = Arc::new(Mutex::new(HashMap::new()));
+                            let permits =
+                                Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_STREAM_FRAMES));
+                            let (dead_tx, dead_rx) = tokio::sync::oneshot::channel::<String>();
+                            let inflight_r = Arc::clone(&inflight);
+                            let permits_r = Arc::clone(&permits);
+                            let sup_r = Arc::clone(&sup);
+                            let addr_r = addr.clone();
+                            let reader_task = tokio::spawn(async move {
+                                let reason = loop {
+                                    match ack_stream.message().await {
+                                        Ok(Some(ack)) => {
+                                            permits_r.add_permits(1);
+                                            if let Some(waiters) = inflight_r.lock().remove(&ack.seq)
+                                            {
+                                                let outcome = if ack.accepted {
+                                                    MirrorShipOutcome::Accepted
+                                                } else if ack.fenced {
+                                                    MirrorShipOutcome::Fenced(ack.error)
+                                                } else {
+                                                    MirrorShipOutcome::Failed(ack.error)
+                                                };
+                                                for tx in waiters {
+                                                    let _ = tx.send(outcome.clone());
+                                                }
+                                            }
+                                        }
+                                        Ok(None) => break "mirror stream EOF".to_string(),
+                                        Err(status) => {
+                                            sup_r.evict_peer_channel(&addr_r);
+                                            break status.to_string();
+                                        }
+                                    }
+                                };
+                                fail_inflight(&inflight_r, &reason);
+                                let _ = dead_tx.send(reason);
+                            });
+                            active = Some(ActivePeerStream {
+                                out_tx,
+                                inflight,
+                                permits,
+                                dead_rx,
+                                reader_task,
+                            });
                         }
-                        Ok(next) => {
-                            let send_frags = std::mem::take(&mut fragments);
-                            let send_waiters = std::mem::take(&mut waiters);
-                            let send_count = total_records;
-                            flush(
-                                &sup,
-                                &coll,
-                                &addr,
-                                &owner_id,
-                                cur_term,
-                                cur_epoch,
-                                send_count,
-                                send_frags,
-                                send_waiters,
-                            )
-                            .await;
-                            cur_term = next.term;
-                            cur_epoch = next.ownership_epoch;
-                            total_records = next.record_count;
-                            fragments.push(next.encoded_fragments);
-                            if let Some(tx) = next.ack_tx {
-                                waiters.push(tx);
+                        Err(status) if status.code() == tonic::Code::Unimplemented => {
+                            use_unary_fallback = true;
+                            for batch in batches {
+                                flush_unary(&sup, &addr, &owner_id, batch).await;
                             }
-                            coalesced = 1;
+                            continue;
                         }
-                        Err(_) => break,
+                        Err(status) => {
+                            let err = status.to_string();
+                            for batch in batches {
+                                for tx in batch.waiters {
+                                    let _ = tx.send(MirrorShipOutcome::Failed(err.clone()));
+                                }
+                            }
+                            continue;
+                        }
                     }
                 }
-                if total_records > 0 {
-                    flush(
-                        &sup,
-                        &coll,
-                        &addr,
-                        &owner_id,
-                        cur_term,
-                        cur_epoch,
-                        total_records,
-                        fragments,
-                        waiters,
-                    )
-                    .await;
+
+                // Pipeline every merged frame immediately onto the HTTP/2 bidi
+                // stream without waiting for prior ACKs!
+                let mut stream_broken = false;
+                let mut broken_reason = String::new();
+                for batch in batches {
+                    if stream_broken {
+                        for tx in batch.waiters {
+                            let _ = tx.send(MirrorShipOutcome::Failed(broken_reason.clone()));
+                        }
+                        continue;
+                    }
+                    let Some(stream) = active.as_mut() else {
+                        for tx in batch.waiters {
+                            let _ = tx.send(MirrorShipOutcome::Failed(
+                                "mirror stream unavailable".into(),
+                            ));
+                        }
+                        continue;
+                    };
+
+                    // Bound max in-flight frames while staying immediately
+                    // responsive to stream disconnects or timeouts.
+                    let permit_ok = tokio::select! {
+                        biased;
+                        dead = &mut stream.dead_rx => {
+                            broken_reason = dead.unwrap_or_else(|_| "mirror stream closed".to_string());
+                            false
+                        }
+                        res = tokio::time::timeout(
+                            MIRROR_DELIVERY_TIMEOUT,
+                            stream.permits.acquire(),
+                        ) => match res {
+                            Ok(Ok(permit)) => {
+                                permit.forget();
+                                true
+                            }
+                            Ok(Err(_)) => {
+                                broken_reason = "mirror stream permit closed".to_string();
+                                false
+                            }
+                            Err(_) => {
+                                broken_reason = "mirror stream backpressure timeout".to_string();
+                                sup.evict_peer_channel(&addr);
+                                false
+                            }
+                        }
+                    };
+                    if !permit_ok {
+                        stream_broken = true;
+                        for tx in batch.waiters {
+                            let _ = tx.send(MirrorShipOutcome::Failed(broken_reason.clone()));
+                        }
+                        continue;
+                    }
+
+                    let seq = next_seq;
+                    next_seq = next_seq.wrapping_add(1).max(1);
+                    let slices: Vec<&[u8]> = batch.fragments.iter().map(|f| f.as_slice()).collect();
+                    let binary = frame_change_record_fragments(
+                        batch.total_records,
+                        &slices,
+                        DEFAULT_CHANGE_BATCH_COMPRESS_THRESHOLD,
+                    );
+                    let frame = ClusterRangeStreamFrame {
+                        seq,
+                        collection: batch.collection,
+                        range_id: batch.range_id,
+                        term: batch.term,
+                        ownership_epoch: batch.ownership_epoch,
+                        owner_id: owner_id.clone(),
+                        change_records_binary: binary,
+                    };
+                    if !batch.waiters.is_empty() {
+                        stream.inflight.lock().insert(seq, batch.waiters);
+                    }
+                    if stream.out_tx.send(frame).await.is_err() {
+                        stream_broken = true;
+                        broken_reason = "mirror stream send closed".to_string();
+                    }
                 }
+
+                if stream_broken {
+                    if let Some(old) = active.take() {
+                        old.reader_task.abort();
+                        fail_inflight(&old.inflight, &broken_reason);
+                    }
+                }
+            }
+
+            if let Some(old) = active.take() {
+                old.reader_task.abort();
+                fail_inflight(&old.inflight, "mirror shipper stopped");
             }
         });
     }
@@ -16270,5 +16916,206 @@ mod tests {
         assert_eq!(installs.incomplete_count(), 1);
         installs.finish(None, "orders", 1, 16384).expect("finish 1");
         assert_eq!(installs.incomplete_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn replicate_range_stream_batch_coalesces_multi_range_into_single_fsync_and_fences_stale_epoch(
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("mirror_stream.rdb");
+        let opts = crate::api::RedDBOptions::persistent(&path)
+            .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
+        let rt = RedDBRuntime::with_options(opts).expect("open mirror runtime");
+        rt.execute_query("CREATE TABLE m_a (id INT PRIMARY KEY, v TEXT)")
+            .expect("create m_a");
+        rt.execute_query("CREATE TABLE m_b (id INT PRIMARY KEY, v TEXT)")
+            .expect("create m_b");
+
+        let sup_cfg = crate::replication::supervisor::SupervisorConfig::from_failover_profile(
+            "n2",
+            "http://127.0.0.1:19992",
+            vec![crate::replication::supervisor::SupervisorPeer::data(
+                "n2",
+                "http://127.0.0.1:19992",
+            )],
+            crate::replication::FailoverProfile::AGGRESSIVE,
+        )
+        .with_mode(crate::replication::supervisor::SupervisorMode::ShardedCluster);
+        let sup = crate::replication::supervisor::SupervisorNode::new_data(rt.clone(), sup_cfg);
+        let coord = LiveClusterCoordinator::new(
+            ClusterConfig::new("test", "n2", "127.0.0.1:19992", "", "", vec![]),
+            Arc::clone(&sup),
+        );
+        coord
+            .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
+            .expect("attach runtime");
+
+        let store = rt.db().store();
+        let fmt = store.format_version();
+        let make_rec = |coll: &str, range_id: u64, epoch: u64, lsn: u64, eid: u64| {
+            let entity = crate::storage::unified::entity::UnifiedEntity::new(
+                crate::storage::unified::entity::EntityId::new(eid),
+                crate::storage::unified::entity::EntityKind::TableRow {
+                    table: Arc::from(coll),
+                    row_id: eid,
+                },
+                crate::storage::unified::entity::EntityData::Row(
+                    crate::storage::unified::entity::RowData {
+                        columns: Vec::new(),
+                        named: Some(Box::new(
+                            [
+                                ("id".to_string(), Value::Integer(eid as i64)),
+                                ("v".to_string(), Value::text(format!("val-{eid}"))),
+                            ]
+                            .into_iter()
+                            .collect(),
+                        )),
+                        schema: None,
+                    },
+                ),
+            );
+            ChangeRecord {
+                term: 1,
+                lsn,
+                timestamp: 1000,
+                operation: ChangeOperation::Insert,
+                collection: coll.to_string(),
+                entity_id: eid,
+                entity_kind: "table_row".to_string(),
+                entity_bytes: Some(crate::storage::unified::UnifiedStore::serialize_entity(
+                    &entity, fmt,
+                )),
+                metadata: None,
+                publication: None,
+                old_key: None,
+                refresh_records: None,
+                range_id: Some(range_id),
+                ownership_epoch: Some(epoch),
+            }
+        };
+
+        let f1 = ClusterRangeStreamFrame {
+            seq: 10,
+            collection: "m_a".into(),
+            range_id: 1,
+            term: 1,
+            ownership_epoch: 2,
+            owner_id: "n1".into(),
+            change_records_binary: encode_change_batch_binary(&[make_rec("m_a", 1, 2, 1, 1001)]),
+        };
+        let f2 = ClusterRangeStreamFrame {
+            seq: 11,
+            collection: "m_a".into(),
+            range_id: 1,
+            term: 1,
+            ownership_epoch: 2,
+            owner_id: "n1".into(),
+            change_records_binary: encode_change_batch_binary(&[make_rec("m_a", 1, 2, 2, 1002)]),
+        };
+        let f3 = ClusterRangeStreamFrame {
+            seq: 12,
+            collection: "m_b".into(),
+            range_id: 2,
+            term: 1,
+            ownership_epoch: 2,
+            owner_id: "n1".into(),
+            change_records_binary: encode_change_batch_binary(&[make_rec("m_b", 2, 2, 1, 2001)]),
+        };
+
+        let fsyncs_before = store.wal_fsync_count();
+        let (acks, deferred_retain) = coord.handle_replicate_range_stream_batch(vec![f1, f2, f3]);
+        let fsyncs_after = store.wal_fsync_count();
+        assert_eq!(acks.len(), 3);
+        assert!(acks.iter().all(|a| a.accepted && !a.fenced));
+        assert_eq!(acks[0].seq, 10);
+        assert_eq!(acks[1].seq, 11);
+        assert_eq!(acks[2].seq, 12);
+        assert_eq!(acks[1].range_applied_lsn, 2);
+        assert_eq!(acks[2].range_applied_lsn, 1);
+        assert!(
+            fsyncs_after.saturating_sub(fsyncs_before) <= 1,
+            "expected <= 1 coalesced WAL fsync across 3 stream frames / 2 ranges (got {})",
+            fsyncs_after.saturating_sub(fsyncs_before)
+        );
+        coord.retain_applied_wal_batches(deferred_retain);
+        assert_eq!(coord.local_range_applied_lsn("m_a", 1), 2);
+        assert_eq!(coord.local_range_applied_lsn("m_b", 2), 1);
+
+        // Stale epoch record inside a frame must be fenced without advancing LSN.
+        let stale = ClusterRangeStreamFrame {
+            seq: 13,
+            collection: "m_a".into(),
+            range_id: 1,
+            term: 1,
+            ownership_epoch: 2,
+            owner_id: "n1".into(),
+            change_records_binary: encode_change_batch_binary(&[make_rec("m_a", 1, 1, 3, 1003)]),
+        };
+        let (stale_acks, _) = coord.handle_replicate_range_stream_batch(vec![stale]);
+        assert_eq!(stale_acks.len(), 1);
+        assert!(!stale_acks[0].accepted);
+        assert!(stale_acks[0].fenced);
+        assert_eq!(coord.local_range_applied_lsn("m_a", 1), 2);
+
+        // Also verify full live gRPC bidirectional streaming over loopback TCP.
+        sup.attach_cluster_coordinator(&coord);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = format!("http://{}", listener.local_addr().expect("local addr"));
+        let svc = crate::grpc::GrpcSupervisorService::new(Arc::clone(&sup));
+        let srv = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(svc.into_server())
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await;
+        });
+
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        let mut ack_stream = sup
+            .open_replicate_range_stream(
+                &addr,
+                tokio_stream::wrappers::ReceiverStream::new(rx),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("open bidi mirror stream");
+        tx.send(ClusterRangeStreamFrame {
+            seq: 21,
+            collection: "m_a".into(),
+            range_id: 1,
+            term: 1,
+            ownership_epoch: 2,
+            owner_id: "n1".into(),
+            change_records_binary: encode_change_batch_binary(&[make_rec("m_a", 1, 2, 3, 1004)]),
+        })
+        .await
+        .expect("send frame 21");
+        tx.send(ClusterRangeStreamFrame {
+            seq: 22,
+            collection: "m_b".into(),
+            range_id: 2,
+            term: 1,
+            ownership_epoch: 2,
+            owner_id: "n1".into(),
+            change_records_binary: encode_change_batch_binary(&[make_rec("m_b", 2, 2, 2, 2002)]),
+        })
+        .await
+        .expect("send frame 22");
+        let mut got = Vec::new();
+        for _ in 0..2 {
+            let ack = tokio::time::timeout(Duration::from_secs(5), ack_stream.message())
+                .await
+                .expect("ack timeout")
+                .expect("ack status")
+                .expect("ack frame");
+            got.push(ack);
+        }
+        assert_eq!(got.len(), 2);
+        assert!(got.iter().all(|a| a.accepted && !a.fenced));
+        assert_eq!(coord.local_range_applied_lsn("m_a", 1), 3);
+        assert_eq!(coord.local_range_applied_lsn("m_b", 2), 2);
+        drop(tx);
+        srv.abort();
     }
 }

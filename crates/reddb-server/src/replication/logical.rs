@@ -876,7 +876,20 @@ impl LogicalChangeApplier {
     ) -> Result<usize, LogicalApplyError> {
         self.apply_batch(db, records, mode, range_fence, false)
     }
+}
 
+/// Deferred applied-LSN publication handle returned by
+/// [`LogicalChangeApplier::apply_range_batch_staged`] so a multi-range
+/// hot-mirror stream drain can coalesce ONE `.rdb` WAL `fdatasync` across all
+/// ranges before advancing any range's `last_applied_lsn` watermark.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PendingRangeAppliedPublish {
+    term: u64,
+    lsn: u64,
+    payload_hash: [u8; 32],
+}
+
+impl LogicalChangeApplier {
     /// Apply a hot-mirror batch of one cluster range and commit the position
     /// it reaches in the same WAL group, so a restart finds both or neither.
     pub(crate) fn apply_range_batch(
@@ -885,7 +898,50 @@ impl LogicalChangeApplier {
         records: &[ChangeRecord],
         range: &RangeAuthority,
     ) -> Result<usize, LogicalApplyError> {
-        self.apply_batch(db, records, ApplyMode::Replica, Some(range), true)
+        let (applied, pending) = self.apply_batch_inner(
+            db,
+            records,
+            ApplyMode::Replica,
+            Some(range),
+            true,
+            None,
+            false,
+        )?;
+        debug_assert!(pending.is_none());
+        Ok(applied)
+    }
+
+    /// Staged variant of [`Self::apply_range_batch`] for callers running inside
+    /// a `DeferredFsyncScope`: installs rows + cursor and enqueues the WAL
+    /// actions, returning a [`PendingRangeAppliedPublish`] handle that the
+    /// caller MUST pass to [`Self::commit_pending_applied`] ONLY AFTER
+    /// `complete_deferred_fsyncs` confirms durability on disk.
+    pub(crate) fn apply_range_batch_staged(
+        &self,
+        db: &RedDB,
+        records: &[ChangeRecord],
+        range: &RangeAuthority,
+    ) -> Result<(usize, Option<PendingRangeAppliedPublish>), LogicalApplyError> {
+        self.apply_batch_inner(
+            db,
+            records,
+            ApplyMode::Replica,
+            Some(range),
+            true,
+            None,
+            true,
+        )
+    }
+
+    /// Advance this applier's published watermark after the caller's deferred
+    /// WAL `fdatasync` succeeds.
+    pub(crate) fn commit_pending_applied(&self, pending: PendingRangeAppliedPublish) {
+        let _wait = self.apply_wait.0.lock().expect("apply wait mutex");
+        self.last_applied_term
+            .store(pending.term, Ordering::Release);
+        self.last_applied_lsn.store(pending.lsn, Ordering::Release);
+        *self.last_payload_hash.lock().expect("payload hash mutex") = Some(pending.payload_hash);
+        self.apply_wait.1.notify_all();
     }
 
     pub(crate) fn apply_replica_batch(
@@ -904,14 +960,17 @@ impl LogicalChangeApplier {
         range_fence: Option<&RangeAuthority>,
         publish_progress: Option<&mut ReplicaProgressPublisher<'_>>,
     ) -> Result<usize, LogicalApplyError> {
-        self.apply_batch_inner(
+        let (applied, pending) = self.apply_batch_inner(
             db,
             records,
             ApplyMode::Replica,
             range_fence,
             false,
             publish_progress,
-        )
+            false,
+        )?;
+        debug_assert!(pending.is_none());
+        Ok(applied)
     }
 
     fn apply_batch(
@@ -922,9 +981,13 @@ impl LogicalChangeApplier {
         range_fence: Option<&RangeAuthority>,
         position: bool,
     ) -> Result<usize, LogicalApplyError> {
-        self.apply_batch_inner(db, records, mode, range_fence, position, None)
+        let (applied, pending) =
+            self.apply_batch_inner(db, records, mode, range_fence, position, None, false)?;
+        debug_assert!(pending.is_none());
+        Ok(applied)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_batch_inner(
         &self,
         db: &RedDB,
@@ -933,9 +996,10 @@ impl LogicalChangeApplier {
         range_fence: Option<&RangeAuthority>,
         position: bool,
         publish_progress: Option<&mut ReplicaProgressPublisher<'_>>,
-    ) -> Result<usize, LogicalApplyError> {
+        defer_publish: bool,
+    ) -> Result<(usize, Option<PendingRangeAppliedPublish>), LogicalApplyError> {
         let Some(tail) = records.last() else {
-            return Ok(0);
+            return Ok((0, None));
         };
         let position = range_fence.filter(|_| position).map(|range| range.range_id);
         let enveloped = records.iter().any(|rec| {
@@ -961,7 +1025,7 @@ impl LogicalChangeApplier {
                     applied += 1;
                 }
             }
-            return Ok(applied);
+            return Ok((applied, None));
         }
 
         let _apply = self.apply_lock.lock().expect("apply mutex");
@@ -1045,7 +1109,7 @@ impl LogicalChangeApplier {
         }
 
         if to_apply.is_empty() {
-            return Ok(0);
+            return Ok((0, None));
         }
 
         let store = db.store();
@@ -1149,7 +1213,7 @@ impl LogicalChangeApplier {
                     }
                 }
                 self.publish_applied(last_rec, last_hash);
-                return Ok(to_apply.len());
+                return Ok((to_apply.len(), None));
             }
             let pending_wal = store
                 .enqueue_deferred_store_wal_actions(wal_actions)
@@ -1176,8 +1240,18 @@ impl LogicalChangeApplier {
                     rt.invalidate_result_cache_for_table(coll);
                 }
             }
+            if defer_publish {
+                return Ok((
+                    to_apply.len(),
+                    Some(PendingRangeAppliedPublish {
+                        term: last_rec.term,
+                        lsn: last_rec.lsn,
+                        payload_hash: last_hash,
+                    }),
+                ));
+            }
             self.publish_applied(last_rec, last_hash);
-            return Ok(to_apply.len());
+            return Ok((to_apply.len(), None));
         }
 
         let _storage_publication = store.vault_publication_lock.lock();
@@ -1197,7 +1271,7 @@ impl LogicalChangeApplier {
                 source: RedDBError::Internal(error.to_string()),
             })?;
         self.publish_applied(last_rec, last_hash);
-        Ok(to_apply.len())
+        Ok((to_apply.len(), None))
     }
 
     fn publish_applied(&self, record: &ChangeRecord, payload_hash: [u8; 32]) {

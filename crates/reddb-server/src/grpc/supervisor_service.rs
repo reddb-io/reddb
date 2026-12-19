@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use futures_util::FutureExt;
 use reddb_grpc_proto::supervisor::red_db_supervisor_server::{
     RedDbSupervisor, RedDbSupervisorServer,
 };
@@ -13,14 +14,15 @@ use reddb_grpc_proto::supervisor::{
     ClusterArchiveShardStoreRequest, ClusterBackfillRangeReply, ClusterBackfillRangeRequest,
     ClusterBulkForwardReply, ClusterBulkForwardRequest, ClusterDdlSyncReply, ClusterDdlSyncRequest,
     ClusterExportRangeArchiveReply, ClusterExportRangeArchiveRequest, ClusterForwardReply,
-    ClusterForwardRequest, ClusterRangeBatchReply, ClusterRangeBatchRequest, ClusterRangeWalReply,
-    ClusterRangeWalRequest, ClusterTopologyReply, ClusterTopologyRequest,
-    SupervisorControlPlaneProposal, SupervisorControlPlaneReply, SupervisorHeartbeatReply,
-    SupervisorHeartbeatRequest, SupervisorSignalFrame, SupervisorSignalReply,
-    SupervisorStatusReply, SupervisorStatusRequest, SupervisorSwitchoverReply,
-    SupervisorSwitchoverRequest, SupervisorVoteReply, SupervisorVoteRequest,
+    ClusterForwardRequest, ClusterRangeBatchReply, ClusterRangeBatchRequest, ClusterRangeStreamAck,
+    ClusterRangeStreamFrame, ClusterRangeWalReply, ClusterRangeWalRequest, ClusterTopologyReply,
+    ClusterTopologyRequest, SupervisorControlPlaneProposal, SupervisorControlPlaneReply,
+    SupervisorHeartbeatReply, SupervisorHeartbeatRequest, SupervisorSignalFrame,
+    SupervisorSignalReply, SupervisorStatusReply, SupervisorStatusRequest,
+    SupervisorSwitchoverReply, SupervisorSwitchoverRequest, SupervisorVoteReply,
+    SupervisorVoteRequest,
 };
-use tokio_stream::wrappers::TcpListenerStream;
+use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use tonic::{Request, Response, Status};
 
 use crate::grpc::{configured_transport_builder, log_grpc_tls_identity, GrpcServerOptions};
@@ -232,6 +234,8 @@ impl RedDbSupervisor for GrpcSupervisorService {
         Ok(Response::new(reply))
     }
 
+    type ReplicateRangeStreamStream = ReceiverStream<Result<ClusterRangeStreamAck, Status>>;
+
     async fn replicate_range_batch(
         &self,
         request: Request<ClusterRangeBatchRequest>,
@@ -255,6 +259,103 @@ impl RedDbSupervisor for GrpcSupervisorService {
             .await
             .map_err(|err| Status::internal(format!("replicate_range_batch task failed: {err}")))?;
         Ok(Response::new(reply))
+    }
+
+    async fn replicate_range_stream(
+        &self,
+        request: Request<tonic::Streaming<ClusterRangeStreamFrame>>,
+    ) -> Result<Response<Self::ReplicateRangeStreamStream>, Status> {
+        self.ensure_running()?;
+        if let Err(err) = self.node.verify_inbound_auth(request.metadata()) {
+            return Err(Status::permission_denied(err));
+        }
+        let Some(coord) = self.node.cluster_coordinator() else {
+            return Err(Status::unimplemented(
+                "sharded cluster coordinator not active on this node",
+            ));
+        };
+        let node = Arc::clone(&self.node);
+        let mut inbound = request.into_inner();
+        let (ack_tx, ack_rx) = tokio::sync::mpsc::channel(256);
+
+        tokio::spawn(async move {
+            const MAX_DRAIN_FRAMES: usize = 64;
+            loop {
+                if node.is_stopped() {
+                    let _ = ack_tx
+                        .send(Err(Status::unavailable("supervisor node stopped")))
+                        .await;
+                    break;
+                }
+                let first = match inbound.message().await {
+                    Ok(Some(frame)) => frame,
+                    Ok(None) => break,
+                    Err(status) => {
+                        let _ = ack_tx.send(Err(status)).await;
+                        break;
+                    }
+                };
+                let mut frames = Vec::with_capacity(8);
+                frames.push(first);
+                let mut stream_err: Option<Status> = None;
+                let mut stream_eof = false;
+                while frames.len() < MAX_DRAIN_FRAMES {
+                    match inbound.message().now_or_never() {
+                        Some(Ok(Some(frame))) => frames.push(frame),
+                        Some(Ok(None)) => {
+                            stream_eof = true;
+                            break;
+                        }
+                        Some(Err(status)) => {
+                            stream_err = Some(status);
+                            break;
+                        }
+                        None => break,
+                    }
+                }
+                let coord_clone = Arc::clone(&coord);
+                let batch_res = tokio::task::spawn_blocking(move || {
+                    coord_clone.handle_replicate_range_stream_batch(frames)
+                })
+                .await;
+                let (acks, deferred_retain) = match batch_res {
+                    Ok(res) => res,
+                    Err(err) => {
+                        let _ = ack_tx
+                            .send(Err(Status::internal(format!(
+                                "replicate_range_stream task failed: {err}"
+                            ))))
+                            .await;
+                        break;
+                    }
+                };
+                let mut send_failed = false;
+                for ack in acks {
+                    if ack_tx.send(Ok(ack)).await.is_err() {
+                        send_failed = true;
+                        break;
+                    }
+                }
+                // Defer `retain_applied_wal` AFTER sending every durable ACK
+                // so in-memory recovery suffix cloning stays off the write ACK
+                // critical path!
+                if !deferred_retain.is_empty() {
+                    coord.retain_applied_wal_batches(deferred_retain);
+                }
+                if send_failed {
+                    break;
+                }
+                if let Some(status) = stream_err {
+                    let _ = ack_tx.send(Err(status)).await;
+                    break;
+                }
+                if stream_eof {
+                    break;
+                }
+            }
+        });
+
+        Ok(Response::new(ReceiverStream::new(ack_rx)))
     }
 
     async fn recover_range_wal(

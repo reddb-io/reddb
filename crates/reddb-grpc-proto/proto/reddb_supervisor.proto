@@ -46,6 +46,11 @@ service RedDbSupervisor {
   // term + ownership_epoch fencing at the apply boundary).
   rpc ReplicateRangeBatch(ClusterRangeBatchRequest) returns (ClusterRangeBatchReply);
 
+  // Persistent pipelined bidirectional hot-mirror replication stream multiplexed
+  // per peer across all `(collection, range_id)` pairs owned by the sender.
+  // Eliminates per-range 1-in-flight HoL stalls and unary RPC framing overhead.
+  rpc ReplicateRangeStream(stream ClusterRangeStreamFrame) returns (stream ClusterRangeStreamAck);
+
   // Probe a recovering mirror's range or apply a WAL suffix to a verified base.
   rpc RecoverRangeWal(ClusterRangeWalRequest) returns (ClusterRangeWalReply);
 
@@ -322,6 +327,25 @@ message ClusterRangeBatchReply {
   uint64 range_applied_lsn = 2;
   bool fenced = 3;
   string error = 4;
+}
+
+message ClusterRangeStreamFrame {
+  uint64 seq = 1;
+  string collection = 2;
+  uint64 range_id = 3;
+  uint64 term = 4;
+  uint64 ownership_epoch = 5;
+  string owner_id = 6;
+  // Compact framed binary `RDCB` batch (optionally zstd-compressed).
+  bytes change_records_binary = 7;
+}
+
+message ClusterRangeStreamAck {
+  uint64 seq = 1;
+  bool accepted = 2;
+  uint64 range_applied_lsn = 3;
+  bool fenced = 4;
+  string error = 5;
 }
 
 message ClusterRangeWalRequest {
