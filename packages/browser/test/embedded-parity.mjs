@@ -34,7 +34,7 @@ export async function exerciseEmbedded(open) {
       filter: (await query("FILTER CHECK parity_filter 'GIG'")).rows,
       kv, config: cfg.rows.map(({ key, value, version }) => [key, value, version]),
       vault: (await db.vault('parity_secrets').get('ticket')).rows.map(({ key, version, status, value }) => [key, version, status, value]),
-      mixed: await rows('SELECT red_kind, label, content FROM parity_mixed ORDER BY red_kind', ['red_kind', 'label', 'content']),
+      stream: await rows('SELECT event FROM parity_stream ORDER BY event', ['event']),
       timeseries: await rows("SELECT metric, value, timestamp FROM parity_ticks WHERE metric = 'GIG-LHR'", ['metric', 'value', 'timestamp']),
       queue: await db.queues.len('parity_queue'),
       metrics: await rows("SELECT metric, value, timestamp FROM parity_metrics WHERE metric = 'requests_total'", ['metric', 'value', 'timestamp']),
@@ -81,8 +81,7 @@ export async function exerciseEmbedded(open) {
       'CREATE SKETCH parity_sketch', "SKETCH ADD parity_sketch 'GIG' 5",
       'CREATE FILTER parity_filter', "FILTER ADD parity_filter 'GIG'",
       'CREATE KV parity_keys', 'CREATE CONFIG parity_settings', 'CREATE TIMESERIES parity_ticks',
-      "INSERT INTO parity_mixed NODE (label,name) VALUES ('origin','Galeao')",
-      "INSERT INTO parity_mixed VECTOR (dense,content) VALUES ([1,0],'destination')",
+      "INSERT INTO parity_stream (event) VALUES ('departed')",
     ]) await query(sql)
     await db.kv('parity_keys').set('fare', 'booked')
     await db.config('parity_settings').put('region', 'South')
