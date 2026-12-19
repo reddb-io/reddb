@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.62.8
+
+### Patch Changes
+
+- [#3547](https://github.com/reddb-io/reddb/pull/3547) [`dfe0ccc`](https://github.com/reddb-io/reddb/commit/dfe0ccc6a9b317ad45524d79beef1cdcb152a636) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Remove dev-only `futures_util` import from `supervisor_service.rs` (using zero-dep biased `tokio::select!` for non-blocking `ReplicateRangeStream` frame draining), unlock zero-parse cluster fast paths (`try_fast_param_insert`, `try_fast_literal_batch_insert`, and cached `FastParamInsertPlan`/`FastPointLookupPlan`/Express-KV shard-key classification) inside `LocalExecGuard` while preserving single-flight read coalescing, hedged read reassignment, and CDC mirror capture, and encode hot-mirror `RangeCursor` records as compact binary `Value::Blob` (27/59 bytes, backwards-compatible with legacy text) with an O(1) `EntityId` cache in `UnifiedStore` (M-08 Part 3B).
+
+- [#3546](https://github.com/reddb-io/reddb/pull/3546) [`7052b50`](https://github.com/reddb-io/reddb/commit/7052b50f964a9823aa0cb5f3736a356abd3ba96c) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Add direct zero-allocation `ColumnarRow -> TOON / TOONL` serialization (`M-13A`) for HTTP `/query` & `/v1/query` (`Accept: text/toon`, `Accept: application/toonl`, `X-RedDB-Format`, `?format=`) and MCP `TOON-RPC` (per-call `format` argument on `reddb_query`, `initialize` `capabilities.experimental.toon` session negotiation, and HTTP `/mcp` / `/v1/mcp` header negotiation), streaming directly through the budget-admitted query buffer without intermediate `JsonValue` DOM construction.
+
 ## 1.62.7
 
 ### Patch Changes
