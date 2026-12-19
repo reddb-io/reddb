@@ -107,7 +107,8 @@ mod unix_cache {
         pub(super) fn new(fence: &File, path: &Path) -> Option<Arc<Self>> {
             let meta = fence.metadata().ok()?;
             #[cfg(target_os = "linux")]
-            let use_write_through = crate::fs_probe::probe_path(path).fua_write_through_safe;
+            let use_write_through =
+                crate::fs_probe::FsProfile::probe_path(path).fua_write_through_safe;
             #[cfg(not(target_os = "linux"))]
             let use_write_through = {
                 let _ = path;
