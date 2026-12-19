@@ -34,7 +34,7 @@ use reddb_wire::redwire::operations::{
     encode_get_result_payload,
 };
 use reddb_wire::redwire::scram::{ScramServerHandshake, ScramServerInput, ScramServerOutput};
-use reddb_wire::redwire::{decode_typed_insert, FEATURE_TYPED_MUTATIONS};
+use reddb_wire::redwire::{decode_typed_insert, FEATURE_QUEUE_STREAM, FEATURE_TYPED_MUTATIONS};
 
 use super::auth::{build_auth_ok, pick_auth_method, validate_auth_response, AuthOutcome};
 use super::validate_minor_version;
@@ -173,6 +173,9 @@ pub(crate) const fn redwire_command_id(kind: MessageKind) -> Option<&'static str
         | MessageKind::ExecutePrepared
         | MessageKind::QueryWithParams
         | MessageKind::QueueWaitOpen
+        | MessageKind::QueueSubscribe
+        | MessageKind::QueueAck
+        | MessageKind::QueuePush
         | MessageKind::QueueEventPush
         | MessageKind::QueueWaitTimeout
         | MessageKind::MovedRedirect
@@ -637,6 +640,7 @@ where
     // registry's own `cancel_all` still drives the server-shutdown path
     // (AC #2/#4) independently of this connection-scoped abort.
     let mut queue_wait_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
+    let queue_subs = Arc::new(super::queue_stream::QueueSubscriptionRegistry::new());
 
     loop {
         while output_stream_tasks.try_join_next().is_some() {}
@@ -995,6 +999,73 @@ where
                     let result = redwire_spawn_blocking(runtime.as_ref(), move || {
                         execute_with_redwire_context(&operation_context, role, || {
                             run_typed_insert(&task_runtime, &frame)
+                        })
+                    })
+                    .await;
+                    match result {
+                        Ok(response) => queue_send(&out_tx, response).await?,
+                        Err(error) => send_execution_error(&out_tx, correlation_id, error).await?,
+                    }
+                }
+            }
+            MessageKind::QueuePush => {
+                let role = session.role;
+                let correlation_id = frame.correlation_id;
+                if can_run_redwire_inline(runtime.as_ref()) {
+                    let permit = match redwire_execution_permit(runtime.as_ref()).await {
+                        Ok(permit) => permit,
+                        Err(error) => {
+                            send_execution_error(&out_tx, correlation_id, error).await?;
+                            continue;
+                        }
+                    };
+                    let response = tokio::task::block_in_place(|| {
+                        let _permit = permit;
+                        let _watchdog = fast_watchdog.arm(runtime.execution_queue_timeout());
+                        execute_with_redwire_context(&operation_context, role, || {
+                            super::queue_stream::run_queue_push(runtime.as_ref(), &frame)
+                        })
+                    });
+                    queue_send(&out_tx, response).await?;
+                } else {
+                    let task_runtime = Arc::clone(&runtime);
+                    let result = redwire_spawn_blocking(runtime.as_ref(), move || {
+                        execute_with_redwire_context(&operation_context, role, || {
+                            super::queue_stream::run_queue_push(&task_runtime, &frame)
+                        })
+                    })
+                    .await;
+                    match result {
+                        Ok(response) => queue_send(&out_tx, response).await?,
+                        Err(error) => send_execution_error(&out_tx, correlation_id, error).await?,
+                    }
+                }
+            }
+            MessageKind::QueueAck => {
+                let role = session.role;
+                let correlation_id = frame.correlation_id;
+                let subs = Arc::clone(&queue_subs);
+                if can_run_redwire_inline(runtime.as_ref()) {
+                    let permit = match redwire_execution_permit(runtime.as_ref()).await {
+                        Ok(permit) => permit,
+                        Err(error) => {
+                            send_execution_error(&out_tx, correlation_id, error).await?;
+                            continue;
+                        }
+                    };
+                    let response = tokio::task::block_in_place(|| {
+                        let _permit = permit;
+                        let _watchdog = fast_watchdog.arm(runtime.execution_queue_timeout());
+                        execute_with_redwire_context(&operation_context, role, || {
+                            super::queue_stream::run_queue_ack(runtime.as_ref(), &frame, &subs)
+                        })
+                    });
+                    queue_send(&out_tx, response).await?;
+                } else {
+                    let task_runtime = Arc::clone(&runtime);
+                    let result = redwire_spawn_blocking(runtime.as_ref(), move || {
+                        execute_with_redwire_context(&operation_context, role, || {
+                            super::queue_stream::run_queue_ack(&task_runtime, &frame, &subs)
                         })
                     })
                     .await;
@@ -1442,6 +1513,26 @@ where
                     }
                 });
             }
+            MessageKind::QueueSubscribe => {
+                let runtime_ref = Arc::clone(&runtime);
+                let out = out_tx.clone();
+                let subs = Arc::clone(&queue_subs);
+                let auth_identity = Some((session.username.clone(), session.role));
+                let auth_principal = Some(crate::auth::UserId::from_parts(
+                    session.tenant.as_deref(),
+                    &session.username,
+                ));
+                let tenant = session.tenant.clone();
+                queue_wait_tasks.spawn(super::queue_stream::run_queue_subscribe_task(
+                    runtime_ref,
+                    out,
+                    subs,
+                    frame,
+                    auth_identity,
+                    auth_principal,
+                    tenant,
+                ));
+            }
             // Input-stream chunk (issue #764 / S5). A `StreamChunk`
             // from the client carries a chunk of rows for an open
             // input stream. Each chunk commits synchronously and
@@ -1583,6 +1674,9 @@ where
                 if stream_registry.cancel(sid).await {
                     // Output stream cancelled — its worker emits the
                     // terminal StreamEnd(cancelled=true) itself.
+                } else if queue_subs.cancel(sid) {
+                    // Credit-based QueueSubscribe stream cancelled — its
+                    // worker emits the terminal StreamEnd(cancelled=true).
                 } else if let Some(state) = input_registry.remove(sid) {
                     // AC #4 — input-stream cancel: the in-flight (not
                     // yet committed) chunk is discarded by dropping the
@@ -1717,7 +1811,8 @@ where
     let server_features = FEATURE_PARAMS
         | reddb_wire::routing::FEATURE_TOPOLOGY
         | FEATURE_TYPED_MUTATIONS
-        | FEATURE_BINARY_RESULTS;
+        | FEATURE_BINARY_RESULTS
+        | FEATURE_QUEUE_STREAM;
     let topology = build_topology_for_hello_ack(runtime);
     let ack_frame = build_hello_ack_frame(
         hello.correlation_id,

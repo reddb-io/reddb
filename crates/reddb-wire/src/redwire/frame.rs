@@ -135,6 +135,12 @@ pub enum MessageKind {
     Topology = 0x32,
     /// Typed single-row insert. Negotiated with FEATURE_TYPED_MUTATIONS.
     TypedInsert = 0x33,
+    /// Persistent credit-based queue push/prefetch subscription (M-11 Wave 3).
+    QueueSubscribe = 0x34,
+    /// Express binary queue batch ACK with optional credit auto-refill.
+    QueueAck = 0x35,
+    /// Express binary queue single-or-batch push (bypasses RQL parser).
+    QueuePush = 0x36,
 }
 
 /// Coarse routing class for a `MessageKind`.
@@ -193,6 +199,8 @@ impl MessageKind {
             | Self::GraphTraverse
             | Self::QueryWithParams
             | Self::TypedInsert
+            | Self::QueueAck
+            | Self::QueuePush
             | Self::MovedRedirect => MessageClass::DataPlane,
 
             // BulkStream* + RowDescription/StreamEnd describe an
@@ -217,7 +225,9 @@ impl MessageKind {
             | Self::QueueEventPush
             // Live queue-wait timeout push (issue #919) — same streamed
             // class, multiplexed by `stream_id`.
-            | Self::QueueWaitTimeout => MessageClass::Streamed,
+            | Self::QueueWaitTimeout
+            // Persistent credit-based queue push subscription (M-11 Wave 3).
+            | Self::QueueSubscribe => MessageClass::Streamed,
 
             // 0x10..0x1F — handshake / lifecycle.
             Self::Hello
@@ -311,8 +321,11 @@ impl MessageKind {
             | Self::Topology
             | Self::OpenStream
             | Self::StreamCancel
-            // Client opens a live queue wait (issue #917).
-            | Self::QueueWaitOpen => MessageDirection::ClientToServer,
+            // Client opens a live queue wait (issue #917) or binary queue ops (M-11).
+            | Self::QueueWaitOpen
+            | Self::QueueSubscribe
+            | Self::QueueAck
+            | Self::QueuePush => MessageDirection::ClientToServer,
 
             // `StreamChunk` is symmetric (issue #764 / PRD #759 S5):
             // the server emits chunks on an *output* stream, and the
@@ -399,6 +412,9 @@ impl MessageKind {
             0x31 => Some(Self::MovedRedirect),
             0x32 => Some(Self::Topology),
             0x33 => Some(Self::TypedInsert),
+            0x34 => Some(Self::QueueSubscribe),
+            0x35 => Some(Self::QueueAck),
+            0x36 => Some(Self::QueuePush),
             _ => None,
         }
     }
@@ -494,6 +510,9 @@ mod catalog_tests {
         MessageKind::MovedRedirect,
         MessageKind::Topology,
         MessageKind::TypedInsert,
+        MessageKind::QueueSubscribe,
+        MessageKind::QueueAck,
+        MessageKind::QueuePush,
     ];
 
     #[test]
@@ -524,6 +543,8 @@ mod catalog_tests {
             MessageClass::DataPlane
         );
         assert_eq!(MessageKind::TypedInsert.class(), MessageClass::DataPlane);
+        assert_eq!(MessageKind::QueueAck.class(), MessageClass::DataPlane);
+        assert_eq!(MessageKind::QueuePush.class(), MessageClass::DataPlane);
         assert_eq!(MessageKind::MovedRedirect.class(), MessageClass::DataPlane);
 
         // Streamed envelopes.
@@ -555,6 +576,7 @@ mod catalog_tests {
             MessageKind::QueueWaitTimeout.class(),
             MessageClass::Streamed
         );
+        assert_eq!(MessageKind::QueueSubscribe.class(), MessageClass::Streamed);
 
         // Control plane.
         assert_eq!(MessageKind::Cancel.class(), MessageClass::ControlPlane);
@@ -683,6 +705,9 @@ mod catalog_tests {
             MessageKind::OpenStream,
             MessageKind::StreamCancel,
             MessageKind::QueueWaitOpen,
+            MessageKind::QueueSubscribe,
+            MessageKind::QueueAck,
+            MessageKind::QueuePush,
         ] {
             assert_eq!(
                 k.direction(),

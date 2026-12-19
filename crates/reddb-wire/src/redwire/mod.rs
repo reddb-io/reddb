@@ -19,6 +19,7 @@ pub mod io;
 pub mod operations;
 pub mod prepared;
 pub mod queue;
+pub mod queue_binary;
 pub mod scram;
 pub mod stream;
 pub mod typed_insert;
@@ -91,6 +92,15 @@ pub use queue::{
     build_queue_wait_timeout_frame, build_queue_wait_timeout_payload, parse_queue_wait_open,
     QueueWaitOpenRequest, QueueWaitParseError, WAIT_CANCELLED_CODE, WAIT_EXCEEDS_CAP_CODE,
     WAIT_FAILED_CODE,
+};
+pub use queue_binary::{
+    decode_queue_ack, decode_queue_ack_ok, decode_queue_push, decode_queue_push_batch_event,
+    decode_queue_push_ok, decode_queue_subscribe, encode_queue_ack, encode_queue_ack_ok,
+    encode_queue_push, encode_queue_push_batch_event, encode_queue_push_ok, encode_queue_subscribe,
+    BinaryDeliveredMessage, BinaryQueuePayload, BinaryQueueSide, QueueAckRequest, QueueBinaryError,
+    QueuePushRequest, QueueSubscribeRequest, FEATURE_QUEUE_STREAM,
+    QUEUE_ACK_FLAG_AUTO_REFILL_CREDITS, QUEUE_BINARY_MAX_BATCH, QUEUE_BINARY_VERSION,
+    QUEUE_SUBSCRIBE_MAX_PREFETCH,
 };
 pub use stream::{
     build_input_stream_end_frame, build_input_stream_end_payload, build_input_stream_error_frame,
