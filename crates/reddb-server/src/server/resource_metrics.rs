@@ -587,6 +587,117 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         gov.mode_transitions
     );
 
+    let _ = writeln!(
+        body,
+        "# HELP reddb_memory_ledger_flushes_total Total per-thread memory ledger slack flushes committed to shared pool atomics."
+    );
+    let _ = writeln!(body, "# TYPE reddb_memory_ledger_flushes_total counter");
+    let _ = writeln!(
+        body,
+        "reddb_memory_ledger_flushes_total {}",
+        accounting.ledger_flushes_total()
+    );
+
+    let wgov = runtime.hardware_governor().write_governor_snapshot();
+    let _ = writeln!(
+        body,
+        "# HELP reddb_write_governor_dirty_bytes Outstanding bulk-write dirty bytes tracked by the write governor."
+    );
+    let _ = writeln!(body, "# TYPE reddb_write_governor_dirty_bytes gauge");
+    let _ = writeln!(
+        body,
+        "reddb_write_governor_dirty_bytes {}",
+        wgov.dirty_bytes_outstanding
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_write_governor_ceiling_bytes Active bulk-write dirty-page ceiling in bytes."
+    );
+    let _ = writeln!(body, "# TYPE reddb_write_governor_ceiling_bytes gauge");
+    let _ = writeln!(
+        body,
+        "reddb_write_governor_ceiling_bytes {}",
+        wgov.ceiling_bytes
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_write_governor_kick_window_bytes Active background writeback kick window in bytes."
+    );
+    let _ = writeln!(body, "# TYPE reddb_write_governor_kick_window_bytes gauge");
+    let _ = writeln!(
+        body,
+        "reddb_write_governor_kick_window_bytes {}",
+        wgov.kick_window_bytes
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_write_governor_kicks_total Total non-blocking dirty-page writeback kicks issued."
+    );
+    let _ = writeln!(body, "# TYPE reddb_write_governor_kicks_total counter");
+    let _ = writeln!(
+        body,
+        "reddb_write_governor_kicks_total {}",
+        wgov.writeback_kicks_total
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_write_governor_backpressure_stalls_total Total dirty-page ceiling backpressure syncs applied."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_write_governor_backpressure_stalls_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_write_governor_backpressure_stalls_total {}",
+        wgov.backpressure_stalls_total
+    );
+
+    let oom = runtime.hardware_governor().oom_rescue_snapshot();
+    let _ = writeln!(
+        body,
+        "# HELP reddb_oom_rescue_reserve_bytes Armed emergency OOM rescue reserve bytes."
+    );
+    let _ = writeln!(body, "# TYPE reddb_oom_rescue_reserve_bytes gauge");
+    let _ = writeln!(
+        body,
+        "reddb_oom_rescue_reserve_bytes {}",
+        oom.armed_reserve_bytes
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_oom_rescue_armed Whether the emergency OOM rescue reserve is currently armed (1) or disarmed (0)."
+    );
+    let _ = writeln!(body, "# TYPE reddb_oom_rescue_armed gauge");
+    let _ = writeln!(
+        body,
+        "reddb_oom_rescue_armed {}",
+        u8::from(oom.reserve_armed)
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_oom_rescue_releases_total Total emergency OOM rescue reserve releases triggered."
+    );
+    let _ = writeln!(body, "# TYPE reddb_oom_rescue_releases_total counter");
+    let _ = writeln!(
+        body,
+        "reddb_oom_rescue_releases_total {}",
+        oom.rescue_releases_total
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_oom_rescue_statements_condemned_total Total individual runaway statements condemned to prevent process OOM."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_oom_rescue_statements_condemned_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_oom_rescue_statements_condemned_total {}",
+        oom.statements_condemned_total
+    );
+
     let cpu_usage = sample_cgroup_cpu_usage();
     if let Some(usage_secs) = cpu_usage.usage_seconds {
         let _ = writeln!(

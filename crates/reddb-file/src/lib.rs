@@ -70,6 +70,7 @@ pub mod native_value;
 pub mod operational_manifest;
 pub mod page_ownership_journal;
 pub mod page_proof;
+pub mod pagegive;
 pub mod physical_metadata;
 pub mod physical_metadata_policy;
 #[cfg(feature = "full")]
@@ -99,6 +100,7 @@ pub mod vector_value_codec;
 pub mod vfs;
 pub mod wal_header;
 pub mod wal_record;
+pub mod write_governor;
 pub mod zone_map;
 
 pub use ai_model_cache::{
@@ -402,6 +404,11 @@ pub use vector_ivf_index::{
 };
 pub use vfs::{BorrowedStdFile, OpenMode, StdVfs, Vfs, VfsDirEntry, VfsFile};
 
+pub use pagegive::{
+    advise_discardable_slice_pmd_safe, madvise_dontneed_pmd_safe, pagegive_stats_snapshot,
+    plan_pmd_safe_dontneed_ranges, PageGivePlan, PageGiveRange, PageGiveReport,
+    PageGiveStatsSnapshot, DEFAULT_PAGE_SIZE, LINUX_HALF_PMD_SIZE, LINUX_PMD_SIZE,
+};
 #[cfg(feature = "full")]
 pub use physical_metadata::{
     write_physical_metadata_binary_document, write_physical_metadata_json_document,
@@ -504,6 +511,11 @@ pub use wal_record::{
     encode_main_wal_record_frame_with_authority_into, visit_main_wal_commit_batch_actions,
     MainWalCompression, MainWalRecordAuthority, MainWalRecordFrame, MainWalRecordFrameRef,
     MainWalRecordType, MAIN_WAL_DEFAULT_COMPRESS_THRESHOLD,
+};
+pub use write_governor::{
+    compute_dirty_ceiling, global_write_governor, WriteGovernor, WriteGovernorAction,
+    WriteGovernorSnapshot, DEFAULT_KICK_WINDOW_BYTES, MAX_DIRTY_CEILING_BYTES,
+    MAX_KICK_WINDOW_BYTES, MIN_KICK_WINDOW_BYTES,
 };
 pub use zone_map::{
     read_zone_map_sidecar, write_zone_map_sidecar, PersistedZone, ZoneMapPersistError,
