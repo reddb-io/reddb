@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.62.0
+
+### Minor Changes
+
+- [#3492](https://github.com/reddb-io/reddb/pull/3492) [`c9e7919`](https://github.com/reddb-io/reddb/commit/c9e7919afe43af40e4f051aafc5bbca28aadaa1d) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Implement ADR 0087 Phase 3A: add typed collection profile/strategy enums (`TableProfile`, `KvProfile`, `GraphProfile`, `TimeSeriesProfile`, `VectorIndexStrategy`) and `CollectionModel::Stream`, move `blockchain` (`TableProfile::Ledger`) and `vector.turbo` (`VectorIndexStrategy::Turbo`) out of hidden `red.config` markers onto `CollectionContract` (with read-only legacy fallback), and expose trailing `profile` and `traits` columns in `red.collections` and catalog JSON.
+
+- [#3491](https://github.com/reddb-io/reddb/pull/3491) [`5533d51`](https://github.com/reddb-io/reddb/commit/5533d514b2b4d88ae856f6b25b6f2f6555678450) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Record ADR 0087 (Canonical Collection Taxonomy & Contract v2) and retire the legacy `CollectionModel::Mixed` variant across the engine, catalog, planner, authz, and VCS layers (failing closed on legacy `"mixed"` contracts). Also fix a VCS probabilistic entity filter collision with replicated `prob_kind` state rows.
+
+- [#3494](https://github.com/reddb-io/reddb/pull/3494) [`9bfe36f`](https://github.com/reddb-io/reddb/commit/9bfe36ffa5767f62c6fa9cd1a2a17d1aa29a4290) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Collapse `CollectionModel` into the canonical 8-variant nested `Model(Profile)` ADT (`Table(TableProfile)`, `Document`, `Kv(KvProfile)`, `Graph(GraphProfile)`, `Vector`, `TimeSeries(TimeSeriesProfile)`, `Queue`, `Stream`), remove the redundant `table_profile` field from `CollectionContract`, persist canonical `(model, profile)` pairs with backward-compatible legacy decode, and emit canonical `model` + `profile` from `red.collections` and catalog JSON per ADR 0087.
+
+- [#3493](https://github.com/reddb-io/reddb/pull/3493) [`5338b21`](https://github.com/reddb-io/reddb/commit/5338b21bb852986a971a97deb0c13f918eba3fac) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Move standalone probabilistic sketches (`HLL`, `CountMinSketch`, `CuckooFilter`) out of `CollectionModel` and `red.collections` into a dedicated `red.sketches` virtual view backed by a single range-sharded replicated system collection (`red.sketches.state`) per ADR 0087.
+
+- [#3496](https://github.com/reddb-io/reddb/pull/3496) [`3f9d551`](https://github.com/reddb-io/reddb/commit/3f9d551468e777b5c50f305c3e75a78d71b99b64) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Add Tier B SQL statistical analytics (ADR 0087): bounded-memory approximate aggregates (`APPROX_COUNT_DISTINCT`, `APPROX_PERCENTILE`, `APPROX_TOP_K`) and composable mergeable sketch rollup functions (`HLL_STATE`, `HLL_MERGE`, `HLL_COUNT`, `TDIGEST_STATE`, `TDIGEST_MERGE`, `TDIGEST_QUANTILE`) for Continuous Aggregates across server, embedded, and WASM execution paths.
+
+- [#3495](https://github.com/reddb-io/reddb/pull/3495) [`8deb463`](https://github.com/reddb-io/reddb/commit/8deb463c6da2d8d72184632bfeb76b050e469c67) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Enforce ADR 0087 universal TTL & retention semantics across collection models: forbid per-row TTL and retention policies on `Table(TableProfile::Ledger)` collections, cascade incident `GraphEdge` deletion on `GraphNode` TTL expiry, execute O(1) hypertable chunk drops and ordered-id `Stream` retention sweeps, and restrict TTL/retention sweeps to the active Range Owner in cluster mode.
+
+### Patch Changes
+
+- [#3497](https://github.com/reddb-io/reddb/pull/3497) [`121a58b`](https://github.com/reddb-io/reddb/commit/121a58b296cac810369dee715415cf26bc509b52) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Align user documentation (`collection-models.html`, `overview.md`, `probabilistic.md`, `cache.md`), RQL knowledge reference, and generated `docs/legacy/llms.txt` with the canonical 4-layer architecture (ADR 0087).
+
 ## 1.61.15
 
 ### Patch Changes
