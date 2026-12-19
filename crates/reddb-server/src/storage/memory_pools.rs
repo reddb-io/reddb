@@ -23,7 +23,7 @@
 //! buffers. The ledger never holds storage locks or samples storage itself;
 //! callbacks can reserve output while the sampler waits for their read locks.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Once;
 
 use super::engine::page_cache::MIN_CACHE_CAPACITY;
@@ -338,6 +338,8 @@ pub struct MemoryAccounting {
     budget: MemoryBudget,
     shares: BudgetShares,
     elastic_borrowing_enabled: bool,
+    governor_reserve_bp: AtomicU64,
+    governor_borrowing_paused: AtomicBool,
     // Soft working-set targets only. Admission always uses the original budget.
     working_set_quarters: AtomicU64,
     used_bytes: [AtomicU64; MEMORY_POOL_COUNT],
@@ -369,6 +371,8 @@ impl MemoryAccounting {
             budget,
             shares,
             elastic_borrowing_enabled,
+            governor_reserve_bp: AtomicU64::new(2_000),
+            governor_borrowing_paused: AtomicBool::new(false),
             working_set_quarters: AtomicU64::new(4),
             used_bytes: std::array::from_fn(|_| AtomicU64::new(0)),
             admissions_denied: AtomicU64::new(0),
@@ -384,17 +388,50 @@ impl MemoryAccounting {
         self.elastic_borrowing_enabled
     }
 
+    /// Whether the runtime hardware governor has temporarily paused new elastic
+    /// borrowing due to host/cgroup pressure (always `true` on Serverless).
+    pub fn elastic_borrowing_paused(&self) -> bool {
+        !self.elastic_borrowing_enabled || self.governor_borrowing_paused.load(Ordering::Relaxed)
+    }
+
+    /// Apply a live posture update from [`crate::utils::HardwareGovernor`].
+    ///
+    /// Clamps `reserve_bp` to `[1_000, 4_000]` (10%..40%) so neither aggressive
+    /// greedy mode nor yielding mode can violate safety headroom. Serverless
+    /// profiles remain strictly non-borrowing regardless of posture.
+    pub fn apply_governor_posture(&self, reserve_bp: u64, pause_borrowing: bool) {
+        let clamped_bp = reserve_bp.clamp(1_000, 4_000);
+        self.governor_reserve_bp
+            .store(clamped_bp, Ordering::Relaxed);
+        self.governor_borrowing_paused.store(
+            !self.elastic_borrowing_enabled || pause_borrowing,
+            Ordering::Relaxed,
+        );
+    }
+
     /// Hard headroom reserved for OS, Tokio/gRPC state, and checkpoint/snapshot
-    /// scratch that elastic pool borrowing may never consume (`min(256 MiB, 20% of budget)`
-    /// or the policy reserve, whichever is larger).
+    /// scratch that elastic pool borrowing may never consume.
+    ///
+    /// Scales dynamically with the runtime hardware governor's reserve posture
+    /// (default 20% capped at `256 MiB`, tightening to 15% in solo `Greedy`
+    /// mode and widening to 30% capped at `384 MiB` in `Yielding` mode), while
+    /// never dropping below the policy's static reserve.
     pub fn elastic_reserve_bytes(&self) -> u64 {
-        const MAX_CHECKPOINT_RESERVE: u64 = 256 * 1024 * 1024;
+        const MAX_STANDARD_RESERVE: u64 = 256 * 1024 * 1024;
+        const MAX_YIELDING_RESERVE: u64 = 384 * 1024 * 1024;
         let policy_reserve = self
             .budget
             .resolved_bytes
             .saturating_sub(self.shares.total_share_bytes());
-        let checkpoint_reserve = (self.budget.resolved_bytes / 5).min(MAX_CHECKPOINT_RESERVE);
-        policy_reserve.max(checkpoint_reserve)
+        let reserve_bp = self.governor_reserve_bp.load(Ordering::Relaxed);
+        let cap = if reserve_bp > 2_000 {
+            MAX_YIELDING_RESERVE
+        } else {
+            MAX_STANDARD_RESERVE
+        };
+        let dynamic_reserve =
+            ((u128::from(self.budget.resolved_bytes) * u128::from(reserve_bp)) / 10_000) as u64;
+        policy_reserve.max(dynamic_reserve.min(cap))
     }
 
     /// Guaranteed minimum floor for `pool` (25% of its nominal share) that
@@ -408,7 +445,7 @@ impl MemoryAccounting {
     /// [`Self::elastic_reserve_bytes`].
     pub fn elastic_ceiling_bytes(&self, pool: MemoryPool) -> u64 {
         let share = self.share_bytes(pool);
-        if !self.elastic_borrowing_enabled {
+        if self.elastic_borrowing_paused() {
             return share;
         }
         let usable_global = self
@@ -437,7 +474,7 @@ impl MemoryAccounting {
         if bytes == 0 {
             return true;
         }
-        if !self.elastic_borrowing_enabled {
+        if self.elastic_borrowing_paused() {
             return false;
         }
         let _guard = self.admission_non_query_bytes.lock();
@@ -945,6 +982,34 @@ mod tests {
         let accounting = MemoryAccounting::new(budget(4 * GIB), DeployProfile::Cluster);
         // 20% of 4 GiB is 819 MiB, capped to 256 MiB; policy reserve is 5% = 204.8 MiB.
         assert_eq!(accounting.elastic_reserve_bytes(), 256 * MIB);
+    }
+
+    #[test]
+    fn governor_posture_expands_greedy_ceiling_and_pauses_under_yielding_pressure() {
+        let accounting = MemoryAccounting::new(budget(1 * GIB), DeployProfile::Embedded);
+        let balanced_ceiling = accounting.elastic_ceiling_bytes(MemoryPool::SegmentArena);
+
+        // Greedy (15% reserve) unlocks extra borrowable capacity safely.
+        accounting.apply_governor_posture(1_500, false);
+        assert!(!accounting.elastic_borrowing_paused());
+        let greedy_ceiling = accounting.elastic_ceiling_bytes(MemoryPool::SegmentArena);
+        assert!(greedy_ceiling > balanced_ceiling);
+        assert!(greedy_ceiling + accounting.elastic_reserve_bytes() <= 1 * GIB);
+
+        // Yielding (30% reserve + paused) blocks new elastic borrowing immediately.
+        accounting.apply_governor_posture(3_000, true);
+        assert!(accounting.elastic_borrowing_paused());
+        assert_eq!(
+            accounting.elastic_ceiling_bytes(MemoryPool::SegmentArena),
+            accounting.share_bytes(MemoryPool::SegmentArena)
+        );
+        assert!(!accounting.try_borrow_elastic(MemoryPool::SegmentArena, 4096));
+
+        // Serverless stays non-borrowing even if Greedy posture is applied.
+        let sl = MemoryAccounting::new(budget(256 * MIB), DeployProfile::Serverless);
+        sl.apply_governor_posture(1_500, false);
+        assert!(sl.elastic_borrowing_paused());
+        assert!(!sl.try_borrow_elastic(MemoryPool::SegmentArena, 4096));
     }
 
     proptest::proptest! {

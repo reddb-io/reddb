@@ -267,6 +267,11 @@ impl RedDBRuntime {
         self.inner.auto_tuning_plan
     }
 
+    /// Live neighbor-aware runtime hardware governor (`HardwareEnvelope` v2).
+    pub fn hardware_governor(&self) -> &crate::utils::HardwareGovernor {
+        &self.inner.hardware_governor
+    }
+
     /// Per-queue lock-striped hot in-memory index.
     pub(crate) fn queue_hot_index(&self) -> &crate::runtime::queue_hot_index::QueueHotIndex {
         &self.inner.queue_hot_index
@@ -520,6 +525,12 @@ impl RedDBRuntime {
                 crate::storage::layout::LogDestination::Stderr,
             ));
         let effective_vcpus = hardware_envelope.effective_vcpus;
+        let hardware_governor = Arc::new(crate::utils::HardwareGovernor::new(
+            &hardware_envelope,
+            &auto_tuning_plan,
+            options.storage_profile.deploy_profile,
+        ));
+        let bg_maintenance_low_priority = auto_tuning_plan.bg_maintenance_low_priority;
         let runtime = Self {
             background_tasks: Some(Arc::new(background_tasks::RuntimeBackgroundTasks::default())),
             inner: Arc::new(RuntimeInner {
@@ -533,6 +544,7 @@ impl RedDBRuntime {
                 memory_budget,
                 hardware_envelope,
                 auto_tuning_plan,
+                hardware_governor,
                 memory_accounting: Arc::new(
                     crate::storage::memory_pools::MemoryAccounting::from_shares(
                         memory_budget,
@@ -1378,6 +1390,9 @@ impl RedDBRuntime {
                         // A checkpoint can descend through the paged tree and its proofs.
                         .stack_size(8 * 1024 * 1024),
                     move |stopped| {
+                        if bg_maintenance_low_priority {
+                            crate::utils::apply_background_thread_priority();
+                        }
                         let tick = std::time::Duration::from_millis(200);
                         let work_interval = std::time::Duration::from_secs(60);
                         let mut last_work = std::time::Instant::now();
@@ -1405,7 +1420,22 @@ impl RedDBRuntime {
                                 background_tasks: None,
                                 inner,
                             };
-                            rt.try_reclaim_history_tick();
+                            let budget_bytes = rt.memory_accounting().budget().resolved_bytes;
+                            let mem_util_ratio = if budget_bytes > 0 {
+                                rt.memory_accounting().total_used_bytes() as f64
+                                    / budget_bytes as f64
+                            } else {
+                                0.0
+                            };
+                            if let Some(posture) = rt.hardware_governor().tick_live(mem_util_ratio) {
+                                rt.memory_accounting().apply_governor_posture(
+                                    posture.elastic_reserve_bp,
+                                    posture.pause_elastic_borrowing,
+                                );
+                            }
+                            if !rt.hardware_governor().should_shed_background() {
+                                rt.try_reclaim_history_tick();
+                            }
                             #[cfg(not(target_family = "wasm"))]
                             if let Some(coord) = rt.cluster_coordinator() {
                                 use super::memory_admission::CLUSTER_DELTA_ROWS;
@@ -1455,26 +1485,31 @@ impl RedDBRuntime {
                 .expect("foreground runtime")
                 .spawn(
                     std::thread::Builder::new().name("reddb-cache-sweeper".into()),
-                    move |stopped| loop {
-                        std::thread::park_timeout(std::time::Duration::from_millis(250));
-                        if stopped.load(AtomicOrdering::Acquire) {
-                            break;
+                    move |stopped| {
+                        if bg_maintenance_low_priority {
+                            crate::utils::apply_background_thread_priority();
                         }
-                        let Some(inner) = weak.upgrade() else {
-                            break;
-                        };
-                        let _ = crate::storage::cache::sweeper::BlobCacheSweeper::sweep_expired(
-                            &inner.result_blob_cache,
-                            crate::storage::cache::sweeper::SweepLimit::Either {
-                                entries: 512,
-                                millis: 5,
-                            },
-                        );
-                        let rt = RedDBRuntime {
-                            background_tasks: None,
-                            inner,
-                        };
-                        rt.promote_volatile_result_cache_entry();
+                        loop {
+                            std::thread::park_timeout(std::time::Duration::from_millis(250));
+                            if stopped.load(AtomicOrdering::Acquire) {
+                                break;
+                            }
+                            let Some(inner) = weak.upgrade() else {
+                                break;
+                            };
+                            let _ = crate::storage::cache::sweeper::BlobCacheSweeper::sweep_expired(
+                                &inner.result_blob_cache,
+                                crate::storage::cache::sweeper::SweepLimit::Either {
+                                    entries: 512,
+                                    millis: 5,
+                                },
+                            );
+                            let rt = RedDBRuntime {
+                                background_tasks: None,
+                                inner,
+                            };
+                            rt.promote_volatile_result_cache_entry();
+                        }
                     },
                 );
         }
