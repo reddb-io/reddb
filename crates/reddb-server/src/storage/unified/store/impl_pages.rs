@@ -1963,8 +1963,14 @@ impl UnifiedStore {
         // Explicit transactions and WAL-only vault versions need committed
         // batches in every durability mode, including Strict's inline fsync.
         let commit = Some(Arc::new(
-            StoreCommitCoordinator::open(wal_path, config.durability_mode, config.group_commit)
-                .map_err(StoreError::Io)?,
+            StoreCommitCoordinator::open_with_options(
+                wal_path,
+                config.durability_mode,
+                config.group_commit,
+                config.wal_lanes.unwrap_or(1),
+                config.wal_prealloc_bytes,
+            )
+            .map_err(StoreError::Io)?,
         ));
 
         let resident = reddb_engine::storage::resident_store::ResidentStore::new();

@@ -209,10 +209,11 @@ fn ephemeral_data_artifacts(data_path: &Path) -> Vec<PathBuf> {
     let legacy_logical_slots_path = reddb_file::layout::legacy_logical_slots_path(data_path);
     let mut operational_manifest_root = data_path.as_os_str().to_os_string();
     operational_manifest_root.push(".ops");
+    let unified_wal_path = reddb_file::layout::unified_wal_path(data_path);
     let mut paths = vec![
         data_path.to_path_buf(),
         PathBuf::from(operational_manifest_root),
-        reddb_file::layout::unified_wal_path(data_path),
+        unified_wal_path.clone(),
         logical_wal_path.clone(),
         reddb_file::layout::logical_wal_temp_path(&logical_wal_path),
         reddb_file::layout::temp_path(data_path),
@@ -235,6 +236,12 @@ fn ephemeral_data_artifacts(data_path: &Path) -> Vec<PathBuf> {
         reddb_file::layout::primary_replica_root(data_path),
         reddb_file::layout::serverless_root(data_path),
     ];
+    for lane in 1..reddb_file::MAX_WAL_LANES {
+        paths.push(reddb_file::layout::unified_wal_lane_path(
+            &unified_wal_path,
+            lane,
+        ));
+    }
     paths.extend(reddb_file::layout::pager_shadow_sidecar_paths(data_path));
     paths.extend(reddb_file::layout::pager_shadow_sidecar_paths(
         &result_cache_l2_path,

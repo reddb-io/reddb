@@ -45,6 +45,15 @@ fn store_config_from_options(
         .with_group_commit(options.group_commit)
         .with_page_cache_slots(shares.page_cache_slots());
     config.auto_index_id = options.auto_index_id;
+    config.wal_lanes = options
+        .wal_lanes
+        .map(|lanes| lanes.clamp(1, reddb_file::MAX_WAL_LANES));
+    if let Ok(value) = std::env::var("REDDB_WAL_LANES") {
+        if let Ok(parsed) = value.parse::<usize>() {
+            config.wal_lanes = Some(parsed.clamp(1, reddb_file::MAX_WAL_LANES));
+        }
+    }
+    config.wal_prealloc_bytes = options.wal_prealloc_bytes;
     let arena = shares.share_bytes(crate::storage::memory_pools::MemoryPool::SegmentArena);
     if options.bounded_disk_residency
         || (cfg!(test) && QUALIFICATION_DISK_RESIDENCY.with(|enabled| enabled.get()))

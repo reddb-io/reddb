@@ -260,10 +260,11 @@ pub use layout::{
     rebootstrap_staging_root, relay_segment_relative_path, replication_term_path,
     serverless_cache_root, serverless_namespace, serverless_root, shm_path, sibling_path,
     sidecar_file_name, store_commit_coord_temp_wal_file_name, store_commit_coord_temp_wal_path,
-    support_dir_for, temp_path, temp_path_in, unified_wal_path, unified_wal_path_in,
-    witness_control_plane_log_path, witness_last_vote_path, witness_term_path,
-    witness_watermark_path, LayoutOverrides, LayoutToggles, LogDestination, LogRoutingOverrides,
-    StorageLayout, TieredLayoutPaths, DEFAULT_DATABASE_FILE_NAME, DEFAULT_SERVICE_DATABASE_PATH,
+    support_dir_for, temp_path, temp_path_in, unified_wal_lane_path, unified_wal_path,
+    unified_wal_path_in, unified_wal_retain_temp_path, witness_control_plane_log_path,
+    witness_last_vote_path, witness_term_path, witness_watermark_path, LayoutOverrides,
+    LayoutToggles, LogDestination, LogRoutingOverrides, StorageLayout, TieredLayoutPaths,
+    DEFAULT_DATABASE_FILE_NAME, DEFAULT_SERVICE_DATABASE_PATH, MAX_WAL_LANES,
 };
 pub use local_backend::{
     local_backend_atomic_upload, local_backend_create_exclusive_lock_file, local_backend_download,
@@ -488,9 +489,9 @@ pub use vault_export_envelope::{
 };
 pub use wal_header::{
     decode_wal_file_header, encode_wal_file_header, encode_wal_file_header_v4,
-    next_main_wal_segment_boundary, next_prealloc_wal_size, WalFileHeader, MAIN_WAL_SEGMENT_BYTES,
-    PREALLOC_WAL_INITIAL_BYTES, WAL_FILE_HEADER_BYTES, WAL_FILE_MAGIC, WAL_FILE_VERSION,
-    WAL_FILE_VERSION_V2, WAL_FILE_VERSION_V4,
+    next_main_wal_segment_boundary, next_prealloc_wal_size, next_prealloc_wal_size_with_cap,
+    WalFileHeader, MAIN_WAL_SEGMENT_BYTES, PREALLOC_WAL_INITIAL_BYTES, WAL_FILE_HEADER_BYTES,
+    WAL_FILE_MAGIC, WAL_FILE_VERSION, WAL_FILE_VERSION_V2, WAL_FILE_VERSION_V4,
 };
 pub use wal_record::{
     decode_main_wal_record_frame, decode_main_wal_record_frame_with_authority,

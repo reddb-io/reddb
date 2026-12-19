@@ -74,30 +74,40 @@ pub fn decode_wal_file_header(header: &[u8; WAL_FILE_HEADER_BYTES]) -> io::Resul
 }
 
 /// Compute the next preallocated V4 WAL file size strictly `>= needed` using
+/// 2x geometric growth up to `target_cap` (default 8 MiB, clamped to
+/// `[512 KiB, 16 MiB]` when hardware-tuned by `AutoTuningPlan::wal_prealloc_bytes`)
+/// and `min(target_cap / 2, 4 MiB)` linear steps thereafter so cold boot stays
+/// compact (256 KiB) while sustained NVMe ingest amortizes V4 extension syncs.
+pub fn next_prealloc_wal_size_with_cap(needed: u64, target_cap: Option<u64>) -> u64 {
+    let cap = match target_cap {
+        Some(raw) if raw > 0 => raw.clamp(512 * 1024, MAIN_WAL_SEGMENT_BYTES),
+        _ => 8 * 1024 * 1024,
+    };
+    let mut tier = PREALLOC_WAL_INITIAL_BYTES;
+    while tier < cap {
+        if needed <= tier {
+            return tier;
+        }
+        tier = tier.saturating_mul(2).min(cap);
+    }
+    if needed <= cap {
+        return cap;
+    }
+    let step = (cap / 2).clamp(512 * 1024, 4 * 1024 * 1024);
+    let rem = needed % step;
+    if rem == 0 {
+        needed
+    } else {
+        needed.saturating_add(step - rem)
+    }
+}
+
+/// Compute the next preallocated V4 WAL file size strictly `>= needed` using
 /// 2x geometric growth up to 8 MiB (`256 KiB -> 512 KiB -> 1 MiB -> 2 MiB ->
 /// 4 MiB -> 8 MiB`) and `+4 MiB` steps thereafter so bulk loads never over-
 /// allocate 12+ MiB of empty zero slack.
 pub fn next_prealloc_wal_size(needed: u64) -> u64 {
-    const TIERS: [u64; 6] = [
-        PREALLOC_WAL_INITIAL_BYTES,
-        512 * 1024,
-        1024 * 1024,
-        2 * 1024 * 1024,
-        4 * 1024 * 1024,
-        8 * 1024 * 1024,
-    ];
-    for &tier in &TIERS {
-        if needed <= tier {
-            return tier;
-        }
-    }
-    const STEP: u64 = 4 * 1024 * 1024;
-    let rem = needed % STEP;
-    if rem == 0 {
-        needed
-    } else {
-        needed.saturating_add(STEP - rem)
-    }
+    next_prealloc_wal_size_with_cap(needed, None)
 }
 
 /// Next main-WAL segment boundary strictly above `pos`.
@@ -168,6 +178,26 @@ mod tests {
         assert_eq!(
             next_main_wal_segment_boundary(MAIN_WAL_SEGMENT_BYTES + 1),
             2 * MAIN_WAL_SEGMENT_BYTES
+        );
+    }
+
+    #[test]
+    fn hardware_tuned_prealloc_wal_size_scales_cap_without_bloating_initial_tier() {
+        assert_eq!(
+            next_prealloc_wal_size_with_cap(1024, Some(16 * 1024 * 1024)),
+            PREALLOC_WAL_INITIAL_BYTES
+        );
+        assert_eq!(
+            next_prealloc_wal_size_with_cap(9 * 1024 * 1024, Some(16 * 1024 * 1024)),
+            16 * 1024 * 1024
+        );
+        assert_eq!(
+            next_prealloc_wal_size_with_cap(9 * 1024 * 1024, None),
+            12 * 1024 * 1024
+        );
+        assert_eq!(
+            next_prealloc_wal_size_with_cap(3 * 1024 * 1024, Some(2 * 1024 * 1024)),
+            3 * 1024 * 1024
         );
     }
 }

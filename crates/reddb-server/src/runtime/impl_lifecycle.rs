@@ -368,6 +368,12 @@ impl RedDBRuntime {
         if options.group_commit.window_ms == 0 && auto_tuning_plan.group_commit_window_us >= 1_000 {
             options.group_commit.window_ms = auto_tuning_plan.group_commit_window_us / 1_000;
         }
+        if options.wal_lanes.is_none() {
+            options.wal_lanes = Some(auto_tuning_plan.wal_lanes);
+        }
+        if options.wal_prealloc_bytes.is_none() {
+            options.wal_prealloc_bytes = Some(auto_tuning_plan.wal_prealloc_bytes);
+        }
         let embedded_single_file = options.storage_profile.deploy_profile
             == crate::storage::DeployProfile::Embedded
             && options.storage_profile.packaging == crate::storage::StoragePackaging::SingleFile;

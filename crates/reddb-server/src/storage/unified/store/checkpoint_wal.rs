@@ -21,6 +21,7 @@ pub(super) fn table_row_id(entity: &[u8]) -> std::io::Result<Option<EntityId>> {
 #[derive(Clone, Copy)]
 pub(super) struct WalRowReference {
     pub(super) generation: u64,
+    pub(super) lane: u8,
     pub(super) offset: u64,
     pub(super) length: u32,
     pub(super) checksum: u32,
@@ -67,6 +68,15 @@ impl CheckpointWalBatch {
         actions: &[Vec<u8>],
         generation: u64,
     ) -> Self {
+        Self::replayed_for_lane(span, actions, generation, 0)
+    }
+
+    pub(super) fn replayed_for_lane(
+        span: std::ops::Range<u64>,
+        actions: &[Vec<u8>],
+        generation: u64,
+        lane: u8,
+    ) -> Self {
         const FRAME_BYTES_MAX: u64 = 64 * 1024 * 1024;
         let length = span.end.saturating_sub(span.start);
         if length == 0 || length > FRAME_BYTES_MAX {
@@ -78,7 +88,7 @@ impl CheckpointWalBatch {
             actions,
             |offset, action| batch.visit_action(offset, action, generation),
         );
-        if visited.is_err() || batch.relocate(span.start).is_err() {
+        if visited.is_err() || batch.relocate_on_lane(span.start, lane).is_err() {
             return Self::unknown();
         }
         batch
@@ -136,6 +146,7 @@ impl CheckpointWalBatch {
                 id,
                 reference: WalRowReference {
                     generation,
+                    lane: 0,
                     offset: action_offset + offset as u64,
                     length: u32::try_from(record.len()).map_err(|_| {
                         std::io::Error::new(
@@ -153,7 +164,12 @@ impl CheckpointWalBatch {
     }
 
     pub(super) fn relocate(&mut self, start_lsn: u64) -> std::io::Result<()> {
+        self.relocate_on_lane(start_lsn, 0)
+    }
+
+    pub(super) fn relocate_on_lane(&mut self, start_lsn: u64, lane: u8) -> std::io::Result<()> {
         for row in &mut self.rows {
+            row.reference.lane = lane;
             row.reference.offset =
                 row.reference.offset.checked_add(start_lsn).ok_or_else(|| {
                     std::io::Error::new(std::io::ErrorKind::InvalidInput, "WAL row offset overflow")
