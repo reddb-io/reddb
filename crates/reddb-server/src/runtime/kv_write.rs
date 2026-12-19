@@ -92,7 +92,7 @@ mod tests {
             .db()
             .collection_contract("changed")
             .expect("contract");
-        contract.declared_model = CollectionModel::Mixed;
+        contract.declared_model = CollectionModel::Table;
         runtime
             .db()
             .save_collection_contract(contract)

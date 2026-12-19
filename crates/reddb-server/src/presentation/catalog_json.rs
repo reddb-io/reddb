@@ -879,8 +879,7 @@ fn ui_capabilities_for_model(model: CollectionModel) -> Vec<&'static str> {
         | CollectionModel::Sketch
         | CollectionModel::Filter
         | CollectionModel::Config
-        | CollectionModel::Vault
-        | CollectionModel::Mixed => vec!["describe", "drop_collection"],
+        | CollectionModel::Vault => vec!["describe", "drop_collection"],
     }
 }
 
@@ -1539,7 +1538,6 @@ fn collection_model_str(model: CollectionModel) -> &'static str {
         CollectionModel::Kv => "kv",
         CollectionModel::Config => "config",
         CollectionModel::Vault => "vault",
-        CollectionModel::Mixed => "mixed",
         CollectionModel::TimeSeries => "timeseries",
         CollectionModel::Queue => "queue",
         CollectionModel::Metrics => "metrics",

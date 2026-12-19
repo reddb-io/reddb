@@ -2939,7 +2939,14 @@ impl RedDBRuntime {
         // for a point command. Keep the snapshot fallback for undeclared legacy
         // collections and orphaned contracts, preserving their inference rules.
         if let Some(contract) = self.inner.db.snapshot().collection_contract_arc(name) {
-            if self.inner.db.snapshot().store().get_collection(name).is_some() {
+            if self
+                .inner
+                .db
+                .snapshot()
+                .store()
+                .get_collection(name)
+                .is_some()
+            {
                 return polymorphic_resolver::ensure_model_match(
                     expected_model,
                     contract.declared_model,
@@ -3648,9 +3655,11 @@ impl RedDBRuntime {
         let query = self.resolve_select_expr_subqueries(query, frame)?;
         let query = self.authorize_relational_select_expr(query, frame)?;
         let result = match query {
-            QueryExpr::Table(table) => {
-                execute_runtime_table_query(&self.inner.db.snapshot(), &table, Some(&self.inner.index_store))?
-            }
+            QueryExpr::Table(table) => execute_runtime_table_query(
+                &self.inner.db.snapshot(),
+                &table,
+                Some(&self.inner.index_store),
+            )?,
             QueryExpr::Join(join) => execute_runtime_join_query(self, &join)?,
             other => {
                 return Err(RedDBError::Query(format!(
@@ -4596,7 +4605,7 @@ mod declared_model_validation_tests {
         let db = runtime.db();
         for (model, name) in [
             (CollectionModel::Table, "table"),
-            (CollectionModel::Mixed, "mixed"),
+            (CollectionModel::Document, "document"),
         ] {
             let mut contract = db.collection_contract("declared").expect("contract");
             contract.declared_model = model;

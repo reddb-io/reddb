@@ -256,7 +256,7 @@ pub fn collection_model_allows(
     declared_model: crate::catalog::CollectionModel,
     requested_model: crate::catalog::CollectionModel,
 ) -> bool {
-    declared_model == requested_model || declared_model == crate::catalog::CollectionModel::Mixed
+    declared_model == requested_model
 }
 
 pub fn collection_model_name(model: crate::catalog::CollectionModel) -> &'static str {
@@ -271,7 +271,6 @@ pub fn collection_model_name(model: crate::catalog::CollectionModel) -> &'static
         crate::catalog::CollectionModel::Kv => "kv",
         crate::catalog::CollectionModel::Config => "config",
         crate::catalog::CollectionModel::Vault => "vault",
-        crate::catalog::CollectionModel::Mixed => "mixed",
         crate::catalog::CollectionModel::TimeSeries => "timeseries",
         crate::catalog::CollectionModel::Queue => "queue",
         crate::catalog::CollectionModel::Metrics => "metrics",
@@ -675,10 +674,7 @@ pub fn find_row_uniqueness_conflict_for_contract(
     target: Option<&[String]>,
     exclude_id: Option<crate::storage::entity::EntityId>,
 ) -> ContractResult<Option<UniquenessConflict>> {
-    if !matches!(
-        contract.declared_model,
-        crate::catalog::CollectionModel::Table | crate::catalog::CollectionModel::Mixed
-    ) {
+    if contract.declared_model != crate::catalog::CollectionModel::Table {
         return Ok(None);
     }
 
@@ -779,9 +775,7 @@ pub fn enforce_row_batch_uniqueness_for_contract(
     collection: &str,
     rows: &[Vec<(String, Value)>],
 ) -> ContractResult<()> {
-    if contract.declared_model != crate::catalog::CollectionModel::Table
-        && contract.declared_model != crate::catalog::CollectionModel::Mixed
-    {
+    if contract.declared_model != crate::catalog::CollectionModel::Table {
         return Ok(());
     }
 
@@ -867,10 +861,7 @@ pub fn build_row_update_contract_plan_for_contract(
         HashMap::new()
     };
 
-    let unique_columns = if matches!(
-        contract.declared_model,
-        crate::catalog::CollectionModel::Table | crate::catalog::CollectionModel::Mixed
-    ) {
+    let unique_columns = if contract.declared_model == crate::catalog::CollectionModel::Table {
         resolved_uniqueness_rules(contract)
             .into_iter()
             .flat_map(|rule| rule.columns.into_iter())

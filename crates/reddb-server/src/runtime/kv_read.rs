@@ -29,8 +29,7 @@ impl<'a> KvReadResolver<'a> {
         collection: &'a str,
     ) -> RedDBResult<Self> {
         if let Some(contract) = runtime.db().collection_contract_arc(collection) {
-            if contract.declared_model != model && contract.declared_model != CollectionModel::Mixed
-            {
+            if contract.declared_model != model {
                 return Err(RedDBError::InvalidOperation(format!(
                     "collection '{}' is declared as '{}' and does not allow '{}' operations",
                     collection,

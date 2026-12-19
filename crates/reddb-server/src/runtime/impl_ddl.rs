@@ -264,11 +264,13 @@ impl RedDBRuntime {
         } else {
             if let Some(default_ttl_ms) = query.default_ttl_ms {
                 self.inner
-                    .db.snapshot()
+                    .db
+                    .snapshot()
                     .set_collection_default_ttl_ms(&query.name, default_ttl_ms);
             }
             self.inner
-                .db.snapshot()
+                .db
+                .snapshot()
                 .save_collection_contract(contract)
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
             if let Some(tenant_id) = owner {
@@ -278,7 +280,8 @@ impl RedDBRuntime {
                 );
             }
             self.inner
-                .db.snapshot()
+                .db
+                .snapshot()
                 .persist_metadata()
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
@@ -419,7 +422,8 @@ impl RedDBRuntime {
             }
             if let Some(raw_retention_ms) = query.default_ttl_ms {
                 self.inner
-                    .db.snapshot()
+                    .db
+                    .snapshot()
                     .set_collection_default_ttl_ms(&query.name, raw_retention_ms);
                 store.set_config_tree(
                     &format!("metrics.{}.raw_retention_ms", query.name),
@@ -466,7 +470,8 @@ impl RedDBRuntime {
             self.create_replicated_kv(contract, crate::runtime::impl_core::current_tenant())?;
         } else {
             self.inner
-                .db.snapshot()
+                .db
+                .snapshot()
                 .save_collection_contract(contract)
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
             if let Some(tenant_id) = crate::runtime::impl_core::current_tenant() {
@@ -476,7 +481,8 @@ impl RedDBRuntime {
                 );
             }
             self.inner
-                .db.snapshot()
+                .db
+                .snapshot()
                 .persist_metadata()
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
@@ -535,12 +541,19 @@ impl RedDBRuntime {
             analytics_config,
         );
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .save_collection_contract(contract)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        if !self.inner.db.snapshot().contract_save_publishes_immediately() {
+        if !self
+            .inner
+            .db
+            .snapshot()
+            .contract_save_publishes_immediately()
+        {
             self.inner
-                .db.snapshot()
+                .db
+                .snapshot()
                 .persist_metadata()
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
@@ -573,10 +586,13 @@ impl RedDBRuntime {
                 };
                 let result = self.execute_create_vector(raw_query, &create)?;
                 if let Some(description) = &query.description {
-                    if let Some(mut contract) = self.inner.db.snapshot().collection_contract(&query.name) {
+                    if let Some(mut contract) =
+                        self.inner.db.snapshot().collection_contract(&query.name)
+                    {
                         contract.description = Some(description.clone());
                         self.inner
-                            .db.snapshot()
+                            .db
+                            .snapshot()
                             .save_collection_contract(contract)
                             .map_err(|err| RedDBError::Internal(err.to_string()))?;
                         self.schema_vocabulary_sync_descriptions(&query.name);
@@ -591,7 +607,8 @@ impl RedDBRuntime {
                 let store = self.inner.db.snapshot().store();
                 crate::runtime::vector_turbo_kind::mark_as_turbo(&store, &query.name);
                 self.inner
-                    .db.snapshot()
+                    .db
+                    .snapshot()
                     .persist_metadata()
                     .map_err(|err| RedDBError::Internal(err.to_string()))?;
                 // Eagerly construct the state so the TurboExtent (if
@@ -729,7 +746,8 @@ impl RedDBRuntime {
             .create_collection(&query.name)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .save_collection_contract(vector_collection_contract(query))
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         if let Some(tenant_id) = crate::runtime::impl_core::current_tenant() {
@@ -748,7 +766,8 @@ impl RedDBRuntime {
         // backfill in this slice.
         crate::runtime::vector_turbo_kind::mark_as_turbo(&store, &query.name);
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .persist_metadata()
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         // Eagerly materialise the per-collection turbo state so the
@@ -840,8 +859,10 @@ impl RedDBRuntime {
                 query.name
             )));
         }
-        let actual =
-            polymorphic_resolver::resolve(&query.name, &self.inner.db.snapshot().catalog_model_snapshot())?;
+        let actual = polymorphic_resolver::resolve(
+            &query.name,
+            &self.inner.db.snapshot().catalog_model_snapshot(),
+        )?;
         polymorphic_resolver::ensure_model_match(CollectionModel::Table, actual)?;
 
         // Emit 1 collection_dropped event before storage is wiped.
@@ -872,10 +893,17 @@ impl RedDBRuntime {
             .drop_collection(&query.name)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         self.forget_dropped_table_rls(&query.name)?;
-        self.inner.db.snapshot().invalidate_vector_index(&query.name);
-        self.inner.db.snapshot().clear_collection_default_ttl_ms(&query.name);
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
+            .invalidate_vector_index(&query.name);
+        self.inner
+            .db
+            .snapshot()
+            .clear_collection_default_ttl_ms(&query.name);
+        self.inner
+            .db
+            .snapshot()
             .remove_collection_contract(&query.name)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         self.clear_table_planner_stats(&query.name);
@@ -992,8 +1020,10 @@ impl RedDBRuntime {
             )));
         }
 
-        let actual =
-            polymorphic_resolver::resolve(&query.name, &self.inner.db.snapshot().catalog_model_snapshot())?;
+        let actual = polymorphic_resolver::resolve(
+            &query.name,
+            &self.inner.db.snapshot().catalog_model_snapshot(),
+        )?;
         if let Some(expected) = query.model {
             polymorphic_resolver::ensure_model_match(expected, actual)?;
         }
@@ -1093,13 +1123,6 @@ impl RedDBRuntime {
                 CollectionModel::Metrics,
                 "metrics",
             ),
-            CollectionModel::Mixed => self.execute_drop_typed_collection(
-                raw_query,
-                &query.name,
-                query.if_exists,
-                CollectionModel::Mixed,
-                "collection",
-            ),
         }
     }
 
@@ -1111,7 +1134,8 @@ impl RedDBRuntime {
     fn require_graph_for_analytics(&self, name: &str) -> RedDBResult<()> {
         let is_graph = self
             .inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .collection_contract(name)
             .map(|c| c.declared_model == crate::catalog::CollectionModel::Graph)
             .unwrap_or(false);
@@ -1268,7 +1292,13 @@ impl RedDBRuntime {
         };
         if let Some(column) = proposed_contract.retention_column.as_ref() {
             if proposed_contract.declared_model != crate::catalog::CollectionModel::Table
-                || self.inner.db.snapshot().hypertables().get(&query.name).is_some()
+                || self
+                    .inner
+                    .db
+                    .snapshot()
+                    .hypertables()
+                    .get(&query.name)
+                    .is_some()
             {
                 return Err(RedDBError::Query(
                     "SET RETENTION ... ON applies to tables with declared temporal columns"
@@ -1652,7 +1682,8 @@ impl RedDBRuntime {
                     self.require_graph_for_analytics(&query.name)?;
                     let enabled = self
                         .inner
-                        .db.snapshot()
+                        .db
+                        .snapshot()
                         .collection_contract(&query.name)
                         .map(|c| c.analytics_config.iter().any(|v| v.output == *output))
                         .unwrap_or(false);
@@ -1676,7 +1707,8 @@ impl RedDBRuntime {
 
         let mut contract = self
             .inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .collection_contract(&query.name)
             .unwrap_or_else(|| default_collection_contract_for_existing_table(&query.name));
         apply_alter_operations_to_contract(&mut contract, &query.operations);
@@ -1684,12 +1716,14 @@ impl RedDBRuntime {
         contract.updated_at_unix_ms = current_unix_ms();
         if let Some(rows) = row_backfill.filter(|rows| !rows.replacements.is_empty()) {
             self.inner
-                .db.snapshot()
+                .db
+                .snapshot()
                 .save_sql_alter_with_row_backfill(contract, rows)
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
         } else {
             self.inner
-                .db.snapshot()
+                .db
+                .snapshot()
                 .save_collection_contract(contract)
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
@@ -1699,7 +1733,8 @@ impl RedDBRuntime {
         if !fields_added.is_empty() || !fields_removed.is_empty() {
             let sub_names: Vec<String> = self
                 .inner
-                .db.snapshot()
+                .db
+                .snapshot()
                 .collection_contract(&query.name)
                 .map(|c| {
                     c.subscriptions
@@ -1729,7 +1764,8 @@ impl RedDBRuntime {
         // before an ALTER ... DROP COLUMN).
         let post_alter_columns: Vec<String> = self
             .inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .collection_contract(&query.name)
             .map(|contract| {
                 contract
@@ -1746,7 +1782,8 @@ impl RedDBRuntime {
                 type_tags: Vec::new(),
                 description: self
                     .inner
-                    .db.snapshot()
+                    .db
+                    .snapshot()
                     .collection_contract(&query.name)
                     .and_then(|contract| contract.description),
             },
@@ -1968,7 +2005,11 @@ impl RedDBRuntime {
         let analyzed = analyze_create_table(&query.target)
             .map_err(|err| RedDBError::Query(err.to_string()))?;
 
-        let current_contract = self.inner.db.snapshot().collection_contract(&query.target.name);
+        let current_contract = self
+            .inner
+            .db
+            .snapshot()
+            .collection_contract(&query.target.name);
 
         // The column-diff planner cannot emit ADD/DROP CONSTRAINT. Do not
         // silently report a complete migration when table-level UNIQUE changes.
@@ -2535,12 +2576,16 @@ impl RedDBRuntime {
 
         let actual = self
             .inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .collection_contract(name)
             .map(|contract| contract.declared_model)
             .map(Ok)
             .unwrap_or_else(|| {
-                polymorphic_resolver::resolve(name, &self.inner.db.snapshot().catalog_model_snapshot())
+                polymorphic_resolver::resolve(
+                    name,
+                    &self.inner.db.snapshot().catalog_model_snapshot(),
+                )
             })?;
         polymorphic_resolver::ensure_model_match(expected_model, actual)?;
         if expected_model == CollectionModel::Metrics {
@@ -2579,8 +2624,10 @@ impl RedDBRuntime {
             )));
         }
 
-        let actual =
-            polymorphic_resolver::resolve(&query.name, &self.inner.db.snapshot().catalog_model_snapshot())?;
+        let actual = polymorphic_resolver::resolve(
+            &query.name,
+            &self.inner.db.snapshot().catalog_model_snapshot(),
+        )?;
         if let Some(expected) = query.model {
             polymorphic_resolver::ensure_model_match(expected, actual)?;
         }
@@ -2598,7 +2645,10 @@ impl RedDBRuntime {
         let affected = self.truncate_collection_entities(&query.name)?;
         // Emit 1 truncate event (not N delete events) for event-enabled collections.
         crate::runtime::mutation::emit_truncate_event_for_collection(self, &query.name, affected)?;
-        self.inner.db.snapshot().invalidate_vector_index(&query.name);
+        self.inner
+            .db
+            .snapshot()
+            .invalidate_vector_index(&query.name);
         self.clear_table_planner_stats(&query.name);
         self.invalidate_result_cache();
 
@@ -2687,9 +2737,13 @@ impl RedDBRuntime {
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         self.forget_dropped_table_rls(name)?;
         self.inner.db.snapshot().invalidate_vector_index(name);
-        self.inner.db.snapshot().clear_collection_default_ttl_ms(name);
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
+            .clear_collection_default_ttl_ms(name);
+        self.inner
+            .db
+            .snapshot()
             .remove_collection_contract(name)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         self.clear_table_planner_stats(name);
@@ -3590,7 +3644,8 @@ fn ensure_event_target_queue(runtime: &RedDBRuntime, queue: &str) -> RedDBResult
     crate::runtime::queue_storage_index::prepare_queue(runtime, queue)?;
     runtime
         .inner
-        .db.snapshot()
+        .db
+        .snapshot()
         .save_collection_contract(event_queue_collection_contract(queue))
         .map_err(|err| RedDBError::Internal(err.to_string()))?;
     store.set_config_tree(

@@ -95,7 +95,12 @@ impl RedDBRuntime {
         super::super::function_budget::try_scan(
             |visit| manager.try_for_each_entity(usize::MAX, visit),
             |entity| {
-                if super::super::impl_core::entity_visible_with_context(Some(&context), entity) {
+                let is_vcs_state = entity.data.as_row().is_some_and(|row| {
+                    row.get_field("state").is_some() && row.get_field("state_kind").is_some()
+                });
+                if is_vcs_state
+                    && super::super::impl_core::entity_visible_with_context(Some(&context), entity)
+                {
                     duplicate = found.replace(entity.clone()).is_some();
                 }
                 !duplicate

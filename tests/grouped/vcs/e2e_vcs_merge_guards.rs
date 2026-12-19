@@ -42,14 +42,6 @@ fn check_merge_guard(model: CollectionModel, create: &str, mutation: Option<&str
     };
     set_current_connection_id(8201);
     runtime.execute_query(create).expect("create model");
-    if model == CollectionModel::Mixed {
-        let mut contract = runtime.db().collection_contract("items").expect("contract");
-        contract.declared_model = CollectionModel::Mixed;
-        runtime
-            .db()
-            .save_collection_contract(contract)
-            .expect("mixed contract");
-    }
     assert_eq!(
         runtime
             .db()
@@ -280,12 +272,6 @@ merge_guard!(
     Vault,
     "CREATE VAULT items",
     Some("VAULT PUT items.agent = 'synthetic-vcs-test-value'")
-);
-merge_guard!(
-    mixed,
-    Mixed,
-    "CREATE TABLE items (name TEXT)",
-    Some("INSERT INTO items NODE (label,node_type) VALUES ('agent','Person')")
 );
 merge_guard!(
     timeseries,

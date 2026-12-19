@@ -3696,7 +3696,6 @@ fn universal_contract_may_have_dynamic_fields(
             | crate::catalog::CollectionModel::Hll
             | crate::catalog::CollectionModel::Sketch
             | crate::catalog::CollectionModel::Filter
-            | crate::catalog::CollectionModel::Mixed
     ) || matches!(
         contract.declared_model,
         crate::catalog::CollectionModel::Table
