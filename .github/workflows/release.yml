@@ -38,7 +38,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  CARGO_BUILD_JOBS: 2
+  CARGO_BUILD_JOBS: 4
   CARGO_INCREMENTAL: 0
   BINARY_NAME: red
 
@@ -74,7 +74,9 @@ jobs:
       docker_platforms: ${{ steps.select.outputs.docker_platforms }}
       matrix_build: ${{ steps.select.outputs.matrix_build }}
       matrix_native: ${{ steps.select.outputs.matrix_native }}
+      matrix_static: ${{ steps.select.outputs.matrix_static }}
       enabled_build: ${{ steps.select.outputs.enabled_build }}
+      enabled_static: ${{ steps.select.outputs.enabled_static }}
       matrix_publish-python-wheels: ${{ steps.select.outputs.matrix_publish-python-wheels }}
       enabled_publish-python-wheels: ${{ steps.select.outputs.enabled_publish-python-wheels }}
     steps:
@@ -202,7 +204,11 @@ jobs:
               output["matrix_" + job] = json.dumps({"include": selected or [entries[0]["row"]]}, separators=(",", ":"))
               if job == "build":
                   native = [row for row in selected if not row["cross"]]
+                  static = [row for row in selected if row["cross"]]
+                  fallback_static = next(e["row"] for e in entries if e["row"]["cross"])
                   output["matrix_native"] = json.dumps({"include": native or [entries[0]["row"]]}, separators=(",", ":"))
+                  output["matrix_static"] = json.dumps({"include": static or [fallback_static]}, separators=(",", ":"))
+                  output["enabled_static"] = str(bool(static)).lower()
           docker = [target for key, target in (("linux_x64", "linux/amd64"), ("linux_arm64", "linux/arm64")) if enabled[key]]
           output["docker_platforms"] = ",".join(docker)
           with open(os.environ["GITHUB_OUTPUT"], "a") as handle:
@@ -354,7 +360,7 @@ jobs:
     continue-on-error: ${{ matrix.optional == true }}
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.platforms.outputs.matrix_build) }}
+      matrix: ${{ fromJSON(needs.platforms.outputs.matrix_native) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
@@ -384,13 +390,8 @@ jobs:
       - uses: ./.github/actions/install-protoc
         with:
           version: '28.3'
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        if: "!matrix.cross"
       - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-        if: matrix.target == 'x86_64-unknown-linux-gnu'
-
-      - name: Regenerate lockfile after version sync
-        run: cargo generate-lockfile
+        if: matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'aarch64-unknown-linux-gnu'
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -400,37 +401,13 @@ jobs:
             . -> target
 
       - name: Build
-        if: matrix.target != 'aarch64-unknown-linux-musl' && matrix.target != 'x86_64-unknown-linux-musl'
         shell: bash
         env:
-          SCCACHE_GHA_ENABLED: ${{ !matrix.cross && 'true' || '' }}
-          RUSTC_WRAPPER: ${{ !matrix.cross && 'sccache' || '' }}
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
         run: |
-          cargo build --locked --release --target ${{ matrix.target }} --bin red
+          cargo build --locked --release --target ${{ matrix.target }} -p reddb-io-ffi -p reddb-io
           cargo build --locked --release --target ${{ matrix.target }} --bin red_client -p reddb-io-client --no-default-features
-          cargo build --locked --release --target ${{ matrix.target }} -p reddb-io-ffi
-
-      - name: Build (musl, static)
-        # Both Linux musl targets build fully static via the messense musl-cross
-        # toolchain Docker image (bundles musl gcc + the rust musl target). The
-        # resulting binary has no glibc dependency, so it runs on any Linux.
-        if: matrix.target == 'aarch64-unknown-linux-musl' || matrix.target == 'x86_64-unknown-linux-musl'
-        env:
-          MUSL_IMAGE: >-
-            ${{ matrix.target == 'aarch64-unknown-linux-musl'
-                && 'messense/rust-musl-cross:aarch64-musl@sha256:02e790506c5f15a533bc05b3af8719b16a8a2314480f6f0fdc0166432035d9b4'
-                || 'messense/rust-musl-cross:x86_64-musl@sha256:3f1010eb48311dfde5d51f011163451940af34bd317355c4a8652ce6b4b61051' }}
-        run: |
-          docker run --rm -e CARGO_BUILD_JOBS -e CARGO_INCREMENTAL \
-            -v "$RUNNER_TEMP/protoc:/protoc:ro" -e PROTOC=/protoc/bin/protoc -e PROTOC_INCLUDE=/protoc/include \
-            -v "${PWD}:/volume" -w /volume "$MUSL_IMAGE" \
-            bash -lc '
-              set -euo pipefail
-              rm -f rust-toolchain.toml
-              cargo build --locked --release --target ${{ matrix.target }} --bin red
-              cargo build --locked --release --target ${{ matrix.target }} --bin red_client -p reddb-io-client --no-default-features
-            '
-          sudo chown -R "$(id -u):$(id -g)" target/${{ matrix.target }}
 
       - name: Strip (Linux native)
         if: matrix.target == 'x86_64-unknown-linux-gnu'
@@ -449,7 +426,6 @@ jobs:
           done
 
       - name: Package shared embedded ABI
-        if: "!matrix.cross"
         shell: bash
         run: |
           set -euo pipefail
@@ -512,38 +488,8 @@ jobs:
           shasum -a 256 "${PACKAGE}.tar.gz" > "${PACKAGE}.tar.gz.sha256" 2>/dev/null || \
             certutil -hashfile "${PACKAGE}.tar.gz" SHA256 > "${PACKAGE}.tar.gz.sha256"
 
-      - name: Verify static client linkage for distroless
-        if: endsWith(matrix.target, '-linux-musl')
-        shell: bash
-        run: |
-          asset="red_client-${{ matrix.asset_name }}"
-          headers=$(readelf --program-headers --dynamic "$asset")
-          if grep -Eq 'INTERP|NEEDED' <<< "$headers"; then
-            echo "$asset requires a dynamic loader or shared libraries" >&2
-            exit 1
-          fi
-          if [[ "${{ matrix.target }}" == x86_64-* ]]; then
-            "./$asset" --help
-          fi
-
-      - name: Verify portability (musl x86_64 — static, runs anywhere)
-        # x86_64-musl runs on this x86_64 runner, so assert the portability
-        # guarantee directly: no glibc dependency (fully static) + smoke runs.
-        if: matrix.target == 'x86_64-unknown-linux-musl'
-        shell: bash
-        run: |
-          asset="red-${{ matrix.asset_name }}"
-          if ldd "$asset" 2>&1 | grep -qE "not a dynamic executable|statically linked"; then
-            echo "OK: $asset is fully static (no glibc dependency)."
-          else
-            echo "FAIL: $asset is dynamically linked — would not run on every Linux:"
-            ldd "$asset" || true
-            exit 1
-          fi
-          ./"$asset" version
-
       - name: Smoke test
-        if: "!matrix.cross && matrix.smoke != false"
+        if: matrix.smoke != false
         shell: bash
         run: |
           EXT=""; [[ "${{ matrix.target }}" == *windows* ]] && EXT=".exe"
@@ -565,9 +511,113 @@ jobs:
             red-${{ matrix.asset_name }}*
             red_client-${{ matrix.asset_name }}*
             reddb-ffi-${{ matrix.asset_name }}*
-      - name: Show sccache stats
-        if: always()
-        run: sccache --show-stats || true
+
+  # Build fully static Linux musl binaries independently of native targets so
+  # artifact-sizes and wasm-cluster never wait on Windows builds.
+  build-static:
+    name: Build ${{ matrix.asset_name }}
+    needs:
+      - plan
+      - platforms
+    if: |-
+      ${{ !inputs.preview_platforms && ((needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable') && (needs.platforms.outputs.enabled_static == 'true')) }}
+    runs-on: ${{ matrix.os }}
+    permissions: {contents: read}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.platforms.outputs.matrix_static) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - *sync-release-version
+      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+        with:
+          targets: ${{ matrix.target }}
+      - uses: ./.github/actions/install-protoc
+        with:
+          version: '28.3'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: release-musl-${{ matrix.target }}
+          cache-on-failure: "true"
+          workspaces: |
+            . -> target
+
+      - name: Build (musl, static)
+        # Keep the pinned messense musl-cross Docker images so C/C++ crypto and
+        # compression crates (aws-lc-sys, ring, zstd-sys) link strictly against
+        # musl without glibc leaks. Mount only registry/ and git/ into the
+        # container's /root/.cargo (preserving the image's /root/.cargo/bin and
+        # /root/.cargo/config.toml cross-linker config), and chown target/ plus
+        # the mounted cache dirs afterward so Swatinem/rust-cache preserves all
+        # compiled deps across releases.
+        env:
+          MUSL_IMAGE: >-
+            ${{ matrix.target == 'aarch64-unknown-linux-musl'
+                && 'messense/rust-musl-cross:aarch64-musl@sha256:02e790506c5f15a533bc05b3af8719b16a8a2314480f6f0fdc0166432035d9b4'
+                || 'messense/rust-musl-cross:x86_64-musl@sha256:3f1010eb48311dfde5d51f011163451940af34bd317355c4a8652ce6b4b61051' }}
+        run: |
+          set -euo pipefail
+          CARGO_CACHE_DIR="${CARGO_HOME:-$HOME/.cargo}"
+          mkdir -p "$CARGO_CACHE_DIR/registry" "$CARGO_CACHE_DIR/git"
+          cp rust-toolchain.toml "$RUNNER_TEMP/rust-toolchain.toml"
+          trap 'mv -f "$RUNNER_TEMP/rust-toolchain.toml" rust-toolchain.toml 2>/dev/null || true' EXIT
+          rm -f rust-toolchain.toml
+          docker run --rm \
+            -e CARGO_BUILD_JOBS -e CARGO_INCREMENTAL \
+            -v "$CARGO_CACHE_DIR/registry:/root/.cargo/registry" \
+            -v "$CARGO_CACHE_DIR/git:/root/.cargo/git" \
+            -v "$RUNNER_TEMP/protoc:/protoc:ro" -e PROTOC=/protoc/bin/protoc -e PROTOC_INCLUDE=/protoc/include \
+            -v "${PWD}:/volume" -w /volume "$MUSL_IMAGE" \
+            bash -lc '
+              set -euo pipefail
+              cargo build --locked --release --target ${{ matrix.target }} --bin red
+              cargo build --locked --release --target ${{ matrix.target }} --bin red_client -p reddb-io-client --no-default-features
+            '
+          sudo chown -R "$(id -u):$(id -g)" target "$CARGO_CACHE_DIR/registry" "$CARGO_CACHE_DIR/git"
+
+      - name: Package assets
+        shell: bash
+        run: |
+          for BIN in red red_client; do
+            ASSET="${BIN}-${{ matrix.asset_name }}"
+            cp "target/${{ matrix.target }}/release/${BIN}" "${ASSET}"
+            shasum -a 256 "${ASSET}" > "${ASSET}.sha256"
+          done
+
+      - name: Verify static client linkage for distroless
+        shell: bash
+        run: |
+          asset="red_client-${{ matrix.asset_name }}"
+          headers=$(readelf --program-headers --dynamic "$asset")
+          if grep -Eq 'INTERP|NEEDED' <<< "$headers"; then
+            echo "$asset requires a dynamic loader or shared libraries" >&2
+            exit 1
+          fi
+          if [[ "${{ matrix.target }}" == x86_64-* ]]; then
+            "./$asset" --help
+          fi
+
+      - name: Verify portability (musl x86_64 — static, runs anywhere)
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        shell: bash
+        run: |
+          asset="red-${{ matrix.asset_name }}"
+          if ldd "$asset" 2>&1 | grep -qE "not a dynamic executable|statically linked"; then
+            echo "OK: $asset is fully static (no glibc dependency)."
+          else
+            echo "FAIL: $asset is dynamically linked — would not run on every Linux:"
+            ldd "$asset" || true
+            exit 1
+          fi
+          ./"$asset" version
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ matrix.asset_name }}
+          path: |
+            red-${{ matrix.asset_name }}*
+            red_client-${{ matrix.asset_name }}*
 
   # Compile the standalone Node workspace in parallel with the engine binaries.
   build-addon:
@@ -594,9 +644,8 @@ jobs:
       - uses: ./.github/actions/install-protoc
         with:
           version: '28.3'
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
       - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
-        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        if: matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'aarch64-unknown-linux-gnu'
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -615,8 +664,8 @@ jobs:
         # must not reach users. The musl legs ship the subprocess transport.
         shell: bash
         env:
-          SCCACHE_GHA_ENABLED: 'true'
-          RUSTC_WRAPPER: sccache
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
         run: |
           set -euo pipefail
           case "${{ matrix.target }}" in
@@ -684,7 +733,7 @@ jobs:
     needs:
       - plan
       - platforms
-      - build
+      - build-static
     runs-on: ubuntu-24.04
     permissions: {contents: read}
     if: |-
@@ -705,11 +754,16 @@ jobs:
           path: bench/artifact-sizes.md
 
   driver-tests:
+    name: Driver tests (${{ matrix.lane }})
     needs: plan
     if: ${{ !inputs.preview_platforms && needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable' }}
     permissions: {contents: read}
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [native, wire]
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
@@ -720,6 +774,44 @@ jobs:
       - uses: ./.github/actions/driver-release-tests
         with:
           version: ${{ needs.plan.outputs.package_version }}
+          lane: ${{ matrix.lane }}
+
+  verify-cargo-packages:
+    name: Verify crates.io packaging
+    needs: plan
+    if: ${{ !inputs.preview_platforms && needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable' }}
+    permissions: {contents: read}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - *sync-release-version
+      - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
+      - uses: ./.github/actions/install-protoc
+        with:
+          version: '28.3'
+      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: release-cargo-package
+          cache-on-failure: "true"
+          workspaces: |
+            . -> target
+      - name: Package and verify all publishable workspace crates
+        # Runs in Wave 1 with a shared target/ cache so post-release
+        # publish-cargo can pass --no-verify instead of cold-compiling
+        # reddb-io-server three times sequentially after GitHub Release.
+        run: |
+          set -euo pipefail
+          cargo package --workspace \
+            --exclude reddb-io-ffi \
+            --exclude reddb-io-wasm \
+            --exclude unreliable-libc \
+            --locked --allow-dirty
+          rm -rf target/package
 
   browser:
     needs: plan
@@ -760,7 +852,7 @@ jobs:
 
   wasm-cluster:
     name: Verify two offline WASM clients against three native members
-    needs: [platforms, build, browser]
+    needs: [platforms, build-static, browser]
     if: needs.platforms.outputs.linux_x64 == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 8
@@ -772,7 +864,7 @@ jobs:
           node-version: '22'
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: linux-x86_64
+          name: linux-x86_64-static
           path: ${{ runner.temp }}/native
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -780,7 +872,7 @@ jobs:
           path: ${{ runner.temp }}/browser
       - name: Exercise offline edits and explicit conflict resolution
         env:
-          REDDB_WASM_CLUSTER_BIN: ${{ runner.temp }}/native/red-linux-x86_64
+          REDDB_WASM_CLUSTER_BIN: ${{ runner.temp }}/native/red-linux-x86_64-static
         run: |
           chmod +x "$REDDB_WASM_CLUSTER_BIN"
           tar -xzf "$RUNNER_TEMP/browser/"*.tgz -C packages/browser --strip-components=1 package/src
@@ -788,7 +880,7 @@ jobs:
 
   publish-github:
     name: GitHub Release
-    needs: [plan, build, verify-native-sdk, artifact-sizes, platforms, driver-tests, browser, documentation, wasm-cluster]
+    needs: [plan, build, build-static, verify-native-sdk, artifact-sizes, platforms, driver-tests, browser, documentation, wasm-cluster, verify-cargo-packages]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -799,11 +891,14 @@ jobs:
       ${{ !inputs.build_only && always() && !cancelled() && !inputs.preview_platforms &&
           needs.plan.outputs.should_skip != 'true' && needs.plan.outputs.release_channel == 'stable' &&
           needs.plan.result == 'success' && needs.build.result == 'success' &&
+          (needs.platforms.outputs.docker_platforms == '' || needs['build-static'].result == 'success') &&
           needs['verify-native-sdk'].result == 'success' &&
           needs.browser.result == 'success' &&
           needs.documentation.result == 'success' &&
           (needs.platforms.outputs.linux_x64 == 'false' || needs['wasm-cluster'].result == 'success') &&
-          needs['driver-tests'].result == 'success' && needs['artifact-sizes'].result != 'cancelled' }}
+          needs['driver-tests'].result == 'success' &&
+          needs['verify-cargo-packages'].result == 'success' &&
+          needs['artifact-sizes'].result != 'cancelled' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -1217,25 +1312,32 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="${{ needs.plan.outputs.package_version }}"
-          # Cargo's own publish flow handles the "wait for dependency
-          # to appear in the index" dance. The hand-rolled `cargo search`
-          # poll loop we used to run before each `cargo publish` consumed
-          # ~150s per crate and always timed out (crates.io search index
-          # is lazy). Removed — the 5-10s of `cargo publish` itself is
-          # usually enough; if a downstream crate publish fails because
-          # its parent isn't in the index yet, the step exits non-zero
-          # and CI shows that signal clearly instead of marching on.
+          # Wave 1 (`verify-cargo-packages`) already packaged and compiled every
+          # publishable crate tarball from scratch, so `--no-verify` avoids
+          # cold-recompiling the workspace sequentially after GitHub Release.
+          # Cargo still waits for each uploaded crate to appear in the sparse
+          # crates.io index before moving to the next dependent crate.
           publish_one() {
             local crate="$1"
             echo "==> publish ${crate}@${VERSION}"
-            local out
-            out=$(cargo publish --locked --allow-dirty -p "$crate" 2>&1) && { echo "$out"; return 0; }
-            if echo "$out" | grep -qE "already uploaded|already exists"; then
-              echo "  ${crate}@${VERSION} already on crates.io — skipping"
-            else
+            local attempt out
+            for attempt in 1 2 3; do
+              if out=$(cargo publish --locked --allow-dirty --no-verify -p "$crate" 2>&1); then
+                echo "$out"
+                return 0
+              fi
+              if echo "$out" | grep -qE "already uploaded|already exists"; then
+                echo "  ${crate}@${VERSION} already on crates.io — skipping"
+                return 0
+              fi
+              if [[ "$attempt" -lt 3 ]] && echo "$out" | grep -qE "failed to select a version|status 429|status 50[0-9]|timed out|connection reset"; then
+                echo "  transient crates.io error for ${crate}@${VERSION} (attempt ${attempt}/3); retrying in 15s"
+                sleep 15
+                continue
+              fi
               echo "$out" >&2
               return 1
-            fi
+            done
           }
 
           publish_one reddb-io-types
@@ -1856,7 +1958,6 @@ jobs:
       - uses: ./.github/actions/install-protoc
         with:
           version: '28.3'
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
       - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
@@ -1886,8 +1987,7 @@ jobs:
 
       - name: Build (release-fast)
         env:
-          SCCACHE_GHA_ENABLED: "true"
-          RUSTC_WRAPPER: sccache
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
         run: |
           cargo build --profile release-fast --bin red
           cargo build --profile release-fast --bin red_client -p reddb-io-client --no-default-features
@@ -1918,10 +2018,6 @@ jobs:
             red-linux-x86_64.sha256
             red_client-linux-x86_64
             red_client-linux-x86_64.sha256
-
-      - name: Show sccache stats
-        if: always()
-        run: sccache --show-stats || true
 
   rc-publish-github:
     name: GitHub Pre-release
@@ -2084,7 +2180,8 @@ jobs:
       packages: write
       id-token: write
     env:
-      CARGO_BUILD_JOBS: 2
+      CARGO_BUILD_JOBS: 4
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
       IMAGE: ghcr.io/${{ github.repository }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

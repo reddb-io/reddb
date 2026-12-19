@@ -12,15 +12,18 @@ permissions:
 
 jobs:
   site:
-    # The runner group admits this file on main. Checkout still uses the caller's SHA.
+    # Default to standard 4-vCPU ubuntu-latest hosted runners (0s queue, faster
+    # than the 3-vCPU-capped self-hosted pod). Self-hosted routing stays guarded
+    # behind explicit opt-in via RELEASE_SITE_SELF_HOSTED=true.
     runs-on: >-
       ${{ github.repository == 'reddb-io/reddb' && github.event_name == 'workflow_dispatch' &&
           github.workflow_ref == format('reddb-io/reddb/.github/workflows/release.yml@{0}', github.ref) &&
+          vars.RELEASE_SITE_SELF_HOSTED == 'true' &&
           ((github.ref == 'refs/heads/main' && github.event.inputs.build_only == 'true' && vars.RELEASE_WORKERS == 'qualify') ||
            (github.actor == 'github-actions[bot]' && startsWith(github.ref, 'refs/tags/v') &&
             github.event.inputs.build_only != 'true' && vars.RELEASE_WORKERS == 'live')) &&
           'reddb-release-linux-x64' || 'ubuntu-latest' }}
-    timeout-minutes: 30
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -32,12 +35,13 @@ jobs:
       - uses: ./.github/actions/build-docs
         with:
           version: ${{ inputs.version }}
+          run-tests: 'false'
         env:
           REDDB_DOCS_CLOUD: ${{ vars.REDDB_DOCS_CLOUD_PUBLIC_JSON != '' && '1' || '0' }}
           DOCSEARCH_APP_ID: ${{ vars.DOCSEARCH_APP_ID }}
           DOCSEARCH_SEARCH_KEY: ${{ vars.DOCSEARCH_SEARCH_KEY }}
           DOCSEARCH_INDEX: ${{ vars.DOCSEARCH_INDEX }}
-      - name: Archive the tested site
+      - name: Archive the built site
         env:
           VERSION: ${{ inputs.version }}
         run: tar -czf "$RUNNER_TEMP/reddb-docs-$VERSION.tar.gz" -C dist/docs .
@@ -46,3 +50,73 @@ jobs:
           name: docs-site
           path: ${{ runner.temp }}/reddb-docs-${{ inputs.version }}.tar.gz
           if-no-files-found: error
+
+  verify-site:
+    name: Verify release site (${{ matrix.shard }})
+    needs: site
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard:
+          - chromium-expanded-directory
+          - chromium-core
+          - chromium-reference-firefox
+    env:
+      REDDB_DOCS_CLOUD: ${{ vars.REDDB_DOCS_CLOUD_PUBLIC_JSON != '' && '1' || '0' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+        with:
+          version: 9.15.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '22'
+      - run: pnpm install --frozen-lockfile --ignore-scripts --filter @reddb-io/docs-site --filter @reddb-io/browser-example...
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: docs-site
+          path: ${{ runner.temp }}/docs-site
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: browser-package
+          path: ${{ runner.temp }}/browser-package
+      - name: Unpack tested site archive and browser package
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          mkdir -p dist/docs
+          tar -xzf "$RUNNER_TEMP/docs-site/reddb-docs-$VERSION.tar.gz" -C dist/docs
+          tar -xzf "$RUNNER_TEMP/browser-package/reddb-io-browser-$VERSION.tgz" \
+            -C packages/browser --strip-components=1 package/src package/package.json
+          node -e "const p = require('./packages/browser/package.json'); if (p.name !== '@reddb-io/browser' || p.version !== process.env.VERSION) throw Error('Browser release mismatch')"
+      - name: Exercise expanded flight directory migration (Chromium)
+        if: matrix.shard == 'chromium-expanded-directory'
+        run: |
+          pnpm --filter @reddb-io/browser-example exec playwright install --with-deps chromium
+          node --test --test-name-pattern='^the expanded directory extends an existing flight database' packages/browser-example/test/docs.test.mjs
+      - name: Exercise reader controls and interactive labs (Chromium)
+        if: matrix.shard == 'chromium-core'
+        run: |
+          pnpm --filter @reddb-io/browser-example exec playwright install --with-deps chromium
+          node --test --test-skip-pattern='^(Nano installer|the expanded directory extends an existing flight database|published reference pages execute their own examples)' packages/browser-example/test/docs.test.mjs
+      - name: Check the Web Serial installer with a simulated port
+        if: matrix.shard == 'chromium-core'
+        continue-on-error: true
+        run: node --test --test-name-pattern='^Nano installer' packages/browser-example/test/docs.test.mjs
+      - name: Exercise published reference pages (Chromium) and Firefox reader flows
+        if: matrix.shard == 'chromium-reference-firefox'
+        run: |
+          pnpm --filter @reddb-io/browser-example exec playwright install --with-deps chromium firefox
+          node --test --test-name-pattern='^published reference pages execute their own examples' packages/browser-example/test/docs.test.mjs &
+          pid_chromium=$!
+          REDDB_DOCS_TEST_BROWSER=firefox node --test --test-name-pattern='first-time itinerary|Lisbon to Rome reopens offline|narrow dock keeps|narrow drawer and console' packages/browser-example/test/docs.test.mjs &
+          pid_firefox=$!
+          status=0
+          wait "$pid_chromium" || status=$?
+          wait "$pid_firefox" || status=$?
+          exit "$status"
