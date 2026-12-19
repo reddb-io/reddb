@@ -144,6 +144,7 @@ fn collect_query_expr_result_cache_scopes(scopes: &mut HashSet<String>, expr: &Q
             | QueueCommand::Len { queue }
             | QueueCommand::Purge { queue }
             | QueueCommand::GroupCreate { queue, .. }
+            | QueueCommand::GroupSeek { queue, .. }
             | QueueCommand::GroupRead { queue, .. }
             | QueueCommand::Pending { queue, .. }
             | QueueCommand::Claim { queue, .. }

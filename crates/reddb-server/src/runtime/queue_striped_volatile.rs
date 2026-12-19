@@ -23,6 +23,7 @@ use crate::storage::UnifiedStore;
 
 const GIB: u64 = 1 << 30;
 const VOLATILE_PREFIX: &str = "vl_";
+const VOLATILE_FANOUT_PREFIX: &str = "vf_";
 
 /// Snapshot of a live volatile lease returned by lookup/ack/extend helpers.
 #[derive(Debug, Clone)]
@@ -226,9 +227,39 @@ impl QueueStripePool {
     }
 }
 
-/// Process-local registry of cache-line-padded striped volatile queue pools.
+/// Per-`(queue, group)` in-RAM volatile lease state for `MODE FANOUT` +
+/// `LEASE_DURABILITY VOLATILE`. Each consumer group owns its own lock so
+/// independent Fanout groups read, extend, and ACK in full parallelism.
+#[derive(Debug, Default)]
+struct FanoutGroupVolatileState {
+    leases: HashMap<MessageId, VolatileLeaseSnapshot>,
+    deadlines: BTreeMap<(u64, MessageId), ()>,
+    by_delivery: HashMap<DeliveryId, MessageId>,
+    attempts: HashMap<MessageId, u32>,
+}
+
+impl FanoutGroupVolatileState {
+    fn reclaim_expired(&mut self, now_ns: u64) {
+        while let Some((&(deadline, msg_id), _)) = self.deadlines.first_key_value() {
+            if deadline > now_ns {
+                break;
+            }
+            self.deadlines.remove(&(deadline, msg_id));
+            if let Some(lease) = self.leases.remove(&msg_id) {
+                self.by_delivery.remove(&lease.delivery_id);
+                let entry = self.attempts.entry(msg_id).or_insert(0);
+                *entry = (*entry).max(lease.attempts);
+            }
+        }
+    }
+}
+
+/// Process-local registry of cache-line-padded striped volatile queue pools
+/// (Work mode) and per-group volatile Fanout lease tables (Fanout mode).
 pub(crate) struct QueueVolatileRegistry {
     queues: RwLock<HashMap<String, Arc<QueueStripePool>>>,
+    fanout_groups: RwLock<HashMap<(String, String), Arc<Mutex<FanoutGroupVolatileState>>>>,
+    fanout_delivery_seq: AtomicU64,
     stripe_count: usize,
     max_ready_per_queue: usize,
 }
@@ -250,9 +281,49 @@ impl QueueVolatileRegistry {
         let stripe_count = raw_cores.next_power_of_two().min(16);
         Self {
             queues: RwLock::new(HashMap::new()),
+            fanout_groups: RwLock::new(HashMap::new()),
+            fanout_delivery_seq: AtomicU64::new(1),
             stripe_count,
             max_ready_per_queue,
         }
+    }
+
+    /// Return true when `delivery_id` was minted by a volatile Fanout lease.
+    pub(crate) fn is_fanout_delivery_id(delivery_id: &str) -> bool {
+        let Some(rest) = delivery_id.strip_prefix(VOLATILE_FANOUT_PREFIX) else {
+            return false;
+        };
+        let mut parts = rest.split('_');
+        let ok = parts
+            .next()
+            .and_then(|s| u64::from_str_radix(s, 16).ok())
+            .is_some()
+            && parts
+                .next()
+                .and_then(|s| u64::from_str_radix(s, 16).ok())
+                .is_some()
+            && parts.next().is_none();
+        ok
+    }
+
+    fn fanout_group_slot(&self, queue: &str, group: &str) -> Arc<Mutex<FanoutGroupVolatileState>> {
+        if let Some(existing) = self
+            .fanout_groups
+            .read()
+            .get(&(queue.to_string(), group.to_string()))
+        {
+            return Arc::clone(existing);
+        }
+        let mut map = self.fanout_groups.write();
+        Arc::clone(
+            map.entry((queue.to_string(), group.to_string()))
+                .or_insert_with(|| Arc::new(Mutex::new(FanoutGroupVolatileState::default()))),
+        )
+    }
+
+    fn mint_fanout_delivery_id(&self, message_id: MessageId) -> DeliveryId {
+        let seq = self.fanout_delivery_seq.fetch_add(1, Ordering::Relaxed);
+        format!("{VOLATILE_FANOUT_PREFIX}{message_id:x}_{seq:x}")
     }
 
     pub(crate) fn stripe_count(&self) -> usize {
@@ -290,12 +361,37 @@ impl QueueVolatileRegistry {
         if let Some(pool) = self.queues.read().get(queue).cloned() {
             pool.clear();
         }
+        let fanout_slots: Vec<_> = self
+            .fanout_groups
+            .read()
+            .iter()
+            .filter(|((q, _), _)| q == queue)
+            .map(|(_, slot)| Arc::clone(slot))
+            .collect();
+        for slot in fanout_slots {
+            *slot.lock() = FanoutGroupVolatileState::default();
+        }
+    }
+
+    pub(crate) fn invalidate_fanout_group(&self, queue: &str, group: &str) {
+        if let Some(slot) = self
+            .fanout_groups
+            .read()
+            .get(&(queue.to_string(), group.to_string()))
+            .cloned()
+        {
+            *slot.lock() = FanoutGroupVolatileState::default();
+        }
     }
 
     pub(crate) fn invalidate_all(&self) {
         let pools: Vec<_> = self.queues.read().values().cloned().collect();
         for pool in pools {
             pool.clear();
+        }
+        let fanout_slots: Vec<_> = self.fanout_groups.read().values().cloned().collect();
+        for slot in fanout_slots {
+            *slot.lock() = FanoutGroupVolatileState::default();
         }
     }
 
@@ -848,6 +944,310 @@ impl QueueVolatileRegistry {
         }
         stripe.sync_head(&st);
         st.leases.contains_key(&message_id)
+    }
+
+    // ------------------------------------------------------------------
+    // Zero-Fsync Per-Group Volatile Fanout Leases (`MODE FANOUT` + `VOLATILE`)
+    // ------------------------------------------------------------------
+
+    /// Atomically reclaim expired leases for `(queue, group)`, invoke `select`
+    /// with the active in-flight `MessageId` set, and register volatile leases
+    /// for all selected `(message_id, position)` candidates.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fanout_claim_with<F, T>(
+        &self,
+        queue: &str,
+        group: &str,
+        consumer: &str,
+        now_ns: u64,
+        lock_deadline_ns: u64,
+        select: F,
+    ) -> Option<(Vec<VolatileLeaseSnapshot>, T)>
+    where
+        F: FnOnce(&HashSet<MessageId>) -> Option<(Vec<(MessageId, u64)>, T)>,
+    {
+        let slot = self.fanout_group_slot(queue, group);
+        let mut st = slot.lock();
+        st.reclaim_expired(now_ns);
+        let active: HashSet<MessageId> = st.leases.keys().copied().collect();
+        let (selected, meta) = select(&active)?;
+        let mut claims = Vec::with_capacity(selected.len());
+        for (message_id, position) in selected {
+            if st.leases.contains_key(&message_id) {
+                continue;
+            }
+            let delivery_id = self.mint_fanout_delivery_id(message_id);
+            let lease = VolatileLeaseSnapshot {
+                message_id,
+                position,
+                delivery_id: delivery_id.clone(),
+                group: group.to_string(),
+                consumer: consumer.to_string(),
+                delivered_at_ns: now_ns,
+                lock_deadline_ns,
+                // Fanout deliveries report attempt=1 matching durable Fanout semantics.
+                attempts: 1,
+            };
+            st.deadlines.insert((lock_deadline_ns, message_id), ());
+            st.by_delivery.insert(delivery_id, message_id);
+            st.leases.insert(message_id, lease.clone());
+            claims.push(lease);
+        }
+        Some((claims, meta))
+    }
+
+    /// Release an unconsumed tentative Fanout volatile claim (e.g., delayed
+    /// message or fallback to ordering-key durable path).
+    pub(crate) fn fanout_release_unconsumed(
+        &self,
+        queue: &str,
+        group: &str,
+        claim: &VolatileLeaseSnapshot,
+    ) {
+        let Some(slot) = self
+            .fanout_groups
+            .read()
+            .get(&(queue.to_string(), group.to_string()))
+            .cloned()
+        else {
+            return;
+        };
+        let mut st = slot.lock();
+        if st
+            .leases
+            .get(&claim.message_id)
+            .is_some_and(|l| l.delivery_id == claim.delivery_id)
+        {
+            let removed = st.leases.remove(&claim.message_id).expect("checked");
+            st.deadlines
+                .remove(&(removed.lock_deadline_ns, removed.message_id));
+            st.by_delivery.remove(&removed.delivery_id);
+        }
+    }
+
+    /// Validate that every `message_id` holds a live volatile Fanout lease for `(queue, group)`.
+    pub(crate) fn fanout_validate_ack_by_keys(
+        &self,
+        queue: &str,
+        group: &str,
+        message_ids: &[MessageId],
+        now_ns: u64,
+    ) -> Result<(), QueueStoreError> {
+        let slot = self
+            .fanout_groups
+            .read()
+            .get(&(queue.to_string(), group.to_string()))
+            .cloned()
+            .ok_or_else(|| {
+                QueueStoreError::UnknownDelivery(format!(
+                    "no volatile fanout leases for queue '{queue}' group '{group}'"
+                ))
+            })?;
+        let mut seen = HashSet::with_capacity(message_ids.len());
+        let mut st = slot.lock();
+        st.reclaim_expired(now_ns);
+        for &mid in message_ids {
+            if message_ids.len() > 1 && !seen.insert(mid) {
+                return Err(QueueStoreError::UnknownDelivery(format!(
+                    "duplicate delivery for message: {mid}"
+                )));
+            }
+            if !st.leases.contains_key(&mid) {
+                return Err(QueueStoreError::UnknownDelivery(format!(
+                    "no pending delivery for message '{mid}'"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolve a live volatile Fanout `delivery_id` on `queue`.
+    pub(crate) fn fanout_resolve_delivery(
+        &self,
+        queue: &str,
+        delivery_id: &str,
+        now_ns: u64,
+    ) -> Option<VolatileLeaseSnapshot> {
+        if !Self::is_fanout_delivery_id(delivery_id) {
+            return None;
+        }
+        let slots: Vec<_> = self
+            .fanout_groups
+            .read()
+            .iter()
+            .filter(|((q, _), _)| q == queue)
+            .map(|(_, slot)| Arc::clone(slot))
+            .collect();
+        for slot in slots {
+            let mut st = slot.lock();
+            st.reclaim_expired(now_ns);
+            if let Some(&mid) = st.by_delivery.get(delivery_id) {
+                if let Some(lease) = st.leases.get(&mid) {
+                    if lease.delivery_id == delivery_id {
+                        return Some(lease.clone());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Retire volatile Fanout leases after durable watermark/ACK commit succeeds.
+    pub(crate) fn fanout_commit_ack_by_keys(
+        &self,
+        queue: &str,
+        group: &str,
+        message_ids: &[MessageId],
+    ) {
+        let Some(slot) = self
+            .fanout_groups
+            .read()
+            .get(&(queue.to_string(), group.to_string()))
+            .cloned()
+        else {
+            return;
+        };
+        let mut st = slot.lock();
+        for &mid in message_ids {
+            if let Some(removed) = st.leases.remove(&mid) {
+                st.deadlines.remove(&(removed.lock_deadline_ns, mid));
+                st.by_delivery.remove(&removed.delivery_id);
+            }
+            st.attempts.remove(&mid);
+        }
+    }
+
+    /// Extend a live volatile Fanout lease deadline purely in RAM (zero WAL/fsync).
+    pub(crate) fn fanout_extend_delivery(
+        &self,
+        queue: &str,
+        delivery_id: &str,
+        new_deadline_ns: u64,
+        now_ns: u64,
+    ) -> Option<VolatileLeaseSnapshot> {
+        if !Self::is_fanout_delivery_id(delivery_id) {
+            return None;
+        }
+        let slots: Vec<_> = self
+            .fanout_groups
+            .read()
+            .iter()
+            .filter(|((q, _), _)| q == queue)
+            .map(|(_, slot)| Arc::clone(slot))
+            .collect();
+        for slot in slots {
+            let mut st = slot.lock();
+            st.reclaim_expired(now_ns);
+            let Some(&mid) = st.by_delivery.get(delivery_id) else {
+                continue;
+            };
+            let Some(existing) = st.leases.get_mut(&mid) else {
+                continue;
+            };
+            if existing.delivery_id != delivery_id {
+                continue;
+            }
+            let old_deadline = existing.lock_deadline_ns;
+            existing.lock_deadline_ns = new_deadline_ns;
+            let updated = existing.clone();
+            st.deadlines.remove(&(old_deadline, mid));
+            st.deadlines.insert((new_deadline_ns, mid), ());
+            return Some(updated);
+        }
+        None
+    }
+
+    /// NACK a live volatile Fanout lease (requeue immediately or hold delayed lease,
+    /// or signal exhaustion so caller retires it for that group only).
+    pub(crate) fn fanout_nack_delivery(
+        &self,
+        queue: &str,
+        delivery_id: &str,
+        max_attempts: u32,
+        now_ns: u64,
+        retry_delay_ns: u64,
+    ) -> Option<VolatileNackResult> {
+        if !Self::is_fanout_delivery_id(delivery_id) {
+            return None;
+        }
+        let slots: Vec<_> = self
+            .fanout_groups
+            .read()
+            .iter()
+            .filter(|((q, _), _)| q == queue)
+            .map(|(_, slot)| Arc::clone(slot))
+            .collect();
+        for slot in slots {
+            let mut st = slot.lock();
+            st.reclaim_expired(now_ns);
+            let Some(&mid) = st.by_delivery.get(delivery_id) else {
+                continue;
+            };
+            let matches = st
+                .leases
+                .get(&mid)
+                .is_some_and(|l| l.delivery_id == delivery_id);
+            if !matches {
+                continue;
+            }
+            let prior = st.attempts.get(&mid).copied().unwrap_or(0);
+            let next_attempts = prior.saturating_add(1);
+            if next_attempts >= max_attempts {
+                let lease = st.leases.remove(&mid).expect("checked");
+                st.deadlines.remove(&(lease.lock_deadline_ns, mid));
+                st.by_delivery.remove(&lease.delivery_id);
+                st.attempts.remove(&mid);
+                return Some(VolatileNackResult::Exhausted {
+                    message_id: mid,
+                    group: lease.group,
+                    attempts: next_attempts,
+                });
+            }
+            st.attempts.insert(mid, next_attempts);
+            if retry_delay_ns > 0 {
+                let lease = st.leases.get_mut(&mid).expect("checked");
+                let old_deadline = lease.lock_deadline_ns;
+                let new_deadline = now_ns.saturating_add(retry_delay_ns);
+                lease.lock_deadline_ns = new_deadline;
+                let group = lease.group.clone();
+                st.deadlines.remove(&(old_deadline, mid));
+                st.deadlines.insert((new_deadline, mid), ());
+                return Some(VolatileNackResult::Requeued {
+                    message_id: mid,
+                    group,
+                    attempts: next_attempts,
+                });
+            }
+            let lease = st.leases.remove(&mid).expect("checked");
+            st.deadlines.remove(&(lease.lock_deadline_ns, mid));
+            st.by_delivery.remove(&lease.delivery_id);
+            return Some(VolatileNackResult::Requeued {
+                message_id: mid,
+                group: lease.group,
+                attempts: next_attempts,
+            });
+        }
+        None
+    }
+
+    /// Snapshot live volatile Fanout leases for `QUEUE PENDING`.
+    pub(crate) fn fanout_pending_entries(
+        &self,
+        queue: &str,
+        group: &str,
+        now_ns: u64,
+    ) -> Vec<VolatileLeaseSnapshot> {
+        let Some(slot) = self
+            .fanout_groups
+            .read()
+            .get(&(queue.to_string(), group.to_string()))
+            .cloned()
+        else {
+            return Vec::new();
+        };
+        let mut st = slot.lock();
+        st.reclaim_expired(now_ns);
+        st.leases.values().cloned().collect()
     }
 }
 

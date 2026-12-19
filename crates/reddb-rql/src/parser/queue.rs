@@ -4,8 +4,9 @@ use super::error::ParseError;
 use super::Parser;
 use crate::ast::{
     AlterQueueQuery, CreateQueueQuery, DropQueueQuery, QueryExpr, QueueAvailability, QueueCommand,
-    QueueLeaseDurability, QueueMode, QueueSide, DEFAULT_QUEUE_IN_FLIGHT_CAP_PER_GROUP,
-    DEFAULT_QUEUE_LOCK_DEADLINE_MS, DEFAULT_QUEUE_MAX_ATTEMPTS,
+    QueueGroupSeekTarget, QueueLeaseDurability, QueueMode, QueueSide,
+    DEFAULT_QUEUE_IN_FLIGHT_CAP_PER_GROUP, DEFAULT_QUEUE_LOCK_DEADLINE_MS,
+    DEFAULT_QUEUE_MAX_ATTEMPTS,
 };
 use crate::lexer::Token;
 
@@ -149,6 +150,35 @@ impl<'a> Parser<'a> {
         }
 
         Ok(QueryExpr::AlterQueue(alter))
+    }
+
+    fn parse_u64_seek_value(&mut self, label: &str) -> Result<u64, ParseError> {
+        match self.peek().clone() {
+            Token::Integer(n) => {
+                self.advance()?;
+                if n < 0 {
+                    return Err(ParseError::new(
+                        format!("QUEUE GROUP SEEK {label} must be non-negative"),
+                        self.position(),
+                    ));
+                }
+                Ok(n as u64)
+            }
+            Token::String(s) => {
+                self.advance()?;
+                s.trim().parse::<u64>().map_err(|_| {
+                    ParseError::new(
+                        format!("QUEUE GROUP SEEK {label} must be a non-negative 64-bit integer"),
+                        self.position(),
+                    )
+                })
+            }
+            other => Err(ParseError::expected(
+                vec!["non-negative integer or quoted u64"],
+                &other,
+                self.position(),
+            )),
+        }
     }
 
     fn parse_queue_lease_durability(&mut self) -> Result<QueueLeaseDurability, ParseError> {
@@ -321,13 +351,55 @@ impl<'a> Parser<'a> {
             }
             Token::Group => {
                 self.advance()?;
-                self.expect(Token::Create)?;
-                let queue = self.parse_collection_name()?;
-                let group = self.expect_ident()?;
-                Ok(QueryExpr::QueueCommand(QueueCommand::GroupCreate {
-                    queue,
-                    group,
-                }))
+                if self.consume(&Token::Create)? {
+                    let queue = self.parse_collection_name()?;
+                    let group = self.expect_ident()?;
+                    Ok(QueryExpr::QueueCommand(QueueCommand::GroupCreate {
+                        queue,
+                        group,
+                    }))
+                } else if self.consume_ident_ci("SEEK")? {
+                    let queue = self.parse_collection_name()?;
+                    let group = self.expect_ident()?;
+                    let _ = self.consume(&Token::To)?;
+                    let target = if self.consume_ident_ci("EARLIEST")?
+                        || self.consume_ident_ci("BEGINNING")?
+                    {
+                        QueueGroupSeekTarget::Earliest
+                    } else if self.consume_ident_ci("LATEST")? || self.consume_ident_ci("END")? {
+                        QueueGroupSeekTarget::Latest
+                    } else if self.consume(&Token::Offset)? {
+                        let raw = self.parse_u64_seek_value("OFFSET")?;
+                        QueueGroupSeekTarget::Offset(raw)
+                    } else if self.consume_ident_ci("POSITION")? {
+                        let raw = self.parse_u64_seek_value("POSITION")?;
+                        QueueGroupSeekTarget::Position(raw)
+                    } else {
+                        return Err(ParseError::expected(
+                            vec![
+                                "EARLIEST",
+                                "BEGINNING",
+                                "LATEST",
+                                "END",
+                                "OFFSET",
+                                "POSITION",
+                            ],
+                            self.peek(),
+                            self.position(),
+                        ));
+                    };
+                    Ok(QueryExpr::QueueCommand(QueueCommand::GroupSeek {
+                        queue,
+                        group,
+                        target,
+                    }))
+                } else {
+                    Err(ParseError::expected(
+                        vec!["CREATE", "SEEK"],
+                        self.peek(),
+                        self.position(),
+                    ))
+                }
             }
             Token::Ident(ref name) if name.eq_ignore_ascii_case("READ") => {
                 self.advance()?;

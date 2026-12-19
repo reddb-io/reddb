@@ -3324,6 +3324,20 @@ pub enum QueueAvailability {
 // to every construction and match site for a marginal stack-size win, so
 // the size difference is accepted.
 #[allow(clippy::large_enum_variant)]
+/// Target cursor position for `QUEUE GROUP SEEK <queue> <group> TO ...`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueGroupSeekTarget {
+    /// Reset group cursor before the oldest retained message (replay full log).
+    Earliest,
+    /// Advance group cursor past the newest retained message (skip backlog).
+    Latest,
+    /// Zero-based logical offset into retained messages sorted by `(position, id)`.
+    /// `Offset(0)` equals `Earliest`; `Offset(n >= len)` equals `Latest`.
+    Offset(u64),
+    /// Raw queue position: next read starts at the first message with `position >= target`.
+    Position(u64),
+}
+
 #[derive(Debug, Clone)]
 pub enum QueueCommand {
     Push {
@@ -3372,6 +3386,13 @@ pub enum QueueCommand {
     GroupCreate {
         queue: String,
         group: String,
+    },
+    /// Reposition a Fanout consumer group's O(1) offset watermark for instant
+    /// Kafka-style replay (`EARLIEST`, `LATEST`, `OFFSET <n>`, `POSITION <p>`).
+    GroupSeek {
+        queue: String,
+        group: String,
+        target: QueueGroupSeekTarget,
     },
     GroupRead {
         queue: String,
