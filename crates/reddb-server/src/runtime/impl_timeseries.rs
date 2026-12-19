@@ -85,7 +85,8 @@ impl RedDBRuntime {
             .map_err(|e| RedDBError::Internal(e.to_string()))?;
         if let Some(ttl_ms) = query.retention_ms {
             self.inner
-                .db.snapshot()
+                .db
+                .snapshot()
                 .set_collection_default_ttl_ms(&query.name, ttl_ms);
         }
         // CREATE HYPERTABLE declares the collection as a Table so
@@ -99,7 +100,8 @@ impl RedDBRuntime {
             timeseries_collection_contract(query)
         };
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .save_collection_contract(contract)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         // Issue #747 — record per-collection tenant ownership when an
@@ -142,7 +144,8 @@ impl RedDBRuntime {
 
         self.invalidate_result_cache();
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .persist_metadata()
             .map_err(|e| RedDBError::Internal(e.to_string()))?;
         // Issue #120 — surface timeseries / hypertable in the
@@ -228,13 +231,22 @@ impl RedDBRuntime {
         // Remove from the hypertable registry before dropping the
         // underlying collection — the registry lookup is cheap and
         // staying consistent is the point of having a separate call.
-        let _ = self.inner.db.snapshot().hypertables().unregister(&query.name);
+        let _ = self
+            .inner
+            .db
+            .snapshot()
+            .hypertables()
+            .unregister(&query.name);
         store
             .drop_collection(&query.name)
             .map_err(|e| RedDBError::Internal(e.to_string()))?;
-        self.inner.db.snapshot().clear_collection_default_ttl_ms(&query.name);
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
+            .clear_collection_default_ttl_ms(&query.name);
+        self.inner
+            .db
+            .snapshot()
             .remove_collection_contract(&query.name)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         remove_timeseries_metadata(store.as_ref(), &query.name);
@@ -242,7 +254,8 @@ impl RedDBRuntime {
         remove_timeseries_tag_index(store.as_ref(), &query.name);
         self.invalidate_result_cache();
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .persist_metadata()
             .map_err(|e| RedDBError::Internal(e.to_string()))?;
         // Issue #120 — invalidate the schema-vocabulary entry for the
@@ -308,7 +321,8 @@ impl RedDBRuntime {
 
         let analytical = self
             .inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .collection_contract(collection)
             .and_then(|c| c.analytical_storage.clone());
         let db = self.db();
@@ -414,7 +428,8 @@ impl RedDBRuntime {
                 crate::storage::timeseries::chunk::SealedChunkStorage::Columnar(bytes) => {
                     let page = self
                         .inner
-                        .db.snapshot()
+                        .db
+                        .snapshot()
                         .write_column_block_page(&bytes)
                         .map_err(|err| {
                             RedDBError::Internal(format!("columnar page write failed: {err}"))
@@ -445,7 +460,8 @@ impl RedDBRuntime {
         }
         if changed {
             self.inner
-                .db.snapshot()
+                .db
+                .snapshot()
                 .persist_metadata()
                 .map_err(|e| RedDBError::Internal(e.to_string()))?;
         }
@@ -511,7 +527,8 @@ impl RedDBRuntime {
     /// the columnar arm fired without exposing the registry's chunk type.
     pub fn columnar_chunk_count(&self, collection: &str) -> usize {
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .hypertables()
             .show_chunks(collection)
             .iter()
@@ -778,10 +795,9 @@ impl TimeseriesBatchInterner {
                             count += 1;
                             if let Some(existing_id) = row_u64(row, "series_id") {
                                 next_id = next_id.max(existing_id.saturating_add(1));
-                                if let (Some(m), Some(ct)) = (
-                                    row_text(row, "metric"),
-                                    row_text(row, "canonical_tags"),
-                                ) {
+                                if let (Some(m), Some(ct)) =
+                                    (row_text(row, "metric"), row_text(row, "canonical_tags"))
+                                {
                                     by_metric
                                         .entry(m.to_string())
                                         .or_default()
@@ -1862,6 +1878,7 @@ fn hypertable_collection_contract(
         // lands. Hypertable-specific behaviour (chunk bounds, TTL
         // sweeps) lives on the registry, not the contract.
         declared_model: crate::catalog::CollectionModel::Table,
+        table_profile: crate::catalog::TableProfile::Standard,
         schema_mode: crate::catalog::SchemaMode::SemiStructured,
         origin: crate::physical::ContractOrigin::Explicit,
         version: 1,
@@ -1870,6 +1887,7 @@ fn hypertable_collection_contract(
         default_ttl_ms: query.retention_ms,
         vector_dimension: None,
         vector_metric: None,
+        vector_index_strategy: crate::catalog::VectorIndexStrategy::Standard,
         context_index_fields: Vec::new(),
         declared_columns: Vec::new(),
         table_def: None,
@@ -1906,6 +1924,7 @@ fn timeseries_collection_contract(
         description: None,
         description_generated: false,
         declared_model: crate::catalog::CollectionModel::TimeSeries,
+        table_profile: crate::catalog::TableProfile::Standard,
         schema_mode: crate::catalog::SchemaMode::SemiStructured,
         origin: crate::physical::ContractOrigin::Explicit,
         version: 1,
@@ -1914,6 +1933,7 @@ fn timeseries_collection_contract(
         default_ttl_ms: query.retention_ms,
         vector_dimension: None,
         vector_metric: None,
+        vector_index_strategy: crate::catalog::VectorIndexStrategy::Standard,
         context_index_fields: Vec::new(),
         declared_columns: Vec::new(),
         table_def: None,

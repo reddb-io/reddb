@@ -16,7 +16,7 @@ use reddb::storage::StorageDeployPreset;
 use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
-const COLLECTION_COLUMNS: [&str; 17] = [
+const COLLECTION_COLUMNS: [&str; 19] = [
     "name",
     "model",
     "schema_mode",
@@ -37,6 +37,9 @@ const COLLECTION_COLUMNS: [&str; 17] = [
     "session_gap_ms",
     "description",
     "description_generated",
+    // ADR 0087 — model-scoped profile and active composable traits.
+    "profile",
+    "traits",
 ];
 
 fn open_runtime() -> RedDBRuntime {
@@ -406,7 +409,10 @@ fn persistent_collection_disk_bytes_fit_cluster_status_db_size() {
     let available = body["storage"]["volume_available_bytes"]
         .as_u64()
         .expect("local volume available space");
-    assert!(total > 0 && available <= total, "invalid disk sample: {body}");
+    assert!(
+        total > 0 && available <= total,
+        "invalid disk sample: {body}"
+    );
     assert!(
         collection_bytes > 0,
         "persistent collection should report measured bytes"

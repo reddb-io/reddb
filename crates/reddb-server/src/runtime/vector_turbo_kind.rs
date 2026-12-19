@@ -55,10 +55,38 @@ pub fn mark_as_turbo(store: &UnifiedStore, collection: &str) {
     );
 }
 
-/// True if `mark_as_turbo` was ever called for this collection. Cheap
-/// (one config-tree read) and safe to call on every INSERT/SEARCH —
-/// the legacy `vector` path takes the `false` branch with no extra
-/// cost beyond the lookup.
+/// True if the collection's authoritative `CollectionContract` declares
+/// `VectorIndexStrategy::Turbo` (ADR 0087), falling back read-only to the legacy
+/// `red.config` marker (`collection.{name}.kind = "turbo"`) for pre-ADR-0087 databases.
+pub fn is_turbo_for_db(db: &crate::storage::unified::devx::RedDB, collection: &str) -> bool {
+    if let Some(contract) = db.collection_contract_arc(collection) {
+        if contract.is_vector_turbo() {
+            return true;
+        }
+    }
+    is_turbo(&db.store(), collection)
+}
+
+/// Contract-aware turbo probe for offline recovery/compaction paths that hold a
+/// loaded contract slice alongside a raw `UnifiedStore`.
+pub fn is_turbo_with_contracts(
+    contracts: &[crate::physical::CollectionContract],
+    store: &UnifiedStore,
+    collection: &str,
+) -> bool {
+    if contracts
+        .iter()
+        .any(|contract| contract.name == collection && contract.is_vector_turbo())
+    {
+        return true;
+    }
+    is_turbo(store, collection)
+}
+
+/// True if `mark_as_turbo` was ever called for this collection (legacy `red.config`
+/// marker fallback). New collections record `VectorIndexStrategy::Turbo` directly on
+/// `CollectionContract` (ADR 0087); prefer [`is_turbo_for_db`] when a `RedDB` handle
+/// is available.
 pub fn is_turbo(store: &UnifiedStore, collection: &str) -> bool {
     match store.get_config(&kind_key(collection)) {
         Some(Value::Text(s)) => s.as_ref() == TURBO_KIND_TAG,

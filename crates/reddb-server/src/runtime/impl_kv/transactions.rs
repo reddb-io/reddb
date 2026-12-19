@@ -103,7 +103,8 @@ impl KvAtomicOps<'_> {
         let result = stored.and_then(|()| {
             self.runtime
                 .inner
-                .db.snapshot()
+                .db
+                .snapshot()
                 .store()
                 .append_deferred_store_wal_actions(actions)
                 .map_err(|error| RedDBError::Internal(error.to_string()))
@@ -116,7 +117,8 @@ impl KvAtomicOps<'_> {
         manager.commit(writer_xid);
         self.runtime
             .inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .store()
             .pending_vault_versions
             .write()
@@ -333,7 +335,8 @@ impl RedDBRuntime {
         if let Some(writes) = writes {
             for write in writes {
                 self.inner
-                    .db.snapshot()
+                    .db
+                    .snapshot()
                     .store()
                     .pending_vault_versions
                     .write()
@@ -432,7 +435,15 @@ mod tests {
                         runtime.prepare_pending_vault_writes(121, context)?;
                         // Exercise both an incidental pager flush and a full checkpoint
                         // exactly after materialization, before COMMIT's WAL append.
-                        runtime.inner.db.snapshot().store().pager().unwrap().flush().unwrap();
+                        runtime
+                            .inner
+                            .db
+                            .snapshot()
+                            .store()
+                            .pager()
+                            .unwrap()
+                            .flush()
+                            .unwrap();
                         runtime.checkpoint()?;
                         if !operational {
                             runtime.publish_serverless_generation()?;

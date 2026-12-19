@@ -76,6 +76,25 @@ pub fn is_chain(store: &UnifiedStore, collection: &str) -> bool {
     try_is_chain(store, collection).unwrap_or(true)
 }
 
+/// Authoritative ADR 0087 probe: checks `CollectionContract::is_ledger()` first,
+/// falling back read-only to the legacy `red.config` marker for pre-ADR-0087 databases.
+pub fn try_is_chain_for_db(
+    db: &crate::storage::unified::devx::RedDB,
+    collection: &str,
+) -> RedDBResult<bool> {
+    if let Some(contract) = db.collection_contract_arc(collection) {
+        if contract.is_ledger() {
+            return Ok(true);
+        }
+    }
+    try_is_chain(&db.store(), collection)
+}
+
+/// Convenience wrapper for [`try_is_chain_for_db`] (fails closed on store errors).
+pub fn is_chain_for_db(db: &crate::storage::unified::devx::RedDB, collection: &str) -> bool {
+    try_is_chain_for_db(db, collection).unwrap_or(true)
+}
+
 pub fn try_is_chain(store: &UnifiedStore, collection: &str) -> RedDBResult<bool> {
     match store.try_get_config(&kind_key(collection))? {
         None => Ok(false),
@@ -284,6 +303,16 @@ pub fn collect_blocks(store: &UnifiedStore, collection: &str) -> Option<Vec<Bloc
     try_collect_blocks(store, collection).ok().flatten()
 }
 
+pub fn try_collect_blocks_for_db(
+    db: &crate::storage::unified::devx::RedDB,
+    collection: &str,
+) -> RedDBResult<Option<Vec<Block>>> {
+    if !try_is_chain_for_db(db, collection)? {
+        return Ok(None);
+    }
+    collect_blocks_from_store(&db.store(), collection)
+}
+
 pub fn try_collect_blocks(
     store: &UnifiedStore,
     collection: &str,
@@ -291,6 +320,13 @@ pub fn try_collect_blocks(
     if !try_is_chain(store, collection)? {
         return Ok(None);
     }
+    collect_blocks_from_store(store, collection)
+}
+
+fn collect_blocks_from_store(
+    store: &UnifiedStore,
+    collection: &str,
+) -> RedDBResult<Option<Vec<Block>>> {
     let Some(manager) = store.get_collection(collection) else {
         return Ok(None);
     };
@@ -331,6 +367,16 @@ pub fn verify_chain_outcome(store: &UnifiedStore, collection: &str) -> Option<Ve
     try_verify_chain_outcome(store, collection).ok().flatten()
 }
 
+pub fn try_verify_chain_outcome_for_db(
+    db: &crate::storage::unified::devx::RedDB,
+    collection: &str,
+) -> RedDBResult<Option<VerifyChainOutcome>> {
+    let Some(blocks) = try_collect_blocks_for_db(db, collection)? else {
+        return Ok(None);
+    };
+    verify_collected_blocks(&blocks)
+}
+
 pub fn try_verify_chain_outcome(
     store: &UnifiedStore,
     collection: &str,
@@ -338,11 +384,15 @@ pub fn try_verify_chain_outcome(
     let Some(blocks) = try_collect_blocks(store, collection)? else {
         return Ok(None);
     };
+    verify_collected_blocks(&blocks)
+}
+
+fn verify_collected_blocks(blocks: &[Block]) -> RedDBResult<Option<VerifyChainOutcome>> {
     if blocks.is_empty() {
         return Err(RedDBError::Query("blockchain has no genesis block".into()));
     }
     let checked = blocks.len() as u64;
-    Ok(Some(match verify_chain(&blocks) {
+    Ok(Some(match verify_chain(blocks) {
         VerifyReport::Ok => VerifyChainOutcome {
             checked,
             ok: true,

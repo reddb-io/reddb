@@ -739,6 +739,13 @@ pub(super) fn collections_snapshot(
             } else {
                 Value::UnsignedInteger(collection.entities as u64)
             };
+            let traits_val = Value::Array(
+                collection
+                    .traits
+                    .iter()
+                    .map(|trait_name| Value::text(trait_name.as_str()))
+                    .collect(),
+            );
             Ok(UnifiedRecord::with_schema(
                 Arc::clone(&schema),
                 vec![
@@ -767,6 +774,8 @@ pub(super) fn collections_snapshot(
                             .as_ref()
                             .is_some_and(|contract| contract.description_generated),
                     ),
+                    Value::text(collection.profile),
+                    traits_val,
                 ],
             ))
         })

@@ -709,12 +709,11 @@ impl<'a> KvAtomicOps<'a> {
         else {
             return Ok(None);
         };
-        let Some(metadata) =
-            self.runtime
-                .inner
-                .db.snapshot()
-                .store()
-                .try_get_metadata(collection, entity.id, usize::MAX)?
+        let Some(metadata) = self.runtime.inner.db.snapshot().store().try_get_metadata(
+            collection,
+            entity.id,
+            usize::MAX,
+        )?
         else {
             return Ok(None);
         };
@@ -740,7 +739,8 @@ impl<'a> KvAtomicOps<'a> {
             None => self
                 .runtime
                 .inner
-                .db.snapshot()
+                .db
+                .snapshot()
                 .store()
                 .try_get_metadata(collection, id, usize::MAX)?
                 .as_ref()
@@ -838,7 +838,14 @@ impl<'a> KvAtomicOps<'a> {
         // INCR silently made an expiring key permanent and cleared its tags.
         // Carry both forward unless the caller asked to change them.
         let resident_id = existing.as_ref().map(|(_, id)| *id).filter(|_| {
-            !self.runtime.inner.db.snapshot().options().mode.is_persistent()
+            !self
+                .runtime
+                .inner
+                .db
+                .snapshot()
+                .options()
+                .mode
+                .is_persistent()
                 && !versioned
                 && !history_store
                     .get_collection(collection)
@@ -1348,7 +1355,8 @@ impl<'a> KvAtomicOps<'a> {
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         self.runtime
             .inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .save_collection_contract(kv_collection_contract(collection))
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         Ok(())
@@ -1812,7 +1820,8 @@ impl RedDBRuntime {
         let store = self.inner.db.snapshot().store();
         let contract = self
             .inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .collection_contract(collection)
             .ok_or_else(|| RedDBError::NotFound(collection.into()))?;
         if contract.declared_model != CollectionModel::Vault {
@@ -1928,11 +1937,13 @@ impl RedDBRuntime {
         let mut contract = kv_collection_contract(collection);
         contract.declared_model = CollectionModel::Vault;
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .save_collection_contract(contract)
             .map_err(|error| RedDBError::Internal(error.to_string()))?;
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .persist_metadata()
             .map_err(|error| RedDBError::Internal(error.to_string()))?;
         let count = decoded.len();
@@ -1976,11 +1987,13 @@ impl RedDBRuntime {
             let mut contract = kv_collection_contract("red.vault");
             contract.declared_model = CollectionModel::Vault;
             self.inner
-                .db.snapshot()
+                .db
+                .snapshot()
                 .save_collection_contract(contract)
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
             self.inner
-                .db.snapshot()
+                .db
+                .snapshot()
                 .persist_metadata()
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
@@ -2138,7 +2151,8 @@ impl RedDBRuntime {
         for collection in self.inner.db.snapshot().store().list_collections() {
             let model = self
                 .inner
-                .db.snapshot()
+                .db
+                .snapshot()
                 .collection_contract(&collection)
                 .map(|contract| contract.declared_model);
             if model != Some(CollectionModel::Vault) {
@@ -2274,7 +2288,8 @@ impl RedDBRuntime {
             usize::try_from(self.memory_accounting().budget().resolved_bytes).unwrap_or(usize::MAX);
         let limit_bytes = self
             .inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .store()
             .get_collection(collection)
             .and_then(|manager| manager.backing_read_bytes_max())
@@ -4244,6 +4259,7 @@ fn kv_collection_contract(name: &str) -> crate::physical::CollectionContract {
         description: None,
         description_generated: false,
         declared_model: crate::catalog::CollectionModel::Kv,
+        table_profile: crate::catalog::TableProfile::Standard,
         schema_mode: crate::catalog::SchemaMode::Dynamic,
         origin: crate::physical::ContractOrigin::Implicit,
         version: 1,
@@ -4252,6 +4268,7 @@ fn kv_collection_contract(name: &str) -> crate::physical::CollectionContract {
         default_ttl_ms: None,
         vector_dimension: None,
         vector_metric: None,
+        vector_index_strategy: crate::catalog::VectorIndexStrategy::Standard,
         context_index_fields: Vec::new(),
         declared_columns: Vec::new(),
         table_def: None,
@@ -5008,7 +5025,8 @@ mod tests {
             .expect("key still present");
         let metadata = r
             .inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .store()
             .get_metadata("kv_default", entity.id)
             .expect("kv entry carries metadata");
@@ -5062,7 +5080,8 @@ mod tests {
             .expect("key still present");
         let metadata = r
             .inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .store()
             .get_metadata("kv_default", entity.id)
             .expect("kv entry carries metadata");

@@ -26,8 +26,9 @@ impl RedDBRuntime {
         &self,
         collection: &str,
     ) -> RedDBResult<Option<crate::runtime::blockchain_kind::ChainTipFull>> {
-        let store = self.inner.db.snapshot().store();
-        if !super::blockchain_kind::try_is_chain(&store, collection)? {
+        let db = self.inner.db.snapshot();
+        let store = db.store();
+        if !super::blockchain_kind::try_is_chain_for_db(&db, collection)? {
             return Ok(None);
         }
         let mut cache = self.inner.chain_tip_cache.lock();
@@ -55,8 +56,10 @@ impl RedDBRuntime {
         &self,
         collection: &str,
     ) -> RedDBResult<Option<crate::runtime::blockchain_kind::VerifyChainOutcome>> {
-        let store = self.inner.db.snapshot().store();
-        let Some(outcome) = super::blockchain_kind::try_verify_chain_outcome(&store, collection)?
+        let db = self.inner.db.snapshot();
+        let store = db.store();
+        let Some(outcome) =
+            super::blockchain_kind::try_verify_chain_outcome_for_db(&db, collection)?
         else {
             return Ok(None);
         };
@@ -77,8 +80,9 @@ impl RedDBRuntime {
     }
 
     pub fn try_clear_chain_integrity_flag(&self, collection: &str) -> RedDBResult<bool> {
-        let store = self.inner.db.snapshot().store();
-        if !super::blockchain_kind::try_is_chain(&store, collection)? {
+        let db = self.inner.db.snapshot();
+        let store = db.store();
+        if !super::blockchain_kind::try_is_chain_for_db(&db, collection)? {
             return Ok(false);
         }
         super::blockchain_kind::try_persist_integrity_flag(&store, collection, false)?;
@@ -129,7 +133,9 @@ impl RedDBRuntime {
             .load(Ordering::Relaxed)
             == 0
         {
-            let ranges = crate::runtime::integrity_tombstone::load_ranges(&self.inner.db.snapshot().store())?;
+            let ranges = crate::runtime::integrity_tombstone::load_ranges(
+                &self.inner.db.snapshot().store(),
+            )?;
             let present = !ranges.is_empty();
             *guard = ranges;
             self.inner
@@ -175,7 +181,10 @@ impl RedDBRuntime {
         self.inner
             .integrity_tombstones_state
             .store(2, Ordering::Relaxed);
-        crate::runtime::integrity_tombstone::persist_ranges(&self.inner.db.snapshot().store(), &guard)?;
+        crate::runtime::integrity_tombstone::persist_ranges(
+            &self.inner.db.snapshot().store(),
+            &guard,
+        )?;
         Ok(())
     }
 

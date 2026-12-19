@@ -99,6 +99,7 @@ pub(super) fn system_keyed_collection_contract(
         description: None,
         description_generated: false,
         declared_model: model,
+        table_profile: crate::catalog::TableProfile::Standard,
         schema_mode: crate::catalog::SchemaMode::Dynamic,
         origin: crate::physical::ContractOrigin::Implicit,
         version: 1,
@@ -107,6 +108,7 @@ pub(super) fn system_keyed_collection_contract(
         default_ttl_ms: None,
         vector_dimension: None,
         vector_metric: None,
+        vector_index_strategy: crate::catalog::VectorIndexStrategy::Standard,
         context_index_fields: Vec::new(),
         declared_columns: Vec::new(),
         table_def: None,
@@ -184,7 +186,8 @@ impl RedDBRuntime {
         let publication = store.vault_publication_lock.lock();
         let btree_checkpoint = self.index_store_ref().paged_btree_checkpoint();
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .flush_local_only()
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         let deferred = store.checkpoint_deferred_rows();
@@ -279,7 +282,10 @@ impl RedDBRuntime {
         // Native Windows hosts may enter with a 1 MiB stack. Recovery
         // includes both page replay and runtime catalog reconstruction.
         #[cfg(windows)]
-        if options.data_path.as_ref().is_some_and(|path| path.is_file())
+        if options
+            .data_path
+            .as_ref()
+            .is_some_and(|path| path.is_file())
             && recovery_needs_larger_stack()
         {
             return std::thread::Builder::new()
@@ -911,14 +917,16 @@ impl RedDBRuntime {
         runtime.rehydrate_vcs_snapshot_pins()?;
         assert!(runtime
             .inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .runtime
             .set(super::WeakRuntime(Arc::downgrade(&runtime.inner)))
             .is_ok());
         assert!(
             runtime
                 .inner
-                .db.snapshot()
+                .db
+                .snapshot()
                 .store()
                 .snapshot_manager
                 .set(runtime.snapshot_manager())
@@ -1664,7 +1672,8 @@ impl RedDBRuntime {
         }
         if self.inner.db.snapshot().collection_contract(name).is_none() {
             self.inner
-                .db.snapshot()
+                .db
+                .snapshot()
                 .save_collection_contract(system_keyed_collection_contract(
                     name,
                     crate::catalog::CollectionModel::Table,
@@ -1674,7 +1683,8 @@ impl RedDBRuntime {
         }
         if changed {
             self.inner
-                .db.snapshot()
+                .db
+                .snapshot()
                 .persist_metadata()
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
@@ -1697,13 +1707,15 @@ impl RedDBRuntime {
         // — ignore "not found" errors by checking presence first.
         if self.inner.db.snapshot().collection_contract(name).is_some() {
             self.inner
-                .db.snapshot()
+                .db
+                .snapshot()
                 .remove_collection_contract(name)
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
         self.invalidate_result_cache();
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .persist_metadata()
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         Ok(())
@@ -1723,14 +1735,28 @@ impl RedDBRuntime {
                 crate::catalog::CollectionModel::Config,
             ),
         ] {
-            if self.inner.db.snapshot().store().get_collection(name).is_none() {
-                self.inner.db.snapshot().store().get_or_create_collection(name);
+            if self
+                .inner
+                .db
+                .snapshot()
+                .store()
+                .get_collection(name)
+                .is_none()
+            {
+                self.inner
+                    .db
+                    .snapshot()
+                    .store()
+                    .get_or_create_collection(name);
                 collections_created = true;
             }
             if self.inner.db.snapshot().collection_contract(name).is_none() {
                 let contract = system_keyed_collection_contract(name, model);
                 if self.inner.db.snapshot().options().read_only {
-                    self.inner.db.snapshot().cache_read_only_bootstrap_contract(contract);
+                    self.inner
+                        .db
+                        .snapshot()
+                        .cache_read_only_bootstrap_contract(contract);
                 } else {
                     missing_contracts.push(contract);
                 }
@@ -1739,15 +1765,22 @@ impl RedDBRuntime {
         let saved_contracts = !missing_contracts.is_empty();
         if saved_contracts {
             self.inner
-                .db.snapshot()
+                .db
+                .snapshot()
                 .save_collection_contracts_batch(missing_contracts)
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
         if (collections_created || saved_contracts)
-            && !(saved_contracts && self.inner.db.snapshot().contract_save_publishes_immediately())
+            && !(saved_contracts
+                && self
+                    .inner
+                    .db
+                    .snapshot()
+                    .contract_save_publishes_immediately())
         {
             self.inner
-                .db.snapshot()
+                .db
+                .snapshot()
                 .persist_metadata()
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }

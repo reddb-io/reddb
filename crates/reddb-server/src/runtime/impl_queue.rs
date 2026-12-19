@@ -465,21 +465,22 @@ impl RedDBRuntime {
             // queue at-or-just-after the message becomes due. A
             // `Timeout` from the capped park is not the final answer; we
             // loop and re-probe before deciding the user budget is up.
-            let park_deadline = match earliest_future_available_at(&self.inner.db.snapshot().store(), queue) {
-                Some(at_ns) => {
-                    let now_ns = now_ns();
-                    if at_ns <= now_ns {
-                        // Already due; re-probe immediately.
-                        deadline.min(std::time::Instant::now())
-                    } else {
-                        let wait_ns = at_ns - now_ns;
-                        let due_instant =
-                            std::time::Instant::now() + std::time::Duration::from_nanos(wait_ns);
-                        deadline.min(due_instant)
+            let park_deadline =
+                match earliest_future_available_at(&self.inner.db.snapshot().store(), queue) {
+                    Some(at_ns) => {
+                        let now_ns = now_ns();
+                        if at_ns <= now_ns {
+                            // Already due; re-probe immediately.
+                            deadline.min(std::time::Instant::now())
+                        } else {
+                            let wait_ns = at_ns - now_ns;
+                            let due_instant = std::time::Instant::now()
+                                + std::time::Duration::from_nanos(wait_ns);
+                            deadline.min(due_instant)
+                        }
                     }
-                }
-                None => deadline,
-            };
+                    None => deadline,
+                };
             // Only the park itself is exempt from the execution watchdog
             // deadline; the probes above still count as work, so a wedged
             // read keeps degrading readiness.
@@ -953,11 +954,13 @@ impl RedDBRuntime {
         super::queue_storage_index::prepare_queue(self, &query.name)?;
         if let Some(ttl_ms) = query.ttl_ms {
             self.inner
-                .db.snapshot()
+                .db
+                .snapshot()
                 .set_collection_default_ttl_ms(&query.name, ttl_ms);
         }
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .save_collection_contract(queue_collection_contract(
                 &query.name,
                 query.priority,
@@ -994,7 +997,8 @@ impl RedDBRuntime {
                     .map_err(|err| RedDBError::Internal(err.to_string()))?;
                 super::queue_storage_index::prepare_queue(self, dlq)?;
                 self.inner
-                    .db.snapshot()
+                    .db
+                    .snapshot()
                     .save_collection_contract(queue_collection_contract(dlq, false, None))
                     .map_err(|err| RedDBError::Internal(err.to_string()))?;
             }
@@ -1002,7 +1006,8 @@ impl RedDBRuntime {
 
         self.invalidate_result_cache();
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .persist_metadata()
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         // Issue #120 — feed the queue into the schema-vocabulary so
@@ -1120,7 +1125,8 @@ impl RedDBRuntime {
 
         self.invalidate_result_cache();
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .persist_metadata()
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
 
@@ -1168,15 +1174,20 @@ impl RedDBRuntime {
         store
             .drop_collection(&query.name)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        self.inner.db.snapshot().clear_collection_default_ttl_ms(&query.name);
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
+            .clear_collection_default_ttl_ms(&query.name);
+        self.inner
+            .db
+            .snapshot()
             .remove_collection_contract(&query.name)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         remove_queue_metadata(store.as_ref(), &query.name);
         self.invalidate_result_cache();
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .persist_metadata()
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         // Issue #120 — invalidate the schema-vocabulary entry.
@@ -2577,7 +2588,13 @@ impl RedDBRuntime {
     }
 
     pub(crate) fn ensure_replicated_queue_contract(&self, queue: &str) {
-        if self.inner.db.snapshot().collection_contract(queue).is_some() {
+        if self
+            .inner
+            .db
+            .snapshot()
+            .collection_contract(queue)
+            .is_some()
+        {
             return;
         }
         let store = self.inner.db.snapshot().store();
@@ -4020,6 +4037,7 @@ fn queue_collection_contract(
         description: None,
         description_generated: false,
         declared_model: crate::catalog::CollectionModel::Queue,
+        table_profile: crate::catalog::TableProfile::Standard,
         schema_mode: crate::catalog::SchemaMode::Dynamic,
         origin: crate::physical::ContractOrigin::Explicit,
         version: 1,
@@ -4028,6 +4046,7 @@ fn queue_collection_contract(
         default_ttl_ms: ttl_ms,
         vector_dimension: None,
         vector_metric: None,
+        vector_index_strategy: crate::catalog::VectorIndexStrategy::Standard,
         context_index_fields,
         declared_columns: Vec::new(),
         table_def: None,

@@ -5,7 +5,9 @@ use super::*;
 // Modern leaf dictionaries require a newer reader. A pre-proof fixture
 // must contain the old records themselves, including in retired trees.
 fn legacy_record(bytes: &[u8], version: u32) -> Result<Vec<u8>> {
-    use reddb_engine::storage::metadata_codec::{deserialize_entity_record, serialize_entity_record};
+    use reddb_engine::storage::metadata_codec::{
+        deserialize_entity_record, serialize_entity_record,
+    };
     let (entity, metadata) = deserialize_entity_record(bytes, version)?;
     Ok(serialize_entity_record(&entity, metadata.as_ref(), version))
 }

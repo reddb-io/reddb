@@ -169,7 +169,7 @@ pub(super) const VERSIONED: &str = "red.versioned";
 pub(super) const VERSIONED_INTERNAL: &str = "__red_schema_versioned";
 pub(super) const READ_ONLY_ERROR: &str = "system schema is read-only";
 
-const COLLECTION_COLUMNS: [&str; 17] = [
+const COLLECTION_COLUMNS: [&str; 19] = [
     "name",
     "model",
     "schema_mode",
@@ -190,6 +190,9 @@ const COLLECTION_COLUMNS: [&str; 17] = [
     "session_gap_ms",
     "description",
     "description_generated",
+    // ADR 0087 — trailing per ADR 0011 additive-only stability policy.
+    "profile",
+    "traits",
 ];
 
 const COLUMN_COLUMNS: [&str; 9] = [
@@ -1386,11 +1389,13 @@ mod tests {
 
     #[test]
     fn collection_columns_includes_queue_mode() {
+        assert!(COLLECTION_COLUMNS.contains(&"profile"));
+        assert!(COLLECTION_COLUMNS.contains(&"traits"));
         assert!(COLLECTION_COLUMNS.contains(&"queue_mode"));
         // Two timeseries session columns were added by #576 slice 1.
         assert!(COLLECTION_COLUMNS.contains(&"session_key"));
         assert!(COLLECTION_COLUMNS.contains(&"session_gap_ms"));
-        assert_eq!(COLLECTION_COLUMNS.len(), 17);
+        assert_eq!(COLLECTION_COLUMNS.len(), 19);
     }
 
     #[test]

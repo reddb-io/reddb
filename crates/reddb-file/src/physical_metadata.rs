@@ -1177,6 +1177,12 @@ fn collection_contract_json_value(contract: &PhysicalCollectionContract) -> serd
         "declared_model".to_string(),
         serde_json::Value::String(contract.declared_model.clone()),
     );
+    if let Some(profile) = contract.declared_profile.as_ref() {
+        object.insert(
+            "declared_profile".to_string(),
+            serde_json::Value::String(profile.clone()),
+        );
+    }
     object.insert(
         "schema_mode".to_string(),
         serde_json::Value::String(contract.schema_mode.clone()),
@@ -1209,6 +1215,12 @@ fn collection_contract_json_value(contract: &PhysicalCollectionContract) -> serd
         "vector_metric".to_string(),
         optional_string_json(contract.vector_metric.as_ref()),
     );
+    if let Some(strategy) = contract.vector_index_strategy.as_ref() {
+        object.insert(
+            "vector_index_strategy".to_string(),
+            serde_json::Value::String(strategy.clone()),
+        );
+    }
     object.insert(
         "context_index_fields".to_string(),
         string_array_json(&contract.context_index_fields),
@@ -1351,6 +1363,7 @@ fn collection_contract_from_json_value(
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false),
         declared_model: json_string_required(object, "declared_model")?,
+        declared_profile: optional_string_field(object, "declared_profile")?,
         schema_mode: json_string_required(object, "schema_mode")?,
         origin: json_string_required(object, "origin")?,
         version: json_u32_required(object, "version")?,
@@ -1359,6 +1372,7 @@ fn collection_contract_from_json_value(
         default_ttl_ms: optional_u64_field(object, "default_ttl_ms")?,
         vector_dimension: optional_usize_field(object, "vector_dimension")?,
         vector_metric: optional_string_field(object, "vector_metric")?,
+        vector_index_strategy: optional_string_field(object, "vector_index_strategy")?,
         context_index_fields: string_array_from_json(object.get("context_index_fields"))
             .unwrap_or_default(),
         declared_columns: physical_array_from_json(

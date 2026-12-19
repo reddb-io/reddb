@@ -92,6 +92,8 @@ pub struct CollectionContract {
     pub description: Option<String>,
     pub description_generated: bool,
     pub declared_model: crate::catalog::CollectionModel,
+    /// Model-scoped profile for `Table` collections (ADR 0087: `Standard` | `Ledger`).
+    pub table_profile: reddb_types::catalog::TableProfile,
     pub schema_mode: crate::catalog::SchemaMode,
     pub origin: ContractOrigin,
     pub version: u32,
@@ -100,6 +102,8 @@ pub struct CollectionContract {
     pub default_ttl_ms: Option<u64>,
     pub vector_dimension: Option<usize>,
     pub vector_metric: Option<reddb_types::distance::DistanceMetric>,
+    /// Index/storage strategy for `Vector` collections (ADR 0087: `Standard` | `Turbo`).
+    pub vector_index_strategy: reddb_types::catalog::VectorIndexStrategy,
     pub context_index_fields: Vec<String>,
     pub declared_columns: Vec<DeclaredColumnContract>,
     pub table_def: Option<reddb_types::TableDef>,
@@ -180,4 +184,67 @@ pub struct CollectionContract {
     /// the provider capability matrix (#1269) at DDL execution time.
     pub graph_contract: Option<super::GraphContract>,
     pub ai_policy: Option<crate::catalog::AiPolicy>,
+}
+
+impl CollectionContract {
+    /// Model-scoped profile name under ADR 0087 (`standard`, `ledger`, `config`,
+    /// `vault`, `metrics`).
+    pub fn profile_name(&self) -> &'static str {
+        if self.declared_model == crate::catalog::CollectionModel::Table
+            && self.table_profile == reddb_types::catalog::TableProfile::Ledger
+        {
+            return "ledger";
+        }
+        self.declared_model.profile_name()
+    }
+
+    /// True when this collection is a hash-chained ledger (`TableProfile::Ledger`).
+    pub fn is_ledger(&self) -> bool {
+        self.declared_model == crate::catalog::CollectionModel::Table
+            && self.table_profile == reddb_types::catalog::TableProfile::Ledger
+    }
+
+    /// True when this collection uses the TurboQuant vector index strategy.
+    pub fn is_vector_turbo(&self) -> bool {
+        self.declared_model == crate::catalog::CollectionModel::Vector
+            && self.vector_index_strategy == reddb_types::catalog::VectorIndexStrategy::Turbo
+    }
+
+    /// Active orthogonal traits declared on this contract (sorted, canonical names).
+    pub fn active_traits(&self) -> Vec<&'static str> {
+        let mut traits = Vec::new();
+        if self
+            .ai_policy
+            .as_ref()
+            .is_some_and(|policy| !policy.is_empty())
+        {
+            traits.push("ai");
+        }
+        if self.append_only || self.is_ledger() {
+            traits.push("append_only");
+        }
+        if self
+            .analytical_storage
+            .as_ref()
+            .is_some_and(|cfg| cfg.columnar)
+        {
+            traits.push("columnar");
+        }
+        if !self.subscriptions.is_empty() {
+            traits.push("events");
+        }
+        if self.analytical_storage.is_some() {
+            traits.push("hypertable");
+        }
+        if self.retention_duration_ms.is_some() || self.metrics_raw_retention_ms.is_some() {
+            traits.push("retention");
+        }
+        if self.default_ttl_ms.is_some() {
+            traits.push("ttl");
+        }
+        if self.is_vector_turbo() {
+            traits.push("turbo");
+        }
+        traits
+    }
 }

@@ -360,6 +360,9 @@ pub struct PhysicalCollectionContract {
     pub description: Option<String>,
     pub description_generated: bool,
     pub declared_model: String,
+    /// Optional model-scoped profile (ADR 0087, e.g. `"ledger"` on `Table`).
+    /// Omitted on older sidecars — decode defaults to `None` (`standard`).
+    pub declared_profile: Option<String>,
     pub schema_mode: String,
     pub origin: String,
     pub version: u32,
@@ -368,6 +371,9 @@ pub struct PhysicalCollectionContract {
     pub default_ttl_ms: Option<u64>,
     pub vector_dimension: Option<usize>,
     pub vector_metric: Option<String>,
+    /// Optional vector index/storage strategy (ADR 0087, e.g. `"turbo"`).
+    /// Omitted on older sidecars — decode defaults to `None` (`standard`).
+    pub vector_index_strategy: Option<String>,
     pub context_index_fields: Vec<String>,
     pub declared_columns: Vec<PhysicalDeclaredColumnContract>,
     pub table_def_hex: Option<String>,

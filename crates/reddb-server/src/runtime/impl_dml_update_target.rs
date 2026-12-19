@@ -163,6 +163,7 @@ pub(super) fn update_model_name(model: crate::catalog::CollectionModel) -> &'sta
         crate::catalog::CollectionModel::Vault => "vault",
         crate::catalog::CollectionModel::TimeSeries => "timeseries",
         crate::catalog::CollectionModel::Queue => "queue",
+        crate::catalog::CollectionModel::Stream => "stream",
         crate::catalog::CollectionModel::Metrics => "metrics",
     }
 }
@@ -201,6 +202,7 @@ pub(super) fn ensure_graph_insert_contract(
         description: None,
         description_generated: false,
         declared_model: crate::catalog::CollectionModel::Graph,
+        table_profile: crate::catalog::TableProfile::Standard,
         schema_mode: crate::catalog::SchemaMode::Dynamic,
         origin: crate::physical::ContractOrigin::Implicit,
         version: 1,
@@ -209,6 +211,7 @@ pub(super) fn ensure_graph_insert_contract(
         default_ttl_ms: db.collection_default_ttl_ms(collection),
         vector_dimension: None,
         vector_metric: None,
+        vector_index_strategy: crate::catalog::VectorIndexStrategy::Standard,
         context_index_fields: Vec::new(),
         declared_columns: Vec::new(),
         table_def: None,

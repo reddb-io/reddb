@@ -537,6 +537,20 @@ pub(crate) fn collection_readiness_json(descriptor: &CollectionDescriptor) -> Js
         JsonValue::String(collection_model_str(descriptor.model).to_string()),
     );
     object.insert(
+        "profile".to_string(),
+        JsonValue::String(descriptor.profile.clone()),
+    );
+    object.insert(
+        "traits".to_string(),
+        JsonValue::Array(
+            descriptor
+                .traits
+                .iter()
+                .map(|t| JsonValue::String(t.clone()))
+                .collect(),
+        ),
+    );
+    object.insert(
         "contract_present".to_string(),
         JsonValue::Bool(descriptor.contract_present),
     );
@@ -653,6 +667,20 @@ pub(crate) fn collection_descriptor_json(descriptor: &CollectionDescriptor) -> J
     object.insert(
         "model".to_string(),
         JsonValue::String(collection_model_str(descriptor.model).to_string()),
+    );
+    object.insert(
+        "profile".to_string(),
+        JsonValue::String(descriptor.profile.clone()),
+    );
+    object.insert(
+        "traits".to_string(),
+        JsonValue::Array(
+            descriptor
+                .traits
+                .iter()
+                .map(|t| JsonValue::String(t.clone()))
+                .collect(),
+        ),
     );
     object.insert(
         "schema_mode".to_string(),
@@ -875,6 +903,7 @@ fn ui_capabilities_for_model(model: CollectionModel) -> Vec<&'static str> {
             "drop_collection",
         ],
         CollectionModel::Metrics => vec!["query", "describe", "drop_collection"],
+        CollectionModel::Stream => vec!["append", "read", "describe", "drop_collection"],
         CollectionModel::Hll
         | CollectionModel::Sketch
         | CollectionModel::Filter
@@ -1540,6 +1569,7 @@ fn collection_model_str(model: CollectionModel) -> &'static str {
         CollectionModel::Vault => "vault",
         CollectionModel::TimeSeries => "timeseries",
         CollectionModel::Queue => "queue",
+        CollectionModel::Stream => "stream",
         CollectionModel::Metrics => "metrics",
     }
 }
