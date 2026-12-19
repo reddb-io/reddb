@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.61.15
+
+### Patch Changes
+
+- [#3489](https://github.com/reddb-io/reddb/pull/3489) [`b3a3108`](https://github.com/reddb-io/reddb/commit/b3a310875ad8f655c75f4a3fe5995571264482b2) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Persist HLL, Sketch, and Filter state strictly in their own collections with monotonic `prob_version` ordering instead of writing probabilistic blobs into `red.config`, skip node-local probabilistic WAL writes and orphan DDL rows in cluster mode, and retain read-only fallback for legacy `red.config` entries.
+
 ## 1.61.14
 
 ### Patch Changes
