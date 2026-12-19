@@ -897,6 +897,23 @@ impl LogicalChangeApplier {
         self.apply_batch(db, records, ApplyMode::Replica, range_fence, false)
     }
 
+    pub(crate) fn apply_replica_batch_with_progress(
+        &self,
+        db: &RedDB,
+        records: &[ChangeRecord],
+        range_fence: Option<&RangeAuthority>,
+        publish_progress: Option<&mut ReplicaProgressPublisher<'_>>,
+    ) -> Result<usize, LogicalApplyError> {
+        self.apply_batch_inner(
+            db,
+            records,
+            ApplyMode::Replica,
+            range_fence,
+            false,
+            publish_progress,
+        )
+    }
+
     fn apply_batch(
         &self,
         db: &RedDB,
@@ -904,6 +921,18 @@ impl LogicalChangeApplier {
         mode: ApplyMode,
         range_fence: Option<&RangeAuthority>,
         position: bool,
+    ) -> Result<usize, LogicalApplyError> {
+        self.apply_batch_inner(db, records, mode, range_fence, position, None)
+    }
+
+    fn apply_batch_inner(
+        &self,
+        db: &RedDB,
+        records: &[ChangeRecord],
+        mode: ApplyMode,
+        range_fence: Option<&RangeAuthority>,
+        position: bool,
+        publish_progress: Option<&mut ReplicaProgressPublisher<'_>>,
     ) -> Result<usize, LogicalApplyError> {
         let Some(tail) = records.last() else {
             return Ok(0);
@@ -1105,6 +1134,22 @@ impl LogicalChangeApplier {
                     }
                 }
                 return Err(err);
+            }
+            if let Some(publish_progress) = publish_progress {
+                publish_progress(wal_actions).map_err(|source| LogicalApplyError::Apply {
+                    lsn: last_rec.lsn,
+                    source,
+                })?;
+                drop(_storage_publication);
+                drop(_topology);
+                drop(_publication);
+                if let Some(rt) = &runtime {
+                    for &coll in &collections {
+                        rt.invalidate_result_cache_for_table(coll);
+                    }
+                }
+                self.publish_applied(last_rec, last_hash);
+                return Ok(to_apply.len());
             }
             let pending_wal = store
                 .enqueue_deferred_store_wal_actions(wal_actions)

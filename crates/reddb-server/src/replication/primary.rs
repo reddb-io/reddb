@@ -437,7 +437,7 @@ impl LogicalWalSpool {
         if let Some((lsn, frame)) = single_frame {
             let write_result = {
                 let file = Self::ensure_writer(&self.path, &mut state)?;
-                file.write_all(&frame).and_then(|()| file.sync_all())
+                file.write_all(&frame).and_then(|()| file.sync_data())
             };
             if let Err(err) = write_result {
                 state.writer = None;
@@ -458,7 +458,7 @@ impl LogicalWalSpool {
 
         let write_result = {
             let file = Self::ensure_writer(&self.path, &mut state)?;
-            file.write_all(&joined).and_then(|()| file.sync_all())
+            file.write_all(&joined).and_then(|()| file.sync_data())
         };
         if let Err(err) = write_result {
             state.writer = None;

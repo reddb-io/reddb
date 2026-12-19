@@ -2,6 +2,20 @@ use super::*;
 use reddb_types::encoding::hex;
 
 const DEFAULT_REPLICA_RELAY_MAX_SEGMENTS: usize = 64;
+const COALESCED_RELAY_MAX_RECORDS: usize = 256;
+const COALESCED_RELAY_MAX_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RelayDeferral {
+    /// Segment file was already written and verified synchronously on disk.
+    Synced,
+    /// Segment is durably stored in the embedded WAL (`replication.relay.pending.<id>`)
+    /// and still has room to coalesce subsequent small chunks before sealing a file.
+    Buffered,
+    /// Segment is durably stored in the embedded WAL and ready for background
+    /// file materialization after the replica ACK completes.
+    SealReady,
+}
 
 fn replica_relay_max_segments() -> usize {
     std::env::var("RED_REPLICA_RELAY_MAX_SEGMENTS")
@@ -158,10 +172,10 @@ impl RedDBRuntime {
         let segment = reddb_file::ReplicaRelayLogSegment::decode(&bytes)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         let manifest = self.current_replica_relay_manifest(replica_id, plan.timeline)?;
-        // A later synchronous batch can retire the last WAL-backed singleton.
+        // A later synchronous batch can retire the last WAL-backed pending segment.
         // Never recreate a retired file or ignore a hole inside retained history.
         if segment.timeline == manifest.timeline
-            && segment.records.len() == 1
+            && !segment.records.is_empty()
             && segment.end_lsn < manifest.applied_lsn
             && manifest
                 .segments
@@ -178,7 +192,7 @@ impl RedDBRuntime {
                     && entry.end_lsn == segment.end_lsn
                     && entry.checksum == crc32fast::hash(&bytes)
             })
-            .filter(|_| segment.timeline == manifest.timeline && segment.records.len() == 1)
+            .filter(|_| segment.timeline == manifest.timeline && !segment.records.is_empty())
             .ok_or_else(|| {
                 RedDBError::Internal("WAL-backed relay does not match its manifest".into())
             })?
@@ -961,21 +975,21 @@ impl RedDBRuntime {
         cursor: Option<&crate::serde_json::Value>,
         replay_wal: crate::storage::unified::DeferredStoreWalActions,
         defer_segment: bool,
-    ) -> RedDBResult<bool> {
+    ) -> RedDBResult<RelayDeferral> {
         assert!(cursor.is_some() || replay_wal.is_empty());
-        assert!(!defer_segment || (records.len() == 1 && !replay_wal.is_empty()));
+        assert!(!defer_segment || !replay_wal.is_empty());
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         let Some(plan) = self.primary_replica_file_plan_result()? else {
             if let Some(cursor) = cursor {
                 store.publish_replica_control_with_wal(&[], cursor, replay_wal)?;
             }
-            return Ok(false);
+            return Ok(RelayDeferral::Synced);
         };
         let path = plan.relay_manifest_path(replica_id);
         let Some((first_lsn, _)) = records.first() else {
             assert!(replay_wal.is_empty());
-            return Ok(false);
+            return Ok(RelayDeferral::Synced);
         };
         let end_lsn = records
             .iter()
@@ -984,6 +998,7 @@ impl RedDBRuntime {
             .unwrap_or(*first_lsn);
         let mut manifest = self.current_replica_relay_manifest(replica_id, plan.timeline)?;
         let mut pending = None;
+        let mut deferral = RelayDeferral::Synced;
 
         if end_lsn > manifest.flushed_lsn {
             let new_records = records
@@ -993,30 +1008,133 @@ impl RedDBRuntime {
                     reddb_file::ReplicaRelayLogRecord::new(*lsn, payload.as_ref().to_vec())
                 })
                 .collect::<Vec<_>>();
-            let segment =
-                reddb_file::ReplicaRelayLogSegment::from_records(plan.timeline, new_records)
+            let force_seal = super::impl_replica_loop::replica_loop_has_relay_crash_injection();
+            if defer_segment {
+                let prev_pending = self.pending_replica_relay(replica_id)?;
+                let mut coalesced = false;
+                if let Some(prev) = prev_pending {
+                    let prev_checksum = crc32fast::hash(&prev.bytes);
+                    let matches_tail = manifest.segments.last().is_some_and(|last| {
+                        last.start_lsn == prev.segment.start_lsn
+                            && last.end_lsn == prev.segment.end_lsn
+                            && last.checksum == prev_checksum
+                    });
+                    let combined_records_len =
+                        prev.segment.records.len().saturating_add(new_records.len());
+                    let new_bytes_est: usize = new_records
+                        .iter()
+                        .map(|r| r.payload.len().saturating_add(12))
+                        .sum();
+                    if !force_seal
+                        && matches_tail
+                        && !prev.path.exists()
+                        && combined_records_len <= COALESCED_RELAY_MAX_RECORDS
+                        && prev.bytes.len().saturating_add(new_bytes_est)
+                            <= COALESCED_RELAY_MAX_BYTES
+                    {
+                        let mut merged_records = prev.segment.records;
+                        merged_records.extend(new_records.iter().cloned());
+                        let merged = reddb_file::ReplicaRelayLogSegment::from_records(
+                            plan.timeline,
+                            merged_records,
+                        )
+                        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                        let bytes = merged
+                            .encode()
+                            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                        let checksum = crc32fast::hash(&bytes);
+                        let rel = reddb_file::layout::relay_segment_relative_path(
+                            merged.start_lsn,
+                            merged.end_lsn,
+                        );
+                        let updated_ref = reddb_file::RelayLogSegmentRef::new(
+                            rel,
+                            merged.start_lsn,
+                            merged.end_lsn,
+                            checksum,
+                        )
+                        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                        if let Some(last) = manifest.segments.last_mut() {
+                            *last = updated_ref;
+                        }
+                        manifest.received_lsn = manifest.received_lsn.max(merged.end_lsn);
+                        manifest.flushed_lsn = manifest.flushed_lsn.max(merged.end_lsn);
+                        let ready = merged.records.len() >= COALESCED_RELAY_MAX_RECORDS
+                            || bytes.len() >= COALESCED_RELAY_MAX_BYTES;
+                        pending = Some(crate::json!(hex::encode(bytes)));
+                        deferral = if ready {
+                            RelayDeferral::SealReady
+                        } else {
+                            RelayDeferral::Buffered
+                        };
+                        coalesced = true;
+                    } else if matches_tail {
+                        // Seal the previous WAL-backed segment to disk before
+                        // replacing `replication.relay.pending.<id>`.
+                        prev.materialize()?;
+                    }
+                }
+                if !coalesced {
+                    let segment = reddb_file::ReplicaRelayLogSegment::from_records(
+                        plan.timeline,
+                        new_records,
+                    )
                     .map_err(|err| RedDBError::Internal(err.to_string()))?;
-            let start_lsn = segment.start_lsn;
-            let end_lsn = segment.end_lsn;
-            let relative_path = reddb_file::layout::relay_segment_relative_path(start_lsn, end_lsn);
-            let checksum = if defer_segment {
-                let bytes = segment
-                    .encode()
+                    let start_lsn = segment.start_lsn;
+                    let end_lsn = segment.end_lsn;
+                    let relative_path =
+                        reddb_file::layout::relay_segment_relative_path(start_lsn, end_lsn);
+                    let bytes = segment
+                        .encode()
+                        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                    let checksum = crc32fast::hash(&bytes);
+                    let ready = force_seal
+                        || segment.records.len() >= COALESCED_RELAY_MAX_RECORDS
+                        || bytes.len() >= COALESCED_RELAY_MAX_BYTES;
+                    pending = Some(crate::json!(hex::encode(bytes)));
+                    let segment_ref = reddb_file::RelayLogSegmentRef::new(
+                        relative_path,
+                        start_lsn,
+                        end_lsn,
+                        checksum,
+                    )
                     .map_err(|err| RedDBError::Internal(err.to_string()))?;
-                let checksum = crc32fast::hash(&bytes);
-                pending = Some(crate::json!(hex::encode(bytes)));
-                checksum
+                    manifest
+                        .push_segment(segment_ref)
+                        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                    deferral = if ready {
+                        RelayDeferral::SealReady
+                    } else {
+                        RelayDeferral::Buffered
+                    };
+                }
             } else {
-                segment
+                // Materialize any prior WAL-backed pending tail before appending
+                // a synchronous file-backed segment so retained history stays contiguous.
+                if let Some(prev) = self.pending_replica_relay(replica_id)? {
+                    prev.materialize()?;
+                }
+                let segment =
+                    reddb_file::ReplicaRelayLogSegment::from_records(plan.timeline, new_records)
+                        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                let start_lsn = segment.start_lsn;
+                let end_lsn = segment.end_lsn;
+                let relative_path =
+                    reddb_file::layout::relay_segment_relative_path(start_lsn, end_lsn);
+                let checksum = segment
                     .write_verified_to_path(&plan.relay_dir(replica_id).join(&relative_path))
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?
-            };
-            let segment_ref =
-                reddb_file::RelayLogSegmentRef::new(relative_path, start_lsn, end_lsn, checksum)
                     .map_err(|err| RedDBError::Internal(err.to_string()))?;
-            manifest
-                .push_segment(segment_ref)
+                let segment_ref = reddb_file::RelayLogSegmentRef::new(
+                    relative_path,
+                    start_lsn,
+                    end_lsn,
+                    checksum,
+                )
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                manifest
+                    .push_segment(segment_ref)
+                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            }
         }
         manifest
             .mark_applied(applied_lsn.min(manifest.flushed_lsn))
@@ -1058,14 +1176,14 @@ impl RedDBRuntime {
             if let Err(error) = crate::replication::metadata::retire_legacy(&path) {
                 tracing::warn!(%error, "failed to retire legacy replica relay manifest");
             }
-            return Ok(pending.is_some());
+            return Ok(deferral);
         }
         crate::replication::metadata::write(&store, &key, &bytes)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         remove_pruned_relay_segments(&pruned_segment_paths);
         crate::replication::metadata::retire_legacy(&path)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        Ok(false)
+        Ok(RelayDeferral::Synced)
     }
 }
 
@@ -1111,6 +1229,91 @@ fn pending_replica_relay_distinguishes_pruned_and_missing_segments() {
     std::fs::remove_file(&path).unwrap();
     runtime.validate_replica_relay_history(replica).unwrap();
     assert!(path.is_file());
+}
+
+#[cfg(test)]
+#[test]
+fn coalesced_wal_backed_relay_batches_and_recovers_via_validate_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(
+        dir.path().join("coalesced_relay.rdb"),
+    ))
+    .unwrap();
+    let replica = "replica-coalesced";
+    let plan = runtime.primary_replica_file_plan().unwrap();
+
+    // Two consecutive deferred multi-record batches coalesce into a single
+    // WAL-backed pending segment without creating per-chunk files on disk.
+    let dummy_action = || {
+        let mut actions = crate::storage::unified::DeferredStoreWalActions::default();
+        let row = UnifiedEntity::table_row(
+            EntityId::new(1),
+            "test_coalesced",
+            1,
+            vec![Value::Integer(1)],
+        );
+        actions.push(
+            crate::storage::unified::store::StoreWalAction::upsert_entity(
+                "test_coalesced",
+                &row,
+                None,
+                runtime.db().store().format_version(),
+            ),
+        );
+        actions
+    };
+    let cursor1 = crate::json!({ "last_applied_lsn": 2 });
+    let d1 = runtime
+        .record_replica_relay_batch_with_cursor(
+            replica,
+            &[(1, b"r1".as_slice()), (2, b"r2".as_slice())],
+            2,
+            Some(&cursor1),
+            dummy_action(),
+            true,
+        )
+        .expect("first deferred batch");
+    assert_eq!(d1, RelayDeferral::Buffered);
+
+    let cursor2 = crate::json!({ "last_applied_lsn": 4 });
+    let d2 = runtime
+        .record_replica_relay_batch_with_cursor(
+            replica,
+            &[(3, b"r3".as_slice()), (4, b"r4".as_slice())],
+            4,
+            Some(&cursor2),
+            dummy_action(),
+            true,
+        )
+        .expect("second deferred batch");
+    assert_eq!(d2, RelayDeferral::Buffered);
+
+    let manifest = runtime
+        .replica_relay_manifest(replica)
+        .expect("manifest read")
+        .expect("manifest present");
+    assert_eq!(manifest.segments.len(), 1);
+    assert_eq!(manifest.segments[0].start_lsn, 1);
+    assert_eq!(manifest.segments[0].end_lsn, 4);
+    let seg_path = plan
+        .relay_dir(replica)
+        .join(&manifest.segments[0].relative_path);
+    assert!(
+        !seg_path.exists(),
+        "buffered WAL-backed relay segment should not create a file before sealing"
+    );
+
+    // Crash recovery / promotion validation must materialize and verify the
+    // coalesced multi-record WAL-backed segment cleanly.
+    runtime
+        .validate_replica_relay_history(replica)
+        .expect("validate_replica_relay_history materializes coalesced tail");
+    assert!(seg_path.is_file());
+    let decoded = reddb_file::ReplicaRelayLogSegment::read_from_path(&seg_path)
+        .expect("read materialized coalesced segment");
+    assert_eq!(decoded.records.len(), 4);
+    assert_eq!(decoded.start_lsn, 1);
+    assert_eq!(decoded.end_lsn, 4);
 }
 
 #[cfg(test)]
