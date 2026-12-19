@@ -3301,6 +3301,15 @@ pub enum QueueCommand {
         /// while the queue's dedup window is active.
         dedup_key: Option<String>,
     },
+    /// Atomic batch enqueue of 1 to 256 messages in a single WAL publication.
+    PushBatch {
+        queue: String,
+        values: Vec<Value>,
+        side: QueueSide,
+        priority: Option<i32>,
+        key: Option<String>,
+        available: Option<QueueAvailability>,
+    },
     Pop {
         queue: String,
         side: QueueSide,

@@ -575,7 +575,9 @@ impl RedDBRuntime {
             QueryExpr::QueueCommand(cmd) => {
                 use reddb_rql::ast::QueueCommand;
                 let (queue, action_verb) = match cmd {
-                    QueueCommand::Push { queue, .. } => (queue.as_str(), "queue:enqueue"),
+                    QueueCommand::Push { queue, .. } | QueueCommand::PushBatch { queue, .. } => {
+                        (queue.as_str(), "queue:enqueue")
+                    }
                     QueueCommand::Pop { queue, .. }
                     | QueueCommand::GroupRead { queue, .. }
                     | QueueCommand::Claim { queue, .. } => (queue.as_str(), "queue:read"),

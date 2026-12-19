@@ -267,6 +267,11 @@ impl RedDBRuntime {
         self.inner.auto_tuning_plan
     }
 
+    /// Per-queue lock-striped hot in-memory index.
+    pub(crate) fn queue_hot_index(&self) -> &crate::runtime::queue_hot_index::QueueHotIndex {
+        &self.inner.queue_hot_index
+    }
+
     /// The one shared accounting pool (ADR 0073 §2). Per-pool shares are fixed
     /// at boot; live usage is refreshed by
     /// [`RedDBRuntime::refresh_memory_accounting`].
@@ -655,6 +660,12 @@ impl RedDBRuntime {
                 pending_claim_locks: parking_lot::RwLock::new(HashMap::new()),
                 queue_wait_registry: std::sync::Arc::new(
                     crate::runtime::queue_wait_registry::QueueWaitRegistry::new(),
+                ),
+                queue_hot_index: std::sync::Arc::new(
+                    crate::runtime::queue_hot_index::QueueHotIndex::new(
+                        memory_budget.resolved_bytes,
+                        options.storage_profile.deploy_profile,
+                    ),
                 ),
                 pending_queue_wakes: parking_lot::RwLock::new(HashMap::new()),
                 tenant_tables: parking_lot::RwLock::new(HashMap::new()),

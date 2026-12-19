@@ -1612,6 +1612,9 @@ struct RuntimeInner {
     /// Producer commits notify; readers park here until wake-or-timeout
     /// or until `cancel_all` is invoked at shutdown.
     queue_wait_registry: std::sync::Arc<queue_wait_registry::QueueWaitRegistry>,
+    /// Per-queue lock-striped hot in-memory index (positions, config, groups,
+    /// ready FIFO order, and pending lease metadata).
+    queue_hot_index: std::sync::Arc<queue_hot_index::QueueHotIndex>,
     /// Per-connection list of `(scope, queue)` pairs that should be
     /// notified through `queue_wait_registry` on COMMIT (slice C of
     /// PRD #718). Push paths buffer here while inside a txn; the
@@ -2082,6 +2085,7 @@ pub(crate) mod query_budget;
 pub(crate) mod query_exec;
 pub(crate) mod query_latency_telemetry;
 pub mod query_request;
+pub(crate) mod queue_hot_index;
 pub(crate) mod queue_lifecycle;
 mod queue_storage_index;
 pub(crate) mod queue_telemetry;

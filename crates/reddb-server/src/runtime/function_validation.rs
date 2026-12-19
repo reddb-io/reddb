@@ -137,7 +137,8 @@ pub(crate) fn validate_statement(statement: &QueryExpr, effect: FunctionEffect) 
                 if let Some(filter) = &delete.filter { validate_expression(&reddb_rql::sql_lowering::filter_to_expr(filter))?; }
                 expressions.extend(delete.where_expr.iter());
             }
-            QueryExpr::QueueCommand(QueueCommand::Push { .. }) if effect == FunctionEffect::Write => {}
+            QueryExpr::QueueCommand(QueueCommand::Push { .. } | QueueCommand::PushBatch { .. })
+                if effect == FunctionEffect::Write => {}
             QueryExpr::KvCommand(KvCommand::Put { .. } | KvCommand::Delete { .. }) if effect == FunctionEffect::Write => {}
             _ => return Err(error("statement is outside the declared effect; only bounded data operations are supported")),
         }

@@ -159,6 +159,9 @@ impl<'a> Parser<'a> {
             Token::Push => {
                 self.advance()?;
                 let queue = self.parse_collection_name()?;
+                if self.consume_ident_ci("BATCH")? {
+                    return self.parse_push_batch_command(queue, QueueSide::Right, true);
+                }
                 let value = self.parse_value()?;
                 let (priority, key, available, dedup_key) = self.parse_push_tail_clauses()?;
                 Ok(QueryExpr::QueueCommand(QueueCommand::Push {
@@ -262,6 +265,9 @@ impl<'a> Parser<'a> {
             Token::Ident(ref name) if name.eq_ignore_ascii_case("LPUSH") => {
                 self.advance()?;
                 let queue = self.parse_collection_name()?;
+                if self.consume_ident_ci("BATCH")? {
+                    return self.parse_push_batch_command(queue, QueueSide::Left, false);
+                }
                 let value = self.parse_value()?;
                 let (_priority, key, available, dedup_key) = self.parse_push_tail_clauses()?;
                 Ok(QueryExpr::QueueCommand(QueueCommand::Push {
@@ -277,6 +283,9 @@ impl<'a> Parser<'a> {
             Token::Ident(ref name) if name.eq_ignore_ascii_case("RPUSH") => {
                 self.advance()?;
                 let queue = self.parse_collection_name()?;
+                if self.consume_ident_ci("BATCH")? {
+                    return self.parse_push_batch_command(queue, QueueSide::Right, true);
+                }
                 let value = self.parse_value()?;
                 let (priority, key, available, dedup_key) = self.parse_push_tail_clauses()?;
                 Ok(QueryExpr::QueueCommand(QueueCommand::Push {
@@ -618,6 +627,48 @@ impl<'a> Parser<'a> {
             }
         }
         Ok((priority, key, available, dedup_key))
+    }
+
+    fn parse_push_batch_command(
+        &mut self,
+        queue: String,
+        side: QueueSide,
+        allow_priority: bool,
+    ) -> Result<QueryExpr, ParseError> {
+        self.expect(Token::LParen)?;
+        if matches!(self.peek(), Token::RParen) {
+            return Err(ParseError::new(
+                "QUEUE PUSH BATCH requires at least 1 message".to_string(),
+                self.position(),
+            ));
+        }
+        let mut values = vec![self.parse_value()?];
+        while self.consume(&Token::Comma)? {
+            if values.len() >= 256 {
+                return Err(ParseError::new(
+                    "QUEUE PUSH BATCH supports at most 256 messages".to_string(),
+                    self.position(),
+                ));
+            }
+            values.push(self.parse_value()?);
+        }
+        self.expect(Token::RParen)?;
+        let (priority, key, available, dedup_key) = self.parse_push_tail_clauses()?;
+        if dedup_key.is_some() {
+            return Err(ParseError::new(
+                "QUEUE PUSH BATCH does not support a single DEDUP key across multiple messages"
+                    .to_string(),
+                self.position(),
+            ));
+        }
+        Ok(QueryExpr::QueueCommand(QueueCommand::PushBatch {
+            queue,
+            values,
+            side,
+            priority: if allow_priority { priority } else { None },
+            key,
+            available,
+        }))
     }
 
     /// Parse an optional `WAIT <duration>` tail (slice A of PRD #718).
