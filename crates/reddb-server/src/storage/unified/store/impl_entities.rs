@@ -505,7 +505,9 @@ impl UnifiedStore {
             self.try_set_key_value_tree("red.storage.metadata", key, value, Some(&mut rows))?;
         }
         self.try_set_key_value_tree("red.config", "replication", config, Some(&mut rows))?;
-        self.publish_control_rows(rows, replay_wal)
+        let result = self.publish_control_rows(rows, replay_wal);
+        self.config_reads.write().values.clear();
+        result
     }
 
     fn try_set_key_value_tree(
@@ -593,6 +595,16 @@ impl UnifiedStore {
                 }),
             );
             if let Some(rows) = &mut publication {
+                if let [existing_id] = stale.as_slice() {
+                    if reserved == 0 {
+                        let mut replacement = entity;
+                        replacement.id = *existing_id;
+                        rows.replacements
+                            .push((collection.to_owned(), replacement, None));
+                        saved += 1;
+                        continue;
+                    }
+                }
                 rows.inserts.push((collection.to_owned(), entity, None));
                 rows.deletes
                     .extend(stale.into_iter().map(|id| (collection.to_owned(), id)));
@@ -603,6 +615,24 @@ impl UnifiedStore {
                 system_rows.push((entity, stale));
                 saved += 1;
                 continue;
+            }
+            // When updating a single existing control/cursor row inside an
+            // active deferred WAL capture (e.g. hot-mirror `stage_range_cursor`),
+            // update the existing EntityId in place so we emit ONE WAL-only
+            // upsert instead of INSERT + DELETE + B-tree tombstone churn.
+            if let [existing_id] = stale.as_slice() {
+                if reserved == 0 && Self::deferred_store_wal_capture_active() {
+                    let mut replacement = entity;
+                    replacement.id = *existing_id;
+                    self.resident.entity_cache.remove(existing_id.raw());
+                    manager.update_with_metadata(replacement.clone(), None)?;
+                    self.persist_entities_to_pager_wal_only(collection, &[replacement])?;
+                    if Self::canonical_collection(collection) == "red.config" {
+                        self.config_reads.write().values.clear();
+                    }
+                    saved += 1;
+                    continue;
+                }
             }
             // Insert before removing multiple old rows: a failure in between
             // leaves a duplicate that readers resolve to the newest row.
