@@ -181,6 +181,9 @@ pub(super) fn query_has_volatile_builtin(sql: &str) -> bool {
         b"pg_try_advisory_lock",
         b"pg_advisory_unlock",
         b"random()",
+        b"uuidv7(",
+        b"uuid_v7(",
+        b"gen_random_uuid(",
         // `$config.<path>` / `$secret.<path>` resolve mutable runtime config /
         // vault state at execution time (#1370). A cached result would serve a
         // stale value after a later `SET CONFIG` / `SET SECRET`, so treat any
@@ -220,7 +223,7 @@ pub(super) fn query_has_volatile_builtin(sql: &str) -> bool {
     VOLATILE_TOKENS.iter().any(|needle| {
         if needle[0] == b'$' {
             has_dollar && contains_ascii_ci(needle)
-        } else if needle[0] == b'r' {
+        } else if needle.contains(&b'(') {
             has_paren && contains_ascii_ci(needle)
         } else {
             has_underscore && contains_ascii_ci(needle)
@@ -4381,6 +4384,110 @@ impl RedDBRuntime {
         Ok(execution)
     }
 
+    fn explain_analyze_select_as_rows(
+        &self,
+        raw_query: &str,
+        inner_sql: &str,
+        expr: QueryExpr,
+    ) -> RedDBResult<RuntimeQueryResult> {
+        self.check_explain_target_privilege(inner_sql)?;
+        let explain = self.explain_query(inner_sql)?;
+        let source = match &expr {
+            QueryExpr::Table(t) => Some(t.table.as_str()),
+            _ => None,
+        };
+        let show_storage = current_tenant().is_none()
+            && source.is_none_or(|s| !self.is_rls_enabled(s))
+            && current_auth_identity().is_none_or(|(_, role)| role == crate::auth::Role::Admin);
+        let started = std::time::Instant::now();
+        let (execution, metrics) =
+            reddb_engine::storage::scan_metrics::capture(|| self.execute_query_expr(expr));
+        let execution = execution?;
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let actual_rows = execution.result.records.len() as u64;
+
+        let columns = vec![
+            "op".to_string(),
+            "source".to_string(),
+            "estimated_rows".to_string(),
+            "estimated_cost".to_string(),
+            "actual_rows".to_string(),
+            "actual_ms".to_string(),
+            "depth".to_string(),
+            "logical_page_reads".to_string(),
+            "page_cache_hits".to_string(),
+            "file_page_reads".to_string(),
+            "sealed_rows_pruned".to_string(),
+            "sealed_block_decompressions".to_string(),
+        ];
+        let mut records = Vec::new();
+        walk_analyze_plan_node(
+            &explain.logical_plan.root,
+            0,
+            actual_rows,
+            elapsed_ms,
+            &mut records,
+        );
+        let page_count = |count| {
+            if show_storage {
+                Value::UnsignedInteger(count)
+            } else {
+                Value::Null
+            }
+        };
+        for (idx, rec) in records.iter_mut().enumerate() {
+            if idx == 0 {
+                rec.set_owned(
+                    "logical_page_reads".to_string(),
+                    page_count(metrics.logical_page_reads),
+                );
+                rec.set_owned(
+                    "page_cache_hits".to_string(),
+                    page_count(metrics.page_cache_hits),
+                );
+                rec.set_owned(
+                    "file_page_reads".to_string(),
+                    page_count(metrics.file_page_reads),
+                );
+                rec.set_owned(
+                    "sealed_rows_pruned".to_string(),
+                    page_count(metrics.sealed_rows_pruned),
+                );
+                rec.set_owned(
+                    "sealed_block_decompressions".to_string(),
+                    page_count(metrics.sealed_block_decompressions),
+                );
+            } else {
+                for key in [
+                    "logical_page_reads",
+                    "page_cache_hits",
+                    "file_page_reads",
+                    "sealed_rows_pruned",
+                    "sealed_block_decompressions",
+                ] {
+                    rec.set_owned(key.to_string(), Value::Null);
+                }
+            }
+        }
+
+        Ok(RuntimeQueryResult {
+            query: raw_query.to_string(),
+            mode: explain.mode,
+            statement: "explain_analyze",
+            engine: "runtime-explain-analyze",
+            result: crate::storage::query::unified::UnifiedResult {
+                columns,
+                records,
+                stats: execution.result.stats,
+                pre_serialized_json: None,
+            },
+            affected_rows: 0,
+            statement_type: "select",
+            bookmark: None,
+            notice: None,
+        })
+    }
+
     fn explain_analyze_as_rows(
         &self,
         raw_query: &str,
@@ -4388,9 +4495,14 @@ impl RedDBRuntime {
     ) -> RedDBResult<RuntimeQueryResult> {
         if strip_keyword_ci(inner_sql.trim_start(), "SELECT").is_some() {
             let expr = parse_multi(inner_sql).map_err(|err| RedDBError::Query(err.to_string()))?;
-            if let QueryExpr::Table(table) = expr {
-                return self.explain_analyze_count_as_rows(raw_query, table);
+            if let QueryExpr::Table(ref table) = expr {
+                if super::query_exec::table_scan::explainable(table) {
+                    if let QueryExpr::Table(table) = expr {
+                        return self.explain_analyze_count_as_rows(raw_query, table);
+                    }
+                }
             }
+            return self.explain_analyze_select_as_rows(raw_query, inner_sql, expr);
         }
         if strip_keyword_ci(inner_sql.trim_start(), "VECTOR").is_some() {
             let expr = parse_multi(inner_sql).map_err(|err| RedDBError::Query(err.to_string()))?;

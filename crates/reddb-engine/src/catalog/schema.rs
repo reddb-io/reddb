@@ -170,6 +170,17 @@ pub fn validate_contract_expressions(contract: &CollectionContract) -> SchemaRes
                 "GENERATED cannot have DEFAULT",
             ));
         }
+        if column
+            .generated
+            .as_ref()
+            .is_some_and(|expression| expression.is_virtual())
+            && (column.primary_key || column.unique)
+        {
+            return Err(expression_error(
+                &column.name,
+                "virtual generated column cannot be PRIMARY KEY or UNIQUE; use STORED instead",
+            ));
+        }
         for (expression, check) in [(&column.generated, false), (&column.check, true)] {
             let Some(expression) = expression else {
                 continue;

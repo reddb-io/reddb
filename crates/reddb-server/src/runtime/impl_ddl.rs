@@ -1229,7 +1229,16 @@ impl RedDBRuntime {
                 });
         if query.operations.iter().any(|operation| match operation {
             AlterOperation::AddColumn(column) => {
-                expression_contract || column.generated.is_some() || column.check.is_some()
+                // Adding a zero-storage VIRTUAL generated column (without a new
+                // CHECK constraint) requires no physical row backfill and is
+                // allowed as an instant O(1) metadata-only schema evolution.
+                let instant_virtual = column
+                    .generated
+                    .as_ref()
+                    .is_some_and(|expr| expr.is_virtual())
+                    && column.check.is_none();
+                !instant_virtual
+                    && (expression_contract || column.generated.is_some() || column.check.is_some())
             }
             AlterOperation::DropColumn(_) | AlterOperation::RenameColumn { .. } => {
                 expression_contract
@@ -1280,6 +1289,8 @@ impl RedDBRuntime {
             .clone()
             .unwrap_or_else(|| default_collection_contract_for_existing_table(&query.name));
         apply_alter_operations_to_contract(&mut proposed_contract, &query.operations);
+        reddb_engine::catalog::schema::validate_contract_expressions(&proposed_contract)
+            .map_err(|err| RedDBError::Query(err.message))?;
         let added_defaults = query
             .operations
             .iter()
@@ -2162,6 +2173,26 @@ impl RedDBRuntime {
         let manager = store
             .get_collection(&query.table)
             .ok_or_else(|| RedDBError::NotFound(format!("table '{}' not found", query.table)))?;
+        if let Some(contract) = self
+            .inner
+            .db
+            .snapshot()
+            .collection_contract_arc(&query.table)
+        {
+            for col in &query.columns {
+                if contract.declared_columns.iter().any(|declared| {
+                    declared.name.eq_ignore_ascii_case(col)
+                        && declared
+                            .generated
+                            .as_ref()
+                            .is_some_and(|expr| expr.is_virtual())
+                }) {
+                    return Err(RedDBError::Query(format!(
+                        "virtual generated column '{col}' cannot be indexed directly; use STORED instead"
+                    )));
+                }
+            }
+        }
 
         if let Some(existing) = self
             .inner

@@ -377,6 +377,10 @@ pub fn evaluate_scalar_function_with_host<H: ScalarFunctionHost>(
         "NOW" | "CURRENT_TIMESTAMP" => Some(Value::TimestampMs(host.current_unix_ms())),
         "CURRENT_DATE" => Some(Value::Date((host.current_unix_ms() / 86_400_000) as i32)),
         "CURRENT_TIME" => Some(Value::Time(time_ms_since_midnight(host.current_unix_ms()))),
+        "UUIDV7" | "UUID_V7" => Some(Value::Uuid(super::uuid_gen::generate_uuid_v7(
+            host.current_unix_ms().max(0) as u64,
+        ))),
+        "GEN_RANDOM_UUID" => Some(Value::Uuid(super::uuid_gen::generate_uuid_v4())),
         "GEO_DISTANCE" | "HAVERSINE" => {
             let (lat1, lon1, lat2, lon2) = resolve_two_geo_points(args, source, &|argument| {
                 host.resolve_argument(argument, source)

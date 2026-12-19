@@ -244,6 +244,12 @@ pub fn column_equivalent(c: &DeclaredColumnContract, t: &CreateColumnDef) -> boo
     // 2. flags
     if c.generated.as_ref().map(|expression| expression.source())
         != t.generated.as_ref().map(|expression| expression.source())
+        || c.generated
+            .as_ref()
+            .map(|expression| expression.is_virtual())
+            != t.generated
+                .as_ref()
+                .map(|expression| expression.is_virtual())
         || c.check.as_ref().map(|expression| expression.source())
             != t.check.as_ref().map(|expression| expression.source())
     {
@@ -524,8 +530,13 @@ fn render_column_type(col: &DeclaredColumnContract) -> String {
     };
     let mut out = base;
     if let Some(expression) = &col.generated {
+        let storage = if expression.is_virtual() {
+            "VIRTUAL"
+        } else {
+            "STORED"
+        };
         out.push_str(&format!(
-            " GENERATED ALWAYS AS ({}) STORED",
+            " GENERATED ALWAYS AS ({}) {storage}",
             expression.source()
         ));
     }

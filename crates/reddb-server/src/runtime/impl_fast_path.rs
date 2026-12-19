@@ -751,10 +751,10 @@ impl RedDBRuntime {
             .collection_contract_arc(&tq.table)?;
         if contract.declared_model != crate::catalog::CollectionModel::TABLE
             || contract.declared_columns.is_empty()
-            || contract
-                .declared_columns
-                .iter()
-                .any(|c| c.data_type.eq_ignore_ascii_case("secret"))
+            || contract.declared_columns.iter().any(|c| {
+                c.data_type.eq_ignore_ascii_case("secret")
+                    || c.generated.as_ref().is_some_and(|expr| expr.is_virtual())
+            })
         {
             return None;
         }
@@ -1545,10 +1545,10 @@ impl RedDBRuntime {
             .collection_contract_arc(&tq.table)?;
         if contract.declared_model != crate::catalog::CollectionModel::TABLE
             || contract.declared_columns.is_empty()
-            || contract
-                .declared_columns
-                .iter()
-                .any(|c| c.data_type.eq_ignore_ascii_case("secret"))
+            || contract.declared_columns.iter().any(|c| {
+                c.data_type.eq_ignore_ascii_case("secret")
+                    || c.generated.as_ref().is_some_and(|expr| expr.is_virtual())
+            })
         {
             return None;
         }

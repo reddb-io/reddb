@@ -251,6 +251,22 @@ pub fn column_def_from_ddl(column: &CreateColumnDef) -> Result<reddb_types::Colu
         column_def = column_def.with_metadata("default_expression", "CURRENT_TIMESTAMP");
     }
     if let Some(default) = &column.default {
+        if default == "UUIDV7()" || default == "GEN_RANDOM_UUID()" {
+            if !matches!(
+                data_type,
+                reddb_types::DataType::Uuid | reddb_types::DataType::Text
+            ) {
+                return Err(format!("DEFAULT {default} requires a UUID or TEXT column"));
+            }
+            column_def = column_def.with_metadata(
+                "default_expression",
+                if default == "UUIDV7()" {
+                    "UUIDV7"
+                } else {
+                    "GEN_RANDOM_UUID"
+                },
+            );
+        }
         column_def = column_def.with_default(default.as_bytes().to_vec());
     }
     if column.compress.unwrap_or(0) > 0 {

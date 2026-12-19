@@ -54,6 +54,7 @@ impl RedDBRuntime {
         frame: &dyn ReadFrame,
         arena: Option<Rc<RefCell<RowBufferArena>>>,
     ) -> RedDBResult<UnifiedResult> {
+        super::virtual_columns::expand_virtual_generated_columns(self, &mut table)?;
         let mut has_exists = false;
         visit_exists(table.having_expr.as_ref(), |_| has_exists = true);
         let _where_memory = self.resolve_where_exists(&mut table, frame)?;
