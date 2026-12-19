@@ -6034,4 +6034,129 @@ mod indexed_aggregate_tests {
             "expected merged p99 ~396, got {daily_p99}"
         );
     }
+
+    #[test]
+    fn spill_codec_roundtrips_and_merges_tier_b_sketch_states() {
+        use super::{
+            AggregateGroup, AggregateGroupKey, CompiledAggPlan, GroupKeyPart, SlottedAggState,
+        };
+        use crate::storage::query::executors::agg_spill::SpilledHashAgg;
+        use reddb_engine::query::runtime::sketches::{HyperLogLog, SpaceSavingTopK, TDigest};
+
+        let dir = tempfile::tempdir().expect("spill tempdir");
+        let plan = CompiledAggPlan::compile(&[]).expect("empty plan");
+        let key = vec![GroupKeyPart::Rendered("region-us".to_string())];
+
+        // Partition 1 state
+        let mut hll1 = HyperLogLog::new();
+        let mut mhll1 = HyperLogLog::new();
+        let mut td1 = TDigest::new();
+        let mut mtd1 = TDigest::new();
+        let mut tk1 = SpaceSavingTopK::new();
+        for i in 1..=200u64 {
+            hll1.add(format!("u-{i}").as_bytes());
+            mhll1.add(format!("m-{i}").as_bytes());
+            td1.add(i as f64);
+            mtd1.add(i as f64);
+        }
+        tk1.add("BR".into(), 40);
+        tk1.add("US".into(), 20);
+
+        let mut state1 = SlottedAggState::new(&plan);
+        state1.approx_hlls = vec![Some(hll1), None];
+        state1.merged_hlls = vec![Some(mhll1)];
+        state1.approx_tdigests = vec![Some(td1), None];
+        state1.merged_tdigests = vec![Some(mtd1)];
+        state1.approx_top_k = vec![Some(tk1), None];
+
+        // Partition 2 state (overlapping users + upper latencies + heavier US count)
+        let mut hll2 = HyperLogLog::new();
+        let mut mhll2 = HyperLogLog::new();
+        let mut td2 = TDigest::new();
+        let mut mtd2 = TDigest::new();
+        let mut tk2 = SpaceSavingTopK::new();
+        for i in 101..=300u64 {
+            hll2.add(format!("u-{i}").as_bytes());
+            mhll2.add(format!("m-{i}").as_bytes());
+            td2.add((i + 100) as f64);
+            mtd2.add((i + 100) as f64);
+        }
+        tk2.add("US".into(), 50);
+        tk2.add("DE".into(), 10);
+
+        let mut state2 = SlottedAggState::new(&plan);
+        state2.approx_hlls = vec![Some(hll2), None];
+        state2.merged_hlls = vec![Some(mhll2)];
+        state2.approx_tdigests = vec![Some(td2), None];
+        state2.merged_tdigests = vec![Some(mtd2)];
+        state2.approx_top_k = vec![Some(tk2), None];
+
+        let mut agg =
+            SpilledHashAgg::<AggregateGroupKey, AggregateGroup>::new(dir.path(), 512 * 1024, 1);
+        agg.accumulate(
+            key.clone(),
+            AggregateGroup {
+                group_values: vec![Value::text("region-us")],
+                state: state1,
+            },
+        )
+        .expect("accumulate part 1");
+        agg.spill_partition().expect("spill part 1");
+
+        agg.accumulate(
+            key.clone(),
+            AggregateGroup {
+                group_values: vec![Value::text("region-us")],
+                state: state2,
+            },
+        )
+        .expect("accumulate part 2");
+        agg.spill_partition().expect("spill part 2");
+
+        assert_eq!(agg.spilled_batch_count(), 2);
+        let mut drained = agg.drain().expect("drain and merge spilled sketches");
+        let merged = drained.remove(&key).expect("merged group present").state;
+
+        assert!(merged.approx_hlls[1].is_none());
+        assert!(merged.approx_tdigests[1].is_none());
+        assert!(merged.approx_top_k[1].is_none());
+
+        let hll_est = merged.approx_hlls[0]
+            .as_ref()
+            .expect("approx_hll present")
+            .count();
+        assert!(
+            (280..=320).contains(&hll_est),
+            "expected ~300 distinct users after spill+merge, got {hll_est}"
+        );
+        let mhll_est = merged.merged_hlls[0]
+            .as_ref()
+            .expect("merged_hll present")
+            .count();
+        assert!(
+            (280..=320).contains(&mhll_est),
+            "expected ~300 merged HLL users after spill+merge, got {mhll_est}"
+        );
+
+        let p50 = merged.approx_tdigests[0]
+            .as_ref()
+            .expect("approx_tdigest present")
+            .quantile(0.50)
+            .expect("p50 present");
+        let mp95 = merged.merged_tdigests[0]
+            .as_ref()
+            .expect("merged_tdigest present")
+            .quantile(0.95)
+            .expect("p95 present");
+        assert!((180.0..=220.0).contains(&p50), "spilled p50={p50}");
+        assert!((365.0..=400.0).contains(&mp95), "spilled merged p95={mp95}");
+
+        assert_eq!(
+            merged.approx_top_k[0]
+                .as_ref()
+                .expect("approx_top_k present")
+                .top_k(2),
+            vec![("US".to_string(), 70), ("BR".to_string(), 40)]
+        );
+    }
 }
