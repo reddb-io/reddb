@@ -231,10 +231,15 @@ pub(crate) struct QueueHotIndex {
     queues: RwLock<HashMap<String, Arc<Mutex<QueueHotState>>>>,
     txn_dirty_queues: RwLock<HashMap<u64, HashSet<String>>>,
     max_ready_entries_per_queue: usize,
+    volatile: super::queue_striped_volatile::QueueVolatileRegistry,
 }
 
 impl QueueHotIndex {
-    pub(crate) fn new(memory_budget_bytes: u64, profile: DeployProfile) -> Self {
+    pub(crate) fn new(
+        memory_budget_bytes: u64,
+        effective_vcpus: f64,
+        profile: DeployProfile,
+    ) -> Self {
         let max_ready_entries_per_queue = if matches!(profile, DeployProfile::Serverless) {
             4_096
         } else if memory_budget_bytes <= 2 * GIB {
@@ -246,7 +251,16 @@ impl QueueHotIndex {
             queues: RwLock::new(HashMap::new()),
             txn_dirty_queues: RwLock::new(HashMap::new()),
             max_ready_entries_per_queue,
+            volatile: super::queue_striped_volatile::QueueVolatileRegistry::new(
+                memory_budget_bytes,
+                effective_vcpus,
+                profile,
+            ),
         }
+    }
+
+    pub(crate) fn volatile(&self) -> &super::queue_striped_volatile::QueueVolatileRegistry {
+        &self.volatile
     }
 
     pub(crate) fn max_ready_entries_per_queue(&self) -> usize {
@@ -267,6 +281,7 @@ impl QueueHotIndex {
     /// Drop all cached hot state for `queue`. Safe to call on any cold
     /// mutation, DDL change, or failed WAL publication.
     pub(crate) fn invalidate_queue(&self, queue: &str) {
+        self.volatile.invalidate_queue(queue);
         if let Some(slot) = self.queues.read().get(queue).cloned() {
             let mut state = slot.lock();
             *state = QueueHotState::default();
@@ -276,6 +291,7 @@ impl QueueHotIndex {
     /// Drop cached pending/attempts metadata for `queue` while retaining config
     /// and position bounds.
     pub(crate) fn invalidate_pending(&self, queue: &str) {
+        self.volatile.invalidate_queue(queue);
         if let Some(slot) = self.queues.read().get(queue).cloned() {
             let mut state = slot.lock();
             state.pending = None;
@@ -284,6 +300,7 @@ impl QueueHotIndex {
 
     /// Drop cached ready order + positions for `queue` (e.g. after POP/MOVE/PURGE).
     pub(crate) fn invalidate_messages(&self, queue: &str) {
+        self.volatile.invalidate_queue(queue);
         if let Some(slot) = self.queues.read().get(queue).cloned() {
             let mut state = slot.lock();
             state.ready = None;
@@ -293,6 +310,7 @@ impl QueueHotIndex {
 
     /// Drop all cached queues (e.g. snapshot restore / drop).
     pub(crate) fn invalidate_all(&self) {
+        self.volatile.invalidate_all();
         let slots: Vec<_> = self.queues.read().values().cloned().collect();
         for slot in slots {
             *slot.lock() = QueueHotState::default();
@@ -452,6 +470,8 @@ impl QueueHotIndex {
         if items.is_empty() {
             return;
         }
+        self.volatile
+            .record_pushed(queue, items, has_delayed, has_ordering_key);
         let Some(slot) = self.queues.read().get(queue).cloned() else {
             return;
         };
@@ -861,7 +881,7 @@ mod tests {
 
     #[test]
     fn ready_and_pending_selection_skips_pending_and_respects_fifo_and_limit() {
-        let hot = QueueHotIndex::new(3 * GIB, DeployProfile::Embedded);
+        let hot = QueueHotIndex::new(3 * GIB, 3.0, DeployProfile::Embedded);
         assert_eq!(hot.max_ready_entries_per_queue(), 262_144);
 
         hot.seed_ready(
@@ -894,7 +914,7 @@ mod tests {
 
     #[test]
     fn serverless_caps_ready_entries_strictly_and_flags_refill() {
-        let hot = QueueHotIndex::new(256 << 20, DeployProfile::Serverless);
+        let hot = QueueHotIndex::new(256 << 20, 2.0, DeployProfile::Serverless);
         assert_eq!(hot.max_ready_entries_per_queue(), 4_096);
 
         let items: Vec<(u64, u64)> = (1..=5_000).map(|i| (i, i)).collect();
@@ -912,7 +932,7 @@ mod tests {
 
     #[test]
     fn ack_and_invalidate_clear_deadlines_and_ready_entries() {
-        let hot = QueueHotIndex::new(2 * GIB, DeployProfile::Embedded);
+        let hot = QueueHotIndex::new(2 * GIB, 4.0, DeployProfile::Embedded);
         hot.seed_ready("q", vec![(1, 1), (2, 2)], true, false, false);
         hot.seed_pending("q", PendingSeed::default());
 
@@ -931,7 +951,7 @@ mod tests {
 
     #[test]
     fn txn_dirty_tracking_invalidates_touched_queues_on_flush() {
-        let hot = QueueHotIndex::new(2 * GIB, DeployProfile::Embedded);
+        let hot = QueueHotIndex::new(2 * GIB, 4.0, DeployProfile::Embedded);
         hot.seed_pending("q_txn", PendingSeed::default());
         assert!(hot.is_pending_seeded("q_txn"));
 

@@ -513,6 +513,7 @@ impl RedDBRuntime {
                 crate::storage::layout::LogDestination::Stderr,
                 crate::storage::layout::LogDestination::Stderr,
             ));
+        let effective_vcpus = hardware_envelope.effective_vcpus;
         let runtime = Self {
             background_tasks: Some(Arc::new(background_tasks::RuntimeBackgroundTasks::default())),
             inner: Arc::new(RuntimeInner {
@@ -672,6 +673,7 @@ impl RedDBRuntime {
                 queue_hot_index: std::sync::Arc::new(
                     crate::runtime::queue_hot_index::QueueHotIndex::new(
                         memory_budget.resolved_bytes,
+                        effective_vcpus,
                         options.storage_profile.deploy_profile,
                     ),
                 ),
