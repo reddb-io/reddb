@@ -2016,7 +2016,7 @@ fn ensure_vcs_entity_access(
                 .collection_contract(collection)
                 .map(|c| c.declared_model)
             {
-                Some(crate::catalog::CollectionModel::Vault) => {
+                Some(crate::catalog::CollectionModel::VAULT) => {
                     let capability = if action == PolicyAction::Select {
                         "vault:read_metadata"
                     } else {
@@ -2031,7 +2031,7 @@ fn ensure_vcs_entity_access(
                         )
                         .map_err(RedDBError::Query)?;
                 }
-                Some(crate::catalog::CollectionModel::Config) => {
+                Some(crate::catalog::CollectionModel::CONFIG) => {
                     let capability = if action == PolicyAction::Select {
                         "config:read"
                     } else {
@@ -2052,7 +2052,7 @@ fn vcs_entity_body(runtime: &RedDBRuntime, collection: &str, entity: &UnifiedEnt
     if runtime
         .db()
         .collection_contract(collection)
-        .is_some_and(|contract| contract.declared_model == crate::catalog::CollectionModel::Vault)
+        .is_some_and(|contract| contract.declared_model == crate::catalog::CollectionModel::VAULT)
     {
         // VCS exposes secret metadata, never the encrypted envelope. Native
         // merge images retain the original sealed bytes without rendering them.

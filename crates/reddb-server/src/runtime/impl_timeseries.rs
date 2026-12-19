@@ -219,11 +219,11 @@ impl RedDBRuntime {
             &query.name,
             &self.inner.db.snapshot().catalog_model_snapshot(),
         )?;
-        if actual != crate::catalog::CollectionModel::TimeSeries
-            && actual != crate::catalog::CollectionModel::Table
+        if actual != crate::catalog::CollectionModel::TIME_SERIES
+            && actual != crate::catalog::CollectionModel::TABLE
         {
             crate::runtime::ddl::polymorphic_resolver::ensure_model_match(
-                crate::catalog::CollectionModel::TimeSeries,
+                crate::catalog::CollectionModel::TIME_SERIES,
                 actual,
             )?;
         }
@@ -1877,8 +1877,7 @@ fn hypertable_collection_contract(
         // which now calls HypertableRegistry::route after each row
         // lands. Hypertable-specific behaviour (chunk bounds, TTL
         // sweeps) lives on the registry, not the contract.
-        declared_model: crate::catalog::CollectionModel::Table,
-        table_profile: crate::catalog::TableProfile::Standard,
+        declared_model: crate::catalog::CollectionModel::TABLE,
         schema_mode: crate::catalog::SchemaMode::SemiStructured,
         origin: crate::physical::ContractOrigin::Explicit,
         version: 1,
@@ -1923,8 +1922,7 @@ fn timeseries_collection_contract(
         name: query.name.clone(),
         description: None,
         description_generated: false,
-        declared_model: crate::catalog::CollectionModel::TimeSeries,
-        table_profile: crate::catalog::TableProfile::Standard,
+        declared_model: crate::catalog::CollectionModel::TIME_SERIES,
         schema_mode: crate::catalog::SchemaMode::SemiStructured,
         origin: crate::physical::ContractOrigin::Explicit,
         version: 1,

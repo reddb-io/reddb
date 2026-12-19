@@ -372,7 +372,7 @@ impl RedDBRuntime {
             return None;
         }
         let contract = self.db().collection_contract_arc(&query.table)?;
-        if contract.declared_model != crate::catalog::CollectionModel::Table
+        if contract.declared_model != crate::catalog::CollectionModel::TABLE
             || !contract.table_def.as_ref().is_some_and(|table| {
                 table
                     .columns
@@ -403,7 +403,11 @@ impl RedDBRuntime {
             start,
             end,
         };
-        self.inner.db.snapshot().store().enable_result_cache_ranges();
+        self.inner
+            .db
+            .snapshot()
+            .store()
+            .enable_result_cache_ranges();
         Some(range)
     }
 
@@ -578,11 +582,12 @@ impl RedDBRuntime {
             entry.result.engine,
             "runtime-table" | "runtime-table-rls" | "runtime-join" | "runtime-join-rls"
         ) && !entry.scopes.is_empty();
-        if entry
-            .scopes
-            .iter()
-            .any(|scope| self.inner.db.snapshot().collection_has_timed_visibility(scope))
-        {
+        if entry.scopes.iter().any(|scope| {
+            self.inner
+                .db
+                .snapshot()
+                .collection_has_timed_visibility(scope)
+        }) {
             return false;
         }
         if runtime_table_entry
@@ -656,7 +661,9 @@ impl RedDBRuntime {
         }
 
         let (result, scopes, data_epoch) = decode_result_cache_payload(hit.value())?;
-        if data_epoch != epoch || self.inner.db.snapshot().store().result_cache_epoch() != Some(epoch) {
+        if data_epoch != epoch
+            || self.inner.db.snapshot().store().result_cache_epoch() != Some(epoch)
+        {
             return None;
         }
         let new_entry = RuntimeResultCacheEntry {

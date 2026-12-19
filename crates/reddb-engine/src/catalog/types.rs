@@ -92,8 +92,6 @@ pub struct CollectionContract {
     pub description: Option<String>,
     pub description_generated: bool,
     pub declared_model: crate::catalog::CollectionModel,
-    /// Model-scoped profile for `Table` collections (ADR 0087: `Standard` | `Ledger`).
-    pub table_profile: reddb_types::catalog::TableProfile,
     pub schema_mode: crate::catalog::SchemaMode,
     pub origin: ContractOrigin,
     pub version: u32,
@@ -188,20 +186,14 @@ pub struct CollectionContract {
 
 impl CollectionContract {
     /// Model-scoped profile name under ADR 0087 (`standard`, `ledger`, `config`,
-    /// `vault`, `metrics`).
+    /// `vault`, `tree`, `metrics`).
     pub fn profile_name(&self) -> &'static str {
-        if self.declared_model == crate::catalog::CollectionModel::Table
-            && self.table_profile == reddb_types::catalog::TableProfile::Ledger
-        {
-            return "ledger";
-        }
         self.declared_model.profile_name()
     }
 
     /// True when this collection is a hash-chained ledger (`TableProfile::Ledger`).
     pub fn is_ledger(&self) -> bool {
-        self.declared_model == crate::catalog::CollectionModel::Table
-            && self.table_profile == reddb_types::catalog::TableProfile::Ledger
+        self.declared_model.is_ledger()
     }
 
     /// True when this collection uses the TurboQuant vector index strategy.

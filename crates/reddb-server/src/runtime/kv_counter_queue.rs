@@ -53,7 +53,7 @@ mod tests {
                 let mut head = 0;
                 let value = replicated_increment_with_limit::<LIMIT>(&rt, &row, || {
                     head = rt.primary_logical_head_lsn();
-                    KvAtomicOps::new(&rt).incr_locked(CollectionModel::Kv, "counts", "hot", 1, None)
+                    KvAtomicOps::new(&rt).incr_locked(CollectionModel::KV, "counts", "hot", 1, None)
                 })
                 .expect("published");
                 (value, receipt.lsn().expect("individual receipt"), head)
@@ -89,7 +89,7 @@ mod tests {
         .expect("open");
         let ops = KvAtomicOps::new(&runtime);
         ops.set(
-            CollectionModel::Kv,
+            CollectionModel::KV,
             "rate",
             "token",
             Value::Integer(i64::MAX - 1),
@@ -106,15 +106,15 @@ mod tests {
                 .is_none());
         }
         assert_eq!(
-            ops.incr(CollectionModel::Kv, "rate", "token", 1, Some(120000))
+            ops.incr(CollectionModel::KV, "rate", "token", 1, Some(120000))
                 .expect("last valid value"),
             i64::MAX
         );
         assert!(ops
-            .incr(CollectionModel::Kv, "rate", "token", 1, Some(120000))
+            .incr(CollectionModel::KV, "rate", "token", 1, Some(120000))
             .is_err());
         assert_eq!(
-            ops.get(CollectionModel::Kv, "rate", "token")
+            ops.get(CollectionModel::KV, "rate", "token")
                 .expect("preserved"),
             Some(Value::Integer(i64::MAX))
         );
@@ -149,7 +149,7 @@ mod tests {
                 let rt = runtime.clone();
                 writers.push(std::thread::spawn(move || {
                     KvAtomicOps::new(&rt).incr(
-                        CollectionModel::Kv,
+                        CollectionModel::KV,
                         "rate",
                         "token",
                         1,
@@ -185,7 +185,7 @@ mod tests {
                 assert!(results.iter().all(Result::is_err));
                 assert_eq!(events.len(), 1);
                 assert_eq!(
-                    ops.get(CollectionModel::Kv, "rate", "token")
+                    ops.get(CollectionModel::KV, "rate", "token")
                         .expect("original"),
                     Some(Value::Integer(98))
                 );
@@ -207,7 +207,7 @@ mod tests {
         let reopened = RedDBRuntime::with_options(options).expect("reopen");
         assert_eq!(
             KvAtomicOps::new(&reopened)
-                .get(CollectionModel::Kv, "rate", "token")
+                .get(CollectionModel::KV, "rate", "token")
                 .expect("read"),
             Some(Value::Integer(106))
         );
@@ -364,7 +364,7 @@ pub(super) fn increment(
     if group.replies.len() == 1 {
         return ops
             .incr_locked(
-                crate::catalog::CollectionModel::Kv,
+                crate::catalog::CollectionModel::KV,
                 collection,
                 key,
                 1,

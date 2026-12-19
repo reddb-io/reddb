@@ -1453,8 +1453,8 @@ impl LiveClusterCoordinator {
                 .and_then(|rt| rt.db().collection_contract_arc(collection))
             {
                 match contract.declared_model {
-                    CollectionModel::Kv | CollectionModel::Config => return "key".into(),
-                    CollectionModel::Graph => return "label".into(),
+                    CollectionModel::KV | CollectionModel::CONFIG => return "key".into(),
+                    CollectionModel::GRAPH => return "label".into(),
                     CollectionModel::Document => return DOCUMENT_SHARD_COLUMN.into(),
                     _ => {}
                 }
@@ -7595,9 +7595,9 @@ impl LiveClusterCoordinator {
                 matches!(
                     contract.declared_model,
                     CollectionModel::Document
-                        | CollectionModel::Graph
+                        | CollectionModel::GRAPH
                         | CollectionModel::Vector
-                        | CollectionModel::TimeSeries
+                        | CollectionModel::TIME_SERIES
                 )
             }) {
                 return false;
@@ -10091,8 +10091,8 @@ where
             } else {
                 use crate::catalog::CollectionModel;
                 let shard_col = match ct.collection_model {
-                    CollectionModel::Kv | CollectionModel::Config => Some("key".into()),
-                    CollectionModel::Graph => Some("label".into()),
+                    CollectionModel::KV | CollectionModel::CONFIG => Some("key".into()),
+                    CollectionModel::GRAPH => Some("label".into()),
                     CollectionModel::Document => Some(DOCUMENT_SHARD_COLUMN.into()),
                     _ => ct.partition_by.as_ref().map(|p| p.column.clone()),
                 }
@@ -10458,7 +10458,7 @@ where
             }
             let event = column("event_name")?;
             let contract = runtime.db().collection_contract_arc(&ins.table)?;
-            (contract.declared_model == crate::catalog::CollectionModel::TimeSeries)
+            (contract.declared_model == crate::catalog::CollectionModel::TIME_SERIES)
                 .then_some(event)
         })
         .unwrap_or(0);

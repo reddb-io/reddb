@@ -4037,7 +4037,6 @@ fn queue_collection_contract(
         description: None,
         description_generated: false,
         declared_model: crate::catalog::CollectionModel::Queue,
-        table_profile: crate::catalog::TableProfile::Standard,
         schema_mode: crate::catalog::SchemaMode::Dynamic,
         origin: crate::physical::ContractOrigin::Explicit,
         version: 1,

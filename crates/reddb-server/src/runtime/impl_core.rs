@@ -2880,8 +2880,8 @@ impl RedDBRuntime {
         }
 
         let expected = match expr {
-            QueryExpr::DropTable(q) => Some((q.name.as_str(), CollectionModel::Table)),
-            QueryExpr::DropGraph(q) => Some((q.name.as_str(), CollectionModel::Graph)),
+            QueryExpr::DropTable(q) => Some((q.name.as_str(), CollectionModel::TABLE)),
+            QueryExpr::DropGraph(q) => Some((q.name.as_str(), CollectionModel::GRAPH)),
             QueryExpr::DropVector(q) => Some((q.name.as_str(), CollectionModel::Vector)),
             QueryExpr::DropDocument(q) => Some((q.name.as_str(), CollectionModel::Document)),
             QueryExpr::DropKv(q) => Some((q.name.as_str(), q.model)),
@@ -2910,16 +2910,16 @@ impl RedDBRuntime {
                     KvCommand::Rotate { collection, .. }
                     | KvCommand::History { collection, .. }
                     | KvCommand::Purge { collection, .. } => {
-                        (collection.as_str(), CollectionModel::Vault)
+                        (collection.as_str(), CollectionModel::VAULT)
                     }
                     KvCommand::InvalidateTags { collection, .. } => {
-                        (collection.as_str(), CollectionModel::Kv)
+                        (collection.as_str(), CollectionModel::KV)
                     }
                     KvCommand::Watch {
                         collection, model, ..
                     } => (collection.as_str(), *model),
                     KvCommand::Reveal { collection, .. } => {
-                        (collection.as_str(), CollectionModel::Vault)
+                        (collection.as_str(), CollectionModel::VAULT)
                     }
                 };
                 Some((collection, model))
@@ -4587,7 +4587,7 @@ mod declared_model_validation_tests {
 
     fn get(collection: &str) -> QueryExpr {
         QueryExpr::KvCommand(KvCommand::Get {
-            model: CollectionModel::Kv,
+            model: CollectionModel::KV,
             collection: collection.into(),
             key: "item".into(),
         })
@@ -4604,7 +4604,7 @@ mod declared_model_validation_tests {
             .expect("KV contract");
         let db = runtime.db();
         for (model, name) in [
-            (CollectionModel::Table, "table"),
+            (CollectionModel::TABLE, "table"),
             (CollectionModel::Document, "document"),
         ] {
             let mut contract = db.collection_contract("declared").expect("contract");
@@ -4660,7 +4660,7 @@ mod declared_model_validation_tests {
         let db = runtime.db();
         let mut contract = db.collection_contract("declared").expect("contract");
         contract.name = "orphan".into();
-        contract.declared_model = CollectionModel::Table;
+        contract.declared_model = CollectionModel::TABLE;
         db.save_collection_contract(contract)
             .expect("orphan contract");
         assert!(db.store().get_collection("orphan").is_none());

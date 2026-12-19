@@ -30,7 +30,7 @@ pub(super) fn tables_snapshot(
     Ok(snapshot
         .collections
         .into_iter()
-        .filter(|c| c.model == CollectionModel::Table)
+        .filter(|c| c.model.is_table())
         .filter(|c| collection_is_visible(&c.name, visible_collections))
         .filter(|c| {
             tenant.is_none_or(|tenant| {
@@ -154,7 +154,7 @@ pub(super) fn kv_snapshot(
     Ok(snapshot
         .collections
         .into_iter()
-        .filter(|c| c.model == CollectionModel::Kv)
+        .filter(|c| c.model == CollectionModel::KV)
         .filter(|c| collection_is_visible(&c.name, visible_collections))
         .filter(|c| {
             tenant.is_none_or(|tenant| {
@@ -324,7 +324,7 @@ pub(super) fn timeseries_snapshot(
             // `CREATE HYPERTABLE` declares a Table contract but
             // registers a hypertable spec — pick those up too so the
             // chart UI doesn't have to query two surfaces.
-            c.model == CollectionModel::TimeSeries || registry.get(&c.name).is_some()
+            c.model == CollectionModel::TIME_SERIES || registry.get(&c.name).is_some()
         })
         .filter(|c| collection_is_visible(&c.name, visible_collections))
         .filter(|c| {
@@ -778,7 +778,7 @@ pub(super) fn graphs_snapshot(
     Ok(snapshot
         .collections
         .into_iter()
-        .filter(|c| c.model == CollectionModel::Graph)
+        .filter(|c| c.model.is_graph())
         .filter(|c| collection_is_visible(&c.name, visible_collections))
         .filter(|c| {
             tenant.is_none_or(|tenant| {

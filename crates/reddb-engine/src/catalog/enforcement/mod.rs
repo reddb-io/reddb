@@ -256,22 +256,27 @@ pub fn collection_model_allows(
     declared_model: crate::catalog::CollectionModel,
     requested_model: crate::catalog::CollectionModel,
 ) -> bool {
+    use crate::catalog::CollectionModel;
     declared_model == requested_model
+        || (declared_model.is_table() && requested_model == CollectionModel::TABLE)
+        || (declared_model.is_graph() && requested_model == CollectionModel::GRAPH)
 }
 
 pub fn collection_model_name(model: crate::catalog::CollectionModel) -> &'static str {
     match model {
-        crate::catalog::CollectionModel::Table => "table",
+        crate::catalog::CollectionModel::TABLE => "table",
+        crate::catalog::CollectionModel::LEDGER => "ledger",
         crate::catalog::CollectionModel::Document => "document",
-        crate::catalog::CollectionModel::Graph => "graph",
+        crate::catalog::CollectionModel::GRAPH => "graph",
+        crate::catalog::CollectionModel::TREE => "tree",
         crate::catalog::CollectionModel::Vector => "vector",
-        crate::catalog::CollectionModel::Kv => "kv",
-        crate::catalog::CollectionModel::Config => "config",
-        crate::catalog::CollectionModel::Vault => "vault",
-        crate::catalog::CollectionModel::TimeSeries => "timeseries",
+        crate::catalog::CollectionModel::KV => "kv",
+        crate::catalog::CollectionModel::CONFIG => "config",
+        crate::catalog::CollectionModel::VAULT => "vault",
+        crate::catalog::CollectionModel::TIME_SERIES => "timeseries",
         crate::catalog::CollectionModel::Queue => "queue",
         crate::catalog::CollectionModel::Stream => "stream",
-        crate::catalog::CollectionModel::Metrics => "metrics",
+        crate::catalog::CollectionModel::METRICS => "metrics",
     }
 }
 
@@ -311,7 +316,7 @@ impl<'a> InsertNormalizer<'a> {
         now_ms: u64,
         default_time_ms: i64,
     ) -> ContractResult<Option<Self>> {
-        if contract.declared_model != crate::catalog::CollectionModel::Table
+        if !contract.declared_model.is_table()
             || (contract.declared_columns.is_empty()
                 && contract
                     .table_def
@@ -497,7 +502,7 @@ pub fn normalize_row_fields_for_contract_with_default_time(
     now_ms: u64,
     default_time_ms: i64,
 ) -> ContractResult<Vec<(String, Value)>> {
-    if contract.declared_model != crate::catalog::CollectionModel::Table
+    if !contract.declared_model.is_table()
         || (contract.declared_columns.is_empty()
             && contract
                 .table_def
@@ -672,7 +677,7 @@ pub fn find_row_uniqueness_conflict_for_contract(
     target: Option<&[String]>,
     exclude_id: Option<crate::storage::entity::EntityId>,
 ) -> ContractResult<Option<UniquenessConflict>> {
-    if contract.declared_model != crate::catalog::CollectionModel::Table {
+    if !contract.declared_model.is_table() {
         return Ok(None);
     }
 
@@ -773,7 +778,7 @@ pub fn enforce_row_batch_uniqueness_for_contract(
     collection: &str,
     rows: &[Vec<(String, Value)>],
 ) -> ContractResult<()> {
-    if contract.declared_model != crate::catalog::CollectionModel::Table {
+    if !contract.declared_model.is_table() {
         return Ok(());
     }
 
@@ -832,7 +837,7 @@ pub fn enforce_row_batch_uniqueness_for_contract(
 pub fn build_row_update_contract_plan_for_contract(
     contract: &CollectionContract,
 ) -> ContractResult<RowUpdateContractPlan> {
-    let declared_rules = if contract.declared_model == crate::catalog::CollectionModel::Table
+    let declared_rules = if contract.declared_model.is_table()
         && !(contract.declared_columns.is_empty()
             && contract
                 .table_def
@@ -859,7 +864,7 @@ pub fn build_row_update_contract_plan_for_contract(
         HashMap::new()
     };
 
-    let unique_columns = if contract.declared_model == crate::catalog::CollectionModel::Table {
+    let unique_columns = if contract.declared_model.is_table() {
         resolved_uniqueness_rules(contract)
             .into_iter()
             .flat_map(|rule| rule.columns.into_iter())

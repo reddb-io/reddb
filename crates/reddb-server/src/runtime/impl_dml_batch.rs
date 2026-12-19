@@ -597,7 +597,7 @@ impl RedDBRuntime {
                 .db()
                 .collection_contract_arc(&item.collection)
                 .is_some_and(|contract| {
-                    contract.declared_model == crate::catalog::CollectionModel::Table
+                    contract.declared_model == crate::catalog::CollectionModel::TABLE
                 })
         {
             return Ok(false);

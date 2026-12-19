@@ -49,11 +49,11 @@ impl<'a> KvReadResolver<'a> {
         crate::application::collection_contract_enforcer::ensure_collection_model_read(
             &runtime.db(),
             collection,
-            CollectionModel::Kv,
+            CollectionModel::KV,
         )?;
         Ok(Self {
             runtime,
-            versioned: is_versioned(runtime, CollectionModel::Kv, collection)?,
+            versioned: is_versioned(runtime, CollectionModel::KV, collection)?,
             collection,
         })
     }
@@ -124,7 +124,7 @@ pub(super) fn is_versioned(
     model: CollectionModel,
     collection: &str,
 ) -> RedDBResult<bool> {
-    if model == CollectionModel::Kv {
+    if model == CollectionModel::KV {
         runtime.vcs_is_versioned(collection)
     } else {
         Ok(false)
@@ -389,12 +389,12 @@ mod tests {
             .db()
             .collection_contract("shared")
             .expect("contract");
-        contract.declared_model = CollectionModel::Table;
+        contract.declared_model = CollectionModel::TABLE;
         runtime
             .db()
             .save_collection_contract(contract.clone())
             .expect("implicit table");
-        assert!(KvReadResolver::for_keyed_model(&runtime, CollectionModel::Kv, "shared").is_err());
+        assert!(KvReadResolver::for_keyed_model(&runtime, CollectionModel::KV, "shared").is_err());
         assert!(KvReadResolver::for_rest_kv(&runtime, "shared")
             .expect("legacy REST read")
             .record("item")

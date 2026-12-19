@@ -11,10 +11,10 @@ use super::execution_context::{
 use super::impl_core::has_scope_override_active;
 use super::mvcc::current_connection_id;
 use super::*;
+use reddb_engine::query::records::{projected_row_schema, projected_table_row};
 use reddb_rql::ast::{
     BinOp, CompareOp, Expr, FieldRef, Filter, Projection, QueryExpr, TableSource,
 };
-use reddb_engine::query::records::{projected_row_schema, projected_table_row};
 use reddb_rql::sql_lowering::{effective_table_filter, effective_table_projections};
 use reddb_types::{DataType, Value};
 
@@ -583,7 +583,11 @@ impl RedDBRuntime {
             || self.inner.foreign_tables.is_foreign_table(&tq.table)
             || self.is_rls_enabled(&tq.table)
             || self.vcs_is_versioned(&tq.table).unwrap_or(true)
-            || self.inner.db.snapshot().collection_has_timed_visibility(&tq.table)
+            || self
+                .inner
+                .db
+                .snapshot()
+                .collection_has_timed_visibility(&tq.table)
         {
             return None;
         }
@@ -640,8 +644,12 @@ impl RedDBRuntime {
             return None;
         }
 
-        let contract = self.inner.db.snapshot().collection_contract_arc(&tq.table)?;
-        if contract.declared_model != crate::catalog::CollectionModel::Table
+        let contract = self
+            .inner
+            .db
+            .snapshot()
+            .collection_contract_arc(&tq.table)?;
+        if contract.declared_model != crate::catalog::CollectionModel::TABLE
             || contract.declared_columns.is_empty()
             || contract
                 .declared_columns
@@ -746,7 +754,11 @@ impl RedDBRuntime {
         raw_param: &Value,
     ) -> Option<RedDBResult<RuntimeQueryResult>> {
         if self.is_rls_enabled(&plan.table)
-            || self.inner.db.snapshot().collection_has_timed_visibility(&plan.table)
+            || self
+                .inner
+                .db
+                .snapshot()
+                .collection_has_timed_visibility(&plan.table)
         {
             return None;
         }
@@ -824,7 +836,13 @@ impl RedDBRuntime {
                 else {
                     return Err(());
                 };
-                if !visible || !self.inner.db.snapshot().entity_visible_at_read(&plan.table, entity) {
+                if !visible
+                    || !self
+                        .inner
+                        .db
+                        .snapshot()
+                        .entity_visible_at_read(&plan.table, entity)
+                {
                     return Ok(None);
                 }
                 let Some(row) = entity.data.as_row() else {
@@ -849,9 +867,12 @@ impl RedDBRuntime {
                     };
                     values.push(v.clone());
                 }
-                Ok(Some(
-                    projected_table_row(entity, row, Arc::clone(&plan.out_schema), values),
-                ))
+                Ok(Some(projected_table_row(
+                    entity,
+                    row,
+                    Arc::clone(&plan.out_schema),
+                    values,
+                )))
             }) else {
                 continue;
             };
@@ -914,7 +935,11 @@ impl RedDBRuntime {
             return None;
         }
         if self.is_rls_enabled(&plan.table)
-            || self.inner.db.snapshot().collection_has_timed_visibility(&plan.table)
+            || self
+                .inner
+                .db
+                .snapshot()
+                .collection_has_timed_visibility(&plan.table)
         {
             return None;
         }
@@ -986,7 +1011,13 @@ impl RedDBRuntime {
                 fallback = true;
                 return;
             };
-            if !visible || !self.inner.db.snapshot().entity_visible_at_read(&plan.table, entity) {
+            if !visible
+                || !self
+                    .inner
+                    .db
+                    .snapshot()
+                    .entity_visible_at_read(&plan.table, entity)
+            {
                 return;
             }
             let Some(row) = entity.data.as_row() else {
@@ -1017,7 +1048,12 @@ impl RedDBRuntime {
                 };
                 values.push(v.clone());
             }
-            records.push(projected_table_row(entity, row, Arc::clone(&plan.out_schema), values));
+            records.push(projected_table_row(
+                entity,
+                row,
+                Arc::clone(&plan.out_schema),
+                values,
+            ));
         });
 
         if fallback {
@@ -1153,7 +1189,11 @@ impl RedDBRuntime {
             || self.inner.foreign_tables.is_foreign_table(&tq.table)
             || self.is_rls_enabled(&tq.table)
             || self.vcs_is_versioned(&tq.table).unwrap_or(true)
-            || self.inner.db.snapshot().collection_has_timed_visibility(&tq.table)
+            || self
+                .inner
+                .db
+                .snapshot()
+                .collection_has_timed_visibility(&tq.table)
         {
             return None;
         }
@@ -1328,8 +1368,12 @@ impl RedDBRuntime {
             return None;
         }
 
-        let contract = self.inner.db.snapshot().collection_contract_arc(&tq.table)?;
-        if contract.declared_model != crate::catalog::CollectionModel::Table
+        let contract = self
+            .inner
+            .db
+            .snapshot()
+            .collection_contract_arc(&tq.table)?;
+        if contract.declared_model != crate::catalog::CollectionModel::TABLE
             || contract.declared_columns.is_empty()
             || contract
                 .declared_columns
@@ -1469,7 +1513,11 @@ impl RedDBRuntime {
         params: &[Value],
     ) -> Option<RedDBResult<RuntimeQueryResult>> {
         if self.is_rls_enabled(&plan.table)
-            || self.inner.db.snapshot().collection_has_timed_visibility(&plan.table)
+            || self
+                .inner
+                .db
+                .snapshot()
+                .collection_has_timed_visibility(&plan.table)
         {
             return None;
         }
@@ -1594,7 +1642,13 @@ impl RedDBRuntime {
                             fallback = true;
                             return;
                         };
-                        if !visible || !self.inner.db.snapshot().entity_visible_at_read(&plan.table, entity) {
+                        if !visible
+                            || !self
+                                .inner
+                                .db
+                                .snapshot()
+                                .entity_visible_at_read(&plan.table, entity)
+                        {
                             return;
                         }
                         let Some(row) = entity.data.as_row() else {
@@ -1769,7 +1823,13 @@ impl RedDBRuntime {
                         fallback = true;
                         return;
                     };
-                    if !visible || !self.inner.db.snapshot().entity_visible_at_read(&plan.table, entity) {
+                    if !visible
+                        || !self
+                            .inner
+                            .db
+                            .snapshot()
+                            .entity_visible_at_read(&plan.table, entity)
+                    {
                         return;
                     }
                     let Some(row) = entity.data.as_row() else {
@@ -1962,7 +2022,12 @@ impl RedDBRuntime {
                 crate::storage::unified::EntityId::new(entity_id),
             )
             .filter(entity_visible_under_current_snapshot)
-            .filter(|entity| self.inner.db.snapshot().entity_visible_at_read(table_name, entity));
+            .filter(|entity| {
+                self.inner
+                    .db
+                    .snapshot()
+                    .entity_visible_at_read(table_name, entity)
+            });
 
         let count = if entity.is_some() { 1u64 } else { 0 };
 
@@ -2075,7 +2140,14 @@ mod tests {
             .execute_query("SELECT * FROM fp_items WHERE id = 2")
             .expect("wildcard point lookup");
         assert_eq!(star.result.records.len(), 1);
-        for key in ["rid", "rtenant", "collection", "kind", "created_at", "updated_at"] {
+        for key in [
+            "rid",
+            "rtenant",
+            "collection",
+            "kind",
+            "created_at",
+            "updated_at",
+        ] {
             assert!(star.result.columns.iter().any(|name| name == key), "{key}");
             let value = star.result.records[0].get(key).expect("public field");
             assert_eq!(r1.result.records[0].get(key), Some(value), "{key}");

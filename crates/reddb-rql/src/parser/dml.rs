@@ -1273,7 +1273,7 @@ impl<'a> Parser<'a> {
                 }
                 self.expect(Token::Comma)?;
                 let (collection, key) =
-                    self.parse_kv_key(reddb_types::catalog::CollectionModel::Vault)?;
+                    self.parse_kv_key(reddb_types::catalog::CollectionModel::VAULT)?;
                 self.expect(Token::RParen)?;
                 return Ok(secret_ref_value(&store, &collection, &key));
             }
@@ -1286,17 +1286,18 @@ impl<'a> Parser<'a> {
                 // canonical JsonValue then re-encode via `to_vec` so
                 // the on-disk bytes match the quoted form.
                 self.advance()?;
-                let json_value = reddb_types::utils::json::parse_rql_literal(&raw).map_err(|err| {
-                    ParseError::new(
-                        // F-05: render the underlying parse-error string
-                        // via `{:?}` so any user fragment serde echoed
-                        // back (unexpected character, key text, …) is
-                        // Debug-escaped before reaching the downstream
-                        // JSON / audit / log / gRPC sinks.
-                        format!("invalid JSON object literal: {:?}", err.to_string()),
-                        self.position(),
-                    )
-                })?;
+                let json_value =
+                    reddb_types::utils::json::parse_rql_literal(&raw).map_err(|err| {
+                        ParseError::new(
+                            // F-05: render the underlying parse-error string
+                            // via `{:?}` so any user fragment serde echoed
+                            // back (unexpected character, key text, …) is
+                            // Debug-escaped before reaching the downstream
+                            // JSON / audit / log / gRPC sinks.
+                            format!("invalid JSON object literal: {:?}", err.to_string()),
+                            self.position(),
+                        )
+                    })?;
                 json_literal_depth_check(&json_value)
                     .map_err(|err| ParseError::new(err, self.position()))?;
                 let canonical = reddb_types::serde_json::Value::from(json_value);

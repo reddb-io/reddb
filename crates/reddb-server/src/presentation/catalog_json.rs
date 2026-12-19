@@ -847,7 +847,7 @@ pub(crate) fn collection_descriptor_json(descriptor: &CollectionDescriptor) -> J
 /// shaped by the model.
 fn ui_capabilities_for_model(model: CollectionModel) -> Vec<&'static str> {
     match model {
-        CollectionModel::Table => vec![
+        CollectionModel::Table(_) => vec![
             "select",
             "insert",
             "update",
@@ -877,7 +877,7 @@ fn ui_capabilities_for_model(model: CollectionModel) -> Vec<&'static str> {
             "drop_collection",
         ],
         CollectionModel::Vector => vec!["upsert", "search", "describe", "drop_collection"],
-        CollectionModel::Graph => vec![
+        CollectionModel::Graph(_) => vec![
             "nodes",
             "edges",
             "traverse",
@@ -885,7 +885,7 @@ fn ui_capabilities_for_model(model: CollectionModel) -> Vec<&'static str> {
             "describe",
             "drop_collection",
         ],
-        CollectionModel::Kv => vec![
+        CollectionModel::KV => vec![
             "get",
             "put",
             "delete",
@@ -895,16 +895,16 @@ fn ui_capabilities_for_model(model: CollectionModel) -> Vec<&'static str> {
             "describe",
             "drop_collection",
         ],
-        CollectionModel::TimeSeries => vec![
+        CollectionModel::TIME_SERIES => vec![
             "insert",
             "range_query",
             "downsample",
             "describe",
             "drop_collection",
         ],
-        CollectionModel::Metrics => vec!["query", "describe", "drop_collection"],
+        CollectionModel::METRICS => vec!["query", "describe", "drop_collection"],
         CollectionModel::Stream => vec!["append", "read", "describe", "drop_collection"],
-        CollectionModel::Config | CollectionModel::Vault => vec!["describe", "drop_collection"],
+        CollectionModel::CONFIG | CollectionModel::VAULT => vec!["describe", "drop_collection"],
     }
 }
 
@@ -1151,7 +1151,7 @@ pub(crate) fn collection_ui_metadata_json(
                 .unwrap_or(JsonValue::Null),
         );
     }
-    if matches!(model, CollectionModel::TimeSeries) {
+    if matches!(model, CollectionModel::TIME_SERIES) {
         model_specific.insert(
             "session_key".to_string(),
             descriptor
@@ -1255,7 +1255,7 @@ pub(crate) fn collection_ui_metadata_json(
                 ui_action_decision(Some(can_write), deny_write_reason),
             );
         }
-        CollectionModel::Graph => {
+        CollectionModel::GRAPH => {
             actions.insert(
                 "traverse".to_string(),
                 ui_action_decision(Some(can_read), deny_read_reason),
@@ -1265,7 +1265,7 @@ pub(crate) fn collection_ui_metadata_json(
                 ui_action_decision(Some(can_read), deny_read_reason),
             );
         }
-        CollectionModel::Kv => {
+        CollectionModel::KV => {
             actions.insert(
                 "increment".to_string(),
                 ui_action_decision(Some(can_write), deny_write_reason),
@@ -1553,17 +1553,14 @@ fn table_def_json(table_def: &reddb_types::TableDef) -> JsonValue {
 
 fn collection_model_str(model: CollectionModel) -> &'static str {
     match model {
-        CollectionModel::Table => "table",
+        CollectionModel::Table(_) => "table",
         CollectionModel::Document => "document",
-        CollectionModel::Graph => "graph",
+        CollectionModel::Graph(_) => "graph",
         CollectionModel::Vector => "vector",
-        CollectionModel::Kv => "kv",
-        CollectionModel::Config => "config",
-        CollectionModel::Vault => "vault",
-        CollectionModel::TimeSeries => "timeseries",
+        CollectionModel::Kv(_) => "kv",
+        CollectionModel::TimeSeries(_) => "timeseries",
         CollectionModel::Queue => "queue",
         CollectionModel::Stream => "stream",
-        CollectionModel::Metrics => "metrics",
     }
 }
 

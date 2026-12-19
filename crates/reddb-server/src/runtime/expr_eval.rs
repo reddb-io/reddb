@@ -473,7 +473,7 @@ pub(super) fn try_lookup_latest_kv_value(
 ) -> crate::RedDBResult<Option<Value>> {
     if db
         .collection_contract(collection)
-        .is_some_and(|contract| contract.declared_model == crate::catalog::CollectionModel::Vault)
+        .is_some_and(|contract| contract.declared_model == crate::catalog::CollectionModel::VAULT)
     {
         return Ok(None);
     }

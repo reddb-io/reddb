@@ -12,17 +12,19 @@ pub(crate) fn resolve(name: &str, snapshot: &CatalogModelSnapshot) -> RedDBResul
 
 pub(crate) fn model_name(model: CollectionModel) -> &'static str {
     match model {
-        CollectionModel::Table => "table",
+        CollectionModel::TABLE => "table",
+        CollectionModel::LEDGER => "ledger",
         CollectionModel::Document => "document",
-        CollectionModel::Graph => "graph",
+        CollectionModel::GRAPH => "graph",
+        CollectionModel::TREE => "tree",
         CollectionModel::Vector => "vector",
-        CollectionModel::Kv => "kv",
-        CollectionModel::Config => "config",
-        CollectionModel::Vault => "vault",
-        CollectionModel::TimeSeries => "timeseries",
+        CollectionModel::KV => "kv",
+        CollectionModel::CONFIG => "config",
+        CollectionModel::VAULT => "vault",
+        CollectionModel::TIME_SERIES => "timeseries",
         CollectionModel::Queue => "queue",
         CollectionModel::Stream => "stream",
-        CollectionModel::Metrics => "metrics",
+        CollectionModel::METRICS => "metrics",
     }
 }
 
@@ -30,7 +32,10 @@ pub(crate) fn ensure_model_match(
     expected: CollectionModel,
     actual: CollectionModel,
 ) -> RedDBResult<()> {
-    if actual == expected {
+    if actual == expected
+        || (expected == CollectionModel::TABLE && actual.is_table())
+        || (expected == CollectionModel::GRAPH && actual.is_graph())
+    {
         return Ok(());
     }
     Err(RedDBError::InvalidOperation(format!(

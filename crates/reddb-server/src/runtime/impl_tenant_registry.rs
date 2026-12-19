@@ -457,7 +457,7 @@ impl RedDBRuntime {
     pub(crate) fn rehydrate_primary_key_indexes(&self) {
         let contracts = self.inner.db.snapshot().collection_contracts();
         for contract in contracts {
-            if contract.declared_model != crate::catalog::CollectionModel::Table {
+            if contract.declared_model != crate::catalog::CollectionModel::TABLE {
                 continue;
             }
             let Some(table_def) = &contract.table_def else {

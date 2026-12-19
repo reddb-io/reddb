@@ -1372,7 +1372,7 @@ pub(crate) fn should_bulk_insert_graph(
             .iter()
             .find(|descriptor| descriptor.name == collection)
             .map(|descriptor| descriptor.declared_model.unwrap_or(descriptor.model)),
-        Some(crate::catalog::CollectionModel::Graph)
+        Some(crate::catalog::CollectionModel::GRAPH)
     )
 }
 
@@ -1760,8 +1760,7 @@ mod tests {
             name: name.to_string(),
             description: None,
             description_generated: false,
-            declared_model: crate::catalog::CollectionModel::Graph,
-            table_profile: crate::catalog::TableProfile::Standard,
+            declared_model: crate::catalog::CollectionModel::GRAPH,
             schema_mode: crate::catalog::SchemaMode::Dynamic,
             origin: crate::physical::ContractOrigin::Explicit,
             version: 1,

@@ -99,7 +99,6 @@ pub(super) fn system_keyed_collection_contract(
         description: None,
         description_generated: false,
         declared_model: model,
-        table_profile: crate::catalog::TableProfile::Standard,
         schema_mode: crate::catalog::SchemaMode::Dynamic,
         origin: crate::physical::ContractOrigin::Implicit,
         version: 1,
@@ -1676,7 +1675,7 @@ impl RedDBRuntime {
                 .snapshot()
                 .save_collection_contract(system_keyed_collection_contract(
                     name,
-                    crate::catalog::CollectionModel::Table,
+                    crate::catalog::CollectionModel::TABLE,
                 ))
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
             changed = true;
@@ -1725,14 +1724,14 @@ impl RedDBRuntime {
         let mut collections_created = false;
         let mut missing_contracts = Vec::new();
         for (name, model) in [
-            ("red.config", crate::catalog::CollectionModel::Config),
-            ("red.vault", crate::catalog::CollectionModel::Vault),
+            ("red.config", crate::catalog::CollectionModel::CONFIG),
+            ("red.vault", crate::catalog::CollectionModel::VAULT),
             // Issue #593 — materialized-view catalog. One row per
             // `CREATE MATERIALIZED VIEW`; rehydrated at boot before
             // the API opens.
             (
                 crate::runtime::continuous_materialized_view::CATALOG_COLLECTION,
-                crate::catalog::CollectionModel::Config,
+                crate::catalog::CollectionModel::CONFIG,
             ),
         ] {
             if self

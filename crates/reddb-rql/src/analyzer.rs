@@ -216,7 +216,7 @@ mod tests {
         CreateTableQuery {
             temporary: false,
             as_select: None,
-            collection_model: CollectionModel::Table,
+            collection_model: CollectionModel::TABLE,
             name: "orders".to_string(),
             description: None,
             columns,

@@ -398,9 +398,9 @@ fn plan_contexts(
             .is_some_and(|contract| {
                 matches!(
                     contract.declared_model,
-                    crate::catalog::CollectionModel::Kv
-                        | crate::catalog::CollectionModel::Config
-                        | crate::catalog::CollectionModel::Vault
+                    crate::catalog::CollectionModel::KV
+                        | crate::catalog::CollectionModel::CONFIG
+                        | crate::catalog::CollectionModel::VAULT
                 )
             })
         {
@@ -590,8 +590,8 @@ fn validate_collection_result(
     let native_retirement = matches!(
         contract.declared_model,
         crate::catalog::CollectionModel::Queue
-            | crate::catalog::CollectionModel::Metrics
-            | crate::catalog::CollectionModel::TimeSeries
+            | crate::catalog::CollectionModel::METRICS
+            | crate::catalog::CollectionModel::TIME_SERIES
     );
     if contract.append_only
         && !moving_head

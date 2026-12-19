@@ -44,17 +44,14 @@ pub(super) fn ref_kind_name(kind: crate::application::vcs::RefKind) -> &'static 
 
 pub(super) fn collection_model_name(model: CollectionModel) -> &'static str {
     match model {
-        CollectionModel::Table => "table",
+        CollectionModel::Table(_) => "table",
         CollectionModel::Document => "document",
-        CollectionModel::Graph => "graph",
+        CollectionModel::Graph(_) => "graph",
         CollectionModel::Vector => "vector",
-        CollectionModel::Kv => "kv",
-        CollectionModel::Config => "config",
-        CollectionModel::Vault => "vault",
-        CollectionModel::TimeSeries => "time_series",
+        CollectionModel::Kv(_) => "kv",
+        CollectionModel::TimeSeries(_) => "time_series",
         CollectionModel::Queue => "queue",
         CollectionModel::Stream => "stream",
-        CollectionModel::Metrics => "metrics",
     }
 }
 

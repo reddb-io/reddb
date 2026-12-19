@@ -65,7 +65,7 @@ impl<'a> Parser<'a> {
         Ok(QueryExpr::CreateTable(CreateTableQuery {
             temporary: false,
             as_select: None,
-            collection_model: CollectionModel::Table,
+            collection_model: CollectionModel::TABLE,
             name,
             description: None,
             columns,
@@ -419,7 +419,7 @@ impl<'a> Parser<'a> {
         Ok(QueryExpr::CreateTable(CreateTableQuery {
             temporary,
             as_select,
-            collection_model: CollectionModel::Table,
+            collection_model: CollectionModel::TABLE,
             name,
             description,
             columns,
@@ -522,7 +522,7 @@ impl<'a> Parser<'a> {
         let if_not_exists = self.match_if_not_exists()?;
         let name = self.parse_collection_name()?;
         let vault_own_master_key =
-            if model == CollectionModel::Vault && self.consume(&Token::With)? {
+            if model == CollectionModel::VAULT && self.consume(&Token::With)? {
                 if !self.consume_ident_ci("OWN")? {
                     return Err(ParseError::expected(
                         vec!["OWN"],
@@ -551,7 +551,7 @@ impl<'a> Parser<'a> {
         // `CREATE GRAPH <name> WITH ANALYTICS (...)` — the analytics opt-in
         // is graph-only (issue #800). Other keyed models reject the clause so
         // a misplaced `WITH ANALYTICS` fails loudly instead of being ignored.
-        let analytics_config = if model == CollectionModel::Graph && self.consume(&Token::With)? {
+        let analytics_config = if model == CollectionModel::GRAPH && self.consume(&Token::With)? {
             if !self.consume_ident_ci("ANALYTICS")? {
                 return Err(ParseError::expected(
                     vec!["ANALYTICS"],
@@ -882,7 +882,7 @@ impl<'a> Parser<'a> {
     }
 
     pub fn parse_drop_kv_body(&mut self) -> Result<QueryExpr, ParseError> {
-        self.parse_drop_keyed_body(CollectionModel::Kv)
+        self.parse_drop_keyed_body(CollectionModel::KV)
     }
 
     pub fn parse_drop_collection_body(&mut self) -> Result<QueryExpr, ParseError> {
@@ -2508,12 +2508,12 @@ mod tests {
     fn parse_keyed_bodies_cover_vault_analytics_and_dotted_drop_names() {
         let QueryExpr::CreateTable(vault) =
             parser("IF NOT EXISTS tenant.secrets WITH OWN MASTER KEY")
-                .parse_create_keyed_body(CollectionModel::Vault)
+                .parse_create_keyed_body(CollectionModel::VAULT)
                 .expect("create vault")
         else {
             panic!("Expected CreateTableQuery");
         };
-        assert_eq!(vault.collection_model, CollectionModel::Vault);
+        assert_eq!(vault.collection_model, CollectionModel::VAULT);
         assert_eq!(vault.name, "tenant.secrets");
         assert!(vault.if_not_exists);
         assert!(vault.vault_own_master_key);
@@ -2521,7 +2521,7 @@ mod tests {
         let QueryExpr::CreateTable(graph) = parser(
             "g WITH ANALYTICS (centrality (using = pagerank, max_iterations = 12, tolerance = 0.001))",
         )
-        .parse_create_keyed_body(CollectionModel::Graph)
+        .parse_create_keyed_body(CollectionModel::GRAPH)
         .expect("create graph")
         else {
             panic!("Expected CreateTableQuery");
@@ -2534,7 +2534,7 @@ mod tests {
         assert_eq!(view.tolerance, Some(0.001));
 
         let err = parser("g WITH OTHER")
-            .parse_create_keyed_body(CollectionModel::Graph)
+            .parse_create_keyed_body(CollectionModel::GRAPH)
             .unwrap_err();
         assert!(err.to_string().contains("expected: ANALYTICS"), "{err}");
 
@@ -2545,14 +2545,14 @@ mod tests {
             .contains("Unexpected token after query"));
 
         let QueryExpr::DropKv(drop) = parser("IF EXISTS tenant.cache.*")
-            .parse_drop_keyed_body(CollectionModel::Kv)
+            .parse_drop_keyed_body(CollectionModel::KV)
             .expect("drop kv")
         else {
             panic!("Expected DropKvQuery");
         };
         assert_eq!(drop.name, "tenant.cache.*");
         assert!(drop.if_exists);
-        assert_eq!(drop.model, CollectionModel::Kv);
+        assert_eq!(drop.model, CollectionModel::KV);
     }
 
     #[test]

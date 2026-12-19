@@ -22,7 +22,7 @@ fn author() -> Author {
 
 fn check_merge_guard(model: CollectionModel, create: &str, mutation: Option<&str>) {
     let directory = tempfile::tempdir().expect("directory");
-    let runtime = if model == CollectionModel::Vault {
+    let runtime = if model == CollectionModel::VAULT {
         let options = reddb::RedDBOptions::persistent(directory.path().join("vault.rdb"))
             .with_storage_profile(reddb::StorageDeployPreset::Serverless.selection())
             .expect("paged vault profile");
@@ -84,7 +84,7 @@ fn check_merge_guard(model: CollectionModel, create: &str, mutation: Option<&str
     if let Some(mutation) = mutation {
         runtime.execute_query(mutation).expect("model mutation");
     }
-    if model == CollectionModel::Metrics {
+    if model == CollectionModel::METRICS {
         runtime
             .vcs_checkout(CheckoutInput {
                 connection_id: 0,
@@ -196,7 +196,7 @@ macro_rules! merge_guard {
 
 merge_guard!(
     table,
-    Table,
+    TABLE,
     "CREATE TABLE items (name TEXT)",
     Some("INSERT INTO items (name) VALUES ('agent')")
 );
@@ -208,7 +208,7 @@ merge_guard!(
 );
 merge_guard!(
     graph,
-    Graph,
+    GRAPH,
     "CREATE GRAPH items",
     Some("INSERT INTO items NODE (label,node_type) VALUES ('agent','Person')")
 );
@@ -220,25 +220,25 @@ merge_guard!(
 );
 merge_guard!(
     kv,
-    Kv,
+    KV,
     "CREATE KV items",
     Some("KV PUT items.'agent' = 'value'")
 );
 merge_guard!(
     config,
-    Config,
+    CONFIG,
     "CREATE CONFIG items",
     Some("PUT CONFIG items agent = 'value'")
 );
 merge_guard!(
     vault,
-    Vault,
+    VAULT,
     "CREATE VAULT items",
     Some("VAULT PUT items.agent = 'synthetic-vcs-test-value'")
 );
 merge_guard!(
     timeseries,
-    TimeSeries,
+    TIME_SERIES,
     "CREATE TIMESERIES items",
     Some("INSERT INTO items (metric,value,timestamp) VALUES ('requests',1.0,1704067200000000000)")
 );
@@ -248,4 +248,4 @@ merge_guard!(
     "CREATE QUEUE items",
     Some("QUEUE PUSH items 'agent'")
 );
-merge_guard!(metrics, Metrics, "CREATE METRICS items", None);
+merge_guard!(metrics, METRICS, "CREATE METRICS items", None);

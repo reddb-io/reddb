@@ -101,7 +101,7 @@ fn metrics_collection_declares_raw_ttl_and_rollup_tier() {
         .db()
         .collection_contract("sre")
         .expect("metrics contract should exist");
-    assert_eq!(contract.declared_model, CollectionModel::Metrics);
+    assert_eq!(contract.declared_model, CollectionModel::METRICS);
     assert_eq!(contract.metrics_raw_retention_ms, Some(3_600_000));
     assert_eq!(contract.metrics_rollup_policies, vec!["60s:raw:avg"]);
 }

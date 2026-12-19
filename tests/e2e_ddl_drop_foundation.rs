@@ -95,7 +95,6 @@ fn register_collection(rt: &RedDBRuntime, name: &str, model: CollectionModel) {
             description: None,
             description_generated: false,
             declared_model: model,
-            table_profile: reddb::catalog::TableProfile::Standard,
             schema_mode: SchemaMode::Dynamic,
             origin: ContractOrigin::Explicit,
             version: 1,
@@ -216,10 +215,10 @@ fn create_keyed_models_are_visible_in_typed_show_filters() {
     exec(&rt, &format!("CREATE CONFIG {app_settings}"));
     exec(&rt, &format!("CREATE VAULT {secrets}"));
 
-    for (sql, expected_name, expected_model) in [
-        ("SHOW KVS", sessions.as_str(), "kv"),
-        ("SHOW CONFIGS", app_settings.as_str(), "config"),
-        ("SHOW VAULTS", secrets.as_str(), "vault"),
+    for (sql, expected_name, expected_model, expected_profile) in [
+        ("SHOW KVS", sessions.as_str(), "kv", "standard"),
+        ("SHOW CONFIGS", app_settings.as_str(), "kv", "config"),
+        ("SHOW VAULTS", secrets.as_str(), "kv", "vault"),
     ] {
         let result = rt
             .execute_query(sql)
@@ -228,16 +227,16 @@ fn create_keyed_models_are_visible_in_typed_show_filters() {
             result.result.records.iter().any(|row| {
                 text_field(row, "name") == expected_name
                     && text_field(row, "model") == expected_model
+                    && text_field(row, "profile") == expected_profile
             }),
             "{sql} should include {expected_name}"
         );
         assert!(
-            result
-                .result
-                .records
-                .iter()
-                .all(|row| text_field(row, "model") == expected_model),
-            "{sql} should only return {expected_model} models"
+            result.result.records.iter().all(|row| {
+                text_field(row, "model") == expected_model
+                    && text_field(row, "profile") == expected_profile
+            }),
+            "{sql} should only return {expected_model}/{expected_profile} models"
         );
     }
     drop(rt);

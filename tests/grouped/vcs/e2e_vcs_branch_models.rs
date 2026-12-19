@@ -56,14 +56,14 @@ fn kv_rmw_and_tag_invalidation_preserve_branch_history() {
     checkout("source");
     assert_eq!(
         operations
-            .incr(CollectionModel::Kv, "items", "count", 2, None)
+            .incr(CollectionModel::KV, "items", "count", 2, None)
             .expect("increment"),
         3
     );
     assert!(
         operations
             .cas(
-                CollectionModel::Kv,
+                CollectionModel::KV,
                 "items",
                 "count",
                 Some(&Value::Integer(3)),
@@ -75,7 +75,7 @@ fn kv_rmw_and_tag_invalidation_preserve_branch_history() {
     );
     assert_eq!(
         operations
-            .get(CollectionModel::Kv, "items", "count")
+            .get(CollectionModel::KV, "items", "count")
             .expect("source"),
         Some(Value::Integer(5))
     );
@@ -86,7 +86,7 @@ fn kv_rmw_and_tag_invalidation_preserve_branch_history() {
     checkout("main");
     assert_eq!(
         operations
-            .get(CollectionModel::Kv, "items", "count")
+            .get(CollectionModel::KV, "items", "count")
             .expect("base branch"),
         Some(Value::Integer(1))
     );
@@ -99,14 +99,14 @@ fn kv_rmw_and_tag_invalidation_preserve_branch_history() {
     );
     assert_eq!(
         operations
-            .get(CollectionModel::Kv, "items", "count")
+            .get(CollectionModel::KV, "items", "count")
             .expect("deleted source"),
         None
     );
     checkout("main");
     assert_eq!(
         operations
-            .get(CollectionModel::Kv, "items", "count")
+            .get(CollectionModel::KV, "items", "count")
             .expect("unaffected main"),
         Some(Value::Integer(1))
     );

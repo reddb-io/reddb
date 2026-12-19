@@ -249,7 +249,7 @@ impl<S: StorageStrategy> Database<S> {
         tables.sort_by(|left, right| left.name.cmp(&right.name));
         let mut rows = Vec::new();
         for table in tables {
-            if table.declared_model != crate::catalog::CollectionModel::Table {
+            if table.declared_model != crate::catalog::CollectionModel::TABLE {
                 continue;
             }
             for column in crate::catalog::schema::resolved_contract_columns(table)

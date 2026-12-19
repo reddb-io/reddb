@@ -468,7 +468,7 @@ impl RedDBRuntime {
         ensure_update_dotted_targets_allowed(query, is_document)?;
         let inferred = match declared_model {
             Some(crate::catalog::CollectionModel::Document) => UpdateTarget::Documents,
-            Some(crate::catalog::CollectionModel::Kv) => UpdateTarget::Kv,
+            Some(crate::catalog::CollectionModel::KV) => UpdateTarget::Kv,
             _ => return Ok(None),
         };
         let mut rewritten = query.clone();
@@ -919,7 +919,7 @@ impl RedDBRuntime {
         if query.on_conflict.is_some()
             && matches!(
                 declared_model,
-                Some(crate::catalog::CollectionModel::TimeSeries)
+                Some(crate::catalog::CollectionModel::TIME_SERIES)
             )
         {
             return Err(RedDBError::InvalidOperation(
@@ -978,7 +978,7 @@ impl RedDBRuntime {
         if matches!(query.entity_type, InsertEntityType::Row)
             && !matches!(
                 declared_model,
-                Some(crate::catalog::CollectionModel::TimeSeries)
+                Some(crate::catalog::CollectionModel::TIME_SERIES)
             )
         {
             // Issue #523 + #524: blockchain collections seal each row into the
@@ -2192,7 +2192,7 @@ impl RedDBRuntime {
             .collection_contract_arc(&query.table)
             .filter(|contract| {
                 query.entity_type == InsertEntityType::Row
-                    && contract.declared_model == crate::catalog::CollectionModel::Table
+                    && contract.declared_model == crate::catalog::CollectionModel::TABLE
             })
             .ok_or_else(|| {
                 RedDBError::InvalidOperation(
@@ -2883,7 +2883,7 @@ impl RedDBRuntime {
         let Some(contract) = self.db().collection_contract_arc(&query.table) else {
             return Ok(None);
         };
-        if contract.declared_model != crate::catalog::CollectionModel::Table
+        if contract.declared_model != crate::catalog::CollectionModel::TABLE
             || !contract.table_def.as_ref().is_some_and(|table| {
                 let [key] = table.primary_key.as_slice() else {
                     return false;
@@ -4062,7 +4062,7 @@ impl RedDBRuntime {
                     .db()
                     .collection_contract_arc(&query.table)
                     .is_some_and(|contract| {
-                        contract.declared_model == crate::catalog::CollectionModel::Table
+                        contract.declared_model == crate::catalog::CollectionModel::TABLE
                     });
             // Keep the table's topology and all logical row locks through
             // conflict checking, WAL and visibility before emitting any CDC.

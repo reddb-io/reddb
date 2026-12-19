@@ -32,7 +32,7 @@ impl<'a> Parser<'a> {
     /// Parse `KV <verb> …` (called after the leading `KV` token is consumed).
     pub fn parse_kv_command(&mut self) -> Result<QueryExpr, ParseError> {
         self.expect(Token::Kv)?;
-        self.parse_keyed_command_body(CollectionModel::Kv)
+        self.parse_keyed_command_body(CollectionModel::KV)
     }
 
     /// Parse `VAULT <verb> …` (called before consuming the leading identifier).
@@ -44,7 +44,7 @@ impl<'a> Parser<'a> {
                 self.position(),
             ));
         }
-        self.parse_keyed_command_body(CollectionModel::Vault)
+        self.parse_keyed_command_body(CollectionModel::VAULT)
     }
 
     fn parse_keyed_command_body(
@@ -69,7 +69,7 @@ impl<'a> Parser<'a> {
                 if name.eq_ignore_ascii_case("REVEAL") || name.eq_ignore_ascii_case("UNSEAL") =>
             {
                 self.advance()?;
-                if model != CollectionModel::Vault {
+                if model != CollectionModel::VAULT {
                     return Err(ParseError::expected(
                         vec!["PUT", "GET", "DELETE", "INCR", "DECR", "CAS"],
                         self.peek(),
@@ -86,7 +86,7 @@ impl<'a> Parser<'a> {
             }
             Token::Ident(ref name) if name.eq_ignore_ascii_case("ROTATE") => {
                 self.advance()?;
-                if model != CollectionModel::Vault {
+                if model != CollectionModel::VAULT {
                     return Err(ParseError::expected(
                         vec!["PUT", "GET", "DELETE", "INCR", "DECR", "CAS"],
                         self.peek(),
@@ -97,7 +97,7 @@ impl<'a> Parser<'a> {
             }
             Token::Ident(ref name) if name.eq_ignore_ascii_case("HISTORY") => {
                 self.advance()?;
-                if model != CollectionModel::Vault {
+                if model != CollectionModel::VAULT {
                     return Err(ParseError::expected(
                         vec!["PUT", "GET", "DELETE", "INCR", "DECR", "CAS"],
                         self.peek(),
@@ -109,7 +109,7 @@ impl<'a> Parser<'a> {
             }
             Token::Purge => {
                 self.advance()?;
-                if model != CollectionModel::Vault {
+                if model != CollectionModel::VAULT {
                     return Err(ParseError::expected(
                         vec!["PUT", "GET", "DELETE", "INCR", "DECR", "CAS"],
                         self.peek(),
@@ -121,7 +121,7 @@ impl<'a> Parser<'a> {
             }
             Token::Ident(ref name) if name.eq_ignore_ascii_case("PURGE") => {
                 self.advance()?;
-                if model != CollectionModel::Vault {
+                if model != CollectionModel::VAULT {
                     return Err(ParseError::expected(
                         vec!["PUT", "GET", "DELETE", "INCR", "DECR", "CAS"],
                         self.peek(),
@@ -178,7 +178,7 @@ impl<'a> Parser<'a> {
                 self.parse_kv_invalidate_tags_after_invalidate()
             }
             _ => Err(ParseError::expected(
-                if model == CollectionModel::Vault {
+                if model == CollectionModel::VAULT {
                     vec![
                         "PUT", "GET", "REVEAL", "ROTATE", "HISTORY", "LIST", "WATCH", "DELETE",
                         "PURGE", "INCR", "DECR", "CAS",
@@ -210,12 +210,12 @@ impl<'a> Parser<'a> {
                 self.position(),
             ));
         }
-        self.parse_keyed_list(CollectionModel::Vault)
+        self.parse_keyed_list(CollectionModel::VAULT)
     }
 
     pub(crate) fn parse_kv_list_after_list(&mut self) -> Result<QueryExpr, ParseError> {
         self.expect(Token::Kv)?;
-        self.parse_keyed_list(CollectionModel::Kv)
+        self.parse_keyed_list(CollectionModel::KV)
     }
 
     pub(crate) fn parse_vault_watch_after_watch(&mut self) -> Result<QueryExpr, ParseError> {
@@ -226,7 +226,7 @@ impl<'a> Parser<'a> {
                 self.position(),
             ));
         }
-        self.parse_kv_watch(CollectionModel::Vault)
+        self.parse_kv_watch(CollectionModel::VAULT)
     }
 
     /// Parse `UNSEAL VAULT <collection.key>`.
@@ -245,7 +245,7 @@ impl<'a> Parser<'a> {
                 self.position(),
             ));
         }
-        let (collection, key) = self.parse_kv_key(CollectionModel::Vault)?;
+        let (collection, key) = self.parse_kv_key(CollectionModel::VAULT)?;
         let version = self.parse_optional_vault_version()?;
         Ok(QueryExpr::KvCommand(KvCommand::Reveal {
             collection,
@@ -272,19 +272,19 @@ impl<'a> Parser<'a> {
         match operation.as_str() {
             "ROTATE" => self.parse_vault_rotate_body(),
             "HISTORY" => {
-                let (collection, key) = self.parse_kv_key(CollectionModel::Vault)?;
+                let (collection, key) = self.parse_kv_key(CollectionModel::VAULT)?;
                 Ok(QueryExpr::KvCommand(KvCommand::History { collection, key }))
             }
             "DELETE" => {
-                let (collection, key) = self.parse_kv_key(CollectionModel::Vault)?;
+                let (collection, key) = self.parse_kv_key(CollectionModel::VAULT)?;
                 Ok(QueryExpr::KvCommand(KvCommand::Delete {
-                    model: CollectionModel::Vault,
+                    model: CollectionModel::VAULT,
                     collection,
                     key,
                 }))
             }
             "PURGE" => {
-                let (collection, key) = self.parse_kv_key(CollectionModel::Vault)?;
+                let (collection, key) = self.parse_kv_key(CollectionModel::VAULT)?;
                 Ok(QueryExpr::KvCommand(KvCommand::Purge { collection, key }))
             }
             _ => Err(ParseError::expected(
@@ -296,7 +296,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_vault_rotate_body(&mut self) -> Result<QueryExpr, ParseError> {
-        let (collection, key) = self.parse_kv_key(CollectionModel::Vault)?;
+        let (collection, key) = self.parse_kv_key(CollectionModel::VAULT)?;
         self.expect(Token::Eq)?;
         let value = self.parse_value()?;
         let tags = if self.consume_ident_ci("TAGS")? {
@@ -436,7 +436,7 @@ impl<'a> Parser<'a> {
             return Err(self.unquoted_kv_special_key_error(format!("{}.'{}'", segments[0], key)));
         }
 
-        if model == CollectionModel::Vault {
+        if model == CollectionModel::VAULT {
             let lower_segments: Vec<String> = segments
                 .iter()
                 .map(|segment| segment.to_ascii_lowercase())
@@ -520,7 +520,7 @@ impl<'a> Parser<'a> {
         model: CollectionModel,
     ) -> Result<QueryExpr, ParseError> {
         let first = self.collection_name_segment(false)?;
-        let (collection, key, prefix) = if model != CollectionModel::Kv {
+        let (collection, key, prefix) = if model != CollectionModel::KV {
             let collection = self.finish_collection_name(first, false)?;
             if self.consume_ident_ci("PREFIX")? {
                 (collection, self.expect_ident_or_keyword()?, true)
@@ -739,33 +739,33 @@ mod tests {
     #[test]
     fn kv_key_helper_handles_multisegment_and_vault_aliases() {
         let mut p = parser("settings.feature.flag");
-        let (collection, key) = p.parse_kv_key(CollectionModel::Kv).unwrap();
+        let (collection, key) = p.parse_kv_key(CollectionModel::KV).unwrap();
         assert_eq!(collection, "settings");
         assert_eq!(key, "feature.flag");
 
         let mut p = parser("red.vault.prod.api_key");
-        let (collection, key) = p.parse_kv_key(CollectionModel::Vault).unwrap();
+        let (collection, key) = p.parse_kv_key(CollectionModel::VAULT).unwrap();
         assert_eq!(collection, "red.vault");
         assert_eq!(key, "prod.api_key");
 
         let mut p = parser("red.secret.prod.api_key");
-        let (collection, key) = p.parse_kv_key(CollectionModel::Vault).unwrap();
+        let (collection, key) = p.parse_kv_key(CollectionModel::VAULT).unwrap();
         assert_eq!(collection, "red.vault");
         assert_eq!(key, "prod.api_key");
 
         let mut p = parser("red.secrets.prod.api_key");
-        let (collection, key) = p.parse_kv_key(CollectionModel::Vault).unwrap();
+        let (collection, key) = p.parse_kv_key(CollectionModel::VAULT).unwrap();
         assert_eq!(collection, "red.vault");
         assert_eq!(key, "prod.api_key");
 
         let mut p = parser("secret.prod.api_key");
-        let (collection, key) = p.parse_kv_key(CollectionModel::Vault).unwrap();
+        let (collection, key) = p.parse_kv_key(CollectionModel::VAULT).unwrap();
         assert_eq!(collection, "red.vault");
         assert_eq!(key, "prod.api_key");
 
         let mut p = parser("settings.feature:flag");
         let err = p
-            .parse_kv_key(CollectionModel::Kv)
+            .parse_kv_key(CollectionModel::KV)
             .expect_err("unquoted colon in nested key should fail");
         assert!(err.to_string().contains("settings.'feature:flag'"));
     }
@@ -780,11 +780,11 @@ mod tests {
             limit,
             offset,
             as_json,
-        }) = p.parse_keyed_list(CollectionModel::Kv).unwrap()
+        }) = p.parse_keyed_list(CollectionModel::KV).unwrap()
         else {
             panic!("expected kv list");
         };
-        assert_eq!(model, CollectionModel::Kv);
+        assert_eq!(model, CollectionModel::KV);
         assert_eq!(collection, "items");
         assert_eq!(prefix.as_deref(), Some("tenant"));
         assert_eq!(limit, Some(0));
@@ -793,7 +793,7 @@ mod tests {
 
         let mut p = parser("items PREFIX tenant FORMAT JSON");
         let QueryExpr::KvCommand(KvCommand::List { as_json, .. }) =
-            p.parse_keyed_list(CollectionModel::Kv).unwrap()
+            p.parse_keyed_list(CollectionModel::KV).unwrap()
         else {
             panic!("expected kv list");
         };
@@ -806,11 +806,11 @@ mod tests {
             key,
             prefix,
             from_lsn,
-        }) = p.parse_kv_watch(CollectionModel::Vault).unwrap()
+        }) = p.parse_kv_watch(CollectionModel::VAULT).unwrap()
         else {
             panic!("expected vault watch");
         };
-        assert_eq!(model, CollectionModel::Vault);
+        assert_eq!(model, CollectionModel::VAULT);
         assert_eq!(collection, "secrets.env");
         assert_eq!(key, "api");
         assert!(prefix);
@@ -872,7 +872,7 @@ mod tests {
         else {
             panic!("expected kv cas");
         };
-        assert_eq!(model, CollectionModel::Kv);
+        assert_eq!(model, CollectionModel::KV);
         assert_eq!(collection, "settings");
         assert_eq!(key, "feature");
         assert_eq!(expected, None);
@@ -885,7 +885,7 @@ mod tests {
                 .unwrap()
                 .into_query_expr(),
             QueryExpr::KvCommand(KvCommand::Delete {
-                model: CollectionModel::Vault,
+                model: CollectionModel::VAULT,
                 collection,
                 key,
             }) if collection == "secrets" && key == "api_key"
@@ -956,7 +956,7 @@ mod tests {
         ));
 
         let mut p = parser("settings:feature");
-        assert!(p.parse_kv_key(CollectionModel::Kv).is_err());
+        assert!(p.parse_kv_key(CollectionModel::KV).is_err());
 
         assert!(matches!(
             parser("WATCH user.*")
@@ -964,7 +964,7 @@ mod tests {
                 .unwrap()
                 .into_query_expr(),
             QueryExpr::KvCommand(KvCommand::Watch {
-                model: CollectionModel::Kv,
+                model: CollectionModel::KV,
                 collection,
                 key,
                 prefix: true,

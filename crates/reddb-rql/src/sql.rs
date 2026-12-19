@@ -219,6 +219,17 @@ fn collection_model_filter(model: &str) -> Filter {
     }
 }
 
+fn collection_model_profile_filter(model: &str, profile: &str) -> Filter {
+    Filter::And(
+        Box::new(collection_model_filter(model)),
+        Box::new(Filter::Compare {
+            field: FieldRef::column("", "profile"),
+            op: CompareOp::Eq,
+            value: Value::Text(profile.to_string().into()),
+        }),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,7 +306,7 @@ mod tests {
         let QueryExpr::CreateTable(query) = expr("CREATE TABLE users (id INT, name TEXT)") else {
             panic!("CREATE TABLE should lower through the SQL frontend");
         };
-        assert_eq!(query.collection_model, CollectionModel::Table);
+        assert_eq!(query.collection_model, CollectionModel::TABLE);
         assert_eq!(query.name, "users");
         assert_eq!(query.columns[0].name, "id");
 
@@ -675,7 +686,7 @@ mod tests {
         else {
             panic!("KV GET should route to FrontendStatement::KvCommand");
         };
-        assert_eq!(model, CollectionModel::Kv);
+        assert_eq!(model, CollectionModel::KV);
         assert_eq!(collection, "settings");
         assert_eq!(key, "feature");
 
@@ -718,7 +729,7 @@ mod tests {
         else {
             panic!("KV LIST should route to FrontendStatement::KvCommand");
         };
-        assert_eq!(model, CollectionModel::Kv);
+        assert_eq!(model, CollectionModel::KV);
         assert_eq!(collection, "settings");
         assert_eq!(prefix.as_deref(), Some("feature."));
         assert_eq!(limit, Some(10));
@@ -736,7 +747,7 @@ mod tests {
         else {
             panic!("LIST KV should route to FrontendStatement::KvCommand");
         };
-        assert_eq!(model, CollectionModel::Kv);
+        assert_eq!(model, CollectionModel::KV);
         assert_eq!(collection, "settings");
         assert_eq!(prefix.as_deref(), Some("feature"));
         assert_eq!(limit, Some(10));
@@ -753,7 +764,7 @@ mod tests {
         else {
             panic!("KV LIST AS JSON should route to FrontendStatement::KvCommand");
         };
-        assert_eq!(model, CollectionModel::Kv);
+        assert_eq!(model, CollectionModel::KV);
         assert_eq!(collection, "settings");
         assert_eq!(prefix.as_deref(), Some("feature"));
         assert!(as_json);
@@ -768,7 +779,7 @@ mod tests {
         else {
             panic!("bare WATCH should route to FrontendStatement::KvCommand");
         };
-        assert_eq!(model, CollectionModel::Kv);
+        assert_eq!(model, CollectionModel::KV);
         assert_eq!(collection, "sessions");
         assert_eq!(key, "user");
         assert!(prefix);
@@ -784,7 +795,7 @@ mod tests {
         else {
             panic!("WATCH VAULT should route to FrontendStatement::KvCommand");
         };
-        assert_eq!(model, CollectionModel::Vault);
+        assert_eq!(model, CollectionModel::VAULT);
         assert_eq!(collection, "secrets");
         assert_eq!(key, "api");
         assert!(prefix);
@@ -801,7 +812,7 @@ mod tests {
         else {
             panic!("LIST VAULT should route to FrontendStatement::KvCommand");
         };
-        assert_eq!(model, CollectionModel::Vault);
+        assert_eq!(model, CollectionModel::VAULT);
         assert_eq!(collection, "secrets");
         assert_eq!(prefix.as_deref(), Some("api"));
         assert_eq!(limit, Some(10));
@@ -1445,6 +1456,17 @@ fn parse_show_collections_by_model(
     let mut query = TableQuery::new("red.collections");
     parser.parse_table_clauses(&mut query)?;
     add_table_filter(&mut query, collection_model_filter(model));
+    Ok(query)
+}
+
+fn parse_show_collections_by_model_and_profile(
+    parser: &mut Parser<'_>,
+    model: &str,
+    profile: &str,
+) -> Result<TableQuery, ParseError> {
+    let mut query = TableQuery::new("red.collections");
+    parser.parse_table_clauses(&mut query)?;
+    add_table_filter(&mut query, collection_model_profile_filter(model, profile));
     Ok(query)
 }
 
@@ -2312,7 +2334,7 @@ impl<'a> Parser<'a> {
                         )),
                     }
                 } else {
-                    match self.parse_kv_watch(reddb_types::catalog::CollectionModel::Kv)? {
+                    match self.parse_kv_watch(reddb_types::catalog::CollectionModel::KV)? {
                         QueryExpr::KvCommand(command) => Ok(FrontendStatement::KvCommand(command)),
                         other => Err(ParseError::new(
                             format!("internal: WATCH produced unexpected query kind {other:?}"),
@@ -3178,7 +3200,7 @@ impl<'a> Parser<'a> {
             }
         } else if self.check(&Token::Graph) {
             self.advance()?;
-            match self.parse_create_collection_model_body(CollectionModel::Graph)? {
+            match self.parse_create_collection_model_body(CollectionModel::GRAPH)? {
                 QueryExpr::CreateTable(query) => Ok(SqlCommand::CreateTable(query)),
                 other => Err(ParseError::new(
                     format!("internal: CREATE GRAPH produced unexpected kind {other:?}"),
@@ -3214,7 +3236,7 @@ impl<'a> Parser<'a> {
             }
         } else if self.check(&Token::Kv) {
             self.advance()?;
-            match self.parse_create_keyed_body(CollectionModel::Kv)? {
+            match self.parse_create_keyed_body(CollectionModel::KV)? {
                 QueryExpr::CreateTable(query) => Ok(SqlCommand::CreateTable(query)),
                 other => Err(ParseError::new(
                     format!("internal: CREATE KV produced unexpected kind {other:?}"),
@@ -3222,7 +3244,7 @@ impl<'a> Parser<'a> {
                 )),
             }
         } else if self.consume_ident_ci("CONFIG")? {
-            match self.parse_create_keyed_body(CollectionModel::Config)? {
+            match self.parse_create_keyed_body(CollectionModel::CONFIG)? {
                 QueryExpr::CreateTable(query) => Ok(SqlCommand::CreateTable(query)),
                 other => Err(ParseError::new(
                     format!("internal: CREATE CONFIG produced unexpected kind {other:?}"),
@@ -3230,7 +3252,7 @@ impl<'a> Parser<'a> {
                 )),
             }
         } else if self.consume_ident_ci("VAULT")? {
-            match self.parse_create_keyed_body(CollectionModel::Vault)? {
+            match self.parse_create_keyed_body(CollectionModel::VAULT)? {
                 QueryExpr::CreateTable(query) => Ok(SqlCommand::CreateTable(query)),
                 other => Err(ParseError::new(
                     format!("internal: CREATE VAULT produced unexpected kind {other:?}"),
@@ -3687,19 +3709,19 @@ impl<'a> Parser<'a> {
             Token::Truncate => {
                 self.advance()?;
                 let model = if self.consume(&Token::Table)? {
-                    Some(CollectionModel::Table)
+                    Some(CollectionModel::TABLE)
                 } else if self.consume(&Token::Graph)? {
-                    Some(CollectionModel::Graph)
+                    Some(CollectionModel::GRAPH)
                 } else if self.consume(&Token::Vector)? {
                     Some(CollectionModel::Vector)
                 } else if self.consume(&Token::Document)? {
                     Some(CollectionModel::Document)
                 } else if self.consume(&Token::Timeseries)? {
-                    Some(CollectionModel::TimeSeries)
+                    Some(CollectionModel::TIME_SERIES)
                 } else if self.consume_ident_ci("METRICS")? {
-                    Some(CollectionModel::Metrics)
+                    Some(CollectionModel::METRICS)
                 } else if self.consume(&Token::Kv)? {
-                    Some(CollectionModel::Kv)
+                    Some(CollectionModel::KV)
                 } else if self.consume(&Token::Queue)? {
                     Some(CollectionModel::Queue)
                 } else if self.consume(&Token::Collection)? {
@@ -3841,7 +3863,7 @@ impl<'a> Parser<'a> {
                         )),
                     }
                 } else if self.consume_ident_ci("CONFIG")? {
-                    match self.parse_drop_keyed_body(CollectionModel::Config)? {
+                    match self.parse_drop_keyed_body(CollectionModel::CONFIG)? {
                         QueryExpr::DropKv(query) => Ok(SqlCommand::DropKv(query)),
                         other => Err(ParseError::new(
                             format!("internal: DROP CONFIG produced unexpected kind {other:?}"),
@@ -3849,7 +3871,7 @@ impl<'a> Parser<'a> {
                         )),
                     }
                 } else if self.consume_ident_ci("VAULT")? {
-                    match self.parse_drop_keyed_body(CollectionModel::Vault)? {
+                    match self.parse_drop_keyed_body(CollectionModel::VAULT)? {
                         QueryExpr::DropKv(query) => Ok(SqlCommand::DropKv(query)),
                         other => Err(ParseError::new(
                             format!("internal: DROP VAULT produced unexpected kind {other:?}"),
@@ -3875,7 +3897,7 @@ impl<'a> Parser<'a> {
                         )),
                     }
                 } else if self.consume_ident_ci("METRICS")? {
-                    match self.parse_drop_collection_model_body(Some(CollectionModel::Metrics))? {
+                    match self.parse_drop_collection_model_body(Some(CollectionModel::METRICS))? {
                         QueryExpr::DropCollection(query) => Ok(SqlCommand::DropCollection(query)),
                         other => Err(ParseError::new(
                             format!("internal: DROP METRICS produced unexpected kind {other:?}"),
@@ -4420,20 +4442,20 @@ impl<'a> Parser<'a> {
                         self, "graph",
                     )?))
                 } else if self.consume_ident_ci("CONFIGS")? {
-                    Ok(SqlCommand::Select(parse_show_collections_by_model(
-                        self, "config",
-                    )?))
+                    Ok(SqlCommand::Select(
+                        parse_show_collections_by_model_and_profile(self, "kv", "config")?,
+                    ))
                 } else if self.consume_ident_ci("VAULTS")? {
-                    Ok(SqlCommand::Select(parse_show_collections_by_model(
-                        self, "vault",
-                    )?))
+                    Ok(SqlCommand::Select(
+                        parse_show_collections_by_model_and_profile(self, "kv", "vault")?,
+                    ))
                 } else if self.consume(&Token::Kv)?
                     || self.consume_ident_ci("KV")?
                     || self.consume_ident_ci("KVS")?
                 {
-                    Ok(SqlCommand::Select(parse_show_collections_by_model(
-                        self, "kv",
-                    )?))
+                    Ok(SqlCommand::Select(
+                        parse_show_collections_by_model_and_profile(self, "kv", "standard")?,
+                    ))
                 } else if self.consume(&Token::Schema)? || self.consume_ident_ci("SCHEMA")? {
                     let collection = self.parse_dotted_admin_path(false)?;
                     let mut query = TableQuery::new("red.columns");

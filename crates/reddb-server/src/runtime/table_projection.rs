@@ -119,7 +119,7 @@ pub(super) fn eligible(rt: &RedDBRuntime, c: &CollectionContract, rows: usize) -
                 crate::replication::ReplicationRole::Replica { .. }
             )
         )
-        && c.declared_model == crate::catalog::CollectionModel::Table
+        && c.declared_model == crate::catalog::CollectionModel::TABLE
         && !c.declared_columns.is_empty()
         && c.analytical_storage.is_none()
         && !super::is_system_schema_name(&c.name)

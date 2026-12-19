@@ -392,7 +392,7 @@ impl RedDBServer {
             .db()
             .collection_contracts()
             .into_iter()
-            .filter(|contract| contract.declared_model == CollectionModel::Metrics)
+            .filter(|contract| contract.declared_model == CollectionModel::METRICS)
             .map(|contract| contract.name)
             .collect();
 
@@ -677,7 +677,7 @@ impl RedDBServer {
             .db()
             .collection_contract(&collection)
             .ok_or_else(|| RedDBError::NotFound(collection.clone()))?;
-        if contract.declared_model != CollectionModel::Metrics {
+        if contract.declared_model != CollectionModel::METRICS {
             return Err(RedDBError::Query(format!(
                 "collection '{collection}' is not a metrics collection"
             )));
@@ -824,7 +824,7 @@ impl RedDBServer {
             .collection_contracts()
             .into_iter()
             .filter(|contract| {
-                contract.declared_model == CollectionModel::Metrics
+                contract.declared_model == CollectionModel::METRICS
                     && scope.allows_collection(&contract.name)
             })
         {
@@ -883,7 +883,7 @@ impl RedDBServer {
             .collection_contracts()
             .into_iter()
             .filter(|contract| {
-                contract.declared_model == CollectionModel::Metrics
+                contract.declared_model == CollectionModel::METRICS
                     && scope.allows_collection(&contract.name)
             })
         {
@@ -1161,7 +1161,7 @@ impl RedDBServer {
             .collection_contracts()
             .into_iter()
             .filter(|contract| {
-                contract.declared_model == CollectionModel::Metrics
+                contract.declared_model == CollectionModel::METRICS
                     && scope.allows_collection(&contract.name)
             })
         {
@@ -2462,7 +2462,7 @@ fn resolve_metrics_collection(
         .db()
         .collection_contracts()
         .into_iter()
-        .filter(|contract| contract.declared_model == CollectionModel::Metrics)
+        .filter(|contract| contract.declared_model == CollectionModel::METRICS)
         .map(|contract| contract.name)
         .collect::<Vec<_>>();
     match metrics.as_slice() {
@@ -2654,7 +2654,7 @@ impl RedDBRuntime {
             .db()
             .collection_contract(collection)
             .ok_or_else(|| RedDBError::NotFound(collection.to_string()))?;
-        if contract.declared_model != CollectionModel::Metrics {
+        if contract.declared_model != CollectionModel::METRICS {
             return Err(RedDBError::Query(format!(
                 "collection '{collection}' is not a metrics collection"
             )));

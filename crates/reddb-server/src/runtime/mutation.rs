@@ -411,9 +411,7 @@ impl<'rt> MutationEngine<'rt> {
         for values in rows {
             if let Some(ts_idx) = hypertable_ts_col_idx {
                 match values.get(ts_idx) {
-                    Some(Value::Integer(v) | Value::BigInt(v) | Value::Timestamp(v))
-                        if *v >= 0 =>
-                    {
+                    Some(Value::Integer(v) | Value::BigInt(v) | Value::Timestamp(v)) if *v >= 0 => {
                         hypertable_timestamps.push(*v as u64);
                     }
                     Some(Value::UnsignedInteger(v)) => {
@@ -1110,8 +1108,8 @@ impl<'rt> MutationEngine<'rt> {
             .collection_contract_arc(collection)
             .map(|contract| contract.declared_model)
         {
-            Some(crate::catalog::CollectionModel::Kv)
-            | Some(crate::catalog::CollectionModel::Vault) => "kv",
+            Some(crate::catalog::CollectionModel::KV)
+            | Some(crate::catalog::CollectionModel::VAULT) => "kv",
             Some(crate::catalog::CollectionModel::Document) => "document",
             _ if fields.is_some_and(Self::row_fields_are_kv) => "kv",
             _ => "row",
@@ -1480,7 +1478,7 @@ impl crate::RedDBRuntime {
 
         let kind = match contract.declared_model {
             crate::catalog::CollectionModel::Document => "document",
-            crate::catalog::CollectionModel::Kv | crate::catalog::CollectionModel::Vault => "kv",
+            crate::catalog::CollectionModel::KV | crate::catalog::CollectionModel::VAULT => "kv",
             _ => "row",
         };
         for (&id, &lsn) in deleted_ids.iter().zip(lsns) {
@@ -1663,8 +1661,8 @@ fn event_item_kind_for_entity(
         .map(|contract| contract.declared_model)
     {
         Some(crate::catalog::CollectionModel::Document) => "document",
-        Some(crate::catalog::CollectionModel::Kv)
-        | Some(crate::catalog::CollectionModel::Vault) => "kv",
+        Some(crate::catalog::CollectionModel::KV)
+        | Some(crate::catalog::CollectionModel::VAULT) => "kv",
         _ => "row",
     }
 }

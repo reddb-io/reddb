@@ -277,7 +277,7 @@ impl RedDBRuntime {
                     return Ok(());
                 };
                 crate::runtime::ddl::polymorphic_resolver::ensure_model_match(
-                    CollectionModel::Config,
+                    CollectionModel::CONFIG,
                     actual_model,
                 )
             }
@@ -1014,7 +1014,7 @@ impl RedDBRuntime {
         }
         if let Some(contract) = self.inner.db.snapshot().collection_contract(collection) {
             crate::runtime::ddl::polymorphic_resolver::ensure_model_match(
-                CollectionModel::Config,
+                CollectionModel::CONFIG,
                 contract.declared_model,
             )?;
             return Ok(());
@@ -1028,8 +1028,7 @@ impl RedDBRuntime {
                 name: collection.to_string(),
                 description: None,
                 description_generated: false,
-                declared_model: CollectionModel::Config,
-                table_profile: crate::catalog::TableProfile::Standard,
+                declared_model: CollectionModel::CONFIG,
                 schema_mode: SchemaMode::Dynamic,
                 origin: ContractOrigin::Explicit,
                 version: 1,

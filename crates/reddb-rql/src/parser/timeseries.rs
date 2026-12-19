@@ -140,7 +140,7 @@ impl<'a> Parser<'a> {
         Ok(QueryExpr::CreateTable(CreateTableQuery {
             temporary: false,
             as_select: None,
-            collection_model: CollectionModel::Metrics,
+            collection_model: CollectionModel::METRICS,
             name,
             description: None,
             columns: Vec::new(),
@@ -643,7 +643,7 @@ mod tests {
         let QueryExpr::CreateTable(metrics) = query else {
             panic!("expected metrics collection");
         };
-        assert_eq!(metrics.collection_model, CollectionModel::Metrics);
+        assert_eq!(metrics.collection_model, CollectionModel::METRICS);
         assert_eq!(metrics.name, "telemetry");
         assert!(metrics.if_not_exists);
         assert_eq!(metrics.default_ttl_ms, Some(30 * 60_000));

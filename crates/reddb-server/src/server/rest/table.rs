@@ -7,7 +7,7 @@ pub(super) fn validate_table(rt: &RedDBRuntime, catalog: &Catalog, name: &str) -
     let table = db
         .collection_contract_arc(name)
         .ok_or_else(|| json_error(422, format!("Unknown collection {name}")))?;
-    if table.declared_model != crate::catalog::CollectionModel::Table
+    if table.declared_model != crate::catalog::CollectionModel::TABLE
         || spec.queue_group.is_some()
         || spec.time.is_some()
         || spec.cache_namespace.is_some()
@@ -59,7 +59,7 @@ pub(super) fn validate_table(rt: &RedDBRuntime, catalog: &Catalog, name: &str) -
                 let target = db.collection_contract_arc(&rel.target).ok_or_else(|| {
                     json_error(422, format!("Unknown target for {source}.{alias}"))
                 })?;
-                if target.declared_model == crate::catalog::CollectionModel::Table
+                if target.declared_model == crate::catalog::CollectionModel::TABLE
                     && !resolved_uniqueness_rules(&target)
                         .iter()
                         .any(|rule| rule.columns.as_slice() == std::slice::from_ref(&rel.foreign))

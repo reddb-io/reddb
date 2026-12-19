@@ -334,7 +334,7 @@ pub fn try_snapshot_store_inventory_with_declarations(
             }
             if !observe_legacy_payloads {
                 let stats = manager.stats();
-                return Ok((CollectionModel::Table, stats.total_entities, 0));
+                return Ok((CollectionModel::TABLE, stats.total_entities, 0));
             }
             let mut observations = CollectionObservations::default();
             manager.try_for_each_entity_unordered(read_bytes_max, |entity| {
@@ -373,7 +373,7 @@ fn snapshot_store_observations<E>(
             .as_ref()
             .map(|manager| observe(manager))
             .transpose()?
-            .unwrap_or((CollectionModel::Table, 0, 0));
+            .unwrap_or((CollectionModel::TABLE, 0, 0));
         let inferred_schema_mode = infer_schema_mode(inferred_model);
         let contract = collection_contract(&collection_name, contracts);
         let model = contract
@@ -727,11 +727,11 @@ impl CollectionObservations {
             self.has_timeseries,
             self.has_queue,
         ) {
-            (false, true, false, false, false) => CollectionModel::Graph,
+            (false, true, false, false, false) => CollectionModel::GRAPH,
             (false, false, true, false, false) => CollectionModel::Vector,
-            (false, false, false, true, false) => CollectionModel::TimeSeries,
+            (false, false, false, true, false) => CollectionModel::TIME_SERIES,
             (false, false, false, false, true) => CollectionModel::Queue,
-            _ => CollectionModel::Table,
+            _ => CollectionModel::TABLE,
         };
         (model, self.entities, self.cross_refs)
     }
@@ -760,13 +760,10 @@ fn collection_observations(manager: &SegmentManager) -> (CollectionModel, usize,
 
 fn infer_schema_mode(model: CollectionModel) -> SchemaMode {
     match model {
-        CollectionModel::Table => SchemaMode::Strict,
-        CollectionModel::Graph | CollectionModel::Vector => SchemaMode::SemiStructured,
-        CollectionModel::Document
-        | CollectionModel::Kv
-        | CollectionModel::Config
-        | CollectionModel::Vault => SchemaMode::Dynamic,
-        CollectionModel::TimeSeries | CollectionModel::Metrics => SchemaMode::SemiStructured,
+        CollectionModel::Table(_) => SchemaMode::Strict,
+        CollectionModel::Graph(_) | CollectionModel::Vector => SchemaMode::SemiStructured,
+        CollectionModel::Document | CollectionModel::Kv(_) => SchemaMode::Dynamic,
+        CollectionModel::TimeSeries(_) => SchemaMode::SemiStructured,
         CollectionModel::Queue | CollectionModel::Stream => SchemaMode::Dynamic,
     }
 }
@@ -791,15 +788,15 @@ fn infer_indices(
         let relevant = matches!(
             (model, metric.kind),
             (_, IndexKind::BTree)
-                | (CollectionModel::Graph, IndexKind::GraphAdjacency)
+                | (CollectionModel::GRAPH, IndexKind::GraphAdjacency)
                 | (CollectionModel::Vector, IndexKind::VectorHnsw)
                 | (CollectionModel::Vector, IndexKind::VectorInverted)
                 | (CollectionModel::Vector, IndexKind::VectorTurbo)
                 | (CollectionModel::Document, IndexKind::FullText)
                 | (CollectionModel::Document, IndexKind::DocumentPathValue)
-                | (CollectionModel::Kv, IndexKind::Hash)
-                | (CollectionModel::Config, IndexKind::Hash)
-                | (CollectionModel::Vault, IndexKind::Hash)
+                | (CollectionModel::KV, IndexKind::Hash)
+                | (CollectionModel::CONFIG, IndexKind::Hash)
+                | (CollectionModel::VAULT, IndexKind::Hash)
         );
 
         if relevant && metric.enabled {
@@ -1631,11 +1628,11 @@ mod observation_tests {
         let snapshot = snapshot_store("test", &store, None);
         assert_eq!(snapshot.summary.total_entities, 5);
         for (name, model, count, references) in [
-            ("rows", CollectionModel::Table, 1, 1),
-            ("graph", CollectionModel::Graph, 1, 0),
+            ("rows", CollectionModel::TABLE, 1, 1),
+            ("graph", CollectionModel::GRAPH, 1, 0),
             ("vectors", CollectionModel::Vector, 1, 0),
-            ("mixed", CollectionModel::Table, 2, 0),
-            ("empty", CollectionModel::Table, 0, 0),
+            ("mixed", CollectionModel::TABLE, 2, 0),
+            ("empty", CollectionModel::TABLE, 0, 0),
         ] {
             let descriptor = snapshot
                 .collections

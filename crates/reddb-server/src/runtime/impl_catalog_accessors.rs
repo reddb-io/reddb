@@ -103,11 +103,12 @@ impl RedDBRuntime {
         self.check_write(super::write_gate::WriteKind::Maintenance)?;
         let contract = self
             .inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .collection_contract_arc(collection)
             .ok_or_else(|| RedDBError::NotFound(format!("collection '{collection}'")))?;
         if !contract.append_only
-            || contract.declared_model != crate::catalog::CollectionModel::Table
+            || contract.declared_model != crate::catalog::CollectionModel::TABLE
             || crate::runtime::is_system_schema_name(&contract.name)
             || self.db().store().pager().is_none()
         {
@@ -160,7 +161,11 @@ impl RedDBRuntime {
             None,
         )?;
         Ok(Some(
-            self.inner.db.snapshot().store().checkpoint_deferred_collections(),
+            self.inner
+                .db
+                .snapshot()
+                .store()
+                .checkpoint_deferred_collections(),
         ))
     }
 
@@ -260,7 +265,8 @@ impl RedDBRuntime {
         let checkpoint_lsn = self.replication_commit_lsn();
         checkpoint_phase(started, "persist_data");
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .flush_local_after_runtime_snapshots(
                 prepared.as_ref(),
                 deferral,
@@ -368,12 +374,14 @@ impl RedDBRuntime {
             self.assert_remote_write_allowed("checkpoint upload")?;
             return self
                 .inner
-                .db.snapshot()
+                .db
+                .snapshot()
                 .upload_checkpoint_to_remote_backend(snapshot.path())
                 .map_err(|err| RedDBError::Engine(err.to_string()));
         }
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .upload_to_remote_backend()
             .map_err(|err| RedDBError::Engine(err.to_string()))
     }
@@ -421,7 +429,8 @@ impl RedDBRuntime {
 
     pub fn run_maintenance(&self) -> RedDBResult<()> {
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .run_maintenance()
             .map_err(|err| RedDBError::Internal(err.to_string()))
     }
@@ -576,7 +585,8 @@ impl RedDBRuntime {
     pub fn try_catalog(&self) -> RedDBResult<CatalogModelSnapshot> {
         if self
             .inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .store()
             .config()
             .resident_memory_bytes_max
@@ -600,7 +610,11 @@ impl RedDBRuntime {
                         .saturating_add(1),
                 }
             })?;
-        Ok(self.inner.db.snapshot().try_catalog_model_snapshot(read_bytes)?)
+        Ok(self
+            .inner
+            .db
+            .snapshot()
+            .try_catalog_model_snapshot(read_bytes)?)
     }
 
     /// Fallible catalog inventory, optionally scoped to known collection
@@ -614,17 +628,22 @@ impl RedDBRuntime {
     ) -> RedDBResult<CatalogModelSnapshot> {
         if self
             .inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .store()
             .config()
             .resident_memory_bytes_max
             .is_none()
         {
-            return Ok(self.inner.db.snapshot().try_catalog_model_snapshot_for_collections(
-                collection_names,
-                observe_legacy_payloads,
-                usize::MAX,
-            )?);
+            return Ok(self
+                .inner
+                .db
+                .snapshot()
+                .try_catalog_model_snapshot_for_collections(
+                    collection_names,
+                    observe_legacy_payloads,
+                    usize::MAX,
+                )?);
         }
         let read_bytes = usize::try_from(self.memory_budget().resolved_bytes / 16)
             .unwrap_or(usize::MAX)
@@ -642,11 +661,15 @@ impl RedDBRuntime {
                         .saturating_add(1),
                 }
             })?;
-        Ok(self.inner.db.snapshot().try_catalog_model_snapshot_for_collections(
-            collection_names,
-            observe_legacy_payloads,
-            read_bytes,
-        )?)
+        Ok(self
+            .inner
+            .db
+            .snapshot()
+            .try_catalog_model_snapshot_for_collections(
+                collection_names,
+                observe_legacy_payloads,
+                read_bytes,
+            )?)
     }
 
     pub fn catalog_consistency_report(&self) -> crate::catalog::CatalogConsistencyReport {

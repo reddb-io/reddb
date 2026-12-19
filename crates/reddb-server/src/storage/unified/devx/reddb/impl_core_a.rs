@@ -1127,7 +1127,7 @@ impl RedDB {
         let mut policies = HashMap::new();
         for contract in self.contract_cache_map().values() {
             if !contract.append_only
-                || contract.declared_model != crate::catalog::CollectionModel::Table
+                || contract.declared_model != crate::catalog::CollectionModel::TABLE
                 || crate::runtime::is_system_schema_name(&contract.name)
             {
                 continue;

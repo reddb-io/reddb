@@ -391,10 +391,10 @@ fn infer_collection_index_kind(model: CollectionModel, index_name: &str) -> Inde
         "document-pathvalue" => IndexKind::DocumentPathValue,
         "search-hybrid" => IndexKind::HybridSearch,
         _ => match model {
-            CollectionModel::Graph => IndexKind::GraphAdjacency,
+            CollectionModel::GRAPH => IndexKind::GraphAdjacency,
             CollectionModel::Vector => IndexKind::VectorHnsw,
             CollectionModel::Document => IndexKind::DocumentPathValue,
-            CollectionModel::Kv | CollectionModel::Config | CollectionModel::Vault => {
+            CollectionModel::KV | CollectionModel::CONFIG | CollectionModel::VAULT => {
                 IndexKind::Hash
             }
             _ => IndexKind::BTree,

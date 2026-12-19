@@ -516,7 +516,7 @@ fn aggregate_rows(
     let contract = db.collection_contract(&query.table);
     let declared_table = contract
         .as_ref()
-        .is_some_and(|c| c.declared_model == crate::catalog::CollectionModel::Table);
+        .is_some_and(|c| c.declared_model == crate::catalog::CollectionModel::TABLE);
     let declared_schema = contract
         .as_ref()
         .is_some_and(|contract| !contract.declared_columns.is_empty());

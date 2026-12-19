@@ -57,11 +57,11 @@ pub(super) fn try_inputs(
     });
     let document_side = match (models, join_type) {
         (
-            [Some(CollectionModel::Document), Some(CollectionModel::Table)],
+            [Some(CollectionModel::Document), Some(CollectionModel::TABLE)],
             JoinType::Inner | JoinType::RightOuter,
         ) => 0,
         (
-            [Some(CollectionModel::Table), Some(CollectionModel::Document)],
+            [Some(CollectionModel::TABLE), Some(CollectionModel::Document)],
             JoinType::Inner | JoinType::LeftOuter,
         ) => 1,
         _ => return Ok(None),

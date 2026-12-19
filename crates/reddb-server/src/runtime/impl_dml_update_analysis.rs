@@ -154,8 +154,8 @@ pub(super) fn update_cdc_item_kind(
         .map(|contract| contract.declared_model)
     {
         Some(crate::catalog::CollectionModel::Document) => "document",
-        Some(crate::catalog::CollectionModel::Kv)
-        | Some(crate::catalog::CollectionModel::Vault) => "kv",
+        Some(crate::catalog::CollectionModel::KV)
+        | Some(crate::catalog::CollectionModel::VAULT) => "kv",
         _ => "row",
     }
 }

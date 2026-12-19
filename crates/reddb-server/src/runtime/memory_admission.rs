@@ -1408,7 +1408,7 @@ mod tests {
         )
         .expect("runtime");
         let ops = crate::runtime::impl_kv::KvAtomicOps::new(&runtime);
-        let model = crate::catalog::CollectionModel::Kv;
+        let model = crate::catalog::CollectionModel::KV;
         ops.set(model, "keyed_rows", "seed", Value::Integer(0), None, false)
             .expect("keyed collection");
         runtime.refresh_memory_accounting();

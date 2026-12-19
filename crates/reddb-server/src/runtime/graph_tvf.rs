@@ -361,7 +361,14 @@ impl RedDBRuntime {
             return Ok(None);
         };
         // A real collection literally named `g.communities` always wins.
-        if self.inner.db.snapshot().store().get_collection(full).is_some() {
+        if self
+            .inner
+            .db
+            .snapshot()
+            .store()
+            .get_collection(full)
+            .is_some()
+        {
             return Ok(None);
         }
         let graph_name = &full[..dot];
@@ -374,7 +381,7 @@ impl RedDBRuntime {
         let Some(contract) = contracts.iter().find(|c| c.name == graph_name) else {
             return Ok(None);
         };
-        if contract.declared_model != crate::catalog::CollectionModel::Graph {
+        if contract.declared_model != crate::catalog::CollectionModel::GRAPH {
             return Ok(None);
         }
         let Some(view) = contract
