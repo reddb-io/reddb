@@ -517,4 +517,295 @@ mod tests {
         let top = merged.top_k(2);
         assert_eq!(top, vec![("US".to_string(), 70), ("BR".to_string(), 50)]);
     }
+
+    #[test]
+    fn hll_empty_single_precision_bounds_and_corrupt_decode() {
+        let empty = HyperLogLog::new();
+        assert_eq!(empty.count(), 0);
+        let decoded_empty = HyperLogLog::from_bytes(empty.as_bytes().to_vec()).unwrap();
+        assert_eq!(decoded_empty, empty);
+        assert_eq!(decoded_empty.count(), 0);
+
+        let mut single = HyperLogLog::new();
+        single.add(b"only-user");
+        assert_eq!(single.count(), 1);
+
+        let mut empty_plus_single = HyperLogLog::new();
+        empty_plus_single.merge(&single);
+        assert_eq!(empty_plus_single, single);
+        assert_eq!(empty_plus_single.count(), 1);
+
+        let mut single_plus_empty = single.clone();
+        single_plus_empty.merge(&empty);
+        assert_eq!(single_plus_empty, single);
+
+        // Precision bounds: [4..=18]
+        assert!(HyperLogLog::with_precision(3).is_none());
+        assert!(HyperLogLog::with_precision(19).is_none());
+        assert_eq!(HyperLogLog::with_precision(4).unwrap().precision(), 4);
+        assert_eq!(HyperLogLog::with_precision(18).unwrap().precision(), 18);
+
+        // Mismatched precision merge is a safe no-op.
+        let mut p10 = HyperLogLog::with_precision(10).unwrap();
+        p10.add(b"a");
+        let before = p10.clone();
+        let mut p12 = HyperLogLog::with_precision(12).unwrap();
+        p12.add(b"b");
+        p10.merge(&p12);
+        assert_eq!(p10, before);
+
+        // Corrupt / truncated / non-power-of-two byte buffers return None cleanly.
+        assert!(HyperLogLog::from_bytes(Vec::new()).is_none());
+        assert!(HyperLogLog::from_bytes(vec![0u8; 8]).is_none()); // precision 3 (< MIN)
+        assert!(HyperLogLog::from_bytes(vec![0u8; 100]).is_none()); // not power of two
+        assert!(HyperLogLog::from_bytes(vec![0u8; 1 << 19]).is_none()); // precision 19 (> MAX)
+    }
+
+    #[test]
+    fn hll_merge_is_associative_commutative_and_idempotent() {
+        let mut a = HyperLogLog::with_precision(12).unwrap();
+        let mut b = HyperLogLog::with_precision(12).unwrap();
+        let mut c = HyperLogLog::with_precision(12).unwrap();
+        for i in 0..300u64 {
+            a.add(format!("u-{i}").as_bytes());
+        }
+        for i in 150..450u64 {
+            b.add(format!("u-{i}").as_bytes());
+        }
+        for i in 300..600u64 {
+            c.add(format!("u-{i}").as_bytes());
+        }
+
+        // Commutativity: merge(a, b) == merge(b, a)
+        let mut ab = a.clone();
+        ab.merge(&b);
+        let mut ba = b.clone();
+        ba.merge(&a);
+        assert_eq!(ab, ba);
+
+        // Associativity: merge(merge(a, b), c) == merge(a, merge(b, c))
+        let mut ab_c = ab.clone();
+        ab_c.merge(&c);
+
+        let mut bc = b.clone();
+        bc.merge(&c);
+        let mut a_bc = a.clone();
+        a_bc.merge(&bc);
+        assert_eq!(ab_c, a_bc);
+
+        // Idempotence: merge(a, a) == a
+        let mut aa = a.clone();
+        aa.merge(&a);
+        assert_eq!(aa, a);
+    }
+
+    #[test]
+    fn tdigest_empty_single_extremes_and_corrupt_decode() {
+        let empty = TDigest::new();
+        assert!(empty.is_empty());
+        assert_eq!(empty.quantile(0.5), None);
+        let decoded_empty = TDigest::from_bytes(&empty.to_bytes()).unwrap();
+        assert!(decoded_empty.is_empty());
+        assert_eq!(decoded_empty.quantile(0.5), None);
+
+        // Non-finite values and non-positive weights are ignored.
+        let mut filtered = TDigest::new();
+        filtered.add(f64::NAN);
+        filtered.add(f64::INFINITY);
+        filtered.add(f64::NEG_INFINITY);
+        filtered.add_weighted(10.0, 0.0);
+        filtered.add_weighted(10.0, -2.5);
+        assert!(filtered.is_empty());
+
+        // Single element + empty merge identity.
+        let mut single = TDigest::new();
+        single.add(42.5);
+        assert!(!single.is_empty());
+        assert_eq!(single.quantile(0.0), Some(42.5));
+        assert_eq!(single.quantile(0.5), Some(42.5));
+        assert_eq!(single.quantile(1.0), Some(42.5));
+        assert_eq!(single.quantile(-1.0), Some(42.5));
+        assert_eq!(single.quantile(2.0), Some(42.5));
+
+        let mut empty_plus_single = TDigest::new();
+        empty_plus_single.merge(&single);
+        assert_eq!(empty_plus_single.quantile(0.5), Some(42.5));
+
+        let mut single_plus_empty = single.clone();
+        single_plus_empty.merge(&empty);
+        assert_eq!(single_plus_empty.quantile(0.5), Some(42.5));
+
+        // Corrupt / truncated binary blobs return None cleanly.
+        assert!(TDigest::from_bytes(&[]).is_none());
+        assert!(TDigest::from_bytes(b"NOPE").is_none());
+        let valid = single.to_bytes();
+        assert!(TDigest::from_bytes(&valid[..20]).is_none()); // truncated header
+        assert!(TDigest::from_bytes(&valid[..valid.len() - 4]).is_none()); // truncated centroid
+        let mut trailing = valid.clone();
+        trailing.push(0xAA);
+        assert!(TDigest::from_bytes(&trailing).is_none()); // trailing byte
+
+        let mut bad_magic = valid.clone();
+        bad_magic[0] = b'X';
+        assert!(TDigest::from_bytes(&bad_magic).is_none());
+
+        let mut zero_compression = valid.clone();
+        zero_compression[4..12].copy_from_slice(&0.0f64.to_le_bytes());
+        assert!(TDigest::from_bytes(&zero_compression).is_none());
+
+        let mut nan_mean = valid.clone();
+        nan_mean[40..48].copy_from_slice(&f64::NAN.to_le_bytes());
+        assert!(TDigest::from_bytes(&nan_mean).is_none());
+
+        let mut zero_weight = valid;
+        zero_weight[48..56].copy_from_slice(&0.0f64.to_le_bytes());
+        assert!(TDigest::from_bytes(&zero_weight).is_none());
+    }
+
+    #[test]
+    fn tdigest_merge_associativity_and_commutativity() {
+        let mut a = TDigest::new();
+        let mut b = TDigest::new();
+        let mut c = TDigest::new();
+        let mut direct = TDigest::new();
+        for i in 1..=300 {
+            a.add(i as f64);
+            direct.add(i as f64);
+        }
+        for i in 301..=600 {
+            b.add(i as f64);
+            direct.add(i as f64);
+        }
+        for i in 601..=900 {
+            c.add(i as f64);
+            direct.add(i as f64);
+        }
+
+        // Commutativity: merge(a, b) vs merge(b, a)
+        let mut ab = a.clone();
+        ab.merge(&b);
+        let mut ba = b.clone();
+        ba.merge(&a);
+        for q in [0.0, 0.25, 0.5, 0.75, 0.95, 1.0] {
+            let lhs = ab.quantile(q).unwrap();
+            let rhs = ba.quantile(q).unwrap();
+            assert!(
+                (lhs - rhs).abs() <= 2.0,
+                "commutativity drift at q={q}: lhs={lhs}, rhs={rhs}"
+            );
+        }
+
+        // Associativity: merge(merge(a, b), c) vs merge(a, merge(b, c)) vs direct
+        let mut ab_c = ab.clone();
+        ab_c.merge(&c);
+
+        let mut bc = b.clone();
+        bc.merge(&c);
+        let mut a_bc = a.clone();
+        a_bc.merge(&bc);
+
+        assert_eq!(ab_c.quantile(0.0), Some(1.0));
+        assert_eq!(a_bc.quantile(0.0), Some(1.0));
+        assert_eq!(ab_c.quantile(1.0), Some(900.0));
+        assert_eq!(a_bc.quantile(1.0), Some(900.0));
+        for q in [0.1, 0.5, 0.9, 0.99] {
+            let v1 = ab_c.quantile(q).unwrap();
+            let v2 = a_bc.quantile(q).unwrap();
+            let v_direct = direct.quantile(q).unwrap();
+            assert!(
+                (v1 - v2).abs() <= 5.0,
+                "associativity drift at q={q}: ab_c={v1}, a_bc={v2}"
+            );
+            assert!(
+                (v1 - v_direct).abs() <= 10.0,
+                "merged vs direct drift at q={q}: merged={v1}, direct={v_direct}"
+            );
+        }
+    }
+
+    #[test]
+    fn topk_empty_single_tiebreak_eviction_merge_and_corrupt_decode() {
+        let mut empty = SpaceSavingTopK::new();
+        assert!(empty.top_k(5).is_empty());
+        empty.add("ignored".into(), 0);
+        assert!(empty.top_k(5).is_empty());
+        let decoded_empty = SpaceSavingTopK::from_bytes(&empty.to_bytes()).unwrap();
+        assert!(decoded_empty.top_k(5).is_empty());
+
+        // Single element + tie-breaking (lexicographical ascending on equal counts).
+        let mut tied = SpaceSavingTopK::new();
+        tied.add("charlie".into(), 10);
+        tied.add("alpha".into(), 10);
+        tied.add("bravo".into(), 10);
+        assert_eq!(
+            tied.top_k(3),
+            vec![
+                ("alpha".to_string(), 10),
+                ("bravo".to_string(), 10),
+                ("charlie".to_string(), 10),
+            ]
+        );
+
+        // Associativity and commutativity for merges within capacity.
+        let mut a = SpaceSavingTopK::new();
+        a.add("x".into(), 5);
+        a.add("y".into(), 3);
+        let mut b = SpaceSavingTopK::new();
+        b.add("y".into(), 4);
+        b.add("z".into(), 2);
+        let mut c = SpaceSavingTopK::new();
+        c.add("x".into(), 2);
+        c.add("z".into(), 6);
+
+        let mut ab = a.clone();
+        ab.merge(&b);
+        let mut ba = b.clone();
+        ba.merge(&a);
+        assert_eq!(ab.top_k(10), ba.top_k(10));
+
+        let mut ab_c = ab;
+        ab_c.merge(&c);
+        let mut bc = b;
+        bc.merge(&c);
+        let mut a_bc = a;
+        a_bc.merge(&bc);
+        assert_eq!(ab_c.top_k(10), a_bc.top_k(10));
+        assert_eq!(
+            ab_c.top_k(3),
+            vec![
+                ("z".to_string(), 8),
+                ("x".to_string(), 7),
+                ("y".to_string(), 7),
+            ]
+        );
+
+        // Bounded eviction preserves heavy hitters when distinct items exceed capacity.
+        let mut bounded = SpaceSavingTopK::with_capacity(16);
+        bounded.add("heavy_1".into(), 500);
+        bounded.add("heavy_2".into(), 300);
+        bounded.add("heavy_3".into(), 200);
+        for i in 0..40 {
+            bounded.add(format!("noise_{i}"), 1);
+        }
+        let top3 = bounded.top_k(3);
+        assert_eq!(
+            top3.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+            vec!["heavy_1", "heavy_2", "heavy_3"]
+        );
+
+        // Corrupt / truncated binary blobs return None cleanly.
+        assert!(SpaceSavingTopK::from_bytes(&[]).is_none());
+        assert!(SpaceSavingTopK::from_bytes(b"BAD!").is_none());
+        let valid = tied.to_bytes();
+        assert!(SpaceSavingTopK::from_bytes(&valid[..8]).is_none()); // truncated header
+        assert!(SpaceSavingTopK::from_bytes(&valid[..valid.len() - 4]).is_none()); // truncated entry
+        let mut bad_utf8 = Vec::new();
+        bad_utf8.extend_from_slice(TOPK_MAGIC);
+        bad_utf8.extend_from_slice(&16u32.to_le_bytes()); // capacity
+        bad_utf8.extend_from_slice(&1u32.to_le_bytes()); // len = 1
+        bad_utf8.extend_from_slice(&2u32.to_le_bytes()); // slen = 2
+        bad_utf8.extend_from_slice(&[0xFF, 0xFE]); // invalid UTF-8
+        bad_utf8.extend_from_slice(&1u64.to_le_bytes()); // count
+        assert!(SpaceSavingTopK::from_bytes(&bad_utf8).is_none());
+    }
 }
