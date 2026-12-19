@@ -260,6 +260,35 @@ fn render_queue_command(qc: &QueueCommand) -> String {
                 rendered.join(", ")
             )
         }
+        QueueCommand::GroupSeek {
+            queue,
+            group,
+            target,
+        } => {
+            let target_sql = match target {
+                crate::ast::QueueGroupSeekTarget::Earliest => "EARLIEST".to_string(),
+                crate::ast::QueueGroupSeekTarget::Latest => "LATEST".to_string(),
+                crate::ast::QueueGroupSeekTarget::Offset(n) => {
+                    if *n > i64::MAX as u64 {
+                        format!("OFFSET '{n}'")
+                    } else {
+                        format!("OFFSET {n}")
+                    }
+                }
+                crate::ast::QueueGroupSeekTarget::Position(p) => {
+                    if *p > i64::MAX as u64 {
+                        format!("POSITION '{p}'")
+                    } else {
+                        format!("POSITION {p}")
+                    }
+                }
+            };
+            format!(
+                "QUEUE GROUP SEEK {} {} TO {target_sql}",
+                render_identifier(queue),
+                render_identifier(group)
+            )
+        }
         _ => String::new(),
     }
 }

@@ -314,6 +314,7 @@ fn query_expr_capability(expr: &reddb_rql::ast::QueryExpr) -> McpCapability {
             | QueueCommand::Pop { .. }
             | QueueCommand::Purge { .. }
             | QueueCommand::GroupCreate { .. }
+            | QueueCommand::GroupSeek { .. }
             | QueueCommand::GroupRead { .. }
             | QueueCommand::Claim { .. }
             | QueueCommand::Ack { .. }

@@ -586,7 +586,8 @@ impl RedDBRuntime {
                     | QueueCommand::Pending { queue, .. } => (queue.as_str(), "queue:peek"),
                     QueueCommand::Ack { queue, .. }
                     | QueueCommand::AckBatch { queue, .. }
-                    | QueueCommand::Extend { queue, .. } => (queue.as_str(), "queue:ack"),
+                    | QueueCommand::Extend { queue, .. }
+                    | QueueCommand::GroupSeek { queue, .. } => (queue.as_str(), "queue:ack"),
                     QueueCommand::Nack {
                         queue, delay_ms, ..
                     } => {

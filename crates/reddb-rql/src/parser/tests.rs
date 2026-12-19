@@ -8193,6 +8193,65 @@ fn queue_lease_durability_ddl_parses_for_create_and_alter() {
 }
 
 #[test]
+fn queue_group_seek_ddl_parses_all_targets() {
+    use crate::ast::QueueGroupSeekTarget;
+    for (sql, expected) in [
+        (
+            "QUEUE GROUP SEEK events analytics TO EARLIEST",
+            QueueGroupSeekTarget::Earliest,
+        ),
+        (
+            "QUEUE GROUP SEEK events analytics TO BEGINNING",
+            QueueGroupSeekTarget::Earliest,
+        ),
+        (
+            "QUEUE GROUP SEEK events analytics EARLIEST",
+            QueueGroupSeekTarget::Earliest,
+        ),
+        (
+            "QUEUE GROUP SEEK events analytics TO LATEST",
+            QueueGroupSeekTarget::Latest,
+        ),
+        (
+            "QUEUE GROUP SEEK events analytics TO END",
+            QueueGroupSeekTarget::Latest,
+        ),
+        (
+            "QUEUE GROUP SEEK events analytics TO OFFSET 0",
+            QueueGroupSeekTarget::Offset(0),
+        ),
+        (
+            "QUEUE GROUP SEEK events analytics TO OFFSET 42",
+            QueueGroupSeekTarget::Offset(42),
+        ),
+        (
+            "QUEUE GROUP SEEK events analytics TO POSITION 4294967300",
+            QueueGroupSeekTarget::Position(4_294_967_300),
+        ),
+        (
+            "QUEUE GROUP SEEK events analytics TO POSITION '9223372036854775817'",
+            QueueGroupSeekTarget::Position(9_223_372_036_854_775_817),
+        ),
+    ] {
+        let parsed = parse(sql).unwrap_or_else(|e| panic!("failed to parse `{sql}`: {e}"));
+        assert!(
+            matches!(
+                parsed,
+                QueryExpr::QueueCommand(QueueCommand::GroupSeek {
+                    ref queue,
+                    ref group,
+                    target,
+                }) if queue == "events" && group == "analytics" && target == expected
+            ),
+            "unexpected AST for `{sql}`: {parsed:?}"
+        );
+    }
+    assert!(parse("QUEUE GROUP SEEK events analytics TO OFFSET -1").is_err());
+    assert!(parse("QUEUE GROUP SEEK events analytics TO POSITION -5").is_err());
+    assert!(parse("QUEUE GROUP SEEK events analytics TO NOWHERE").is_err());
+}
+
+#[test]
 fn hash_is_a_column_in_dex_migrations_and_queries() {
     let QueryExpr::CreateTable(table) = parse(
         "CREATE TABLE password (email TEXT NOT NULL PRIMARY KEY, \

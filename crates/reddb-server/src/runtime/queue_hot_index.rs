@@ -16,6 +16,7 @@
 //!   queue under a few MiB).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Bound;
 use std::sync::Arc;
 
 use parking_lot::{Mutex, RwLock};
@@ -64,6 +65,34 @@ struct ReadyOrderCache {
     has_ordering_keys: bool,
 }
 
+/// Per-group O(1) contiguous committed offset watermark for Fanout queues.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct HotGroupOffset {
+    /// Highest contiguous committed `(position, message_id)` for this group.
+    pub watermark: Option<(u64, MessageId)>,
+    /// Durable `queue_group_offset_lc` (plus any deferred-delete absorbed
+    /// `queue_acked_lc`) entity IDs to delete on the next watermark advance.
+    pub entity_ids: Vec<EntityId>,
+}
+
+/// Planned O(1) watermark advance for a Fanout consumer group ACK batch.
+#[derive(Debug, Clone)]
+pub(crate) struct FanoutAckWatermarkPlan {
+    /// Updated contiguous watermark when advancing past one or more messages.
+    pub new_watermark: Option<(u64, MessageId)>,
+    /// Superseded `queue_group_offset_lc` + absorbed `queue_acked_lc` rows
+    /// eligible for immediate deletion in this publication.
+    pub delete_meta_eids: Vec<EntityId>,
+    /// Superseded/absorbed meta rows that were inserted earlier inside the same
+    /// coalesced publication and must be deleted on the next advance instead.
+    pub deferred_delete_eids: Vec<EntityId>,
+    /// Out-of-order acked IDs strictly above `new_watermark` that require
+    /// temporary `queue_acked_lc` rows until the gap closes.
+    pub residual_acked_ids: Vec<MessageId>,
+    /// Previously out-of-order `acked_by_group` IDs absorbed by `new_watermark`.
+    pub absorbed_acked_ids: Vec<MessageId>,
+}
+
 #[derive(Debug, Default)]
 struct PendingMetaCache {
     by_delivery: HashMap<DeliveryId, HotPendingEntry>,
@@ -72,8 +101,11 @@ struct PendingMetaCache {
     pending_msg_ids: HashSet<MessageId>,
     /// Pending message IDs per group (Fanout-mode exclusion).
     pending_by_group: HashMap<String, HashSet<MessageId>>,
-    /// Acked message IDs per group (Fanout-mode exclusion).
-    acked_by_group: HashMap<String, HashSet<MessageId>>,
+    /// Out-of-order / legacy acked message IDs per group (Fanout-mode exclusion),
+    /// storing their `red.queue.meta` entity IDs for compaction into watermarks.
+    acked_by_group: HashMap<String, HashMap<MessageId, Vec<EntityId>>>,
+    /// Per-group O(1) contiguous committed offset watermarks (Fanout mode).
+    group_offsets: HashMap<String, HotGroupOffset>,
     /// Durable `queue_attempts_lc` rows keyed by `(group, message_id)`.
     attempts_by_key: HashMap<(String, MessageId), (u32, Vec<EntityId>)>,
     /// Extra per-message meta rows (`queue_pending` legacy, `queue_retry`,
@@ -180,8 +212,8 @@ impl PendingMetaCache {
         self.attempts_by_key
             .retain(|(_, mid), _| *mid != message_id);
         self.extra_meta_by_msg.remove(&message_id);
-        for set in self.acked_by_group.values_mut() {
-            set.remove(&message_id);
+        for map in self.acked_by_group.values_mut() {
+            map.remove(&message_id);
         }
     }
 }
@@ -192,6 +224,7 @@ impl PendingMetaCache {
 pub(crate) struct PendingSeed {
     pub pending: Vec<HotPendingEntry>,
     pub acked_by_group: Vec<(String, MessageId, EntityId)>,
+    pub group_offsets: Vec<(String, u64, MessageId, EntityId)>,
     pub attempts: Vec<(String, MessageId, u32, EntityId)>,
     pub extra_meta: Vec<(MessageId, EntityId)>,
     pub has_legacy_pending: bool,
@@ -224,6 +257,31 @@ struct QueueHotState {
     positions: Option<PositionBounds>,
     ready: Option<ReadyOrderCache>,
     pending: Option<PendingMetaCache>,
+    /// Lowest reserved position of each currently in-flight `Push`/`PushBatch`
+    /// that has not yet completed `record_pushed`. Prevents Fanout reads and
+    /// O(1) watermark advances from racing ahead of an earlier concurrent push.
+    pending_pushes: BTreeMap<u64, u32>,
+}
+
+/// RAII guard holding an in-flight push's lowest reserved position in
+/// `QueueHotState::pending_pushes` until `record_pushed` completes (or until
+/// error unwinding).
+pub(crate) struct PushPositionGuard {
+    slot: Arc<Mutex<QueueHotState>>,
+    min_pos: u64,
+}
+
+impl Drop for PushPositionGuard {
+    fn drop(&mut self) {
+        let mut state = self.slot.lock();
+        if let Some(count) = state.pending_pushes.get_mut(&self.min_pos) {
+            if *count <= 1 {
+                state.pending_pushes.remove(&self.min_pos);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
 }
 
 /// Runtime-owned, per-queue lock-striped hot index.
@@ -284,7 +342,9 @@ impl QueueHotIndex {
         self.volatile.invalidate_queue(queue);
         if let Some(slot) = self.queues.read().get(queue).cloned() {
             let mut state = slot.lock();
+            let pending_pushes = std::mem::take(&mut state.pending_pushes);
             *state = QueueHotState::default();
+            state.pending_pushes = pending_pushes;
         }
     }
 
@@ -313,7 +373,10 @@ impl QueueHotIndex {
         self.volatile.invalidate_all();
         let slots: Vec<_> = self.queues.read().values().cloned().collect();
         for slot in slots {
-            *slot.lock() = QueueHotState::default();
+            let mut state = slot.lock();
+            let pending_pushes = std::mem::take(&mut state.pending_pushes);
+            *state = QueueHotState::default();
+            state.pending_pushes = pending_pushes;
         }
     }
 
@@ -391,9 +454,9 @@ impl QueueHotIndex {
         side: QueueSide,
         count: usize,
         seed_bounds: impl FnOnce() -> Result<Option<(u64, u64)>, crate::RedDBError>,
-    ) -> Result<Vec<u64>, crate::RedDBError> {
+    ) -> Result<(Vec<u64>, Option<PushPositionGuard>), crate::RedDBError> {
         if count == 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
         let current_resident = store.get_collection(queue).map_or(0, |m| m.count());
         let slot = self.slot(queue);
@@ -451,7 +514,10 @@ impl QueueHotIndex {
             .observed_count
             .max(current_resident)
             .saturating_add(count);
-        Ok(out)
+        let min_pos = out.iter().copied().min().expect("count > 0");
+        *state.pending_pushes.entry(min_pos).or_insert(0) += 1;
+        drop(state);
+        Ok((out, Some(PushPositionGuard { slot, min_pos })))
     }
 
     // ------------------------------------------------------------------
@@ -587,8 +653,18 @@ impl QueueHotIndex {
                 .acked_by_group
                 .entry(group)
                 .or_default()
-                .insert(msg_id);
+                .entry(msg_id)
+                .or_default()
+                .push(eid);
             cache.extra_meta_by_msg.entry(msg_id).or_default().push(eid);
+        }
+        for (group, pos, msg_id, eid) in seed.group_offsets {
+            let entry = cache.group_offsets.entry(group).or_default();
+            entry.watermark = Some(match entry.watermark {
+                Some(prev) => prev.max((pos, msg_id)),
+                None => (pos, msg_id),
+            });
+            entry.entity_ids.push(eid);
         }
         for (group, msg_id, attempts, eid) in seed.attempts {
             let entry = cache
@@ -653,14 +729,36 @@ impl QueueHotIndex {
                         || pending
                             .acked_by_group
                             .get(group)
-                            .is_some_and(|set| set.contains(&id))
+                            .is_some_and(|map| map.contains_key(&id))
                 }
             }
         };
 
+        let start_bound = match fanout_group.and_then(|g| {
+            pending
+                .group_offsets
+                .get(g)
+                .and_then(|offset| offset.watermark)
+        }) {
+            Some(wm) => Bound::Excluded(wm),
+            None => Bound::Unbounded,
+        };
+        let fanout_frontier = if fanout_group.is_some() {
+            state.pending_pushes.first_key_value().map(|(&pos, _)| pos)
+        } else {
+            None
+        };
+
         match side {
             QueueSide::Left => {
-                for &(_, id) in ready.entries.keys() {
+                for &(pos, id) in ready
+                    .entries
+                    .range((start_bound, Bound::Unbounded))
+                    .map(|(k, _)| k)
+                {
+                    if fanout_frontier.is_some_and(|f| pos >= f) {
+                        break;
+                    }
                     if !is_excluded(id) {
                         ids.push(id);
                         if ids.len() >= limit {
@@ -670,7 +768,15 @@ impl QueueHotIndex {
                 }
             }
             QueueSide::Right => {
-                for &(_, id) in ready.entries.keys().rev() {
+                for &(pos, id) in ready
+                    .entries
+                    .range((start_bound, Bound::Unbounded))
+                    .rev()
+                    .map(|(k, _)| k)
+                {
+                    if fanout_frontier.is_some_and(|f| pos >= f) {
+                        continue;
+                    }
                     if !is_excluded(id) {
                         ids.push(id);
                         if ids.len() >= limit {
@@ -811,6 +917,273 @@ impl QueueHotIndex {
         None
     }
 
+    /// Select up to `limit` available Fanout `(message_id, position)` pairs
+    /// starting strictly after `group`'s O(1) committed watermark.
+    pub(crate) fn select_fanout_candidates_with_positions(
+        &self,
+        queue: &str,
+        group: &str,
+        reserved: &HashSet<MessageId>,
+        limit: usize,
+    ) -> Option<(Vec<(MessageId, u64)>, bool, bool, bool)> {
+        let slot = self.queues.read().get(queue).cloned()?;
+        let state = slot.lock();
+        let ready = state.ready.as_ref()?;
+        let pending = state.pending.as_ref()?;
+
+        let start_bound = match pending.group_offsets.get(group).and_then(|o| o.watermark) {
+            Some(wm) => Bound::Excluded(wm),
+            None => Bound::Unbounded,
+        };
+        let push_frontier = state.pending_pushes.first_key_value().map(|(&pos, _)| pos);
+        let mut out = Vec::with_capacity(limit);
+        for &(pos, id) in ready
+            .entries
+            .range((start_bound, Bound::Unbounded))
+            .map(|(k, _)| k)
+        {
+            if push_frontier.is_some_and(|f| pos >= f) {
+                break;
+            }
+            if reserved.contains(&id)
+                || pending
+                    .pending_by_group
+                    .get(group)
+                    .is_some_and(|set| set.contains(&id))
+                || pending
+                    .acked_by_group
+                    .get(group)
+                    .is_some_and(|map| map.contains_key(&id))
+            {
+                continue;
+            }
+            out.push((id, pos));
+            if out.len() >= limit {
+                break;
+            }
+        }
+        let needs_refill = out.len() < limit && !ready.complete;
+        Some((
+            out,
+            ready.has_delayed,
+            ready.has_ordering_keys,
+            needs_refill,
+        ))
+    }
+
+    /// Compute an O(1) contiguous watermark advance for `group` when ACKing
+    /// `acked_msg_ids`. Returns `None` if `ready` or `pending` is unseeded or
+    /// any acked message falls outside the cached gap-free ready prefix.
+    pub(crate) fn plan_fanout_ack_watermark(
+        &self,
+        queue: &str,
+        group: &str,
+        acked_msg_ids: &[MessageId],
+        previous_inserted_eids: &HashSet<EntityId>,
+        previous_deleted_eids: &HashSet<EntityId>,
+    ) -> Option<FanoutAckWatermarkPlan> {
+        let slot = self.queues.read().get(queue).cloned()?;
+        let state = slot.lock();
+        let ready = state.ready.as_ref()?;
+        let pending = state.pending.as_ref()?;
+
+        // Every acked ID must reside in the gap-free ready prefix so we never
+        // advance a watermark across an uncached gap.
+        if !acked_msg_ids
+            .iter()
+            .all(|id| ready.id_to_pos.contains_key(id))
+        {
+            return None;
+        }
+
+        let cur_offset = pending.group_offsets.get(group);
+        let cur_wm = cur_offset.and_then(|o| o.watermark);
+        let cur_acked = pending.acked_by_group.get(group);
+        let new_set: HashSet<MessageId> = acked_msg_ids.iter().copied().collect();
+
+        let start_bound = match cur_wm {
+            Some(wm) => Bound::Excluded(wm),
+            None => Bound::Unbounded,
+        };
+        let push_frontier = state.pending_pushes.first_key_value().map(|(&pos, _)| pos);
+        let mut advanced_wm: Option<(u64, MessageId)> = None;
+        let mut absorbed_new: HashSet<MessageId> = HashSet::new();
+        let mut absorbed_old: Vec<MessageId> = Vec::new();
+        for &(pos, id) in ready
+            .entries
+            .range((start_bound, Bound::Unbounded))
+            .map(|(k, _)| k)
+        {
+            if push_frontier.is_some_and(|f| pos >= f) {
+                break;
+            }
+            if new_set.contains(&id) {
+                advanced_wm = Some((pos, id));
+                absorbed_new.insert(id);
+                if cur_acked.is_some_and(|m| m.contains_key(&id)) {
+                    absorbed_old.push(id);
+                }
+            } else if cur_acked.is_some_and(|m| m.contains_key(&id)) {
+                advanced_wm = Some((pos, id));
+                absorbed_old.push(id);
+            } else {
+                break;
+            }
+        }
+
+        let mut residual_acked_ids = Vec::new();
+        for &id in acked_msg_ids {
+            if absorbed_new.contains(&id) {
+                continue;
+            }
+            let pos = ready.id_to_pos[&id];
+            if cur_wm.is_some_and(|wm| (pos, id) <= wm) {
+                continue;
+            }
+            residual_acked_ids.push(id);
+        }
+
+        let mut delete_meta_eids = Vec::new();
+        let mut deferred_delete_eids = Vec::new();
+        if advanced_wm.is_some() {
+            let mut candidates = Vec::new();
+            if let Some(offset) = cur_offset {
+                candidates.extend_from_slice(&offset.entity_ids);
+            }
+            if let Some(acked_map) = cur_acked {
+                for &old_id in &absorbed_old {
+                    if let Some(eids) = acked_map.get(&old_id) {
+                        candidates.extend_from_slice(eids);
+                    }
+                }
+            }
+            candidates.sort_unstable_by_key(|e| e.raw());
+            candidates.dedup();
+            for eid in candidates {
+                if previous_deleted_eids.contains(&eid) {
+                    continue;
+                }
+                if previous_inserted_eids.contains(&eid) {
+                    deferred_delete_eids.push(eid);
+                } else {
+                    delete_meta_eids.push(eid);
+                }
+            }
+        }
+
+        Some(FanoutAckWatermarkPlan {
+            new_watermark: advanced_wm,
+            delete_meta_eids,
+            deferred_delete_eids,
+            residual_acked_ids,
+            absorbed_acked_ids: absorbed_old,
+        })
+    }
+
+    /// Apply a planned Fanout watermark ACK commit to `PendingMetaCache`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_fanout_watermark_ack(
+        &self,
+        queue: &str,
+        group: &str,
+        removed_deliveries: &[HotPendingEntry],
+        new_watermark: Option<(u64, MessageId)>,
+        new_watermark_eid: Option<EntityId>,
+        deferred_delete_eids: &[EntityId],
+        absorbed_acked_ids: &[MessageId],
+        residual_acked: &[(MessageId, EntityId)],
+    ) {
+        let Some(slot) = self.queues.read().get(queue).cloned() else {
+            return;
+        };
+        let mut state = slot.lock();
+        let Some(pending) = state.pending.as_mut() else {
+            return;
+        };
+        for entry in removed_deliveries {
+            let _ = pending.remove_by_delivery(&entry.delivery_id);
+            pending
+                .attempts_by_key
+                .remove(&(entry.group.clone(), entry.message_id));
+        }
+        if !absorbed_acked_ids.is_empty() {
+            if let Some(acked_map) = pending.acked_by_group.get_mut(group) {
+                for &mid in absorbed_acked_ids {
+                    acked_map.remove(&mid);
+                }
+                if acked_map.is_empty() {
+                    pending.acked_by_group.remove(group);
+                }
+            }
+        }
+        for &(mid, eid) in residual_acked {
+            pending
+                .acked_by_group
+                .entry(group.to_string())
+                .or_default()
+                .entry(mid)
+                .or_default()
+                .push(eid);
+            pending.extra_meta_by_msg.entry(mid).or_default().push(eid);
+        }
+        if let Some(wm) = new_watermark {
+            let mut entity_ids = deferred_delete_eids.to_vec();
+            if let Some(eid) = new_watermark_eid {
+                entity_ids.push(eid);
+            }
+            pending.group_offsets.insert(
+                group.to_string(),
+                HotGroupOffset {
+                    watermark: Some(wm),
+                    entity_ids,
+                },
+            );
+        }
+    }
+
+    /// Apply a durable `QUEUE GROUP SEEK` cursor move for `(queue, group)`.
+    pub(crate) fn apply_group_seek(
+        &self,
+        queue: &str,
+        group: &str,
+        new_watermark: Option<(u64, MessageId)>,
+        new_watermark_eid: Option<EntityId>,
+    ) {
+        self.volatile.invalidate_fanout_group(queue, group);
+        let Some(slot) = self.queues.read().get(queue).cloned() else {
+            return;
+        };
+        let mut state = slot.lock();
+        let Some(pending) = state.pending.as_mut() else {
+            return;
+        };
+        let group_deliveries: Vec<DeliveryId> = pending
+            .by_delivery
+            .values()
+            .filter(|e| e.group == group)
+            .map(|e| e.delivery_id.clone())
+            .collect();
+        for did in group_deliveries {
+            let _ = pending.remove_by_delivery(&did);
+        }
+        pending.attempts_by_key.retain(|(g, _), _| g != group);
+        pending.acked_by_group.remove(group);
+        match new_watermark {
+            Some(wm) => {
+                pending.group_offsets.insert(
+                    group.to_string(),
+                    HotGroupOffset {
+                        watermark: Some(wm),
+                        entity_ids: new_watermark_eid.into_iter().collect(),
+                    },
+                );
+            }
+            None => {
+                pending.group_offsets.remove(group);
+            }
+        }
+    }
+
     /// Apply durable ACK removals to both `ready` and `pending` caches for `queue`.
     pub(crate) fn record_acked(
         &self,
@@ -829,12 +1202,14 @@ impl QueueHotIndex {
                     pending
                         .attempts_by_key
                         .remove(&(entry.group.clone(), entry.message_id));
-                    pending
+                    let eids = pending
                         .acked_by_group
                         .entry(entry.group.clone())
                         .or_default()
-                        .insert(entry.message_id);
+                        .entry(entry.message_id)
+                        .or_default();
                     if let Some(eid) = fanout_acked_eid {
+                        eids.push(*eid);
                         pending
                             .extra_meta_by_msg
                             .entry(entry.message_id)

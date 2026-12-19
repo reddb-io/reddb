@@ -32,6 +32,15 @@ const QUEUE_META_COLLECTION: &str = super::queue_storage_index::META_COLLECTION;
 const KIND_PENDING_LC: &str = "queue_pending_lc";
 const KIND_ACKED_LC: &str = "queue_acked_lc";
 const KIND_ATTEMPTS_LC: &str = "queue_attempts_lc";
+pub(super) const KIND_GROUP_OFFSET_LC: &str = "queue_group_offset_lc";
+
+/// Result of repositioning a Fanout consumer group's O(1) offset watermark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GroupSeekOutcome {
+    pub committed_position: u64,
+    pub committed_offset: u64,
+    pub lag: u64,
+}
 
 /// Legacy meta-row kind written by the pre-lifecycle delivery path
 /// (`impl_queue::save_queue_pending`). The lifecycle adapter reads these
@@ -329,6 +338,7 @@ impl PrimaryQueueStore {
         let mut rows = crate::storage::unified::store::RowPublication::default();
         let mut acked_hot = Vec::with_capacity(targets.len());
         let mut acked_ids = Vec::with_capacity(targets.len());
+        let mut fanout_deliveries = Vec::new();
         for target in targets {
             let msg_id = target.entry.message_id;
             if fanout {
@@ -337,19 +347,7 @@ impl PrimaryQueueStore {
                 for id in target.fanout_attempts_deletes {
                     rows.deletes.push((QUEUE_META_COLLECTION.to_string(), id));
                 }
-                let acked_eid = store.next_entity_id();
-                let fields = HashMap::from([
-                    ("kind".into(), Value::text(KIND_ACKED_LC)),
-                    ("queue".into(), Value::text(queue)),
-                    ("group".into(), Value::text(group)),
-                    ("message_id".into(), Value::UnsignedInteger(msg_id)),
-                ]);
-                rows.inserts.push((
-                    QUEUE_META_COLLECTION.to_string(),
-                    queue_meta_entity_with_id(acked_eid, fields),
-                    None,
-                ));
-                acked_hot.push((target.entry, Some(acked_eid)));
+                fanout_deliveries.push(target.entry);
             } else {
                 rows.deletes
                     .push((queue.to_string(), EntityId::new(msg_id)));
@@ -360,13 +358,178 @@ impl PrimaryQueueStore {
             }
             acked_ids.push(msg_id);
         }
+        let fanout_hot_plan = if fanout {
+            Some(self.plan_and_emit_fanout_ack_rows(
+                store,
+                queue,
+                group,
+                &acked_ids,
+                fanout_deliveries,
+                previous,
+                &mut rows,
+            ))
+        } else {
+            None
+        };
         if Self::deletes_overlap_previous(&rows.deletes, previous) {
             return Err(QueueStoreError::UnknownDelivery(
                 "delivery already acknowledged in this publication".into(),
             ));
         }
-        hot.record_acked(queue, &acked_hot, fanout);
+        if let Some(plan) = fanout_hot_plan {
+            self.apply_fanout_hot_plan(queue, group, plan);
+        } else {
+            hot.record_acked(queue, &acked_hot, false);
+        }
         Ok((rows, acked_ids))
+    }
+
+    fn collect_previous_meta_eids(
+        previous: &[crate::storage::unified::store::RowPublication],
+    ) -> (
+        std::collections::HashSet<EntityId>,
+        std::collections::HashSet<EntityId>,
+    ) {
+        let mut inserted = std::collections::HashSet::new();
+        let mut deleted = std::collections::HashSet::new();
+        for plan in previous {
+            for (col, entity, _) in &plan.inserts {
+                if col == QUEUE_META_COLLECTION {
+                    inserted.insert(entity.id);
+                }
+            }
+            for (col, entity, _) in &plan.replacements {
+                if col == QUEUE_META_COLLECTION {
+                    inserted.insert(entity.id);
+                    deleted.insert(entity.id);
+                }
+            }
+            for (col, id) in &plan.deletes {
+                if col == QUEUE_META_COLLECTION {
+                    deleted.insert(*id);
+                }
+            }
+        }
+        (inserted, deleted)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_and_emit_fanout_ack_rows(
+        &self,
+        store: &UnifiedStore,
+        queue: &str,
+        group: &str,
+        acked_msg_ids: &[MessageId],
+        removed_deliveries: Vec<super::queue_hot_index::HotPendingEntry>,
+        previous: &[crate::storage::unified::store::RowPublication],
+        rows: &mut crate::storage::unified::store::RowPublication,
+    ) -> FanoutHotApply {
+        let hot = self.runtime.queue_hot_index();
+        self.ensure_ready_seeded(queue);
+        self.ensure_pending_seeded(queue);
+        let (prev_ins, prev_del) = Self::collect_previous_meta_eids(previous);
+        if let Some(plan) =
+            hot.plan_fanout_ack_watermark(queue, group, acked_msg_ids, &prev_ins, &prev_del)
+        {
+            for eid in plan.delete_meta_eids {
+                rows.deletes.push((QUEUE_META_COLLECTION.to_string(), eid));
+            }
+            let new_watermark_eid = plan.new_watermark.map(|(wm_pos, wm_id)| {
+                let wm_eid = store.next_entity_id();
+                let fields = group_offset_fields(queue, group, wm_pos, wm_id);
+                rows.inserts.push((
+                    QUEUE_META_COLLECTION.to_string(),
+                    queue_meta_entity_with_id(wm_eid, fields),
+                    None,
+                ));
+                wm_eid
+            });
+            let mut residual_acked = Vec::with_capacity(plan.residual_acked_ids.len());
+            for mid in plan.residual_acked_ids {
+                let acked_eid = store.next_entity_id();
+                let fields = HashMap::from([
+                    ("kind".into(), Value::text(KIND_ACKED_LC)),
+                    ("queue".into(), Value::text(queue)),
+                    ("group".into(), Value::text(group)),
+                    ("message_id".into(), Value::UnsignedInteger(mid)),
+                ]);
+                rows.inserts.push((
+                    QUEUE_META_COLLECTION.to_string(),
+                    queue_meta_entity_with_id(acked_eid, fields),
+                    None,
+                ));
+                residual_acked.push((mid, acked_eid));
+            }
+            FanoutHotApply::Watermark {
+                removed_deliveries,
+                new_watermark: plan.new_watermark,
+                new_watermark_eid,
+                deferred_delete_eids: plan.deferred_delete_eids,
+                absorbed_acked_ids: plan.absorbed_acked_ids,
+                residual_acked,
+            }
+        } else {
+            let mut residual_acked = Vec::with_capacity(acked_msg_ids.len());
+            for &mid in acked_msg_ids {
+                let acked_eid = store.next_entity_id();
+                let fields = HashMap::from([
+                    ("kind".into(), Value::text(KIND_ACKED_LC)),
+                    ("queue".into(), Value::text(queue)),
+                    ("group".into(), Value::text(group)),
+                    ("message_id".into(), Value::UnsignedInteger(mid)),
+                ]);
+                rows.inserts.push((
+                    QUEUE_META_COLLECTION.to_string(),
+                    queue_meta_entity_with_id(acked_eid, fields),
+                    None,
+                ));
+                residual_acked.push((mid, acked_eid));
+            }
+            FanoutHotApply::Fallback {
+                removed_deliveries,
+                residual_acked,
+            }
+        }
+    }
+
+    fn apply_fanout_hot_plan(&self, queue: &str, group: &str, plan: FanoutHotApply) {
+        let hot = self.runtime.queue_hot_index();
+        match plan {
+            FanoutHotApply::Watermark {
+                removed_deliveries,
+                new_watermark,
+                new_watermark_eid,
+                deferred_delete_eids,
+                absorbed_acked_ids,
+                residual_acked,
+            } => {
+                hot.apply_fanout_watermark_ack(
+                    queue,
+                    group,
+                    &removed_deliveries,
+                    new_watermark,
+                    new_watermark_eid,
+                    &deferred_delete_eids,
+                    &absorbed_acked_ids,
+                    &residual_acked,
+                );
+            }
+            FanoutHotApply::Fallback {
+                removed_deliveries,
+                residual_acked,
+            } => {
+                hot.apply_fanout_watermark_ack(
+                    queue,
+                    group,
+                    &removed_deliveries,
+                    None,
+                    None,
+                    &[],
+                    &[],
+                    &residual_acked,
+                );
+            }
+        }
     }
 
     fn deletes_overlap_previous(
@@ -405,6 +568,10 @@ impl PrimaryQueueStore {
             String,
             Vec<(super::queue_hot_index::HotPendingEntry, Option<EntityId>)>,
         > = HashMap::new();
+        let mut fanout_hot_batches: HashMap<
+            (String, String),
+            (Vec<MessageId>, Vec<super::queue_hot_index::HotPendingEntry>),
+        > = HashMap::new();
 
         for delivery in delivery_ids {
             if delivery_ids.len() > 1 && !seen.insert(delivery) {
@@ -434,22 +601,11 @@ impl PrimaryQueueStore {
                         for id in target.fanout_attempts_deletes {
                             rows.deletes.push((QUEUE_META_COLLECTION.to_string(), id));
                         }
-                        let acked_eid = store.next_entity_id();
-                        let fields = HashMap::from([
-                            ("kind".into(), Value::text(KIND_ACKED_LC)),
-                            ("queue".into(), Value::text(row.queue.clone())),
-                            ("group".into(), Value::text(row.group.clone())),
-                            ("message_id".into(), Value::UnsignedInteger(row.message_id)),
-                        ]);
-                        rows.inserts.push((
-                            QUEUE_META_COLLECTION.to_string(),
-                            queue_meta_entity_with_id(acked_eid, fields),
-                            None,
-                        ));
-                        hot_updates
-                            .entry(row.queue.clone())
-                            .or_default()
-                            .push((target.entry, Some(acked_eid)));
+                        let bucket = fanout_hot_batches
+                            .entry((row.queue.clone(), row.group.clone()))
+                            .or_default();
+                        bucket.0.push(row.message_id);
+                        bucket.1.push(target.entry);
                     } else {
                         rows.deletes
                             .push((row.queue.clone(), EntityId::new(row.message_id)));
@@ -513,6 +669,19 @@ impl PrimaryQueueStore {
             hot.invalidate_queue(&row.queue);
             pending.push((pending_id, row));
         }
+        let mut fanout_hot_plans = Vec::with_capacity(fanout_hot_batches.len());
+        for ((queue, group), (msg_ids, deliveries)) in fanout_hot_batches {
+            let plan = self.plan_and_emit_fanout_ack_rows(
+                store.as_ref(),
+                &queue,
+                &group,
+                &msg_ids,
+                deliveries,
+                previous,
+                &mut rows,
+            );
+            fanout_hot_plans.push((queue, group, plan));
+        }
         // Earlier accepted ACKs still exist in the store until the shared
         // publication. Reject overlap per request, before submitting any rows.
         if Self::deletes_overlap_previous(&rows.deletes, previous) {
@@ -520,8 +689,11 @@ impl PrimaryQueueStore {
                 "delivery already acknowledged in this publication".into(),
             ));
         }
+        for (queue, group, plan) in fanout_hot_plans {
+            self.apply_fanout_hot_plan(&queue, &group, plan);
+        }
         for (queue, entries) in hot_updates {
-            hot.record_acked(&queue, &entries, fanout);
+            hot.record_acked(&queue, &entries, false);
         }
         Ok((rows, pending))
     }
@@ -591,6 +763,15 @@ impl PrimaryQueueStore {
                     seed.acked_by_group.push((group, mid, eid));
                 }
             }
+            for (eid, row) in self.subject_rows(KIND_GROUP_OFFSET_LC, queue, None, None) {
+                if let (Some(group), Some(pos), Some(mid)) = (
+                    row_text(&row, "group"),
+                    row_u64(&row, "committed_position"),
+                    row_u64(&row, "committed_message_id"),
+                ) {
+                    seed.group_offsets.push((group, pos, mid, eid));
+                }
+            }
             for (eid, row) in self.subject_rows(KIND_ATTEMPTS_LC, queue, None, None) {
                 if let (Some(group), Some(mid), Some(attempts)) = (
                     row_text(&row, "group"),
@@ -632,6 +813,15 @@ impl PrimaryQueueStore {
                             (row_text(&row, "group"), row_u64(&row, "message_id"))
                         {
                             seed.acked_by_group.push((group, mid, eid));
+                        }
+                    }
+                    Some(KIND_GROUP_OFFSET_LC) => {
+                        if let (Some(group), Some(pos), Some(mid)) = (
+                            row_text(&row, "group"),
+                            row_u64(&row, "committed_position"),
+                            row_u64(&row, "committed_message_id"),
+                        ) {
+                            seed.group_offsets.push((group, pos, mid, eid));
                         }
                     }
                     Some(KIND_ATTEMPTS_LC) => {
@@ -846,6 +1036,241 @@ impl PrimaryQueueStore {
         Ok(Some(lease))
     }
 
+    /// Durable O(1) watermark ACK for a batch of live volatile Fanout leases:
+    /// validates leases in per-group RAM, commits the single `queue_group_offset_lc`
+    /// watermark update in one `WalDurableGrouped` publication, then clears the
+    /// volatile Fanout leases on durability confirmation.
+    pub(crate) fn ack_volatile_fanout_batch(
+        &self,
+        queue: &str,
+        group: &str,
+        message_ids: &[MessageId],
+    ) -> Result<()> {
+        let store = self.store();
+        let volatile = self.runtime.queue_hot_index().volatile();
+        let now_ns = now_unix_ns();
+        volatile.fanout_validate_ack_by_keys(queue, group, message_ids, now_ns)?;
+        for &mid in message_ids {
+            if store.get(queue, EntityId::new(mid)).is_none() {
+                return Err(QueueStoreError::UnknownDelivery(format!(
+                    "no pending delivery for message '{mid}'"
+                )));
+            }
+        }
+        let adapter = Self::new(self.runtime.clone());
+        let queue_owned = queue.to_string();
+        let group_owned = group.to_string();
+        let ids_owned = message_ids.to_vec();
+        let published = store.prepare_and_publish_rows(move |store, previous| {
+            let mut rows = crate::storage::unified::store::RowPublication::default();
+            let plan = adapter.plan_and_emit_fanout_ack_rows(
+                store,
+                &queue_owned,
+                &group_owned,
+                &ids_owned,
+                Vec::new(),
+                previous,
+                &mut rows,
+            );
+            if Self::deletes_overlap_previous(&rows.deletes, previous) {
+                return Ok((
+                    crate::storage::unified::store::RowPublication::default(),
+                    Err(QueueStoreError::UnknownDelivery(
+                        "delivery already acknowledged in this publication".into(),
+                    )),
+                ));
+            }
+            adapter.apply_fanout_hot_plan(&queue_owned, &group_owned, plan);
+            Ok((rows, Ok(())))
+        });
+        match published {
+            Ok(Ok(())) => {
+                volatile.fanout_commit_ack_by_keys(queue, group, message_ids);
+                Ok(())
+            }
+            Ok(Err(error)) => Err(error),
+            Err(error) => {
+                self.runtime.queue_hot_index().invalidate_queue(queue);
+                Err(QueueStoreError::UnknownQueue(error.to_string()))
+            }
+        }
+    }
+
+    /// Durable single-message O(1) watermark ACK for a live volatile Fanout delivery.
+    pub(crate) fn ack_volatile_fanout_delivery(
+        &self,
+        queue: &str,
+        delivery_id: &str,
+    ) -> Result<Option<super::queue_striped_volatile::VolatileLeaseSnapshot>> {
+        let store = self.store();
+        let volatile = self.runtime.queue_hot_index().volatile();
+        let now_ns = now_unix_ns();
+        let Some(lease) = volatile.fanout_resolve_delivery(queue, delivery_id, now_ns) else {
+            return Ok(None);
+        };
+        if store.get(queue, EntityId::new(lease.message_id)).is_none() {
+            volatile.fanout_commit_ack_by_keys(queue, &lease.group, &[lease.message_id]);
+            return Err(QueueStoreError::UnknownDelivery(delivery_id.to_string()));
+        }
+        self.ack_volatile_fanout_batch(queue, &lease.group, &[lease.message_id])?;
+        Ok(Some(lease))
+    }
+
+    /// Durably retire an exhausted volatile Fanout message for `group` ONLY
+    /// (never deletes the underlying message entity shared by other Fanout groups).
+    pub(crate) fn retire_volatile_fanout_exhausted(
+        &self,
+        queue: &str,
+        group: &str,
+        message_id: MessageId,
+    ) -> Result<()> {
+        let store = self.store();
+        let adapter = Self::new(self.runtime.clone());
+        let queue_owned = queue.to_string();
+        let group_owned = group.to_string();
+        let published = store.prepare_and_publish_rows(move |store, previous| {
+            let mut rows = crate::storage::unified::store::RowPublication::default();
+            let plan = adapter.plan_and_emit_fanout_ack_rows(
+                store,
+                &queue_owned,
+                &group_owned,
+                &[message_id],
+                Vec::new(),
+                previous,
+                &mut rows,
+            );
+            if Self::deletes_overlap_previous(&rows.deletes, previous) {
+                return Ok((
+                    crate::storage::unified::store::RowPublication::default(),
+                    Err(QueueStoreError::UnknownDelivery(
+                        "delivery already retired in this publication".into(),
+                    )),
+                ));
+            }
+            adapter.apply_fanout_hot_plan(&queue_owned, &group_owned, plan);
+            Ok((rows, Ok(())))
+        });
+        match published {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(error),
+            Err(error) => {
+                self.runtime.queue_hot_index().invalidate_queue(queue);
+                Err(QueueStoreError::UnknownQueue(error.to_string()))
+            }
+        }
+    }
+
+    /// Reposition a Fanout consumer group's O(1) offset watermark atomically,
+    /// clearing any stale in-flight leases and per-message ACK rows for that group.
+    pub(crate) fn seek_group_offset(
+        &self,
+        queue: &str,
+        group: &str,
+        target: reddb_rql::ast::QueueGroupSeekTarget,
+    ) -> Result<GroupSeekOutcome> {
+        use reddb_rql::ast::QueueGroupSeekTarget;
+        let store = self.store();
+        let in_txn = UnifiedStore::deferred_store_wal_capture_active()
+            || self.runtime.current_xid().is_some();
+
+        let compute_and_collect = || {
+            let ordered = self.list_queue_messages(queue);
+            let total = ordered.len();
+            let (new_watermark, committed_offset, lag) = match target {
+                QueueGroupSeekTarget::Earliest => (None, 0u64, total as u64),
+                QueueGroupSeekTarget::Latest => (
+                    ordered.last().map(|m| (m.position, m.id.raw())),
+                    total as u64,
+                    0u64,
+                ),
+                QueueGroupSeekTarget::Offset(n) => {
+                    if n == 0 {
+                        (None, 0u64, total as u64)
+                    } else if (n as usize) >= total {
+                        (
+                            ordered.last().map(|m| (m.position, m.id.raw())),
+                            total as u64,
+                            0u64,
+                        )
+                    } else {
+                        let idx = (n as usize) - 1;
+                        let wm = (ordered[idx].position, ordered[idx].id.raw());
+                        (Some(wm), n, (total as u64).saturating_sub(n))
+                    }
+                }
+                QueueGroupSeekTarget::Position(pos) => {
+                    if pos == 0 {
+                        (None, 0u64, total as u64)
+                    } else {
+                        let idx = ordered.partition_point(|m| m.position < pos);
+                        let wm = Some((pos.saturating_sub(1), u64::MAX));
+                        (wm, idx as u64, (total - idx) as u64)
+                    }
+                }
+            };
+            let mut old_meta_eids = Vec::new();
+            for kind in [
+                KIND_PENDING_LC,
+                KIND_PENDING_LEGACY,
+                KIND_ACKED_LC,
+                KIND_ATTEMPTS_LC,
+                KIND_GROUP_OFFSET_LC,
+            ] {
+                for (eid, _) in self.subject_rows(kind, queue, Some(group), None) {
+                    old_meta_eids.push(eid);
+                }
+            }
+            old_meta_eids.sort_unstable_by_key(|e| e.raw());
+            old_meta_eids.dedup();
+            let committed_position = new_watermark.map_or(0, |(pos, _)| pos);
+            (
+                new_watermark,
+                old_meta_eids,
+                GroupSeekOutcome {
+                    committed_position,
+                    committed_offset,
+                    lag,
+                },
+            )
+        };
+
+        if in_txn || !self.hot_index_eligible(queue) {
+            let _publication = store.vault_publication_lock.lock();
+            let (new_watermark, old_meta_eids, outcome) = compute_and_collect();
+            for eid in old_meta_eids {
+                let _ = super::vcs_queue::delete_metadata(store.as_ref(), eid);
+            }
+            if let Some((wm_pos, wm_id)) = new_watermark {
+                self.insert_meta_row(group_offset_fields(queue, group, wm_pos, wm_id))?;
+            }
+            self.runtime.queue_hot_index().invalidate_pending(queue);
+            return Ok(outcome);
+        }
+
+        let _publication = store.vault_publication_lock.lock();
+        let (new_watermark, old_meta_eids, outcome) = compute_and_collect();
+        let mut rows = crate::storage::unified::store::RowPublication::default();
+        for eid in old_meta_eids {
+            rows.deletes.push((QUEUE_META_COLLECTION.to_string(), eid));
+        }
+        let new_wm_eid = new_watermark.map(|(wm_pos, wm_id)| {
+            let eid = store.next_entity_id();
+            rows.inserts.push((
+                QUEUE_META_COLLECTION.to_string(),
+                queue_meta_entity_with_id(eid, group_offset_fields(queue, group, wm_pos, wm_id)),
+                None,
+            ));
+            eid
+        });
+        store
+            .publish_rows(rows)
+            .map_err(|error| QueueStoreError::UnknownQueue(error.to_string()))?;
+        self.runtime
+            .queue_hot_index()
+            .apply_group_seek(queue, group, new_watermark, new_wm_eid);
+        Ok(outcome)
+    }
+
     /// Batch ordinary autocommit READs before taking the publication fence.
     /// Expiry, ordered keys, exhausted attempts and explicit transactions keep
     /// their existing lifecycle path. No provisional reservation escapes RAM.
@@ -866,13 +1291,22 @@ impl PrimaryQueueStore {
             .get_or_load_config(queue, || {
                 super::impl_queue::load_queue_config(store.as_ref(), queue)
             });
-        if cfg.mode == crate::storage::queue::QueueMode::Work
-            && cfg.lease_durability == reddb_rql::ast::QueueLeaseDurability::Volatile
-        {
-            if let Some(delivered) =
-                self.try_group_read_volatile(queue, group, consumer, count, &cfg)?
-            {
-                return Ok(Some(delivered));
+        if cfg.lease_durability == reddb_rql::ast::QueueLeaseDurability::Volatile {
+            match cfg.mode {
+                crate::storage::queue::QueueMode::Work => {
+                    if let Some(delivered) =
+                        self.try_group_read_volatile(queue, group, consumer, count, &cfg)?
+                    {
+                        return Ok(Some(delivered));
+                    }
+                }
+                crate::storage::queue::QueueMode::Fanout => {
+                    if let Some(delivered) =
+                        self.try_group_read_volatile_fanout(queue, group, consumer, count, &cfg)?
+                    {
+                        return Ok(Some(delivered));
+                    }
+                }
             }
         }
         let adapter = Self::new(self.runtime.clone());
@@ -1069,6 +1503,152 @@ impl PrimaryQueueStore {
             volatile.release_unconsumed_claim(queue, d, true);
         }
 
+        if !delivered.is_empty() {
+            self.runtime.queue_telemetry().record_delivered(
+                queue,
+                group,
+                config.mode.as_str(),
+                delivered.len() as u64,
+            );
+        }
+        Ok(Some(delivered))
+    }
+
+    /// Zero-fsync, per-group lock-isolated `QUEUE READ` for Fanout queues with
+    /// `LEASE_DURABILITY VOLATILE`. Starts strictly after the group's O(1)
+    /// committed offset watermark without acquiring `vault_publication_lock` or
+    /// writing `red.queue.meta`.
+    fn try_group_read_volatile_fanout(
+        &self,
+        queue: &str,
+        group: &str,
+        consumer: &str,
+        count: usize,
+        config: &super::impl_queue::QueueRuntimeConfig,
+    ) -> Result<Option<Vec<super::queue_lifecycle::DeliveredMessage>>> {
+        let store = self.store();
+        let hot = self.runtime.queue_hot_index();
+        self.ensure_pending_seeded(queue);
+        self.ensure_ready_seeded(queue);
+
+        let wall_now_ns = now_unix_ns();
+        // If pre-existing durable pending rows exist and have expired (e.g.
+        // right after `ALTER QUEUE ... SET LEASE_DURABILITY VOLATILE`), let
+        // the durable path reclaim them once.
+        if hot.has_expired_deadline(queue, wall_now_ns).unwrap_or(true)
+            || hot.has_legacy_pending(queue)
+        {
+            return Ok(None);
+        }
+
+        let lock_deadline_ns =
+            wall_now_ns.saturating_add(config.lock_deadline_ms.saturating_mul(1_000_000));
+        let fetch_limit = count.saturating_mul(2).max(count);
+        let Some((claims, (has_delayed, has_ordering_keys, needs_refill))) =
+            hot.volatile().fanout_claim_with(
+                queue,
+                group,
+                consumer,
+                wall_now_ns,
+                lock_deadline_ns,
+                |active_volatile| {
+                    let (items, delayed, keyed, refill) = hot
+                        .select_fanout_candidates_with_positions(
+                            queue,
+                            group,
+                            active_volatile,
+                            fetch_limit,
+                        )?;
+                    Some((items, (delayed, keyed, refill)))
+                },
+            )
+        else {
+            return Ok(None);
+        };
+
+        let snap = super::execution_context::capture_current_snapshot();
+        let mut delivered = Vec::with_capacity(count.min(claims.len()));
+
+        for (idx, claim) in claims.iter().enumerate() {
+            if delivered.len() >= count {
+                for extra in &claims[idx..] {
+                    hot.volatile()
+                        .fanout_release_unconsumed(queue, group, extra);
+                }
+                break;
+            }
+            let entity_id = EntityId::new(claim.message_id);
+            let entity = match store.try_get(queue, entity_id, usize::MAX) {
+                Ok(Some(entity)) => entity,
+                Ok(None) => {
+                    hot.volatile()
+                        .fanout_release_unconsumed(queue, group, claim);
+                    hot.remove_ready_id(queue, claim.message_id);
+                    continue;
+                }
+                Err(error) => {
+                    super::vcs_queue::record_error(error);
+                    for remaining in &claims[idx..] {
+                        hot.volatile()
+                            .fanout_release_unconsumed(queue, group, remaining);
+                    }
+                    return Ok(None);
+                }
+            };
+            if !super::execution_context::entity_visible_with_context(snap.as_ref(), &entity) {
+                hot.volatile()
+                    .fanout_release_unconsumed(queue, group, claim);
+                continue;
+            }
+            let payload = match entity.data {
+                EntityData::QueueMessage(data) if !data.acked => data.payload,
+                _ => {
+                    hot.volatile()
+                        .fanout_release_unconsumed(queue, group, claim);
+                    hot.remove_ready_id(queue, claim.message_id);
+                    continue;
+                }
+            };
+            if has_delayed || has_ordering_keys {
+                if let Some(md) = store.get_metadata(queue, entity_id) {
+                    if has_delayed {
+                        let available_at = match md.get("_available_at_ns") {
+                            Some(crate::storage::unified::MetadataValue::Timestamp(t)) => Some(*t),
+                            Some(crate::storage::unified::MetadataValue::Int(i)) if *i >= 0 => {
+                                Some(*i as u64)
+                            }
+                            _ => None,
+                        };
+                        if available_at.is_some_and(|at| at > wall_now_ns) {
+                            hot.volatile()
+                                .fanout_release_unconsumed(queue, group, claim);
+                            continue;
+                        }
+                    }
+                    if has_ordering_keys && md.get("_ordering_key").is_some() {
+                        for remaining in &claims[idx..] {
+                            hot.volatile()
+                                .fanout_release_unconsumed(queue, group, remaining);
+                        }
+                        if delivered.is_empty() {
+                            return Ok(None);
+                        }
+                        break;
+                    }
+                }
+            }
+            delivered.push(super::queue_lifecycle::DeliveredMessage {
+                delivery_id: claim.delivery_id.clone(),
+                message_id: claim.message_id,
+                payload,
+                consumer: consumer.to_string(),
+                delivery_count: claim.attempts,
+            });
+        }
+
+        if delivered.is_empty() && needs_refill {
+            return Ok(None);
+        }
         if !delivered.is_empty() {
             self.runtime.queue_telemetry().record_delivered(
                 queue,
@@ -1632,6 +2212,18 @@ impl PrimaryQueueStore {
             .collect()
     }
 
+    fn group_offset_watermark(&self, queue: &str, group: &str) -> Option<(u64, MessageId)> {
+        self.subject_rows(KIND_GROUP_OFFSET_LC, queue, Some(group), None)
+            .into_iter()
+            .filter_map(|(_, row)| {
+                Some((
+                    row_u64(&row, "committed_position")?,
+                    row_u64(&row, "committed_message_id")?,
+                ))
+            })
+            .max()
+    }
+
     fn list_queue_messages(&self, queue: &str) -> Vec<QueueMessageOrdered> {
         match super::queue_storage_index::ordered_messages(&self.runtime, queue) {
             Ok(Some(rows)) => {
@@ -1826,6 +2418,42 @@ fn remove_message_state(store: &UnifiedStore, queue: &str, message_id: MessageId
     }
 }
 
+enum FanoutHotApply {
+    Watermark {
+        removed_deliveries: Vec<super::queue_hot_index::HotPendingEntry>,
+        new_watermark: Option<(u64, MessageId)>,
+        new_watermark_eid: Option<EntityId>,
+        deferred_delete_eids: Vec<EntityId>,
+        absorbed_acked_ids: Vec<MessageId>,
+        residual_acked: Vec<(MessageId, EntityId)>,
+    },
+    Fallback {
+        removed_deliveries: Vec<super::queue_hot_index::HotPendingEntry>,
+        residual_acked: Vec<(MessageId, EntityId)>,
+    },
+}
+
+fn group_offset_fields(
+    queue: &str,
+    group: &str,
+    committed_position: u64,
+    committed_message_id: MessageId,
+) -> HashMap<String, Value> {
+    HashMap::from([
+        ("kind".into(), Value::text(KIND_GROUP_OFFSET_LC)),
+        ("queue".into(), Value::text(queue)),
+        ("group".into(), Value::text(group)),
+        (
+            "committed_position".into(),
+            Value::UnsignedInteger(committed_position),
+        ),
+        (
+            "committed_message_id".into(),
+            Value::UnsignedInteger(committed_message_id),
+        ),
+    ])
+}
+
 #[derive(Debug, Clone)]
 struct PendingRow {
     queue: String,
@@ -1918,11 +2546,13 @@ impl QueueStore for PrimaryQueueStore {
             .collect();
         let acked: std::collections::HashSet<MessageId> =
             self.acked_message_ids(queue, group).into_iter().collect();
+        let watermark = self.group_offset_watermark(queue, group);
         let now_ns = now_unix_ns();
         let store = self.store();
         let mut out: Vec<MessageId> = self
             .list_queue_messages(queue)
             .into_iter()
+            .filter(|m| watermark.is_none_or(|wm| (m.position, m.id.raw()) > wm))
             .map(|m| m.id.raw())
             .filter(|id| !pending.contains(id) && !acked.contains(id))
             .filter(|id| {
@@ -2386,9 +3016,14 @@ impl QueueStore for PrimaryQueueStore {
             self.retire_message_mvcc(txn, queue, *message_id)?;
         }
         // Sweep every meta-row keyed off this queue (pending, acked,
-        // attempts) — none of them are meaningful once the underlying
-        // messages are gone.
-        for kind in [KIND_PENDING_LC, KIND_ACKED_LC, KIND_ATTEMPTS_LC] {
+        // attempts, group offsets) — none of them are meaningful once the
+        // underlying messages are gone.
+        for kind in [
+            KIND_PENDING_LC,
+            KIND_ACKED_LC,
+            KIND_ATTEMPTS_LC,
+            KIND_GROUP_OFFSET_LC,
+        ] {
             for (id, _) in self.subject_rows(kind, queue, None, None) {
                 let _ = super::vcs_queue::delete_metadata(self.store().as_ref(), id);
             }
@@ -4450,6 +5085,601 @@ mod tests {
         assert_eq!(
             len.result.records[0].get("len"),
             Some(&Value::UnsignedInteger(0))
+        );
+    }
+
+    #[test]
+    fn fanout_contiguous_ack_persists_single_watermark_row_not_per_message_acked() {
+        let rt = boot();
+        rt.execute_query("CREATE QUEUE ev_o1 FANOUT")
+            .expect("create fanout");
+        rt.execute_query("QUEUE GROUP CREATE ev_o1 analytics")
+            .expect("g1");
+        rt.execute_query("QUEUE GROUP CREATE ev_o1 billing")
+            .expect("g2");
+
+        let vals = (0..40)
+            .map(|i| format!("'ev-{i:02}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        rt.execute_query(&format!("QUEUE PUSH ev_o1 BATCH ({vals})"))
+            .expect("push 40");
+
+        for _ in 0..2 {
+            let read = rt
+                .execute_query("QUEUE READ ev_o1 GROUP analytics CONSUMER a0 COUNT 20")
+                .expect("read 20");
+            assert_eq!(read.result.records.len(), 20);
+            let ids = read
+                .result
+                .records
+                .iter()
+                .map(|r| match r.get("message_id") {
+                    Some(Value::Text(s)) => format!("'{s}'"),
+                    other => panic!("unexpected id: {other:?}"),
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            rt.execute_query(&format!("QUEUE ACK ev_o1 BATCH GROUP analytics ({ids})"))
+                .expect("ack 20");
+        }
+
+        // O(1) metadata invariant: zero per-message `queue_acked_lc` rows,
+        // exactly ONE `queue_group_offset_lc` watermark row for `analytics`!
+        let ps = PrimaryQueueStore::new(rt.clone());
+        assert!(
+            ps.subject_rows(KIND_ACKED_LC, "ev_o1", Some("analytics"), None)
+                .is_empty(),
+            "contiguous fanout ACKs must not accumulate queue_acked_lc rows"
+        );
+        assert_eq!(
+            ps.subject_rows(KIND_GROUP_OFFSET_LC, "ev_o1", Some("analytics"), None)
+                .len(),
+            1
+        );
+
+        // `analytics` sees 0 remaining; independent `billing` still sees all 40.
+        let a_done = rt
+            .execute_query("QUEUE READ ev_o1 GROUP analytics CONSUMER a0 COUNT 10")
+            .expect("analytics drained");
+        assert!(a_done.result.records.is_empty());
+
+        let b_all = rt
+            .execute_query("QUEUE READ ev_o1 GROUP billing CONSUMER b0 COUNT 50")
+            .expect("billing reads all");
+        assert_eq!(b_all.result.records.len(), 40);
+    }
+
+    #[test]
+    fn fanout_out_of_order_acks_compact_into_single_watermark_when_gap_closes() {
+        let rt = boot();
+        rt.execute_query("CREATE QUEUE ev_ooo FANOUT")
+            .expect("create");
+        rt.execute_query("QUEUE GROUP CREATE ev_ooo g1")
+            .expect("group");
+        rt.execute_query("QUEUE PUSH ev_ooo BATCH ('m0', 'm1', 'm2', 'm3')")
+            .expect("push");
+
+        let read = rt
+            .execute_query("QUEUE READ ev_ooo GROUP g1 CONSUMER c0 COUNT 4")
+            .expect("read 4");
+        assert_eq!(read.result.records.len(), 4);
+        let dids: Vec<String> = read
+            .result
+            .records
+            .iter()
+            .map(|r| match r.get("delivery_id") {
+                Some(Value::Text(s)) => s.to_string(),
+                other => panic!("expected delivery_id: {other:?}"),
+            })
+            .collect();
+
+        // ACK m2 and m1 out of order (gap at m0).
+        rt.execute_query(&format!(
+            "QUEUE ACK ev_ooo WITH delivery_id = '{}'",
+            dids[2]
+        ))
+        .expect("ack m2");
+        rt.execute_query(&format!(
+            "QUEUE ACK ev_ooo WITH delivery_id = '{}'",
+            dids[1]
+        ))
+        .expect("ack m1");
+        let ps = PrimaryQueueStore::new(rt.clone());
+        assert_eq!(
+            ps.subject_rows(KIND_ACKED_LC, "ev_ooo", Some("g1"), None)
+                .len(),
+            2
+        );
+        assert!(ps
+            .subject_rows(KIND_GROUP_OFFSET_LC, "ev_ooo", Some("g1"), None)
+            .is_empty());
+
+        // Closing the gap at m0 absorbs m0 + m1 + m2 into ONE watermark row!
+        rt.execute_query(&format!(
+            "QUEUE ACK ev_ooo WITH delivery_id = '{}'",
+            dids[0]
+        ))
+        .expect("ack m0");
+        assert!(
+            ps.subject_rows(KIND_ACKED_LC, "ev_ooo", Some("g1"), None)
+                .is_empty(),
+            "closing out-of-order gap must compact absorbed queue_acked_lc rows"
+        );
+        assert_eq!(
+            ps.subject_rows(KIND_GROUP_OFFSET_LC, "ev_ooo", Some("g1"), None)
+                .len(),
+            1
+        );
+
+        // ACK m3 advances watermark again; still 1 row and 0 remaining.
+        rt.execute_query(&format!(
+            "QUEUE ACK ev_ooo WITH delivery_id = '{}'",
+            dids[3]
+        ))
+        .expect("ack m3");
+        assert_eq!(
+            ps.subject_rows(KIND_GROUP_OFFSET_LC, "ev_ooo", Some("g1"), None)
+                .len(),
+            1
+        );
+        let none = rt
+            .execute_query("QUEUE READ ev_ooo GROUP g1 CONSUMER c0 COUNT 5")
+            .expect("read drained");
+        assert!(none.result.records.is_empty());
+    }
+
+    #[test]
+    fn fanout_group_seek_earliest_latest_offset_position_and_cold_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("fanout_seek_reopen.rdb");
+        let options = RedDBOptions::persistent(path);
+        let rt = RedDBRuntime::with_options(options.clone()).expect("open");
+
+        rt.execute_query("CREATE QUEUE work_only").expect("work");
+        rt.execute_query("QUEUE GROUP CREATE work_only wg")
+            .expect("wg");
+        assert!(
+            rt.execute_query("QUEUE GROUP SEEK work_only wg TO EARLIEST")
+                .is_err(),
+            "QUEUE GROUP SEEK must reject WORK queues"
+        );
+
+        rt.execute_query("CREATE QUEUE ev_seek FANOUT")
+            .expect("fanout");
+        rt.execute_query("QUEUE GROUP CREATE ev_seek g1")
+            .expect("g1");
+        rt.execute_query("QUEUE GROUP CREATE ev_seek g2")
+            .expect("g2");
+
+        let vals = (0..20)
+            .map(|i| format!("'s-{i:02}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        rt.execute_query(&format!("QUEUE PUSH ev_seek BATCH ({vals})"))
+            .expect("push 20");
+
+        // Drain all 20 for g1, and first 5 for g2.
+        let g1_all = rt
+            .execute_query("QUEUE READ ev_seek GROUP g1 CONSUMER c1 COUNT 20")
+            .expect("g1 read 20");
+        let g1_ids = g1_all
+            .result
+            .records
+            .iter()
+            .map(|r| match r.get("message_id") {
+                Some(Value::Text(s)) => format!("'{s}'"),
+                other => panic!("{other:?}"),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        rt.execute_query(&format!("QUEUE ACK ev_seek BATCH GROUP g1 ({g1_ids})"))
+            .expect("g1 ack 20");
+
+        let g2_five = rt
+            .execute_query("QUEUE READ ev_seek GROUP g2 CONSUMER c2 COUNT 5")
+            .expect("g2 read 5");
+        let g2_ids = g2_five
+            .result
+            .records
+            .iter()
+            .map(|r| match r.get("message_id") {
+                Some(Value::Text(s)) => format!("'{s}'"),
+                other => panic!("{other:?}"),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        rt.execute_query(&format!("QUEUE ACK ev_seek BATCH GROUP g2 ({g2_ids})"))
+            .expect("g2 ack 5");
+
+        // Seek g1 to OFFSET 10 -> lag == 10, read 5 (s-10..s-14), ACK them.
+        let seek_off = rt
+            .execute_query("QUEUE GROUP SEEK ev_seek g1 TO OFFSET 10")
+            .expect("seek offset 10");
+        assert_eq!(
+            seek_off.result.records[0].get("committed_offset"),
+            Some(&Value::UnsignedInteger(10))
+        );
+        assert_eq!(
+            seek_off.result.records[0].get("lag"),
+            Some(&Value::UnsignedInteger(10))
+        );
+        let mid_pos = match seek_off.result.records[0].get("committed_position") {
+            Some(Value::UnsignedInteger(p)) => *p,
+            other => panic!("expected committed_position: {other:?}"),
+        };
+
+        let r_mid = rt
+            .execute_query("QUEUE READ ev_seek GROUP g1 CONSUMER c1 COUNT 5")
+            .expect("read 5 from offset 10");
+        let mid_payloads: Vec<_> = r_mid
+            .result
+            .records
+            .iter()
+            .filter_map(|r| r.get("payload").cloned())
+            .collect();
+        assert_eq!(
+            mid_payloads,
+            vec![
+                Value::text("s-10"),
+                Value::text("s-11"),
+                Value::text("s-12"),
+                Value::text("s-13"),
+                Value::text("s-14"),
+            ]
+        );
+        let mid_ids = r_mid
+            .result
+            .records
+            .iter()
+            .map(|r| match r.get("message_id") {
+                Some(Value::Text(s)) => format!("'{s}'"),
+                other => panic!("{other:?}"),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        rt.execute_query(&format!("QUEUE ACK ev_seek BATCH GROUP g1 ({mid_ids})"))
+            .expect("ack mid 5");
+
+        // Flush + cold reopen: g1 must resume at s-15..s-19, g2 at s-05..s-19.
+        rt.flush().expect("flush");
+        drop(rt);
+        let rt2 = RedDBRuntime::with_options(options).expect("reopen");
+
+        let g1_tail = rt2
+            .execute_query("QUEUE READ ev_seek GROUP g1 CONSUMER c1 COUNT 10")
+            .expect("g1 tail");
+        let g1_tail_payloads: Vec<_> = g1_tail
+            .result
+            .records
+            .iter()
+            .filter_map(|r| r.get("payload").cloned())
+            .collect();
+        assert_eq!(
+            g1_tail_payloads,
+            (15..20)
+                .map(|i| Value::text(format!("s-{i:02}")))
+                .collect::<Vec<_>>()
+        );
+
+        let g2_rest = rt2
+            .execute_query("QUEUE READ ev_seek GROUP g2 CONSUMER c2 COUNT 20")
+            .expect("g2 rest");
+        assert_eq!(g2_rest.result.records.len(), 15);
+        assert_eq!(
+            g2_rest.result.records[0].get("payload"),
+            Some(&Value::text("s-05"))
+        );
+
+        // Seek g1 TO POSITION (mid_pos + 1) -> starts at s-10 again!
+        let seek_pos = rt2
+            .execute_query(&format!(
+                "QUEUE GROUP SEEK ev_seek g1 TO POSITION '{}'",
+                mid_pos + 1
+            ))
+            .expect("seek position");
+        assert_eq!(
+            seek_pos.result.records[0].get("lag"),
+            Some(&Value::UnsignedInteger(10))
+        );
+        let from_pos = rt2
+            .execute_query("QUEUE READ ev_seek GROUP g1 CONSUMER c1 COUNT 1")
+            .expect("read from pos");
+        assert_eq!(
+            from_pos.result.records[0].get("payload"),
+            Some(&Value::text("s-10"))
+        );
+
+        // Seek g1 TO EARLIEST -> replays from s-00!
+        let seek_early = rt2
+            .execute_query("QUEUE GROUP SEEK ev_seek g1 TO EARLIEST")
+            .expect("seek earliest");
+        assert_eq!(
+            seek_early.result.records[0].get("lag"),
+            Some(&Value::UnsignedInteger(20))
+        );
+        let replay = rt2
+            .execute_query("QUEUE READ ev_seek GROUP g1 CONSUMER c1 COUNT 2")
+            .expect("replay");
+        assert_eq!(
+            replay.result.records[0].get("payload"),
+            Some(&Value::text("s-00"))
+        );
+
+        // Seek g1 TO LATEST -> lag == 0; only future pushes delivered.
+        let seek_latest = rt2
+            .execute_query("QUEUE GROUP SEEK ev_seek g1 TO LATEST")
+            .expect("seek latest");
+        assert_eq!(
+            seek_latest.result.records[0].get("lag"),
+            Some(&Value::UnsignedInteger(0))
+        );
+        assert!(rt2
+            .execute_query("QUEUE READ ev_seek GROUP g1 CONSUMER c1 COUNT 5")
+            .expect("read at latest")
+            .result
+            .records
+            .is_empty());
+        rt2.execute_query("QUEUE PUSH ev_seek 's-20'")
+            .expect("push future");
+        let after_latest = rt2
+            .execute_query("QUEUE READ ev_seek GROUP g1 CONSUMER c1 COUNT 5")
+            .expect("read future");
+        assert_eq!(after_latest.result.records.len(), 1);
+        assert_eq!(
+            after_latest.result.records[0].get("payload"),
+            Some(&Value::text("s-20"))
+        );
+    }
+
+    #[test]
+    fn volatile_fanout_leases_zero_pending_meta_watermark_ack_and_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("fanout_volatile_reopen.rdb");
+        let options = RedDBOptions::persistent(path);
+        let rt = RedDBRuntime::with_options(options.clone()).expect("open");
+
+        rt.execute_query(
+            "CREATE QUEUE ev_vol FANOUT LEASE_DURABILITY VOLATILE MAX_ATTEMPTS 2 WITH DLQ ev_vol_dlq",
+        )
+        .expect("create");
+        rt.execute_query("QUEUE GROUP CREATE ev_vol g1")
+            .expect("g1");
+        rt.execute_query("QUEUE GROUP CREATE ev_vol g2")
+            .expect("g2");
+
+        let vals = (0..25)
+            .map(|i| format!("'vf-{i:02}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        rt.execute_query(&format!("QUEUE PUSH ev_vol BATCH ({vals})"))
+            .expect("push 25");
+
+        let r1 = rt
+            .execute_query("QUEUE READ ev_vol GROUP g1 CONSUMER c0 COUNT 15")
+            .expect("read 15");
+        assert_eq!(r1.result.records.len(), 15);
+
+        // Zero durable pending rows written for volatile Fanout READ!
+        let ps = PrimaryQueueStore::new(rt.clone());
+        assert!(ps
+            .subject_rows(KIND_PENDING_LC, "ev_vol", None, None)
+            .is_empty());
+        let pend = rt
+            .execute_query("QUEUE PENDING ev_vol GROUP g1")
+            .expect("pending");
+        assert_eq!(pend.result.records.len(), 15);
+
+        // Extend first delivery purely in RAM.
+        let did0 = match r1.result.records[0].get("delivery_id") {
+            Some(Value::Text(s)) => s.to_string(),
+            other => panic!("expected delivery_id: {other:?}"),
+        };
+        assert!(did0.starts_with("vf_"));
+        rt.execute_query(&format!("QUEUE EXTEND ev_vol WITH delivery_id = '{did0}'"))
+            .expect("extend volatile fanout");
+
+        // ACK first 10 via batch (leaving 5 in-flight!).
+        let ack_ids = r1.result.records[..10]
+            .iter()
+            .map(|r| match r.get("message_id") {
+                Some(Value::Text(s)) => format!("'{s}'"),
+                other => panic!("{other:?}"),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        rt.execute_query(&format!("QUEUE ACK ev_vol BATCH GROUP g1 ({ack_ids})"))
+            .expect("ack 10");
+        assert!(ps
+            .subject_rows(KIND_ACKED_LC, "ev_vol", Some("g1"), None)
+            .is_empty());
+        assert_eq!(
+            ps.subject_rows(KIND_GROUP_OFFSET_LC, "ev_vol", Some("g1"), None)
+                .len(),
+            1
+        );
+
+        // Exhaust one message on g2 via NACK twice -> copies to DLQ & retires
+        // for g2 ONLY without deleting the message for g1!
+        let g2_one = rt
+            .execute_query("QUEUE READ ev_vol GROUP g2 CONSUMER b0 COUNT 1")
+            .expect("g2 read 1");
+        let g2_did1 = match g2_one.result.records[0].get("delivery_id") {
+            Some(Value::Text(s)) => s.to_string(),
+            other => panic!("{other:?}"),
+        };
+        rt.execute_query(&format!("QUEUE NACK ev_vol WITH delivery_id = '{g2_did1}'"))
+            .expect("nack 1");
+        let g2_retry = rt
+            .execute_query("QUEUE READ ev_vol GROUP g2 CONSUMER b0 COUNT 1")
+            .expect("g2 retry");
+        let g2_did2 = match g2_retry.result.records[0].get("delivery_id") {
+            Some(Value::Text(s)) => s.to_string(),
+            other => panic!("{other:?}"),
+        };
+        rt.execute_query(&format!("QUEUE NACK ev_vol WITH delivery_id = '{g2_did2}'"))
+            .expect("nack 2 -> dlq");
+        let dlq = rt
+            .execute_query("QUEUE POP ev_vol_dlq COUNT 5")
+            .expect("pop dlq");
+        assert_eq!(dlq.result.records.len(), 1);
+        assert_eq!(
+            dlq.result.records[0].get("payload"),
+            Some(&Value::text("vf-00"))
+        );
+
+        // Cold reopen: g1 recovers all 15 un-ACKed messages (vf-10..vf-24),
+        // including the 5 that were in-flight at crash time; g2 resumes at vf-01.
+        rt.flush().expect("flush");
+        drop(ps);
+        drop(rt);
+        let rt2 = RedDBRuntime::with_options(options).expect("reopen");
+
+        let g1_rec = rt2
+            .execute_query("QUEUE READ ev_vol GROUP g1 CONSUMER c1 COUNT 30")
+            .expect("g1 recover");
+        assert_eq!(g1_rec.result.records.len(), 15);
+        assert_eq!(
+            g1_rec.result.records[0].get("payload"),
+            Some(&Value::text("vf-10"))
+        );
+        let g2_rec = rt2
+            .execute_query("QUEUE READ ev_vol GROUP g2 CONSUMER b1 COUNT 30")
+            .expect("g2 recover");
+        assert_eq!(g2_rec.result.records.len(), 24);
+        assert_eq!(
+            g2_rec.result.records[0].get("payload"),
+            Some(&Value::text("vf-01"))
+        );
+    }
+
+    #[test]
+    fn fanout_volatile_multi_group_concurrent_drain_zero_loss_zero_dups() {
+        use std::collections::HashSet;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Mutex;
+
+        let rt = boot();
+        rt.execute_query("CREATE QUEUE ev_conc FANOUT LEASE_DURABILITY VOLATILE")
+            .expect("create");
+        rt.execute_query("QUEUE GROUP CREATE ev_conc g_fast")
+            .expect("g_fast");
+        rt.execute_query("QUEUE GROUP CREATE ev_conc g_audit")
+            .expect("g_audit");
+
+        let n_prod = 2usize;
+        let batches_per_prod = 20usize;
+        let batch_size = 16usize;
+        let total = n_prod * batches_per_prod * batch_size;
+
+        let prod_done = Arc::new(AtomicBool::new(false));
+        let mut p_handles = Vec::new();
+        for p in 0..n_prod {
+            let rt_p = rt.clone();
+            p_handles.push(std::thread::spawn(move || {
+                for b in 0..batches_per_prod {
+                    let vals = (0..batch_size)
+                        .map(|i| format!("'fp{p}-b{b}-i{i}'"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    rt_p.execute_query(&format!("QUEUE PUSH ev_conc BATCH ({vals})"))
+                        .expect("push batch");
+                }
+            }));
+        }
+
+        let groups = ["g_fast", "g_audit"];
+        let mut group_seen = Vec::new();
+        let mut group_dups = Vec::new();
+        let mut c_handles = Vec::new();
+
+        for &grp in &groups {
+            let seen = Arc::new(Mutex::new(HashSet::<String>::with_capacity(total)));
+            let dups = Arc::new(Mutex::new(Vec::<String>::new()));
+            group_seen.push(Arc::clone(&seen));
+            group_dups.push(Arc::clone(&dups));
+            for c in 0..4usize {
+                let rt_c = rt.clone();
+                let done_c = Arc::clone(&prod_done);
+                let seen_c = Arc::clone(&seen);
+                let dups_c = Arc::clone(&dups);
+                c_handles.push(std::thread::spawn(move || {
+                    let mut empty = 0u32;
+                    loop {
+                        let read = rt_c
+                            .execute_query(&format!(
+                                "QUEUE READ ev_conc GROUP {grp} CONSUMER c{c} COUNT 16"
+                            ))
+                            .expect("volatile fanout read");
+                        if read.result.records.is_empty() {
+                            if done_c.load(Ordering::Acquire) {
+                                empty += 1;
+                                if empty >= 8 {
+                                    break;
+                                }
+                            }
+                            std::thread::yield_now();
+                            continue;
+                        }
+                        empty = 0;
+                        let ids = read
+                            .result
+                            .records
+                            .iter()
+                            .map(|r| match r.get("message_id") {
+                                Some(Value::Text(s)) => format!("'{s}'"),
+                                other => panic!("unexpected id: {other:?}"),
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        rt_c.execute_query(&format!("QUEUE ACK ev_conc BATCH GROUP {grp} ({ids})"))
+                            .expect("volatile fanout ack batch");
+                        let mut guard = seen_c.lock().unwrap();
+                        for r in &read.result.records {
+                            if let Some(Value::Text(p)) = r.get("payload") {
+                                if !guard.insert(p.to_string()) {
+                                    dups_c.lock().unwrap().push(p.to_string());
+                                }
+                            }
+                        }
+                    }
+                }));
+            }
+        }
+
+        for h in p_handles {
+            h.join().expect("prod joined");
+        }
+        prod_done.store(true, Ordering::Release);
+        for h in c_handles {
+            h.join().expect("cons joined");
+        }
+
+        for (idx, grp) in groups.iter().enumerate() {
+            assert!(
+                group_dups[idx].lock().unwrap().is_empty(),
+                "group {grp} observed duplicate deliveries"
+            );
+            assert_eq!(
+                group_seen[idx].lock().unwrap().len(),
+                total,
+                "group {grp} missed messages"
+            );
+        }
+
+        let ps = PrimaryQueueStore::new(rt.clone());
+        assert!(ps
+            .subject_rows(KIND_PENDING_LC, "ev_conc", None, None)
+            .is_empty());
+        // After full drain of both groups, zero residual per-message ACK rows remain!
+        assert!(ps
+            .subject_rows(KIND_ACKED_LC, "ev_conc", None, None)
+            .is_empty());
+        // Fanout retains messages so instant replay works via QUEUE GROUP SEEK.
+        let len = rt.execute_query("QUEUE LEN ev_conc").expect("len");
+        assert_eq!(
+            len.result.records[0].get("len"),
+            Some(&Value::UnsignedInteger(total as u64))
         );
     }
 }

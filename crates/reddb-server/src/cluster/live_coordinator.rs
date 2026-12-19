@@ -10638,6 +10638,7 @@ where
                 | QueueCommand::Pop { queue, .. }
                 | QueueCommand::Purge { queue }
                 | QueueCommand::GroupCreate { queue, .. }
+                | QueueCommand::GroupSeek { queue, .. }
                 | QueueCommand::GroupRead { queue, .. }
                 | QueueCommand::Claim { queue, .. }
                 | QueueCommand::Ack { queue, .. }
