@@ -3,7 +3,12 @@
 //! SQL scalar functions (`UUIDV7()`, `GEN_RANDOM_UUID()`) and `DEFAULT`
 //! column expressions on both native and WASM builds.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+// Support 32-bit targets (such as ESP32 / Xtensa) without native 64-bit atomics.
+#[cfg(not(target_has_atomic = "64"))]
+use portable_atomic::AtomicU64;
+#[cfg(target_has_atomic = "64")]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 /// Packed `(unix_ms << 12) | seq_12bit` ensuring strict monotonic ordering
 /// even when thousands of UUIDv7 values are generated within the same ms.
