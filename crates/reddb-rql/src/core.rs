@@ -2232,6 +2232,11 @@ pub struct CreateTableQuery {
     /// matrix (#1269) at DDL execution time and persists the policy in
     /// the `CollectionContract`.
     pub ai_policy: Option<reddb_types::catalog::AiPolicy>,
+    /// Optional per-collection durability policy declared via
+    /// `WITH (durability = 'async_window(250)' | 'everysec' | 'sync' | 'strict')`
+    /// or `WITH (durability = ASYNC_WINDOW(250))`. `None` inherits the store's
+    /// default strict ACID durability.
+    pub durability: Option<String>,
 }
 
 #[derive(Debug, Clone)]

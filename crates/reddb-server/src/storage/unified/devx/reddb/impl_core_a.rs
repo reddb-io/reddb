@@ -63,13 +63,16 @@ fn store_config_from_options(
         config.automatic_resident_bytes = Some(arena);
     }
 
+    let mut group_commit = config.group_commit;
     if let Ok(value) = std::env::var("REDDB_DURABILITY") {
-        if let Some(mode) = DurabilityMode::from_str(&value) {
+        if let Some((mode, parsed_window_ms)) = DurabilityMode::parse_spec(&value) {
             config = config.with_durability_mode(mode);
+            if let Some(window_ms) = parsed_window_ms {
+                group_commit.window_ms = window_ms;
+            }
         }
     }
 
-    let mut group_commit = config.group_commit;
     if let Ok(value) = std::env::var("REDDB_GROUP_COMMIT_WINDOW_MS") {
         if let Ok(parsed) = value.parse::<u64>() {
             group_commit.window_ms = parsed;
@@ -83,6 +86,11 @@ fn store_config_from_options(
     if let Ok(value) = std::env::var("REDDB_GROUP_COMMIT_MAX_WAL_BYTES") {
         if let Ok(parsed) = value.parse::<u64>() {
             group_commit.max_wal_bytes = parsed.max(1);
+        }
+    }
+    if let Ok(value) = std::env::var("REDDB_ASYNC_RING_MAX_BYTES") {
+        if let Ok(parsed) = value.parse::<u64>() {
+            group_commit.async_ring_max_bytes = parsed.max(64 * 1024);
         }
     }
     Ok(config.with_group_commit(group_commit))

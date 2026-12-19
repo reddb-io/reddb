@@ -84,6 +84,7 @@ impl<'a> Parser<'a> {
             analytics_config: Vec::new(),
             vault_own_master_key: false,
             ai_policy: None,
+            durability: None,
         }))
     }
 
@@ -259,6 +260,7 @@ impl<'a> Parser<'a> {
         let mut subscriptions = Vec::new();
         let mut ai_policy = reddb_types::catalog::AiPolicy::default();
         let mut description = None;
+        let mut durability: Option<String> = None;
 
         while as_select.is_none() && self.consume(&Token::With)? {
             if self.consume_ident_ci("EVENTS")? {
@@ -339,6 +341,9 @@ impl<'a> Parser<'a> {
                             ));
                         }
                     }
+                } else if self.consume_ident_ci("DURABILITY")? {
+                    let _ = self.consume(&Token::Eq)?;
+                    durability = Some(self.parse_durability_option()?);
                 } else {
                     default_ttl_ms = self.parse_create_table_ttl_clause()?;
                 }
@@ -438,7 +443,49 @@ impl<'a> Parser<'a> {
             analytics_config: Vec::new(),
             vault_own_master_key: false,
             ai_policy: (!ai_policy.is_empty()).then_some(ai_policy),
+            durability,
         }))
+    }
+
+    fn parse_durability_option(&mut self) -> Result<String, ParseError> {
+        if matches!(self.peek(), Token::String(_)) {
+            return match self.parse_literal_value()? {
+                Value::Text(spec) => Ok(spec.to_string()),
+                other => Err(ParseError::new(
+                    format!("WITH durability expects a durability mode string, got {other:?}"),
+                    self.position(),
+                )),
+            };
+        }
+        let ident = self.expect_ident_or_keyword()?;
+        if self.consume(&Token::LParen)? {
+            let mut arg = match self.peek() {
+                Token::Integer(n) => {
+                    let n = *n;
+                    self.advance()?;
+                    n.to_string()
+                }
+                Token::String(_) => match self.parse_literal_value()? {
+                    Value::Text(s) => s.to_string(),
+                    other => {
+                        return Err(ParseError::new(
+                            format!("WITH durability window expects duration, got {other:?}"),
+                            self.position(),
+                        ));
+                    }
+                },
+                _ => self.expect_ident_or_keyword()?,
+            };
+            // Allow optional unit suffix like `250 ms` or `1 s` after integer.
+            if matches!(self.peek(), Token::Ident(_)) {
+                let unit = self.expect_ident_or_keyword()?;
+                arg.push_str(&unit);
+            }
+            self.expect(Token::RParen)?;
+            Ok(format!("{ident}({arg})"))
+        } else {
+            Ok(ident)
+        }
     }
 
     /// Parse: EXPLAIN ALTER FOR CREATE TABLE name (...) [FORMAT JSON|SQL]
@@ -590,6 +637,7 @@ impl<'a> Parser<'a> {
             analytics_config,
             vault_own_master_key,
             ai_policy: None,
+            durability: None,
         }))
     }
 
@@ -2306,6 +2354,36 @@ mod tests {
                 .contains("WITH tenant_by expects a text literal"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn parse_create_table_with_durability_quoted_and_unquoted() {
+        let QueryExpr::CreateTable(quoted) =
+            parser("metrics_fast (id INT, v FLOAT) WITH (durability = 'async_window(250)')")
+                .parse_create_table_body()
+                .expect("quoted durability")
+        else {
+            panic!("Expected CreateTableQuery");
+        };
+        assert_eq!(quoted.durability.as_deref(), Some("async_window(250)"));
+
+        let QueryExpr::CreateTable(unquoted) =
+            parser("metrics_ring (id INT, v FLOAT) WITH (DURABILITY = ASYNC_WINDOW(500))")
+                .parse_create_table_body()
+                .expect("unquoted async_window")
+        else {
+            panic!("Expected CreateTableQuery");
+        };
+        assert_eq!(unquoted.durability.as_deref(), Some("ASYNC_WINDOW(500)"));
+
+        let QueryExpr::CreateTable(everysec) =
+            parser("cache_events (id INT) WITH (DURABILITY = EVERYSEC)")
+                .parse_create_table_body()
+                .expect("everysec durability")
+        else {
+            panic!("Expected CreateTableQuery");
+        };
+        assert_eq!(everysec.durability.as_deref(), Some("EVERYSEC"));
     }
 
     #[test]

@@ -184,6 +184,18 @@ impl RedDBRuntime {
             self.validate_create_keyed_collection_prechecks(query)?;
             return self.execute_create_keyed_collection(raw_query, query);
         }
+        let parsed_durability = match query.durability.as_deref() {
+            Some(spec) => {
+                let (mode, window_ms) =
+                    crate::api::DurabilityMode::parse_spec(spec).ok_or_else(|| {
+                        RedDBError::Query(format!(
+                            "invalid durability policy '{spec}': expected strict, sync, async, everysec, or async_window(<ms>)"
+                        ))
+                    })?;
+                Some((spec.to_string(), mode, window_ms))
+            }
+            None => None,
+        };
         self.validate_create_table_prechecks(query)?;
         let store = self.inner.db.snapshot().store();
         // Check if the collection already exists.
@@ -299,6 +311,16 @@ impl RedDBRuntime {
                 .snapshot()
                 .persist_metadata()
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        }
+        if let Some((spec, mode, window_ms)) = parsed_durability {
+            if matches!(mode, crate::api::DurabilityMode::Async) {
+                let effective_ms = window_ms.unwrap_or(1_000);
+                store.try_set_config_tree(
+                    &format!("durability.collection.{}", query.name),
+                    &crate::serde_json::Value::String(spec),
+                )?;
+                store.set_collection_async_window_ms(&query.name, Some(effective_ms));
+            }
         }
         drop(publication);
         self.refresh_table_planner_stats(&query.name);
@@ -665,6 +687,7 @@ impl RedDBRuntime {
             analytics_config: Vec::new(),
             vault_own_master_key: false,
             ai_policy: None,
+            durability: None,
         };
         let result = self.execute_create_table(raw_query, &create)?;
         if is_ledger {
@@ -920,6 +943,13 @@ impl RedDBRuntime {
         }
 
         self.clear_dropped_rls_definitions(&query.name)?;
+        if store.collection_async_window_ms(&query.name).is_some() {
+            store.set_collection_async_window_ms(&query.name, None);
+            let _ = store.try_set_config_tree(
+                &format!("durability.collection.{}", query.name),
+                &crate::serde_json::Value::Null,
+            );
+        }
         store
             .drop_collection(&query.name)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;

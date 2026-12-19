@@ -60,6 +60,7 @@ impl RedDBRuntime {
             if key.starts_with("tenant_tables.")
                 || key.starts_with("rls.enabled.")
                 || key.starts_with("rls.required.")
+                || key.starts_with("durability.collection.")
             {
                 let marker = markers.entry(key.clone()).or_insert((0, None));
                 if entity.id.raw() >= marker.0 {
@@ -90,6 +91,18 @@ impl RedDBRuntime {
                 if matches!(value, Some(Value::Boolean(true))) {
                     self.inner.rls_requires_policy.write().insert(table.into());
                     continue;
+                }
+            } else if let Some(table) = key.strip_prefix("durability.collection.") {
+                if let Some(Value::Text(spec)) = value {
+                    if let Some((crate::api::DurabilityMode::Async, window_ms)) =
+                        crate::api::DurabilityMode::parse_spec(&spec)
+                    {
+                        store.set_collection_async_window_ms(
+                            table,
+                            Some(window_ms.unwrap_or(1_000)),
+                        );
+                        continue;
+                    }
                 }
             }
             return Err(RedDBError::Internal(format!(

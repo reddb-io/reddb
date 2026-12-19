@@ -89,6 +89,7 @@ fn schema_manifest_from_persisted(
                 .group_commit_max_wal_bytes
                 .unwrap_or(crate::api::DEFAULT_GROUP_COMMIT_MAX_WAL_BYTES)
                 .max(1),
+            async_ring_max_bytes: crate::api::DEFAULT_ASYNC_RING_MAX_BYTES,
         },
         auto_checkpoint_pages: options.auto_checkpoint_pages,
         cache_pages: options.cache_pages,

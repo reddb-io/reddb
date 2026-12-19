@@ -379,6 +379,11 @@ impl RedDBRuntime {
         if options.wal_prealloc_bytes.is_none() {
             options.wal_prealloc_bytes = Some(auto_tuning_plan.wal_prealloc_bytes);
         }
+        if options.group_commit.async_ring_max_bytes == crate::api::DEFAULT_ASYNC_RING_MAX_BYTES {
+            let budget_cap = (memory_budget.resolved_bytes / 16)
+                .clamp(1024 * 1024, crate::api::DEFAULT_ASYNC_RING_MAX_BYTES);
+            options.group_commit.async_ring_max_bytes = budget_cap;
+        }
         let embedded_single_file = options.storage_profile.deploy_profile
             == crate::storage::DeployProfile::Embedded
             && options.storage_profile.packaging == crate::storage::StoragePackaging::SingleFile;

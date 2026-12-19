@@ -277,6 +277,8 @@ impl UnifiedStore {
                 let Some(remaining) = deadline.checked_duration_since(now) else {
                     break;
                 };
+                #[cfg(not(windows))]
+                let _ = remaining;
                 #[cfg(windows)]
                 if remaining <= std::time::Duration::from_millis(2) {
                     drop(state);
