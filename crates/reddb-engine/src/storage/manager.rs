@@ -302,11 +302,19 @@ struct UuidCheck {
     segments: Vec<(u64, u64)>,
 }
 
+/// Number of primary-key hash stripes for single-row constraint admission.
+/// Power of two so stripe selection is a single bitmask after hashing.
+pub const ROW_CONSTRAINT_STRIPES: usize = 64;
+
 /// Segment manager for a collection
 pub struct SegmentManager {
     /// Statement-scoped constraint admission. Reentrant because SQL upserts
     /// invoke the same typed mutation APIs while holding this collection gate.
     row_constraint_lock: Arc<parking_lot::ReentrantMutex<()>>,
+    /// Coordinates exclusive collection-wide constraint holders (`write`) with
+    /// concurrent single-PK striped inserts (`read` + per-stripe mutex).
+    row_constraint_stripe_gate: Arc<RwLock<()>>,
+    row_constraint_stripes: Arc<[parking_lot::Mutex<()>; ROW_CONSTRAINT_STRIPES]>,
     row_update_gate: Arc<RwLock<()>>,
     /// Collection name
     collection: String,
@@ -387,6 +395,8 @@ impl SegmentManager {
     pub fn with_config(collection: impl Into<String>, config: ManagerConfig) -> Self {
         Self {
             row_constraint_lock: Arc::new(parking_lot::ReentrantMutex::new(())),
+            row_constraint_stripe_gate: Arc::new(RwLock::new(())),
+            row_constraint_stripes: Arc::new(std::array::from_fn(|_| parking_lot::Mutex::new(()))),
             row_update_gate: Arc::new(RwLock::new(())),
             uuid_check: parking_lot::Mutex::new(None),
             physical_root_cache: parking_lot::Mutex::new(None),
@@ -422,6 +432,16 @@ impl SegmentManager {
     #[doc(hidden)]
     pub fn row_constraint_lock(&self) -> Arc<parking_lot::ReentrantMutex<()>> {
         Arc::clone(&self.row_constraint_lock)
+    }
+
+    #[doc(hidden)]
+    pub fn row_constraint_stripe_gate(&self) -> Arc<RwLock<()>> {
+        Arc::clone(&self.row_constraint_stripe_gate)
+    }
+
+    #[doc(hidden)]
+    pub fn row_constraint_stripes(&self) -> Arc<[parking_lot::Mutex<()>; ROW_CONSTRAINT_STRIPES]> {
+        Arc::clone(&self.row_constraint_stripes)
     }
 
     #[doc(hidden)]

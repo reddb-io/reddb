@@ -118,3 +118,27 @@ fn validated_append_refuses_to_acknowledge_a_lost_root_write() {
         .expect("wal")
         .is_empty());
 }
+
+#[test]
+fn encode_wal_frame_combined_crc_matches_full_frame_crc() {
+    for (seq, prev_crc, payload) in [
+        (1u64, 0u32, Vec::new()),
+        (2, 0x1234_5678, vec![0xAB]),
+        (3, 0xDEAD_BEEF, b"embedded single-pass crc combine".to_vec()),
+        (4, 0xCAFE_BABE, vec![0x5A; 4096]),
+        (
+            5,
+            0xFFFF_FFFF,
+            (0..131_072).map(|i| (i % 251) as u8).collect(),
+        ),
+    ] {
+        let (frame, combined_crc) =
+            encode_wal_frame(seq, prev_crc, &payload).expect("encode_wal_frame");
+        assert_eq!(
+            combined_crc,
+            crc32(&frame),
+            "combined frame CRC mismatch for payload len {}",
+            payload.len()
+        );
+    }
+}

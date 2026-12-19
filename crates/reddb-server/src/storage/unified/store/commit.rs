@@ -279,6 +279,7 @@ struct CommitState {
     first_pending_at: Option<Instant>,
     next_pending_at: Option<Instant>,
     flushing: bool,
+    waiters: usize,
     shutdown: bool,
     last_error: Option<String>,
 }
@@ -293,6 +294,7 @@ impl CommitState {
             first_pending_at: None,
             next_pending_at: None,
             flushing: false,
+            waiters: 0,
             shutdown: false,
             last_error: None,
         }
@@ -338,6 +340,26 @@ pub(crate) struct WalAppendQueue {
     queued_bytes: AtomicU64,
 }
 
+enum DrainedWalBatches {
+    Empty,
+    Single(Vec<u8>),
+    Many(Vec<(u64, Vec<u8>)>),
+}
+
+impl DrainedWalBatches {
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Single(_) => 1,
+            Self::Many(entries) => entries.len(),
+        }
+    }
+}
+
 struct WalQueueState {
     next_lsn: u64,
     entries: Vec<(u64, Vec<u8>)>,
@@ -368,6 +390,38 @@ impl WalAppendQueue {
         state.entries.push((start_lsn, bytes));
         self.queued_bytes.fetch_add(len, Ordering::Relaxed);
         start_lsn + len
+    }
+
+    /// Drain all queued entries in LSN order without dropping the queue's
+    /// pre-allocated backing storage on the 1-entry fast path.
+    fn drain_in_order(&self) -> DrainedWalBatches {
+        let mut state = self.pending.lock();
+        match state.entries.len() {
+            0 => DrainedWalBatches::Empty,
+            1 => {
+                let (_, bytes) = state.entries.pop().expect("single entry present");
+                let drained = bytes.len() as u64;
+                drop(state);
+                let _ = self.queued_bytes.fetch_update(
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                    |queued| Some(queued.saturating_sub(drained)),
+                );
+                DrainedWalBatches::Single(bytes)
+            }
+            _ => {
+                let v = std::mem::replace(&mut state.entries, Vec::with_capacity(64));
+                let drained: u64 = v.iter().map(|(_, bytes)| bytes.len() as u64).sum();
+                drop(state);
+                let _ = self.queued_bytes.fetch_update(
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                    |queued| Some(queued.saturating_sub(drained)),
+                );
+                debug_assert!(v.windows(2).all(|w| w[0].0 < w[1].0));
+                DrainedWalBatches::Many(v)
+            }
+        }
     }
 
     /// Drain all queued entries in LSN order. Caller holds the WAL
@@ -426,6 +480,7 @@ pub(crate) struct StoreCommitCoordinator {
     mode: DurabilityMode,
     config: crate::api::GroupCommitOptions,
     window: Duration,
+    has_background_flusher: bool,
     wal_path: PathBuf,
     wal: Arc<WalMutex>,
     /// Lock-free front door for writers. Populated alongside
@@ -654,32 +709,21 @@ impl StoreCommitCoordinator {
             }
         }
         let window = Self::resolve_window(&effective_config);
+        // Sub-ms `WalDurableGrouped` uses PostgreSQL-style caller-thread
+        // `XLogFlush` leader election directly inside `wait_until_durable_batch`:
+        // zero background thread hops for lone writers and automatic self-pacing
+        // coalescing while concurrent writers queue behind the active `wal.sync()`.
+        // Spawn the timer-driven background flusher only for `Async` mode or
+        // explicit millisecond group-commit windows (e.g. NFS/slow-storage).
+        let has_background_flusher = matches!(mode, DurabilityMode::Async)
+            || (matches!(mode, DurabilityMode::WalDurableGrouped)
+                && window >= Duration::from_millis(1));
 
-        if matches!(
-            mode,
-            DurabilityMode::WalDurableGrouped | DurabilityMode::Async
-        ) {
+        if has_background_flusher {
             let wal_bg = Arc::clone(&wal);
             let queue_bg = Arc::clone(&queue);
             let state_bg = Arc::clone(&state);
             let fsync_bg = Arc::clone(&fsync_count);
-            // P1: adaptive group-commit window. Historical default is
-            // `window_ms = 0` ("no wait"), which under single-writer
-            // OLTP means one fsync per autocommit row — the throughput
-            // floor. When window_ms is 0 we fall back to a small
-            // microsecond floor (`DEFAULT_ADAPTIVE_WINDOW_US`, override
-            // via `REDDB_GROUP_COMMIT_WINDOW_US`) so a pipelined writer
-            // can drop a second statement into the same drain cycle.
-            // On network filesystems (NFS/SMB) where each flush is a
-            // synchronous network RPC, widen the default window to the FS
-            // profile's recommendation so concurrent writers coalesce.
-            // Explicit non-zero `window_ms` config takes precedence.
-            //
-            // The loop already short-circuits on
-            // `pending_statements >= max_statements` /
-            // `pending_wal_bytes >= max_wal_bytes`, so the window only
-            // delays the leader when the queue is otherwise empty —
-            // exactly the case we want to coalesce.
             let max_statements = config.max_statements.max(1);
             let max_wal_bytes = config.max_wal_bytes.max(1);
             std::thread::spawn(move || {
@@ -700,6 +744,7 @@ impl StoreCommitCoordinator {
             mode,
             config,
             window,
+            has_background_flusher,
             wal_path,
             wal,
             queue,
@@ -873,31 +918,43 @@ impl StoreCommitCoordinator {
         self.append_actions_impl(actions, retain, true)
     }
 
-    /// Enqueue a batch into the paged group-commit WAL without blocking on
-    /// `fsync` yet. The caller holds `vault_publication_lock` while calling
-    /// this, receives a `'static` epoch read lease + target LSN, drops
-    /// `vault_publication_lock`, and then awaits `wait_until_durable_batch`
-    /// so concurrent writers coalesce into a single durable `fsync`.
-    pub(super) fn enqueue_paged_actions(
+    fn encode_commit_actions(
         &self,
+        tx_id: u64,
         actions: &[StoreWalAction],
         retain: bool,
-    ) -> io::Result<(
-        parking_lot::ArcRwLockReadGuard<parking_lot::RawRwLock, ()>,
-        u64,
-        u64,
-        super::checkpoint_wal::CheckpointWalBatch,
-    )> {
+    ) -> io::Result<(Vec<u8>, u64, super::checkpoint_wal::CheckpointWalBatch)> {
         use super::checkpoint_wal::CheckpointWalBatch;
-        self.check_write_error()?;
-        debug_assert!(matches!(self.mode, DurabilityMode::WalDurableGrouped));
-        let epoch = Arc::clone(&self.queue.epoch).read_arc();
-        let tx_id = NEXT_STORE_TX_ID.fetch_add(1, Ordering::SeqCst);
+        if let [single] = actions {
+            // Single-action fast path (autocommit INSERT/UPDATE/DELETE): avoid
+            // allocating an outer `Vec<Vec<u8>>` wrapper.
+            let encoded = [single.encode()];
+            let wal_bytes = encoded[0].len() as u64;
+            let (blob, references) = if retain {
+                CheckpointWalBatch::encode(
+                    tx_id,
+                    &encoded,
+                    self.wal_generation.load(Ordering::Acquire),
+                )?
+            } else {
+                let mut blob = Vec::with_capacity(encoded[0].len().saturating_add(64));
+                reddb_file::encode_main_wal_record_frame_into(
+                    reddb_file::MainWalRecordFrameRef::TxCommitBatch {
+                        tx_id,
+                        actions: &encoded,
+                    },
+                    crate::storage::wal::record::WAL_DEFAULT_TERM,
+                    &mut blob,
+                )?;
+                (blob, CheckpointWalBatch::default())
+            };
+            return Ok((blob, wal_bytes, references));
+        }
         let encoded: Vec<Vec<u8>> = actions.iter().map(StoreWalAction::encode).collect();
         let wal_bytes = encoded.iter().fold(0u64, |total, action| {
             total.saturating_add(action.len() as u64)
         });
-        let (blob, mut references) = if retain {
+        let (blob, references) = if retain {
             CheckpointWalBatch::encode(
                 tx_id,
                 &encoded,
@@ -913,6 +970,30 @@ impl StoreCommitCoordinator {
                 CheckpointWalBatch::default(),
             )
         };
+        Ok((blob, wal_bytes, references))
+    }
+
+    /// Enqueue a batch into the paged group-commit WAL without blocking on
+    /// `fsync` yet. The caller holds `vault_publication_lock` while calling
+    /// this, receives a `'static` epoch read lease + target LSN, drops
+    /// `vault_publication_lock`, and then awaits `wait_until_durable_batch`
+    /// so concurrent writers coalesce into a single durable `fsync`.
+    pub(super) fn enqueue_paged_actions(
+        &self,
+        actions: &[StoreWalAction],
+        retain: bool,
+    ) -> io::Result<(
+        parking_lot::ArcRwLockReadGuard<parking_lot::RawRwLock, ()>,
+        u64,
+        u64,
+        super::checkpoint_wal::CheckpointWalBatch,
+    )> {
+        self.check_write_error()?;
+        debug_assert!(matches!(self.mode, DurabilityMode::WalDurableGrouped));
+        let epoch = Arc::clone(&self.queue.epoch).read_arc();
+        let tx_id = NEXT_STORE_TX_ID.fetch_add(1, Ordering::SeqCst);
+        let (blob, wal_bytes, mut references) =
+            self.encode_commit_actions(tx_id, actions, retain)?;
         let length = blob.len() as u64;
         let end = self.queue.enqueue(blob);
         let start_lsn = end.checked_sub(length).ok_or_else(|| {
@@ -935,26 +1016,8 @@ impl StoreCommitCoordinator {
         }
         let _epoch = self.queue.epoch.read();
         let tx_id = NEXT_STORE_TX_ID.fetch_add(1, Ordering::SeqCst);
-        let encoded: Vec<Vec<u8>> = actions.iter().map(StoreWalAction::encode).collect();
-        let wal_bytes = encoded.iter().fold(0u64, |total, action| {
-            total.saturating_add(action.len() as u64)
-        });
-        let (blob, mut references) = if retain {
-            CheckpointWalBatch::encode(
-                tx_id,
-                &encoded,
-                self.wal_generation.load(Ordering::Acquire),
-            )?
-        } else {
-            (
-                WalRecord::TxCommitBatch {
-                    tx_id,
-                    actions: encoded,
-                }
-                .encode(),
-                CheckpointWalBatch::default(),
-            )
-        };
+        let (blob, wal_bytes, mut references) =
+            self.encode_commit_actions(tx_id, actions, retain)?;
         let start_lsn = if matches!(self.mode, DurabilityMode::Strict) {
             let start = self.wal.lock().append_bytes(&blob)?;
             self.sync_wal(Some(start + blob.len() as u64))?;
@@ -1187,30 +1250,24 @@ impl StoreCommitCoordinator {
                 return Ok(());
             }
             if state.flushing {
+                state.waiters = state.waiters.saturating_add(1);
                 cond.wait(&mut state);
+                state.waiters = state.waiters.saturating_sub(1);
                 continue;
             }
             state.flushing = true;
+            let drained_stmts = state.pending_statements;
+            let drained_bytes = state.pending_wal_bytes;
             drop(state);
 
-            let batches = self.queue.drain_sorted();
-            let sync_result = {
-                let mut wal = self.wal.lock();
-                let mut write_err: Option<io::Error> = None;
-                for (_lsn, bytes) in batches {
-                    if let Err(e) = wal.append_bytes(&bytes) {
-                        write_err = Some(e);
-                        break;
-                    }
-                }
-                match write_err {
-                    Some(e) => Err(e),
-                    None => wal.sync().map(|_| {
-                        self.fsync_count.fetch_add(1, Ordering::Relaxed);
-                        wal.durable_lsn()
-                    }),
-                }
-            };
+            let batches = self.queue.drain_in_order();
+            let sync_result = Self::write_and_sync_batches(
+                &self.wal,
+                &self.fsync_count,
+                batches,
+                #[cfg(test)]
+                None,
+            );
 
             let more_pending = self.queue.has_pending();
             let mut guard = state_lock.lock();
@@ -1218,13 +1275,25 @@ impl StoreCommitCoordinator {
             match sync_result {
                 Ok(durable_lsn) => {
                     guard.durable_lsn = guard.durable_lsn.max(durable_lsn);
-                    if !more_pending {
+                    if !more_pending && guard.pending_target_lsn <= guard.durable_lsn {
                         guard.pending_statements = 0;
                         guard.pending_wal_bytes = 0;
                         guard.first_pending_at = None;
+                        guard.next_pending_at = None;
+                    } else {
+                        guard.pending_statements =
+                            guard.pending_statements.saturating_sub(drained_stmts);
+                        guard.pending_wal_bytes =
+                            guard.pending_wal_bytes.saturating_sub(drained_bytes);
+                        guard.first_pending_at = guard
+                            .next_pending_at
+                            .take()
+                            .or_else(|| Some(Instant::now()));
                     }
                     guard.last_error = None;
-                    cond.notify_all();
+                    if guard.waiters > 0 || self.has_background_flusher {
+                        cond.notify_all();
+                    }
                     if guard.durable_lsn >= target {
                         return Ok(());
                     }
@@ -1387,23 +1456,11 @@ impl StoreCommitCoordinator {
         if matches!(self.mode, DurabilityMode::Strict) {
             return self.force_sync();
         }
+        self.check_write_error()?;
         let _epoch = self.queue.epoch.read();
+        let generation = self.wal_generation.load(Ordering::Acquire);
         let target = self.queue.pending.lock().next_lsn;
-        let (state_lock, cond) = &*self.state;
-        let mut state = state_lock.lock();
-        state.pending_target_lsn = state.pending_target_lsn.max(target);
-        state.pending_statements = state.pending_statements.saturating_add(1);
-        state.first_pending_at.get_or_insert_with(Instant::now);
-        cond.notify_all();
-        loop {
-            if let Some(error) = &state.last_error {
-                return Err(io::Error::other(error.clone()));
-            }
-            if state.durable_lsn >= target {
-                return Ok(());
-            }
-            cond.wait(&mut state);
-        }
+        self.flush_queue_inline(target, generation)
     }
 
     pub(super) fn checkpoint_boundary(&self) -> CheckpointWalBoundary {
@@ -2375,6 +2432,51 @@ impl StoreCommitCoordinator {
         Ok(())
     }
 
+    fn write_and_sync_batches(
+        wal_mutex: &WalMutex,
+        fsync_count: &AtomicU64,
+        batches: DrainedWalBatches,
+        #[cfg(test)] probe: Option<&super::commit_bench::Probe>,
+    ) -> io::Result<u64> {
+        if batches.is_empty() {
+            let mut wal = wal_mutex.lock();
+            if wal.durable_lsn() < wal.current_lsn() {
+                #[cfg(test)]
+                let started = probe.map(|_| Instant::now());
+                wal.sync()?;
+                #[cfg(test)]
+                if let (Some(probe), Some(started)) = (probe, started) {
+                    probe.wal_syncs.fetch_add(1, Ordering::Relaxed);
+                    super::commit_bench::add_elapsed(&probe.wal_sync_ns, started);
+                }
+                fsync_count.fetch_add(1, Ordering::Relaxed);
+            }
+            return Ok(wal.durable_lsn());
+        }
+        let mut wal = wal_mutex.lock();
+        match batches {
+            DrainedWalBatches::Empty => unreachable!(),
+            DrainedWalBatches::Single(bytes) => {
+                wal.append_bytes(&bytes)?;
+            }
+            DrainedWalBatches::Many(entries) => {
+                for (_lsn, bytes) in entries {
+                    wal.append_bytes(&bytes)?;
+                }
+            }
+        }
+        #[cfg(test)]
+        let started = probe.map(|_| Instant::now());
+        wal.sync()?;
+        #[cfg(test)]
+        if let (Some(probe), Some(started)) = (probe, started) {
+            probe.wal_syncs.fetch_add(1, Ordering::Relaxed);
+            super::commit_bench::add_elapsed(&probe.wal_sync_ns, started);
+        }
+        fsync_count.fetch_add(1, Ordering::Relaxed);
+        Ok(wal.durable_lsn())
+    }
+
     fn wait_until_durable_batch(
         &self,
         target_lsn: u64,
@@ -2405,6 +2507,7 @@ impl StoreCommitCoordinator {
                 let probe = super::commit_bench::probe();
                 #[cfg(test)]
                 let wait_started = probe.map(|_| Instant::now());
+                let direct_leader_eligible = ready || self.window < Duration::from_millis(1);
                 let (state_lock, cond) = &*self.state;
                 let mut state = state_lock.lock();
                 if let Some(err) = state.last_error.clone() {
@@ -2426,85 +2529,7 @@ impl StoreCommitCoordinator {
                 } else {
                     state.first_pending_at.get_or_insert_with(Instant::now);
                 }
-
-                // Leader-in-thread direct flush: when the batch is already
-                // formed (`ready`) or group-commit window is zero and no flush
-                // is currently in flight, drain and sync directly on the
-                // caller thread to avoid two OS thread wakeups per commit.
-                if (ready || self.window.is_zero()) && !state.flushing && !state.shutdown {
-                    state.flushing = true;
-                    let drained_stmts = state.pending_statements;
-                    let drained_bytes = state.pending_wal_bytes;
-                    drop(state);
-
-                    let _epoch = self.queue.epoch.read_recursive();
-                    let batches = self.queue.drain_sorted();
-                    let sync_result = if batches.is_empty() {
-                        Ok(self.wal.lock().durable_lsn())
-                    } else {
-                        let mut wal = self.wal.lock();
-                        let mut write_err: Option<io::Error> = None;
-                        for (_lsn, bytes) in batches {
-                            if let Err(e) = wal.append_bytes(&bytes) {
-                                write_err = Some(e);
-                                break;
-                            }
-                        }
-                        match write_err {
-                            Some(e) => Err(e),
-                            None => {
-                                #[cfg(test)]
-                                let started = probe.map(|_| Instant::now());
-                                wal.sync().map(|_| {
-                                    #[cfg(test)]
-                                    if let (Some(probe), Some(started)) = (probe, started) {
-                                        probe.wal_syncs.fetch_add(1, Ordering::Relaxed);
-                                        super::commit_bench::add_elapsed(
-                                            &probe.wal_sync_ns,
-                                            started,
-                                        );
-                                    }
-                                    self.fsync_count.fetch_add(1, Ordering::Relaxed);
-                                    wal.durable_lsn()
-                                })
-                            }
-                        }
-                    };
-                    let more_pending = self.queue.has_pending();
-
-                    state = state_lock.lock();
-                    state.flushing = false;
-                    match sync_result {
-                        Ok(durable_lsn) => {
-                            state.durable_lsn = durable_lsn;
-                            if !more_pending && state.pending_target_lsn <= durable_lsn {
-                                state.pending_statements = 0;
-                                state.pending_wal_bytes = 0;
-                                state.first_pending_at = None;
-                                state.next_pending_at = None;
-                            } else {
-                                state.pending_statements =
-                                    state.pending_statements.saturating_sub(drained_stmts);
-                                state.pending_wal_bytes =
-                                    state.pending_wal_bytes.saturating_sub(drained_bytes);
-                                state.first_pending_at = state
-                                    .next_pending_at
-                                    .take()
-                                    .or_else(|| Some(Instant::now()));
-                            }
-                            state.last_error = None;
-                            cond.notify_all();
-                            if state.durable_lsn >= target_lsn {
-                                return Ok(());
-                            }
-                        }
-                        Err(err) => {
-                            state.last_error = Some(format!("WAL failed; reopen required: {err}"));
-                            cond.notify_all();
-                            return Err(err);
-                        }
-                    }
-                } else {
+                if !direct_leader_eligible {
                     cond.notify_all();
                 }
 
@@ -2520,9 +2545,79 @@ impl StoreCommitCoordinator {
                         }
                         return Ok(());
                     }
+
+                    // PostgreSQL-style caller-thread `XLogFlush` leader election:
+                    // when no flush is active and we are in sub-ms or `ready`
+                    // mode, drain and sync directly on the calling thread. Lone
+                    // writers pay zero OS thread hops; concurrent writers queue
+                    // behind the in-flight `wal.sync()` and the first woken
+                    // waiter elects itself to flush the entire next wave in one
+                    // barrier.
+                    if direct_leader_eligible && !state.flushing && !state.shutdown {
+                        state.flushing = true;
+                        let drained_stmts = state.pending_statements;
+                        let drained_bytes = state.pending_wal_bytes;
+                        drop(state);
+
+                        let _epoch = self.queue.epoch.read_recursive();
+                        let batches = self.queue.drain_in_order();
+                        let sync_result = Self::write_and_sync_batches(
+                            &self.wal,
+                            &self.fsync_count,
+                            batches,
+                            #[cfg(test)]
+                            probe,
+                        );
+                        let more_pending = self.queue.has_pending();
+
+                        state = state_lock.lock();
+                        state.flushing = false;
+                        match sync_result {
+                            Ok(durable_lsn) => {
+                                state.durable_lsn = state.durable_lsn.max(durable_lsn);
+                                if !more_pending && state.pending_target_lsn <= state.durable_lsn {
+                                    state.pending_statements = 0;
+                                    state.pending_wal_bytes = 0;
+                                    state.first_pending_at = None;
+                                    state.next_pending_at = None;
+                                } else {
+                                    state.pending_statements =
+                                        state.pending_statements.saturating_sub(drained_stmts);
+                                    state.pending_wal_bytes =
+                                        state.pending_wal_bytes.saturating_sub(drained_bytes);
+                                    state.first_pending_at = state
+                                        .next_pending_at
+                                        .take()
+                                        .or_else(|| Some(Instant::now()));
+                                }
+                                state.last_error = None;
+                                if state.waiters > 0 || self.has_background_flusher {
+                                    cond.notify_all();
+                                }
+                                if state.durable_lsn >= target_lsn {
+                                    return Ok(());
+                                }
+                                continue;
+                            }
+                            Err(err) => {
+                                state.last_error =
+                                    Some(format!("WAL failed; reopen required: {err}"));
+                                cond.notify_all();
+                                return Err(err);
+                            }
+                        }
+                    }
+
+                    if state.shutdown {
+                        return Err(io::Error::other(
+                            "WAL coordinator shut down before commit became durable",
+                        ));
+                    }
                     // parking_lot::Condvar mutates the guard in place —
                     // no LockResult to unwrap, no poisoning to fold.
+                    state.waiters = state.waiters.saturating_add(1);
                     cond.wait(&mut state);
+                    state.waiters = state.waiters.saturating_sub(1);
                     #[cfg(test)]
                     if let Some(probe) = probe {
                         probe.wal_wakes.fetch_add(1, Ordering::Relaxed);
@@ -2642,41 +2737,16 @@ impl StoreCommitCoordinator {
             // tuples are guaranteed to form a contiguous byte range
             // starting at `wal.current_lsn()` — no gaps, no leftover
             // handling.
-            let batches = queue.drain_sorted();
+            let batches = queue.drain_in_order();
             let drained_count = batches.len();
 
-            let sync_result = {
-                let mut wal = wal.lock();
-                let mut write_err: Option<io::Error> = None;
-                for (_lsn, bytes) in batches {
-                    if let Err(e) = wal.append_bytes(&bytes) {
-                        write_err = Some(e);
-                        break;
-                    }
-                }
-                match write_err {
-                    Some(e) => Err(e),
-                    None => {
-                        #[cfg(test)]
-                        let probe = super::commit_bench::probe();
-                        #[cfg(test)]
-                        let started = probe.map(|_| Instant::now());
-                        wal.sync().map(|_| {
-                            #[cfg(test)]
-                            if let (Some(probe), Some(started)) = (probe, started) {
-                                probe.wal_syncs.fetch_add(1, Ordering::Relaxed);
-                                super::commit_bench::add_elapsed(&probe.wal_sync_ns, started);
-                            }
-                            // Count the fsync exactly once per drain
-                            // cycle so tests can compare it against the
-                            // number of `append_actions` callers that
-                            // entered the queue.
-                            fsync_count.fetch_add(1, Ordering::Relaxed);
-                            wal.durable_lsn()
-                        })
-                    }
-                }
-            };
+            let sync_result = Self::write_and_sync_batches(
+                &wal,
+                &fsync_count,
+                batches,
+                #[cfg(test)]
+                super::commit_bench::probe(),
+            );
 
             // Late enqueuers that arrived after our drain stay in the
             // queue — don't clear the `pending_*` counters yet and

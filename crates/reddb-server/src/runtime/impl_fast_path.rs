@@ -45,12 +45,24 @@ enum FastInsertCell {
     Literal(Value),
 }
 
-pub(super) struct FastParamInsertPlan {
-    table: String,
-    column_names: Arc<Vec<String>>,
+pub(crate) struct SinglePkStripePlan {
+    pub(crate) col_slot: usize,
+    pub(crate) rule: reddb_engine::catalog::enforcement::UniquenessRule,
+    pub(crate) pk_hash_pocket: String,
+}
+
+pub(crate) struct FastParamInsertPlan {
+    pub(crate) table: String,
+    pub(crate) table_arc: Arc<str>,
+    pub(crate) ddl_epoch: u64,
+    pub(crate) column_names: Arc<Vec<String>>,
     cells: Vec<FastInsertCell>,
     expected_param_count: usize,
-    suppress_events: bool,
+    pub(crate) suppress_events: bool,
+    pub(crate) single_pk_stripe: Option<SinglePkStripePlan>,
+    pub(crate) indexed_schema: Vec<String>,
+    pub(crate) indexed_slots: Vec<usize>,
+    pub(crate) has_cached_indexed_slots: bool,
 }
 
 enum RangeAccessPlan {
@@ -2322,12 +2334,7 @@ impl RedDBRuntime {
                 FastInsertCell::Literal(val) => row.push(val.clone()),
             }
         }
-        match self.create_rows_batch_columnar_count(
-            plan.table.clone(),
-            Arc::clone(&plan.column_names),
-            vec![row],
-            plan.suppress_events,
-        ) {
+        match self.create_single_row_columnar_fast(&plan, row) {
             Ok(inserted) => {
                 if inserted > 0 {
                     self.note_table_write(&plan.table);
@@ -2358,7 +2365,7 @@ impl RedDBRuntime {
             Ineligible,
             RetryLater,
         }
-        let outcome = match self.compile_fast_param_insert_plan(sql) {
+        let outcome = match self.compile_fast_param_insert_plan(sql, epoch) {
             Some(Ok(plan)) => CompileOutcome::Eligible(plan),
             Some(Err(())) => CompileOutcome::RetryLater,
             None => CompileOutcome::Ineligible,
@@ -2396,6 +2403,7 @@ impl RedDBRuntime {
     fn compile_fast_param_insert_plan(
         &self,
         sql: &str,
+        ddl_epoch: u64,
     ) -> Option<Result<Arc<FastParamInsertPlan>, ()>> {
         let parsed = reddb_rql::modes::parse_multi(sql).ok()?;
         let QueryExpr::Insert(insert) = parsed else {
@@ -2490,12 +2498,87 @@ impl RedDBRuntime {
             return None;
         }
 
+        let idx_store = self.index_store_ref();
+        let rules = reddb_engine::catalog::enforcement::resolved_uniqueness_rules(&contract);
+        let unique_indexes = idx_store.unique_indexes(&insert.table);
+        let single_pk_stripe = if rules.len() == 1
+            && rules[0].columns.len() == 1
+            && unique_indexes.len() == 1
+            && unique_indexes[0].columns.len() == 1
+            && unique_indexes[0].columns[0].eq_ignore_ascii_case(&rules[0].columns[0])
+            && !idx_store.has_uuid_columns(&insert.table)
+            && !self.needs_constraint_publication(&insert.table)
+        {
+            let col_slot = insert
+                .columns
+                .iter()
+                .rposition(|c| c == &rules[0].columns[0]);
+            let pocket = unique_indexes[0].hash_lookup_name();
+            if let Some(col_slot) = col_slot {
+                if !idx_store.hash.is_paged(&insert.table, &pocket) {
+                    Some(SinglePkStripePlan {
+                        col_slot,
+                        rule: rules.into_iter().next().expect("single rule"),
+                        pk_hash_pocket: pocket.into_owned(),
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let needs_auto_id = idx_store.needs_auto_id_index_for_schema(
+            &insert.table,
+            &insert.columns,
+            db.store().config().auto_index_id,
+        );
+        let (indexed_schema, indexed_slots, has_cached_indexed_slots) = if !needs_auto_id {
+            let indexed_cols = idx_store.indexed_columns_set(&insert.table);
+            if indexed_cols.is_empty() {
+                (Vec::new(), Vec::new(), true)
+            } else {
+                let mut s = Vec::with_capacity(indexed_cols.len());
+                let mut slots = Vec::with_capacity(indexed_cols.len());
+                for (idx, name) in insert.columns.iter().enumerate() {
+                    if indexed_cols.contains(name) {
+                        s.push(name.clone());
+                        slots.push(idx);
+                    }
+                }
+                if s.len() < indexed_cols.len() {
+                    (
+                        insert.columns.clone(),
+                        (0..insert.columns.len()).collect(),
+                        true,
+                    )
+                } else {
+                    (s, slots, true)
+                }
+            }
+        } else {
+            (Vec::new(), Vec::new(), false)
+        };
+
+        if self.ddl_epoch() != ddl_epoch {
+            return Some(Err(()));
+        }
+        let table_arc: Arc<str> = Arc::from(insert.table.as_str());
         Some(Ok(Arc::new(FastParamInsertPlan {
             table: insert.table,
+            table_arc,
+            ddl_epoch,
             column_names: Arc::new(insert.columns),
             cells,
             expected_param_count,
             suppress_events: insert.suppress_events,
+            single_pk_stripe,
+            indexed_schema,
+            indexed_slots,
+            has_cached_indexed_slots,
         })))
     }
 
@@ -3696,5 +3779,174 @@ mod tests {
                 "expected FastParamInsertPlan to coalesce grouped WAL fsyncs across 8 writers (fsyncs={fsyncs}, writes={total_writes})"
             );
         }
+    }
+
+    #[test]
+    fn pk_striped_fast_param_insert_enforces_exact_single_winner_on_same_pk_race() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let options = crate::RedDBOptions::persistent(dir.path().join("race_items.rdb"))
+            .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
+        let rt = std::sync::Arc::new(RedDBRuntime::with_options(options).expect("open runtime"));
+        rt.execute_query(
+            "CREATE TABLE race_items (id BIGINT PRIMARY KEY, worker TEXT, payload TEXT)",
+        )
+        .expect("create table");
+
+        let sql = "INSERT INTO race_items (id, worker, payload) VALUES ($1, $2, $3)";
+        let warm = rt
+            .execute_query_with_params(
+                sql,
+                &[Value::Integer(0), Value::text("seed"), Value::text("ok")],
+            )
+            .expect("warm insert");
+        assert_eq!(warm.engine, "runtime-dml-fast");
+
+        const WORKERS: usize = 8;
+        const ROUNDS: usize = 24;
+        for round in 1..=ROUNDS {
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(WORKERS));
+            let winners = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let losers = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut handles = Vec::with_capacity(WORKERS);
+            for w in 0..WORKERS {
+                let rt_w = std::sync::Arc::clone(&rt);
+                let barrier_w = std::sync::Arc::clone(&barrier);
+                let winners_w = std::sync::Arc::clone(&winners);
+                let losers_w = std::sync::Arc::clone(&losers);
+                handles.push(std::thread::spawn(move || {
+                    barrier_w.wait();
+                    match rt_w.execute_query_with_params(
+                        sql,
+                        &[
+                            Value::Integer(round as i64),
+                            Value::text(format!("r{round}-w{w}")),
+                            Value::text("payload"),
+                        ],
+                    ) {
+                        Ok(res) => {
+                            assert_eq!(res.affected_rows, 1);
+                            winners_w.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        Err(err) => {
+                            let msg = err.to_string().to_ascii_lowercase();
+                            assert!(
+                                msg.contains("unique") || msg.contains("primary key"),
+                                "expected uniqueness error on PK race, got: {err}"
+                            );
+                            losers_w.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().expect("worker join");
+            }
+            assert_eq!(
+                winners.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "round {round} must admit strictly 1 winner"
+            );
+            assert_eq!(
+                losers.load(std::sync::atomic::Ordering::SeqCst),
+                WORKERS - 1,
+                "round {round} must reject strictly {} losers",
+                WORKERS - 1
+            );
+        }
+
+        let cnt = rt
+            .execute_query("SELECT COUNT(*) AS cnt FROM race_items")
+            .expect("count");
+        assert_eq!(
+            cnt.result.records[0].get("cnt"),
+            Some(&Value::Integer((1 + ROUNDS) as i64))
+        );
+
+        // Adding a standalone UNIQUE INDEX bumps ddl_epoch and must immediately
+        // enforce uniqueness on the newly indexed column as well.
+        rt.execute_query("CREATE UNIQUE INDEX idx_race_worker ON race_items (worker)")
+            .expect("create unique index");
+        let dup_worker = rt.execute_query_with_params(
+            sql,
+            &[
+                Value::Integer(9999),
+                Value::text("seed"),
+                Value::text("dup"),
+            ],
+        );
+        assert!(
+            dup_worker.is_err(),
+            "new standalone unique index must reject duplicate worker value"
+        );
+    }
+
+    #[test]
+    fn pk_striped_fast_param_insert_coalesces_under_caller_thread_xlog_flush() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Default window_ms = 0 activates sub-ms caller-thread XLogFlush leader election.
+        let options = crate::RedDBOptions::persistent(dir.path().join("race_items.rdb"))
+            .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
+        let rt = std::sync::Arc::new(RedDBRuntime::with_options(options).expect("open runtime"));
+        rt.execute_query(
+            "CREATE TABLE ledger_items (id BIGINT PRIMARY KEY, acct TEXT, amount BIGINT, memo TEXT)",
+        )
+        .expect("create table");
+
+        let sql = "INSERT INTO ledger_items (id, acct, amount, memo) VALUES ($1, $2, $3, $4)";
+        rt.execute_query_with_params(
+            sql,
+            &[
+                Value::Integer(0),
+                Value::text("a0"),
+                Value::Integer(1),
+                Value::text("seed"),
+            ],
+        )
+        .expect("warm insert");
+
+        const WORKERS: usize = 8;
+        const ROWS_PER_WORKER: usize = 20;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(WORKERS));
+        let mut handles = Vec::with_capacity(WORKERS);
+        for w in 0..WORKERS {
+            let rt_w = std::sync::Arc::clone(&rt);
+            let barrier_w = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier_w.wait();
+                for i in 0..ROWS_PER_WORKER {
+                    let id = (w * 1000 + i + 1) as i64;
+                    let res = rt_w
+                        .execute_query_with_params(
+                            sql,
+                            &[
+                                Value::Integer(id),
+                                Value::text(format!("acct-{w}")),
+                                Value::Integer(id * 7),
+                                Value::text("memo-payload-data"),
+                            ],
+                        )
+                        .expect("insert");
+                    assert_eq!(res.affected_rows, 1);
+                    assert_eq!(res.engine, "runtime-dml-fast");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("join");
+        }
+
+        let cnt = rt
+            .execute_query("SELECT COUNT(*) AS cnt FROM ledger_items")
+            .expect("count");
+        assert_eq!(
+            cnt.result.records[0].get("cnt"),
+            Some(&Value::Integer((1 + WORKERS * ROWS_PER_WORKER) as i64))
+        );
+        let fsyncs = rt.db().store().wal_fsync_count();
+        let total_writes = (WORKERS * ROWS_PER_WORKER) as u64;
+        assert!(
+            fsyncs > 0 && fsyncs < total_writes,
+            "expected caller-thread XLogFlush leader election to coalesce fsyncs (fsyncs={fsyncs}, writes={total_writes})"
+        );
     }
 }
