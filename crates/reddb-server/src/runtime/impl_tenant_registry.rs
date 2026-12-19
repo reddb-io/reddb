@@ -272,7 +272,7 @@ impl RedDBRuntime {
     ///   * `__tenant_idx_{table}` already exists (idempotent on rehydrate)
     ///   * the user already registered an index whose first column matches
     ///     (avoids redundant duplicates of a user-defined composite)
-    pub(super) fn ensure_tenant_index(&self, table: &str, column: &str) {
+    pub(crate) fn ensure_tenant_index(&self, table: &str, column: &str) {
         if column.contains('.') {
             return;
         }
@@ -359,7 +359,7 @@ impl RedDBRuntime {
     ///   * `pk_columns` is empty or contains dotted nested paths
     ///   * `__pk_idx_{table}` already exists (idempotent on rehydrate)
     ///   * an existing hash/btree index already covers the exact same column set
-    pub(super) fn ensure_primary_key_index(&self, table: &str, pk_columns: &[String]) {
+    pub(crate) fn ensure_primary_key_index(&self, table: &str, pk_columns: &[String]) {
         self.ensure_primary_key_index_inner(table, pk_columns, true);
     }
 

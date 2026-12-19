@@ -571,6 +571,122 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn primary_replicates_create_table_pk_index_and_secondary_index_to_replica() {
+        use crate::auth::{AuthConfig, AuthStore};
+        use crate::replication::ReplicationConfig;
+        use crate::{GrpcServerOptions, RedDBGrpcServer};
+        use std::time::Duration;
+
+        let primary = RedDBRuntime::with_options(
+            RedDBOptions::temporary().with_replication(ReplicationConfig::primary()),
+        )
+        .expect("primary");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        let endpoint = format!("http://{address}");
+
+        let server = RedDBGrpcServer::with_options(
+            primary.clone(),
+            GrpcServerOptions {
+                bind_addr: address.to_string(),
+                tls: None,
+            },
+            Arc::new(AuthStore::new(AuthConfig {
+                enabled: false,
+                require_auth: false,
+                ..AuthConfig::default()
+            })),
+        );
+        let task = tokio::spawn(async move {
+            server.serve_on(listener).await.expect("gRPC server");
+        });
+
+        let mut cfg = ReplicationConfig::replica(endpoint.clone());
+        cfg.poll_interval_ms = 20;
+        let replica = RedDBRuntime::with_options(
+            RedDBOptions::temporary()
+                .with_replication(cfg)
+                .with_replica_loop_enabled(false),
+        )
+        .expect("replica");
+        replica.start_replica_loop(endpoint);
+
+        // 1. CREATE TABLE + CREATE INDEX on primary must replicate BEFORE any row is inserted.
+        primary
+            .execute_query(
+                "CREATE TABLE accounts (id INTEGER PRIMARY KEY, tenant TEXT, balance INTEGER)",
+            )
+            .expect("create table on primary");
+        primary
+            .execute_query("CREATE INDEX idx_accounts_tenant ON accounts (tenant)")
+            .expect("create index on primary");
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let has_table = replica
+                    .execute_query("SELECT COUNT(*) AS cnt FROM accounts")
+                    .is_ok();
+                let indices = replica.index_store_ref().list_indices("accounts");
+                let has_pk = indices.iter().any(|i| i.name == "__pk_idx_accounts");
+                let has_sec = indices.iter().any(|i| i.name == "idx_accounts_tenant");
+                if has_table && has_pk && has_sec {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("empty table, PK index, and secondary index must replicate to replica");
+
+        // 2. Multi-row inserts replicate via apply_replica_batch and populate replica indexes.
+        for i in 1..=25i64 {
+            primary
+                .execute_query(&format!(
+                    "INSERT INTO accounts (id, tenant, balance) VALUES ({i}, 't-{}', {})",
+                    i % 5,
+                    i * 10
+                ))
+                .expect("insert on primary");
+        }
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(res) = replica.execute_query("SELECT COUNT(*) AS cnt FROM accounts") {
+                    if matches!(
+                        res.result.records.first().and_then(|r| r.get("cnt")),
+                        Some(Value::Integer(25))
+                    ) {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("all 25 rows must replicate to replica");
+
+        // Verify PK lookup and secondary index lookup return exact matches on the replica.
+        let pk_res = replica
+            .execute_query("SELECT id, balance FROM accounts WHERE id = 17")
+            .expect("pk lookup on replica");
+        assert_eq!(pk_res.result.records.len(), 1);
+        assert_eq!(
+            pk_res.result.records[0].get("balance"),
+            Some(&Value::Integer(170))
+        );
+        let tenant_res = replica
+            .execute_query("SELECT COUNT(*) AS cnt FROM accounts WHERE tenant = 't-2'")
+            .expect("secondary index lookup on replica");
+        assert_eq!(
+            tenant_res.result.records[0].get("cnt"),
+            Some(&Value::Integer(5))
+        );
+
+        replica.stop_replica_loop();
+        task.abort();
+    }
+
     #[test]
     fn legacy_wal_fallback_is_only_for_old_servers() {
         assert!(should_fallback_to_legacy_wal(
@@ -1333,7 +1449,13 @@ impl RedDBRuntime {
                 }
                 let connect_result = tokio::select! {
                     _ = notified => return,
-                    res = RedDbClient::connect(endpoint.clone()) => res,
+                    res = async {
+                        let ep = tonic::transport::Endpoint::from_shared(endpoint.clone())
+                            .map_err(|e| format!("{e}"))?
+                            .tcp_nodelay(true);
+                        let channel = ep.connect().await.map_err(|e| format!("{e}"))?;
+                        Ok::<_, String>(RedDbClient::new(channel))
+                    } => res,
                 };
                 match connect_result {
                     Ok(client) => {
@@ -1872,6 +1994,61 @@ impl RedDBRuntime {
                             let mut applied_relay_records: Vec<(u64, &[u8])> = Vec::new();
                             let mut progress_publication = None;
                             let mut deferred_relay = false;
+                            let mut batch_fast_applied = false;
+                            if chunk.records.len() > 1 {
+                                let decoded: Option<Vec<ChangeRecord>> = chunk
+                                    .records
+                                    .iter()
+                                    .map(|record| ChangeRecord::decode(&record.data).ok())
+                                    .collect();
+                                if let Some(changes) = decoded {
+                                    let all_plain = changes.iter().all(|c| {
+                                        matches!(
+                                            c.operation,
+                                            ChangeOperation::Insert
+                                                | ChangeOperation::Update
+                                                | ChangeOperation::Delete
+                                        )
+                                    });
+                                    if all_plain {
+                                        let range_authority = self
+                                            .inner
+                                            .write_gate
+                                            .primary_replica_range_authority();
+                                        if applier
+                                            .apply_replica_batch(
+                                                self.inner.db.snapshot().as_ref(),
+                                                &changes,
+                                                range_authority.as_ref(),
+                                            )
+                                            .is_ok()
+                                        {
+                                            for (record, change) in
+                                                chunk.records.iter().zip(changes.iter())
+                                            {
+                                                self.sync_replicated_aux_state(
+                                                    &change.collection,
+                                                    change.entity_id,
+                                                    &change.entity_kind,
+                                                    change.operation,
+                                                );
+                                                replayed_wal = Some(
+                                                    ReplicaReplayWatermark::including(
+                                                        replayed_wal,
+                                                        change,
+                                                    ),
+                                                );
+                                                batch_applied_lsn =
+                                                    Some(since_lsn.max(change.lsn));
+                                                applied_relay_records
+                                                    .push((change.lsn, &record.data));
+                                            }
+                                            batch_fast_applied = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if !batch_fast_applied {
                             for record in &chunk.records {
                                 let Ok(change) = ChangeRecord::decode(&record.data) else {
                                     self.inner.replica_apply_metrics.record(
@@ -2029,6 +2206,7 @@ impl RedDBRuntime {
                                 }
                                 batch_applied_lsn = Some(since_lsn.max(change.lsn));
                                 applied_relay_records.push((change.lsn, &record.data));
+                            }
                             }
                             let rejected = applied_relay_records.len() != chunk.records.len();
                             if rejected {

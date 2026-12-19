@@ -561,6 +561,55 @@ impl RedDBRuntime {
         self.create_replicated_catalog(ChangeOperation::CreateTenantTable, contract, Some(metadata))
     }
 
+    pub(super) fn create_replicated_table(
+        &self,
+        contract: crate::physical::CollectionContract,
+        options: crate::replication::logical::CatalogCreateOptions,
+    ) -> RedDBResult<()> {
+        let metadata = ::serde_json::to_value(options)
+            .map_err(|error| RedDBError::Internal(error.to_string()))?;
+        self.create_replicated_catalog(ChangeOperation::CreateTable, contract, Some(metadata))
+    }
+
+    pub(super) fn replicate_create_index(
+        &self,
+        spec: crate::replication::logical::ReplicatedIndexSpec,
+    ) -> RedDBResult<()> {
+        if self.primary_replication().is_none() {
+            return Ok(());
+        }
+        let metadata = ::serde_json::to_value(&spec)
+            .map_err(|error| RedDBError::Internal(error.to_string()))?;
+        let record = ChangeRecord {
+            term: self.current_replication_term(),
+            lsn: 0,
+            timestamp: crate::utils::now_unix_millis(),
+            operation: ChangeOperation::CreateIndex,
+            collection: spec.table,
+            entity_kind: "index".into(),
+            entity_id: 0,
+            entity_bytes: None,
+            metadata: Some(metadata),
+            publication: None,
+            old_key: None,
+            refresh_records: None,
+            range_id: None,
+            ownership_epoch: None,
+        };
+        if record.encode().len() > MAX_PENDING_BYTES {
+            return Err(RedDBError::InvalidOperation(
+                "create_index exceeds replication size limit".into(),
+            ));
+        }
+        crate::replication::logical::validate_catalog_create(&self.inner.db.snapshot(), &record)?;
+        let mut envelope = ChangeRecord::for_transaction(0, record.timestamp, vec![record.clone()])
+            .with_term(record.term);
+        envelope.metadata = Some(ChangeOperation::CreateIndex.as_wire_str().into());
+        self.persist_logical_outbox(vec![envelope], 0, DeferredStoreWalActions::default())?;
+        self.recover_transactional_replication()?;
+        Ok(())
+    }
+
     fn create_replicated_catalog(
         &self,
         operation: ChangeOperation,

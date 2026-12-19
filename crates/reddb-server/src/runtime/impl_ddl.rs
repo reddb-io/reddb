@@ -224,10 +224,8 @@ impl RedDBRuntime {
                 .fence_contract_capabilities(reddb_file::file_format::FILE_CAPABILITY_FOREIGN_KEYS)
                 .map_err(|error| RedDBError::Internal(error.to_string()))?;
         }
-        let replicated_tenant_column = query
-            .tenant_by
-            .as_ref()
-            .filter(|_| self.primary_replication().is_some());
+        let replicate_table_ddl = self.primary_replication().is_some();
+        let replicated_tenant_column = query.tenant_by.as_ref().filter(|_| replicate_table_ddl);
         let partition = query.partition_by.as_ref().map(|spec| {
             let kind = match spec.kind {
                 reddb_rql::ast::PartitionKind::Range => "range",
@@ -236,7 +234,7 @@ impl RedDBRuntime {
             };
             (kind, &spec.column)
         });
-        if replicated_tenant_column.is_none() {
+        if !replicate_table_ddl {
             // Make tenancy durable and visible before publishing the collection.
             if let Some(column) = &query.tenant_by {
                 store.try_set_config_tree(
@@ -265,6 +263,17 @@ impl RedDBRuntime {
                     owner,
                     tenant_column: Some(column.clone()),
                     partition: partition.map(|(kind, column)| (kind.into(), column.clone())),
+                    default_ttl_ms: query.default_ttl_ms,
+                },
+            )?;
+        } else if replicate_table_ddl {
+            self.create_replicated_table(
+                contract,
+                crate::replication::logical::CatalogCreateOptions {
+                    owner,
+                    tenant_column: None,
+                    partition: partition.map(|(kind, column)| (kind.into(), column.clone())),
+                    default_ttl_ms: query.default_ttl_ms,
                 },
             )?;
         } else {
@@ -312,7 +321,7 @@ impl RedDBRuntime {
         // clause, stamp the partition config into `red.config` under
         // `partition.{table}.{by,column}`. Children are registered separately
         // via `ALTER TABLE parent ATTACH PARTITION child ...`.
-        if let Some((kind, column)) = partition.filter(|_| replicated_tenant_column.is_none()) {
+        if let Some((kind, column)) = partition.filter(|_| !replicate_table_ddl) {
             store.set_config_tree(
                 &format!("partition.{}.by", query.name),
                 &crate::serde_json::Value::String(kind.to_string()),
@@ -2499,6 +2508,28 @@ impl RedDBRuntime {
             index: query.name.clone(),
             columns: query.columns.clone(),
         });
+        if self.primary_replication().is_some()
+            && matches!(
+                method_kind,
+                super::index_store::IndexMethodKind::Hash
+                    | super::index_store::IndexMethodKind::BTree
+                    | super::index_store::IndexMethodKind::Bitmap
+            )
+        {
+            let method_str = match method_kind {
+                super::index_store::IndexMethodKind::Hash => "hash",
+                super::index_store::IndexMethodKind::BTree => "btree",
+                super::index_store::IndexMethodKind::Bitmap => "bitmap",
+                _ => unreachable!(),
+            };
+            self.replicate_create_index(crate::replication::logical::ReplicatedIndexSpec {
+                name: query.name.clone(),
+                table: query.table.clone(),
+                columns: query.columns.clone(),
+                method: method_str.to_string(),
+                unique: query.unique,
+            })?;
+        }
 
         let method_str = format!("{}", query.method);
         let unique_str = if query.unique { "unique " } else { "" };
@@ -2529,6 +2560,76 @@ impl RedDBRuntime {
             ),
             "create",
         ))
+    }
+
+    pub(crate) fn apply_replicated_create_index(
+        &self,
+        spec: &crate::replication::logical::ReplicatedIndexSpec,
+    ) -> RedDBResult<()> {
+        let method_kind = match spec.method.to_ascii_lowercase().as_str() {
+            "hash" => super::index_store::IndexMethodKind::Hash,
+            "btree" => super::index_store::IndexMethodKind::BTree,
+            "bitmap" => super::index_store::IndexMethodKind::Bitmap,
+            _ => return Ok(()),
+        };
+        let topology_lock = self.inner.index_store.collection_topology_lock(&spec.table);
+        let _topology_guard = topology_lock.write();
+        if self
+            .inner
+            .index_store
+            .list_indices(&spec.table)
+            .iter()
+            .any(|idx| idx.name == spec.name)
+        {
+            return Ok(());
+        }
+        let store = self.inner.db.snapshot().store();
+        let Some(manager) = store.get_collection(&spec.table) else {
+            return Ok(());
+        };
+        let entities = manager.query_all(|_| true);
+        let entity_fields: Vec<(
+            crate::storage::unified::EntityId,
+            Vec<(String, reddb_types::Value)>,
+        )> = entities
+            .iter()
+            .map(|e| {
+                let fields = match &e.data {
+                    crate::storage::EntityData::Row(row) => row
+                        .iter_fields()
+                        .map(|(k, v)| (k.to_string(), v.clone()))
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                (e.id, fields)
+            })
+            .collect();
+        self.inner
+            .index_store
+            .bind_uuid_columns(&spec.table, &self.db());
+        self.inner
+            .index_store
+            .create_index(
+                &spec.name,
+                &spec.table,
+                &spec.columns,
+                method_kind,
+                spec.unique,
+                &entity_fields,
+            )
+            .map_err(RedDBError::Query)?;
+        let descriptor = super::index_store::RegisteredIndex {
+            name: spec.name.clone(),
+            collection: spec.table.clone(),
+            columns: spec.columns.clone(),
+            method: method_kind,
+            unique: spec.unique,
+        };
+        self.inner.index_store.register(descriptor.clone());
+        let _ = self.persist_runtime_index_descriptor(descriptor);
+        self.invalidate_plan_cache();
+        self.invalidate_result_cache_process_only();
+        Ok(())
     }
 
     /// Execute DROP INDEX

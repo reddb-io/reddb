@@ -23,6 +23,8 @@ pub enum ChangeOperation {
     Transaction,
     CreateKv,
     CreateTenantTable,
+    CreateTable,
+    CreateIndex,
 }
 
 impl ChangeOperation {
@@ -40,6 +42,8 @@ impl ChangeOperation {
             "transaction" => Some(Self::Transaction),
             "create_kv" => Some(Self::CreateKv),
             "create_tenant_table" => Some(Self::CreateTenantTable),
+            "create_table" => Some(Self::CreateTable),
+            "create_index" => Some(Self::CreateIndex),
             _ => None,
         }
     }
@@ -53,6 +57,8 @@ impl ChangeOperation {
             Self::Transaction => "transaction",
             Self::CreateKv => "create_kv",
             Self::CreateTenantTable => "create_tenant_table",
+            Self::CreateTable => "create_table",
+            Self::CreateIndex => "create_index",
         }
     }
 
@@ -61,7 +67,10 @@ impl ChangeOperation {
     }
 
     pub fn is_catalog_create(self) -> bool {
-        matches!(self, Self::CreateKv | Self::CreateTenantTable)
+        matches!(
+            self,
+            Self::CreateKv | Self::CreateTenantTable | Self::CreateTable | Self::CreateIndex
+        )
     }
 
     pub fn to_wire_byte(self) -> u8 {
@@ -73,6 +82,8 @@ impl ChangeOperation {
             Self::Transaction => 5,
             Self::CreateKv => 6,
             Self::CreateTenantTable => 7,
+            Self::CreateTable => 8,
+            Self::CreateIndex => 9,
         }
     }
 
@@ -85,6 +96,8 @@ impl ChangeOperation {
             5 => Some(Self::Transaction),
             6 => Some(Self::CreateKv),
             7 => Some(Self::CreateTenantTable),
+            8 => Some(Self::CreateTable),
+            9 => Some(Self::CreateIndex),
             _ => None,
         }
     }

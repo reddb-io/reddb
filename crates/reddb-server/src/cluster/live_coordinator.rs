@@ -11643,7 +11643,9 @@ fn extract_count_star(res: &RuntimeQueryResult) -> Option<u64> {
 
 // ---------------------------------------------------------------------------
 // Distributed two-phase partial-state aggregations (`SUM`, `AVG`, `MIN`,
-// `MAX`, `COUNT`, `GROUP BY`, `ORDER BY`, `OFFSET`, `LIMIT`)
+// `MAX`, `COUNT`, `APPROX_COUNT_DISTINCT`, `APPROX_PERCENTILE`, `APPROX_TOP_K`,
+// `HLL_STATE`, `HLL_MERGE`, `TDIGEST_STATE`, `TDIGEST_MERGE`, `GROUP BY`,
+// `ORDER BY`, `OFFSET`, `LIMIT`)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -11654,6 +11656,14 @@ enum DistAggKind {
     Avg,
     Min,
     Max,
+    ApproxCountDistinct,
+    HllState,
+    HllMerge,
+    /// Quantile in `[0.0, 1.0]` stored as `f64::to_bits()`.
+    ApproxPercentile(u64),
+    TDigestState,
+    TDigestMerge,
+    ApproxTopK(usize),
 }
 
 #[derive(Debug, Clone)]
@@ -11761,6 +11771,9 @@ struct PartialAggState {
     sum_i64: i64,
     all_int: bool,
     extrema: Option<Value>,
+    hll: Option<reddb_engine::query::runtime::sketches::HyperLogLog>,
+    tdigest: Option<reddb_engine::query::runtime::sketches::TDigest>,
+    top_k: Option<reddb_engine::query::runtime::sketches::SpaceSavingTopK>,
 }
 
 impl Default for PartialAggState {
@@ -11771,12 +11784,69 @@ impl Default for PartialAggState {
             sum_i64: 0,
             all_int: true,
             extrema: None,
+            hll: None,
+            tdigest: None,
+            top_k: None,
         }
+    }
+}
+
+fn approx_hll_value_key(value: &Value) -> String {
+    use std::fmt::Write;
+    let mut buf = String::with_capacity(32);
+    match value {
+        Value::Null => buf.push_str("null"),
+        Value::Boolean(v) => {
+            buf.push_str("b:");
+            let _ = write!(buf, "{v}");
+        }
+        Value::Integer(v) | Value::BigInt(v) => {
+            buf.push_str("i:");
+            let _ = write!(buf, "{v}");
+        }
+        Value::UnsignedInteger(v) => {
+            buf.push_str("u:");
+            let _ = write!(buf, "{v}");
+        }
+        Value::Float(v) => {
+            buf.push_str("f:");
+            let _ = write!(buf, "{:016x}", v.to_bits());
+        }
+        Value::Text(v) => {
+            buf.push_str("t:");
+            buf.push_str(v);
+        }
+        other => {
+            buf.push_str("o:");
+            buf.push_str(&other.display_string());
+        }
+    }
+    buf
+}
+
+fn value_as_finite_f64(value: &Value) -> Option<f64> {
+    match value {
+        Value::Integer(i) | Value::BigInt(i) => Some(*i as f64),
+        Value::UnsignedInteger(u) => Some(*u as f64),
+        Value::Float(f) if f.is_finite() => Some(*f),
+        _ => None,
+    }
+}
+
+fn decode_blob_from_value(value: &Value) -> Option<Vec<u8>> {
+    match value {
+        Value::Blob(bytes) => Some(bytes.clone()),
+        Value::Text(encoded) => {
+            reddb_types::encoding::base64::Base64::Standard.decode(encoded.as_ref())
+        }
+        _ => None,
     }
 }
 
 impl PartialAggState {
     fn accumulate(&mut self, kind: DistAggKind, val: Option<&Value>) {
+        use reddb_engine::query::runtime::sketches::{HyperLogLog, SpaceSavingTopK, TDigest};
+
         match kind {
             DistAggKind::CountStar => {
                 self.count = self.count.saturating_add(1);
@@ -11857,6 +11927,63 @@ impl PartialAggState {
                     _ => {}
                 }
             }
+            DistAggKind::ApproxCountDistinct | DistAggKind::HllState => {
+                let Some(v) = val else {
+                    return;
+                };
+                if !matches!(v, Value::Null) {
+                    let key = approx_hll_value_key(v);
+                    self.hll
+                        .get_or_insert_with(HyperLogLog::new)
+                        .add(key.as_bytes());
+                }
+            }
+            DistAggKind::HllMerge => {
+                let Some(v) = val else {
+                    return;
+                };
+                if let Some(bytes) = decode_blob_from_value(v) {
+                    if let Some(incoming) = HyperLogLog::from_bytes(bytes) {
+                        match &mut self.hll {
+                            Some(existing) => existing.merge(&incoming),
+                            None => self.hll = Some(incoming),
+                        }
+                    }
+                }
+            }
+            DistAggKind::ApproxPercentile(_) | DistAggKind::TDigestState => {
+                let Some(n) = val.and_then(value_as_finite_f64) else {
+                    return;
+                };
+                self.tdigest.get_or_insert_with(TDigest::new).add(n);
+            }
+            DistAggKind::TDigestMerge => {
+                let Some(v) = val else {
+                    return;
+                };
+                if let Some(bytes) = decode_blob_from_value(v) {
+                    if let Some(incoming) = TDigest::from_bytes(&bytes) {
+                        match &mut self.tdigest {
+                            Some(existing) => existing.merge(&incoming),
+                            None => self.tdigest = Some(incoming),
+                        }
+                    }
+                }
+            }
+            DistAggKind::ApproxTopK(_) => {
+                let Some(v) = val else {
+                    return;
+                };
+                if !matches!(v, Value::Null) {
+                    let text = match v {
+                        Value::Text(s) => s.to_string(),
+                        other => other.display_string(),
+                    };
+                    self.top_k
+                        .get_or_insert_with(SpaceSavingTopK::new)
+                        .add(text, 1);
+                }
+            }
         }
     }
 
@@ -11891,6 +12018,32 @@ impl PartialAggState {
                     self.accumulate(DistAggKind::Max, Some(v));
                 }
             }
+            DistAggKind::ApproxCountDistinct | DistAggKind::HllState | DistAggKind::HllMerge => {
+                if let Some(incoming) = &other.hll {
+                    match &mut self.hll {
+                        Some(existing) => existing.merge(incoming),
+                        None => self.hll = Some(incoming.clone()),
+                    }
+                }
+            }
+            DistAggKind::ApproxPercentile(_)
+            | DistAggKind::TDigestState
+            | DistAggKind::TDigestMerge => {
+                if let Some(incoming) = &other.tdigest {
+                    match &mut self.tdigest {
+                        Some(existing) => existing.merge(incoming),
+                        None => self.tdigest = Some(incoming.clone()),
+                    }
+                }
+            }
+            DistAggKind::ApproxTopK(_) => {
+                if let Some(incoming) = &other.top_k {
+                    match &mut self.top_k {
+                        Some(existing) => existing.merge(incoming),
+                        None => self.top_k = Some(incoming.clone()),
+                    }
+                }
+            }
         }
     }
 
@@ -11914,6 +12067,35 @@ impl PartialAggState {
                 }
             }
             DistAggKind::Min | DistAggKind::Max => self.extrema.clone().unwrap_or(Value::Null),
+            DistAggKind::ApproxCountDistinct => {
+                Value::Integer(self.hll.as_ref().map(|hll| hll.count()).unwrap_or(0) as i64)
+            }
+            DistAggKind::HllState | DistAggKind::HllMerge => match self.hll.as_ref() {
+                Some(hll) => Value::Blob(hll.as_bytes().to_vec()),
+                None => Value::Null,
+            },
+            DistAggKind::ApproxPercentile(q_bits) => {
+                let q = f64::from_bits(q_bits).clamp(0.0, 1.0);
+                self.tdigest
+                    .as_ref()
+                    .and_then(|td| td.quantile(q))
+                    .map(Value::Float)
+                    .unwrap_or(Value::Null)
+            }
+            DistAggKind::TDigestState | DistAggKind::TDigestMerge => match self.tdigest.as_ref() {
+                Some(td) if !td.is_empty() => Value::Blob(td.to_bytes()),
+                _ => Value::Null,
+            },
+            DistAggKind::ApproxTopK(k) => match self.top_k.as_ref() {
+                Some(sketch) => Value::Array(
+                    sketch
+                        .top_k(k)
+                        .into_iter()
+                        .map(|(item, _)| Value::text(item))
+                        .collect(),
+                ),
+                None => Value::Array(Vec::new()),
+            },
         }
     }
 }
@@ -12021,6 +12203,63 @@ fn extract_distributed_agg_spec(tq: &TableQuery) -> Option<DistributedAggSpec> {
                         let lbl = format!("{upper}({col})");
                         (kind, Some(col), lbl)
                     }
+                    "APPROX_COUNT_DISTINCT"
+                    | "HLL_STATE"
+                    | "HLL_MERGE"
+                    | "TDIGEST_STATE"
+                    | "TDIGEST_MERGE" => {
+                        if args.len() != 1 {
+                            return None;
+                        }
+                        let Expr::Column { field, .. } = &args[0] else {
+                            return None;
+                        };
+                        let col = field_ref_column_name(field)?;
+                        let kind = match upper.as_str() {
+                            "APPROX_COUNT_DISTINCT" => DistAggKind::ApproxCountDistinct,
+                            "HLL_STATE" => DistAggKind::HllState,
+                            "HLL_MERGE" => DistAggKind::HllMerge,
+                            "TDIGEST_STATE" => DistAggKind::TDigestState,
+                            _ => DistAggKind::TDigestMerge,
+                        };
+                        let lbl = format!("{upper}({col})");
+                        (kind, Some(col), lbl)
+                    }
+                    "APPROX_PERCENTILE" => {
+                        if args.is_empty() || args.len() > 2 {
+                            return None;
+                        }
+                        let Expr::Column { field, .. } = &args[0] else {
+                            return None;
+                        };
+                        let col = field_ref_column_name(field)?;
+                        let q = match args.get(1) {
+                            None => 0.5,
+                            Some(Expr::Literal { value, .. }) => value_as_finite_f64(value)?,
+                            Some(_) => return None,
+                        }
+                        .clamp(0.0, 1.0);
+                        let lbl = format!("APPROX_PERCENTILE({col})");
+                        (DistAggKind::ApproxPercentile(q.to_bits()), Some(col), lbl)
+                    }
+                    "APPROX_TOP_K" => {
+                        if args.is_empty() || args.len() > 2 {
+                            return None;
+                        }
+                        let Expr::Column { field, .. } = &args[0] else {
+                            return None;
+                        };
+                        let col = field_ref_column_name(field)?;
+                        let k = match args.get(1) {
+                            None => 10usize,
+                            Some(Expr::Literal { value, .. }) => {
+                                value_as_finite_f64(value)?.max(1.0) as usize
+                            }
+                            Some(_) => return None,
+                        };
+                        let lbl = format!("APPROX_TOP_K({col})");
+                        (DistAggKind::ApproxTopK(k), Some(col), lbl)
+                    }
                     _ => return None,
                 };
                 has_agg = true;
@@ -12082,6 +12321,28 @@ fn encode_partial_agg_result(
                         &format!("__m_{ii}"),
                         st.extrema.clone().unwrap_or(Value::Null),
                     );
+                }
+                DistAggKind::ApproxCountDistinct
+                | DistAggKind::HllState
+                | DistAggKind::HllMerge => {
+                    let encoded = st.hll.as_ref().map(|hll| {
+                        Value::text(reddb_types::encoding::base64_encode(hll.as_bytes()))
+                    });
+                    rec.set(&format!("__hll_{ii}"), encoded.unwrap_or(Value::Null));
+                }
+                DistAggKind::ApproxPercentile(_)
+                | DistAggKind::TDigestState
+                | DistAggKind::TDigestMerge => {
+                    let encoded = st.tdigest.as_ref().filter(|td| !td.is_empty()).map(|td| {
+                        Value::text(reddb_types::encoding::base64_encode(&td.to_bytes()))
+                    });
+                    rec.set(&format!("__td_{ii}"), encoded.unwrap_or(Value::Null));
+                }
+                DistAggKind::ApproxTopK(_) => {
+                    let encoded = st.top_k.as_ref().map(|tk| {
+                        Value::text(reddb_types::encoding::base64_encode(&tk.to_bytes()))
+                    });
+                    rec.set(&format!("__tk_{ii}"), encoded.unwrap_or(Value::Null));
                 }
             }
         }
@@ -12162,14 +12423,13 @@ fn merge_partial_agg_results(
                             rec.get(&format!("__sint_{ii}")),
                             Some(Value::Boolean(true))
                         ),
-                        extrema: None,
+                        ..Default::default()
                     },
                     DistAggKind::Avg => PartialAggState {
                         count: value_as_u64(rec.get(&format!("__c_{ii}"))),
                         sum_f64: value_as_f64(rec.get(&format!("__s_{ii}"))),
-                        sum_i64: 0,
                         all_int: false,
-                        extrema: None,
+                        ..Default::default()
                     },
                     DistAggKind::Min | DistAggKind::Max => {
                         let ext = rec
@@ -12178,6 +12438,48 @@ fn merge_partial_agg_results(
                             .cloned();
                         PartialAggState {
                             extrema: ext,
+                            ..Default::default()
+                        }
+                    }
+                    DistAggKind::ApproxCountDistinct
+                    | DistAggKind::HllState
+                    | DistAggKind::HllMerge => {
+                        let hll = rec
+                            .get(&format!("__hll_{ii}"))
+                            .and_then(decode_blob_from_value)
+                            .and_then(
+                                reddb_engine::query::runtime::sketches::HyperLogLog::from_bytes,
+                            );
+                        PartialAggState {
+                            hll,
+                            ..Default::default()
+                        }
+                    }
+                    DistAggKind::ApproxPercentile(_)
+                    | DistAggKind::TDigestState
+                    | DistAggKind::TDigestMerge => {
+                        let tdigest = rec
+                            .get(&format!("__td_{ii}"))
+                            .and_then(decode_blob_from_value)
+                            .and_then(|bytes| {
+                                reddb_engine::query::runtime::sketches::TDigest::from_bytes(&bytes)
+                            });
+                        PartialAggState {
+                            tdigest,
+                            ..Default::default()
+                        }
+                    }
+                    DistAggKind::ApproxTopK(_) => {
+                        let top_k = rec
+                            .get(&format!("__tk_{ii}"))
+                            .and_then(decode_blob_from_value)
+                            .and_then(|bytes| {
+                                reddb_engine::query::runtime::sketches::SpaceSavingTopK::from_bytes(
+                                    &bytes,
+                                )
+                            });
+                        PartialAggState {
+                            top_k,
                             ..Default::default()
                         }
                     }
@@ -15588,5 +15890,93 @@ mod tests {
         handle.join().unwrap();
         drop(p2);
         assert_eq!(*gate.active.lock(), 0);
+    }
+
+    #[test]
+    fn distributed_agg_merges_approx_count_distinct_percentile_and_top_k() {
+        let sql = "SELECT APPROX_COUNT_DISTINCT(tenant) AS approx_tenants, \
+                   APPROX_PERCENTILE(revenue_cents, 0.99) AS p99_rev, \
+                   APPROX_TOP_K(tenant, 2) AS top_tenants FROM kpis";
+        let QueryExpr::Table(tq) = parse_multi(sql).unwrap() else {
+            panic!("expected TableQuery");
+        };
+        let spec = extract_distributed_agg_spec(&tq).expect("approx agg spec");
+
+        // Simulate two disjoint shard legs whose partial states are encoded into
+        // ForwardRows JSON (exact wire path) and merged at the coordinator.
+        let mut leg1_states = spec.init_states();
+        let mut leg2_states = spec.init_states();
+        for i in 1..=500i64 {
+            let tenant = Value::text(format!("t-{:02}", i % 10));
+            let rev = Value::Integer(i * 100);
+            for (idx, item) in spec.items.iter().enumerate() {
+                if let DistAggItem::Agg { kind, arg_col, .. } = item {
+                    let v = match arg_col.as_deref() {
+                        Some("tenant") => Some(&tenant),
+                        Some("revenue_cents") => Some(&rev),
+                        _ => None,
+                    };
+                    if i % 2 == 0 {
+                        leg1_states[idx].accumulate(*kind, v);
+                    } else {
+                        leg2_states[idx].accumulate(*kind, v);
+                    }
+                }
+            }
+        }
+        // Bias two heavy-hitter tenants so APPROX_TOP_K order is deterministic.
+        for _ in 0..200 {
+            let t0 = Value::text("hot-alpha");
+            let t1 = Value::text("hot-beta");
+            for (idx, item) in spec.items.iter().enumerate() {
+                if let DistAggItem::Agg {
+                    kind: DistAggKind::ApproxTopK(_),
+                    ..
+                } = item
+                {
+                    leg1_states[idx].accumulate(DistAggKind::ApproxTopK(2), Some(&t0));
+                    leg2_states[idx].accumulate(DistAggKind::ApproxTopK(2), Some(&t1));
+                }
+            }
+        }
+
+        let mut p1 = BTreeMap::new();
+        p1.insert(Vec::new(), leg1_states);
+        let mut p2 = BTreeMap::new();
+        p2.insert(Vec::new(), leg2_states);
+        let r1 = encode_partial_agg_result(sql, &spec, &p1);
+        let r2 = encode_partial_agg_result(sql, &spec, &p2);
+        let merged = merge_partial_agg_results(sql, &spec, vec![r1, r2]);
+        assert_eq!(merged.result.records.len(), 1);
+        let row = &merged.result.records[0];
+        let approx_tenants = match row.get("approx_tenants") {
+            Some(Value::Integer(n)) => *n,
+            other => panic!("expected Integer approx_tenants, got {other:?}"),
+        };
+        assert!(
+            (9..=11).contains(&approx_tenants),
+            "expected ~10 distinct tenants, got {approx_tenants}"
+        );
+        let p99 = match row.get("p99_rev") {
+            Some(Value::Float(f)) => *f,
+            other => panic!("expected Float p99_rev, got {other:?}"),
+        };
+        assert!(
+            (48_000.0..=50_000.0).contains(&p99),
+            "expected p99 ~49500, got {p99}"
+        );
+        let top = match row.get("top_tenants") {
+            Some(Value::Array(items)) => items
+                .iter()
+                .filter_map(|v| match v {
+                    Value::Text(s) => Some(s.as_ref()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            other => panic!("expected Array top_tenants, got {other:?}"),
+        };
+        assert_eq!(top.len(), 2);
+        assert!(top.contains(&"hot-alpha"));
+        assert!(top.contains(&"hot-beta"));
     }
 }

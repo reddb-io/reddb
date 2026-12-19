@@ -625,6 +625,37 @@ fn replica_flags() -> Vec<FlagSchema> {
             .with_description("Enable encrypted auth vault (reserved pages in main .rdb file)"),
         FlagSchema::boolean("no-auth")
             .with_description("Hard-disable auth: anonymous access, ignores vault"),
+        FlagSchema::new("workers")
+            .with_short('w')
+            .with_description("Worker thread count (default: auto-detect from CPUs)"),
+        FlagSchema::new("http-max-handlers").with_description(
+            "Max admitted in-flight HTTP requests, including queued execution \
+             (env: REDDB_HTTP_MAX_HANDLERS; \
+             red.config: http.max_handlers; default: (2 x num_cpus).clamp(8, 256))",
+        ),
+        FlagSchema::new("http-execution-workers").with_description(
+            "Max buffered non-health HTTP engine calls executed concurrently; excess admitted \
+             requests wait FIFO (env: REDDB_HTTP_EXECUTION_WORKERS; \
+             red.config: http.execution_workers; default: num_cpus)",
+        ),
+        FlagSchema::new("http-handler-timeout-ms")
+            .with_description(
+                "Per-handler total-time budget in ms (env: REDDB_HTTP_HANDLER_TIMEOUT_MS; \
+                 red.config: http.handler_timeout_ms)",
+            )
+            .with_default("30000"),
+        FlagSchema::new("http-retry-after-secs")
+            .with_description(
+                "Retry-After seconds on limiter 503 (env: REDDB_HTTP_RETRY_AFTER_SECS; \
+                 red.config: http.retry_after_secs; clamped to [1, 30])",
+            )
+            .with_default("5"),
+        FlagSchema::new("http-max-inflight-per-principal").with_description(
+            "Max concurrent in-flight HTTP requests per principal; over-cap requests \
+             get a structured 429 (env: REDDB_HTTP_MAX_INFLIGHT_PER_PRINCIPAL; \
+             red.config: http.max_inflight_per_principal; 0 disables; default: \
+             min(64, max_handlers - 1))",
+        ),
     ]
 }
 
@@ -1199,6 +1230,12 @@ mod tests {
         assert!(flag_names.contains(&"primary-addr"));
         assert!(flag_names.contains(&"path"));
         assert!(flag_names.contains(&"bind"));
+        assert!(flag_names.contains(&"workers"));
+        assert!(flag_names.contains(&"http-max-handlers"));
+        assert!(flag_names.contains(&"http-execution-workers"));
+        assert!(flag_names.contains(&"http-handler-timeout-ms"));
+        assert!(flag_names.contains(&"http-retry-after-secs"));
+        assert!(flag_names.contains(&"http-max-inflight-per-principal"));
     }
 
     #[test]
