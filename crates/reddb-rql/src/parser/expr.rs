@@ -179,6 +179,13 @@ fn is_window_eligible_function(name: &str) -> bool {
             | "LAST"
             | "ARRAY_AGG"
             | "COUNT_DISTINCT"
+            | "APPROX_COUNT_DISTINCT"
+            | "APPROX_PERCENTILE"
+            | "APPROX_TOP_K"
+            | "HLL_STATE"
+            | "HLL_MERGE"
+            | "TDIGEST_STATE"
+            | "TDIGEST_MERGE"
     )
 }
 

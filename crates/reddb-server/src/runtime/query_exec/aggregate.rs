@@ -2452,6 +2452,60 @@ mod agg_spill_codec {
         }
     }
 
+    fn w_vec_option_bytes<W: Write, T>(
+        w: &mut W,
+        v: &[Option<T>],
+        encode: impl Fn(&T) -> Vec<u8>,
+    ) -> std::io::Result<usize> {
+        w.write_all(&(v.len() as u32).to_le_bytes())?;
+        let mut t = 4;
+        for item in v {
+            match item {
+                None => t += w_u8(w, 0)?,
+                Some(inner) => {
+                    t += w_u8(w, 1)?;
+                    let bytes = encode(inner);
+                    w.write_all(&(bytes.len() as u32).to_le_bytes())?;
+                    w.write_all(&bytes)?;
+                    t += 4 + bytes.len();
+                }
+            }
+        }
+        Ok(t)
+    }
+
+    fn r_vec_option_bytes<R: Read, T>(
+        r: &mut R,
+        budget: &mut SpillDecodeBudget,
+        decode: impl Fn(Vec<u8>) -> Option<T>,
+    ) -> std::io::Result<Vec<Option<T>>> {
+        let mut nb = [0u8; 4];
+        r.read_exact(&mut nb)?;
+        let n = u32::from_le_bytes(nb) as usize;
+        budget.charge_elements::<Option<T>>(n)?;
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            if r_u8(r)? == 0 {
+                out.push(None);
+            } else {
+                let mut lb = [0u8; 4];
+                r.read_exact(&mut lb)?;
+                let len = u32::from_le_bytes(lb) as usize;
+                budget.charge_bytes(len)?;
+                let mut buf = vec![0u8; len];
+                r.read_exact(&mut buf)?;
+                let item = decode(buf).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "invalid spilled statistical sketch state",
+                    )
+                })?;
+                out.push(Some(item));
+            }
+        }
+        Ok(out)
+    }
+
     impl SpillCodec for AggregateGroup {
         fn encode<W: Write>(&self, w: &mut W) -> Result<usize, SpillError> {
             let mut t = 0;
@@ -2471,6 +2525,16 @@ mod agg_spill_codec {
             t += w_vec_vec_val(w, &s.array_values).map_err(SpillError::Io)?;
             t += w_vec_option_set_str(w, &s.distinct_sets).map_err(SpillError::Io)?;
             t += w_sum_distinct_sets(w, &s.sum_distinct_values)?;
+            t += w_vec_option_bytes(w, &s.approx_hlls, |hll| hll.as_bytes().to_vec())
+                .map_err(SpillError::Io)?;
+            t += w_vec_option_bytes(w, &s.merged_hlls, |hll| hll.as_bytes().to_vec())
+                .map_err(SpillError::Io)?;
+            t += w_vec_option_bytes(w, &s.approx_tdigests, |td| td.to_bytes())
+                .map_err(SpillError::Io)?;
+            t += w_vec_option_bytes(w, &s.merged_tdigests, |td| td.to_bytes())
+                .map_err(SpillError::Io)?;
+            t += w_vec_option_bytes(w, &s.approx_top_k, |tk| tk.to_bytes())
+                .map_err(SpillError::Io)?;
             Ok(t)
         }
 
@@ -2508,6 +2572,26 @@ mod agg_spill_codec {
                     array_values: r_vec_vec_val(r, budget).map_err(SpillError::Io)?,
                     distinct_sets: r_vec_option_set_str(r, budget).map_err(SpillError::Io)?,
                     sum_distinct_values: r_sum_distinct_sets(r, budget)?,
+                    approx_hlls: r_vec_option_bytes(r, budget, |b| {
+                        reddb_engine::query::runtime::sketches::HyperLogLog::from_bytes(b)
+                    })
+                    .map_err(SpillError::Io)?,
+                    merged_hlls: r_vec_option_bytes(r, budget, |b| {
+                        reddb_engine::query::runtime::sketches::HyperLogLog::from_bytes(b)
+                    })
+                    .map_err(SpillError::Io)?,
+                    approx_tdigests: r_vec_option_bytes(r, budget, |b| {
+                        reddb_engine::query::runtime::sketches::TDigest::from_bytes(&b)
+                    })
+                    .map_err(SpillError::Io)?,
+                    merged_tdigests: r_vec_option_bytes(r, budget, |b| {
+                        reddb_engine::query::runtime::sketches::TDigest::from_bytes(&b)
+                    })
+                    .map_err(SpillError::Io)?,
+                    approx_top_k: r_vec_option_bytes(r, budget, |b| {
+                        reddb_engine::query::runtime::sketches::SpaceSavingTopK::from_bytes(&b)
+                    })
+                    .map_err(SpillError::Io)?,
                 },
             }))
         }
@@ -5787,5 +5871,167 @@ mod indexed_aggregate_tests {
         assert_eq!(count(&runtime, "id = 'b-17-042'"), 1);
         assert_eq!(count(&runtime, "item = 'rare'"), 10);
         assert_eq!(count(&runtime, "item = 'unknown'"), 0);
+    }
+
+    #[test]
+    fn tier_b_approx_aggregates_compute_distinct_quantiles_and_top_k() {
+        let rt = RedDBRuntime::in_memory().expect("runtime");
+        rt.execute_query(
+            "CREATE TABLE req_logs (service TEXT, user_id TEXT, country TEXT, latency_ms DOUBLE)",
+        )
+        .expect("create req_logs");
+
+        // 200 requests across 2 services, overlapping users, skewed countries, known latency distribution 1..=200.
+        for i in 1..=200u64 {
+            let service = if i <= 100 { "api" } else { "web" };
+            let user_id = format!("u-{}", i % 80);
+            let country = match i % 10 {
+                0..=5 => "BR",
+                6..=8 => "US",
+                _ => "DE",
+            };
+            rt.execute_query(&format!(
+                "INSERT INTO req_logs (service, user_id, country, latency_ms) VALUES ('{service}', '{user_id}', '{country}', {}.0)",
+                i
+            ))
+            .expect("insert log");
+        }
+
+        let summary = rt
+            .execute_query(
+                "SELECT APPROX_COUNT_DISTINCT(user_id) AS uv, \
+                        APPROX_PERCENTILE(latency_ms, 0.50) AS p50, \
+                        APPROX_PERCENTILE(latency_ms, 0.99) AS p99, \
+                        APPROX_TOP_K(country, 2) AS top_countries \
+                 FROM req_logs",
+            )
+            .expect("approx summary");
+        assert_eq!(summary.result.records.len(), 1);
+        let row = &summary.result.records[0];
+        let uv = match row.get("uv") {
+            Some(Value::Integer(v)) => *v,
+            other => panic!("expected integer uv, got {other:?}"),
+        };
+        assert!(
+            (75..=85).contains(&uv),
+            "expected ~80 unique users, got {uv}"
+        );
+
+        let p50 = match row.get("p50") {
+            Some(Value::Float(v)) => *v,
+            other => panic!("expected float p50, got {other:?}"),
+        };
+        let p99 = match row.get("p99") {
+            Some(Value::Float(v)) => *v,
+            other => panic!("expected float p99, got {other:?}"),
+        };
+        assert!(
+            (90.0..=110.0).contains(&p50),
+            "expected p50 ~100, got {p50}"
+        );
+        assert!(
+            (190.0..=200.0).contains(&p99),
+            "expected p99 ~198, got {p99}"
+        );
+
+        let top = match row.get("top_countries") {
+            Some(Value::Array(items)) => items.clone(),
+            other => panic!("expected array top_countries, got {other:?}"),
+        };
+        assert_eq!(top, vec![Value::text("BR"), Value::text("US")]);
+    }
+
+    #[test]
+    fn tier_b_mergeable_hll_and_tdigest_rollups_compose_without_rescanning_raw_rows() {
+        let rt = RedDBRuntime::in_memory().expect("runtime");
+        rt.execute_query(
+            "CREATE TABLE raw_events (day TEXT, hour INTEGER, user_id TEXT, latency_ms DOUBLE)",
+        )
+        .expect("create raw_events");
+        rt.execute_query(
+            "CREATE TABLE hourly_rollup (day TEXT, hour INTEGER, users_hll BLOB, latency_td BLOB)",
+        )
+        .expect("create hourly_rollup");
+
+        // Hour 0: users u-0..u-199, latency 1..=200
+        for i in 0..200u64 {
+            rt.execute_query(&format!(
+                "INSERT INTO raw_events (day, hour, user_id, latency_ms) VALUES ('2026-12-19', 0, 'u-{i}', {}.0)",
+                i + 1
+            ))
+            .expect("insert hour 0");
+        }
+        // Hour 1: users u-100..u-299 (100 overlap with hour 0 -> 300 distinct total), latency 201..=400
+        for i in 100..300u64 {
+            rt.execute_query(&format!(
+                "INSERT INTO raw_events (day, hour, user_id, latency_ms) VALUES ('2026-12-19', 1, 'u-{i}', {}.0)",
+                i + 101
+            ))
+            .expect("insert hour 1");
+        }
+
+        // Materialize hourly rollup with mergeable HLL + T-Digest states.
+        rt.execute_query(
+            "INSERT INTO hourly_rollup (day, hour, users_hll, latency_td) \
+             SELECT day, hour, HLL_STATE(user_id), TDIGEST_STATE(latency_ms) \
+             FROM raw_events GROUP BY day, hour",
+        )
+        .expect("populate hourly rollup");
+
+        // Drop raw_events completely to prove daily queries never touch raw rows!
+        rt.execute_query("DROP TABLE raw_events")
+            .expect("drop raw_events");
+
+        // Query per-hour sketches directly via scalar extractors.
+        let per_hour = rt
+            .execute_query(
+                "SELECT hour, HLL_COUNT(users_hll) AS uv, TDIGEST_QUANTILE(latency_td, 0.50) AS p50 \
+                 FROM hourly_rollup ORDER BY hour ASC",
+            )
+            .expect("per-hour scalar extract");
+        assert_eq!(per_hour.result.records.len(), 2);
+        let h0_uv = match per_hour.result.records[0].get("uv") {
+            Some(Value::Integer(v)) => *v,
+            other => panic!("expected integer h0 uv, got {other:?}"),
+        };
+        assert!((185..=215).contains(&h0_uv), "h0_uv={h0_uv}");
+
+        // Roll up hourly -> daily via composable HLL_COUNT(HLL_MERGE(...)) and
+        // TDIGEST_QUANTILE(TDIGEST_MERGE(...), 0.99) in a single SQL query!
+        let daily = rt
+            .execute_query(
+                "SELECT day, \
+                        HLL_COUNT(HLL_MERGE(users_hll)) AS daily_uv, \
+                        TDIGEST_QUANTILE(TDIGEST_MERGE(latency_td), 0.50) AS daily_p50, \
+                        TDIGEST_QUANTILE(TDIGEST_MERGE(latency_td), 0.99) AS daily_p99 \
+                 FROM hourly_rollup GROUP BY day",
+            )
+            .expect("daily rollup query");
+        assert_eq!(daily.result.records.len(), 1);
+        let drow = &daily.result.records[0];
+        let daily_uv = match drow.get("daily_uv") {
+            Some(Value::Integer(v)) => *v,
+            other => panic!("expected integer daily_uv, got {other:?}"),
+        };
+        let daily_p50 = match drow.get("daily_p50") {
+            Some(Value::Float(v)) => *v,
+            other => panic!("expected float daily_p50, got {other:?}"),
+        };
+        let daily_p99 = match drow.get("daily_p99") {
+            Some(Value::Float(v)) => *v,
+            other => panic!("expected float daily_p99, got {other:?}"),
+        };
+        assert!(
+            (280..=320).contains(&daily_uv),
+            "expected ~300 merged unique users across hours, got {daily_uv}"
+        );
+        assert!(
+            (185.0..=215.0).contains(&daily_p50),
+            "expected merged p50 ~200, got {daily_p50}"
+        );
+        assert!(
+            (385.0..=400.0).contains(&daily_p99),
+            "expected merged p99 ~396, got {daily_p99}"
+        );
     }
 }

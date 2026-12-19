@@ -855,6 +855,40 @@ fn eval_function(
             }
         });
     }
+    if sql_name == "HLL_COUNT" {
+        return match arg_values.as_slice() {
+            [Value::Null] => Ok(Value::Null),
+            [Value::Blob(bytes)] => Ok(super::runtime::sketches::HyperLogLog::from_bytes(
+                bytes.clone(),
+            )
+            .map(|hll| Value::Integer(hll.count() as i64))
+            .unwrap_or(Value::Null)),
+            _ => Err(EvalError::UnknownFunction {
+                name: name.into(),
+                args: arg_values.iter().map(Value::data_type).collect(),
+            }),
+        };
+    }
+    if sql_name == "TDIGEST_QUANTILE" {
+        return match arg_values.as_slice() {
+            [Value::Null, ..] => Ok(Value::Null),
+            [Value::Blob(bytes), rest @ ..] => {
+                let q = rest
+                    .first()
+                    .and_then(super::runtime::aggregation::aggregate_value_to_f64)
+                    .unwrap_or(0.5)
+                    .clamp(0.0, 1.0);
+                Ok(super::runtime::sketches::TDigest::from_bytes(bytes)
+                    .and_then(|td| td.quantile(q))
+                    .map(Value::Float)
+                    .unwrap_or(Value::Null))
+            }
+            _ => Err(EvalError::UnknownFunction {
+                name: name.into(),
+                args: arg_values.iter().map(Value::data_type).collect(),
+            }),
+        };
+    }
     if sql_name == "__COLLATE_C" {
         return match arg_values.as_slice() {
             [value @ (Value::Text(_) | Value::Null)] => Ok(value.clone()),

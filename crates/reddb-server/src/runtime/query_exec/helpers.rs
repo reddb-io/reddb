@@ -129,9 +129,7 @@ pub(crate) fn extract_entity_ids_in_from_filter(
                 ids.dedup();
                 Some(ids)
             }
-            Filter::And(left, right) => {
-                collect_in_ids(left).or_else(|| collect_in_ids(right))
-            }
+            Filter::And(left, right) => collect_in_ids(left).or_else(|| collect_in_ids(right)),
             _ => None,
         }
     }

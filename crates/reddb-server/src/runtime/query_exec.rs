@@ -401,6 +401,7 @@ fn is_projection_function(name: &str) -> bool {
                 | "HYPERTABLE_SWEEP_EXPIRED" | "HYPERTABLE_SHOW_CHUNKS"
                 | "HYPERTABLE_SWEEP_ALL_EXPIRED" | "HYPERTABLE_SET_TTL"
                 | "HYPERTABLE_GET_TTL" | "HYPERTABLE_CHUNKS_EXPIRING_WITHIN"
+                | "HLL_COUNT" | "TDIGEST_QUANTILE"
                 | "MODEL_REGISTER" | "MODEL_DROP" | "RED.LCA"
         )
 }

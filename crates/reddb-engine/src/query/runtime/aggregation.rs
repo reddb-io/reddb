@@ -1,5 +1,6 @@
 //! Canonical native slot-indexed aggregate kernels over admitted values.
 //! Hosts retain scan/visibility, secret input/output policy, memory admission and spill I/O.
+use super::sketches::{HyperLogLog, SpaceSavingTopK, TDigest};
 use crate::query::runtime::projection::field_ref_name;
 use reddb_rql::ast::{Expr, Projection};
 use reddb_rql::sql_lowering::{aggregate_filter_projection, render_expr_label, sum_distinct_input};
@@ -61,6 +62,13 @@ pub fn is_aggregate_function(name: &str) -> bool {
             | "ARRAY_AGG"
             | "COUNT_DISTINCT"
             | "SUM_DISTINCT"
+            | "APPROX_COUNT_DISTINCT"
+            | "APPROX_PERCENTILE"
+            | "APPROX_TOP_K"
+            | "HLL_STATE"
+            | "HLL_MERGE"
+            | "TDIGEST_STATE"
+            | "TDIGEST_MERGE"
     )
 }
 
@@ -231,6 +239,70 @@ pub fn aggregate_projection_result_with_host<H: AggregateHost>(
                     .map(|s| s.len())
                     .unwrap_or(0) as i64,
             )
+        }
+        "APPROX_COUNT_DISTINCT" => {
+            let idx = plan.slot_for(AggStorageGroup::ApproxHll, &slot_key)?;
+            Value::Integer(
+                state.approx_hlls[idx]
+                    .as_ref()
+                    .map(|hll| hll.count())
+                    .unwrap_or(0) as i64,
+            )
+        }
+        "HLL_STATE" => {
+            let idx = plan.slot_for(AggStorageGroup::ApproxHll, &slot_key)?;
+            match state.approx_hlls[idx].as_ref() {
+                Some(hll) => Value::Blob(hll.as_bytes().to_vec()),
+                None => Value::Null,
+            }
+        }
+        "HLL_MERGE" => {
+            let idx = plan.slot_for(AggStorageGroup::HllMerge, &slot_key)?;
+            match state.merged_hlls[idx].as_ref() {
+                Some(hll) => Value::Blob(hll.as_bytes().to_vec()),
+                None => Value::Null,
+            }
+        }
+        "APPROX_PERCENTILE" => {
+            let pct = resolve_static_projection_number(host, inputs.get(1))
+                .unwrap_or(0.5)
+                .clamp(0.0, 1.0);
+            let idx = plan.slot_for(AggStorageGroup::ApproxTDigest, &slot_key)?;
+            state.approx_tdigests[idx]
+                .as_ref()
+                .and_then(|td| td.quantile(pct))
+                .map(Value::Float)
+                .unwrap_or(Value::Null)
+        }
+        "TDIGEST_STATE" => {
+            let idx = plan.slot_for(AggStorageGroup::ApproxTDigest, &slot_key)?;
+            match state.approx_tdigests[idx].as_ref() {
+                Some(td) if !td.is_empty() => Value::Blob(td.to_bytes()),
+                _ => Value::Null,
+            }
+        }
+        "TDIGEST_MERGE" => {
+            let idx = plan.slot_for(AggStorageGroup::TDigestMerge, &slot_key)?;
+            match state.merged_tdigests[idx].as_ref() {
+                Some(td) if !td.is_empty() => Value::Blob(td.to_bytes()),
+                _ => Value::Null,
+            }
+        }
+        "APPROX_TOP_K" => {
+            let k = resolve_static_projection_number(host, inputs.get(1))
+                .map(|v| v.max(1.0) as usize)
+                .unwrap_or(10);
+            let idx = plan.slot_for(AggStorageGroup::ApproxTopK, &slot_key)?;
+            match state.approx_top_k[idx].as_ref() {
+                Some(sketch) => Value::Array(
+                    sketch
+                        .top_k(k)
+                        .into_iter()
+                        .map(|(item, _)| Value::text(item))
+                        .collect(),
+                ),
+                None => Value::Array(Vec::new()),
+            }
         }
         _ => Value::Null,
     };
@@ -484,6 +556,11 @@ enum AggStorageGroup {
     Array = 8,    // ARRAY_AGG
     Distinct = 9, // COUNT_DISTINCT
     SumDistinct = 10,
+    ApproxHll = 11,     // APPROX_COUNT_DISTINCT, HLL_STATE
+    HllMerge = 12,      // HLL_MERGE
+    ApproxTDigest = 13, // APPROX_PERCENTILE, TDIGEST_STATE
+    TDigestMerge = 14,  // TDIGEST_MERGE
+    ApproxTopK = 15,    // APPROX_TOP_K
 }
 
 fn func_storage_group(func_name: &str) -> Option<AggStorageGroup> {
@@ -499,6 +576,11 @@ fn func_storage_group(func_name: &str) -> Option<AggStorageGroup> {
         "ARRAY_AGG" => Some(AggStorageGroup::Array),
         "COUNT_DISTINCT" => Some(AggStorageGroup::Distinct),
         "SUM_DISTINCT" => Some(AggStorageGroup::SumDistinct),
+        "APPROX_COUNT_DISTINCT" | "HLL_STATE" => Some(AggStorageGroup::ApproxHll),
+        "HLL_MERGE" => Some(AggStorageGroup::HllMerge),
+        "APPROX_PERCENTILE" | "TDIGEST_STATE" => Some(AggStorageGroup::ApproxTDigest),
+        "TDIGEST_MERGE" => Some(AggStorageGroup::TDigestMerge),
+        "APPROX_TOP_K" => Some(AggStorageGroup::ApproxTopK),
         _ => None,
     }
 }
@@ -526,6 +608,11 @@ pub enum ProjSlot {
     Array(usize),
     Distinct(usize),
     SumDistinct(usize),
+    ApproxHll(usize),
+    HllMerge(usize),
+    ApproxTDigest(usize),
+    TDigestMerge(usize),
+    ApproxTopK(usize),
 }
 
 /// Compiled per-query aggregation plan: slot assignments for all projections.
@@ -544,6 +631,11 @@ pub struct CompiledAggPlan {
     n_array: usize,
     n_distinct: usize,
     n_sum_distinct: usize,
+    n_approx_hll: usize,
+    n_hll_merge: usize,
+    n_approx_tdigest: usize,
+    n_tdigest_merge: usize,
+    n_approx_top_k: usize,
     /// Reverse lookup for result building: (group, typed argument key) → slot_idx.
     result_slot_map: std::collections::HashMap<(AggStorageGroup, String), usize>,
 }
@@ -555,7 +647,7 @@ impl CompiledAggPlan {
         }
         use std::collections::HashMap;
         let mut slot_key_to_idx: HashMap<(AggStorageGroup, String), usize> = HashMap::new();
-        let mut counters = [0usize; 11];
+        let mut counters = [0usize; 16];
         let mut proj_slots = Vec::with_capacity(projections.len());
         // Tracks whether each SumCount slot needs sum_squares.
         let mut sum_count_needs_sq: Vec<bool> = Vec::new();
@@ -624,6 +716,11 @@ impl CompiledAggPlan {
                 AggStorageGroup::Array => ProjSlot::Array(idx),
                 AggStorageGroup::Distinct => ProjSlot::Distinct(idx),
                 AggStorageGroup::SumDistinct => ProjSlot::SumDistinct(idx),
+                AggStorageGroup::ApproxHll => ProjSlot::ApproxHll(idx),
+                AggStorageGroup::HllMerge => ProjSlot::HllMerge(idx),
+                AggStorageGroup::ApproxTDigest => ProjSlot::ApproxTDigest(idx),
+                AggStorageGroup::TDigestMerge => ProjSlot::TDigestMerge(idx),
+                AggStorageGroup::ApproxTopK => ProjSlot::ApproxTopK(idx),
             };
             proj_slots.push(ps);
         }
@@ -651,6 +748,11 @@ impl CompiledAggPlan {
             n_array: counters[8],
             n_distinct: counters[9],
             n_sum_distinct: counters[10],
+            n_approx_hll: counters[11],
+            n_hll_merge: counters[12],
+            n_approx_tdigest: counters[13],
+            n_tdigest_merge: counters[14],
+            n_approx_top_k: counters[15],
             result_slot_map: slot_key_to_idx,
         })
     }
@@ -701,6 +803,11 @@ pub struct SlottedAggState {
     pub array_values: Vec<Vec<Value>>,
     pub distinct_sets: Vec<Option<std::collections::HashSet<String>>>,
     pub sum_distinct_values: Vec<BTreeSet<CanonicalKey>>,
+    pub approx_hlls: Vec<Option<HyperLogLog>>,
+    pub merged_hlls: Vec<Option<HyperLogLog>>,
+    pub approx_tdigests: Vec<Option<TDigest>>,
+    pub merged_tdigests: Vec<Option<TDigest>>,
+    pub approx_top_k: Vec<Option<SpaceSavingTopK>>,
 }
 
 impl SlottedAggState {
@@ -720,6 +827,11 @@ impl SlottedAggState {
             array_values: vec![Vec::new(); plan.n_array],
             distinct_sets: vec![None; plan.n_distinct],
             sum_distinct_values: vec![BTreeSet::new(); plan.n_sum_distinct],
+            approx_hlls: vec![None; plan.n_approx_hll],
+            merged_hlls: vec![None; plan.n_hll_merge],
+            approx_tdigests: vec![None; plan.n_approx_tdigest],
+            merged_tdigests: vec![None; plan.n_tdigest_merge],
+            approx_top_k: vec![None; plan.n_approx_top_k],
         }
     }
 }
@@ -952,6 +1064,52 @@ impl SlottedAggState {
                     state.sum_distinct_values[*idx].insert(key);
                 }
             }
+            ProjSlot::ApproxHll(idx) => {
+                if !matches!(val, Value::Null) {
+                    let key = group_value_key(&val);
+                    state.approx_hlls[*idx]
+                        .get_or_insert_with(HyperLogLog::new)
+                        .add(key.as_bytes());
+                }
+            }
+            ProjSlot::HllMerge(idx) => {
+                if let Value::Blob(bytes) = val {
+                    if let Some(incoming) = HyperLogLog::from_bytes(bytes) {
+                        match &mut state.merged_hlls[*idx] {
+                            Some(existing) => existing.merge(&incoming),
+                            None => state.merged_hlls[*idx] = Some(incoming),
+                        }
+                    }
+                }
+            }
+            ProjSlot::ApproxTDigest(idx) => {
+                if let Some(n) = num {
+                    state.approx_tdigests[*idx]
+                        .get_or_insert_with(TDigest::new)
+                        .add(n);
+                }
+            }
+            ProjSlot::TDigestMerge(idx) => {
+                if let Value::Blob(bytes) = val {
+                    if let Some(incoming) = TDigest::from_bytes(&bytes) {
+                        match &mut state.merged_tdigests[*idx] {
+                            Some(existing) => existing.merge(&incoming),
+                            None => state.merged_tdigests[*idx] = Some(incoming),
+                        }
+                    }
+                }
+            }
+            ProjSlot::ApproxTopK(idx) => {
+                if !matches!(val, Value::Null) {
+                    let text = match &val {
+                        Value::Text(s) => s.to_string(),
+                        other => other.display_string(),
+                    };
+                    state.approx_top_k[*idx]
+                        .get_or_insert_with(SpaceSavingTopK::new)
+                        .add(text, 1);
+                }
+            }
         }
     }
     /// Merge states from the same plan in batch order, retaining native FIRST/LAST rules.
@@ -1036,6 +1194,46 @@ impl SlottedAggState {
         }
         for (left, mut right) in s.sum_distinct_values.iter_mut().zip(o.sum_distinct_values) {
             left.append(&mut right);
+        }
+        for (left, right) in s.approx_hlls.iter_mut().zip(o.approx_hlls) {
+            if let Some(incoming) = right {
+                match left {
+                    Some(existing) => existing.merge(&incoming),
+                    None => *left = Some(incoming),
+                }
+            }
+        }
+        for (left, right) in s.merged_hlls.iter_mut().zip(o.merged_hlls) {
+            if let Some(incoming) = right {
+                match left {
+                    Some(existing) => existing.merge(&incoming),
+                    None => *left = Some(incoming),
+                }
+            }
+        }
+        for (left, right) in s.approx_tdigests.iter_mut().zip(o.approx_tdigests) {
+            if let Some(incoming) = right {
+                match left {
+                    Some(existing) => existing.merge(&incoming),
+                    None => *left = Some(incoming),
+                }
+            }
+        }
+        for (left, right) in s.merged_tdigests.iter_mut().zip(o.merged_tdigests) {
+            if let Some(incoming) = right {
+                match left {
+                    Some(existing) => existing.merge(&incoming),
+                    None => *left = Some(incoming),
+                }
+            }
+        }
+        for (left, right) in s.approx_top_k.iter_mut().zip(o.approx_top_k) {
+            if let Some(incoming) = right {
+                match left {
+                    Some(existing) => existing.merge(&incoming),
+                    None => *left = Some(incoming),
+                }
+            }
         }
     }
 }
