@@ -146,6 +146,14 @@ impl ExecutionAdmission {
         Self::new(cores.min(total), total.saturating_sub(cores))
     }
 
+    /// Size execution admission directly from the boot-time [`AutoTuningPlan`]
+    /// so containerized nodes scale concurrency to their real cgroup vCPU quota.
+    pub(crate) fn from_tuning_plan(plan: &crate::utils::AutoTuningPlan) -> Self {
+        let active = plan.io_execution_workers.max(1);
+        let queued = plan.http_max_handlers.saturating_sub(active);
+        Self::new(active, queued)
+    }
+
     pub(crate) fn new(active_max: usize, queued_max: usize) -> Self {
         assert!(
             active_max > 0,

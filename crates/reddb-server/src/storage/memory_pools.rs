@@ -307,6 +307,17 @@ pub struct PoolUsage {
     pub used_bytes: u64,
 }
 
+/// Extended per-pool elastic-borrowing view surfaced to `/metrics` & `red.stats`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ElasticPoolSnapshot {
+    pub pool: MemoryPool,
+    pub share_bytes: u64,
+    pub floor_bytes: u64,
+    pub used_bytes: u64,
+    pub borrowed_bytes: u64,
+    pub elastic_ceiling_bytes: u64,
+}
+
 /// Process-level enforcement counters surfaced by `red.stats`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MemoryEnforcementSnapshot {
@@ -326,6 +337,7 @@ pub struct MemoryEnforcementSnapshot {
 pub struct MemoryAccounting {
     budget: MemoryBudget,
     shares: BudgetShares,
+    elastic_borrowing_enabled: bool,
     // Soft working-set targets only. Admission always uses the original budget.
     working_set_quarters: AtomicU64,
     used_bytes: [AtomicU64; MEMORY_POOL_COUNT],
@@ -351,9 +363,12 @@ impl MemoryAccounting {
             budget.resolved_bytes, shares.budget_bytes,
             "invariant: accounting shares must divide this process's budget"
         );
+        // Serverless strictly enforces static per-pool bounds (ADR 0038 §1).
+        let elastic_borrowing_enabled = shares.policy() != SERVERLESS_POLICY;
         Self {
             budget,
             shares,
+            elastic_borrowing_enabled,
             working_set_quarters: AtomicU64::new(4),
             used_bytes: std::array::from_fn(|_| AtomicU64::new(0)),
             admissions_denied: AtomicU64::new(0),
@@ -362,6 +377,106 @@ impl MemoryAccounting {
             high_water_bytes: AtomicU64::new(0),
             admission_non_query_bytes: parking_lot::Mutex::new(0),
         }
+    }
+
+    /// Whether elastic pool borrowing is enabled for this profile (`false` on Serverless).
+    pub fn elastic_borrowing_enabled(&self) -> bool {
+        self.elastic_borrowing_enabled
+    }
+
+    /// Hard headroom reserved for OS, Tokio/gRPC state, and checkpoint/snapshot
+    /// scratch that elastic pool borrowing may never consume (`min(256 MiB, 20% of budget)`
+    /// or the policy reserve, whichever is larger).
+    pub fn elastic_reserve_bytes(&self) -> u64 {
+        const MAX_CHECKPOINT_RESERVE: u64 = 256 * 1024 * 1024;
+        let policy_reserve = self
+            .budget
+            .resolved_bytes
+            .saturating_sub(self.shares.total_share_bytes());
+        let checkpoint_reserve = (self.budget.resolved_bytes / 5).min(MAX_CHECKPOINT_RESERVE);
+        policy_reserve.max(checkpoint_reserve)
+    }
+
+    /// Guaranteed minimum floor for `pool` (25% of its nominal share) that
+    /// other pools may never borrow away while `pool` is dormant.
+    pub fn floor_bytes(&self, pool: MemoryPool) -> u64 {
+        self.share_bytes(pool) / 4
+    }
+
+    /// Live ceiling for `pool` including unused capacity safely borrowable from
+    /// idle sibling pools while preserving every pool's guaranteed floor and
+    /// [`Self::elastic_reserve_bytes`].
+    pub fn elastic_ceiling_bytes(&self, pool: MemoryPool) -> u64 {
+        let share = self.share_bytes(pool);
+        if !self.elastic_borrowing_enabled {
+            return share;
+        }
+        let usable_global = self
+            .budget
+            .resolved_bytes
+            .saturating_sub(self.elastic_reserve_bytes());
+        let committed_by_others: u64 = MEMORY_POOLS
+            .iter()
+            .filter(|&&other| other != pool)
+            .map(|&other| self.used_bytes(other).max(self.floor_bytes(other)))
+            .fold(0, u64::saturating_add);
+        let elastic_limit = usable_global.saturating_sub(committed_by_others);
+        share.max(elastic_limit)
+    }
+
+    /// Bytes `pool` is currently borrowing above its nominal share and should
+    /// shed first when memory pressure rises.
+    pub fn reclaimable_elastic_bytes(&self, pool: MemoryPool) -> u64 {
+        self.used_bytes(pool).saturating_sub(self.share_bytes(pool))
+    }
+
+    /// Atomically attempt to charge `bytes` to `pool` using elastic borrowing
+    /// from idle sibling pools while strictly maintaining
+    /// `Σ(used) ≤ budget - elastic_reserve_bytes`.
+    pub fn try_borrow_elastic(&self, pool: MemoryPool, bytes: u64) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        if !self.elastic_borrowing_enabled {
+            return false;
+        }
+        let _guard = self.admission_non_query_bytes.lock();
+        let usable_global = self
+            .budget
+            .resolved_bytes
+            .saturating_sub(self.elastic_reserve_bytes());
+        let Some(projected_pool) = self.used_bytes(pool).checked_add(bytes) else {
+            return false;
+        };
+        if projected_pool > self.elastic_ceiling_bytes(pool) {
+            return false;
+        }
+        let Some(projected_total) = self.total_used_bytes().checked_add(bytes) else {
+            return false;
+        };
+        if projected_total > usable_global {
+            return false;
+        }
+        self.charge(pool, bytes);
+        self.observe_total_used(projected_total);
+        true
+    }
+
+    /// Snapshot every pool's nominal share, floor, live usage, borrowed surplus,
+    /// and current elastic ceiling.
+    pub fn elastic_snapshot(&self) -> [ElasticPoolSnapshot; MEMORY_POOL_COUNT] {
+        MEMORY_POOLS.map(|pool| {
+            let share_bytes = self.share_bytes(pool);
+            let used_bytes = self.used_bytes(pool);
+            ElasticPoolSnapshot {
+                pool,
+                share_bytes,
+                floor_bytes: self.floor_bytes(pool),
+                used_bytes,
+                borrowed_bytes: used_bytes.saturating_sub(share_bytes),
+                elastic_ceiling_bytes: self.elastic_ceiling_bytes(pool),
+            }
+        })
     }
 
     /// The budget this process runs under.
@@ -772,6 +887,64 @@ mod tests {
             accounting.total_share_bytes()
         );
         assert!(accounting.total_share_bytes() <= accounting.budget().resolved_bytes);
+    }
+
+    #[test]
+    fn elastic_borrowing_uses_idle_sibling_capacity_while_protecting_floors_and_reserve() {
+        let accounting = MemoryAccounting::new(budget(1 * GIB), DeployProfile::Embedded);
+        assert!(accounting.elastic_borrowing_enabled());
+        let reserve = accounting.elastic_reserve_bytes();
+        // 20% of 1 GiB = 204.8 MiB (< 256 MiB cap), exceeding the 5% policy reserve.
+        assert_eq!(reserve, (1 * GIB) / 5);
+
+        let seg_share = accounting.share_bytes(MemoryPool::SegmentArena);
+        let seg_ceiling = accounting.elastic_ceiling_bytes(MemoryPool::SegmentArena);
+        assert!(
+            seg_ceiling > seg_share,
+            "SegmentArena should borrow idle capacity from unused sibling pools (ceiling={seg_ceiling}, share={seg_share})"
+        );
+        // Floors of all other pools + reserve must remain protected.
+        let other_floors: u64 = MEMORY_POOLS
+            .iter()
+            .filter(|&&p| p != MemoryPool::SegmentArena)
+            .map(|&p| accounting.floor_bytes(p))
+            .sum();
+        assert!(seg_ceiling + other_floors + reserve <= 1 * GIB);
+
+        // Borrow into SegmentArena above its nominal share.
+        let borrow_target = seg_share + 64 * MIB;
+        assert!(accounting.try_borrow_elastic(MemoryPool::SegmentArena, borrow_target));
+        assert_eq!(
+            accounting.reclaimable_elastic_bytes(MemoryPool::SegmentArena),
+            64 * MIB
+        );
+        let snap = accounting.elastic_snapshot();
+        let seg_row = snap[MemoryPool::SegmentArena.index()];
+        assert_eq!(seg_row.borrowed_bytes, 64 * MIB);
+
+        // Cannot borrow past global usable budget (budget - reserve).
+        let huge = 1 * GIB;
+        assert!(!accounting.try_borrow_elastic(MemoryPool::PageCache, huge));
+    }
+
+    #[test]
+    fn serverless_profile_disables_elastic_borrowing() {
+        let accounting = MemoryAccounting::new(budget(256 * MIB), DeployProfile::Serverless);
+        assert!(!accounting.elastic_borrowing_enabled());
+        for pool in MEMORY_POOLS {
+            assert_eq!(
+                accounting.elastic_ceiling_bytes(pool),
+                accounting.share_bytes(pool)
+            );
+            assert!(!accounting.try_borrow_elastic(pool, 4096));
+        }
+    }
+
+    #[test]
+    fn large_node_caps_elastic_reserve_at_256_mib() {
+        let accounting = MemoryAccounting::new(budget(4 * GIB), DeployProfile::Cluster);
+        // 20% of 4 GiB is 819 MiB, capped to 256 MiB; policy reserve is 5% = 204.8 MiB.
+        assert_eq!(accounting.elastic_reserve_bytes(), 256 * MIB);
     }
 
     proptest::proptest! {

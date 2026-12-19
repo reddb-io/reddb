@@ -1,0 +1,445 @@
+//! Boot-time hardware envelope detection, proactive auto-tuning, and OS
+//! background-priority isolation.
+//!
+//! Combines:
+//! - Container/host CPU quota (`cgroup_cpu`: cgroup v2 `cpu.max`, v1 CFS quota, host fallback)
+//! - Process memory budget (`storage::memory_budget`: ADR 0073)
+//! - Storage tier, hardware queue count, free disk capacity, and `fdatasync` latency
+//!   (`reddb_file::fs_probe::StorageHardwareProbe`)
+//!
+//! Produces one immutable [`HardwareEnvelope`] and one derived [`AutoTuningPlan`]
+//! consumed across the storage/WAL, queue, replication, and cluster lanes.
+
+use std::path::Path;
+use std::sync::Once;
+
+pub use crate::utils::cgroup_cpu::CpuQuotaSource;
+pub use reddb_file::fs_probe::{FsKind, StorageHardwareProbe, StorageTier};
+
+use crate::storage::memory_budget::MemoryBudget;
+use crate::storage::profile::DeployProfile;
+
+const MIB: u64 = 1 << 20;
+const GIB: u64 = 1 << 30;
+
+/// Immutable snapshot of the host/container hardware envelope resolved at boot.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HardwareEnvelope {
+    /// Effective CPU cores available to this process (cgroup quota clamped to host CPUs).
+    pub effective_vcpus: f64,
+    /// Where [`Self::effective_vcpus`] was detected from (`"cgroup_v2"`, `"cgroup_v1"`, `"host"`).
+    pub cpu_quota_source: CpuQuotaSource,
+    /// Physical logical CPU count reported by the host OS.
+    pub physical_cpus: usize,
+    /// Resolved process memory budget (ADR 0073 §1).
+    pub memory_budget: MemoryBudget,
+    /// Convenience mirror of `memory_budget.resolved_bytes`.
+    pub memory_budget_bytes: u64,
+    /// Classified storage medium tier (`Nvme`, `Ssd`, `SdOrNetwork`, `Tmpfs`).
+    pub storage_tier: StorageTier,
+    /// Median boot-probed preallocated 4 KiB `sync_data()` latency in microseconds (`0` for in-memory/tmpfs).
+    pub baseline_fsync_us: u64,
+    /// Detected backing block device multi-queue count (`>= 1`).
+    pub hw_queues: usize,
+    /// Available free bytes on the backing volume (`0` if undetectable or in-memory).
+    pub available_disk_bytes: u64,
+    /// Probed filesystem family.
+    pub fs_kind: FsKind,
+}
+
+/// Hardware-derived concurrency, WAL, replication, and background-priority plan.
+///
+/// Every explicit CLI flag / env var continues to override these derived defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutoTuningPlan {
+    /// Tokio multi-thread runtime worker threads.
+    pub tokio_workers: usize,
+    /// Concurrent synchronous execution permits for network transports.
+    pub io_execution_workers: usize,
+    /// Total concurrent HTTP/wire handlers (active + queued).
+    pub http_max_handlers: usize,
+    /// Striped parallel WAL ring lanes (`1` on SD/HDD/<=2 vCPU, `2..=4` on multi-queue NVMe).
+    pub wal_lanes: usize,
+    /// Initial preallocated WAL segment size in bytes.
+    pub wal_prealloc_bytes: u64,
+    /// Adaptive group-commit coalescing window in microseconds (`0` = caller-thread leader election).
+    pub group_commit_window_us: u64,
+    /// Dirty WAL byte threshold before triggering background checkpoint.
+    pub checkpoint_wal_trigger_bytes: u64,
+    /// Concurrent cluster snapshot applies allowed without risking OOM / disk thrash.
+    pub snapshot_apply_concurrency: usize,
+    /// In-memory primary/cluster replication WAL catch-up buffer in bytes.
+    pub replication_wal_buffer_bytes: usize,
+    /// Parallel shard/range replication shipper concurrency.
+    pub cluster_shipper_concurrency: usize,
+    /// Whether background maintenance threads (checkpoint, compaction, backfill) should
+    /// request reduced OS CPU & I/O scheduling priority.
+    pub bg_maintenance_low_priority: bool,
+}
+
+impl HardwareEnvelope {
+    /// Stable string label for [`Self::cpu_quota_source`].
+    pub const fn cpu_quota_source_str(&self) -> &'static str {
+        self.cpu_quota_source.as_str()
+    }
+
+    /// Detect live host/container CPU, RAM, and storage characteristics at boot.
+    ///
+    /// When `data_path` is `None` (in-memory runtime) or `run_fsync_probe` is `false`,
+    /// no disk writes are performed.
+    pub fn detect(
+        memory_budget: MemoryBudget,
+        data_path: Option<&Path>,
+        run_fsync_probe: bool,
+    ) -> Self {
+        let (effective_vcpus, cpu_quota_source, physical_cpus) =
+            crate::utils::cgroup_cpu::resolve_effective_vcpus();
+        let storage = match data_path {
+            Some(path) => StorageHardwareProbe::probe_path(path, run_fsync_probe),
+            None => StorageHardwareProbe::in_memory(),
+        };
+        Self::from_parts(
+            effective_vcpus,
+            cpu_quota_source,
+            physical_cpus,
+            memory_budget,
+            storage,
+        )
+    }
+
+    /// Deterministic constructor for unit tests and simulations.
+    pub fn from_parts(
+        effective_vcpus: f64,
+        cpu_quota_source: CpuQuotaSource,
+        physical_cpus: usize,
+        memory_budget: MemoryBudget,
+        storage: StorageHardwareProbe,
+    ) -> Self {
+        let physical = physical_cpus.max(1);
+        let vcpus = if effective_vcpus.is_finite() && effective_vcpus > 0.0 {
+            effective_vcpus.clamp(0.5, physical as f64)
+        } else {
+            physical as f64
+        };
+        Self {
+            effective_vcpus: vcpus,
+            cpu_quota_source,
+            physical_cpus: physical,
+            memory_budget_bytes: memory_budget.resolved_bytes,
+            memory_budget,
+            storage_tier: storage.tier,
+            baseline_fsync_us: storage.baseline_fsync_us,
+            hw_queues: storage.hw_queues.max(1),
+            available_disk_bytes: storage.available_disk_bytes,
+            fs_kind: storage.fs.kind,
+        }
+    }
+
+    /// Derive a balanced [`AutoTuningPlan`] that saturates available hardware
+    /// safely without triggering OOMKills or flash-controller thrashing.
+    pub fn derive_tuning_plan(&self, profile: DeployProfile) -> AutoTuningPlan {
+        let is_serverless = matches!(profile, DeployProfile::Serverless);
+        let vcpus_ceil = self.effective_vcpus.ceil().max(1.0) as usize;
+
+        let tokio_workers = if is_serverless {
+            vcpus_ceil.clamp(1, 4)
+        } else {
+            vcpus_ceil.clamp(2, 16)
+        };
+
+        let io_execution_workers = if is_serverless {
+            (self.effective_vcpus * 4.0).round().clamp(8.0, 32.0) as usize
+        } else {
+            (self.effective_vcpus * 8.0).round().clamp(16.0, 128.0) as usize
+        };
+
+        let http_max_handlers = (io_execution_workers.saturating_mul(4)).clamp(64, 512);
+
+        // Striped even/odd parallel WAL lanes only help when the backing device
+        // exposes multiple hardware queues and the node has >= 4 effective vCPUs.
+        // Single-channel microSD/HDD/network mounts stay on 1 lane + group commit.
+        let wal_lanes = if is_serverless {
+            1
+        } else if matches!(self.storage_tier, StorageTier::Nvme | StorageTier::Tmpfs)
+            && self.effective_vcpus >= 4.0
+            && self.hw_queues >= 2
+        {
+            ((self.effective_vcpus / 2.0).floor() as usize)
+                .clamp(2, 4)
+                .min(self.hw_queues)
+        } else {
+            1
+        };
+
+        let tight_disk = self.available_disk_bytes > 0 && self.available_disk_bytes < 512 * MIB;
+        let wal_prealloc_bytes = if is_serverless {
+            2 * MIB
+        } else if tight_disk {
+            4 * MIB
+        } else {
+            match self.storage_tier {
+                StorageTier::Nvme | StorageTier::Ssd => 16 * MIB,
+                StorageTier::SdOrNetwork | StorageTier::Tmpfs => 4 * MIB,
+            }
+        };
+
+        // Fast NVMe (<800µs) benefits from 0µs caller-thread leader election
+        // without sleeping; slow microSD/network mounts amortize multiple commits
+        // across one fsync with a bounded 500–2000µs adaptive window.
+        let group_commit_window_us = match self.storage_tier {
+            StorageTier::Tmpfs => 0,
+            StorageTier::Nvme => 0,
+            StorageTier::Ssd => {
+                if self.baseline_fsync_us > 0 && self.baseline_fsync_us < 800 {
+                    0
+                } else {
+                    250
+                }
+            }
+            StorageTier::SdOrNetwork => {
+                if self.baseline_fsync_us > 0 {
+                    (self.baseline_fsync_us / 4).clamp(500, 2_000)
+                } else {
+                    1_000
+                }
+            }
+        };
+
+        let mut checkpoint_wal_trigger_bytes = if is_serverless {
+            8 * MIB
+        } else {
+            (self.memory_budget_bytes / 16).clamp(16 * MIB, 256 * MIB)
+        };
+        if self.available_disk_bytes > 0 {
+            let disk_cap = (self.available_disk_bytes / 8).max(4 * MIB);
+            checkpoint_wal_trigger_bytes = checkpoint_wal_trigger_bytes.min(disk_cap);
+        }
+
+        let snapshot_apply_concurrency = if is_serverless
+            || self.memory_budget_bytes <= (3 * GIB) / 2
+            || matches!(self.storage_tier, StorageTier::SdOrNetwork)
+        {
+            1
+        } else if self.memory_budget_bytes <= 4 * GIB {
+            2
+        } else {
+            (vcpus_ceil / 2).clamp(2, 4)
+        };
+
+        let replication_wal_buffer_bytes = if is_serverless {
+            (4 * MIB) as usize
+        } else {
+            let scaled = (self.memory_budget_bytes / 32).clamp(8 * MIB, 128 * MIB);
+            usize::try_from(scaled).unwrap_or((128 * MIB) as usize)
+        };
+
+        let cluster_shipper_concurrency = if is_serverless {
+            2
+        } else {
+            (vcpus_ceil.saturating_mul(2))
+                .clamp(2, 16)
+                .min(self.hw_queues.max(4).saturating_mul(2))
+        };
+
+        AutoTuningPlan {
+            tokio_workers,
+            io_execution_workers,
+            http_max_handlers,
+            wal_lanes,
+            wal_prealloc_bytes,
+            group_commit_window_us,
+            checkpoint_wal_trigger_bytes,
+            snapshot_apply_concurrency,
+            replication_wal_buffer_bytes,
+            cluster_shipper_concurrency,
+            bg_maintenance_low_priority: true,
+        }
+    }
+
+    /// Log the resolved hardware envelope and derived tuning plan once per process.
+    pub fn log_once(&self, plan: &AutoTuningPlan) {
+        static LOGGED: Once = Once::new();
+        LOGGED.call_once(|| {
+            tracing::info!(
+                effective_vcpus = self.effective_vcpus,
+                cpu_quota_source = self.cpu_quota_source_str(),
+                physical_cpus = self.physical_cpus,
+                memory_budget_bytes = self.memory_budget_bytes,
+                storage_tier = self.storage_tier.as_str(),
+                baseline_fsync_us = self.baseline_fsync_us,
+                hw_queues = self.hw_queues,
+                available_disk_bytes = self.available_disk_bytes,
+                fs_kind = self.fs_kind.as_str(),
+                tokio_workers = plan.tokio_workers,
+                io_execution_workers = plan.io_execution_workers,
+                wal_lanes = plan.wal_lanes,
+                wal_prealloc_bytes = plan.wal_prealloc_bytes,
+                group_commit_window_us = plan.group_commit_window_us,
+                checkpoint_wal_trigger_bytes = plan.checkpoint_wal_trigger_bytes,
+                snapshot_apply_concurrency = plan.snapshot_apply_concurrency,
+                replication_wal_buffer_bytes = plan.replication_wal_buffer_bytes,
+                cluster_shipper_concurrency = plan.cluster_shipper_concurrency,
+                "hardware envelope and auto-tuning plan resolved"
+            );
+        });
+    }
+}
+
+/// Best-effort OS priority isolation for background maintenance threads
+/// (checkpoints, compaction, vacuum, snapshot backfill) so background disk and
+/// CPU bursts do not starve foreground write/read p99 latency.
+///
+/// Safe to call inside unprivileged containers; unsupported or blocked syscalls
+/// are silently ignored and return `false`.
+pub fn apply_background_thread_priority() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        // Lower thread scheduling niceness (+10) and request Linux IOPRIO_CLASS_IDLE
+        // on the current kernel task (tid = 0). On Linux, `setpriority(PRIO_PROCESS, 0, ...)`
+        // adjusts the calling thread's nice value.
+        let nice_ok = unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10) } == 0;
+        const IOPRIO_WHO_PROCESS: libc::c_int = 1;
+        const IOPRIO_CLASS_IDLE: libc::c_int = 3;
+        const IOPRIO_CLASS_SHIFT: u32 = 13;
+        let self_tid: libc::c_int = 0;
+        let idle_prio: libc::c_int = IOPRIO_CLASS_IDLE << IOPRIO_CLASS_SHIFT;
+        let io_ok = unsafe {
+            libc::syscall(
+                libc::SYS_ioprio_set,
+                IOPRIO_WHO_PROCESS,
+                self_tid,
+                idle_prio,
+            )
+        } == 0;
+        nice_ok || io_ok
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        // SAFETY: `GetCurrentThread()` returns a pseudo-handle valid for the calling thread.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) != 0 }
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::memory_budget::MemoryBudgetSource;
+    use reddb_file::fs_probe::FsProfile;
+
+    fn budget(bytes: u64) -> MemoryBudget {
+        MemoryBudget {
+            resolved_bytes: bytes,
+            source: MemoryBudgetSource::CgroupV2,
+        }
+    }
+
+    #[test]
+    fn raspberry_pi_microsd_plan_uses_single_wal_lane_and_adaptive_group_commit() {
+        let storage = StorageHardwareProbe {
+            fs: FsProfile::from_linux_magic(0xEF53, 4096),
+            tier: StorageTier::SdOrNetwork,
+            baseline_fsync_us: 6_050,
+            hw_queues: 1,
+            available_disk_bytes: 16 * GIB,
+        };
+        let env = HardwareEnvelope::from_parts(
+            3.0,
+            CpuQuotaSource::CgroupV2,
+            4,
+            budget(3 * GIB),
+            storage,
+        );
+        let plan = env.derive_tuning_plan(DeployProfile::Embedded);
+
+        assert_eq!(env.cpu_quota_source_str(), "cgroup_v2");
+        assert_eq!(plan.tokio_workers, 3);
+        assert_eq!(plan.io_execution_workers, 24);
+        assert_eq!(plan.http_max_handlers, 96);
+        assert_eq!(plan.wal_lanes, 1);
+        assert_eq!(plan.wal_prealloc_bytes, 4 * MIB);
+        assert_eq!(plan.group_commit_window_us, 1_512);
+        assert_eq!(plan.snapshot_apply_concurrency, 1);
+        assert_eq!(plan.replication_wal_buffer_bytes, (96 * MIB) as usize);
+        assert!(plan.bg_maintenance_low_priority);
+    }
+
+    #[test]
+    fn multi_core_nvme_server_enables_striped_wal_lanes_and_zero_sleep_leader_election() {
+        let storage = StorageHardwareProbe {
+            fs: FsProfile::from_linux_magic(0xEF53, 4096),
+            tier: StorageTier::Nvme,
+            baseline_fsync_us: 320,
+            hw_queues: 8,
+            available_disk_bytes: 200 * GIB,
+        };
+        let env =
+            HardwareEnvelope::from_parts(8.0, CpuQuotaSource::Host, 8, budget(16 * GIB), storage);
+        let plan = env.derive_tuning_plan(DeployProfile::Cluster);
+
+        assert_eq!(plan.tokio_workers, 8);
+        assert_eq!(plan.io_execution_workers, 64);
+        assert_eq!(plan.wal_lanes, 4);
+        assert_eq!(plan.wal_prealloc_bytes, 16 * MIB);
+        assert_eq!(plan.group_commit_window_us, 0);
+        assert_eq!(plan.checkpoint_wal_trigger_bytes, 256 * MIB);
+        assert_eq!(plan.snapshot_apply_concurrency, 4);
+        assert_eq!(plan.replication_wal_buffer_bytes, (128 * MIB) as usize);
+        assert_eq!(plan.cluster_shipper_concurrency, 16);
+    }
+
+    #[test]
+    fn serverless_256_mib_stays_strictly_bounded() {
+        let storage = StorageHardwareProbe {
+            fs: FsProfile::from_linux_magic(0xEF53, 4096),
+            tier: StorageTier::Nvme,
+            baseline_fsync_us: 400,
+            hw_queues: 4,
+            available_disk_bytes: 10 * GIB,
+        };
+        let env = HardwareEnvelope::from_parts(
+            2.0,
+            CpuQuotaSource::CgroupV2,
+            8,
+            budget(256 * MIB),
+            storage,
+        );
+        let plan = env.derive_tuning_plan(DeployProfile::Serverless);
+
+        assert_eq!(plan.wal_lanes, 1);
+        assert_eq!(plan.wal_prealloc_bytes, 2 * MIB);
+        assert_eq!(plan.checkpoint_wal_trigger_bytes, 8 * MIB);
+        assert_eq!(plan.snapshot_apply_concurrency, 1);
+        assert_eq!(plan.replication_wal_buffer_bytes, (4 * MIB) as usize);
+        assert_eq!(plan.cluster_shipper_concurrency, 2);
+    }
+
+    #[test]
+    fn tight_disk_caps_wal_prealloc_and_checkpoint_trigger() {
+        let storage = StorageHardwareProbe {
+            fs: FsProfile::from_linux_magic(0xEF53, 4096),
+            tier: StorageTier::Nvme,
+            baseline_fsync_us: 250,
+            hw_queues: 4,
+            available_disk_bytes: 128 * MIB,
+        };
+        let env =
+            HardwareEnvelope::from_parts(4.0, CpuQuotaSource::Host, 4, budget(4 * GIB), storage);
+        let plan = env.derive_tuning_plan(DeployProfile::Embedded);
+
+        assert_eq!(plan.wal_prealloc_bytes, 4 * MIB);
+        assert_eq!(plan.checkpoint_wal_trigger_bytes, 16 * MIB);
+    }
+
+    #[test]
+    fn background_thread_priority_helper_never_panics() {
+        let handle = std::thread::spawn(apply_background_thread_priority);
+        let _ = handle.join().expect("thread joined cleanly");
+    }
+}

@@ -566,6 +566,328 @@ fn probe_open_file(_file: &std::fs::File) -> FsProfile {
     FsProfile::unknown()
 }
 
+/// Coarse storage performance tier derived from filesystem type, block device
+/// topology, and boot-time `fdatasync` latency.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StorageTier {
+    /// Local multi-queue NVMe or ultra-low-latency solid-state storage (<800 µs fsync).
+    Nvme,
+    /// Local SATA/cloud SSD storage (~0.8–3 ms fsync).
+    Ssd,
+    /// High-latency flash/SD/MMC, rotational HDD, or network-attached storage (>=3 ms fsync).
+    SdOrNetwork,
+    /// Volatile RAM-backed filesystem (`tmpfs`/`ramfs`) or in-memory store.
+    Tmpfs,
+}
+
+impl StorageTier {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Nvme => "nvme",
+            Self::Ssd => "ssd",
+            Self::SdOrNetwork => "sd_or_network",
+            Self::Tmpfs => "tmpfs",
+        }
+    }
+}
+
+impl fmt::Display for StorageTier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Hardware-level storage probe combining [`FsProfile`] with block-device queue
+/// topology, available volume capacity, and a fast preallocated `fdatasync`
+/// latency sample.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StorageHardwareProbe {
+    pub fs: FsProfile,
+    pub tier: StorageTier,
+    /// Median preallocated 4 KiB `sync_data()` latency in microseconds (`0` for
+    /// volatile / in-memory / read-only mounts where no probe ran).
+    pub baseline_fsync_us: u64,
+    /// Detected hardware I/O queue count (e.g. NVMe multi-queue count on Linux).
+    /// Always `>= 1`.
+    pub hw_queues: usize,
+    /// Available free bytes on the target volume (`0` if undetectable).
+    pub available_disk_bytes: u64,
+}
+
+impl StorageHardwareProbe {
+    /// Zero-I/O probe used for `:memory:` runtimes and deterministic tests.
+    pub fn in_memory() -> Self {
+        Self {
+            fs: FsProfile::from_kind(FsKind::Tmpfs, "memory", 4096),
+            tier: StorageTier::Tmpfs,
+            baseline_fsync_us: 0,
+            hw_queues: 1,
+            available_disk_bytes: 0,
+        }
+    }
+
+    /// Deterministic storage-tier classifier used by both live probes and
+    /// cross-platform unit tests.
+    pub fn classify_tier(
+        fs: &FsProfile,
+        is_nvme: bool,
+        is_rotational: Option<bool>,
+        is_mmc_or_sd: bool,
+        baseline_fsync_us: u64,
+    ) -> StorageTier {
+        if fs.is_volatile {
+            return StorageTier::Tmpfs;
+        }
+        if !fs.is_local || is_mmc_or_sd || is_rotational == Some(true) {
+            return StorageTier::SdOrNetwork;
+        }
+        if is_nvme || (baseline_fsync_us > 0 && baseline_fsync_us < 800) {
+            return StorageTier::Nvme;
+        }
+        if baseline_fsync_us >= 3_000 {
+            return StorageTier::SdOrNetwork;
+        }
+        StorageTier::Ssd
+    }
+
+    /// Probe filesystem, block-device queues, free space, and (optionally)
+    /// median preallocated 4 KiB `sync_data()` latency for `path`.
+    pub fn probe_path(path: &Path, run_fsync_probe: bool) -> Self {
+        let fs = FsProfile::probe_path(path);
+        let existing = nearest_existing_dir(path);
+        let available_disk_bytes = existing
+            .as_deref()
+            .and_then(probe_available_disk_bytes)
+            .unwrap_or(0);
+        let blk = existing
+            .as_deref()
+            .map(probe_block_device_info)
+            .unwrap_or_default();
+        let baseline_fsync_us = if run_fsync_probe && !fs.is_volatile {
+            existing
+                .as_deref()
+                .and_then(measure_prealloc_fsync_us)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let tier = Self::classify_tier(
+            &fs,
+            blk.is_nvme,
+            blk.is_rotational,
+            blk.is_mmc_or_sd,
+            baseline_fsync_us,
+        );
+        Self {
+            fs,
+            tier,
+            baseline_fsync_us,
+            hw_queues: blk.hw_queues.max(1),
+            available_disk_bytes,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct BlockDeviceInfo {
+    is_nvme: bool,
+    is_mmc_or_sd: bool,
+    is_rotational: Option<bool>,
+    hw_queues: usize,
+}
+
+fn nearest_existing_dir(path: &Path) -> Option<std::path::PathBuf> {
+    let mut cursor = Some(path);
+    while let Some(candidate) = cursor {
+        if candidate.exists() {
+            if candidate.is_dir() {
+                return Some(candidate.to_path_buf());
+            }
+            return candidate.parent().map(Path::to_path_buf);
+        }
+        cursor = candidate.parent().filter(|p| !p.as_os_str().is_empty());
+    }
+    None
+}
+
+/// Measure median preallocated 4 KiB `sync_data()` latency in microseconds.
+/// Uses a temporary hidden file in `dir` that is always unlinked before return.
+#[cfg(not(any(target_arch = "wasm32", target_os = "espidf")))]
+fn measure_prealloc_fsync_us(dir: &Path) -> Option<u64> {
+    use std::io::{Seek, SeekFrom, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    static PROBE_SEQ: AtomicUsize = AtomicUsize::new(0);
+    let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let probe_path = dir.join(format!(".reddb-hw-probe-{}-{seq}", std::process::id()));
+
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(probe_path.clone());
+
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .read(true)
+        .write(true)
+        .open(&probe_path)
+        .ok()?;
+
+    // Preallocate 16 KiB once so the 3 timed overwrites measure steady-state
+    // preallocated WAL `sync_data()` rather than fresh inode block allocation.
+    let page = [0xA5u8; 4096];
+    for _ in 0..4 {
+        file.write_all(&page).ok()?;
+    }
+    file.sync_data().ok()?;
+
+    let mut samples = [0u64; 3];
+    for (idx, slot) in samples.iter_mut().enumerate() {
+        file.seek(SeekFrom::Start((idx as u64) * 4096)).ok()?;
+        let started = Instant::now();
+        file.write_all(&page).ok()?;
+        file.sync_data().ok()?;
+        let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        *slot = elapsed_us.max(1);
+    }
+    samples.sort_unstable();
+    Some(samples[1])
+}
+
+#[cfg(any(target_arch = "wasm32", target_os = "espidf"))]
+fn measure_prealloc_fsync_us(_dir: &Path) -> Option<u64> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::unnecessary_cast)]
+fn probe_available_disk_bytes(dir: &Path) -> Option<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let cpath = CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let mut buf: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `cpath` is NUL-terminated and `buf` is valid writable memory.
+    if unsafe { libc::statvfs(cpath.as_ptr(), &mut buf) } != 0 {
+        return None;
+    }
+    let frsize = if buf.f_frsize > 0 {
+        buf.f_frsize as u64
+    } else {
+        buf.f_bsize as u64
+    };
+    Some((buf.f_bavail as u64).saturating_mul(frsize))
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[allow(clippy::unnecessary_cast)]
+fn probe_available_disk_bytes(dir: &Path) -> Option<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let cpath = CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let mut buf: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(cpath.as_ptr(), &mut buf) } != 0 {
+        return None;
+    }
+    let frsize = if buf.f_frsize > 0 {
+        buf.f_frsize as u64
+    } else {
+        buf.f_bsize as u64
+    };
+    Some((buf.f_bavail as u64).saturating_mul(frsize))
+}
+
+#[cfg(windows)]
+fn probe_available_disk_bytes(dir: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let mut wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
+    wide.push(0);
+    let mut free_avail: u64 = 0;
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `free_avail` is valid writable memory.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free_avail,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(free_avail)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios", windows)))]
+fn probe_available_disk_bytes(_dir: &Path) -> Option<u64> {
+    None
+}
+
+/// Decode Linux `st_dev` (`dev_t`) into `(major, minor)` per Linux
+/// `sysmacros.h` bit layout without depending on libc macro availability across
+/// glibc/musl/32-bit targets.
+#[cfg(any(target_os = "linux", test))]
+fn linux_dev_major_minor(dev: u64) -> (u32, u32) {
+    let major =
+        (((dev & 0x0000_0000_000f_ff00) >> 8) | ((dev & 0xffff_f000_0000_0000) >> 32)) as u32;
+    let minor = ((dev & 0x0000_0000_0000_00ff) | ((dev & 0x0000_0fff_fff0_0000) >> 12)) as u32;
+    (major, minor)
+}
+
+#[cfg(target_os = "linux")]
+fn probe_block_device_info(dir: &Path) -> BlockDeviceInfo {
+    use std::os::linux::fs::MetadataExt;
+    let Ok(meta) = std::fs::metadata(dir) else {
+        return BlockDeviceInfo::default();
+    };
+    let (major, minor) = linux_dev_major_minor(meta.st_dev());
+    let sys_dev = Path::new("/sys/dev/block").join(format!("{major}:{minor}"));
+    let Ok(resolved) = std::fs::canonicalize(&sys_dev) else {
+        return BlockDeviceInfo::default();
+    };
+    // Walk up if `resolved` points to a partition (e.g. `.../nvme0n1/nvme0n1p2`
+    // or `.../mmcblk0/mmcblk0p2`) so we reach the parent disk directory holding `queue/`.
+    let disk_dir = if resolved.join("queue").is_dir() {
+        resolved
+    } else if let Some(parent) = resolved.parent() {
+        if parent.join("queue").is_dir() {
+            parent.to_path_buf()
+        } else {
+            resolved
+        }
+    } else {
+        resolved
+    };
+    let dev_name = disk_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    let is_nvme = dev_name.starts_with("nvme");
+    let is_mmc_or_sd = dev_name.starts_with("mmcblk");
+    let is_rotational = std::fs::read_to_string(disk_dir.join("queue/rotational"))
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u8>().ok())
+        .map(|flag| flag != 0);
+    let hw_queues = std::fs::read_dir(disk_dir.join("mq"))
+        .ok()
+        .map(|entries| entries.filter_map(Result::ok).count())
+        .filter(|&count| count > 0)
+        .unwrap_or(1);
+    BlockDeviceInfo {
+        is_nvme,
+        is_mmc_or_sd,
+        is_rotational,
+        hw_queues,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn probe_block_device_info(_dir: &Path) -> BlockDeviceInfo {
+    BlockDeviceInfo::default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -640,5 +962,68 @@ mod tests {
         #[cfg(windows)]
         assert_ne!(profile.kind, FsKind::Unknown);
         assert!(!profile.summary().is_empty());
+    }
+
+    #[test]
+    fn storage_tier_classification_handles_nvme_ssd_sd_network_and_tmpfs() {
+        let ext4 = FsProfile::from_linux_magic(0xEF53, 4096);
+        let tmpfs = FsProfile::from_linux_magic(0x0102_1994, 4096);
+        let nfs = FsProfile::from_linux_magic(0x6969, 4096);
+
+        assert_eq!(
+            StorageHardwareProbe::classify_tier(&tmpfs, false, None, false, 10),
+            StorageTier::Tmpfs
+        );
+        assert_eq!(
+            StorageHardwareProbe::classify_tier(&nfs, true, Some(false), false, 200),
+            StorageTier::SdOrNetwork
+        );
+        assert_eq!(
+            StorageHardwareProbe::classify_tier(&ext4, false, Some(false), true, 6_050),
+            StorageTier::SdOrNetwork
+        );
+        assert_eq!(
+            StorageHardwareProbe::classify_tier(&ext4, false, Some(true), false, 2_000),
+            StorageTier::SdOrNetwork
+        );
+        assert_eq!(
+            StorageHardwareProbe::classify_tier(&ext4, true, Some(false), false, 450),
+            StorageTier::Nvme
+        );
+        assert_eq!(
+            StorageHardwareProbe::classify_tier(&ext4, false, Some(false), false, 1_500),
+            StorageTier::Ssd
+        );
+        assert_eq!(
+            StorageHardwareProbe::classify_tier(&ext4, false, Some(false), false, 5_500),
+            StorageTier::SdOrNetwork
+        );
+    }
+
+    #[test]
+    fn storage_hardware_probe_measures_temp_dir_and_leaves_no_probe_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let probe = StorageHardwareProbe::probe_path(&dir.path().join("db.rdb"), true);
+        assert!(probe.hw_queues >= 1);
+        assert!(probe.baseline_fsync_us > 0 || probe.tier == StorageTier::Tmpfs);
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("read_dir")
+            .filter_map(Result::ok)
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "probe must clean up temp files, found: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn linux_dev_major_minor_decodes_standard_and_extended_devices() {
+        // NVMe partition 259:2 -> (259 << 8) | 2
+        assert_eq!(linux_dev_major_minor((259u64 << 8) | 2), (259, 2));
+        // Raspberry Pi microSD mmcblk0p2 -> 179:2
+        assert_eq!(linux_dev_major_minor((179u64 << 8) | 2), (179, 2));
+        // Extended minor (> 255): major 259, minor 300 (0x12c -> low 0x2c, high 0x100 << 12)
+        let ext = (259u64 << 8) | 0x2c | (0x100u64 << 12);
+        assert_eq!(linux_dev_major_minor(ext), (259, 300));
     }
 }
