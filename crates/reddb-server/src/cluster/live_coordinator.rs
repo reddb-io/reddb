@@ -105,6 +105,7 @@ pub(crate) use batch_insert::{capture_insert_ids, record_insert_ids, record_skip
 mod failure_domains;
 mod managed;
 mod mirror_rebalance;
+mod read_coalescer;
 mod repair_slots;
 mod snapshot_batches;
 mod snapshot_installs;
@@ -1174,6 +1175,8 @@ pub struct LiveClusterCoordinator {
     auto_sealed_archives_total: AtomicU64,
     /// Total hot ranges automatically split by policy.
     auto_splits_total: AtomicU64,
+    /// Bounded double-buffered single-flight coalescer for hot-key cluster reads.
+    read_coalescer: read_coalescer::SingleFlightReadCoalescer,
     booted_at: Instant,
 }
 
@@ -1251,10 +1254,17 @@ impl LiveClusterCoordinator {
             auto_seal_seq: AtomicU64::new(0),
             auto_sealed_archives_total: AtomicU64::new(0),
             auto_splits_total: AtomicU64::new(0),
+            read_coalescer: read_coalescer::SingleFlightReadCoalescer::new(),
             booted_at: Instant::now(),
         });
         supervisor.attach_cluster_coordinator(&coord);
         coord
+    }
+
+    /// Return `(waves_executed, reads_coalesced)` from the cluster single-flight
+    /// read coalescer.
+    pub fn singleflight_read_metrics(&self) -> (u64, u64) {
+        self.read_coalescer.metrics()
     }
 
     /// Attach the local [`RedDBRuntime`] and Tokio handle, install this node's
@@ -6260,10 +6270,44 @@ impl LiveClusterCoordinator {
                         )
                     ))
                 .then(|| self.read_reassignment_deadline());
+                let coalesce_params_json = if !is_write
+                    && !in_transaction
+                    && matches!(
+                        parsed_expr,
+                        Some(
+                            QueryExpr::Table(_)
+                                | QueryExpr::KvCommand(_)
+                                | QueryExpr::ConfigCommand(_)
+                                | QueryExpr::QueueCommand(_)
+                                | QueryExpr::QueueSelect(_)
+                                | QueryExpr::ProbabilisticCommand(_)
+                        )
+                    )
+                    && read_coalescer::is_sql_coalesceable(sql)
+                {
+                    encode_values_json(params).ok()
+                } else {
+                    None
+                };
+                let auth_identity = coalesce_params_json.as_ref().and_then(|_| {
+                    crate::runtime::execution_context::current_auth_identity()
+                        .map(|(user, role)| (user, format!("{role:?}")))
+                });
+                let auth_principal = coalesce_params_json.as_ref().and_then(|_| {
+                    crate::runtime::execution_context::current_auth_principal()
+                        .map(|u| u.to_string())
+                });
+                let tenant_scope = coalesce_params_json
+                    .as_ref()
+                    .and_then(|_| crate::runtime::execution_context::current_tenant());
                 let mut attempt = 0;
+                let mut skip_retry_sleep = false;
                 loop {
                     if attempt > 0 {
-                        std::thread::sleep(Duration::from_millis(50));
+                        if !skip_retry_sleep {
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                        skip_retry_sleep = false;
                         self.sync_from_supervisor_log();
                         self.wait_for_admission(deadline)?;
                     }
@@ -6274,43 +6318,107 @@ impl LiveClusterCoordinator {
                     };
 
                     let step = match decision {
-                        RouteDecision::Local { range_id, epoch } => self
-                            .execute_local_single_key(
-                                &coll_id,
-                                &shard_key,
-                                range_id,
-                                epoch,
-                                sql,
-                                params,
-                                parsed_expr.clone(),
-                                is_write,
-                                requested_commit_policy,
-                            )
-                            .map(Some),
-                        RouteDecision::Forward { ref hint } => match self
-                            .forward_single_key_to_owner(
-                                &decision,
-                                &routed,
-                                hint,
-                                &shard_key,
-                                sql,
-                                params,
-                                requested_commit_policy,
-                                incoming_hops,
-                                read_until,
-                            ) {
-                            // Either no mutation was sent, or a SELECT has a new owner.
-                            Ok(None)
-                                if can_retry_transition
-                                    && deadline
-                                        .or(read_until)
-                                        .is_some_and(|t| Instant::now() < t) =>
-                            {
-                                continue
+                        RouteDecision::Local { range_id, epoch } => {
+                            if let Some(ref params_json) = coalesce_params_json {
+                                let sf_key = read_coalescer::SingleFlightKey {
+                                    collection: collection.clone(),
+                                    range_id: range_id.value(),
+                                    epoch: epoch.value(),
+                                    sql: sql.to_string(),
+                                    params_json: params_json.clone(),
+                                    auth_identity: auth_identity.clone(),
+                                    auth_principal: auth_principal.clone(),
+                                    tenant: tenant_scope.clone(),
+                                };
+                                self.read_coalescer.execute(sf_key, || {
+                                    self.execute_local_single_key(
+                                        &coll_id,
+                                        &shard_key,
+                                        range_id,
+                                        epoch,
+                                        sql,
+                                        params,
+                                        parsed_expr.clone(),
+                                        false,
+                                        requested_commit_policy,
+                                    )
+                                    .map(Some)
+                                })
+                            } else {
+                                self.execute_local_single_key(
+                                    &coll_id,
+                                    &shard_key,
+                                    range_id,
+                                    epoch,
+                                    sql,
+                                    params,
+                                    parsed_expr.clone(),
+                                    is_write,
+                                    requested_commit_policy,
+                                )
+                                .map(Some)
                             }
-                            Ok(None) => return Err(RedDBError::Query(OWNER_UNAVAILABLE.into())),
-                            result => result,
-                        },
+                        }
+                        RouteDecision::Forward { ref hint } => {
+                            let forwarded = if let Some(ref params_json) = coalesce_params_json {
+                                let sf_key = read_coalescer::SingleFlightKey {
+                                    collection: collection.clone(),
+                                    range_id: hint.range_id().value(),
+                                    epoch: hint.epoch().value(),
+                                    sql: sql.to_string(),
+                                    params_json: params_json.clone(),
+                                    auth_identity: auth_identity.clone(),
+                                    auth_principal: auth_principal.clone(),
+                                    tenant: tenant_scope.clone(),
+                                };
+                                self.read_coalescer.execute(sf_key, || {
+                                    self.forward_single_key_to_owner(
+                                        &decision,
+                                        &routed,
+                                        hint,
+                                        &shard_key,
+                                        sql,
+                                        params,
+                                        requested_commit_policy,
+                                        incoming_hops,
+                                        read_until,
+                                    )
+                                })
+                            } else {
+                                self.forward_single_key_to_owner(
+                                    &decision,
+                                    &routed,
+                                    hint,
+                                    &shard_key,
+                                    sql,
+                                    params,
+                                    requested_commit_policy,
+                                    incoming_hops,
+                                    read_until,
+                                )
+                            };
+                            match forwarded {
+                                // Either no mutation was sent, or a SELECT has a new owner.
+                                Ok(None)
+                                    if can_retry_transition
+                                        && deadline
+                                            .or(read_until)
+                                            .is_some_and(|t| Instant::now() < t) =>
+                                {
+                                    if read_until.is_some() {
+                                        // `wait_for_read_reassignment` already observed
+                                        // the catalog change; route immediately without
+                                        // burning a 50ms backoff sleep.
+                                        skip_retry_sleep = true;
+                                    }
+                                    continue;
+                                }
+                                Ok(None) => {
+                                    return Err(RedDBError::Query(OWNER_UNAVAILABLE.into()))
+                                }
+                                result => result,
+                            }
+                        }
                         RouteDecision::Redirect { hint, reason } => Err(RedDBError::MovedRedirect(
                             self.build_moved_redirect(&hint, &shard_key, reason),
                         )),
@@ -6978,11 +7086,35 @@ impl LiveClusterCoordinator {
                     principal: String::new(),
                     tenant: String::new(),
                 };
-                self.block_on_cluster(self.supervisor.forward_query_with_stage(
-                    &owner_peer.grpc_addr,
-                    req,
-                    Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS),
-                ))
+                self.block_on_cluster(async {
+                    let rpc = self.supervisor.forward_query_with_stage(
+                        &owner_peer.grpc_addr,
+                        req,
+                        Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS),
+                    );
+                    if let Some(until) = read_until {
+                        let range_ids = [hint.range_id().value()];
+                        tokio::select! {
+                            res = rpc => res,
+                            changed = self.wait_for_read_reassignment(
+                                hint.collection(),
+                                &range_ids,
+                                hint.owner(),
+                                until,
+                            ) => {
+                                if changed {
+                                    Err(ForwardQueryError::Connect(
+                                        "range owner reassigned during in-flight read".to_string(),
+                                    ))
+                                } else {
+                                    Err(ForwardQueryError::Connect(OWNER_UNAVAILABLE.to_string()))
+                                }
+                            }
+                        }
+                    } else {
+                        rpc.await
+                    }
+                })
             },
         );
 
@@ -7184,9 +7316,13 @@ impl LiveClusterCoordinator {
         let read_until = (runtime.current_xid().is_none() && parsed_tq.is_some())
             .then(|| self.read_reassignment_deadline());
 
+        let mut skip_scatter_sleep = false;
         for scatter_round in 0..8usize {
             if scatter_round > 0 {
-                std::thread::sleep(Duration::from_millis(50));
+                if !skip_scatter_sleep {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                skip_scatter_sleep = false;
                 self.sync_from_supervisor_log();
             }
 
@@ -7275,25 +7411,41 @@ impl LiveClusterCoordinator {
                             RedDBError::Internal(format!("unknown scatter peer `{owner_id}`"))
                         })?;
                         for attempt in 0..4usize {
-                            let reply = coord
-                                .supervisor
-                                .send_forward_query_rpc(
-                                    &peer.grpc_addr,
-                                    ClusterForwardRequest {
-                                        sql: sql_owned.clone(),
-                                        params_json: params_owned.clone(),
-                                        commit_policy: String::new(),
-                                        hop: 1,
-                                        collection: coll.as_str().to_string(),
-                                        expected_range_id: 0,
-                                        expected_epoch: 0,
-                                        local_only: true,
-                                        principal: String::new(),
-                                        tenant: String::new(),
-                                    },
-                                    timeout,
-                                )
-                                .await;
+                            let rpc = coord.supervisor.send_forward_query_rpc(
+                                &peer.grpc_addr,
+                                ClusterForwardRequest {
+                                    sql: sql_owned.clone(),
+                                    params_json: params_owned.clone(),
+                                    commit_policy: String::new(),
+                                    hop: 1,
+                                    collection: coll.as_str().to_string(),
+                                    expected_range_id: 0,
+                                    expected_epoch: 0,
+                                    local_only: true,
+                                    principal: String::new(),
+                                    tenant: String::new(),
+                                },
+                                timeout,
+                            );
+                            let reply = if let Some(until) = read_until {
+                                let owner_ident = peer.identity();
+                                tokio::select! {
+                                    res = rpc => res,
+                                    changed = coord.wait_for_read_reassignment(
+                                        &coll,
+                                        &expected_ranges,
+                                        &owner_ident,
+                                        until,
+                                    ) => {
+                                        if changed {
+                                            return Ok::<_, RedDBError>((None, true));
+                                        }
+                                        return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
+                                    }
+                                }
+                            } else {
+                                rpc.await
+                            };
                             let reply = match reply {
                                 Ok(reply) => reply,
                                 Err(err) => {
@@ -7313,7 +7465,7 @@ impl LiveClusterCoordinator {
                                     {
                                         // Discard this round. The next plan must cover
                                         // every range exactly once under its new owner.
-                                        break;
+                                        return Ok::<_, RedDBError>((None, true));
                                     }
                                     return Err(RedDBError::Query(SCATTER_UNAVAILABLE.into()));
                                 }
@@ -7327,7 +7479,7 @@ impl LiveClusterCoordinator {
                             let mut served = reply.served_ranges.clone();
                             served.sort_unstable();
                             if served == expected_ranges {
-                                return Ok::<_, RedDBError>(Some(reply));
+                                return Ok::<_, RedDBError>((Some(reply), false));
                             }
                             // An unexpected range needs a fresh coordinator snapshot.
                             if attempt == 3
@@ -7337,7 +7489,7 @@ impl LiveClusterCoordinator {
                             }
                             tokio::time::sleep(Duration::from_millis(40)).await;
                         }
-                        Ok(None)
+                        Ok((None, false))
                     });
                 }
                 // A mirror-only ingress contributes no rows. Avoid touching
@@ -7357,17 +7509,25 @@ impl LiveClusterCoordinator {
                 };
                 let mut replies = Vec::new();
                 while let Some(joined) = set.join_next().await {
-                    if let Some(reply) =
-                        joined.map_err(|e| RedDBError::Internal(e.to_string()))??
-                    {
+                    let (maybe_reply, leg_reassigned) =
+                        joined.map_err(|e| RedDBError::Internal(e.to_string()))??;
+                    if leg_reassigned {
+                        set.shutdown().await;
+                        return Ok::<_, RedDBError>(Some((local_res, Vec::new(), true)));
+                    }
+                    if let Some(reply) = maybe_reply {
                         replies.push(reply);
                     }
                 }
-                Ok::<_, RedDBError>(Some((local_res, replies)))
+                Ok::<_, RedDBError>(Some((local_res, replies, false)))
             })??;
-            let Some((local_result, remote_replies)) = round else {
+            let Some((local_result, remote_replies, reassigned)) = round else {
                 continue;
             };
+            if reassigned {
+                skip_scatter_sleep = true;
+                continue;
+            }
 
             // Verify our local catalog did not shift mid-local-scan.
             let local_after: Vec<u64> = {
