@@ -2,8 +2,11 @@ use super::*;
 use reddb_types::encoding::hex;
 
 const DEFAULT_REPLICA_RELAY_MAX_SEGMENTS: usize = 64;
-const COALESCED_RELAY_MAX_RECORDS: usize = 256;
-const COALESCED_RELAY_MAX_BYTES: usize = 256 * 1024;
+// Keep the WAL-backed coalesced relay tail small enough to avoid O(N^2) hex-rewrite
+// write amplification inside the embedded WAL while still collapsing ~24 chunks
+// into a single sealed relay segment file on disk.
+const COALESCED_RELAY_MAX_RECORDS: usize = 24;
+const COALESCED_RELAY_MAX_BYTES: usize = 24 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RelayDeferral {
