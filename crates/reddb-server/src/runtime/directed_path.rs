@@ -101,7 +101,7 @@ impl RedDBRuntime {
             .db()
             .collection_contract_arc(graph)
             .ok_or_else(|| RedDBError::NotFound(graph.clone()))?;
-        if contract.declared_model != crate::catalog::CollectionModel::Graph {
+        if contract.declared_model != crate::catalog::CollectionModel::GRAPH {
             return Err(RedDBError::Query(
                 "directed_path_edges requires a graph collection".into(),
             ));

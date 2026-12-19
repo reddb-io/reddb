@@ -2141,7 +2141,7 @@ fn execute_runtime_canonical_table_query_inner(
     // Excludes universal entity sources (e.g. "any") which span all collections.
     let tag_series_candidates_for_filter = db
         .collection_contract(&query.table)
-        .filter(|contract| contract.declared_model == crate::catalog::CollectionModel::TimeSeries)
+        .filter(|contract| contract.declared_model == crate::catalog::CollectionModel::TIME_SERIES)
         .and_then(|_| {
             effective_filter.as_ref().and_then(|filter| {
                 let store = db.store();
@@ -3655,14 +3655,14 @@ fn universal_contract_has_static_fields(
     fields: &[String],
 ) -> bool {
     match contract.declared_model {
-        crate::catalog::CollectionModel::Graph => fields_match_any(
+        crate::catalog::CollectionModel::GRAPH => fields_match_any(
             fields,
             &["label", "node_type", "from_rid", "to_rid", "weight"],
         ),
         crate::catalog::CollectionModel::Vector => {
             fields_match_any(fields, &["dimension", "content"])
         }
-        crate::catalog::CollectionModel::TimeSeries | crate::catalog::CollectionModel::Metrics => {
+        crate::catalog::CollectionModel::TIME_SERIES | crate::catalog::CollectionModel::METRICS => {
             fields_match_any(
                 fields,
                 &[
@@ -3679,9 +3679,9 @@ fn universal_contract_has_static_fields(
             fields,
             &["position", "payload", "attempts", "acked", "priority"],
         ),
-        crate::catalog::CollectionModel::Kv
-        | crate::catalog::CollectionModel::Config
-        | crate::catalog::CollectionModel::Vault => fields_match_any(fields, &["key", "value"]),
+        crate::catalog::CollectionModel::KV
+        | crate::catalog::CollectionModel::CONFIG
+        | crate::catalog::CollectionModel::VAULT => fields_match_any(fields, &["key", "value"]),
         _ => false,
     }
 }
@@ -3691,10 +3691,10 @@ fn universal_contract_may_have_dynamic_fields(
 ) -> bool {
     matches!(
         contract.declared_model,
-        crate::catalog::CollectionModel::Document | crate::catalog::CollectionModel::Graph
+        crate::catalog::CollectionModel::Document | crate::catalog::CollectionModel::GRAPH
     ) || matches!(
         contract.declared_model,
-        crate::catalog::CollectionModel::Table
+        crate::catalog::CollectionModel::TABLE
     ) && !matches!(contract.schema_mode, crate::catalog::SchemaMode::Strict)
 }
 

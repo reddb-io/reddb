@@ -416,7 +416,7 @@ fn runtime_key_lookup_hit_avoids_row_clone() {
         ]),
     ] {
         ops.set(
-            CollectionModel::Kv,
+            CollectionModel::KV,
             "lookup_allocations",
             "wanted",
             expected.clone(),
@@ -426,20 +426,20 @@ fn runtime_key_lookup_hit_avoids_row_clone() {
         .expect("seed");
         for _ in 0..3 {
             assert_eq!(
-                ops.get(CollectionModel::Kv, "lookup_allocations", "wanted")
+                ops.get(CollectionModel::KV, "lookup_allocations", "wanted")
                     .expect("hit"),
                 Some(expected.clone())
             );
             assert_eq!(
-                ops.get(CollectionModel::Kv, "lookup_allocations", "absent")
+                ops.get(CollectionModel::KV, "lookup_allocations", "absent")
                     .expect("miss"),
                 None
             );
         }
         let (hit, hit_count) =
-            measure_allocations(|| ops.get(CollectionModel::Kv, "lookup_allocations", "wanted"));
+            measure_allocations(|| ops.get(CollectionModel::KV, "lookup_allocations", "wanted"));
         let (miss, miss_count) =
-            measure_allocations(|| ops.get(CollectionModel::Kv, "lookup_allocations", "absent"));
+            measure_allocations(|| ops.get(CollectionModel::KV, "lookup_allocations", "absent"));
         let (_, value_count) = measure_allocations(|| expected.clone());
         eprintln!("KV GET allocations: hit={hit_count:?}, miss={miss_count:?}, returned value={value_count:?}");
         assert_eq!(hit.expect("hit"), Some(expected));
@@ -467,7 +467,7 @@ fn rql_get_projection_does_not_clone_unreturned_fields() {
         .expect("collection");
     let original = manager.query_all(|_| true).pop().expect("row");
     let command = KvCommand::Get {
-        model: CollectionModel::Kv,
+        model: CollectionModel::KV,
         collection: "projected".into(),
         key: "item".into(),
     };

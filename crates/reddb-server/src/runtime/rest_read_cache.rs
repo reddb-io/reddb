@@ -52,7 +52,7 @@ impl RestReads {
         counts.reads += 1;
         COUNTS.set(Some(counts));
         let contract = rt.db().collection_contract_arc(name)?;
-        if contract.declared_model != crate::catalog::CollectionModel::Table
+        if contract.declared_model != crate::catalog::CollectionModel::TABLE
             || contract.default_ttl_ms.is_some()
             || contract.retention_duration_ms.is_some()
             || rt.inner.views.read().contains_key(name)

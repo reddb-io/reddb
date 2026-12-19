@@ -83,7 +83,7 @@ impl RedDBRuntime {
         if query.temporary || !query.if_not_exists {
             return Ok(None);
         }
-        if query.collection_model != CollectionModel::Table {
+        if query.collection_model != CollectionModel::TABLE {
             self.validate_create_keyed_collection_prechecks(query)?;
             let store = self.inner.db.snapshot().store();
             if store.get_collection(&query.name).is_some() {
@@ -174,7 +174,7 @@ impl RedDBRuntime {
                 "temporary tables require a PostgreSQL session".to_string(),
             ));
         }
-        if query.collection_model != CollectionModel::Table {
+        if query.collection_model != CollectionModel::TABLE {
             self.validate_create_keyed_collection_prechecks(query)?;
             return self.execute_create_keyed_collection(raw_query, query);
         }
@@ -357,7 +357,7 @@ impl RedDBRuntime {
         }
         let store = self.inner.db.snapshot().store();
         let replicate_kv =
-            query.collection_model == CollectionModel::Kv && self.primary_replication().is_some();
+            query.collection_model == CollectionModel::KV && self.primary_replication().is_some();
         let _publication = replicate_kv.then(|| store.vault_publication_lock.lock());
         let label = polymorphic_resolver::model_name(query.collection_model);
         if store.get_collection(&query.name).is_some() {
@@ -374,7 +374,7 @@ impl RedDBRuntime {
             )));
         }
 
-        if query.collection_model == CollectionModel::Vault {
+        if query.collection_model == CollectionModel::VAULT {
             self.reject_vault_transaction()?;
             self.provision_vault_key_material(&query.name, query.vault_own_master_key)?;
         }
@@ -383,7 +383,7 @@ impl RedDBRuntime {
                 .create_collection(&query.name)
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
-        if query.collection_model == CollectionModel::Vault {
+        if query.collection_model == CollectionModel::VAULT {
             let key_scope = if query.vault_own_master_key {
                 "own"
             } else {
@@ -398,7 +398,7 @@ impl RedDBRuntime {
                 &crate::serde_json::Value::String("sealed".to_string()),
             );
         }
-        if query.collection_model == CollectionModel::Metrics {
+        if query.collection_model == CollectionModel::METRICS {
             for spec in &query.metrics_rollup_policies {
                 let policy = crate::storage::timeseries::retention::DownsamplePolicy::parse(spec)
                     .ok_or_else(|| {
@@ -456,7 +456,7 @@ impl RedDBRuntime {
                 );
             }
         }
-        let mut contract = if query.collection_model == CollectionModel::Metrics {
+        let mut contract = if query.collection_model == CollectionModel::METRICS {
             metrics_collection_contract(query)
         } else {
             keyed_collection_contract(
@@ -537,7 +537,7 @@ impl RedDBRuntime {
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         let contract = keyed_collection_contract(
             name,
-            crate::catalog::CollectionModel::Graph,
+            crate::catalog::CollectionModel::GRAPH,
             analytics_config,
         );
         self.inner
@@ -567,9 +567,9 @@ impl RedDBRuntime {
         query: &CreateCollectionQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
         let model = match query.kind.as_str() {
-            "graph" => CollectionModel::Graph,
+            "graph" => CollectionModel::GRAPH,
             "document" => CollectionModel::Document,
-            "metrics" => CollectionModel::Metrics,
+            "metrics" => CollectionModel::METRICS,
             "stream" => CollectionModel::Stream,
             "vector.turbo" => {
                 let dimension = query.vector_dimension.ok_or_else(|| {
@@ -620,7 +620,7 @@ impl RedDBRuntime {
             // Table-shaped collection with `TableProfile::Ledger` persisted
             // directly on `CollectionContract` (retiring hidden `red.config`
             // kind markers).
-            "blockchain" | "ledger" => CollectionModel::Table,
+            "blockchain" | "ledger" => CollectionModel::TABLE,
             other => {
                 return Err(RedDBError::Query(format!(
                     "NOT_YET_SUPPORTED: CREATE COLLECTION KIND {other} is not implemented"
@@ -654,7 +654,7 @@ impl RedDBRuntime {
         let result = self.execute_create_table(raw_query, &create)?;
         if is_ledger {
             if let Some(mut contract) = self.inner.db.snapshot().collection_contract(&query.name) {
-                contract.table_profile = crate::catalog::TableProfile::Ledger;
+                contract.declared_model = crate::catalog::CollectionModel::LEDGER;
                 contract.append_only = true;
                 self.inner
                     .db
@@ -879,7 +879,7 @@ impl RedDBRuntime {
             &query.name,
             &self.inner.db.snapshot().catalog_model_snapshot(),
         )?;
-        polymorphic_resolver::ensure_model_match(CollectionModel::Table, actual)?;
+        polymorphic_resolver::ensure_model_match(CollectionModel::TABLE, actual)?;
 
         // Emit 1 collection_dropped event before storage is wiped.
         // Queue is preserved; subscription is removed with the contract below.
@@ -960,7 +960,7 @@ impl RedDBRuntime {
             raw_query,
             &query.name,
             query.if_exists,
-            CollectionModel::Graph,
+            CollectionModel::GRAPH,
             "graph",
         )
     }
@@ -1064,14 +1064,14 @@ impl RedDBRuntime {
         }
 
         match actual {
-            CollectionModel::Table => self.execute_drop_table(
+            CollectionModel::Table(_) => self.execute_drop_table(
                 raw_query,
                 &DropTableQuery {
                     name: query.name.clone(),
                     if_exists: query.if_exists,
                 },
             ),
-            CollectionModel::TimeSeries => self.execute_drop_timeseries(
+            CollectionModel::TIME_SERIES => self.execute_drop_timeseries(
                 raw_query,
                 &DropTimeSeriesQuery {
                     name: query.name.clone(),
@@ -1085,7 +1085,7 @@ impl RedDBRuntime {
                     if_exists: query.if_exists,
                 },
             ),
-            CollectionModel::Graph => self.execute_drop_graph(
+            CollectionModel::Graph(_) => self.execute_drop_graph(
                 raw_query,
                 &DropGraphQuery {
                     name: query.name.clone(),
@@ -1106,35 +1106,35 @@ impl RedDBRuntime {
                     if_exists: query.if_exists,
                 },
             ),
-            CollectionModel::Kv => self.execute_drop_kv(
+            CollectionModel::KV => self.execute_drop_kv(
                 raw_query,
                 &DropKvQuery {
                     name: query.name.clone(),
                     if_exists: query.if_exists,
-                    model: CollectionModel::Kv,
+                    model: CollectionModel::KV,
                 },
             ),
-            CollectionModel::Config => self.execute_drop_kv(
+            CollectionModel::CONFIG => self.execute_drop_kv(
                 raw_query,
                 &DropKvQuery {
                     name: query.name.clone(),
                     if_exists: query.if_exists,
-                    model: CollectionModel::Config,
+                    model: CollectionModel::CONFIG,
                 },
             ),
-            CollectionModel::Vault => self.execute_drop_kv(
+            CollectionModel::VAULT => self.execute_drop_kv(
                 raw_query,
                 &DropKvQuery {
                     name: query.name.clone(),
                     if_exists: query.if_exists,
-                    model: CollectionModel::Vault,
+                    model: CollectionModel::VAULT,
                 },
             ),
-            CollectionModel::Metrics => self.execute_drop_typed_collection(
+            CollectionModel::METRICS => self.execute_drop_typed_collection(
                 raw_query,
                 &query.name,
                 query.if_exists,
-                CollectionModel::Metrics,
+                CollectionModel::METRICS,
                 "metrics",
             ),
             CollectionModel::Stream => self.execute_drop_typed_collection(
@@ -1158,7 +1158,7 @@ impl RedDBRuntime {
             .db
             .snapshot()
             .collection_contract(name)
-            .map(|c| c.declared_model == crate::catalog::CollectionModel::Graph)
+            .map(|c| c.declared_model == crate::catalog::CollectionModel::GRAPH)
             .unwrap_or(false);
         if !is_graph {
             return Err(RedDBError::Query(format!(
@@ -1287,7 +1287,7 @@ impl RedDBRuntime {
             if query.operations.iter().any(|operation| {
                 !matches!(operation, AlterOperation::AddColumn(column) if !column.unique && !column.primary_key)
             })
-                || proposed_contract.declared_model != CollectionModel::Table
+                || proposed_contract.declared_model != CollectionModel::TABLE
                 || proposed_contract.append_only
                 || proposed_contract.context_index_enabled
                 || self.vcs_is_versioned(&query.name)?
@@ -1312,7 +1312,7 @@ impl RedDBRuntime {
             None
         };
         if let Some(column) = proposed_contract.retention_column.as_ref() {
-            if proposed_contract.declared_model != crate::catalog::CollectionModel::Table
+            if proposed_contract.declared_model != crate::catalog::CollectionModel::TABLE
                 || self
                     .inner
                     .db
@@ -2609,7 +2609,7 @@ impl RedDBRuntime {
                 )
             })?;
         polymorphic_resolver::ensure_model_match(expected_model, actual)?;
-        if expected_model == CollectionModel::Metrics {
+        if expected_model == CollectionModel::METRICS {
             self.clear_sealed_timeseries(name)?;
         }
         self.drop_collection_storage(raw_query, name, label)
@@ -2875,8 +2875,7 @@ fn default_collection_contract_for_existing_table(
         name: name.to_string(),
         description: None,
         description_generated: false,
-        declared_model: crate::catalog::CollectionModel::Table,
-        table_profile: crate::catalog::TableProfile::Standard,
+        declared_model: crate::catalog::CollectionModel::TABLE,
         schema_mode: crate::catalog::SchemaMode::SemiStructured,
         origin: crate::physical::ContractOrigin::Explicit,
         version: 0,
@@ -2921,7 +2920,6 @@ fn keyed_collection_contract(
         description: None,
         description_generated: false,
         declared_model: model,
-        table_profile: crate::catalog::TableProfile::Standard,
         schema_mode: crate::catalog::SchemaMode::Dynamic,
         origin: crate::physical::ContractOrigin::Explicit,
         version: 1,
@@ -2961,8 +2959,7 @@ fn metrics_collection_contract(query: &CreateTableQuery) -> crate::physical::Col
         name: query.name.clone(),
         description: None,
         description_generated: false,
-        declared_model: crate::catalog::CollectionModel::Metrics,
-        table_profile: crate::catalog::TableProfile::Standard,
+        declared_model: crate::catalog::CollectionModel::METRICS,
         schema_mode: crate::catalog::SchemaMode::SemiStructured,
         origin: crate::physical::ContractOrigin::Explicit,
         version: 1,
@@ -3008,7 +3005,6 @@ fn vector_collection_contract(query: &CreateVectorQuery) -> crate::physical::Col
         description: None,
         description_generated: false,
         declared_model: crate::catalog::CollectionModel::Vector,
-        table_profile: crate::catalog::TableProfile::Standard,
         schema_mode: crate::catalog::SchemaMode::Dynamic,
         origin: crate::physical::ContractOrigin::Explicit,
         version: 1,
@@ -3377,7 +3373,7 @@ pub(crate) fn retention_timestamp_column_exists(
     }
     if matches!(
         contract.declared_model,
-        crate::catalog::CollectionModel::TimeSeries | crate::catalog::CollectionModel::Metrics
+        crate::catalog::CollectionModel::TIME_SERIES | crate::catalog::CollectionModel::METRICS
     ) {
         // Time-series and metrics collections carry an intrinsic
         // timestamp axis on every row even without a declared column;
@@ -3698,7 +3694,6 @@ fn event_queue_collection_contract(queue: &str) -> crate::physical::CollectionCo
         description: None,
         description_generated: false,
         declared_model: crate::catalog::CollectionModel::Queue,
-        table_profile: crate::catalog::TableProfile::Standard,
         schema_mode: crate::catalog::SchemaMode::Dynamic,
         origin: crate::physical::ContractOrigin::Implicit,
         version: 1,

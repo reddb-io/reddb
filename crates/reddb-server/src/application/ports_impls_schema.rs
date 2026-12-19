@@ -66,7 +66,7 @@ impl RuntimeSchemaPort for RedDBRuntime {
         let query = CreateTableQuery {
             temporary: false,
             as_select: None,
-            collection_model: crate::catalog::CollectionModel::Table,
+            collection_model: crate::catalog::CollectionModel::TABLE,
             name,
             description: None,
             columns: columns.into_iter().map(to_create_column_def).collect(),

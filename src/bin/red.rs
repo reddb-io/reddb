@@ -2661,7 +2661,7 @@ fn run_cli() {
                     .db()
                     .collection_contract(collection)
                     .is_some_and(|contract| {
-                        contract.declared_model == reddb::catalog::CollectionModel::Vault
+                        contract.declared_model == reddb::catalog::CollectionModel::VAULT
                     })
                 {
                     let records = rt

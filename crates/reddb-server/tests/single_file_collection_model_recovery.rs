@@ -35,7 +35,7 @@ fn kv_collection_model_survives_single_file_restart() {
 
         assert_eq!(
             declared_model(&rt, "sessions"),
-            Some(CollectionModel::Kv),
+            Some(CollectionModel::KV),
             "model should be Kv before restart"
         );
         // Drop closes the runtime and flushes the single-file artifact.
@@ -46,7 +46,7 @@ fn kv_collection_model_survives_single_file_restart() {
             .expect("runtime reopens persistent (single-file)");
         assert_eq!(
             declared_model(&rt, "sessions"),
-            Some(CollectionModel::Kv),
+            Some(CollectionModel::KV),
             "KV collection must not come back as a table after a restart"
         );
     }
@@ -104,7 +104,7 @@ fn qualify_kv_kill(mode: &str, test_name: &str) {
             .unwrap();
         assert_eq!(
             declared_model(&runtime, "sessions"),
-            Some(CollectionModel::Kv)
+            Some(CollectionModel::KV)
         );
         std::fs::write(path.with_extension("ready"), b"acknowledged").unwrap();
         loop {
@@ -146,7 +146,7 @@ fn qualify_kv_kill(mode: &str, test_name: &str) {
             let runtime = RedDBRuntime::with_options(options(&path, mode)).unwrap();
             assert_eq!(
                 declared_model(&runtime, "sessions"),
-                Some(CollectionModel::Kv),
+                Some(CollectionModel::KV),
                 "{mode}: reopen {reopen} lost native model"
             );
             let result = runtime.execute_query("KV GET sessions.token").unwrap();

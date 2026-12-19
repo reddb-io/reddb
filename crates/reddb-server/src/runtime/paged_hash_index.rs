@@ -916,7 +916,7 @@ impl RedDBRuntime {
         let uuid_keys = index.columns.iter().any(|name| {
             let ty = contract
                 .as_ref()
-                .filter(|c| c.declared_model == crate::catalog::CollectionModel::Table)
+                .filter(|c| c.declared_model == crate::catalog::CollectionModel::TABLE)
                 .and_then(|c| {
                     c.declared_columns
                         .iter()
@@ -935,7 +935,7 @@ impl RedDBRuntime {
         let uuid_columns = super::index_store::declared_uuid_columns(&self.db(), &index.collection);
         let bigint_columns: Vec<String> = contract
             .as_ref()
-            .filter(|c| c.declared_model == crate::catalog::CollectionModel::Table)
+            .filter(|c| c.declared_model == crate::catalog::CollectionModel::TABLE)
             .map(|c| {
                 c.declared_columns
                     .iter()
@@ -1155,7 +1155,9 @@ mod tests {
         let primary = indexes
             .find_hash_index_for_column("range_rows", "id")
             .expect("registered primary key");
-        assert!(indexes.hash.is_paged("range_rows", &primary.hash_lookup_name()));
+        assert!(indexes
+            .hash
+            .is_paged("range_rows", &primary.hash_lookup_name()));
         let visits = Arc::new(AtomicUsize::new(0));
         let scanned = Arc::clone(&visits);
         runtime

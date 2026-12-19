@@ -48,7 +48,7 @@ fn topology_contract_outputs(rt: &RedDBRuntime) -> Option<Vec<String>> {
         .map(|c| {
             assert_eq!(
                 c.declared_model,
-                CollectionModel::Graph,
+                CollectionModel::GRAPH,
                 "red.topology.cluster must be a graph model"
             );
             let mut outputs: Vec<String> = c

@@ -56,7 +56,6 @@ fn ensure_collection_model_contract(
         description: None,
         description_generated: false,
         declared_model: requested_model,
-        table_profile: crate::catalog::TableProfile::Standard,
         schema_mode: crate::catalog::SchemaMode::Dynamic,
         origin: crate::physical::ContractOrigin::Implicit,
         version: 1,
@@ -68,7 +67,7 @@ fn ensure_collection_model_contract(
         vector_index_strategy: crate::catalog::VectorIndexStrategy::Standard,
         context_index_fields: Vec::new(),
         declared_columns: Vec::new(),
-        table_def: matches!(requested_model, crate::catalog::CollectionModel::Table)
+        table_def: matches!(requested_model, crate::catalog::CollectionModel::TABLE)
             .then(|| reddb_types::TableDef::new(collection.to_string())),
         timestamps_enabled: false,
         context_index_enabled: false,
@@ -352,7 +351,7 @@ mod write_adapter {
                 }
             }
 
-            if contract.declared_model != crate::catalog::CollectionModel::Table {
+            if contract.declared_model != crate::catalog::CollectionModel::TABLE {
                 return Ok(());
             }
             let rules = resolved_uniqueness_rules(&contract);
@@ -546,7 +545,7 @@ mod write_adapter {
                     return Ok(false);
                 }
             }
-            if contract.declared_model != crate::catalog::CollectionModel::Table {
+            if contract.declared_model != crate::catalog::CollectionModel::TABLE {
                 return Ok(true);
             }
             let rules = resolved_uniqueness_rules(&contract);
@@ -994,7 +993,7 @@ pub(crate) fn row_constraint_lock(
     let constrained = db
         .collection_contract_arc(collection)
         .is_some_and(|contract| {
-            contract.declared_model == crate::catalog::CollectionModel::Table
+            contract.declared_model == crate::catalog::CollectionModel::TABLE
                 && !resolved_uniqueness_rules(&contract).is_empty()
         });
     if !constrained && !runtime.index_store_ref().has_unique_index(collection) {
@@ -1034,7 +1033,7 @@ fn find_row_uniqueness_conflict(
     let Some(contract) = db.collection_contract_arc(collection) else {
         return Ok(None);
     };
-    if contract.declared_model != crate::catalog::CollectionModel::Table
+    if contract.declared_model != crate::catalog::CollectionModel::TABLE
         || resolved_uniqueness_rules(&contract).is_empty()
     {
         return Ok(None);
@@ -1175,7 +1174,7 @@ fn row_update_requires_uniqueness_check(
     let Some(contract) = db.collection_contract(collection) else {
         return false;
     };
-    if contract.declared_model != crate::catalog::CollectionModel::Table {
+    if contract.declared_model != crate::catalog::CollectionModel::TABLE {
         return false;
     }
 
@@ -1259,8 +1258,7 @@ mod tests {
             name: "people".to_string(),
             description: None,
             description_generated: false,
-            declared_model: CollectionModel::Table,
-            table_profile: crate::catalog::TableProfile::Standard,
+            declared_model: CollectionModel::TABLE,
             schema_mode,
             origin: ContractOrigin::Explicit,
             version: 1,

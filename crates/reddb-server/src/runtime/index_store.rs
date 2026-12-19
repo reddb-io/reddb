@@ -4592,7 +4592,7 @@ pub(super) fn declared_uuid_columns(
 ) -> std::sync::Arc<[String]> {
     db.collection_contract_arc(table)
         .iter()
-        .filter(|c| c.declared_model == crate::catalog::CollectionModel::Table)
+        .filter(|c| c.declared_model == crate::catalog::CollectionModel::TABLE)
         .flat_map(|c| &c.declared_columns)
         .filter(|c| {
             reddb_types::knowledge::resolve_type_name(&c.data_type)

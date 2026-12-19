@@ -142,37 +142,64 @@ impl VectorIndexStrategy {
     }
 }
 
-/// The logical multi-structure model a collection presents (table, graph,
-/// vector, queue, stream, …). Referenced as a field type by the canonical SQL AST
-/// (`CreateCollectionQuery`/`CreateTableQuery` and their builders), so it
-/// is re-homed here (ADR 0053, RQL Phase 2) to keep the AST free of a
-/// `reddb-server` leaf edge. The server's `crate::catalog` re-export shim
-/// keeps existing call-sites untouched.
+/// The canonical 8-model multi-structure taxonomy (ADR 0087).
+///
+/// Specialized storage/access profiles (`Ledger`, `Config`, `Vault`, `Tree`,
+/// `Metrics`) are represented as model-scoped ADTs rather than flat top-level
+/// models so every core model carries a single compile-time routing, schema,
+/// and replication contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CollectionModel {
-    Table,
+    Table(TableProfile),
     Document,
-    Graph,
+    Kv(KvProfile),
+    Graph(GraphProfile),
     Vector,
-    Kv,
-    Config,
-    Vault,
-    TimeSeries,
+    TimeSeries(TimeSeriesProfile),
     Queue,
     Stream,
-    Metrics,
 }
 
 impl CollectionModel {
+    pub const TABLE: Self = Self::Table(TableProfile::Standard);
+    pub const LEDGER: Self = Self::Table(TableProfile::Ledger);
+    pub const KV: Self = Self::Kv(KvProfile::Standard);
+    pub const CONFIG: Self = Self::Kv(KvProfile::Config);
+    pub const VAULT: Self = Self::Kv(KvProfile::Vault);
+    pub const GRAPH: Self = Self::Graph(GraphProfile::Standard);
+    pub const TREE: Self = Self::Graph(GraphProfile::Tree);
+    pub const TIME_SERIES: Self = Self::TimeSeries(TimeSeriesProfile::Standard);
+    pub const METRICS: Self = Self::TimeSeries(TimeSeriesProfile::Metrics);
+
+    pub const fn is_table(self) -> bool {
+        matches!(self, Self::Table(_))
+    }
+
+    pub const fn is_ledger(self) -> bool {
+        matches!(self, Self::Table(TableProfile::Ledger))
+    }
+
+    pub const fn is_kv(self) -> bool {
+        matches!(self, Self::Kv(_))
+    }
+
+    pub const fn is_graph(self) -> bool {
+        matches!(self, Self::Graph(_))
+    }
+
+    pub const fn is_timeseries(self) -> bool {
+        matches!(self, Self::TimeSeries(_))
+    }
+
     /// Canonical core model name under ADR 0087.
     pub const fn core_name(self) -> &'static str {
         match self {
-            Self::Table => "table",
+            Self::Table(_) => "table",
             Self::Document => "document",
-            Self::Graph => "graph",
+            Self::Graph(_) => "graph",
             Self::Vector => "vector",
-            Self::Kv | Self::Config | Self::Vault => "kv",
-            Self::TimeSeries | Self::Metrics => "timeseries",
+            Self::Kv(_) => "kv",
+            Self::TimeSeries(_) => "timeseries",
             Self::Queue => "queue",
             Self::Stream => "stream",
         }
@@ -181,17 +208,11 @@ impl CollectionModel {
     /// Model-scoped profile name under ADR 0087.
     pub const fn profile_name(self) -> &'static str {
         match self {
-            Self::Config => "config",
-            Self::Vault => "vault",
-            Self::Metrics => "metrics",
-            Self::Table
-            | Self::Document
-            | Self::Graph
-            | Self::Vector
-            | Self::Kv
-            | Self::TimeSeries
-            | Self::Queue
-            | Self::Stream => "standard",
+            Self::Table(profile) => profile.as_str(),
+            Self::Kv(profile) => profile.as_str(),
+            Self::Graph(profile) => profile.as_str(),
+            Self::TimeSeries(profile) => profile.as_str(),
+            Self::Document | Self::Vector | Self::Queue | Self::Stream => "standard",
         }
     }
 }

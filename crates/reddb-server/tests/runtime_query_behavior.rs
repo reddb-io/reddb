@@ -916,7 +916,7 @@ fn create_graph_declares_collection_before_node_insert() {
     rt.execute_query("CREATE GRAPH g").expect("create graph");
     assert_eq!(
         collection_model(&rt, "g"),
-        Some(reddb_server::CollectionModel::Graph)
+        Some(reddb_server::CollectionModel::GRAPH)
     );
 
     rt.execute_query("INSERT INTO g NODE (label, name) VALUES ('hero', 'Ada')")
@@ -1353,7 +1353,7 @@ fn create_collection_kind_graph_matches_create_graph() {
         .expect("create graph collection");
     assert_eq!(
         collection_model(&rt, "cg"),
-        Some(reddb_server::CollectionModel::Graph)
+        Some(reddb_server::CollectionModel::GRAPH)
     );
 
     rt.execute_query("INSERT INTO cg NODE (label, name) VALUES ('hero', 'Ada')")

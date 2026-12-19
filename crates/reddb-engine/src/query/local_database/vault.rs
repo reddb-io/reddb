@@ -170,7 +170,7 @@ impl<S: StorageStrategy> Database<S> {
                 crate::catalog::ddl::collection_contract_from_create_table(&query, 0)
                     .map_err(query_error)?;
             contract.name = COLLECTION.into();
-            contract.declared_model = CollectionModel::Vault;
+            contract.declared_model = CollectionModel::VAULT;
             contract.table_def = None;
             contract.declared_columns.clear();
             contracts.insert(COLLECTION.into(), contract);

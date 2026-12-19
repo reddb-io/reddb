@@ -180,7 +180,7 @@ fn validate_collection(
     };
     if !matches!(
         contract.declared_model,
-        CollectionModel::Table | CollectionModel::Document
+        CollectionModel::TABLE | CollectionModel::Document
     ) {
         return Err(RedDBError::Query(format!(
             "analytics source backing collection '{}' must be a table or document collection",
@@ -188,7 +188,7 @@ fn validate_collection(
         )));
     }
 
-    if contract.declared_model == CollectionModel::Table {
+    if contract.declared_model == CollectionModel::TABLE {
         for field in required_fields(input) {
             if !contract
                 .declared_columns

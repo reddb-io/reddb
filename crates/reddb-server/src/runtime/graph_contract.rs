@@ -57,7 +57,7 @@ impl RedDBRuntime {
             .db()
             .collection_contract(collection)
             .ok_or_else(|| RedDBError::NotFound(format!("collection '{collection}'")))?;
-        if contract.declared_model != crate::catalog::CollectionModel::Graph {
+        if contract.declared_model != crate::catalog::CollectionModel::GRAPH {
             return Err(RedDBError::InvalidOperation(
                 "graph contracts require a Graph collection".into(),
             ));

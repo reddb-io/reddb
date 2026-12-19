@@ -73,24 +73,24 @@ fn contract() -> CollectionContract {
 }
 
 fn contract_round_trip() {
-    for model in [
-        "table",
-        "document",
-        "graph",
-        "vector",
-        "kv",
-        "config",
-        "vault",
-        "timeseries",
-        "queue",
-        "stream",
-        "metrics",
+    for (model, profile) in [
+        ("table", None),
+        ("table", Some("ledger")),
+        ("document", None),
+        ("graph", None),
+        ("graph", Some("tree")),
+        ("vector", None),
+        ("kv", None),
+        ("kv", Some("config")),
+        ("kv", Some("vault")),
+        ("timeseries", None),
+        ("timeseries", Some("metrics")),
+        ("queue", None),
+        ("stream", None),
     ] {
         let mut expected = persisted();
         expected.declared_model = model.into();
-        if model == "table" {
-            expected.declared_profile = Some("ledger".into());
-        }
+        expected.declared_profile = profile.map(str::to_string);
         if model == "vector" {
             expected.vector_index_strategy = Some("turbo".into());
         }

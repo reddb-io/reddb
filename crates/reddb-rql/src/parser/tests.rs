@@ -63,7 +63,7 @@ fn test_parse_create_graph_document_and_collection_forms() {
     assert_eq!(graph.name, "g");
     assert_eq!(
         graph.collection_model,
-        reddb_types::catalog::CollectionModel::Graph
+        reddb_types::catalog::CollectionModel::GRAPH
     );
 
     let document = parse("CREATE DOCUMENT docs").unwrap();
@@ -2607,10 +2607,6 @@ fn test_parse_typed_show_desugars_to_red_collections_model_filter() {
         ("SHOW DOCUMENTS", "document"),
         ("SHOW TIMESERIES", "timeseries"),
         ("SHOW GRAPHS", "graph"),
-        ("SHOW KV", "kv"),
-        ("SHOW KVS", "kv"),
-        ("SHOW CONFIGS", "config"),
-        ("SHOW VAULTS", "vault"),
     ] {
         let query = parse(input).unwrap();
         if let QueryExpr::Table(tq) = query {
@@ -2624,6 +2620,38 @@ fn test_parse_typed_show_desugars_to_red_collections_model_filter() {
                     op: CompareOp::Eq,
                     value: reddb_types::types::Value::Text(ref value),
                 }) if column == "model" && value.as_ref() == model
+            ));
+        } else {
+            panic!("Expected Table for {input}");
+        }
+    }
+    for (input, model, profile) in [
+        ("SHOW KV", "kv", "standard"),
+        ("SHOW KVS", "kv", "standard"),
+        ("SHOW CONFIGS", "kv", "config"),
+        ("SHOW VAULTS", "kv", "vault"),
+    ] {
+        let query = parse(input).unwrap();
+        if let QueryExpr::Table(tq) = query {
+            assert_eq!(tq.table, "red.collections");
+            assert!(matches!(
+                tq.filter,
+                Some(Filter::And(ref left, ref right))
+                    if matches!(
+                        left.as_ref(),
+                        Filter::Compare {
+                            field: FieldRef::TableColumn { ref column, .. },
+                            op: CompareOp::Eq,
+                            value: reddb_types::types::Value::Text(ref value),
+                        } if column == "model" && value.as_ref() == model
+                    ) && matches!(
+                        right.as_ref(),
+                        Filter::Compare {
+                            field: FieldRef::TableColumn { ref column, .. },
+                            op: CompareOp::Eq,
+                            value: reddb_types::types::Value::Text(ref value),
+                        } if column == "profile" && value.as_ref() == profile
+                    )
             ));
         } else {
             panic!("Expected Table for {input}");
@@ -3025,7 +3053,7 @@ fn test_parse_create_table_simple() {
     if let QueryExpr::CreateTable(ct) = query {
         assert_eq!(
             ct.collection_model,
-            reddb_types::catalog::CollectionModel::Table
+            reddb_types::catalog::CollectionModel::TABLE
         );
         assert_eq!(ct.name, "hosts");
         assert_eq!(ct.columns.len(), 3);
@@ -3046,17 +3074,17 @@ fn test_parse_create_keyed_models() {
     use reddb_types::catalog::CollectionModel;
 
     for (sql, name, model, if_not_exists) in [
-        ("CREATE KV sessions", "sessions", CollectionModel::Kv, false),
+        ("CREATE KV sessions", "sessions", CollectionModel::KV, false),
         (
             "CREATE CONFIG IF NOT EXISTS app_settings",
             "app_settings",
-            CollectionModel::Config,
+            CollectionModel::CONFIG,
             true,
         ),
         (
             "CREATE VAULT secrets",
             "secrets",
-            CollectionModel::Vault,
+            CollectionModel::VAULT,
             false,
         ),
     ] {
@@ -3079,7 +3107,7 @@ fn test_parse_create_vault_with_own_master_key() {
             assert_eq!(query.name, "secrets");
             assert_eq!(
                 query.collection_model,
-                reddb_types::catalog::CollectionModel::Vault
+                reddb_types::catalog::CollectionModel::VAULT
             );
             assert!(query.vault_own_master_key);
         }
@@ -3224,7 +3252,7 @@ fn test_parse_create_graph_with_analytics_full_grammar() {
     let QueryExpr::CreateTable(ct) = query else {
         panic!("Expected CreateTableQuery for CREATE GRAPH");
     };
-    assert_eq!(ct.collection_model, CollectionModel::Graph);
+    assert_eq!(ct.collection_model, CollectionModel::GRAPH);
     assert_eq!(ct.analytics_config.len(), 3);
 
     let communities = &ct.analytics_config[0];
@@ -3437,17 +3465,17 @@ fn test_parse_polymorphic_drop_models() {
             (QueryExpr::DropKv(query), "kv") => {
                 assert_eq!(query.name, name);
                 assert_eq!(query.if_exists, if_exists);
-                assert_eq!(query.model, reddb_types::catalog::CollectionModel::Kv);
+                assert_eq!(query.model, reddb_types::catalog::CollectionModel::KV);
             }
             (QueryExpr::DropKv(query), "config") => {
                 assert_eq!(query.name, name);
                 assert_eq!(query.if_exists, if_exists);
-                assert_eq!(query.model, reddb_types::catalog::CollectionModel::Config);
+                assert_eq!(query.model, reddb_types::catalog::CollectionModel::CONFIG);
             }
             (QueryExpr::DropKv(query), "vault") => {
                 assert_eq!(query.name, name);
                 assert_eq!(query.if_exists, if_exists);
-                assert_eq!(query.model, reddb_types::catalog::CollectionModel::Vault);
+                assert_eq!(query.model, reddb_types::catalog::CollectionModel::VAULT);
             }
             (QueryExpr::DropCollection(query), "collection") => {
                 assert_eq!(query.name, name);
@@ -3467,13 +3495,13 @@ fn test_parse_polymorphic_truncate_models() {
             "TRUNCATE TABLE users",
             "users",
             false,
-            Some(CollectionModel::Table),
+            Some(CollectionModel::TABLE),
         ),
         (
             "TRUNCATE GRAPH identity",
             "identity",
             false,
-            Some(CollectionModel::Graph),
+            Some(CollectionModel::GRAPH),
         ),
         (
             "TRUNCATE VECTOR notes",
@@ -3491,13 +3519,13 @@ fn test_parse_polymorphic_truncate_models() {
             "TRUNCATE TIMESERIES metrics",
             "metrics",
             false,
-            Some(CollectionModel::TimeSeries),
+            Some(CollectionModel::TIME_SERIES),
         ),
         (
             "TRUNCATE KV settings",
             "settings",
             false,
-            Some(CollectionModel::Kv),
+            Some(CollectionModel::KV),
         ),
         (
             "TRUNCATE QUEUE tasks",
@@ -7837,7 +7865,7 @@ fn test_parse_vault_put_uses_vault_model() {
         ..
     }) = q
     {
-        assert_eq!(model, reddb_types::catalog::CollectionModel::Vault);
+        assert_eq!(model, reddb_types::catalog::CollectionModel::VAULT);
         assert_eq!(collection, "secrets");
         assert_eq!(key, "api_key");
     } else {
@@ -7901,7 +7929,7 @@ fn test_parse_vault_list_and_watch() {
     assert!(matches!(
         parse("KV LIST settings PREFIX 'feature.' LIMIT 10 OFFSET 2").unwrap(),
         QueryExpr::KvCommand(KvCommand::List {
-            model: reddb_types::catalog::CollectionModel::Kv,
+            model: reddb_types::catalog::CollectionModel::KV,
             collection,
             prefix: Some(prefix),
             limit: Some(10),
@@ -7912,7 +7940,7 @@ fn test_parse_vault_list_and_watch() {
     assert!(matches!(
         parse("LIST KV settings PREFIX feature LIMIT 10 OFFSET 2").unwrap(),
         QueryExpr::KvCommand(KvCommand::List {
-            model: reddb_types::catalog::CollectionModel::Kv,
+            model: reddb_types::catalog::CollectionModel::KV,
             collection,
             prefix: Some(prefix),
             limit: Some(10),
@@ -7923,7 +7951,7 @@ fn test_parse_vault_list_and_watch() {
     assert!(matches!(
         parse("KV LIST settings PREFIX feature AS JSON").unwrap(),
         QueryExpr::KvCommand(KvCommand::List {
-            model: reddb_types::catalog::CollectionModel::Kv,
+            model: reddb_types::catalog::CollectionModel::KV,
             collection,
             prefix: Some(prefix),
             as_json: true,
@@ -7933,7 +7961,7 @@ fn test_parse_vault_list_and_watch() {
     assert!(matches!(
         parse("LIST VAULT secrets PREFIX api LIMIT 10 OFFSET 2").unwrap(),
         QueryExpr::KvCommand(KvCommand::List {
-            model: reddb_types::catalog::CollectionModel::Vault,
+            model: reddb_types::catalog::CollectionModel::VAULT,
             collection,
             prefix: Some(prefix),
             limit: Some(10),
@@ -7944,7 +7972,7 @@ fn test_parse_vault_list_and_watch() {
     assert!(matches!(
         parse("VAULT LIST secrets PREFIX api LIMIT 10 OFFSET 2").unwrap(),
         QueryExpr::KvCommand(KvCommand::List {
-            model: reddb_types::catalog::CollectionModel::Vault,
+            model: reddb_types::catalog::CollectionModel::VAULT,
             collection,
             prefix: Some(prefix),
             limit: Some(10),
@@ -7955,7 +7983,7 @@ fn test_parse_vault_list_and_watch() {
     assert!(matches!(
         parse("WATCH VAULT secrets PREFIX api FROM LSN 7").unwrap(),
         QueryExpr::KvCommand(KvCommand::Watch {
-            model: reddb_types::catalog::CollectionModel::Vault,
+            model: reddb_types::catalog::CollectionModel::VAULT,
             collection,
             key,
             prefix: true,

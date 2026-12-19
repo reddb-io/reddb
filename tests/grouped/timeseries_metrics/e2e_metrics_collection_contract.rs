@@ -36,7 +36,7 @@ fn create_metrics_persists_minimal_contract_and_introspection() {
         .db()
         .collection_contract("app_metrics")
         .expect("metrics contract should exist");
-    assert_eq!(contract.declared_model, CollectionModel::Metrics);
+    assert_eq!(contract.declared_model, CollectionModel::METRICS);
     assert_eq!(contract.schema_mode, SchemaMode::SemiStructured);
     assert_eq!(contract.default_ttl_ms, Some(30 * 86_400_000));
     assert_eq!(contract.metrics_raw_retention_ms, Some(30 * 86_400_000));
@@ -49,17 +49,18 @@ fn create_metrics_persists_minimal_contract_and_introspection() {
 
     let listed = exec(
         &rt,
-        "SELECT name, model FROM red.collections WHERE name = 'app_metrics'",
+        "SELECT name, model, profile FROM red.collections WHERE name = 'app_metrics'",
     );
     assert_eq!(listed.result.records.len(), 1);
-    assert_eq!(text(&listed.result.records[0], "model"), "metrics");
+    assert_eq!(text(&listed.result.records[0], "model"), "time_series");
+    assert_eq!(text(&listed.result.records[0], "profile"), "metrics");
 
     let reopened = checkpoint_and_reopen(&path, rt);
     let reopened_contract = reopened
         .db()
         .collection_contract("app_metrics")
         .expect("metrics contract should survive reopen");
-    assert_eq!(reopened_contract.declared_model, CollectionModel::Metrics);
+    assert_eq!(reopened_contract.declared_model, CollectionModel::METRICS);
     assert_eq!(
         reopened_contract.metrics_raw_retention_ms,
         Some(30 * 86_400_000)

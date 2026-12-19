@@ -151,7 +151,7 @@ pub(super) fn visitor_conflict_columns(
     let parent_key = std::slice::from_ref(&rel.foreign);
     let table_rules = |collection: &str| {
         db.collection_contract_arc(collection)
-            .filter(|c| c.declared_model == crate::catalog::CollectionModel::Table)
+            .filter(|c| c.declared_model == crate::catalog::CollectionModel::TABLE)
             .map(|c| resolved_uniqueness_rules(&c))
             .ok_or_else(config_error)
     };

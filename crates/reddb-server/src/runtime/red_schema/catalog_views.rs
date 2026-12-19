@@ -276,7 +276,7 @@ pub(super) fn show_create_snapshot(
             "COLLECTION_NOT_FOUND: {collection}"
         )));
     }
-    if catalog_entry.model != CollectionModel::Table {
+    if catalog_entry.model != CollectionModel::TABLE {
         return Err(RedDBError::Query(format!(
             "NOT_APPLICABLE: SHOW CREATE TABLE {collection} is only supported for table collections"
         )));
@@ -950,16 +950,16 @@ pub(super) fn stats_snapshot(
         append_consolidation_stats(&mut rows, &schema, store.as_ref(), &collection.name);
 
         match collection.model {
-            CollectionModel::Table => {
+            CollectionModel::TABLE => {
                 append_table_stats(&mut rows, &schema, store.as_ref(), &collection.name);
             }
             CollectionModel::Document => {
                 append_document_stats(&mut rows, &schema, store.as_ref(), &collection.name);
             }
-            CollectionModel::Kv => {
+            CollectionModel::KV => {
                 append_kv_stats(&mut rows, &schema, store.as_ref(), &collection.name);
             }
-            CollectionModel::Graph => {
+            CollectionModel::GRAPH => {
                 append_graph_stats(&mut rows, &schema, store.as_ref(), &collection.name);
             }
             CollectionModel::Vector => {
@@ -975,7 +975,7 @@ pub(super) fn stats_snapshot(
             CollectionModel::Queue => {
                 append_queue_stats(&mut rows, &schema, store.as_ref(), &collection.name);
             }
-            CollectionModel::TimeSeries => {
+            CollectionModel::TIME_SERIES => {
                 append_timeseries_stats(&mut rows, &schema, store.as_ref(), &collection.name);
             }
             _ => {}

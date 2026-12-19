@@ -62,7 +62,7 @@ fn decode_catalog_create(
                 })
                 .transpose()?;
             (
-                CollectionModel::Kv,
+                CollectionModel::KV,
                 CatalogCreateOptions {
                     owner,
                     ..Default::default()
@@ -81,7 +81,7 @@ fn decode_catalog_create(
             {
                 return Err(invalid());
             }
-            (CollectionModel::Table, options)
+            (CollectionModel::TABLE, options)
         }
         _ => return Err(invalid()),
     };
@@ -1282,8 +1282,7 @@ impl LogicalChangeApplier {
         // (`logical_id != entity.id`).
         if let Some(entity) = &incoming {
             if matches!(entity.kind, EntityKind::TableRow { .. })
-                && (record.operation == ChangeOperation::Update
-                    || entity.logical_id() != entity.id)
+                && (record.operation == ChangeOperation::Update || entity.logical_id() != entity.id)
             {
                 // Scan both resident segments AND the paged disk base so MVCC
                 // updates after a checkpoint/restart still supersede the prior
@@ -2802,7 +2801,10 @@ mod tests {
         let err = applier
             .apply_fenced_batch(&db, &poisoned, ApplyMode::Replica, Some(&fence))
             .unwrap_err();
-        assert!(matches!(err, LogicalApplyError::RangeFenced { range_id: 4, .. }));
+        assert!(matches!(
+            err,
+            LogicalApplyError::RangeFenced { range_id: 4, .. }
+        ));
         assert_eq!(applier.last_applied_lsn(), 5);
 
         // Batch with an LSN gap is rejected fail-closed without partial progress.
@@ -2935,8 +2937,8 @@ mod tests {
     }
 
     #[test]
-    fn apply_fenced_batch_fresh_inserts_skip_mvcc_scan_updates_supersede_and_lazy_hash_catches_divergence()
-    {
+    fn apply_fenced_batch_fresh_inserts_skip_mvcc_scan_updates_supersede_and_lazy_hash_catches_divergence(
+    ) {
         let replica = crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory())
             .expect("in-memory replica");
         replica

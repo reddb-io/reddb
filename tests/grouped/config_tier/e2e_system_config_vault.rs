@@ -97,7 +97,7 @@ fn bootstrap_creates_protected_system_config_and_vault_collections() {
 
     let rows = rt
         .execute_query(
-            "SELECT name, model, internal FROM red.collections \
+            "SELECT name, model, profile, internal FROM red.collections \
              WHERE name IN ('red.config', 'red.vault') ORDER BY name",
         )
         .expect("system collections should be visible through red.collections")
@@ -106,10 +106,12 @@ fn bootstrap_creates_protected_system_config_and_vault_collections() {
 
     assert_eq!(rows.len(), 2, "{rows:?}");
     assert_eq!(text(&rows[0], "name"), "red.config");
-    assert_eq!(text(&rows[0], "model"), "config");
+    assert_eq!(text(&rows[0], "model"), "kv");
+    assert_eq!(text(&rows[0], "profile"), "config");
     assert!(boolean(&rows[0], "internal"));
     assert_eq!(text(&rows[1], "name"), "red.vault");
-    assert_eq!(text(&rows[1], "model"), "vault");
+    assert_eq!(text(&rows[1], "model"), "kv");
+    assert_eq!(text(&rows[1], "profile"), "vault");
     assert!(boolean(&rows[1], "internal"));
 }
 

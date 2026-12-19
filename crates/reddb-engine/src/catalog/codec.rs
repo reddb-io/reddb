@@ -23,15 +23,13 @@ pub fn collection_contract_to_json(contract: &CollectionContract) -> JsonValue {
 pub fn collection_contract_to_persisted(
     contract: &CollectionContract,
 ) -> reddb_file::PhysicalCollectionContract {
+    let (declared_model, declared_profile) = collection_model_to_persisted(contract.declared_model);
     reddb_file::PhysicalCollectionContract {
         name: crate::storage::system_collection_names::canonical_or_self(&contract.name).to_owned(),
         description: contract.description.clone(),
         description_generated: contract.description_generated,
-        declared_model: collection_model_as_str(contract.declared_model).to_string(),
-        declared_profile: match contract.table_profile {
-            reddb_types::catalog::TableProfile::Standard => None,
-            reddb_types::catalog::TableProfile::Ledger => Some("ledger".to_string()),
-        },
+        declared_model: declared_model.to_string(),
+        declared_profile: declared_profile.map(str::to_string),
         schema_mode: schema_mode_as_str(contract.schema_mode).to_string(),
         origin: contract.origin.as_str().to_string(),
         version: contract.version,
@@ -108,12 +106,10 @@ pub fn collection_contract_from_persisted(
         None => None,
     };
 
-    let table_profile = match contract.declared_profile.as_deref() {
-        None => reddb_types::catalog::TableProfile::Standard,
-        Some(raw) => reddb_types::catalog::TableProfile::from_str(raw).ok_or_else(|| {
-            invalid_data(format!("unsupported collection contract profile: {raw}"))
-        })?,
-    };
+    let declared_model = collection_model_from_persisted(
+        &contract.declared_model,
+        contract.declared_profile.as_deref(),
+    )?;
     let vector_index_strategy = match contract.vector_index_strategy.as_deref() {
         None => reddb_types::catalog::VectorIndexStrategy::Standard,
         Some(raw) => reddb_types::catalog::VectorIndexStrategy::from_str(raw).ok_or_else(|| {
@@ -127,8 +123,7 @@ pub fn collection_contract_from_persisted(
         name: contract.name,
         description: contract.description,
         description_generated: contract.description_generated,
-        declared_model: collection_model_from_str(&contract.declared_model)?,
-        table_profile,
+        declared_model,
         schema_mode: schema_mode_from_str(&contract.schema_mode)?,
         origin: contract_origin_from_str(&contract.origin)?,
         version: contract.version,
@@ -559,41 +554,97 @@ pub fn type_modifier_from_persisted(
     }
 }
 
+pub fn collection_model_to_persisted(
+    model: crate::catalog::CollectionModel,
+) -> (&'static str, Option<&'static str>) {
+    let profile = match model.profile_name() {
+        "standard" => None,
+        other => Some(other),
+    };
+    (collection_model_as_str(model), profile)
+}
+
 pub fn collection_model_as_str(model: crate::catalog::CollectionModel) -> &'static str {
-    match model {
-        crate::catalog::CollectionModel::Table => "table",
-        crate::catalog::CollectionModel::Document => "document",
-        crate::catalog::CollectionModel::Graph => "graph",
-        crate::catalog::CollectionModel::Vector => "vector",
-        crate::catalog::CollectionModel::Kv => "kv",
-        crate::catalog::CollectionModel::Config => "config",
-        crate::catalog::CollectionModel::Vault => "vault",
-        crate::catalog::CollectionModel::TimeSeries => "timeseries",
-        crate::catalog::CollectionModel::Queue => "queue",
-        crate::catalog::CollectionModel::Stream => "stream",
-        crate::catalog::CollectionModel::Metrics => "metrics",
+    model.core_name()
+}
+
+pub fn collection_model_from_persisted(
+    model: &str,
+    profile: Option<&str>,
+) -> io::Result<crate::catalog::CollectionModel> {
+    use crate::catalog::CollectionModel;
+    use reddb_types::catalog::{GraphProfile, KvProfile, TableProfile, TimeSeriesProfile};
+
+    let base = collection_model_from_str(model)?;
+    let Some(raw_profile) = profile.map(str::trim).filter(|p| !p.is_empty()) else {
+        return Ok(base);
+    };
+    match base {
+        CollectionModel::Table(_) => TableProfile::from_str(raw_profile)
+            .map(CollectionModel::Table)
+            .ok_or_else(|| {
+                invalid_data(format!(
+                    "unsupported table profile '{raw_profile}' in collection contract"
+                ))
+            }),
+        CollectionModel::Kv(_) => KvProfile::from_str(raw_profile)
+            .map(CollectionModel::Kv)
+            .ok_or_else(|| {
+                invalid_data(format!(
+                    "unsupported kv profile '{raw_profile}' in collection contract"
+                ))
+            }),
+        CollectionModel::Graph(_) => GraphProfile::from_str(raw_profile)
+            .map(CollectionModel::Graph)
+            .ok_or_else(|| {
+                invalid_data(format!(
+                    "unsupported graph profile '{raw_profile}' in collection contract"
+                ))
+            }),
+        CollectionModel::TimeSeries(_) => TimeSeriesProfile::from_str(raw_profile)
+            .map(CollectionModel::TimeSeries)
+            .ok_or_else(|| {
+                invalid_data(format!(
+                    "unsupported timeseries profile '{raw_profile}' in collection contract"
+                ))
+            }),
+        CollectionModel::Document
+        | CollectionModel::Vector
+        | CollectionModel::Queue
+        | CollectionModel::Stream => {
+            if raw_profile.eq_ignore_ascii_case("standard") {
+                Ok(base)
+            } else {
+                Err(invalid_data(format!(
+                    "unsupported profile '{raw_profile}' for '{}' collection contract",
+                    base.core_name()
+                )))
+            }
+        }
     }
 }
 
 pub fn collection_model_from_str(value: &str) -> io::Result<crate::catalog::CollectionModel> {
+    use crate::catalog::CollectionModel;
     match value {
-        "table" => Ok(crate::catalog::CollectionModel::Table),
-        "document" => Ok(crate::catalog::CollectionModel::Document),
-        "graph" => Ok(crate::catalog::CollectionModel::Graph),
-        "vector" => Ok(crate::catalog::CollectionModel::Vector),
+        "table" => Ok(CollectionModel::TABLE),
+        "document" => Ok(CollectionModel::Document),
+        "graph" => Ok(CollectionModel::GRAPH),
+        "vector" => Ok(CollectionModel::Vector),
         "hll" | "sketch" | "filter" => Err(invalid_data(format!(
             "probabilistic model '{value}' moved to red.sketches (ADR 0087)"
         ))),
-        "kv" => Ok(crate::catalog::CollectionModel::Kv),
-        "config" => Ok(crate::catalog::CollectionModel::Config),
-        "vault" => Ok(crate::catalog::CollectionModel::Vault),
+        "kv" => Ok(CollectionModel::KV),
+        // Legacy flat profile names accepted on decode for backward compatibility.
+        "config" => Ok(CollectionModel::CONFIG),
+        "vault" => Ok(CollectionModel::VAULT),
         "mixed" => Err(invalid_data(
             "legacy 'mixed' collection model is retired (ADR 0087); migrate collection to a typed model",
         )),
-        "timeseries" => Ok(crate::catalog::CollectionModel::TimeSeries),
-        "queue" => Ok(crate::catalog::CollectionModel::Queue),
-        "stream" => Ok(crate::catalog::CollectionModel::Stream),
-        "metrics" => Ok(crate::catalog::CollectionModel::Metrics),
+        "timeseries" | "time_series" => Ok(CollectionModel::TIME_SERIES),
+        "queue" => Ok(CollectionModel::Queue),
+        "stream" => Ok(CollectionModel::Stream),
+        "metrics" => Ok(CollectionModel::METRICS),
         other => Err(invalid_data(format!(
             "unsupported collection contract model: {other}"
         ))),

@@ -99,7 +99,7 @@ impl RedDBRuntime {
             None if window.is_none() => return Ok(window),
             None => super::impl_lifecycle::system_keyed_collection_contract(
                 CONTROL_EVENTS_COLLECTION,
-                crate::catalog::CollectionModel::Table,
+                crate::catalog::CollectionModel::TABLE,
             ),
         };
         if contract.timestamps_enabled && contract.retention_duration_ms == window {

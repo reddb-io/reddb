@@ -1154,7 +1154,7 @@ fn test_create_timeseries_persists_contract_and_downsample_metadata() {
         .db()
         .collection_contract("cpu_metrics")
         .expect("timeseries contract should exist");
-    assert_eq!(contract.declared_model, CollectionModel::TimeSeries);
+    assert_eq!(contract.declared_model, CollectionModel::TIME_SERIES);
     assert_eq!(contract.default_ttl_ms, Some(90 * 86_400_000));
 
     let store = rt.db().store();

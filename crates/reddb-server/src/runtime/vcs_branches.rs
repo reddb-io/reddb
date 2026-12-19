@@ -757,15 +757,15 @@ pub(super) fn ensure_entity_history_supported(runtime: &RedDBRuntime) -> RedDBRe
             .is_some_and(|contract| {
                 !matches!(
                     contract.declared_model,
-                    crate::catalog::CollectionModel::Table
+                    crate::catalog::CollectionModel::TABLE
                         | crate::catalog::CollectionModel::Document
-                        | crate::catalog::CollectionModel::Graph
+                        | crate::catalog::CollectionModel::GRAPH
                         | crate::catalog::CollectionModel::Vector
-                        | crate::catalog::CollectionModel::Kv
-                        | crate::catalog::CollectionModel::TimeSeries
-                        | crate::catalog::CollectionModel::Config
-                        | crate::catalog::CollectionModel::Metrics
-                        | crate::catalog::CollectionModel::Vault
+                        | crate::catalog::CollectionModel::KV
+                        | crate::catalog::CollectionModel::TIME_SERIES
+                        | crate::catalog::CollectionModel::CONFIG
+                        | crate::catalog::CollectionModel::METRICS
+                        | crate::catalog::CollectionModel::VAULT
                         | crate::catalog::CollectionModel::Queue
                         | crate::catalog::CollectionModel::Stream
                 )

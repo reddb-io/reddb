@@ -1222,14 +1222,14 @@ impl RedDBRuntime {
             Some(crate::catalog::CollectionModel::Document)
         );
         let is_table_collection =
-            matches!(declared_model, Some(crate::catalog::CollectionModel::Table));
+            matches!(declared_model, Some(crate::catalog::CollectionModel::TABLE));
         // Only preserve the implicit KV `key` column on KeyValue collections or
-        // legacy schemaless KV rows — NEVER on SQL tables (`CollectionModel::Table`),
+        // legacy schemaless KV rows — NEVER on SQL tables (`CollectionModel::TABLE`),
         // where injecting a synthetic `"key"` field corrupts the row and forces
         // columnar `RowData` (`Arc<RowSchema>`) into an unshared `HashMap`.
         let is_kv_row = !is_table_collection
             && !is_document_collection
-            && (matches!(declared_model, Some(crate::catalog::CollectionModel::Kv))
+            && (matches!(declared_model, Some(crate::catalog::CollectionModel::KV))
                 || (row.get_field("key").is_some() && row.get_field("value").is_some())
                 || (row.schema.is_none() && row.named.is_none() && row.columns.len() >= 2));
         let kv_key = if is_kv_row {
@@ -1965,7 +1965,7 @@ impl RedDBRuntime {
         ensure_insert_entity_rls(self, &input.collection, &candidate)?;
         let db = self.db();
         let contract = CollectionContractWriteEnforcer::new(self, &db, &input.collection);
-        contract.ensure_model(crate::catalog::CollectionModel::Graph)?;
+        contract.ensure_model(crate::catalog::CollectionModel::GRAPH)?;
         let mut metadata = input.metadata;
         contract.apply_default_ttl(&mut metadata);
         let mut builder = db.node(&input.collection, &input.label);
@@ -2057,7 +2057,7 @@ impl RedDBRuntime {
         ensure_insert_entity_rls(self, &input.collection, &candidate)?;
         let db = self.db();
         let contract = CollectionContractWriteEnforcer::new(self, &db, &input.collection);
-        contract.ensure_model(crate::catalog::CollectionModel::Graph)?;
+        contract.ensure_model(crate::catalog::CollectionModel::GRAPH)?;
         let mut metadata = input.metadata;
         contract.apply_default_ttl(&mut metadata);
         let mut builder = db
@@ -2151,7 +2151,7 @@ fn create_rows_batch_prevalidated_columnar_with_outputs(
 
     let db = runtime.db();
     let contract = CollectionContractWriteEnforcer::new(runtime, &db, &collection);
-    contract.ensure_model(crate::catalog::CollectionModel::Table)?;
+    contract.ensure_model(crate::catalog::CollectionModel::TABLE)?;
 
     let store = db.store();
     let table_arc: Arc<str> = Arc::from(collection.as_str());
@@ -2271,7 +2271,7 @@ impl RuntimeEntityPort for RedDBRuntime {
             vector_links,
         } = input;
         let contract = CollectionContractWriteEnforcer::new(self, &db, &collection);
-        contract.ensure_model(crate::catalog::CollectionModel::Table)?;
+        contract.ensure_model(crate::catalog::CollectionModel::TABLE)?;
         let mut metadata = input_metadata;
         contract.apply_default_ttl(&mut metadata);
         let fields = contract.normalize_insert_fields(fields)?;
@@ -2362,7 +2362,7 @@ impl RuntimeEntityPort for RedDBRuntime {
 
         let db = self.db();
         let contract = CollectionContractWriteEnforcer::new(self, &db, &collection);
-        contract.ensure_model(crate::catalog::CollectionModel::Table)?;
+        contract.ensure_model(crate::catalog::CollectionModel::TABLE)?;
 
         // Fast path: when the collection carries no contract (or the
         // contract has no declared columns) `normalize_insert_fields`
@@ -2376,7 +2376,7 @@ impl RuntimeEntityPort for RedDBRuntime {
         let needs_normalisation = self.index_store_ref().has_unique_index(&collection)
             || match db.collection_contract(&collection) {
                 Some(c) => {
-                    c.declared_model == crate::catalog::CollectionModel::Table
+                    c.declared_model == crate::catalog::CollectionModel::TABLE
                         && (!c.declared_columns.is_empty()
                             || c.table_def
                                 .as_ref()
@@ -2448,7 +2448,7 @@ impl RuntimeEntityPort for RedDBRuntime {
         // ncols, and catches schema-kind mismatches that the client
         // can't always see.
         let contract = CollectionContractWriteEnforcer::new(self, &db, &collection);
-        contract.ensure_model(crate::catalog::CollectionModel::Table)?;
+        contract.ensure_model(crate::catalog::CollectionModel::TABLE)?;
 
         // Hoist the per-collection default TTL lookup out of the
         // per-row loop — it only depends on the collection, not on
@@ -2774,7 +2774,7 @@ impl RuntimeEntityPort for RedDBRuntime {
         self.check_collection_privilege(reddb_rql::ast::PolicyAction::Insert, &input.collection)?;
         let db = self.db();
         let contract = CollectionContractWriteEnforcer::new(self, &db, &input.collection);
-        contract.ensure_model(crate::catalog::CollectionModel::TimeSeries)?;
+        contract.ensure_model(crate::catalog::CollectionModel::TIME_SERIES)?;
 
         let mut fields = vec![
             ("metric".to_string(), reddb_types::Value::text(input.metric)),
@@ -2855,7 +2855,7 @@ impl RuntimeEntityPort for RedDBRuntime {
     fn delete_kv(&self, collection: &str, key: &str) -> RedDBResult<bool> {
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         crate::runtime::impl_kv::KvAtomicOps::new(self).delete(
-            crate::catalog::CollectionModel::Kv,
+            crate::catalog::CollectionModel::KV,
             collection,
             key,
         )
@@ -3163,7 +3163,7 @@ impl RedDBRuntime {
             self.check_db_size()?;
             let db = self.db();
             let contract = CollectionContractWriteEnforcer::new(self, &db, &collection);
-            contract.ensure_model(crate::catalog::CollectionModel::Table)?;
+            contract.ensure_model(crate::catalog::CollectionModel::TABLE)?;
             if contract.normalize_and_check_columnar_batch(&column_names, &mut rows)? {
                 let engine = {
                     let e = self.mutation_engine();
@@ -3252,7 +3252,7 @@ impl RedDBRuntime {
         let collection = input.collection;
         let suppress_events = input.suppress_events;
         let contract = CollectionContractWriteEnforcer::new(self, &db, &collection);
-        contract.ensure_model(crate::catalog::CollectionModel::Table)?;
+        contract.ensure_model(crate::catalog::CollectionModel::TABLE)?;
 
         let mut mutation_rows: Vec<crate::runtime::mutation::MutationRow> =
             Vec::with_capacity(input.rows.len());

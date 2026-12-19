@@ -61,7 +61,7 @@ pub(crate) fn validate_physical_metadata_contracts(
 fn validate_collection_contract(
     contract: &crate::physical::CollectionContract,
 ) -> crate::RedDBResult<()> {
-    if contract.declared_model != crate::catalog::CollectionModel::Table {
+    if contract.declared_model != crate::catalog::CollectionModel::TABLE {
         return Ok(());
     }
 

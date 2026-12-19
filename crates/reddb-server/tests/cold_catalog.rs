@@ -170,7 +170,7 @@ fn cold_catalog_merges_replacements_deletions_and_resident_inserts_once() {
             .expect("legacy collection");
         assert_eq!(
             descriptor.model,
-            reddb_server::catalog::CollectionModel::Table
+            reddb_server::catalog::CollectionModel::TABLE
         );
         assert_eq!(
             descriptor.entities, 3,

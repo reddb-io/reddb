@@ -36,9 +36,9 @@ fn vault_master_key_ref(collection: &str) -> String {
 
 pub(super) fn keyed_model_name(model: crate::catalog::CollectionModel) -> &'static str {
     match model {
-        crate::catalog::CollectionModel::Kv => "kv",
-        crate::catalog::CollectionModel::Vault => "vault",
-        crate::catalog::CollectionModel::Config => "config",
+        crate::catalog::CollectionModel::KV => "kv",
+        crate::catalog::CollectionModel::VAULT => "vault",
+        crate::catalog::CollectionModel::CONFIG => "config",
         _ => "collection",
     }
 }
@@ -191,7 +191,7 @@ impl<'a> KvAtomicOps<'a> {
         if_not_exists: bool,
     ) -> RedDBResult<(bool, crate::storage::EntityId)> {
         self.set_with_tags_for_model(
-            crate::catalog::CollectionModel::Kv,
+            crate::catalog::CollectionModel::KV,
             collection,
             key,
             value,
@@ -234,7 +234,7 @@ impl<'a> KvAtomicOps<'a> {
         metadata: Vec<(String, MetadataValue)>,
     ) -> RedDBResult<(bool, crate::storage::EntityId)> {
         self.set_with_tags_and_metadata_for_model(
-            crate::catalog::CollectionModel::Kv,
+            crate::catalog::CollectionModel::KV,
             collection,
             key,
             value,
@@ -258,7 +258,7 @@ impl<'a> KvAtomicOps<'a> {
     ) -> RedDBResult<(bool, crate::storage::EntityId)> {
         reject_red_config_kv(collection)?;
         // PUT, INCR and CAS serialize replacement of the same physical key.
-        let vault_model = model == crate::catalog::CollectionModel::Vault;
+        let vault_model = model == crate::catalog::CollectionModel::VAULT;
         if vault_model {
             self.runtime
                 .check_vault_capability("vault:write", collection, key)
@@ -310,7 +310,7 @@ impl<'a> KvAtomicOps<'a> {
         let versioned = self.is_versioned_collection(model, collection)?;
         self.ensure_keyed_collection(model, collection)?;
 
-        if model == crate::catalog::CollectionModel::Vault {
+        if model == crate::catalog::CollectionModel::VAULT {
             let latest = self.get_vault_entry(collection, key)?;
             let was_present = latest.as_ref().is_some_and(|entry| !entry.tombstone);
             if if_not_exists && was_present {
@@ -443,14 +443,14 @@ impl<'a> KvAtomicOps<'a> {
                 }
             }
         }
-        if model == crate::catalog::CollectionModel::Kv {
+        if model == crate::catalog::CollectionModel::KV {
             self.runtime
                 .inner
                 .kv_tag_index
                 .replace(collection, key, output.id, tags);
         }
 
-        if model == crate::catalog::CollectionModel::Kv {
+        if model == crate::catalog::CollectionModel::KV {
             if let Some(previous) = previous {
                 self.runtime.record_kv_watch_event(
                     crate::replication::cdc::ChangeOperation::Delete,
@@ -466,7 +466,7 @@ impl<'a> KvAtomicOps<'a> {
                 .record_kv_watch_event(op, collection, key, output.id.raw(), before, after);
         }
 
-        if model == crate::catalog::CollectionModel::Kv {
+        if model == crate::catalog::CollectionModel::KV {
             self.runtime.inner.kv_stats.incr_puts();
         }
         Ok((!was_present, output.id))
@@ -480,7 +480,7 @@ impl<'a> KvAtomicOps<'a> {
         key: &str,
     ) -> RedDBResult<Option<reddb_types::Value>> {
         reject_red_config_kv(collection)?;
-        if model == CollectionModel::Vault {
+        if model == CollectionModel::VAULT {
             self.runtime
                 .check_vault_capability("vault:read_metadata", collection, key)
                 .map_err(RedDBError::Query)?;
@@ -490,7 +490,7 @@ impl<'a> KvAtomicOps<'a> {
                 .map(|entry| entry.value));
         }
         let result = self.get_entry(model, collection, key)?;
-        if model == crate::catalog::CollectionModel::Kv {
+        if model == crate::catalog::CollectionModel::KV {
             self.runtime.inner.kv_stats.incr_gets();
         }
         Ok(result.map(|(v, _)| v))
@@ -504,13 +504,13 @@ impl<'a> KvAtomicOps<'a> {
         key: &str,
     ) -> RedDBResult<bool> {
         reject_red_config_kv(collection)?;
-        let lock = (model != CollectionModel::Vault)
+        let lock = (model != CollectionModel::VAULT)
             .then(|| self.runtime.inner.rmw_locks.lock_for(collection, key));
         let _guard = lock.as_ref().map(|lock| lock.lock());
         let history_store = self.runtime.db().store();
         let versioned = self.is_versioned_collection(model, collection)?;
         let _publication = versioned.then(|| history_store.vault_publication_lock.lock());
-        if model == CollectionModel::Kv {
+        if model == CollectionModel::KV {
             self.runtime
                 .check_collection_privilege(reddb_rql::ast::PolicyAction::Delete, collection)?;
             let Some(entity) = self.get_entity(model, collection, key)? else {
@@ -535,7 +535,7 @@ impl<'a> KvAtomicOps<'a> {
         key: &str,
     ) -> RedDBResult<bool> {
         self.ensure_declared_model(model, collection)?;
-        if model == CollectionModel::Vault {
+        if model == CollectionModel::VAULT {
             self.runtime
                 .check_vault_capability("vault:write", collection, key)
                 .map_err(RedDBError::Query)?;
@@ -603,7 +603,7 @@ impl<'a> KvAtomicOps<'a> {
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
             if deleted {
                 store.context_index().remove_entity(id);
-                if model == crate::catalog::CollectionModel::Kv {
+                if model == crate::catalog::CollectionModel::KV {
                     self.runtime.inner.kv_tag_index.remove(collection, key);
                     self.runtime.record_kv_watch_event(
                         crate::replication::cdc::ChangeOperation::Delete,
@@ -705,7 +705,7 @@ impl<'a> KvAtomicOps<'a> {
     /// non-versioned KV updates go through, so an operation that does not
     /// mention TTL does not silently clear it.
     fn existing_ttl_ms(&self, collection: &str, key: &str) -> RedDBResult<Option<u64>> {
-        let Some(entity) = self.get_entity(crate::catalog::CollectionModel::Kv, collection, key)?
+        let Some(entity) = self.get_entity(crate::catalog::CollectionModel::KV, collection, key)?
         else {
             return Ok(None);
         };
@@ -762,13 +762,13 @@ impl<'a> KvAtomicOps<'a> {
         ttl_ms: Option<u64>,
     ) -> RedDBResult<i64> {
         reject_red_config_kv(collection)?;
-        if model == crate::catalog::CollectionModel::Vault {
+        if model == crate::catalog::CollectionModel::VAULT {
             return Err(RedDBError::InvalidOperation(
                 "VAULT INCR is not supported for sealed secrets".to_string(),
             ));
         }
         let rmw_lock = self.runtime.inner.rmw_locks.lock_for(collection, key);
-        if model == crate::catalog::CollectionModel::Kv
+        if model == crate::catalog::CollectionModel::KV
             && self.runtime.primary_replication().is_some()
             && !self
                 .runtime
@@ -785,7 +785,7 @@ impl<'a> KvAtomicOps<'a> {
         if let Some(_guard) = rmw_lock.try_lock() {
             return self.incr_locked(model, collection, key, by, ttl_ms);
         }
-        if model == crate::catalog::CollectionModel::Kv && by == 1 {
+        if model == crate::catalog::CollectionModel::KV && by == 1 {
             if let Some(ttl) = ttl_ms {
                 if let Some(result) = super::kv_counter_queue::increment(
                     self.runtime,
@@ -1074,7 +1074,7 @@ impl<'a> KvAtomicOps<'a> {
         ttl_ms: Option<u64>,
     ) -> RedDBResult<(bool, Option<reddb_types::Value>)> {
         reject_red_config_kv(collection)?;
-        if model == crate::catalog::CollectionModel::Vault {
+        if model == crate::catalog::CollectionModel::VAULT {
             return Err(RedDBError::InvalidOperation(
                 "VAULT CAS is not supported for sealed secrets".to_string(),
             ));
@@ -1185,7 +1185,7 @@ impl<'a> KvAtomicOps<'a> {
             return Ok(0);
         }
         let store = self.runtime.inner.db.snapshot().store();
-        let versioned = self.is_versioned_collection(CollectionModel::Kv, collection)?;
+        let versioned = self.is_versioned_collection(CollectionModel::KV, collection)?;
         let entries = if let Some(manager) = store
             .get_collection(collection)
             .filter(|manager| versioned || manager.has_backing())
@@ -1207,7 +1207,7 @@ impl<'a> KvAtomicOps<'a> {
             )?;
             let resolver = super::kv_read::KvReadResolver::for_keyed_model(
                 self.runtime,
-                CollectionModel::Kv,
+                CollectionModel::KV,
                 collection,
             )?;
             let mut entries = Vec::new();
@@ -1236,7 +1236,7 @@ impl<'a> KvAtomicOps<'a> {
         let mut removed = 0usize;
         for (key, id) in entries {
             if versioned {
-                if self.delete(CollectionModel::Kv, collection, &key)? {
+                if self.delete(CollectionModel::KV, collection, &key)? {
                     removed += 1;
                 }
                 continue;
@@ -1284,7 +1284,7 @@ impl<'a> KvAtomicOps<'a> {
     pub fn try_tags_for_key(&self, collection: &str, key: &str) -> RedDBResult<Vec<String>> {
         reject_red_config_kv(collection)?;
         let store = self.runtime.inner.db.snapshot().store();
-        if !self.is_versioned_collection(CollectionModel::Kv, collection)?
+        if !self.is_versioned_collection(CollectionModel::KV, collection)?
             && !store
                 .get_collection(collection)
                 .is_some_and(|manager| manager.has_backing())
@@ -1298,7 +1298,7 @@ impl<'a> KvAtomicOps<'a> {
         let _publication = store.vault_publication_lock.lock();
         let resolver = super::kv_read::KvReadResolver::for_keyed_model(
             self.runtime,
-            CollectionModel::Kv,
+            CollectionModel::KV,
             collection,
         )?;
         let Some(id) = resolver.identity(key)? else {
@@ -1324,7 +1324,7 @@ impl<'a> KvAtomicOps<'a> {
 
     /// Auto-create a KV collection if it does not exist yet.
     fn ensure_kv_collection(&self, collection: &str) -> RedDBResult<()> {
-        self.ensure_keyed_collection(crate::catalog::CollectionModel::Kv, collection)
+        self.ensure_keyed_collection(crate::catalog::CollectionModel::KV, collection)
     }
 
     fn ensure_keyed_collection(
@@ -1336,7 +1336,7 @@ impl<'a> KvAtomicOps<'a> {
         if store.get_collection(collection).is_some() {
             return self.ensure_declared_model(model, collection);
         }
-        if model != crate::catalog::CollectionModel::Kv {
+        if model != crate::catalog::CollectionModel::KV {
             return Err(RedDBError::NotFound(format!(
                 "{} collection '{collection}' does not exist",
                 keyed_model_name(model)
@@ -1407,7 +1407,7 @@ impl<'a> KvAtomicOps<'a> {
         prefix: Option<&str>,
         entries_max: usize,
     ) -> RedDBResult<Vec<(String, crate::storage::UnifiedEntity)>> {
-        self.ensure_declared_model(crate::catalog::CollectionModel::Kv, collection)?;
+        self.ensure_declared_model(crate::catalog::CollectionModel::KV, collection)?;
         let store = self.runtime.inner.db.snapshot().store();
         let Some(manager) = store.get_collection(collection) else {
             return Ok(Vec::new());
@@ -1420,7 +1420,7 @@ impl<'a> KvAtomicOps<'a> {
         // tombstoned (no visible version) drop out entirely. Mirrors
         // the per-key version-selection used by `get_entity`.
         let versioned =
-            self.is_versioned_collection(crate::catalog::CollectionModel::Kv, collection)?;
+            self.is_versioned_collection(crate::catalog::CollectionModel::KV, collection)?;
         let snapshot = crate::runtime::impl_core::capture_current_snapshot();
         let mut entries: std::collections::BTreeMap<String, crate::storage::UnifiedEntity> =
             std::collections::BTreeMap::new();
@@ -1507,7 +1507,7 @@ impl<'a> KvAtomicOps<'a> {
         mut visit: impl FnMut(VaultEntry),
     ) -> RedDBResult<()> {
         self.record_vault_read(collection, Some(key))?;
-        self.ensure_declared_model(crate::catalog::CollectionModel::Vault, collection)?;
+        self.ensure_declared_model(crate::catalog::CollectionModel::VAULT, collection)?;
         let store = self.runtime.inner.db.snapshot().store();
         let manager = store.get_collection(collection);
         let snapshot = self.runtime.vault_read_snapshot()?;
@@ -1575,7 +1575,7 @@ impl<'a> KvAtomicOps<'a> {
     ) -> RedDBResult<Vec<VaultEntry>> {
         // Listing protects the tenant's collection, including absent keys.
         self.record_vault_read(collection, None)?;
-        self.ensure_declared_model(crate::catalog::CollectionModel::Vault, collection)?;
+        self.ensure_declared_model(crate::catalog::CollectionModel::VAULT, collection)?;
         let store = self.runtime.inner.db.snapshot().store();
         let manager = store.get_collection(collection);
         let snapshot = self.runtime.vault_read_snapshot()?;
@@ -1710,7 +1710,7 @@ impl<'a> KvAtomicOps<'a> {
         tombstone: bool,
         tags: &[String],
     ) -> RedDBResult<VaultEntry> {
-        self.ensure_declared_model(crate::catalog::CollectionModel::Vault, collection)?;
+        self.ensure_declared_model(crate::catalog::CollectionModel::VAULT, collection)?;
         let previous = self.get_vault_entry(collection, key)?;
         let version = previous
             .as_ref()
@@ -1776,7 +1776,7 @@ impl<'a> KvAtomicOps<'a> {
         let _snapshot_guard = super::execution_context::CurrentSnapshotGuard::install(
             self.runtime.vault_write_snapshot()?,
         );
-        self.ensure_declared_model(crate::catalog::CollectionModel::Vault, collection)?;
+        self.ensure_declared_model(crate::catalog::CollectionModel::VAULT, collection)?;
         let versions = self.vault_versions(collection, key)?;
         let store = self.runtime.inner.db.snapshot().store();
         let mut purged = 0usize;
@@ -1824,7 +1824,7 @@ impl RedDBRuntime {
             .snapshot()
             .collection_contract(collection)
             .ok_or_else(|| RedDBError::NotFound(collection.into()))?;
-        if contract.declared_model != CollectionModel::Vault {
+        if contract.declared_model != CollectionModel::VAULT {
             return Err(RedDBError::Query(
                 "native vault export requires a vault collection".into(),
             ));
@@ -1864,7 +1864,7 @@ impl RedDBRuntime {
             return Err(RedDBError::Query("invalid vault import collection".into()));
         }
         if let Some(contract) = self.inner.db.snapshot().collection_contract(collection) {
-            if contract.declared_model != CollectionModel::Vault {
+            if contract.declared_model != CollectionModel::VAULT {
                 return Err(RedDBError::Query(
                     "cannot restore vault records into another collection model".into(),
                 ));
@@ -1935,7 +1935,7 @@ impl RedDBRuntime {
                 .map_err(|error| RedDBError::Internal(error.to_string()))?;
         }
         let mut contract = kv_collection_contract(collection);
-        contract.declared_model = CollectionModel::Vault;
+        contract.declared_model = CollectionModel::VAULT;
         self.inner
             .db
             .snapshot()
@@ -1985,7 +1985,7 @@ impl RedDBRuntime {
                 .create_collection("red.vault")
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
             let mut contract = kv_collection_contract("red.vault");
-            contract.declared_model = CollectionModel::Vault;
+            contract.declared_model = CollectionModel::VAULT;
             self.inner
                 .db
                 .snapshot()
@@ -2020,7 +2020,7 @@ impl RedDBRuntime {
         self.ensure_default_vault()?;
         let command = match value {
             Some(value) => reddb_rql::ast::KvCommand::Put {
-                model: CollectionModel::Vault,
+                model: CollectionModel::VAULT,
                 collection: "red.vault".into(),
                 key: key.into(),
                 value: Value::text(value),
@@ -2029,7 +2029,7 @@ impl RedDBRuntime {
                 if_not_exists: false,
             },
             None => reddb_rql::ast::KvCommand::Delete {
-                model: CollectionModel::Vault,
+                model: CollectionModel::VAULT,
                 collection: "red.vault".into(),
                 key: key.into(),
             },
@@ -2155,7 +2155,7 @@ impl RedDBRuntime {
                 .snapshot()
                 .collection_contract(&collection)
                 .map(|contract| contract.declared_model);
-            if model != Some(CollectionModel::Vault) {
+            if model != Some(CollectionModel::VAULT) {
                 continue;
             }
             for entry in ops.latest_vault_entries(&collection, None)? {
@@ -2810,7 +2810,7 @@ impl RedDBRuntime {
                 tags,
                 if_not_exists,
             } => {
-                if *model == crate::catalog::CollectionModel::Vault {
+                if *model == crate::catalog::CollectionModel::VAULT {
                     self.check_system_vault_capability("vault:write", collection, key)
                         .map_err(RedDBError::Query)?;
                 }
@@ -2845,12 +2845,12 @@ impl RedDBRuntime {
                 Ok(RuntimeQueryResult {
                     query: raw_query.to_string(),
                     mode: reddb_rql::modes::QueryMode::Sql,
-                    statement: if *model == crate::catalog::CollectionModel::Vault {
+                    statement: if *model == crate::catalog::CollectionModel::VAULT {
                         "vault_put"
                     } else {
                         "kv_put"
                     },
-                    engine: if *model == crate::catalog::CollectionModel::Vault {
+                    engine: if *model == crate::catalog::CollectionModel::VAULT {
                         "vault"
                     } else {
                         "kv"
@@ -2953,7 +2953,7 @@ impl RedDBRuntime {
                 offset,
                 as_json,
             } => {
-                if *model == crate::catalog::CollectionModel::Vault {
+                if *model == crate::catalog::CollectionModel::VAULT {
                     if *as_json {
                         return Err(RedDBError::Query(
                             "LIST VAULT AS JSON is not supported; vault list only exposes metadata"
@@ -3228,7 +3228,7 @@ impl RedDBRuntime {
                 collection,
                 key,
             } => {
-                if *model == crate::catalog::CollectionModel::Vault {
+                if *model == crate::catalog::CollectionModel::VAULT {
                     let entry = ops.get_vault_entry(collection, key)?;
                     if let Err(reason) =
                         self.check_vault_capability("vault:read_metadata", collection, key)
@@ -3274,7 +3274,7 @@ impl RedDBRuntime {
                 let entry =
                     super::kv_read::KvReadResolver::for_keyed_model(self, *model, collection)?
                         .record(key)?;
-                if *model == crate::catalog::CollectionModel::Kv {
+                if *model == crate::catalog::CollectionModel::KV {
                     self.inner.kv_stats.incr_gets();
                 }
                 let mut result = UnifiedResult::with_columns(vec![
@@ -3306,7 +3306,7 @@ impl RedDBRuntime {
                     "value",
                     entry.and_then(|entry| entry.value).unwrap_or(Value::Null),
                 );
-                let tags = if *model == CollectionModel::Kv {
+                let tags = if *model == CollectionModel::KV {
                     ops.try_tags_for_key(collection, key)?
                 } else {
                     ops.tags_for_key(collection, key)
@@ -3619,7 +3619,7 @@ impl RedDBRuntime {
                 collection,
                 key,
             } => {
-                if *model == crate::catalog::CollectionModel::Vault {
+                if *model == crate::catalog::CollectionModel::VAULT {
                     self.check_system_vault_capability("vault:write", collection, key)
                         .map_err(RedDBError::Query)?;
                     self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
@@ -4113,7 +4113,7 @@ impl RedDBRuntime {
         let db = self.db();
         let store = db.store();
         for contract in db.collection_contracts() {
-            if contract.declared_model != CollectionModel::Kv {
+            if contract.declared_model != CollectionModel::KV {
                 continue;
             }
             let Some(manager) = store.get_collection(&contract.name) else {
@@ -4121,7 +4121,7 @@ impl RedDBRuntime {
             };
             let resolver = super::kv_read::KvReadResolver::for_keyed_model(
                 self,
-                CollectionModel::Kv,
+                CollectionModel::KV,
                 &contract.name,
             )?;
             for entity in manager.scan(None, |_| true) {
@@ -4258,8 +4258,7 @@ fn kv_collection_contract(name: &str) -> crate::physical::CollectionContract {
         name: name.to_string(),
         description: None,
         description_generated: false,
-        declared_model: crate::catalog::CollectionModel::Kv,
-        table_profile: crate::catalog::TableProfile::Standard,
+        declared_model: crate::catalog::CollectionModel::KV,
         schema_mode: crate::catalog::SchemaMode::Dynamic,
         origin: crate::physical::ContractOrigin::Implicit,
         version: 1,
@@ -4459,7 +4458,7 @@ mod tests {
                 let ops = super::KvAtomicOps::new(&runtime);
                 if generation > 0 {
                     assert_eq!(
-                        ops.get(CollectionModel::Kv, "keys", "item")
+                        ops.get(CollectionModel::KV, "keys", "item")
                             .expect("cold read"),
                         Some(Value::Integer(generation - 1))
                     );
@@ -4507,7 +4506,7 @@ mod tests {
                 assert!(super::super::kv_write::atomic_available(&runtime, "keys")
                     .expect("atomic path"));
                 assert_eq!(
-                    ops.get(CollectionModel::Kv, "keys", "item").expect("read"),
+                    ops.get(CollectionModel::KV, "keys", "item").expect("read"),
                     Some(Value::Integer(generation))
                 );
                 runtime.checkpoint().expect("checkpoint");
@@ -4528,7 +4527,7 @@ mod tests {
             .expect("runtime");
             let ops = super::KvAtomicOps::new(&runtime);
             ops.set(
-                CollectionModel::Kv,
+                CollectionModel::KV,
                 "keys",
                 "item",
                 Value::Integer(1),
@@ -4562,7 +4561,7 @@ mod tests {
         .expect("reopen");
         let ops = super::KvAtomicOps::new(&runtime);
         assert_eq!(
-            ops.get(CollectionModel::Kv, "keys", "item").expect("read"),
+            ops.get(CollectionModel::KV, "keys", "item").expect("read"),
             Some(Value::Integer(2))
         );
         assert_eq!(
@@ -4657,12 +4656,12 @@ mod tests {
             ("absent", None),
         ] {
             assert_eq!(
-                ops.get(CollectionModel::Kv, "indexed", key).expect("read"),
+                ops.get(CollectionModel::KV, "indexed", key).expect("read"),
                 expected.map(reddb_types::Value::text)
             );
         }
         ops.set(
-            CollectionModel::Kv,
+            CollectionModel::KV,
             "indexed",
             "beta",
             reddb_types::Value::text("reused"),
@@ -4671,7 +4670,7 @@ mod tests {
         )
         .expect("reuse deleted key");
         assert_eq!(
-            ops.get(CollectionModel::Kv, "indexed", "beta")
+            ops.get(CollectionModel::KV, "indexed", "beta")
                 .expect("read reused key"),
             Some(reddb_types::Value::text("reused"))
         );
@@ -4701,7 +4700,7 @@ mod tests {
                 barrier.wait();
                 let (inserted, _) = ops
                     .set_with_tags_and_metadata_for_model(
-                        CollectionModel::Kv,
+                        CollectionModel::KV,
                         "kv_default",
                         "once",
                         reddb_types::Value::Integer(i as i64),
@@ -4732,7 +4731,7 @@ mod tests {
         let r = rt();
         let ops = super::KvAtomicOps::new(&r);
         let v = ops
-            .incr(CollectionModel::Kv, "kv_default", "missing", 5, None)
+            .incr(CollectionModel::KV, "kv_default", "missing", 5, None)
             .unwrap();
         assert_eq!(v, 5);
     }
@@ -4743,7 +4742,7 @@ mod tests {
         let ops = super::KvAtomicOps::new(&r);
 
         ops.set(
-            CollectionModel::Kv,
+            CollectionModel::KV,
             "kv_default",
             "profile",
             reddb_types::Value::text("alice"),
@@ -4751,14 +4750,14 @@ mod tests {
             false,
         )
         .unwrap();
-        ops.get(CollectionModel::Kv, "kv_default", "profile")
+        ops.get(CollectionModel::KV, "kv_default", "profile")
             .unwrap();
-        ops.delete(CollectionModel::Kv, "kv_default", "profile")
+        ops.delete(CollectionModel::KV, "kv_default", "profile")
             .unwrap();
-        ops.incr(CollectionModel::Kv, "kv_default", "hits", 1, None)
+        ops.incr(CollectionModel::KV, "kv_default", "hits", 1, None)
             .unwrap();
         ops.cas(
-            CollectionModel::Kv,
+            CollectionModel::KV,
             "kv_default",
             "profile",
             None,
@@ -4767,7 +4766,7 @@ mod tests {
         )
         .unwrap();
         ops.cas(
-            CollectionModel::Kv,
+            CollectionModel::KV,
             "kv_default",
             "profile",
             Some(&reddb_types::Value::text("different")),
@@ -4865,12 +4864,12 @@ mod tests {
         });
 
         assert_eq!(
-            ops.get(CollectionModel::Kv, "guarded_cache", "visible")
+            ops.get(CollectionModel::KV, "guarded_cache", "visible")
                 .expect("visible key"),
             None
         );
         assert_eq!(
-            ops.get(CollectionModel::Kv, "guarded_cache", "hidden")
+            ops.get(CollectionModel::KV, "guarded_cache", "hidden")
                 .expect("hidden key"),
             Some(Value::text("hidden"))
         );
@@ -4887,7 +4886,7 @@ mod tests {
             assert_eq!(r.stats().kv.watch_streams_active, 1);
 
             ops.set(
-                CollectionModel::Kv,
+                CollectionModel::KV,
                 "kv_default",
                 "watched",
                 reddb_types::Value::Integer(1),
@@ -4962,7 +4961,7 @@ mod tests {
         }
         runtime.inner.kv_tag_index.remove("inventory", "stock");
         assert_eq!(
-            ops.incr(CollectionModel::Kv, "inventory", "stock", -2, None)
+            ops.incr(CollectionModel::KV, "inventory", "stock", -2, None)
                 .expect("decrement"),
             5
         );
@@ -4975,7 +4974,7 @@ mod tests {
             ["current"]
         );
         assert_eq!(
-            ops.incr(CollectionModel::Kv, "inventory", "stock", 3, Some(120_000))
+            ops.incr(CollectionModel::KV, "inventory", "stock", 3, Some(120_000))
                 .expect("increment"),
             8
         );
@@ -5000,7 +4999,7 @@ mod tests {
         let ops = super::KvAtomicOps::new(&r);
 
         ops.set_with_tags_and_metadata_for_model(
-            CollectionModel::Kv,
+            CollectionModel::KV,
             "kv_default",
             "hits",
             reddb_types::Value::Integer(1),
@@ -5011,7 +5010,7 @@ mod tests {
         )
         .expect("seed put");
 
-        ops.incr(CollectionModel::Kv, "kv_default", "hits", 1, None)
+        ops.incr(CollectionModel::KV, "kv_default", "hits", 1, None)
             .expect("incr");
 
         assert_eq!(
@@ -5020,7 +5019,7 @@ mod tests {
             "INCR must not drop the key's tags"
         );
         let entity = ops
-            .get_entity(CollectionModel::Kv, "kv_default", "hits")
+            .get_entity(CollectionModel::KV, "kv_default", "hits")
             .expect("lookup")
             .expect("key still present");
         let metadata = r
@@ -5046,7 +5045,7 @@ mod tests {
         let ops = super::KvAtomicOps::new(&r);
 
         ops.set_with_tags_and_metadata_for_model(
-            CollectionModel::Kv,
+            CollectionModel::KV,
             "kv_default",
             "flag",
             reddb_types::Value::Integer(1),
@@ -5059,7 +5058,7 @@ mod tests {
 
         let (swapped, _) = ops
             .cas(
-                CollectionModel::Kv,
+                CollectionModel::KV,
                 "kv_default",
                 "flag",
                 Some(&reddb_types::Value::Integer(1)),
@@ -5075,7 +5074,7 @@ mod tests {
             "CAS must not drop the key's tags"
         );
         let entity = ops
-            .get_entity(CollectionModel::Kv, "kv_default", "flag")
+            .get_entity(CollectionModel::KV, "kv_default", "flag")
             .expect("lookup")
             .expect("key still present");
         let metadata = r
@@ -5096,12 +5095,12 @@ mod tests {
     fn incr_existing_integer_accumulates() {
         let r = rt();
         let ops = super::KvAtomicOps::new(&r);
-        ops.incr(CollectionModel::Kv, "kv_default", "ctr", 1, None)
+        ops.incr(CollectionModel::KV, "kv_default", "ctr", 1, None)
             .unwrap();
-        ops.incr(CollectionModel::Kv, "kv_default", "ctr", 1, None)
+        ops.incr(CollectionModel::KV, "kv_default", "ctr", 1, None)
             .unwrap();
         let v = ops
-            .incr(CollectionModel::Kv, "kv_default", "ctr", 1, None)
+            .incr(CollectionModel::KV, "kv_default", "ctr", 1, None)
             .unwrap();
         assert_eq!(v, 3);
     }
@@ -5110,10 +5109,10 @@ mod tests {
     fn decr_via_negative_by() {
         let r = rt();
         let ops = super::KvAtomicOps::new(&r);
-        ops.incr(CollectionModel::Kv, "kv_default", "stock", 10, None)
+        ops.incr(CollectionModel::KV, "kv_default", "stock", 10, None)
             .unwrap();
         let v = ops
-            .incr(CollectionModel::Kv, "kv_default", "stock", -3, None)
+            .incr(CollectionModel::KV, "kv_default", "stock", -3, None)
             .unwrap();
         assert_eq!(v, 7);
     }
@@ -5134,7 +5133,7 @@ mod tests {
                 let ops = super::KvAtomicOps::new(&runtime);
                 barrier.wait();
                 for _ in 0..ITERS {
-                    ops.incr(CollectionModel::Kv, "kv_default", "counter", 1, None)
+                    ops.incr(CollectionModel::KV, "kv_default", "counter", 1, None)
                         .unwrap();
                 }
             }));
@@ -5146,7 +5145,7 @@ mod tests {
 
         let ops = super::KvAtomicOps::new(&runtime);
         assert_eq!(
-            ops.get(CollectionModel::Kv, "kv_default", "counter")
+            ops.get(CollectionModel::KV, "kv_default", "counter")
                 .unwrap(),
             Some(reddb_types::Value::Integer((THREADS * ITERS) as i64))
         );
@@ -5157,7 +5156,7 @@ mod tests {
         let r = rt();
         let ops = super::KvAtomicOps::new(&r);
         ops.set(
-            CollectionModel::Kv,
+            CollectionModel::KV,
             "kv_default",
             "name",
             reddb_types::Value::text("alice"),
@@ -5166,7 +5165,7 @@ mod tests {
         )
         .unwrap();
         let err = ops
-            .incr(CollectionModel::Kv, "kv_default", "name", 1, None)
+            .incr(CollectionModel::KV, "kv_default", "name", 1, None)
             .unwrap_err();
         assert!(err.to_string().contains("non-integer"));
     }
@@ -5178,7 +5177,7 @@ mod tests {
         let r = rt();
         let ops = super::KvAtomicOps::new(&r);
         ops.set(
-            CollectionModel::Kv,
+            CollectionModel::KV,
             "kv_default",
             "lock",
             reddb_types::Value::text("free"),
@@ -5188,7 +5187,7 @@ mod tests {
         .unwrap();
         let (ok, prev) = ops
             .cas(
-                CollectionModel::Kv,
+                CollectionModel::KV,
                 "kv_default",
                 "lock",
                 Some(&reddb_types::Value::text("free")),
@@ -5200,7 +5199,7 @@ mod tests {
         assert_eq!(prev, Some(reddb_types::Value::text("free")));
         // Value actually changed.
         assert_eq!(
-            ops.get(CollectionModel::Kv, "kv_default", "lock").unwrap(),
+            ops.get(CollectionModel::KV, "kv_default", "lock").unwrap(),
             Some(reddb_types::Value::text("held"))
         );
     }
@@ -5213,7 +5212,7 @@ mod tests {
         let runtime = std::sync::Arc::new(rt());
         let ops = super::KvAtomicOps::new(&runtime);
         ops.set(
-            CollectionModel::Kv,
+            CollectionModel::KV,
             "kv_default",
             "cas_counter",
             reddb_types::Value::Integer(0),
@@ -5238,7 +5237,7 @@ mod tests {
                     start_round.wait();
                     let (ok, _) = ops
                         .cas(
-                            CollectionModel::Kv,
+                            CollectionModel::KV,
                             "kv_default",
                             "cas_counter",
                             Some(&reddb_types::Value::Integer(round as i64)),
@@ -5260,7 +5259,7 @@ mod tests {
 
         assert_eq!(successes.load(std::sync::atomic::Ordering::SeqCst), ROUNDS);
         assert_eq!(
-            ops.get(CollectionModel::Kv, "kv_default", "cas_counter")
+            ops.get(CollectionModel::KV, "kv_default", "cas_counter")
                 .unwrap(),
             Some(reddb_types::Value::Integer(ROUNDS as i64))
         );
@@ -5271,7 +5270,7 @@ mod tests {
         let r = rt();
         let ops = super::KvAtomicOps::new(&r);
         ops.set(
-            CollectionModel::Kv,
+            CollectionModel::KV,
             "kv_default",
             "lock",
             reddb_types::Value::text("free"),
@@ -5281,7 +5280,7 @@ mod tests {
         .unwrap();
         let (ok, current) = ops
             .cas(
-                CollectionModel::Kv,
+                CollectionModel::KV,
                 "kv_default",
                 "lock",
                 Some(&reddb_types::Value::text("held")),
@@ -5293,7 +5292,7 @@ mod tests {
         assert_eq!(current, Some(reddb_types::Value::text("free")));
         // Value unchanged.
         assert_eq!(
-            ops.get(CollectionModel::Kv, "kv_default", "lock").unwrap(),
+            ops.get(CollectionModel::KV, "kv_default", "lock").unwrap(),
             Some(reddb_types::Value::text("free"))
         );
     }
@@ -5304,7 +5303,7 @@ mod tests {
         let ops = super::KvAtomicOps::new(&r);
         let (ok, prev) = ops
             .cas(
-                CollectionModel::Kv,
+                CollectionModel::KV,
                 "kv_default",
                 "new_key",
                 None,
@@ -5315,7 +5314,7 @@ mod tests {
         assert!(ok);
         assert_eq!(prev, None);
         assert_eq!(
-            ops.get(CollectionModel::Kv, "kv_default", "new_key")
+            ops.get(CollectionModel::KV, "kv_default", "new_key")
                 .unwrap(),
             Some(reddb_types::Value::text("created"))
         );
@@ -5326,7 +5325,7 @@ mod tests {
         let r = rt();
         let ops = super::KvAtomicOps::new(&r);
         ops.set(
-            CollectionModel::Kv,
+            CollectionModel::KV,
             "kv_default",
             "taken",
             reddb_types::Value::text("worker-1"),
@@ -5336,7 +5335,7 @@ mod tests {
         .unwrap();
         let (ok, current) = ops
             .cas(
-                CollectionModel::Kv,
+                CollectionModel::KV,
                 "kv_default",
                 "taken",
                 None,
@@ -5442,7 +5441,7 @@ mod tests {
         let mut stream = r.kv_watch_subscribe("kv_default", "seq", None);
 
         ops.set(
-            CollectionModel::Kv,
+            CollectionModel::KV,
             "kv_default",
             "seq",
             reddb_types::Value::Integer(1),
@@ -5450,12 +5449,12 @@ mod tests {
             false,
         )
         .unwrap();
-        ops.incr(CollectionModel::Kv, "kv_default", "seq", 1, None)
+        ops.incr(CollectionModel::KV, "kv_default", "seq", 1, None)
             .unwrap();
-        ops.delete(CollectionModel::Kv, "kv_default", "seq")
+        ops.delete(CollectionModel::KV, "kv_default", "seq")
             .unwrap();
         ops.set(
-            CollectionModel::Kv,
+            CollectionModel::KV,
             "kv_default",
             "seq",
             reddb_types::Value::Integer(9),
@@ -5499,7 +5498,7 @@ mod tests {
         let mut stream = r.kv_watch_subscribe_prefix("kv_default", "acct:", None);
 
         ops.set(
-            CollectionModel::Kv,
+            CollectionModel::KV,
             "kv_default",
             "acct:1",
             reddb_types::Value::Integer(1),
@@ -5508,7 +5507,7 @@ mod tests {
         )
         .unwrap();
         ops.set(
-            CollectionModel::Kv,
+            CollectionModel::KV,
             "kv_default",
             "session:1",
             reddb_types::Value::Integer(2),
@@ -5517,7 +5516,7 @@ mod tests {
         )
         .unwrap();
         ops.set(
-            CollectionModel::Kv,
+            CollectionModel::KV,
             "kv_default",
             "acct:2",
             reddb_types::Value::Integer(3),
@@ -5542,7 +5541,7 @@ mod tests {
         let mut last_seen_lsn = 0;
         for value in 0..5 {
             ops.set(
-                CollectionModel::Kv,
+                CollectionModel::KV,
                 "kv_default",
                 "resume",
                 reddb_types::Value::Integer(value),
@@ -5556,7 +5555,7 @@ mod tests {
 
         for value in 5..55 {
             ops.set(
-                CollectionModel::Kv,
+                CollectionModel::KV,
                 "kv_default",
                 "resume",
                 reddb_types::Value::Integer(value),
@@ -5596,7 +5595,7 @@ mod tests {
 
         for value in 0..1_200 {
             ops.set(
-                CollectionModel::Kv,
+                CollectionModel::KV,
                 "kv_default",
                 "slow",
                 reddb_types::Value::Integer(value),

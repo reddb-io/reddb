@@ -80,7 +80,7 @@ impl RedDBServer {
         let increment = |rt: &RedDBRuntime| {
             crate::runtime::impl_kv::KvAtomicOps::new(rt)
                 .incr(
-                    crate::catalog::CollectionModel::Kv,
+                    crate::catalog::CollectionModel::KV,
                     "rest_counters",
                     key,
                     1,

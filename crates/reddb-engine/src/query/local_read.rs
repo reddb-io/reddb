@@ -180,7 +180,7 @@ pub(crate) fn query_store_stream(
             query.table
         ))
     })?;
-    if contract.declared_model != CollectionModel::Table
+    if contract.declared_model != CollectionModel::TABLE
         || contract.default_ttl_ms.is_some()
         || contract.retention_duration_ms.is_some()
     {
@@ -248,7 +248,7 @@ fn execute_resident_query(
             query.table
         ))
     })?;
-    if contract.declared_model != CollectionModel::Table
+    if contract.declared_model != CollectionModel::TABLE
         || contract.default_ttl_ms.is_some()
         || contract.retention_duration_ms.is_some()
     {

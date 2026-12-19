@@ -344,7 +344,7 @@ impl RedDBRuntime {
             .db()
             .collection_contract_arc(collection)
             .is_some_and(|contract| {
-                contract.declared_model == crate::catalog::CollectionModel::Table
+                contract.declared_model == crate::catalog::CollectionModel::TABLE
             });
         if is_table {
             let mut table = crate::auth::policies::ResourceRef::new("table", collection);
@@ -414,7 +414,7 @@ impl RedDBRuntime {
                 .snapshot()
                 .collection_contract(table)
                 .is_some_and(|contract| {
-                    contract.declared_model == crate::catalog::CollectionModel::Vault
+                    contract.declared_model == crate::catalog::CollectionModel::VAULT
                 })
         }) {
             return Err(RedDBError::Query(

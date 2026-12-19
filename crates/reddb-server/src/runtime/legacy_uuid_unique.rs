@@ -32,7 +32,7 @@ impl RedDBRuntime {
         let mut conflicts = BTreeMap::new();
         let mut publish_catalog = false;
         for contract in self.db().collection_contracts() {
-            if contract.declared_model != crate::catalog::CollectionModel::Table
+            if contract.declared_model != crate::catalog::CollectionModel::TABLE
                 || !contract
                     .declared_columns
                     .iter()

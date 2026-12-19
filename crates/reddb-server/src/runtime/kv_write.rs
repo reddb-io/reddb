@@ -10,11 +10,11 @@ use reddb_types::Value;
 pub(crate) fn atomic_available(runtime: &RedDBRuntime, collection: &str) -> RedDBResult<bool> {
     Ok(runtime.current_xid().is_none()
         && !crate::storage::UnifiedStore::deferred_store_wal_capture_active()
-        && !super::kv_read::is_versioned(runtime, CollectionModel::Kv, collection)?
+        && !super::kv_read::is_versioned(runtime, CollectionModel::KV, collection)?
         && runtime
             .db()
             .collection_contract_arc(collection)
-            .is_some_and(|contract| contract.declared_model == CollectionModel::Kv))
+            .is_some_and(|contract| contract.declared_model == CollectionModel::KV))
 }
 
 pub(crate) fn create(
@@ -40,12 +40,12 @@ pub(super) fn create_returning_id(
     let contract = CollectionContractWriteEnforcer::new(runtime, &db, &input.collection);
     let vault = db
         .collection_contract_arc(&input.collection)
-        .is_some_and(|contract| contract.declared_model == CollectionModel::Vault);
+        .is_some_and(|contract| contract.declared_model == CollectionModel::VAULT);
     let value = if vault {
-        contract.ensure_model(CollectionModel::Vault)?;
+        contract.ensure_model(CollectionModel::VAULT)?;
         runtime.seal_vault_value(&input.collection, input.value)?
     } else {
-        contract.ensure_model(CollectionModel::Kv)?;
+        contract.ensure_model(CollectionModel::KV)?;
         input.value
     };
     let fields = vec![
@@ -92,7 +92,7 @@ mod tests {
             .db()
             .collection_contract("changed")
             .expect("contract");
-        contract.declared_model = CollectionModel::Table;
+        contract.declared_model = CollectionModel::TABLE;
         runtime
             .db()
             .save_collection_contract(contract)

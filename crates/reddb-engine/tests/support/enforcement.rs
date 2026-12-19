@@ -347,13 +347,13 @@ fn models_and_vector_dimensions() {
     let mut contract = contract();
     contract.declared_model = CollectionModel::Document;
     assert!(matches!(
-        CollectionContractEnforcer::new(&contract).ensure_model(CollectionModel::Graph),
+        CollectionContractEnforcer::new(&contract).ensure_model(CollectionModel::GRAPH),
         Err(ContractError::InvalidOperation(_))
     ));
     contract.origin = ContractOrigin::Implicit;
     contract.schema_mode = SchemaMode::Dynamic;
     assert!(CollectionContractEnforcer::new(&contract)
-        .ensure_model(CollectionModel::Graph)
+        .ensure_model(CollectionModel::GRAPH)
         .is_ok());
     contract.vector_dimension = Some(3);
     let enforcer = CollectionContractEnforcer::new(&contract);

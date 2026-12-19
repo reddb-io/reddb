@@ -135,10 +135,10 @@ pub(super) fn update_target_contract_is_advisory(
 
 pub(super) fn update_target_model(target: UpdateTarget) -> crate::catalog::CollectionModel {
     match target {
-        UpdateTarget::Rows => crate::catalog::CollectionModel::Table,
+        UpdateTarget::Rows => crate::catalog::CollectionModel::TABLE,
         UpdateTarget::Documents => crate::catalog::CollectionModel::Document,
-        UpdateTarget::Kv => crate::catalog::CollectionModel::Kv,
-        UpdateTarget::Nodes | UpdateTarget::Edges => crate::catalog::CollectionModel::Graph,
+        UpdateTarget::Kv => crate::catalog::CollectionModel::KV,
+        UpdateTarget::Nodes | UpdateTarget::Edges => crate::catalog::CollectionModel::GRAPH,
     }
 }
 
@@ -146,22 +146,27 @@ pub(super) fn update_target_allows_model(
     declared_model: crate::catalog::CollectionModel,
     requested_model: crate::catalog::CollectionModel,
 ) -> bool {
+    use crate::catalog::CollectionModel;
     declared_model == requested_model
+        || (declared_model.is_table() && requested_model == CollectionModel::TABLE)
+        || (declared_model.is_graph() && requested_model == CollectionModel::GRAPH)
 }
 
 pub(super) fn update_model_name(model: crate::catalog::CollectionModel) -> &'static str {
     match model {
-        crate::catalog::CollectionModel::Table => "table",
+        crate::catalog::CollectionModel::TABLE => "table",
+        crate::catalog::CollectionModel::LEDGER => "ledger",
         crate::catalog::CollectionModel::Document => "document",
-        crate::catalog::CollectionModel::Graph => "graph",
+        crate::catalog::CollectionModel::GRAPH => "graph",
+        crate::catalog::CollectionModel::TREE => "tree",
         crate::catalog::CollectionModel::Vector => "vector",
-        crate::catalog::CollectionModel::Kv => "kv",
-        crate::catalog::CollectionModel::Config => "config",
-        crate::catalog::CollectionModel::Vault => "vault",
-        crate::catalog::CollectionModel::TimeSeries => "timeseries",
+        crate::catalog::CollectionModel::KV => "kv",
+        crate::catalog::CollectionModel::CONFIG => "config",
+        crate::catalog::CollectionModel::VAULT => "vault",
+        crate::catalog::CollectionModel::TIME_SERIES => "timeseries",
         crate::catalog::CollectionModel::Queue => "queue",
         crate::catalog::CollectionModel::Stream => "stream",
-        crate::catalog::CollectionModel::Metrics => "metrics",
+        crate::catalog::CollectionModel::METRICS => "metrics",
     }
 }
 
@@ -179,7 +184,7 @@ pub(super) fn ensure_graph_insert_contract(
             )
         );
         if advisory_implicit_dynamic
-            || contract.declared_model == crate::catalog::CollectionModel::Graph
+            || contract.declared_model == crate::catalog::CollectionModel::GRAPH
         {
             return Ok(());
         }
@@ -198,8 +203,7 @@ pub(super) fn ensure_graph_insert_contract(
         name: collection.to_string(),
         description: None,
         description_generated: false,
-        declared_model: crate::catalog::CollectionModel::Graph,
-        table_profile: crate::catalog::TableProfile::Standard,
+        declared_model: crate::catalog::CollectionModel::GRAPH,
         schema_mode: crate::catalog::SchemaMode::Dynamic,
         origin: crate::physical::ContractOrigin::Implicit,
         version: 1,

@@ -1753,7 +1753,7 @@ fn try_execute_direct_table_radix_join(
         return Ok(None);
     };
     let contract_clean = |c: &crate::physical::CollectionContract| -> bool {
-        c.declared_model == crate::catalog::CollectionModel::Table
+        c.declared_model == crate::catalog::CollectionModel::TABLE
             && !c.declared_columns.is_empty()
             && !c
                 .declared_columns
@@ -1829,11 +1829,7 @@ fn try_execute_direct_table_radix_join(
     };
 
     let projections = effective_join_projections(query);
-    if projections.is_empty()
-        || projections
-            .iter()
-            .any(|p| matches!(p, Projection::All))
-    {
+    if projections.is_empty() || projections.iter().any(|p| matches!(p, Projection::All)) {
         return Ok(None);
     }
 
@@ -2263,7 +2259,7 @@ fn try_execute_direct_table_join_aggregate(
         return Ok(None);
     };
     let contract_clean = |c: &crate::physical::CollectionContract| -> bool {
-        c.declared_model == crate::catalog::CollectionModel::Table
+        c.declared_model == crate::catalog::CollectionModel::TABLE
             && !c.declared_columns.is_empty()
             && !c
                 .declared_columns
@@ -2559,7 +2555,10 @@ fn try_execute_direct_table_join_aggregate(
                 let func = base_function_name(name);
                 // Guard against complex expressions in return_items (e.g. SUM(a + b)).
                 if let Some(SelectItem::Expr {
-                    expr: Expr::FunctionCall { args: expr_args, .. },
+                    expr:
+                        Expr::FunctionCall {
+                            args: expr_args, ..
+                        },
                     ..
                 }) = item
                 {
