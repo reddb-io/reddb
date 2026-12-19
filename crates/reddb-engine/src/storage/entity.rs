@@ -537,27 +537,34 @@ impl EmbeddingSlot {
     }
 }
 
-/// A unified entity that can represent any storage type
+/// A unified entity that can represent any storage type.
+///
+/// Laid out with `#[repr(C)]` hot/cold field splitting so every scan-hot
+/// visibility, identity, and field-bloom probe (`id`, `xmin`, `xmax`,
+/// `field_bloom`, `logical_id_raw` = 40 bytes) sits inside the **first single
+/// 64-byte L1 cache line** before warm payload (`data`, `kind`) or cold audit
+/// metadata (`sequence_id`, `created_at`, `updated_at`, `aux`) is ever touched.
+#[repr(C)]
 #[derive(Debug, Clone)]
 pub struct UnifiedEntity {
-    /// Unique entity identifier
+    /// Unique entity identifier (hot L1 line, bytes 0..8)
     pub id: EntityId,
-    /// Compact encoding of the stable user-visible identity shared by all
-    /// physical versions (`0` => `None` unless `aux.explicit_zero_logical_id`
-    /// is set; nonzero `n` => `Some(EntityId::new(n))`). Saves 8 B inline vs
-    /// `Option<EntityId>` (16 B) on every entity.
-    logical_id_raw: u64,
-    /// What kind of entity this is
-    pub kind: EntityKind,
-    /// Creation timestamp
-    pub created_at: u64,
-    /// Last update timestamp
-    pub updated_at: u64,
-    /// The actual data content
-    pub data: EntityData,
-    /// Sequence ID for ordering/versioning
-    pub sequence_id: u64,
-    /// Field-name bloom filter (u64, zero-allocation).
+    /// MVCC creation transaction ID (hot L1 line, bytes 8..16).
+    ///
+    /// `0` means "pre-MVCC" / auto-commit — visible to every snapshot. When
+    /// a BEGIN-wrapped INSERT runs, it stamps `xmin` with the transaction's
+    /// snapshot id so other concurrent transactions only see the row after
+    /// the writer commits (snapshot isolation semantics).
+    ///
+    /// Visibility rule: `xmin <= snapshot.xid && (xmax == 0 || xmax > snapshot.xid)`.
+    pub xmin: u64,
+    /// MVCC deletion transaction ID (hot L1 line, bytes 16..24).
+    ///
+    /// `0` means "live". Set to the deleting transaction's snapshot id on
+    /// DELETE/UPDATE (row is kept until VACUUM reclaims it). Snapshots with
+    /// `xid < xmax` still see the row; newer snapshots skip it.
+    pub xmax: u64,
+    /// Field-name bloom filter (hot L1 line, bytes 24..32, zero-allocation).
     ///
     /// Each bit encodes one possible mid-character value: for field name `n`
     /// the bit position is `n.as_bytes()[n.len()/2] & 63`. OR of all user
@@ -568,23 +575,23 @@ pub struct UnifiedEntity {
     /// at compile time. If `entity.field_bloom & required_bloom != required_bloom`,
     /// the entity cannot match and is skipped before any HashMap probe.
     pub field_bloom: u64,
-    /// MVCC creation transaction ID (Phase 2.3 PG parity).
-    ///
-    /// `0` means "pre-MVCC" / auto-commit — visible to every snapshot. When
-    /// a BEGIN-wrapped INSERT runs, it stamps `xmin` with the transaction's
-    /// snapshot id so other concurrent transactions only see the row after
-    /// the writer commits (snapshot isolation semantics).
-    ///
-    /// Visibility rule: `xmin <= snapshot.xid && (xmax == 0 || xmax > snapshot.xid)`.
-    pub xmin: u64,
-    /// MVCC deletion transaction ID (Phase 2.3 PG parity).
-    ///
-    /// `0` means "live". Set to the deleting transaction's snapshot id on
-    /// DELETE/UPDATE (row is kept until VACUUM reclaims it). Snapshots with
-    /// `xid < xmax` still see the row; newer snapshots skip it.
-    pub xmax: u64,
+    /// Compact encoding of the stable user-visible identity shared by all
+    /// physical versions (hot L1 line, bytes 32..40; `0` => `None` unless
+    /// `aux.explicit_zero_logical_id` is set; nonzero `n` => `Some(EntityId::new(n))`).
+    /// Saves 8 B inline vs `Option<EntityId>` (16 B) on every entity.
+    logical_id_raw: u64,
+    /// The actual data content (warm)
+    pub data: EntityData,
+    /// What kind of entity this is (warm)
+    pub kind: EntityKind,
+    /// Sequence ID for ordering/versioning (cold)
+    pub sequence_id: u64,
+    /// Creation timestamp (cold)
+    pub created_at: u64,
+    /// Last update timestamp (cold)
+    pub updated_at: u64,
     /// Optional auxiliary data (embeddings, cross-refs).
-    /// None for most table rows — saves 40 bytes/entity.
+    /// None for most table rows — saves 40 bytes/entity (cold).
     aux: Option<Box<EntityAux>>,
 }
 
@@ -1352,5 +1359,16 @@ mod tests {
         assert_eq!(entity.embeddings().len(), 1);
         assert!(entity.get_embedding("content").is_some());
         assert!(entity.get_embedding("summary").is_none());
+    }
+
+    #[test]
+    fn unified_entity_packs_hot_scan_header_inside_first_cache_line() {
+        assert_eq!(std::mem::offset_of!(UnifiedEntity, id), 0);
+        assert_eq!(std::mem::offset_of!(UnifiedEntity, xmin), 8);
+        assert_eq!(std::mem::offset_of!(UnifiedEntity, xmax), 16);
+        assert_eq!(std::mem::offset_of!(UnifiedEntity, field_bloom), 24);
+        assert_eq!(std::mem::offset_of!(UnifiedEntity, logical_id_raw), 32);
+        // Entire 40-byte hot header fits inside the first 64-byte L1 cache line.
+        assert!(std::mem::offset_of!(UnifiedEntity, logical_id_raw) + 8 <= 64);
     }
 }

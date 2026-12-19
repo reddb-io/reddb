@@ -324,6 +324,26 @@ impl Default for CachePaddedMutex {
     }
 }
 
+/// Cache-line-padded wrapper (`#[repr(align(64))]`) preventing cross-core L1/L2
+/// false sharing between write-hot atomic counters and read-hot segment locks.
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
+impl<T> CachePadded<T> {
+    const fn new(value: T) -> Self {
+        Self(value)
+    }
+}
+
+impl<T> std::ops::Deref for CachePadded<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 /// Number of primary-key hash stripes for single-row constraint admission.
 /// Power of two so stripe selection is a single bitmask after hashing.
 pub const ROW_CONSTRAINT_STRIPES: usize = 64;
@@ -344,20 +364,22 @@ pub struct SegmentManager {
     config: ManagerConfig,
     /// Next segment ID counter
     next_segment_id: AtomicU64,
-    /// Next entity ID counter
-    next_entity_id: AtomicU64,
-    next_sequence_id: AtomicU64,
+    /// Write-hot atomic counters isolated on dedicated 64-byte cache lines so
+    /// concurrent inserts/deletes never bounce the L1 lines holding `growing`
+    /// or `sealed` read locks.
+    next_entity_id: CachePadded<AtomicU64>,
+    next_sequence_id: CachePadded<AtomicU64>,
     /// Per-table auto-increment row ID (1, 2, 3... per collection)
-    next_row_id: AtomicU64,
+    next_row_id: CachePadded<AtomicU64>,
     /// Hot-path entity counter — lock-free, updated by every insert/delete.
     /// Replaces stats.total_entities on the write path to eliminate a lock
     /// acquisition per row (from 4 lock ops per insert → 2).
-    total_entities_atomic: AtomicU64,
+    total_entities_atomic: CachePadded<AtomicU64>,
     sealed_row_count: Arc<parking_lot::Mutex<super::segment::SealedRowCount>>,
-    /// Currently active growing segment
-    growing: RwLock<Option<Arc<RwLock<GrowingSegment>>>>,
+    /// Currently active growing segment (cache-line isolated from write counters)
+    growing: CachePadded<RwLock<Option<Arc<RwLock<GrowingSegment>>>>>,
     /// Sealed segments (immutable, queryable)
-    sealed: RwLock<Vec<Arc<RwLock<GrowingSegment>>>>,
+    sealed: CachePadded<RwLock<Vec<Arc<RwLock<GrowingSegment>>>>>,
     /// Retired sources still owned by readers. Weak handles never prolong payload lifetime.
     retired: RwLock<Vec<Weak<RwLock<GrowingSegment>>>>,
     /// Payload and resident bytes of the last sample `memory_usage` could
@@ -428,13 +450,13 @@ impl SegmentManager {
             collection: collection.into(),
             config,
             next_segment_id: AtomicU64::new(1),
-            next_entity_id: AtomicU64::new(1),
-            next_sequence_id: AtomicU64::new(0),
-            next_row_id: AtomicU64::new(1),
-            total_entities_atomic: AtomicU64::new(0),
+            next_entity_id: CachePadded::new(AtomicU64::new(1)),
+            next_sequence_id: CachePadded::new(AtomicU64::new(0)),
+            next_row_id: CachePadded::new(AtomicU64::new(1)),
+            total_entities_atomic: CachePadded::new(AtomicU64::new(0)),
             sealed_row_count: Default::default(),
-            growing: RwLock::new(None),
-            sealed: RwLock::new(Vec::new()),
+            growing: CachePadded::new(RwLock::new(None)),
+            sealed: CachePadded::new(RwLock::new(Vec::new())),
             retired: RwLock::new(Vec::new()),
             memory_sample: (AtomicU64::new(0), AtomicU64::new(0)),
             archived: RwLock::new(Vec::new()),

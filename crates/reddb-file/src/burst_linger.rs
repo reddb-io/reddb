@@ -4,11 +4,15 @@
 //! multi-writer disk write amplification:
 //!
 //! - **Lone writer / idle session**: pays **0 µs** linger (`Duration::ZERO`).
-//! - **Active concurrent burst**: opens a bounded sub-millisecond micro-linger
-//!   scaled to `ewma_fsync_us / 3` (`60–250 µs` on NVMe/SSD, up to `3 ms` on
-//!   slow microSD/network media) and exits **immediately** as soon as either
-//!   the predicted concurrent writer count (`target_statements`) or a full
-//!   4 KiB physical NVMe sector (`target_bytes`) is staged.
+//! - **Fast NVMe/SSD (`ewma_fsync_us < 800 µs`)**: pays **0 µs** artificial
+//!   timer linger (`Duration::ZERO`) — natural in-flight `fdatasync`
+//!   piggybacking already coalesces closed-loop concurrent writers without
+//!   injecting Little's Law idle wait or kernel timer slack.
+//! - **Slow media (`ewma_fsync_us >= 800 µs`, e.g. microSD, HDD, network)**:
+//!   during an active concurrent burst, opens a bounded adaptive window scaled
+//!   to `ewma_fsync_us / 3` (up to `3 ms`) and exits **immediately** as soon
+//!   as either the predicted concurrent writer count (`target_statements`) or
+//!   a full 4 KiB physical sector (`target_bytes`) is staged.
 //! - **Burst decay**: smoothly decays back to `0 µs` within 2–3 solitary
 //!   flushes or after a brief idle gap (`>= 5 ms`).
 //!
@@ -36,10 +40,11 @@ const MAX_PREDICTED_WRITERS: usize = 32;
 pub const DEFAULT_SECTOR_TARGET_BYTES: u64 = 4096;
 
 const MIN_ADAPTIVE_LINGER_US: u64 = 60;
-const COLD_BURST_LINGER_US: u64 = 120;
-const MAX_FAST_ADAPTIVE_LINGER_US: u64 = 250;
 const MAX_SLOW_ADAPTIVE_LINGER_US: u64 = 3_000;
-const FAST_STORAGE_FSYNC_US_THRESHOLD: u64 = 1_500;
+/// Below 800 µs per `fdatasync` (NVMe / fast local SSD), in-flight flush
+/// piggybacking already coalesces closed-loop concurrent writers for free;
+/// artificial timer sleeps only add dead idle latency and kernel timer slack.
+const FAST_NVME_NO_LINGER_FSYNC_US: u64 = 800;
 const ADAPTIVE_WINDOW_CEILING: Duration = Duration::from_millis(5);
 
 const MIN_BURST_HOLD_NS: u64 = 5_000_000; // 5 ms
@@ -180,24 +185,21 @@ impl BurstLingerPredictor {
         } else {
             let cap_us = window_cap.as_micros().min(u64::MAX as u128) as u64;
             let fsync_us = self.ewma_fsync_us.load(Ordering::Relaxed);
-            let linger_us = if fsync_us == 0 {
-                COLD_BURST_LINGER_US.min(cap_us)
-            } else if fsync_us <= FAST_STORAGE_FSYNC_US_THRESHOLD {
-                // Fast NVMe/SSD: linger at most ~1/3 of a single fsync
-                // (`60–250 µs`), capturing returning peers into one 4 KiB FUA
-                // without adding a full fsync of tail latency.
-                (fsync_us / 3)
-                    .clamp(MIN_ADAPTIVE_LINGER_US, MAX_FAST_ADAPTIVE_LINGER_US)
-                    .min(cap_us)
+            if fsync_us < FAST_NVME_NO_LINGER_FSYNC_US {
+                // Fast NVMe/SSD (`< 800 µs` or unmeasured cold wave): natural
+                // in-flight `fdatasync` piggybacking coalesces concurrent
+                // writers without adding timer-slack idle stalls.
+                Duration::ZERO
             } else {
-                // Slow microSD/network mount: amortize concurrent bursts across
-                // a wider adaptive window bounded by both `fsync_us / 3` and
-                // the caller's configured cap.
-                (fsync_us / 3)
+                // Slow microSD/HDD/network mount (`>= 800 µs` fsync): amortize
+                // concurrent bursts across a bounded adaptive window
+                // (`fsync_us / 3`, capped by `MAX_SLOW_ADAPTIVE_LINGER_US` and
+                // the caller's window cap).
+                let linger_us = (fsync_us / 3)
                     .clamp(MIN_ADAPTIVE_LINGER_US, MAX_SLOW_ADAPTIVE_LINGER_US)
-                    .min(cap_us)
-            };
-            Duration::from_micros(linger_us)
+                    .min(cap_us);
+                Duration::from_micros(linger_us)
+            }
         };
 
         LingerDecision {
@@ -330,16 +332,14 @@ mod tests {
     }
 
     #[test]
-    fn nvme_burst_ramps_target_and_exits_early_at_sector_or_target() {
-        let predictor = BurstLingerPredictor::new();
+    fn fast_nvme_skips_artificial_timer_linger_while_slow_media_exits_early_at_sector_or_target() {
+        // 1. Fast NVMe (360 µs < 800 µs): natural in-flight piggybacking only -> 0 µs timer linger.
+        let nvme = BurstLingerPredictor::new();
         let start = Instant::now();
-        // Wave 0: 1 flushed, 7 queued behind it on a 360 µs NVMe FUA.
-        predictor.record_flush(1, 7, Duration::from_micros(360), start);
-        assert!(predictor.predicted_writers() >= 4);
-        assert_eq!(predictor.ewma_fsync_us(), 360);
-
-        // First returning thread arrives with 1 small 256 B write -> bounded sub-ms linger.
-        let d1 = predictor.decide(
+        nvme.record_flush(1, 7, Duration::from_micros(360), start);
+        assert!(nvme.predicted_writers() >= 4);
+        assert_eq!(nvme.ewma_fsync_us(), 360);
+        let d_nvme = nvme.decide(
             start + Duration::from_micros(50),
             1,
             256,
@@ -347,29 +347,45 @@ mod tests {
             1024 * 1024,
             Duration::from_micros(200),
         );
+        assert!(d_nvme.target_statements >= 4);
+        assert_eq!(d_nvme.target_bytes, DEFAULT_SECTOR_TARGET_BYTES);
+        assert_eq!(d_nvme.max_linger, Duration::ZERO);
+
+        // 2. Slower media (1200 µs >= 800 µs): adaptive linger engages and exits
+        // immediately once either 4 KiB or target_statements is staged.
+        let slow = BurstLingerPredictor::new();
+        slow.record_flush(1, 7, Duration::from_micros(1_200), start);
+        let d1 = slow.decide(
+            start + Duration::from_micros(50),
+            1,
+            256,
+            128,
+            1024 * 1024,
+            Duration::from_micros(1_000),
+        );
         assert!(d1.target_statements >= 4);
         assert_eq!(d1.target_bytes, DEFAULT_SECTOR_TARGET_BYTES);
-        assert_eq!(d1.max_linger, Duration::from_micros(120));
+        assert_eq!(d1.max_linger, Duration::from_micros(400));
 
         // Once 4 KiB sector is filled, flush immediately even before target_statements.
-        let d_sector = predictor.decide(
+        let d_sector = slow.decide(
             start + Duration::from_micros(60),
             2,
             DEFAULT_SECTOR_TARGET_BYTES,
             128,
             1024 * 1024,
-            Duration::from_micros(200),
+            Duration::from_micros(1_000),
         );
         assert_eq!(d_sector.max_linger, Duration::ZERO);
 
         // Once target_statements is reached, flush immediately even with small bytes.
-        let d_stmts = predictor.decide(
+        let d_stmts = slow.decide(
             start + Duration::from_micros(60),
             d1.target_statements,
             512,
             128,
             1024 * 1024,
-            Duration::from_micros(200),
+            Duration::from_micros(1_000),
         );
         assert_eq!(d_stmts.max_linger, Duration::ZERO);
     }
@@ -378,7 +394,18 @@ mod tests {
     fn burst_decays_back_to_zero_linger_after_idle_or_solitary_flushes() {
         let predictor = BurstLingerPredictor::new();
         let t0 = Instant::now();
-        predictor.record_flush(8, 0, Duration::from_micros(360), t0);
+        predictor.record_flush(8, 0, Duration::from_micros(1_500), t0);
+
+        // Active burst on slow media (> 800 µs) initially requests adaptive linger.
+        let during_burst = predictor.decide(
+            t0 + Duration::from_micros(100),
+            1,
+            256,
+            128,
+            1024 * 1024,
+            Duration::from_micros(1_000),
+        );
+        assert!(during_burst.max_linger > Duration::ZERO);
 
         // Idle past hold window -> immediate lone-writer 0 µs.
         let after_idle = predictor.decide(
@@ -387,18 +414,18 @@ mod tests {
             256,
             128,
             1024 * 1024,
-            Duration::from_micros(200),
+            Duration::from_micros(1_000),
         );
         assert_eq!(after_idle.max_linger, Duration::ZERO);
 
         // Sustained solitary flushes also decay back to 0 µs within a few waves.
-        predictor.record_flush(8, 0, Duration::from_micros(360), t0);
+        predictor.record_flush(8, 0, Duration::from_micros(1_500), t0);
         let mut t = t0;
         for _ in 0..4 {
-            t += Duration::from_micros(400);
-            predictor.record_flush(1, 0, Duration::from_micros(360), t);
+            t += Duration::from_micros(1_600);
+            predictor.record_flush(1, 0, Duration::from_micros(1_500), t);
         }
-        let decayed = predictor.decide(t, 1, 256, 128, 1024 * 1024, Duration::from_micros(200));
+        let decayed = predictor.decide(t, 1, 256, 128, 1024 * 1024, Duration::from_micros(1_000));
         assert_eq!(decayed.max_linger, Duration::ZERO);
     }
 

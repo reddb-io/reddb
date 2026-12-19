@@ -556,6 +556,9 @@ impl RedDBRuntime {
                 if let Some(result) = self.try_fast_literal_indexed_lookup(query) {
                     return result;
                 }
+                if let Some(result) = self.try_fast_literal_batch_insert(query) {
+                    return result;
+                }
             }
         }
         if let Some(result) = self.try_fast_param_indexed_lookup(query, params) {
@@ -834,6 +837,9 @@ impl RedDBRuntime {
                 return result;
             }
             if let Some(result) = self.try_fast_literal_in_lookup(query) {
+                return result;
+            }
+            if let Some(result) = self.try_fast_literal_batch_insert(query) {
                 return result;
             }
         }

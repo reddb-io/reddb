@@ -791,15 +791,152 @@ pub(crate) trait HashCandidateAdmission: Send + Sync {
     fn reserve(&self, bytes: usize) -> Result<Box<dyn Send + Sync>, HashIndexError>;
 }
 
+/// Number of cache-line-padded lock shards inside each [`ShardedHashIndex`].
+/// Power of two so key routing is a single multiply-shift for 8-byte keys or
+/// bitmask for variable keys, cutting mixed OLTP reader/writer lock contention
+/// and cross-core `RwLock` MESI bouncing by 16x.
+pub const HASH_INDEX_SHARDS: usize = 16;
+
+#[repr(align(64))]
+struct CachePaddedHashShard(RwLock<HashIndex>);
+
+/// Sharded, cache-line-padded concurrent wrapper around [`HashIndex`].
+///
+/// Every point lookup, insert, replace, and delete touches only 1 of
+/// [`HASH_INDEX_SHARDS`] independent 64-byte-aligned `RwLock<HashIndex>`
+/// shards, so concurrent writers updating different primary keys never block
+/// readers probing the other 15/16ths of the keyspace.
+pub struct ShardedHashIndex {
+    unique: bool,
+    paged: Option<Arc<dyn PagedHashIndex>>,
+    shards: [CachePaddedHashShard; HASH_INDEX_SHARDS],
+}
+
+impl ShardedHashIndex {
+    fn new(unique: bool) -> Self {
+        Self {
+            unique,
+            paged: None,
+            shards: std::array::from_fn(|_| {
+                CachePaddedHashShard(RwLock::new(HashIndex::new(unique)))
+            }),
+        }
+    }
+
+    fn new_paged(provider: Arc<dyn PagedHashIndex>) -> Self {
+        Self {
+            unique: false,
+            paged: Some(provider),
+            shards: std::array::from_fn(|_| {
+                CachePaddedHashShard(RwLock::new(HashIndex::new(false)))
+            }),
+        }
+    }
+
+    #[inline]
+    fn shard_index(key: &[u8]) -> usize {
+        if let Some(k) = key_as_u64(key) {
+            // 1-cycle Fibonacci hash mix for 8-byte integer/bigint primary keys.
+            (k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 60) as usize
+        } else {
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for &b in key {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            ((h ^ (h >> 32)) as usize) & (HASH_INDEX_SHARDS - 1)
+        }
+    }
+
+    #[inline]
+    fn shard_for(&self, key: &[u8]) -> &RwLock<HashIndex> {
+        &self.shards[Self::shard_index(key)].0
+    }
+
+    /// Pre-reserve capacity across shards for a bulk insert. Skips tiny
+    /// single-row reserves so small indexes stay compact in memory.
+    pub fn reserve(&self, additional: usize) {
+        if self.paged.is_some() || additional < HASH_INDEX_SHARDS {
+            return;
+        }
+        let per_shard = additional.div_ceil(HASH_INDEX_SHARDS);
+        for shard in &self.shards {
+            shard.0.write().reserve(per_shard);
+        }
+    }
+
+    /// Zero-alloc slice insert routing to the key's cache-padded shard.
+    pub fn insert_slice(&self, key: &[u8], entity_id: EntityId) -> Result<(), HashIndexError> {
+        if self.paged.is_some() {
+            return Ok(());
+        }
+        self.shard_for(key).write().insert_slice(key, entity_id)
+    }
+
+    /// Insert an owned key into its cache-padded shard.
+    pub fn insert(&self, key: Vec<u8>, entity_id: EntityId) -> Result<(), HashIndexError> {
+        if self.paged.is_some() {
+            return Ok(());
+        }
+        self.shard_for(&key).write().insert(key, entity_id)
+    }
+
+    /// Atomically replace `old_id` with `new_id` under one shard write lock.
+    pub fn replace_entity_id(&self, key: &[u8], old_id: EntityId, new_id: EntityId) -> bool {
+        if self.paged.is_some() {
+            return false;
+        }
+        self.shard_for(key)
+            .write()
+            .replace_entity_id(key, old_id, new_id)
+    }
+
+    /// Remove a `(key, entity_id)` pair from its shard.
+    pub fn remove(&self, key: &[u8], entity_id: EntityId) -> bool {
+        if self.paged.is_some() {
+            return false;
+        }
+        self.shard_for(key).write().remove(key, entity_id)
+    }
+
+    /// Probe whether `key` currently has any postings under a single shard read lock.
+    pub fn contains_key(&self, key: &[u8]) -> bool {
+        if self.paged.is_some() {
+            return false;
+        }
+        self.shard_for(key).read().contains_key(key)
+    }
+
+    fn distinct_key_count(&self) -> usize {
+        self.shards.iter().map(|s| s.0.read().len()).sum()
+    }
+
+    fn total_entry_count(&self) -> usize {
+        self.shards.iter().map(|s| s.0.read().entry_count()).sum()
+    }
+
+    fn memory_bytes(&self) -> usize {
+        if self.paged.is_some() {
+            return 0;
+        }
+        std::mem::size_of::<Self>()
+            + self
+                .shards
+                .iter()
+                .map(|s| s.0.read().entry_memory_bytes)
+                .sum::<usize>()
+    }
+}
+
 /// Manager for all hash indices across collections.
 ///
-/// Uses a two-level lock structure: the outer `RwLock` protects only the
-/// collection/index directory (DDL), while each individual [`HashIndex`] owns
-/// its own `Arc<RwLock<HashIndex>>` so mutations on one collection or index
-/// never block concurrent lookups or updates on other indexes.
+/// Uses a three-level lock structure: the outer `RwLock` protects only the
+/// collection/index directory (DDL), each named index is an immutable
+/// `Arc<ShardedHashIndex>`, and every lookup/mutation locks only 1 of
+/// [`HASH_INDEX_SHARDS`] 64-byte cache-line-padded shards.
 pub struct HashIndexManager {
-    /// Collection → index name → per-index lock; borrowed probes allocate no names.
-    indices: RwLock<HashMap<String, HashMap<String, Arc<RwLock<HashIndex>>>>>,
+    /// Collection → index name → sharded per-index handle; borrowed probes allocate no names.
+    indices: RwLock<HashMap<String, HashMap<String, Arc<ShardedHashIndex>>>>,
     candidate_admission: OnceLock<Arc<dyn HashCandidateAdmission>>,
     /// Fast atomic flag tracking whether any paged hash index has ever been
     /// installed, letting hot insert/delete paths skip `indices.read()` scans.
@@ -812,7 +949,7 @@ impl HashIndexManager {
         &self,
         collection: &str,
         index_name: &str,
-    ) -> Result<Arc<RwLock<HashIndex>>, HashIndexError> {
+    ) -> Result<Arc<ShardedHashIndex>, HashIndexError> {
         self.indices
             .read()
             .get(collection)
@@ -876,7 +1013,7 @@ impl HashIndexManager {
             .or_default()
             .insert(
                 config.name.clone(),
-                Arc::new(RwLock::new(HashIndex::new(config.unique))),
+                Arc::new(ShardedHashIndex::new(config.unique)),
             );
         Ok(())
     }
@@ -903,8 +1040,7 @@ impl HashIndexManager {
         entity_id: EntityId,
     ) -> Result<(), HashIndexError> {
         let handle = self.get_index_handle(collection, index_name)?;
-        let mut index = handle.write();
-        index.insert(key, entity_id)
+        handle.insert(key, entity_id)
     }
 
     /// Zero-alloc slice variant of `insert` for stack-encoded scalar keys.
@@ -916,12 +1052,11 @@ impl HashIndexManager {
         entity_id: EntityId,
     ) -> Result<(), HashIndexError> {
         let handle = self.get_index_handle(collection, index_name)?;
-        let mut index = handle.write();
-        index.insert_slice(key, entity_id)
+        handle.insert_slice(key, entity_id)
     }
 
     /// Atomically replace `old_id` with `new_id` under the same key in a single
-    /// per-index write lock (zero gap where the key disappears from the index).
+    /// per-shard write lock (zero gap where the key disappears from the index).
     pub fn replace_entity_id(
         &self,
         collection: &str,
@@ -931,29 +1066,28 @@ impl HashIndexManager {
         new_id: EntityId,
     ) -> Result<bool, HashIndexError> {
         let handle = self.get_index_handle(collection, index_name)?;
-        let mut index = handle.write();
-        Ok(index.replace_entity_id(key, old_id, new_id))
+        Ok(handle.replace_entity_id(key, old_id, new_id))
     }
 
-    /// Insert a batch of `(key, entity_id)` entries into one named index under
-    /// a single per-index write-lock acquisition.
+    /// Mutate a named index across its cache-padded shards without holding a
+    /// global per-index write lock.
     pub fn with_index_mut<R>(
         &self,
         collection: &str,
         index_name: &str,
-        f: impl FnOnce(&mut HashIndex) -> Result<R, HashIndexError>,
+        f: impl FnOnce(&ShardedHashIndex) -> Result<R, HashIndexError>,
     ) -> Result<R, HashIndexError> {
         let handle = self.get_index_handle(collection, index_name)?;
-        let mut index = handle.write();
-        f(&mut index)
+        f(&handle)
     }
 
-    /// Borrow a named index under a single per-index read-lock acquisition.
+    /// Borrow a named sharded index handle for shard-local probes without
+    /// acquiring a global per-index lock.
     pub fn with_index<R>(
         &self,
         collection: &str,
         index_name: &str,
-        f: impl FnOnce(Option<&HashIndex>) -> R,
+        f: impl FnOnce(Option<&ShardedHashIndex>) -> R,
     ) -> R {
         let handle = self
             .indices
@@ -961,13 +1095,7 @@ impl HashIndexManager {
             .get(collection)
             .and_then(|indexes| indexes.get(index_name))
             .cloned();
-        match handle {
-            Some(handle) => {
-                let index = handle.read();
-                f(Some(&index))
-            }
-            None => f(None),
-        }
+        f(handle.as_deref())
     }
 
     pub(crate) fn install_paged(
@@ -976,13 +1104,11 @@ impl HashIndexManager {
         name: &str,
         provider: Arc<dyn PagedHashIndex>,
     ) {
-        let mut index = HashIndex::new(false);
-        index.paged = Some(provider);
         self.indices
             .write()
             .entry(collection.into())
             .or_default()
-            .insert(name.into(), Arc::new(RwLock::new(index)));
+            .insert(name.into(), Arc::new(ShardedHashIndex::new_paged(provider)));
         self.has_paged
             .store(true, std::sync::atomic::Ordering::Release);
     }
@@ -995,24 +1121,23 @@ impl HashIndexManager {
         if !self.has_paged.load(std::sync::atomic::Ordering::Acquire) {
             return Vec::new();
         }
-        let handles: Vec<Arc<RwLock<HashIndex>>> = {
-            let indices = self.indices.read();
-            if let Some(wanted) = collection {
-                indices
-                    .get(wanted)
-                    .map(|indexes| indexes.values().cloned().collect())
-                    .unwrap_or_default()
-            } else {
-                indices
-                    .values()
-                    .flat_map(|indexes| indexes.values().cloned())
-                    .collect()
-            }
-        };
-        handles
-            .into_iter()
-            .filter_map(|handle| handle.read().paged.clone())
-            .collect()
+        let indices = self.indices.read();
+        if let Some(wanted) = collection {
+            indices
+                .get(wanted)
+                .map(|indexes| {
+                    indexes
+                        .values()
+                        .filter_map(|handle| handle.paged.clone())
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            indices
+                .values()
+                .flat_map(|indexes| indexes.values().filter_map(|handle| handle.paged.clone()))
+                .collect()
+        }
     }
 
     /// See [`PagedHashIndex::note_retired`].
@@ -1059,20 +1184,17 @@ impl HashIndexManager {
 
     /// See [`PagedHashIndex::clear_retired`].
     pub(crate) fn clear_paged_retired(&self, deferred: &DeferredRowsByCollection) {
-        let entries: Vec<(String, Arc<RwLock<HashIndex>>)> = self
+        let providers: Vec<(String, Arc<dyn PagedHashIndex>)> = self
             .indices
             .read()
             .iter()
             .flat_map(|(collection, indexes)| {
-                indexes
-                    .values()
-                    .map(move |handle| (collection.clone(), Arc::clone(handle)))
-            })
-            .collect();
-        let providers: Vec<(String, Arc<dyn PagedHashIndex>)> = entries
-            .into_iter()
-            .filter_map(|(collection, handle)| {
-                handle.read().paged.clone().map(|paged| (collection, paged))
+                indexes.values().filter_map(move |handle| {
+                    handle
+                        .paged
+                        .clone()
+                        .map(|paged| (collection.clone(), paged))
+                })
             })
             .collect();
         for (collection, provider) in providers {
@@ -1084,13 +1206,11 @@ impl HashIndexManager {
         if !self.has_paged.load(std::sync::atomic::Ordering::Acquire) {
             return false;
         }
-        let handle = self
-            .indices
+        self.indices
             .read()
             .get(collection)
             .and_then(|indexes| indexes.get(name))
-            .cloned();
-        handle.is_some_and(|handle| handle.read().paged.is_some())
+            .is_some_and(|handle| handle.paged.is_some())
     }
 
     pub(crate) fn lookup_paged_integer_range(
@@ -1102,13 +1222,12 @@ impl HashIndexManager {
         if !self.has_paged.load(std::sync::atomic::Ordering::Acquire) {
             return Ok(None);
         }
-        let handle = self
+        let provider = self
             .indices
             .read()
             .get(collection)
             .and_then(|indexes| indexes.get(name))
-            .cloned();
-        let provider = handle.and_then(|handle| handle.read().paged.clone());
+            .and_then(|handle| handle.paged.clone());
         match provider {
             Some(provider) => provider.lookup_integer_range(keys),
             None => Ok(None),
@@ -1124,12 +1243,16 @@ impl HashIndexManager {
         key: &[u8],
     ) -> Result<Option<Vec<EntityId>>, HashIndexError> {
         let handle = self.get_index_handle(collection, name)?;
-        let index = handle.read();
-        Ok(index.paged.is_none().then(|| index.get(key).to_vec()))
+        if handle.paged.is_some() {
+            return Ok(None);
+        }
+        let shard = handle.shard_for(key).read();
+        Ok(Some(shard.get(key).to_vec()))
     }
 
-    /// Borrow resident HASH posting slice under the per-index read lock without
-    /// heap-allocating a `Vec<EntityId>`. Returns `Ok(None)` when the index is paged.
+    /// Borrow resident HASH posting slice under a single per-shard read lock
+    /// without heap-allocating a `Vec<EntityId>`. Returns `Ok(None)` when the
+    /// index is paged.
     pub(crate) fn lookup_resident_with<R>(
         &self,
         collection: &str,
@@ -1138,13 +1261,15 @@ impl HashIndexManager {
         visit: impl FnOnce(&[EntityId]) -> R,
     ) -> Result<Option<R>, HashIndexError> {
         let handle = self.get_index_handle(collection, name)?;
-        let index = handle.read();
-        Ok(index.paged.is_none().then(|| visit(index.get(key))))
+        if handle.paged.is_some() {
+            return Ok(None);
+        }
+        let shard = handle.shard_for(key).read();
+        Ok(Some(visit(shard.get(key))))
     }
 
-    /// Probe multiple resident HASH keys in a single per-index read-lock
-    /// acquisition and single pass (no recount pass, no heap allocation).
-    /// Returns `Ok(None)` when the index is paged.
+    /// Probe multiple resident HASH keys across their shards in a single pass
+    /// (no recount pass, no heap allocation). Returns `Ok(None)` when paged.
     pub(crate) fn lookup_resident_many_with<'a>(
         &self,
         collection: &str,
@@ -1153,12 +1278,12 @@ impl HashIndexManager {
         mut visit: impl FnMut(&[EntityId]),
     ) -> Result<Option<()>, HashIndexError> {
         let handle = self.get_index_handle(collection, name)?;
-        let index = handle.read();
-        if index.paged.is_some() {
+        if handle.paged.is_some() {
             return Ok(None);
         }
         for key in keys {
-            let slice = index.get(key);
+            let shard = handle.shard_for(key).read();
+            let slice = shard.get(key);
             if !slice.is_empty() {
                 visit(slice);
             }
@@ -1225,13 +1350,12 @@ impl HashIndexManager {
         if !self.has_paged.load(std::sync::atomic::Ordering::Acquire) {
             return Ok(None);
         }
-        let handle = self
+        let provider = self
             .indices
             .read()
             .get(collection)
             .and_then(|indexes| indexes.get(index_name))
-            .cloned();
-        let provider = handle.and_then(|handle| handle.read().paged.clone());
+            .and_then(|handle| handle.paged.clone());
         match provider {
             Some(provider) => provider.lookup_join_batch(keys),
             None => Ok(None),
@@ -1268,37 +1392,71 @@ impl HashIndexManager {
         let admission = self.candidate_admission.get();
         let mut sampled = false;
         loop {
-            let indices = self.indices.read();
-            let handle = indices
-                .get(collection)
-                .and_then(|indexes| indexes.get(index_name))
-                .cloned()
-                .ok_or_else(|| HashIndexError::MissingIndex {
-                    collection: collection.into(),
-                    name: index_name.into(),
-                })?;
-            let index = handle.read();
-            if let Some(provider) = &index.paged {
+            let handle = self.get_index_handle(collection, index_name)?;
+            if let Some(provider) = &handle.paged {
                 let provider = Arc::clone(provider);
-                drop(index);
-                drop(indices);
                 return paged_key.map(|key| provider.lookup(key)).transpose();
             }
+
+            // Fast single-key path: lock ONLY 1 of 16 cache-padded shards.
+            if let Some(single_key) = paged_key {
+                let shard = handle.shard_for(single_key).read();
+                let slice = shard.get(single_key);
+                if slice.is_empty() {
+                    return Ok(Some(Vec::new().into()));
+                }
+                if let Some(admission) = admission {
+                    if !sampled {
+                        drop(shard);
+                        admission.sample()?;
+                        sampled = true;
+                        continue;
+                    }
+                }
+                let bytes = slice
+                    .len()
+                    .checked_mul(std::mem::size_of::<EntityId>())
+                    .ok_or_else(|| {
+                        HashIndexError::Read("HASH candidate allocation size overflow".into())
+                    })?;
+                let owner = admission
+                    .map(|admission| admission.reserve(bytes))
+                    .transpose()?;
+                let mut ids = Vec::new();
+                ids.try_reserve_exact(slice.len()).map_err(|error| {
+                    HashIndexError::Read(format!("HASH candidate allocation: {error}"))
+                })?;
+                ids.extend_from_slice(slice);
+                return Ok(Some(HashCandidates { ids, owner }));
+            }
+
+            // Multi-key union path: lock only the distinct shards touched by
+            // `keys` in ascending shard index order (deadlock-free) so posting
+            // counts stay frozen between admission reservation and copy.
+            let mut shard_mask: u16 = 0;
+            for key in keys.clone() {
+                shard_mask |= 1u16 << ShardedHashIndex::shard_index(key.as_ref());
+            }
+            let mut guards: [Option<parking_lot::RwLockReadGuard<'_, HashIndex>>;
+                HASH_INDEX_SHARDS] = std::array::from_fn(|_| None);
+            for (idx, slot) in guards.iter_mut().enumerate() {
+                if (shard_mask & (1u16 << idx)) != 0 {
+                    *slot = Some(handle.shards[idx].0.read());
+                }
+            }
             let count = keys.clone().try_fold(0usize, |count, key| {
+                let s = ShardedHashIndex::shard_index(key.as_ref());
+                let guard = guards[s].as_ref().expect("shard locked above");
                 count
-                    .checked_add(index.get(key.as_ref()).len())
+                    .checked_add(guard.get(key.as_ref()).len())
                     .ok_or_else(|| HashIndexError::Read("HASH candidate count overflow".into()))
             })?;
             if count == 0 {
-                // UNIQUE misses must not sample or allocate per inserted row.
                 return Ok(Some(Vec::new().into()));
             }
             if let Some(admission) = admission {
                 if !sampled {
-                    // The sampler reads index/storage locks. Re-probe after it:
-                    // concurrent DDL may replace the backing while unlocked.
-                    drop(index);
-                    drop(indices);
+                    drop(guards);
                     admission.sample()?;
                     sampled = true;
                     continue;
@@ -1309,8 +1467,6 @@ impl HashIndexManager {
                 .ok_or_else(|| {
                     HashIndexError::Read("HASH candidate allocation size overflow".into())
                 })?;
-            // Only the short, storage-independent ledger is touched under the
-            // read lock, freezing the posting lengths until copying completes.
             let owner = admission
                 .map(|admission| admission.reserve(bytes))
                 .transpose()?;
@@ -1319,7 +1475,9 @@ impl HashIndexManager {
                 HashIndexError::Read(format!("HASH candidate allocation: {error}"))
             })?;
             for key in keys {
-                ids.extend_from_slice(index.get(key.as_ref()));
+                let s = ShardedHashIndex::shard_index(key.as_ref());
+                let guard = guards[s].as_ref().expect("shard locked above");
+                ids.extend_from_slice(guard.get(key.as_ref()));
             }
             return Ok(Some(HashCandidates { ids, owner }));
         }
@@ -1334,8 +1492,7 @@ impl HashIndexManager {
         entity_id: EntityId,
     ) -> Result<bool, HashIndexError> {
         let handle = self.get_index_handle(collection, index_name)?;
-        let mut index = handle.write();
-        Ok(index.remove(key, entity_id))
+        Ok(handle.remove(key, entity_id))
     }
 
     /// List all indices for a collection
@@ -1356,21 +1513,20 @@ impl HashIndexManager {
             .get(collection)
             .and_then(|indexes| indexes.get(name))
             .cloned()?;
-        let idx = handle.read();
-        (idx.paged.is_none()).then(|| HashIndexStats {
+        (handle.paged.is_none()).then(|| HashIndexStats {
             name: name.to_string(),
             collection: collection.to_string(),
-            unique: idx.unique,
-            distinct_keys: idx.len(),
-            total_entries: idx.entry_count(),
-            memory_bytes: idx.memory_bytes(),
+            unique: handle.unique,
+            distinct_keys: handle.distinct_key_count(),
+            total_entries: handle.total_entry_count(),
+            memory_bytes: handle.memory_bytes(),
         })
     }
 
     /// Approximate resident bytes across every hash index — this manager's
     /// contribution to the `index_memory` pool (ADR 0073 §2).
     pub fn memory_bytes(&self) -> u64 {
-        let handles: Vec<Arc<RwLock<HashIndex>>> = self
+        let handles: Vec<Arc<ShardedHashIndex>> = self
             .indices
             .read()
             .values()
@@ -1378,7 +1534,7 @@ impl HashIndexManager {
             .collect();
         handles
             .into_iter()
-            .map(|handle| handle.read().memory_bytes() as u64)
+            .map(|handle| handle.memory_bytes() as u64)
             .sum()
     }
 }
@@ -1709,11 +1865,13 @@ mod tests {
             mgr.lookup("accounts", "idx_pk", &k42).unwrap(),
             vec![EntityId::new(99)]
         );
-        // Must remain in compact Fixed8Unique representation.
+        // Must remain in compact Fixed8Unique representation inside its shard.
         mgr.with_index("accounts", "idx_pk", |opt| {
             let idx = opt.expect("index exists");
-            assert!(matches!(idx.entries, HashIndexEntries::Fixed8Unique(_)));
+            let shard = idx.shard_for(&k42).read();
+            assert!(matches!(shard.entries, HashIndexEntries::Fixed8Unique(_)));
         });
+        assert_eq!(std::mem::align_of::<CachePaddedHashShard>(), 64);
         // Non-matching old_id leaves the slot untouched and returns false.
         assert!(!mgr
             .replace_entity_id(

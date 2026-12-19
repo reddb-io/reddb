@@ -57,6 +57,7 @@ pub mod graph_record;
 pub mod graph_store;
 pub mod graph_table_index;
 pub mod host;
+pub mod io_uring_wal;
 pub mod layout;
 pub mod local_backend;
 pub mod logical_wal;
@@ -248,6 +249,7 @@ pub use graph_table_index::{
     GraphTableIndexFrameError, GRAPH_TABLE_INDEX_ENTRY_HEADER_LEN, GRAPH_TABLE_INDEX_HEADER_LEN,
     GRAPH_TABLE_INDEX_MAX_NODE_ID_LEN,
 };
+pub use io_uring_wal::{IoUringSyncMode, IoUringWalHandle, IoUringWriteError};
 pub use layout::{
     audit_log_rotated_compressed_path, audit_log_rotated_plain_path, control_plane_log_path,
     data_file_name, default_database_path, default_service_database_path, election_last_vote_path,

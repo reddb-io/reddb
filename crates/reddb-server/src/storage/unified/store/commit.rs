@@ -3679,10 +3679,9 @@ impl StoreCommitCoordinator {
         } = wave;
         let result = {
             let mut wal = wal_mutex.lock();
-            wal.append_bytes(&bytes)?;
             #[cfg(test)]
             let started = probe.map(|_| Instant::now());
-            wal.sync()?;
+            wal.append_bytes_and_sync(&bytes)?;
             #[cfg(test)]
             if let (Some(probe), Some(started)) = (probe, started) {
                 probe.wal_syncs.fetch_add(1, Ordering::Relaxed);

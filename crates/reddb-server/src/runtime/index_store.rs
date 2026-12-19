@@ -2371,7 +2371,8 @@ impl IndexStore {
                 .any(|index| index.columns.len() == 1 && index.columns[0] == "id");
         let mut growth = 0u64;
         if needs_auto_id {
-            growth = std::mem::size_of::<crate::storage::unified::hash_index::HashIndex>() as u64;
+            growth =
+                std::mem::size_of::<crate::storage::unified::hash_index::ShardedHashIndex>() as u64;
             for fields in rows.clone() {
                 if let Some(value) = index_field_value(fields, "id") {
                     growth = growth.saturating_add(estimate_index_entry_bytes(value.as_ref()));
@@ -2414,7 +2415,8 @@ impl IndexStore {
                 .any(|index| index.columns.len() == 1 && index.columns[0] == "id");
         let mut growth = 0u64;
         if needs_auto_id {
-            growth = std::mem::size_of::<crate::storage::unified::hash_index::HashIndex>() as u64;
+            growth =
+                std::mem::size_of::<crate::storage::unified::hash_index::ShardedHashIndex>() as u64;
             if let Some(slot) = id_slot {
                 for row in rows {
                     if let Some(value) = row.get(slot) {

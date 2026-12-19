@@ -225,6 +225,289 @@ fn split_trailing_int_in_literals(query: &str) -> Option<(String, Vec<i64>)> {
     Some((template, values))
 }
 
+#[inline]
+fn is_fast_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+#[inline]
+fn is_fast_ident_cont(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+#[inline]
+fn is_fast_value_delim(b: u8) -> bool {
+    b.is_ascii_whitespace() || b == b',' || b == b')'
+}
+
+/// Single-pass zero-AST parser for pure literal relational SQL inserts:
+/// `INSERT INTO <table> (<c1>, ..., <ck>) VALUES (<lit>, ...), (<lit>, ...)[;]`.
+///
+/// Returns `None` on any non-literal token, expression, parameter, comment,
+/// backslash escape, trailing clause (`ON CONFLICT`, `RETURNING`, `WITH`,
+/// `SUPPRESS`), or malformed input so the full RQL parser handles it.
+fn parse_fast_literal_batch_insert(sql: &str) -> Option<(String, Vec<String>, Vec<Vec<Value>>)> {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut pos = 0usize;
+
+    let skip_ws = |p: &mut usize| {
+        while *p < len && bytes[*p].is_ascii_whitespace() {
+            *p += 1;
+        }
+    };
+    let consume_ident = |p: &mut usize| -> Option<&str> {
+        let start = *p;
+        if start >= len || !is_fast_ident_start(bytes[start]) {
+            return None;
+        }
+        *p += 1;
+        while *p < len && is_fast_ident_cont(bytes[*p]) {
+            *p += 1;
+        }
+        Some(&sql[start..*p])
+    };
+    let consume_kw = |p: &mut usize, kw: &[u8]| -> bool {
+        let end = *p + kw.len();
+        if end > len || !bytes[*p..end].eq_ignore_ascii_case(kw) {
+            return false;
+        }
+        if end < len && is_fast_ident_cont(bytes[end]) {
+            return false;
+        }
+        *p = end;
+        true
+    };
+
+    skip_ws(&mut pos);
+    if !consume_kw(&mut pos, b"INSERT") {
+        return None;
+    }
+    skip_ws(&mut pos);
+    if !consume_kw(&mut pos, b"INTO") {
+        return None;
+    }
+    skip_ws(&mut pos);
+    let table = consume_ident(&mut pos)?.to_string();
+
+    skip_ws(&mut pos);
+    if pos >= len || bytes[pos] != b'(' {
+        return None;
+    }
+    pos += 1;
+
+    let mut columns = Vec::with_capacity(8);
+    loop {
+        skip_ws(&mut pos);
+        columns.push(consume_ident(&mut pos)?.to_string());
+        skip_ws(&mut pos);
+        if pos >= len {
+            return None;
+        }
+        match bytes[pos] {
+            b',' => {
+                pos += 1;
+            }
+            b')' => {
+                pos += 1;
+                break;
+            }
+            _ => return None,
+        }
+    }
+    if columns.is_empty() {
+        return None;
+    }
+
+    skip_ws(&mut pos);
+    if !consume_kw(&mut pos, b"VALUES") {
+        return None;
+    }
+    skip_ws(&mut pos);
+
+    let col_count = columns.len();
+    let est_rows =
+        ((len.saturating_sub(pos)) / (col_count.saturating_mul(6).max(8))).clamp(1, 1024);
+    let mut rows = Vec::with_capacity(est_rows);
+
+    loop {
+        if pos >= len || bytes[pos] != b'(' {
+            return None;
+        }
+        pos += 1;
+        let mut row = Vec::with_capacity(col_count);
+        for col_idx in 0..col_count {
+            skip_ws(&mut pos);
+            if pos >= len {
+                return None;
+            }
+            let val = match bytes[pos] {
+                b'\'' => {
+                    pos += 1;
+                    let str_start = pos;
+                    let mut escaped: Option<String> = None;
+                    loop {
+                        if pos >= len {
+                            return None;
+                        }
+                        let b = bytes[pos];
+                        if b == b'\\' {
+                            // Defer backslash escapes to the full RQL lexer.
+                            return None;
+                        }
+                        if b == b'\'' {
+                            if pos + 1 < len && bytes[pos + 1] == b'\'' {
+                                let buf = escaped.get_or_insert_with(|| {
+                                    let mut s = String::with_capacity(pos - str_start + 16);
+                                    s.push_str(&sql[str_start..pos]);
+                                    s
+                                });
+                                buf.push('\'');
+                                pos += 2;
+                                continue;
+                            }
+                            let text = match escaped {
+                                Some(buf) => Value::text(buf),
+                                None => Value::text(&sql[str_start..pos]),
+                            };
+                            pos += 1;
+                            break text;
+                        }
+                        if let Some(ref mut buf) = escaped {
+                            // Copy next UTF-8 char when already building an unescaped buffer.
+                            let ch = sql[pos..].chars().next()?;
+                            buf.push(ch);
+                            pos += ch.len_utf8();
+                        } else {
+                            pos += 1;
+                        }
+                    }
+                }
+                b'0'..=b'9' | b'-' | b'+' => {
+                    let num_start = pos;
+                    if bytes[pos] == b'-' || bytes[pos] == b'+' {
+                        pos += 1;
+                        if pos >= len || !bytes[pos].is_ascii_digit() {
+                            return None;
+                        }
+                    }
+                    while pos < len && bytes[pos].is_ascii_digit() {
+                        pos += 1;
+                    }
+                    let mut is_float = false;
+                    if pos < len && bytes[pos] == b'.' {
+                        is_float = true;
+                        pos += 1;
+                        if pos >= len || !bytes[pos].is_ascii_digit() {
+                            return None;
+                        }
+                        while pos < len && bytes[pos].is_ascii_digit() {
+                            pos += 1;
+                        }
+                    }
+                    if pos < len && (bytes[pos] == b'e' || bytes[pos] == b'E') {
+                        is_float = true;
+                        pos += 1;
+                        if pos < len && (bytes[pos] == b'+' || bytes[pos] == b'-') {
+                            pos += 1;
+                        }
+                        if pos >= len || !bytes[pos].is_ascii_digit() {
+                            return None;
+                        }
+                        while pos < len && bytes[pos].is_ascii_digit() {
+                            pos += 1;
+                        }
+                    }
+                    if pos < len && !is_fast_value_delim(bytes[pos]) {
+                        return None;
+                    }
+                    let slice = &sql[num_start..pos];
+                    if is_float {
+                        let f: f64 = slice.parse().ok()?;
+                        if !f.is_finite() {
+                            return None;
+                        }
+                        Value::Float(f)
+                    } else {
+                        let n: i64 = slice.parse().ok()?;
+                        Value::Integer(n)
+                    }
+                }
+                b'N' | b'n' => {
+                    if pos + 4 <= len
+                        && bytes[pos..pos + 4].eq_ignore_ascii_case(b"NULL")
+                        && (pos + 4 == len || is_fast_value_delim(bytes[pos + 4]))
+                    {
+                        pos += 4;
+                        Value::Null
+                    } else {
+                        return None;
+                    }
+                }
+                b'T' | b't' => {
+                    if pos + 4 <= len
+                        && bytes[pos..pos + 4].eq_ignore_ascii_case(b"TRUE")
+                        && (pos + 4 == len || is_fast_value_delim(bytes[pos + 4]))
+                    {
+                        pos += 4;
+                        Value::Boolean(true)
+                    } else {
+                        return None;
+                    }
+                }
+                b'F' | b'f' => {
+                    if pos + 5 <= len
+                        && bytes[pos..pos + 5].eq_ignore_ascii_case(b"FALSE")
+                        && (pos + 5 == len || is_fast_value_delim(bytes[pos + 5]))
+                    {
+                        pos += 5;
+                        Value::Boolean(false)
+                    } else {
+                        return None;
+                    }
+                }
+                _ => return None,
+            };
+            row.push(val);
+            skip_ws(&mut pos);
+            if pos >= len {
+                return None;
+            }
+            if col_idx + 1 < col_count {
+                if bytes[pos] != b',' {
+                    return None;
+                }
+                pos += 1;
+            } else {
+                if bytes[pos] != b')' {
+                    return None;
+                }
+                pos += 1;
+            }
+        }
+        rows.push(row);
+        skip_ws(&mut pos);
+        if pos < len && bytes[pos] == b',' {
+            pos += 1;
+            skip_ws(&mut pos);
+            continue;
+        }
+        break;
+    }
+
+    if rows.is_empty() {
+        return None;
+    }
+    if pos < len && bytes[pos] == b';' {
+        pos += 1;
+        skip_ws(&mut pos);
+    }
+    if pos != len {
+        return None;
+    }
+    Some((table, columns, rows))
+}
+
 fn coerce_range_param<'a>(
     param: &'a Value,
     col_type: Option<DataType>,
@@ -2350,6 +2633,115 @@ impl RedDBRuntime {
         }
     }
 
+    /// Zero-AST single-pass literal fast path for autocommit relational
+    /// `INSERT INTO <table> (<c1>, ..., <ck>) VALUES (<lit>, ...), (<lit>, ...)[;]`.
+    ///
+    /// Eliminates RQL lexing, `Expr::Literal` AST construction, and 2× `Value`
+    /// cloning on multi-row literal batches (e.g. 100-row batch INSERTs),
+    /// routing straight onto `create_rows_batch_columnar_count` while enforcing
+    /// identical write-gate, collection-contract, uniqueness, secondary-index,
+    /// CDC, and WAL invariants. Any non-literal expression, backslash escape,
+    /// subset column list, `ON CONFLICT`, `RETURNING`, or special table trait
+    /// falls back cleanly (`None`) to the full RQL parser.
+    pub(crate) fn try_fast_literal_batch_insert(
+        &self,
+        query: &str,
+    ) -> Option<RedDBResult<RuntimeQueryResult>> {
+        let trimmed = query.trim();
+        if trimmed.len() < 24 || !trimmed.as_bytes()[..6].eq_ignore_ascii_case(b"INSERT") {
+            return None;
+        }
+        if !self.fast_point_lookup_context_eligible()
+            || super::execution_context::VisitorInsert::active()
+        {
+            return None;
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if self.cluster_coordinator().is_some() {
+            return None;
+        }
+        if crate::runtime::query_budget::request_cancelled() {
+            return Some(Err(RedDBError::QuotaExceeded(
+                "duration:query_cancelled:request_deadline".to_string(),
+            )));
+        }
+
+        let (table, columns, rows) = parse_fast_literal_batch_insert(trimmed)?;
+        if super::red_schema::is_virtual_table(&table)
+            || super::is_system_schema_name(&table)
+            || columns
+                .iter()
+                .any(|col| super::impl_dml::resolve_sql_ttl_metadata_key(col).is_some())
+        {
+            return None;
+        }
+
+        let db = self.inner.db.snapshot();
+        let contract = db.collection_contract_arc(&table)?;
+        if contract.declared_model != crate::catalog::CollectionModel::TABLE
+            || contract.is_ledger()
+            || contract.timestamps_enabled
+            || contract.default_ttl_ms.is_some()
+            || self.tenant_column(&table).is_some()
+            || crate::runtime::rls_injection::rls_is_enabled(self, &table)
+            || self
+                .collection_moderate_policy(&table)
+                .is_some_and(|p| p.sync_gate)
+            || self.vcs_is_versioned(&table).unwrap_or(true)
+            || crate::runtime::signed_writes_kind::try_is_signed(&db.store(), &table)
+                .unwrap_or(true)
+        {
+            return None;
+        }
+        if contract.declared_columns.len() != columns.len()
+            || !contract
+                .declared_columns
+                .iter()
+                .zip(&columns)
+                .all(|(declared, col)| {
+                    declared.name == *col
+                        && declared.generated.is_none()
+                        && declared.check.is_none()
+                        && !declared.data_type.eq_ignore_ascii_case("secret")
+                })
+        {
+            return None;
+        }
+        if contract.table_def.as_ref().is_some_and(|td| {
+            td.columns
+                .iter()
+                .any(|c| c.metadata.contains_key("identity_generation"))
+        }) {
+            return None;
+        }
+
+        if let Err(err) = self.check_write(crate::runtime::write_gate::WriteKind::Dml) {
+            return Some(Err(err));
+        }
+        if let Err(err) = crate::runtime::collection_contract::CollectionContractGate::check(
+            self,
+            &table,
+            crate::runtime::collection_contract::MutationKind::Insert,
+        ) {
+            return Some(Err(err));
+        }
+
+        match self.create_rows_batch_columnar_count(table.clone(), Arc::new(columns), rows, false) {
+            Ok(inserted) => {
+                if inserted > 0 {
+                    self.note_table_write(&table);
+                }
+                Some(Ok(RuntimeQueryResult::dml_result(
+                    query.to_string(),
+                    inserted as u64,
+                    "insert",
+                    "runtime-dml-fast",
+                )))
+            }
+            Err(err) => Some(Err(err)),
+        }
+    }
+
     fn resolve_fast_param_insert_plan(&self, sql: &str) -> Option<Arc<FastParamInsertPlan>> {
         let epoch = self.ddl_epoch();
         {
@@ -3948,5 +4340,136 @@ mod tests {
             fsyncs > 0 && fsyncs < total_writes,
             "expected caller-thread XLogFlush leader election to coalesce fsyncs (fsyncs={fsyncs}, writes={total_writes})"
         );
+    }
+
+    #[test]
+    fn fast_literal_batch_insert_handles_100_rows_types_escapes_and_clean_fallbacks() {
+        let rt = RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("runtime");
+        rt.execute_query(
+            "CREATE TABLE lit_batch (\
+                id BIGINT PRIMARY KEY, \
+                score DOUBLE PRECISION, \
+                active BOOLEAN, \
+                note TEXT\
+            )",
+        )
+        .expect("create table");
+
+        // 100-row batch exercising negative ints, floats, scientific notation,
+        // NULL, booleans, doubled-quote escaping (`''`), UTF-8, and trailing `;`.
+        let mut tuples = Vec::with_capacity(100);
+        for i in 1..=100i64 {
+            let note = if i == 1 {
+                "'it''s fast 🚀'".to_string()
+            } else if i == 2 {
+                "NULL".to_string()
+            } else {
+                format!("'row-{i}-payload'")
+            };
+            let score = if i == 3 {
+                "-1.25e2".to_string()
+            } else {
+                format!("{:.2}", (i as f64) * 1.5)
+            };
+            let active = if i % 2 == 0 { "TRUE" } else { "FALSE" };
+            tuples.push(format!("({i}, {score}, {active}, {note})"));
+        }
+        let sql = format!(
+            "INSERT INTO lit_batch (id, score, active, note) VALUES {};",
+            tuples.join(", ")
+        );
+        let res = rt.execute_query(&sql).expect("fast literal 100-row batch");
+        assert_eq!(res.affected_rows, 100);
+        assert_eq!(res.engine, "runtime-dml-fast");
+
+        let r1 = rt
+            .execute_query("SELECT score, active, note FROM lit_batch WHERE id = 1")
+            .expect("row 1");
+        assert_eq!(
+            r1.result.records[0].get("note"),
+            Some(&Value::text("it's fast 🚀"))
+        );
+        assert_eq!(
+            r1.result.records[0].get("active"),
+            Some(&Value::Boolean(false))
+        );
+
+        let r2 = rt
+            .execute_query("SELECT active, note FROM lit_batch WHERE id = 2")
+            .expect("row 2");
+        assert_eq!(r2.result.records[0].get("note"), Some(&Value::Null));
+        assert_eq!(
+            r2.result.records[0].get("active"),
+            Some(&Value::Boolean(true))
+        );
+
+        let r3 = rt
+            .execute_query("SELECT score FROM lit_batch WHERE id = 3")
+            .expect("row 3");
+        assert_eq!(
+            r3.result.records[0].get("score"),
+            Some(&Value::Float(-125.0))
+        );
+
+        // Duplicate PK against existing row must still fail cleanly.
+        let dup = rt
+            .execute_query(
+                "INSERT INTO lit_batch (id, score, active, note) VALUES (50, 1.0, TRUE, 'dup')",
+            )
+            .expect_err("duplicate PK must fail");
+        assert!(
+            dup.to_string().to_lowercase().contains("unique")
+                || dup.to_string().to_lowercase().contains("primary"),
+            "unexpected dup err: {dup}"
+        );
+
+        // Backslash escapes, subset columns, RETURNING, ON CONFLICT, and
+        // non-literal expressions must cleanly fall back to the full RQL parser.
+        let esc_res = rt
+            .execute_query(
+                "INSERT INTO lit_batch (id, score, active, note) VALUES (101, 12.5, TRUE, 'a\\nb')",
+            )
+            .expect("fallback backslash escape");
+        assert_eq!(esc_res.affected_rows, 1);
+        assert_ne!(esc_res.engine, "runtime-dml-fast");
+
+        let subset_res = rt
+            .execute_query("INSERT INTO lit_batch (id, note) VALUES (103, 'subset')")
+            .expect("fallback subset columns");
+        assert_eq!(subset_res.affected_rows, 1);
+        assert_ne!(subset_res.engine, "runtime-dml-fast");
+
+        // Non-literal binary expression falls back to full RQL parser (which enforces
+        // its canonical foldable-literal diagnostic).
+        let expr_err = rt
+            .execute_query(
+                "INSERT INTO lit_batch (id, score, active, note) VALUES (104, 10.0 + 2.5, TRUE, 'x')",
+            )
+            .expect_err("non-literal expression falls back to RQL parser");
+        assert!(
+            expr_err.to_string().contains("Parse error"),
+            "unexpected expr err: {expr_err}"
+        );
+
+        let ret_res = rt
+            .execute_query(
+                "INSERT INTO lit_batch (id, score, active, note) VALUES (102, 5.0, FALSE, 'ret') RETURNING id",
+            )
+            .expect("fallback returning");
+        assert_eq!(ret_res.result.records.len(), 1);
+        assert_ne!(ret_res.engine, "runtime-dml-fast");
+
+        let upsert_res = rt
+            .execute_query(
+                "INSERT INTO lit_batch (id, score, active, note) VALUES (102, 9.0, TRUE, 'upserted') \
+                 ON CONFLICT (id) DO UPDATE SET score = 9.0, note = 'upserted'",
+            )
+            .expect("fallback on conflict");
+        assert_ne!(upsert_res.engine, "runtime-dml-fast");
+
+        let cnt = rt
+            .execute_query("SELECT COUNT(*) AS cnt FROM lit_batch")
+            .expect("count");
+        assert_eq!(cnt.result.records[0].get("cnt"), Some(&Value::Integer(103)));
     }
 }
