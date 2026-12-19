@@ -1308,6 +1308,14 @@ struct RuntimeInner {
     result_cache_hits: std::sync::atomic::AtomicU64,
     result_cache_misses: std::sync::atomic::AtomicU64,
     result_cache_evictions: std::sync::atomic::AtomicU64,
+    /// Lock-free monotonic invalidation revision (incremented on every table
+    /// write/invalidation even when the cache is empty so concurrent readers
+    /// never publish stale entries without writers taking cache/store locks).
+    result_cache_revision: std::sync::atomic::AtomicU64,
+    /// Lock-free fast-path flag indicating whether any L1/L2 result-cache or
+    /// ask-cache entry (or untracked L2 namespace) may exist. When `false`,
+    /// write invalidations return in one atomic operation with zero locks.
+    result_cache_populated: std::sync::atomic::AtomicBool,
     ask_daily_spend:
         parking_lot::RwLock<HashMap<String, crate::runtime::ai::cost_guard::DailyState>>,
     /// Process-local queue message locks used to emulate `SKIP LOCKED`-style

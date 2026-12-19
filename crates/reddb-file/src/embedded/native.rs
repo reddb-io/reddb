@@ -581,6 +581,47 @@ impl EmbeddedRdbArtifact {
         Ok(result)
     }
 
+    /// Mirror the active superblock's snapshot reference onto the inactive
+    /// superblock copy (`wal_live_bytes = 0`) so both copies fence format
+    /// upgrades even under V3 single-barrier WAL appends that no longer rewrite
+    /// the alternate superblock on every commit.
+    pub fn mirror_active_superblock(path: impl AsRef<Path>) -> RdbFileResult<EmbeddedRdbOpen> {
+        let path = path.as_ref();
+        group_commit::wait_for_pending_appends(path)?;
+        let path_lock = embedded_path_lock(path);
+        let mut path_guard = path_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        path_guard.tail = None;
+        #[cfg(windows)]
+        let writer = path_guard.writer.upgrade();
+        #[cfg(windows)]
+        if let Some(writer) = &writer {
+            writer.invalidate();
+        }
+        #[cfg(unix)]
+        let unix_writer = path_guard.unix_writer.upgrade();
+        #[cfg(unix)]
+        if let Some(writer) = &unix_writer {
+            writer.invalidate();
+        }
+        let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+        #[cfg(windows)]
+        if let Some(writer) = &writer {
+            writer.check_identity(&file)?;
+        }
+        #[cfg(unix)]
+        if let Some(writer) = &unix_writer {
+            writer.check_identity(&file)?;
+        }
+        native_lock::lock_exclusive(&file)?;
+        let mut wrapped = NativeFile(&mut file);
+        let open = Self::open_inner_with_file(&mut wrapped, path, false)?;
+        let result = mirror_superblock_to_existing_snapshot(&mut wrapped, path, &open, None)?;
+        native_lock::unlock(&file)?;
+        Ok(result)
+    }
+
     pub fn read_wal_payloads(open: &EmbeddedRdbOpen) -> RdbFileResult<Vec<Vec<u8>>> {
         Ok(scan_wal(open)?.payloads)
     }

@@ -335,6 +335,9 @@ struct CommitState {
     /// a 100% gap-free global `durable_commit_seq` across `K` striped lanes.
     flushing_min_tx_id: u64,
     waiters: usize,
+    /// Number of direct-leader-eligible threads parked on `next_leader_cond`
+    /// waiting to receive the flush baton without a thundering-herd wakeup.
+    handoff_waiters: usize,
     shutdown: bool,
     last_error: Option<String>,
 }
@@ -354,6 +357,7 @@ impl CommitState {
             linger_target_bytes: 1,
             flushing_min_tx_id: 0,
             waiters: 0,
+            handoff_waiters: 0,
             shutdown: false,
             last_error: None,
         }
@@ -628,6 +632,11 @@ struct WalLane {
     /// once `linger_target_*` is reached, avoiding thundering-herd wakeups on
     /// sleeping durability waiters.
     linger_cond: Arc<CommitStateCondvar>,
+    /// Dedicated single-leader handoff baton condvar (pgRust `flushpipe`
+    /// pattern): woken FIRST with `notify_one()` when wave N finishes while
+    /// wave N+1 is already pending, starting the next `fdatasync` immediately
+    /// before waking wave N's completed followers.
+    next_leader_cond: Arc<CommitStateCondvar>,
     /// Lock-free, cache-padded EWMA burst predictor driving adaptive sub-ms
     /// coalescing (`0 µs` for lone writers; bounded sector/width target for bursts).
     predictor: Arc<reddb_file::BurstLingerPredictor>,
@@ -905,6 +914,7 @@ impl StoreCommitCoordinator {
             CommitStateCondvar::new(),
         ));
         let linger_cond = Arc::new(CommitStateCondvar::new());
+        let next_leader_cond = Arc::new(CommitStateCondvar::new());
         let predictor = Arc::new(reddb_file::BurstLingerPredictor::new());
         let fsync_count = Arc::new(CachePaddedAtomicU64::new(0));
         let durable_commit_seq = Arc::new(CachePaddedAtomicU64::new(0));
@@ -942,6 +952,7 @@ impl StoreCommitCoordinator {
             queue,
             state,
             linger_cond,
+            next_leader_cond,
             predictor,
             fsync_count,
             durable_commit_seq,
@@ -1543,6 +1554,9 @@ impl StoreCommitCoordinator {
         if config.window_ms != 0 {
             return Duration::from_millis(config.window_ms);
         }
+        if let Some(us) = config.window_us_override {
+            return Duration::from_micros(us);
+        }
         Duration::from_micros(DEFAULT_ADAPTIVE_WINDOW_US)
     }
 
@@ -2034,6 +2048,9 @@ impl StoreCommitCoordinator {
                             .or_else(|| Some(Instant::now()));
                     }
                     guard.last_error = None;
+                    if guard.handoff_waiters > 0 {
+                        lane.next_leader_cond.notify_all();
+                    }
                     if guard.waiters > 0 || self.has_background_flusher.load(Ordering::Relaxed) {
                         cond.notify_all();
                     }
@@ -2044,6 +2061,7 @@ impl StoreCommitCoordinator {
                 Err(err) => {
                     let msg = format!("WAL failed; reopen required: {err}");
                     guard.last_error = Some(msg.clone());
+                    lane.next_leader_cond.notify_all();
                     cond.notify_all();
                     return Err(io::Error::other(msg));
                 }
@@ -3860,6 +3878,7 @@ impl StoreCommitCoordinator {
                                 state.lingering = false;
                                 if state.shutdown {
                                     state.flushing = false;
+                                    lane.next_leader_cond.notify_all();
                                     cond.notify_all();
                                     return Err(io::Error::other(
                                         "WAL coordinator shut down before commit became durable",
@@ -3920,6 +3939,16 @@ impl StoreCommitCoordinator {
                                     Instant::now(),
                                 );
                                 state.last_error = None;
+                                // Handoff baton: if wave N+1 is already pending, wake
+                                // the dedicated next-leader waiter FIRST so it starts
+                                // the next fdatasync immediately before waking followers.
+                                if state.handoff_waiters > 0 {
+                                    if remaining_pending > 0 {
+                                        lane.next_leader_cond.notify_one();
+                                    } else {
+                                        lane.next_leader_cond.notify_all();
+                                    }
+                                }
                                 if state.waiters > 0
                                     || self.has_background_flusher.load(Ordering::Relaxed)
                                 {
@@ -3934,6 +3963,7 @@ impl StoreCommitCoordinator {
                                 lane.predictor.reset();
                                 state.last_error =
                                     Some(format!("WAL failed; reopen required: {err}"));
+                                lane.next_leader_cond.notify_all();
                                 cond.notify_all();
                                 return Err(err);
                             }
@@ -3947,9 +3977,18 @@ impl StoreCommitCoordinator {
                     }
                     // parking_lot::Condvar mutates the guard in place —
                     // no LockResult to unwrap, no poisoning to fold.
-                    state.waiters = state.waiters.saturating_add(1);
-                    cond.wait(&mut state);
-                    state.waiters = state.waiters.saturating_sub(1);
+                    // The first direct-leader-eligible waiter arriving behind an
+                    // active flush claims the single-leader handoff slot so it
+                    // receives the baton immediately upon wave completion.
+                    if direct_leader_eligible && state.handoff_waiters == 0 {
+                        state.handoff_waiters = state.handoff_waiters.saturating_add(1);
+                        lane.next_leader_cond.wait(&mut state);
+                        state.handoff_waiters = state.handoff_waiters.saturating_sub(1);
+                    } else {
+                        state.waiters = state.waiters.saturating_add(1);
+                        cond.wait(&mut state);
+                        state.waiters = state.waiters.saturating_sub(1);
+                    }
                     #[cfg(test)]
                     if let Some(probe) = probe {
                         probe.wal_wakes.fetch_add(1, Ordering::Relaxed);
@@ -4015,6 +4054,45 @@ impl StoreCommitCoordinator {
                             if now >= deadline
                                 || guard.pending_wal_bytes >= flush_watermark
                                 || guard.waiters > 0
+                                || guard.flushing
+                                || guard.pending_target_lsn <= guard.durable_lsn
+                            {
+                                break;
+                            }
+                            let timeout = deadline.saturating_duration_since(now);
+                            #[cfg(windows)]
+                            if timeout <= Duration::from_millis(2) {
+                                drop(guard);
+                                std::thread::yield_now();
+                                guard = state_lock.lock();
+                                if guard.shutdown {
+                                    return;
+                                }
+                                continue;
+                            }
+                            let _ = cond.wait_for(&mut guard, timeout);
+                            if guard.shutdown {
+                                return;
+                            }
+                        }
+                        if guard.flushing || guard.pending_target_lsn <= guard.durable_lsn {
+                            continue;
+                        }
+                    }
+                } else if window > Duration::from_millis(3) {
+                    // Explicit multi-millisecond operator group-commit window
+                    // (`AutoTuningPlan` caps adaptive windows at `<= 2 ms`).
+                    // Honor the configured coalescing deadline up to
+                    // `max_statements` / `max_wal_bytes` even on fast NVMe.
+                    let immediate = guard.pending_statements >= max_statements.max(1)
+                        || guard.pending_wal_bytes >= max_wal_bytes.max(1);
+                    if !immediate {
+                        let deadline = guard.first_pending_at.unwrap_or(started) + window;
+                        loop {
+                            let now = Instant::now();
+                            if now >= deadline
+                                || guard.pending_statements >= max_statements.max(1)
+                                || guard.pending_wal_bytes >= max_wal_bytes.max(1)
                                 || guard.flushing
                                 || guard.pending_target_lsn <= guard.durable_lsn
                             {
@@ -4186,6 +4264,7 @@ impl Drop for StoreCommitCoordinator {
             let mut state = state_lock.lock();
             state.shutdown = true;
             lane.linger_cond.notify_all();
+            lane.next_leader_cond.notify_all();
             cond.notify_all();
         }
     }
@@ -7967,14 +8046,26 @@ mod tests {
             Duration::from_micros(DEFAULT_ADAPTIVE_WINDOW_US)
         );
 
-        // Explicit ms config wins over the default floor.
+        // Explicit ms config wins over the default floor and sub-ms override.
         let cfg_ms = GroupCommitOptions {
             window_ms: 5,
+            window_us_override: Some(0),
             ..GroupCommitOptions::default()
         };
         assert_eq!(
             StoreCommitCoordinator::resolve_window(&cfg_ms),
             Duration::from_millis(5)
+        );
+
+        // Hardware auto-tuning override (`window_us_override: Some(0)` on NVMe)
+        // overrides the 200 µs fallback floor when `window_ms == 0`.
+        let cfg_nvme = GroupCommitOptions {
+            window_us_override: Some(0),
+            ..GroupCommitOptions::default()
+        };
+        assert_eq!(
+            StoreCommitCoordinator::resolve_window(&cfg_nvme),
+            Duration::ZERO
         );
 
         // Env override wins over both.

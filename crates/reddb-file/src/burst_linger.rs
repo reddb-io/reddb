@@ -45,7 +45,7 @@ const MAX_SLOW_ADAPTIVE_LINGER_US: u64 = 3_000;
 /// piggybacking already coalesces closed-loop concurrent writers for free;
 /// artificial timer sleeps only add dead idle latency and kernel timer slack.
 const FAST_NVME_NO_LINGER_FSYNC_US: u64 = 800;
-const ADAPTIVE_WINDOW_CEILING: Duration = Duration::from_millis(5);
+const ADAPTIVE_WINDOW_CEILING: Duration = Duration::from_millis(3);
 
 const MIN_BURST_HOLD_NS: u64 = 5_000_000; // 5 ms
 const MAX_BURST_HOLD_NS: u64 = 250_000_000; // 250 ms

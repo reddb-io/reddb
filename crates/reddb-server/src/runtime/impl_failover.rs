@@ -765,6 +765,20 @@ impl RedDBRuntime {
             blob_entries.4.clear();
             blob_entries.5 = None;
             blob_entries.6 = 0;
+            self.inner
+                .result_cache_revision
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let ask_empty = self.inner.ask_answer_cache_entries.read().0.is_empty();
+            if ask_empty
+                && !self
+                    .inner
+                    .result_blob_cache
+                    .namespace_exists(super::ASK_ANSWER_CACHE_NAMESPACE)
+            {
+                self.inner
+                    .result_cache_populated
+                    .store(false, std::sync::atomic::Ordering::Release);
+            }
         }
         self.inner.sealed_series.write().clear();
         self.inner.chain_tip_cache.lock().clear();

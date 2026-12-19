@@ -148,6 +148,77 @@ fn authorize_redwire_frame<P: crate::server::route_catalog::CommandPolicyEngine 
     .authorize(ctx, command_id)
 }
 
+const REDWIRE_AUTH_COMMANDS: [&str; 11] = [
+    "auth.login",
+    "health.live",
+    "client.topology",
+    "query.execute",
+    "collections.rows.create",
+    "collections.batch.insert",
+    "collections.entities.get",
+    "collections.entities.delete",
+    "streams.query.output",
+    "streams.input",
+    "streams.query.cancel",
+];
+
+#[derive(Clone, Copy)]
+struct RedWireAuthorizedMask(u16);
+
+impl RedWireAuthorizedMask {
+    const fn command_bit(command_id: &str) -> Option<u16> {
+        let bytes = command_id.as_bytes();
+        let mut idx = 0usize;
+        while idx < REDWIRE_AUTH_COMMANDS.len() {
+            let candidate = REDWIRE_AUTH_COMMANDS[idx].as_bytes();
+            if bytes.len() == candidate.len() {
+                let mut i = 0usize;
+                let mut eq = true;
+                while i < bytes.len() {
+                    if bytes[i] != candidate[i] {
+                        eq = false;
+                        break;
+                    }
+                    i += 1;
+                }
+                if eq {
+                    return Some(1u16 << idx);
+                }
+            }
+            idx += 1;
+        }
+        None
+    }
+
+    fn precompute<P: crate::server::route_catalog::CommandPolicyEngine + ?Sized>(
+        ctx: &OperationContext,
+        policy: &P,
+    ) -> Self {
+        let authorizer = crate::server::route_catalog::CommandAuthorizer::new(
+            crate::server::discovered_route_catalog(),
+            policy,
+        );
+        let mut mask = 0u16;
+        for (idx, command_id) in REDWIRE_AUTH_COMMANDS.iter().enumerate() {
+            if authorizer.authorize(ctx, command_id).is_ok() {
+                mask |= 1u16 << idx;
+            }
+        }
+        Self(mask)
+    }
+
+    #[inline]
+    fn allows(self, kind: MessageKind) -> bool {
+        let Some(command_id) = redwire_command_id(kind) else {
+            return true;
+        };
+        let Some(bit) = Self::command_bit(command_id) else {
+            return false;
+        };
+        (self.0 & bit) != 0
+    }
+}
+
 /// Canonical command id for every RedWire frame kind this server dispatches.
 /// `Hello` and `AuthResponse` are handled by the handshake; the other bound
 /// kinds have real arms in `handle_session`. `None` means the wire vocabulary
@@ -459,6 +530,129 @@ fn redwire_query_may_park(frame: &Frame) -> bool {
         || contains_ascii_ci(bytes, b"ASK\t")
 }
 
+/// Returns `true` when `frame` is a short single-table indexed point `SELECT`
+/// (`SELECT ... WHERE ... = ...` or `IN (...)` without joins, groupings,
+/// sorting, or subqueries) that executes in microseconds in RAM.
+///
+/// Running these queries directly on the Tokio worker avoids `block_in_place`
+/// worker-replacement scheduler overhead (~80–150 µs on 2-vCPU containers),
+/// while writes (`fdatasync`) and scans/joins remain inside `block_in_place`.
+fn redwire_is_fast_point_select(frame: &Frame) -> bool {
+    let raw = match frame.kind {
+        MessageKind::Query => frame.payload.as_slice(),
+        MessageKind::QueryWithParams => {
+            if frame.payload.len() < 4 {
+                return false;
+            }
+            let sql_len = u32::from_le_bytes([
+                frame.payload[0],
+                frame.payload[1],
+                frame.payload[2],
+                frame.payload[3],
+            ]) as usize;
+            match frame.payload.get(4..4usize.saturating_add(sql_len)) {
+                Some(slice) => slice,
+                None => return false,
+            }
+        }
+        _ => return false,
+    };
+    let mut start = 0usize;
+    while start < raw.len() && raw[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    let bytes = &raw[start..];
+    if bytes.len() < 16
+        || bytes.len() > 512
+        || !bytes[..6].eq_ignore_ascii_case(b"SELECT")
+        || !bytes[6].is_ascii_whitespace()
+    {
+        return false;
+    }
+    if !contains_ascii_ci(bytes, b"WHERE") {
+        return false;
+    }
+    if !(bytes.contains(&b'=')
+        || contains_ascii_ci(bytes, b" IN ")
+        || contains_ascii_ci(bytes, b" IN("))
+    {
+        return false;
+    }
+    !(contains_ascii_ci(bytes, b"JOIN")
+        || contains_ascii_ci(bytes, b"GROUP")
+        || contains_ascii_ci(bytes, b"ORDER")
+        || contains_ascii_ci(bytes, b"HAVING")
+        || contains_ascii_ci(bytes, b"UNION")
+        || contains_ascii_ci(bytes, b"FOR ")
+        || contains_ascii_ci(bytes, b"(SELECT"))
+}
+
+async fn write_frame_direct<W>(
+    writer: &mut W,
+    runtime: &RedDBRuntime,
+    mut frame: Frame,
+) -> io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    use reddb_wire::redwire::{Flags, FRAME_HEADER_SIZE, MAX_FRAME_SIZE};
+    frame.flags = Flags::from_bits(frame.flags.bits() & !Flags::COMPRESSED.bits());
+    let capacity = frame
+        .payload
+        .len()
+        .checked_add(FRAME_HEADER_SIZE)
+        .filter(|size| *size <= MAX_FRAME_SIZE as usize)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "redwire: response exceeds frame limit",
+            )
+        })?;
+    let bytes = runtime
+        .serialize_query_buffer(capacity, frame.payload.capacity(), move |buffer| {
+            reddb_wire::redwire::codec::encode_uncompressed_frame_into(&frame, buffer);
+            drop(frame);
+        })
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                "redwire: response exceeds shared memory budget",
+            )
+        })?;
+    writer.write_all(&bytes).await?;
+    writer.flush().await
+}
+
+async fn write_legacy_response_direct<W>(
+    writer: &mut W,
+    runtime: &RedDBRuntime,
+    response: crate::wire::listener::LegacyQueryResponse,
+    correlation_id: u64,
+) -> io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    use reddb_wire::redwire::builder::BorrowedLegacyReply;
+    let capacity = BorrowedLegacyReply::new(&response, correlation_id)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?
+        .encoded_len();
+    let bytes = runtime
+        .serialize_query_buffer(capacity, response.unadmitted_capacity(), move |buffer| {
+            BorrowedLegacyReply::new(&response, correlation_id)
+                .expect("validated immutable legacy response")
+                .encode_into(buffer);
+            drop(response);
+        })
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                "redwire: response exceeds shared memory budget",
+            )
+        })?;
+    writer.write_all(&bytes).await?;
+    writer.flush().await
+}
+
 /// Returns `true` when this runtime can safely execute RedWire frames inline
 /// via `tokio::task::block_in_place` without starving Tokio's network I/O
 /// reactor.
@@ -578,15 +772,194 @@ where
     let mut stream_session: Option<crate::wire::listener::BulkStreamSession> = None;
     let mut prepared_stmts = crate::wire::listener::PreparedStatements::default();
     let fast_watchdog = runtime.execution_watchdog().register_fast_slot("RedWire");
+    let base_op_ctx = redwire_operation_context(&session, connection.id(), 0);
+    let authorized_mask =
+        RedWireAuthorizedMask::precompute(&base_op_ctx, &RedWireAuthenticatedSessionPolicy);
+    let session_cancellation = crate::runtime::query_budget::RequestCancellation::new();
 
-    // After handshake, split the socket so reads and writes are
-    // independent: this is what makes RedWire multiplex (PRD #759
-    // S3) — two concurrent output-stream workers can interleave
-    // their chunks back to the client without contending on the
-    // reader side. All outbound bytes are routed through an
-    // bounded, byte-admitted mpsc; one drain task writes complete frames.
+    // Single-task direct socket fast path (zero extra reader/writer Tokio tasks,
+    // zero mpsc channel hops, zero per-frame OperationContext/catalog overhead)
+    // for ordinary request/response sessions on standalone & read-replica nodes.
+    // On the very first streaming/multiplexed/parking frame, seamlessly promotes
+    // to the full 3-task multiplexed session loop preserving all buffered bytes.
+    let mut pending_first_frame: Option<Frame> = None;
+    let mut leftover_read_bytes: Vec<u8> = Vec::new();
+    let inline_capable =
+        session.browser_login.is_none() && can_run_redwire_inline(runtime.as_ref());
+    if inline_capable {
+        let mut direct_stream = tokio::io::BufReader::with_capacity(8192, stream);
+        loop {
+            let frame = match read_frame_async(&mut direct_stream).await {
+                Ok(frame) => frame,
+                Err(reddb_wire::redwire::RedWireIoError::Io(err))
+                    if err.kind() == io::ErrorKind::UnexpectedEof =>
+                {
+                    return Ok(());
+                }
+                Err(err) => return Err(redwire_io_err(err)),
+            };
+            if !authorized_mask.allows(frame.kind) {
+                let err_ctx =
+                    redwire_operation_context(&session, connection.id(), frame.correlation_id);
+                if let Err(error) = authorize_redwire_frame(
+                    &err_ctx,
+                    frame.kind,
+                    &RedWireAuthenticatedSessionPolicy,
+                ) {
+                    let err_frame =
+                        build_error_frame_lossy(frame.correlation_id, &error.to_string());
+                    write_frame_direct(direct_stream.get_mut(), runtime.as_ref(), err_frame)
+                        .await?;
+                    continue;
+                }
+            }
+            if frame.kind.direction() == MessageDirection::ServerToClient {
+                let err_frame = build_error_frame_lossy(
+                    frame.correlation_id,
+                    &format!("redwire: {:?} is server-only", frame.kind),
+                );
+                write_frame_direct(direct_stream.get_mut(), runtime.as_ref(), err_frame).await?;
+                continue;
+            }
+            match frame.kind {
+                MessageKind::Bye => return Ok(()),
+                MessageKind::Ping => {
+                    let pong = Frame::new(MessageKind::Pong, frame.correlation_id, Vec::new());
+                    write_frame_direct(direct_stream.get_mut(), runtime.as_ref(), pong).await?;
+                }
+                MessageKind::Prepare => {
+                    let raw = execute_with_redwire_context(&base_op_ctx, session.role, || {
+                        crate::wire::listener::handle_prepare(
+                            &runtime,
+                            &frame.payload,
+                            &mut prepared_stmts,
+                        )
+                    });
+                    let reply = rewrap_length_prefixed_handler_response(&raw, frame.correlation_id);
+                    write_frame_direct(direct_stream.get_mut(), runtime.as_ref(), reply).await?;
+                }
+                MessageKind::Query
+                | MessageKind::QueryWithParams
+                | MessageKind::QueryBinary
+                | MessageKind::ExecutePrepared
+                    if !redwire_query_may_park(&frame) =>
+                {
+                    let permit = match redwire_execution_permit(runtime.as_ref()).await {
+                        Ok(permit) => permit,
+                        Err(error) => {
+                            let err_frame = build_error_frame_lossy(
+                                frame.correlation_id,
+                                &error.client_message(),
+                            );
+                            write_frame_direct(
+                                direct_stream.get_mut(),
+                                runtime.as_ref(),
+                                err_frame,
+                            )
+                            .await?;
+                            continue;
+                        }
+                    };
+                    let role = session.role;
+                    let cancellation = matches!(
+                        frame.kind,
+                        MessageKind::Query | MessageKind::QueryWithParams
+                    )
+                    .then(|| session_cancellation.clone());
+                    let exec = || {
+                        let _permit = permit;
+                        let _watchdog = fast_watchdog.arm(runtime.execution_queue_timeout());
+                        let _cancellation_scope =
+                            cancellation.map(|cancellation| cancellation.install());
+                        execute_with_redwire_context(&base_op_ctx, role, || match frame.kind {
+                            MessageKind::Query => QueryResponse::Frame(run_query(
+                                runtime.as_ref(),
+                                prepared_stmts.registry(),
+                                &frame,
+                            )),
+                            MessageKind::QueryWithParams => run_query_with_params_response(
+                                runtime.as_ref(),
+                                prepared_stmts.registry(),
+                                &frame,
+                            ),
+                            MessageKind::QueryBinary => {
+                                match crate::wire::listener::handle_query_binary_or_moved(
+                                    runtime.as_ref(),
+                                    &frame.payload,
+                                ) {
+                                    Ok(legacy) => {
+                                        QueryResponse::Legacy(legacy, frame.correlation_id)
+                                    }
+                                    Err(moved) => QueryResponse::Frame(
+                                        reddb_wire::build_moved_redirect_frame(
+                                            frame.correlation_id,
+                                            &moved,
+                                        ),
+                                    ),
+                                }
+                            }
+                            MessageKind::ExecutePrepared => {
+                                match crate::wire::listener::handle_execute_prepared_or_moved(
+                                    runtime.as_ref(),
+                                    &frame.payload,
+                                    &prepared_stmts,
+                                ) {
+                                    Ok(legacy) => {
+                                        QueryResponse::Legacy(legacy, frame.correlation_id)
+                                    }
+                                    Err(moved) => QueryResponse::Frame(
+                                        reddb_wire::build_moved_redirect_frame(
+                                            frame.correlation_id,
+                                            &moved,
+                                        ),
+                                    ),
+                                }
+                            }
+                            _ => unreachable!("only query frames enter the direct dispatcher"),
+                        })
+                    };
+                    let response = if redwire_is_fast_point_select(&frame) {
+                        exec()
+                    } else {
+                        tokio::task::block_in_place(exec)
+                    };
+                    match response {
+                        QueryResponse::Frame(reply) => {
+                            write_frame_direct(direct_stream.get_mut(), runtime.as_ref(), reply)
+                                .await?;
+                        }
+                        QueryResponse::Legacy(legacy, corr) => {
+                            write_legacy_response_direct(
+                                direct_stream.get_mut(),
+                                runtime.as_ref(),
+                                legacy,
+                                corr,
+                            )
+                            .await?;
+                        }
+                    }
+                }
+                _ => {
+                    leftover_read_bytes = direct_stream.buffer().to_vec();
+                    stream = direct_stream.into_inner();
+                    pending_first_frame = Some(frame);
+                    break;
+                }
+            }
+        }
+    }
+
+    // After handshake (or upon lazy upgrade from the direct single-task loop),
+    // split the socket so reads and writes are independent: this is what makes
+    // RedWire multiplex (PRD #759 S3) — two concurrent output-stream workers
+    // can interleave their chunks back to the client without contending on the
+    // reader side. All outbound bytes are routed through a bounded,
+    // byte-admitted mpsc; one drain task writes complete frames.
     let (reader, writer) = tokio::io::split(stream);
-    let mut reader = tokio::io::BufReader::with_capacity(8192, reader);
+    let mut reader = tokio::io::BufReader::with_capacity(
+        8192,
+        std::io::Cursor::new(leftover_read_bytes).chain(reader),
+    );
     let (out_tx, out_rx) = mpsc::channel::<bytes::Bytes>(OUTBOUND_QUEUE_FRAMES);
     let out_tx = super::output_stream::FrameTx::new(out_tx, Arc::clone(&runtime));
     let _writer_task = out_tx.spawn_writer(out_rx, writer);
@@ -594,7 +967,6 @@ where
     // Keep reading independently of synchronous engine execution. Otherwise
     // EOF cannot be observed while this task awaits `spawn_blocking`, so a
     // disconnected client can strand the worker and its execution permit.
-    let session_cancellation = crate::runtime::query_budget::RequestCancellation::new();
     let reader_cancellation = session_cancellation.clone();
     let (incoming_tx, mut incoming_rx) =
         mpsc::channel::<Result<Frame, reddb_wire::redwire::RedWireIoError>>(INBOUND_QUEUE_FRAMES);
@@ -649,33 +1021,37 @@ where
         // already-complete tasks are drained.
         while queue_wait_tasks.try_join_next().is_some() {}
 
-        let incoming = tokio::select! {
-            _ = out_tx.failed() => return Err(io::Error::other("redwire: outbound response unavailable")),
-            frame = incoming_rx.recv() => match frame {
-                Some(frame) => frame,
-                None => return Err(io::Error::other("redwire: inbound frame reader unavailable")),
-            },
-        };
-        let frame = match incoming {
-            Ok(frame) => frame,
-            Err(reddb_wire::redwire::RedWireIoError::Io(err))
-                if err.kind() == io::ErrorKind::UnexpectedEof =>
-            {
-                return Ok(())
+        let frame = if let Some(first) = pending_first_frame.take() {
+            first
+        } else {
+            let incoming = tokio::select! {
+                _ = out_tx.failed() => return Err(io::Error::other("redwire: outbound response unavailable")),
+                frame = incoming_rx.recv() => match frame {
+                    Some(frame) => frame,
+                    None => return Err(io::Error::other("redwire: inbound frame reader unavailable")),
+                },
+            };
+            match incoming {
+                Ok(frame) => frame,
+                Err(reddb_wire::redwire::RedWireIoError::Io(err))
+                    if err.kind() == io::ErrorKind::UnexpectedEof =>
+                {
+                    return Ok(())
+                }
+                Err(err) => return Err(redwire_io_err(err)),
             }
-            Err(err) => return Err(redwire_io_err(err)),
         };
 
-        let operation_context =
-            redwire_operation_context(&session, connection.id(), frame.correlation_id);
-        if let Err(error) = authorize_redwire_frame(
-            &operation_context,
-            frame.kind,
-            &RedWireAuthenticatedSessionPolicy,
-        ) {
-            let err_frame = build_error_frame_lossy(frame.correlation_id, &error.to_string());
-            queue_send(&out_tx, err_frame).await?;
-            continue;
+        if !authorized_mask.allows(frame.kind) {
+            let err_ctx =
+                redwire_operation_context(&session, connection.id(), frame.correlation_id);
+            if let Err(error) =
+                authorize_redwire_frame(&err_ctx, frame.kind, &RedWireAuthenticatedSessionPolicy)
+            {
+                let err_frame = build_error_frame_lossy(frame.correlation_id, &error.to_string());
+                queue_send(&out_tx, err_frame).await?;
+                continue;
+            }
         }
 
         // Catalog-driven direction gate: server-only kinds (PreparedOk,
@@ -721,12 +1097,12 @@ where
                 && !redwire_query_may_park(&frame)
                 && can_run_redwire_inline(runtime.as_ref())
             {
-                let response = tokio::task::block_in_place(|| {
+                let exec = || {
                     let _permit = permit;
                     let _watchdog = fast_watchdog.arm(runtime.execution_queue_timeout());
                     let _cancellation_scope =
                         cancellation.map(|cancellation| cancellation.install());
-                    execute_with_redwire_context(&operation_context, role, || match frame.kind {
+                    execute_with_redwire_context(&base_op_ctx, role, || match frame.kind {
                         MessageKind::Query => QueryResponse::Frame(run_query(
                             runtime.as_ref(),
                             prepared_stmts.registry(),
@@ -768,7 +1144,12 @@ where
                         }
                         _ => unreachable!("only query frames enter the dispatcher"),
                     })
-                });
+                };
+                let response = if redwire_is_fast_point_select(&frame) {
+                    exec()
+                } else {
+                    tokio::task::block_in_place(exec)
+                };
                 match response {
                     QueryResponse::Frame(reply) => queue_send(&out_tx, reply).await?,
                     QueryResponse::Legacy(legacy, corr) => {
@@ -777,6 +1158,9 @@ where
                 }
                 continue;
             }
+
+            let operation_context =
+                redwire_operation_context(&session, connection.id(), frame.correlation_id);
 
             // The synchronous engine can park on QUEUE READ WAIT. Keep
             // it off Tokio's I/O workers, and install its thread-local
@@ -882,6 +1266,10 @@ where
 
         // Other data commands, including input stream writes, still validate
         // on a blocking worker before their individual handlers run.
+        // Non-query frames below may move `operation_context` into blocking or
+        // streaming tasks; materialize per-frame context here only.
+        let operation_context =
+            redwire_operation_context(&session, connection.id(), frame.correlation_id);
         if let Some(login) = session.browser_login.as_ref().filter(|_| {
             !matches!(
                 frame.kind,
@@ -4103,6 +4491,68 @@ mod tests {
             can_run_redwire_inline_for_runtime(&replica),
             "read-replica runtime should stay on the fast inline RedWire path"
         );
+    }
+
+    #[test]
+    fn wave5e_redwire_authorized_mask_and_fast_point_select_classification() {
+        let ctx = OperationContextFactory::build(OperationContextInput {
+            request_id: Some("redwire-7-0".to_string()),
+            connection_id: Some(1),
+            principal: Some("anonymous".to_string()),
+            ..OperationContextInput::default()
+        });
+        let mask = RedWireAuthorizedMask::precompute(&ctx, &RedWireAuthenticatedSessionPolicy);
+        for kind in [
+            MessageKind::Ping,
+            MessageKind::Bye,
+            MessageKind::Query,
+            MessageKind::QueryWithParams,
+            MessageKind::Prepare,
+            MessageKind::ExecutePrepared,
+            MessageKind::Get,
+            MessageKind::Delete,
+            MessageKind::OpenStream,
+        ] {
+            assert!(
+                mask.allows(kind),
+                "precomputed mask must authorize {kind:?}"
+            );
+        }
+
+        let fast_q = Frame::new(
+            MessageKind::Query,
+            1,
+            b"SELECT id, title FROM items WHERE id = 42".to_vec(),
+        );
+        assert!(redwire_is_fast_point_select(&fast_q));
+
+        let mut qwp_payload = Vec::new();
+        let sql = b"SELECT id, score FROM items WHERE id = $1";
+        qwp_payload.extend_from_slice(&(sql.len() as u32).to_le_bytes());
+        qwp_payload.extend_from_slice(sql);
+        let fast_qwp = Frame::new(MessageKind::QueryWithParams, 2, qwp_payload);
+        assert!(redwire_is_fast_point_select(&fast_qwp));
+
+        let join_q = Frame::new(
+            MessageKind::Query,
+            3,
+            b"SELECT * FROM a JOIN b ON a.id = b.id WHERE a.id = 1".to_vec(),
+        );
+        assert!(!redwire_is_fast_point_select(&join_q));
+
+        let group_q = Frame::new(
+            MessageKind::Query,
+            4,
+            b"SELECT org_id, COUNT(*) FROM items WHERE active = true GROUP BY org_id".to_vec(),
+        );
+        assert!(!redwire_is_fast_point_select(&group_q));
+
+        let insert_q = Frame::new(
+            MessageKind::Query,
+            5,
+            b"INSERT INTO items (id) VALUES (1)".to_vec(),
+        );
+        assert!(!redwire_is_fast_point_select(&insert_q));
     }
 }
 
