@@ -349,4 +349,13 @@ FROM ANY WHERE kind = 'node' AND collection = 'social' LIMIT 20
 FROM ANY WHERE kind = 'edge' AND collection = 'social' LIMIT 20
 ```
 
+## Profiles & Universal TTL Cascade (ADR 0087)
+
+Under ADR 0087, `CollectionModel::Graph` supports two typed profiles surfaced in `red.collections` (`model = 'graph'`):
+
+- **`standard`** (`CREATE GRAPH <name>`): general property graph with nodes, directed weighted edges, traversals, pathfinding, and graph analytics.
+- **`tree`** (`CREATE TREE <name>`): hierarchical tree profile over the same graph storage core.
+
+Graph collections participate in Universal TTL (`WITH TTL` / `WITH EXPIRES AT`). When a `GraphNode` expires, the deadline sweeper automatically cascades deletion to all incident `GraphEdge`s so dangling edges never accumulate. In cluster mode, sweeps run strictly on the Range Owner and replicate node + cascaded edge deletes to hot mirrors.
+
 See [Graph Commands](/query/graph-commands.md) for the full graph query syntax.

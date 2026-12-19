@@ -206,21 +206,31 @@ selected column. Tables with existing inferred policies keep their original
 column resolution. Use `WITH TTL` for expiration based on the time the row was
 inserted.
 
-### Append-Only Tables
+### Append-Only Tables & Hash-Chained Ledgers (`Table(Ledger)`)
 
 When the table must reject `UPDATE` / `DELETE` at parse time (audit
-logs, financial ledgers, event streams), declare it append-only:
+logs, event histories), declare it append-only:
 
 ```sql
 CREATE TABLE audit_log (id BIGINT, action TEXT) APPEND ONLY;
 -- or: WITH (append_only = true)
 ```
 
-Any `UPDATE` / `DELETE` against the table fails immediately with a
+For cryptographically hash-chained immutable ledgers (ADR 0087 `Table(Ledger)` profile), use `CREATE COLLECTION ... KIND ledger` (or the alias `KIND blockchain`, optionally with `SIGNED_BY (...)`):
+
+```sql
+CREATE COLLECTION financial_ledger KIND ledger;
+-- Surfaced in red.collections with model = 'table', profile = 'ledger', traits = ['append_only']
+```
+
+> [!IMPORTANT]
+> `Table(Ledger)` collections reject both collection-level `WITH TTL` and per-row `WITH TTL` / `WITH EXPIRES AT` at DDL and DML time because deleting a middle block breaks the cryptographic hash chain.
+
+Any `UPDATE` / `DELETE` against an append-only or ledger table fails immediately with a
 clear error pointing at the DDL. See
 [Append-Only Tables](/data-models/append-only-tables.md) for the
 full contract, RLS / RETURNING interactions, and when to pick this
-vs Log Collections vs Time-Series.
+vs Streams vs Time-Series.
 
 ## Bulk Insert
 

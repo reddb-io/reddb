@@ -306,7 +306,7 @@ validation.
 | Euclidean | L2 distance |
 | Dot Product | Inner product |
 
-## Index Types
+## Index Types & TurboQuant (`VectorIndexStrategy`)
 
 RedDB supports multiple vector index strategies:
 
@@ -315,7 +315,17 @@ RedDB supports multiple vector index strategies:
 | **Flat** | Small datasets (< 10K vectors) | Exact results, O(n) search |
 | **HNSW** | Medium datasets | Fast approximate search, higher memory |
 | **IVF** | Large datasets | K-means clustering, tunable probes |
-| **PQ** | Very large datasets | Compressed vectors, lower memory |
+| **PQ / TurboQuant** | Very large datasets | Compressed vectors, lower memory |
+
+Under ADR 0087, a vector collection's index strategy (`standard` vs `turbo`) is stored directly on `CollectionContract` (retiring hidden `red.config` kind markers):
+
+```sql
+-- Standard vector collection (model = 'vector', profile = 'standard')
+CREATE VECTOR guide_embeddings DIM 384 METRIC cosine;
+
+-- TurboQuant vector collection (model = 'vector', profile = 'standard', traits includes 'turbo')
+CREATE COLLECTION fast_embeddings KIND vector.turbo DIM 384 METRIC cosine;
+```
 
 See [Vector Engine](/vectors/hnsw.md) for detailed index configuration.
 

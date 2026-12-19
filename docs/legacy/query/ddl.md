@@ -1,8 +1,9 @@
 # DDL
 
-RedDB DDL is collection-first. A collection is the named container, and its model
-(`table`, `document`, `graph`, `vector`, `time_series`, `kv`, or `queue`) decides
-which typed DDL forms are valid.
+RedDB DDL is collection-first. A collection is the named container, and its core model
+(`table`, `document`, `kv`, `graph`, `vector`, `time_series`, `queue`, or `stream`,
+plus model-scoped profiles `ledger`, `config`, `vault`, `tree`, and `metrics` per ADR 0087)
+decides which typed DDL forms and traits are valid. `CollectionModel::Mixed` is retired.
 
 Use typed DDL when the caller knows the model and wants mismatch protection. Use
 polymorphic DDL when an administrative workflow already resolved the target as a
@@ -12,6 +13,8 @@ collection and should dispatch through the catalog.
 
 ```sql
 CREATE TABLE users (id INT, email TEXT)
+CREATE COLLECTION event_log KIND stream
+CREATE COLLECTION audit_chain KIND ledger
 CREATE QUEUE user_jobs WORK
 CREATE TIMESERIES cpu_metrics RETENTION 7 d
 
@@ -20,6 +23,7 @@ TRUNCATE QUEUE user_jobs
 TRUNCATE COLLECTION cpu_metrics
 
 DROP TABLE IF EXISTS users
+DROP COLLECTION IF EXISTS event_log
 DROP COLLECTION IF EXISTS cpu_metrics
 ```
 
@@ -30,21 +34,22 @@ indexes. `IF EXISTS` makes missing targets a no-op success for both `DROP` and
 
 ## Coverage
 
-| Model | DROP | TRUNCATE | CREATE | ALTER |
+| Model (+ Profile) | DROP | TRUNCATE | CREATE | ALTER |
 |---|---|---|---|---|
-| Collection (polymorphic) | `DROP COLLECTION [IF EXISTS] name` | `TRUNCATE COLLECTION [IF EXISTS] name` | `CREATE COLLECTION name KIND kind` for supported kinds, or a typed `CREATE` form | `ALTER COLLECTION name SET DESCRIPTION 'text'` for any model |
-| Table | `DROP TABLE [IF EXISTS] name` | `TRUNCATE TABLE [IF EXISTS] name` | `CREATE TABLE [IF NOT EXISTS] name (...)` | `ALTER TABLE name ...` |
-| Document | `DROP DOCUMENT [IF EXISTS] name` | `TRUNCATE DOCUMENT [IF EXISTS] name` | Implicit on document insert; table DDL can declare shared schema | Not model-specific yet |
-| Graph | `DROP GRAPH [IF EXISTS] name` | `TRUNCATE GRAPH [IF EXISTS] name` | Implicit on graph writes | Not model-specific yet |
-| Vector | `DROP VECTOR [IF EXISTS] name` | `TRUNCATE VECTOR [IF EXISTS] name` | Implicit on vector insert | Not model-specific yet |
-| Time-series | `DROP TIMESERIES [IF EXISTS] name` | `TRUNCATE TIMESERIES [IF EXISTS] name` | `CREATE TIMESERIES [IF NOT EXISTS] name ...` | Retention policy commands |
-| Key-value | `DROP KV [IF EXISTS] name` | `TRUNCATE KV [IF EXISTS] name` | Implicit on KV writes | Not model-specific yet |
-| Queue | `DROP QUEUE [IF EXISTS] name` | `TRUNCATE QUEUE [IF EXISTS] name` | `CREATE QUEUE [IF NOT EXISTS] name [WORK|FANOUT] ...` | `ALTER QUEUE name SET MODE WORK|FANOUT` |
+| Collection (polymorphic) | `DROP COLLECTION [IF EXISTS] name` | `TRUNCATE COLLECTION [IF EXISTS] name` | `CREATE COLLECTION [IF NOT EXISTS] name KIND stream\|ledger\|blockchain\|vector.turbo\|document\|graph\|metrics ...` | `ALTER COLLECTION name SET DESCRIPTION 'text'`, `SET RETENTION <duration>`, signer updates (`ADD\|REVOKE SIGNER`) |
+| Table (`standard` / `ledger`) | `DROP TABLE [IF EXISTS] name` | `TRUNCATE TABLE [IF EXISTS] name` | `CREATE TABLE [IF NOT EXISTS] name (...) [APPEND ONLY] [WITH TTL ...]`; `CREATE COLLECTION name KIND ledger\|blockchain [SIGNED_BY (...)]` | `ALTER TABLE name ...` |
+| Document | `DROP DOCUMENT [IF EXISTS] name` | `TRUNCATE DOCUMENT [IF EXISTS] name` | `CREATE DOCUMENT [IF NOT EXISTS] name` (or implicit on document insert) | `ALTER COLLECTION name ...` |
+| Key-value (`standard` / `config` / `vault`) | `DROP KV [IF EXISTS] name` | `TRUNCATE KV [IF EXISTS] name` | `CREATE KV name`, `CREATE CONFIG name`, `CREATE VAULT name` (or implicit on KV writes) | `ALTER COLLECTION name ...` |
+| Graph (`standard` / `tree`) | `DROP GRAPH [IF EXISTS] name` | `TRUNCATE GRAPH [IF EXISTS] name` | `CREATE GRAPH [IF NOT EXISTS] name [WITH ANALYTICS (...)]`, `CREATE TREE name` | `ALTER COLLECTION name ...` |
+| Vector (`standard` / `turbo`) | `DROP VECTOR [IF EXISTS] name` | `TRUNCATE VECTOR [IF EXISTS] name` | `CREATE VECTOR name DIM n [METRIC cosine\|l2\|inner_product]`; `CREATE COLLECTION name KIND vector.turbo DIM n [METRIC ...]` | `ALTER COLLECTION name ...` |
+| Time-series (`standard` / `metrics`) | `DROP TIMESERIES [IF EXISTS] name` | `TRUNCATE TIMESERIES [IF EXISTS] name` | `CREATE TIMESERIES name [RETENTION ...]`, `CREATE METRICS name`, `CREATE HYPERTABLE name TIME_COLUMN ts CHUNK_INTERVAL '...' [TTL '...']` | Retention policy commands (`SET RETENTION`, `add_retention_policy`) |
+| Queue | `DROP QUEUE [IF EXISTS] name` | `TRUNCATE QUEUE [IF EXISTS] name` | `CREATE QUEUE [IF NOT EXISTS] name [WORK\|FANOUT] ...` | `ALTER QUEUE name SET MODE WORK\|FANOUT` |
+| Stream | `DROP COLLECTION [IF EXISTS] name` | `TRUNCATE COLLECTION [IF EXISTS] name` | `CREATE COLLECTION [IF NOT EXISTS] name KIND stream [DESCRIPTION '...']` | `ALTER COLLECTION name SET RETENTION <duration>` / `SET DESCRIPTION '...'` |
 | Index | `DROP INDEX [IF EXISTS] name ON collection` | Not applicable | `CREATE INDEX [IF NOT EXISTS] name ON collection (...)` | Rebuild/enable operations are artifact management |
 | View | `DROP VIEW [IF EXISTS] name` | Not applicable | `CREATE VIEW name AS ...` | `CREATE OR REPLACE VIEW name AS ...` |
 | Schema | `DROP SCHEMA [IF EXISTS] name [CASCADE]` | Not applicable | `CREATE SCHEMA [IF NOT EXISTS] name` | Not model-specific |
 | Sequence | `DROP SEQUENCE [IF EXISTS] name` | Not applicable | `CREATE SEQUENCE [IF NOT EXISTS] name ...` | Not model-specific |
-| Probabilistic structures | `DROP HLL|SKETCH|FILTER [IF EXISTS] name` | Not applicable | `CREATE HLL|SKETCH|FILTER ...` | Command-specific |
+| Standalone sketches (`red.sketches`, Layer 4) | `DROP HLL\|SKETCH\|FILTER [IF EXISTS] name` | Not applicable | `CREATE HLL\|SKETCH\|FILTER ...` (persisted in `red.sketches.state`, not `red.collections`) | Command-specific (`HLL ADD`, `SKETCH ADD`, `FILTER ADD/DELETE`) |
 
 The collection-model rows are the canonical DDL surface for persisted user data.
 The remaining rows are supporting database objects that participate in the same
@@ -89,6 +94,56 @@ TRUNCATE COLLECTION IF EXISTS embeddings
 
 Use polymorphic DDL for admin tools, migrations, and cleanup jobs that operate
 over catalog rows rather than hard-coded models.
+
+## Streams, Ledgers, and TurboQuant Contracts (`CREATE COLLECTION ... KIND`)
+
+`CREATE COLLECTION` constructs specialized collection contracts directly in `CollectionContract` (retiring legacy hidden `red.config` kind markers):
+
+```sql
+-- Durable append-only ordered stream (auto-timestamps + append_only trait)
+CREATE COLLECTION event_log KIND stream;
+ALTER COLLECTION event_log SET RETENTION 7 d;
+
+-- Hash-chained immutable ledger (Table model, profile = 'ledger', append_only trait)
+CREATE COLLECTION audit_chain KIND ledger;
+-- Alias: KIND blockchain, with optional Ed25519 signer allowlist:
+CREATE COLLECTION signed_ledger KIND blockchain SIGNED_BY ('<64-char-hex-ed25519-pubkey>');
+
+-- TurboQuant vector collection (Vector model, traits includes 'turbo')
+CREATE COLLECTION fast_embeddings KIND vector.turbo DIM 384 METRIC cosine;
+```
+
+Inspect the resulting `(model, profile, traits)` triple in `red.collections`:
+
+```sql
+SELECT name, model, profile, traits FROM red.collections WHERE internal = false;
+```
+
+## Universal TTL and Retention (`WITH TTL` / `RETENTION`)
+
+Under ADR 0087, TTL and retention attach orthogonally as Layer 2 traits on `CollectionContract` (`ttl` and `retention` in `red.collections.traits`) with model-appropriate physical execution:
+
+```sql
+-- Collection default TTL
+CREATE TABLE sessions (token TEXT NOT NULL, user_id TEXT NOT NULL) WITH TTL 60m;
+
+-- Per-entity TTL / absolute expiry
+INSERT INTO sessions (token, user_id) VALUES ('tok_1', 'u_1') WITH TTL 15m;
+INSERT INTO sessions (token, user_id) VALUES ('tok_2', 'u_2') WITH EXPIRES AT 1798761600000;
+
+-- Declarative retention on tables, time-series, and streams
+ALTER TABLE events SET RETENTION 30 DAYS ON occurred_at;
+ALTER COLLECTION event_log SET RETENTION 7 d;
+CREATE HYPERTABLE sensor_metrics TIME_COLUMN ts CHUNK_INTERVAL '1d' TTL '90d';
+```
+
+Model-specific invariants enforced by the runtime:
+
+- **Point-expiring models (`Table(Standard)`, `Document`, `KV(Standard)`, `Graph`, `Vector`, `Queue`)**: expired entities are hidden immediately on read and reclaimed by the bounded deadline sweeper (zero overhead for non-expiring items).
+- **`Graph` edge cascade**: when a `GraphNode` expires, the sweeper cascades deletion to all incident `GraphEdge`s so dangling edges never accumulate.
+- **`Table(Ledger)` rejects TTL/retention**: both collection-level `WITH TTL` at DDL time and per-row `WITH TTL` / `WITH EXPIRES AT` at DML time fail with `InvalidOperation` because deleting a middle block would break the cryptographic hash chain.
+- **`TimeSeries` / `Hypertable` & `Stream`**: expired hypertable chunks drop in O(1) without per-row WAL deletes, and streams sweep expired entries by retention window.
+- **Cluster mode (Range-Owner-only sweeps)**: only the current range owner executes TTL sweeps, chunk drops, and stream retention pruning, replicating the resulting deletes/truncations to hot mirrors. Mirrors never sweep independently.
 
 ## AI policy options
 

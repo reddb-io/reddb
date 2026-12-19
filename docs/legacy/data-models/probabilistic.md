@@ -8,6 +8,8 @@ RedDB exposes probabilistic sketches in two complementary tiers (ADR 0087):
 2. **Tier A — Standalone Live Sketches in `red.sketches`:**
    - Named `HLL`, `Count-Min Sketch`, and `Cuckoo Filter` synopses created with `CREATE HLL / SKETCH / FILTER`, persisted in the single range-sharded replicated `red.sketches.state` system collection, and inspected via `SELECT * FROM red.sketches` (not `red.collections`).
 
+In the Analytics v0 ontology, probabilistic structures are approximate execution primitives and sidecars for distinct count, frequency, and membership — not the Analytics product API or source-of-truth metric storage.
+
 ## Tier B: Inline SQL Approximate Aggregates & Mergeable Rollups
 
 Run approximate analytics directly over ordinary collections without creating separate sidecar objects:

@@ -53,26 +53,29 @@ attached.
 
 ## When to pick append-only vs alternatives
 
-RedDB ships three append-oriented models. Pick based on how your data
+RedDB ships four append-oriented choices under ADR 0087. Pick based on how your data
 shapes:
 
-| Use case                         | Recommended model             |
+| Use case | Recommended model / profile |
 |----------------------------------|-------------------------------|
-| Time-indexed metrics / telemetry | `CREATE TIMESERIES`           |
-| High-volume unstructured events  | Log Collections (`/logs/...`) |
-| Schema-enforced immutable rows   | `CREATE TABLE ... APPEND ONLY`|
+| Time-indexed metrics / telemetry | `CREATE TIMESERIES` (`TimeSeries(Standard \| Metrics)`) |
+| Append-only ordered event log with automatic timestamps & retention | `CREATE COLLECTION <name> KIND stream` (`Stream`) |
+| Cryptographically hash-chained immutable ledger (no TTL allowed) | `CREATE COLLECTION <name> KIND ledger` (`Table(Ledger)`) |
+| Schema-enforced immutable rows | `CREATE TABLE ... APPEND ONLY` (`Table(Standard)` + `append_only` trait) |
 
 Decision rules:
 
 - **Does the row have a dominant time axis and you need downsampling /
-  retention / `time_bucket`?** → Time-series. Chunks and codecs
+  retention / `time_bucket`?** → Time-series (`TimeSeries`). Chunks and codecs
   (Delta + XOR) are tuned for it.
-- **Are the records arbitrary-shape text / JSON with no schema and
-  you need sub-millisecond append rate?** → Log Collections. The HTTP
-  surface `/logs/{name}/append` skips validation entirely.
-- **Is it a typed row (audit entry, ledger row, signed fact) that
-  still needs SQL joins, indexes, FK-like references?** → Append-only
-  table. You keep every relational feature; the engine just blocks
+- **Do you want an append-only event log with automatic timestamps and
+  retention sweeps?** → `Stream` (`CREATE COLLECTION ... KIND stream`).
+- **Do you need tamper-evident hash chaining (and optional Ed25519 `SIGNED_BY`
+  enforcement)?** → `Table(Ledger)` (`CREATE COLLECTION ... KIND ledger`).
+  Per-row and collection-level TTL are rejected to protect hash-chain continuity.
+- **Is it a typed row (audit entry, compliance record) that
+  still needs SQL joins, indexes, FK-like references, and optional retention?** → Append-only
+  table (`Table(Standard)` with `APPEND ONLY`). You keep every relational feature; the engine just blocks
   mutations.
 
 ## Interaction with other features

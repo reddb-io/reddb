@@ -14,11 +14,12 @@ Implemented relations:
 
 | Relation          | Primary shortcut commands |
 |-------------------|---------------------------|
-| `red.collections` | `SHOW COLLECTIONS`, `SHOW TABLES`, `SHOW QUEUES`, `SHOW VECTORS`, `SHOW DOCUMENTS`, `SHOW TIMESERIES`, `SHOW GRAPHS`, `SHOW KV` |
+| `red.collections` | `SHOW COLLECTIONS`, `SHOW TABLES`, `SHOW QUEUES`, `SHOW VECTORS`, `SHOW DOCUMENTS`, `SHOW TIMESERIES`, `SHOW GRAPHS`, `SHOW KV` (`SHOW KVS`), `SHOW CONFIGS`, `SHOW VAULTS` |
 | `red.columns`     | `SHOW SCHEMA <collection>` |
 | `red.show_indexes` | `SHOW INDEXES`, `SHOW INDICES`, `SHOW INDEXES ON <collection>`, `SHOW INDICES ON <collection>` |
 | `red.indices`     | Full index status metadata |
 | `red.policies`    | `SHOW POLICIES`, `SHOW POLICIES ON <collection>` |
+| `red.sketches`    | Standalone probabilistic synopses (`HLL`, `Count-Min Sketch`, `Cuckoo Filter`) |
 | `red.stats`       | `SHOW STATS`, `SHOW STATS [FOR] <collection>` |
 | `red.subscriptions` | `EVENTS STATUS`, `EVENTS STATUS <collection>` |
 | `red.registry` | Governance registry metadata; see [Control Evidence Matrix](../compliance/control-evidence-matrix.md). |
@@ -70,29 +71,39 @@ SHOW VECTORS;
 SHOW DOCUMENTS;
 SHOW TIMESERIES;
 SHOW GRAPHS;
-SHOW KV;
+SHOW KV;       -- alias: SHOW KVS
+SHOW CONFIGS;
+SHOW VAULTS;
 ```
 
-These expand to `SELECT * FROM red.collections WHERE model = '<type>'`, using
-`table`, `queue`, `vector`, `document`, `timeseries`, `graph`, and `kv`
-respectively.
+`SHOW TABLES`, `SHOW QUEUES`, `SHOW VECTORS`, `SHOW DOCUMENTS`, `SHOW TIMESERIES`,
+and `SHOW GRAPHS` expand to `SELECT * FROM red.collections WHERE model = '<type>'`.
+The keyed profile shortcuts filter on both `model` and `profile`:
 
-Unlike `SHOW COLLECTIONS`, typed shortcuts currently only add the model filter;
+- `SHOW KV` / `SHOW KVS` → `WHERE model = 'kv' AND profile = 'standard'`
+- `SHOW CONFIGS` → `WHERE model = 'kv' AND profile = 'config'`
+- `SHOW VAULTS` → `WHERE model = 'kv' AND profile = 'vault'`
+
+Standalone probabilistic synopses (`CREATE HLL`, `CREATE SKETCH`, `CREATE FILTER`)
+are Layer 4 auxiliary engine objects and do **not** appear in user `red.collections`
+or `SHOW COLLECTIONS`; inspect them through [`red.sketches`](#redsketches).
+
+Unlike `SHOW COLLECTIONS`, typed shortcuts currently only add the model/profile filter;
 they do not automatically add `internal = false`.
 
-Current columns:
+Current columns (19 total; `profile` and `traits` were appended as trailing columns per ADR 0011 and ADR 0087):
 
 | Column            | Description |
 |-------------------|-------------|
 | `name`            | Collection name. |
-| `model`           | Logical model, such as `table`, `document`, `graph`, `vector`, `queue`, `time_series`, or `mixed`. |
-| `schema_mode`     | Schema contract mode for the collection. |
+| `model`           | Canonical core collection model (ADR 0087): `table`, `document`, `kv`, `graph`, `vector`, `time_series`, `queue`, or `stream`. `mixed` is retired. |
+| `schema_mode`     | Schema contract mode for the collection (`strict`, `semi_structured`, `dynamic`). |
 | `entities`        | Number of live entities in the collection. |
 | `segments`        | Number of backing storage segments. |
 | `indices`         | Number of secondary index declarations attached to the collection. |
 | `in_memory_bytes` | Approximate resident memory used by collection metadata and caches. |
 | `on_disk_bytes`   | Approximate primary B-tree bytes currently reachable from the collection root. Cached for up to 30 seconds. |
-| `internal`        | `true` for runtime-owned collections and artifacts such as DLQs, `audit_log`, and `red_*` stores. |
+| `internal`        | `true` for runtime-owned collections and artifacts such as DLQs, `audit_log`, `red.sketches.state`, and `red.*` / `red_*` stores. |
 | `tenant_id`       | Tenant owning the collection, or `NULL` for global/unscoped collections. |
 | `queue_mode`      | `fanout` or `work` for queue collections; `NULL` for all other models. See [Queue Modes](../data-models/queues.md#queue-modes). |
 | `dimension`       | Vector dimension for vector collections; `NULL` for all other models. |
@@ -101,6 +112,8 @@ Current columns:
 | `session_gap_ms`  | Session gap in milliseconds for time-series collections created `WITH SESSION_GAP`; `NULL` otherwise. |
 | `description`     | Manual or generated collection description; `NULL` when absent. |
 | `description_generated` | `true` when the description came from automatic AI enrichment. |
+| `profile`         | Model-scoped profile string (ADR 0087): `standard` or `ledger` for `table`; `standard`, `config`, or `vault` for `kv`; `standard` or `tree` for `graph`; `standard` or `metrics` for `time_series`; `standard` for `document`, `vector`, `queue`, and `stream`. |
+| `traits`          | Sorted array of active orthogonal traits on `CollectionContract` (`ai`, `append_only`, `columnar`, `events`, `hypertable`, `retention`, `ttl`, `turbo`). |
 
 `on_disk_bytes` is a conservative storage estimate, not a full database-file
 ownership report. It walks the live collection primary B-tree when the local
@@ -222,6 +235,44 @@ collection, so `red.policies` only reports IAM rows whose statement resources
 resolve to exact `table:<collection>` or `collection:<collection>` resources.
 The `principals` column is empty for IAM rows until attachment enumeration is
 available from the auth registry.
+
+## `red.sketches`
+
+`red.sketches` exposes live standalone probabilistic synopses created with
+`CREATE HLL`, `CREATE SKETCH`, and `CREATE FILTER` (ADR 0087 Layer 4).
+
+Standalone sketches are persisted in the single range-sharded, RF=3 replicated
+internal collection `red.sketches.state` rather than registered as user
+collections. They therefore never appear in `SHOW COLLECTIONS` or non-internal
+`red.collections` rows; query `red.sketches` to inspect them:
+
+```sql
+SELECT name, kind, estimate, memory_bytes, parameters
+FROM red.sketches
+ORDER BY name;
+```
+
+```sql
+SELECT name, estimate
+FROM red.sketches
+WHERE kind = 'hll';
+```
+
+Current columns:
+
+| Column | Description |
+|--------|-------------|
+| `name` | Sketch name passed to `CREATE HLL` / `CREATE SKETCH` / `CREATE FILTER`. |
+| `kind` | Synopsis type: `hll` (HyperLogLog), `sketch` (Count-Min Sketch), or `filter` (Cuckoo Filter). |
+| `estimate` | Unsigned integer summary: approximate distinct count for `hll`, total increment count for `sketch`, or stored item count for `filter`. |
+| `memory_bytes` | Approximate in-memory size of the sketch structure in bytes. |
+| `parameters` | Configuration string: `precision=<p>` for `hll`, `width=<w>,depth=<d>` for `sketch`, or `capacity=<n>` for `filter`. |
+
+Rows are ordered deterministically by `(name, kind)`. Like all `red.*` virtual
+views, `red.sketches` is read-only (`INSERT` / `UPDATE` / `DELETE` fail with
+`system schema is read-only`); mutate sketches with `HLL ADD`, `SKETCH ADD`,
+`FILTER ADD`, `FILTER DELETE`, and `DROP HLL|SKETCH|FILTER`. See
+[Probabilistic & Statistical Analytics](../data-models/probabilistic.md).
 
 ## `red.stats`
 

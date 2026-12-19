@@ -192,12 +192,32 @@ LIMIT 20
 
 ---
 
+## Sketch Rollup Finalizers (Tier B Analytics)
+
+Scalar functions that finalize binary sketch states produced by `HLL_STATE` / `HLL_MERGE` and `TDIGEST_STATE` / `TDIGEST_MERGE` (ADR 0087):
+
+| Function | Arguments | Returns | Description |
+|:---------|:----------|:--------|:------------|
+| `HLL_COUNT(state)` | Binary `Blob` from `HLL_STATE` / `HLL_MERGE` | `Integer` | Approximate distinct count from a HyperLogLog state blob (or `NULL` on invalid/null input) |
+| `TDIGEST_QUANTILE(state, p)` | Binary `Blob` from `TDIGEST_STATE` / `TDIGEST_MERGE`, quantile `p ∈ [0.0, 1.0]` (default `0.5`) | `Float` | Approximate quantile from a T-Digest state blob (or `NULL` on empty/invalid input) |
+
+```sql
+SELECT
+  day,
+  HLL_COUNT(HLL_MERGE(users_hll)) AS daily_unique_users,
+  TDIGEST_QUANTILE(TDIGEST_MERGE(latency_td), 0.99) AS daily_p99_ms
+FROM hourly_rollup
+GROUP BY day;
+```
+
+---
+
 ## Aggregate vs Scalar
 
 | Type | Operates on | Examples |
 |:-----|:------------|:--------|
-| **Aggregate** | All rows → single value | `COUNT(*)`, `SUM(col)`, `AVG(col)`, `MIN(col)`, `MAX(col)` |
-| **Scalar** | One row → one value | `GEO_DISTANCE(...)`, `UPPER(...)`, `ABS(...)`, `COALESCE(...)` |
+| **Aggregate** | All rows → single value | `COUNT(*)`, `SUM(col)`, `AVG(col)`, `MIN(col)`, `MAX(col)`, `APPROX_COUNT_DISTINCT(col)`, `APPROX_PERCENTILE(col, p)`, `APPROX_TOP_K(col, k)`, `HLL_STATE(col)`, `HLL_MERGE(state)`, `TDIGEST_STATE(col)`, `TDIGEST_MERGE(state)` |
+| **Scalar** | One row → one value | `GEO_DISTANCE(...)`, `UPPER(...)`, `ABS(...)`, `COALESCE(...)`, `HLL_COUNT(state)`, `TDIGEST_QUANTILE(state, p)` |
 
 You can mix scalar and non-function columns in the same SELECT:
 
