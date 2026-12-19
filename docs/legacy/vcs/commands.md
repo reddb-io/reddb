@@ -374,16 +374,17 @@ data unchanged until every conflict has a persisted `ours`, `theirs`,
 `base`, or `delete` choice and the pending merge is committed. Checkpoint
 and reopen preserve pending merges and choices.
 
-Data application is currently enabled for Table, Document, Graph, Vector,
-KV, Mixed, TimeSeries, Config, HLL, Sketch, Filter, Metrics, Vault and Queue.
+Data application covers the canonical 8-model taxonomy and its profiles (ADR 0087):
+Table (`standard` / `ledger`), Document, Graph (`standard` / `tree`), Vector,
+KV (`standard` / `config` / `vault`), TimeSeries (`standard` / `metrics`),
+Queue, and Stream (`CollectionModel::Mixed` is retired, and standalone
+probabilistic structures live in `red.sketches` rather than user collections).
 Queue merges version payload changes; delivery state stays local to a writer
 epoch. Merge does not copy leases or replay acknowledgements.
 See the [model validation matrix](./model-validation.md).
 
-Probabilistic collections retain native state snapshots. Concurrent changes
-to the same state require a conflict choice; merging does not implicitly add
-sketch counters twice. Versioned metrics use retained raw samples for reads
-instead of shared rollups, and raw retention cannot reclaim pinned history.
+Versioned metrics use retained raw samples for reads instead of shared rollups,
+and raw retention cannot reclaim pinned history.
 
 Vault merge retains sealed payloads, while diff and conflict output expose only
 metadata. VCS data changes recheck collection privileges, RLS and keyed

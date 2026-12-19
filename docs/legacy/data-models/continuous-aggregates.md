@@ -98,8 +98,12 @@ historical chunks.
 * `min(col)` / `max(col)`
 * `first(col)` / `last(col)` — first / last observed value in bucket.
 
-`quantile` / `percentile` via T-Digest is tracked as follow-on work;
-when it lands it reuses the same incremental machinery.
+For SQL-driven multi-tier rollups (for example, hourly → daily rollup tables),
+RedDB ships Tier B mergeable sketch aggregates (ADR 0087):
+`HLL_STATE(col)` / `HLL_MERGE(state)` / `HLL_COUNT(state)` for approximate distinct
+counts and `TDIGEST_STATE(col)` / `TDIGEST_MERGE(state)` / `TDIGEST_QUANTILE(state, p)`
+for approximate percentiles without rescanning raw chunks. See
+[SELECT › Approximate Aggregates & Mergeable Rollups](../query/select.md#approximate-aggregates--mergeable-rollups-tier-b-sql-analytics).
 
 ## Querying
 

@@ -52,19 +52,21 @@ across transports — switching wires does not change worker behavior.
 | `QUEUE PUSH ... DELAY` / `AVAILABLE AT`             |  ✅  |   ✅    |  ✅  |      ✅       |
 | `QUEUE NACK ... WITH DELAY` (per-failure override)  |  ✅  |   ✅    |  ✅  |      ✅       |
 | `QUEUE MOVE` / `SELECT ... FROM QUEUE` (inspection) |  ✅  |   ✅    |  ✅  |      ✅       |
-| Durable stream primitive (registry API)             |  —   |    —    |  —   |       —       |
-| Durable stream DDL / wire surface                   |  🟡  |   🟡    |  🟡  |      🟡       |
+| `CREATE COLLECTION ... KIND stream` (`INSERT`, `SELECT`, `SET RETENTION`) | ✅ | ✅ | ✅ | ✅ |
+| Durable stream primitive (in-process offset `StreamRegistry` API) | — | — | — | — |
+| Dedicated offset verbs (`CREATE STREAM`, `STREAM APPEND`, `STREAM READ FROM`) | 🟡 | 🟡 | 🟡 | 🟡 |
 | Ephemeral notification (RedDB-native API)           |  ✅  |   ✅    |  ✅  |      ✅       |
 | Ephemeral notification via `LISTEN` / `NOTIFY`      |  —   |    —    |  —   |      ✅       |
 
 Legend: ✅ shipped · 🟡 deferred behind a later slice of PRD #718 · — not
 applicable on that transport.
 
-The durable stream primitive landed as an in-process registry under issue
-#721; the public DDL surface (`CREATE STREAM`, `STREAM APPEND`,
-`STREAM READ FROM`) and the four-transport wire bindings are deliberately
-deferred to a later slice. The registry contract is stable so transports
-can wire on top without further changes to the public type.
+`CollectionModel::Stream` (`CREATE COLLECTION <name> KIND stream`, with automatic
+timestamps, `append_only` enforcement, `SET RETENTION`, and `red.collections`
+visibility) ships under ADR 0087 across all SQL-capable transports. The
+per-consumer offset primitive (`StreamRegistry`) landed in-process under issue
+#721; dedicated offset-oriented SQL verbs (`CREATE STREAM`, `STREAM APPEND`,
+`STREAM READ FROM`) remain a planned follow-up slice.
 
 PG-wire `LISTEN` / `NOTIFY` translates onto the ephemeral notification
 primitive — see [PG-like LISTEN / NOTIFY compatibility](notifications.md#pg-like-listen--notify-compatibility)

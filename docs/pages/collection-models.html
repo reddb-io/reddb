@@ -11,7 +11,7 @@
 <pre><code class="language-sql">CREATE TABLE airports (code TEXT, city TEXT);
 INSERT INTO airports (code, city) VALUES ('LIS', 'Lisbon');
 SELECT city FROM airports WHERE code = 'LIS';</code></pre>
-<p>For an immutable audit history, declare a table <code>APPEND ONLY</code>. For example, <code>CREATE TABLE fare_audit (fare_cents INT) APPEND ONLY</code> allows new fare records and rejects updates and deletes.</p>
+<p>For an immutable audit history, declare a table <code>APPEND ONLY</code> (for example, <code>CREATE TABLE fare_audit (fare_cents INT) APPEND ONLY</code>), or use the hash-chained <strong>ledger</strong> profile (<code>CREATE COLLECTION fare_ledger KIND ledger</code>), which rejects updates, deletes, and TTL/retention to protect hash-chain continuity.</p>
 <pre><code class="language-sql">CREATE DOCUMENT guides;
 INSERT INTO guides DOCUMENT VALUES ({"airport":"LIS","arrival":{"meeting_point":"Blue desk"}});
 SELECT * FROM guides;</code></pre>
@@ -55,7 +55,12 @@ INSERT INTO fare_stream (route, fare_cents) VALUES ('LIS-FCO', 16000);</code></p
 CREATE TABLE gate_assignments (flight TEXT, gate TEXT) WITH EVENTS;
 INSERT INTO gate_assignments (flight, gate) VALUES ('LIS-FCO', 'A3');</code></pre>
 <h2 id="estimates">Statistical analytics and sketches (<code>red.sketches</code>)</h2>
-<p>RedDB supports statistical sketches in two ways: inline SQL approximate aggregates over any table or time series (<code>APPROX_COUNT_DISTINCT</code>, <code>APPROX_PERCENTILE</code>, <code>APPROX_TOP_K</code>, plus mergeable <code>HLL_STATE</code>/<code>HLL_MERGE</code>/<code>HLL_COUNT</code> and <code>TDIGEST_STATE</code>/<code>TDIGEST_MERGE</code>/<code>TDIGEST_QUANTILE</code> for rollups), and standalone live synopses registered in <code>red.sketches</code> rather than <code>red.collections</code>. <strong>HyperLogLog</strong> estimates distinct count, a <strong>Count-Min Sketch</strong> estimates frequency, and a <strong>Cuckoo filter</strong> checks membership with deletion. A positive filter check can be a false positive, so consult the source record before taking action.</p>
+<p>RedDB supports statistical sketches in two ways: inline SQL approximate aggregates over any table, time series, or stream (<code>APPROX_COUNT_DISTINCT</code>, <code>APPROX_PERCENTILE</code>, <code>APPROX_TOP_K</code>, plus mergeable <code>HLL_STATE</code>/<code>HLL_MERGE</code>/<code>HLL_COUNT</code> and <code>TDIGEST_STATE</code>/<code>TDIGEST_MERGE</code>/<code>TDIGEST_QUANTILE</code> for multi-tier rollups), and standalone live synopses registered in <code>red.sketches</code> rather than <code>red.collections</code>. <strong>HyperLogLog</strong> estimates distinct count, a <strong>Count-Min Sketch</strong> estimates frequency, and a <strong>Cuckoo filter</strong> checks membership with deletion. A positive filter check can be a false positive, so consult the source record before taking action.</p>
+<pre><code class="language-sql">SELECT
+  APPROX_COUNT_DISTINCT(traveler_id) AS unique_travelers,
+  APPROX_PERCENTILE(fare_cents, 0.99) AS p99_fare_cents,
+  APPROX_TOP_K(route, 5) AS busiest_routes
+FROM booking_events;</code></pre>
 <pre><code class="language-sql">CREATE HLL travelers;
 HLL ADD travelers 'traveler-1' 'traveler-1';
 HLL COUNT travelers;
@@ -65,7 +70,7 @@ SKETCH ADD searches 'LIS-FCO' 2;</code></pre>
 <pre><code class="language-sql">CREATE FILTER seen_bookings;
 FILTER ADD seen_bookings 'booking-1';</code></pre>
 <h2 id="cache">Blob Cache</h2>
-<p>The native <strong>Blob Cache</strong> addresses bytes by namespace and key, with optional expiry. Open the <a href="{{page:flight-fares}}">fare lab</a> and request the latest quote twice. On a miss the lab queries the time series and caches the response for 30 seconds. A hit serves the saved bytes. The time series still holds the underlying history after the cached response expires.</p>
+<p>The native <strong>Blob Cache</strong> is a Layer 4 auxiliary engine service (not a collection model in <code>red.collections</code>) that addresses bytes by namespace and key with optional expiry and zero MVCC or Raft overhead. Open the <a href="{{page:flight-fares}}">fare lab</a> and request the latest quote twice. On a miss the lab queries the time series and caches the response for 30 seconds. A hit serves the saved bytes. The time series still holds the underlying history after the cached response expires.</p>
 <pre><code>// JavaScript, using the lab’s open browser database
 const cache = db.cache('flight-fares')
 await cache.put('LIS-FCO', JSON.stringify({ fare_cents: 16000 }), { ttl_ms: 30000 })

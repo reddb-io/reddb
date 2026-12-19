@@ -111,7 +111,7 @@ columns or top-level document, KV, node, or edge properties named `rid`,
 | `SHOW CREATE TABLE` | `SHOW CREATE TABLE users` | supported |
 | `SHOW INDEXES` / `SHOW INDICES` | `SHOW INDEXES ON users` | supported |
 | `SHOW COLLECTIONS [INCLUDING INTERNAL]` | `SHOW COLLECTIONS WHERE model = 'table'` | supported |
-| `SHOW TABLES/QUEUES/VECTORS/DOCUMENTS/TIMESERIES/GRAPHS/KV` | `SHOW TABLES` | supported |
+| `SHOW TABLES/QUEUES/VECTORS/DOCUMENTS/TIMESERIES/GRAPHS/KV/CONFIGS/VAULTS` | `SHOW TABLES`, `SHOW CONFIGS`, `SHOW VAULTS` | supported |
 | `SHOW SCHEMA <collection>` | `SHOW SCHEMA users` | supported |
 | `SHOW SAMPLE <collection> [LIMIT n]` | `SHOW SAMPLE users LIMIT 5` | supported |
 | `SHOW STATS [collection]` | `SHOW STATS users` | supported |
@@ -119,7 +119,7 @@ columns or top-level document, KV, node, or edge properties named `rid`,
 | `CREATE VIEW` / `CREATE MATERIALIZED VIEW` | `CREATE VIEW active AS SELECT * FROM users WHERE active = true` | supported |
 | `DROP [MATERIALIZED] VIEW` | `DROP MATERIALIZED VIEW active` | supported |
 | `REFRESH MATERIALIZED VIEW` | `REFRESH MATERIALIZED VIEW active` | supported |
-| `CREATE COLLECTION` | `CREATE COLLECTION raw` | supported |
+| `CREATE COLLECTION ... KIND ...` | `CREATE COLLECTION event_log KIND stream` (also `ledger`, `blockchain`, `vector.turbo DIM n`, `document`, `graph`, `metrics`) | supported |
 | `DROP COLLECTION` | `DROP COLLECTION raw` | supported |
 | `CREATE GRAPH/DOCUMENT/VECTOR/KV/CONFIG/VAULT` | `CREATE KV settings` | supported |
 | `DROP GRAPH/DOCUMENT/VECTOR/KV/CONFIG/VAULT` | `DROP KV settings` | supported |
@@ -158,6 +158,11 @@ columns or top-level document, KV, node, or edge properties named `rid`,
 | `COUNT` | `COUNT(*)`, `COUNT(expr)` | `SELECT COUNT(*) FROM users` | integer | supported |
 | `SUM` / `AVG` | numeric expression | `SELECT AVG(score) FROM runs` | numeric | supported |
 | `MIN` / `MAX` | comparable expression | `SELECT MAX(created_at) FROM users` | input type | supported |
+| `APPROX_COUNT_DISTINCT` | `APPROX_COUNT_DISTINCT(expr)` | `SELECT APPROX_COUNT_DISTINCT(user_id) FROM events` | integer | supported |
+| `APPROX_PERCENTILE` | `APPROX_PERCENTILE(expr, p)` | `SELECT APPROX_PERCENTILE(latency_ms, 0.99) FROM events` | float | supported |
+| `APPROX_TOP_K` | `APPROX_TOP_K(expr, k)` | `SELECT APPROX_TOP_K(country, 5) FROM events` | array of text | supported |
+| `HLL_STATE` / `HLL_MERGE` / `HLL_COUNT` | `HLL_STATE(expr)`, `HLL_MERGE(blob)`, `HLL_COUNT(blob)` | `SELECT HLL_COUNT(HLL_MERGE(hll)) FROM hourly_rollup` | blob / integer | supported |
+| `TDIGEST_STATE` / `TDIGEST_MERGE` / `TDIGEST_QUANTILE` | `TDIGEST_STATE(expr)`, `TDIGEST_MERGE(blob)`, `TDIGEST_QUANTILE(blob, p)` | `SELECT TDIGEST_QUANTILE(TDIGEST_MERGE(td), 0.99) FROM hourly_rollup` | blob / float | supported |
 | PostgreSQL math functions | `SQRT`, `POWER`, `EXP`, `LN`, `LOG`, `LOG10`, `SIN`, `COS`, `TAN`, `ASIN`, `ACOS`, `ATAN`, `ATAN2`, `COT`, `DEGREES`, `RADIANS`, `PI` | `SELECT SQRT(score) FROM runs` | float | supported |
 | PostgreSQL math aliases | `POW`, `ARCSIN`, `ARCCOS`, `ARCTAN` | `SELECT POW(2, 4)` | float | supported |
 | `EMBED` | `EMBED(text)` | `SELECT EMBED(body) FROM docs` | vector | partial: provider configuration required |
@@ -222,7 +227,9 @@ columns or top-level document, KV, node, or edge properties named `rid`,
 | Insert points via SQL table path | `INSERT INTO metrics (ts, value) VALUES (NOW(), 42)` | supported |
 | Chunk helpers | `SELECT HYPERTABLE_SHOW_CHUNKS('metrics')` | partial |
 
-## Probabilistic Structures
+## Probabilistic Structures (`red.sketches` & Tier B SQL)
+
+Standalone synopses (`HLL`, `SKETCH`, `FILTER`) live in `red.sketches` (backed by `red.sketches.state`), not `red.collections`. For inline approximate analytics over tables, time-series, and streams, use `APPROX_COUNT_DISTINCT`, `APPROX_PERCENTILE`, `APPROX_TOP_K`, `HLL_STATE`/`HLL_MERGE`/`HLL_COUNT`, and `TDIGEST_STATE`/`TDIGEST_MERGE`/`TDIGEST_QUANTILE`.
 
 | Syntax | Example | Status |
 | --- | --- | --- |
@@ -232,6 +239,7 @@ columns or top-level document, KV, node, or edge properties named `rid`,
 | `SKETCH ADD` / query commands | `SKETCH ADD latencies 12.4` | supported |
 | `CREATE FILTER` / `DROP FILTER` | `CREATE FILTER seen` | supported |
 | `FILTER ADD/CHECK` | `FILTER CHECK seen 'id-1'` | supported |
+| `SELECT * FROM red.sketches` | `SELECT name, kind, estimate, memory_bytes FROM red.sketches` | supported |
 
 ## Transactions
 
@@ -262,5 +270,5 @@ columns or top-level document, KV, node, or edge properties named `rid`,
 | Parameter binding | `$N` parameters work across SQL text, PG-wire extended protocol, JS SDK, HTTP, gRPC, and RedWire paths that expose params. | supported |
 | JS `bulkInsert` | SDK sends one JSON-RPC `bulk_insert` call containing many rows; binary RedWire has a separate native binary bulk path. | supported |
 | Generated column labels | Unaliased expressions use source-like labels such as `id * 2`, `name || '!'`, and `COALESCE(name, 'fb')`. | supported |
-| `red.*` catalog | `red.collections`, `red.columns`, `red.indices`, `red.show_indexes`, `red.describe`, and `red.show_create` are the canonical introspection surface. | supported |
+| `red.*` catalog | `red.collections` (19 cols incl. `profile` & `traits`), `red.sketches`, `red.columns`, `red.indices`, `red.show_indexes`, `red.describe`, and `red.show_create` are the canonical introspection surface. | supported |
 | Unsupported syntax | Recognized-but-unimplemented SQL forms should return a clear parser/runtime error rather than silently doing something else. | supported |

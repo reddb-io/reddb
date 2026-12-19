@@ -206,6 +206,62 @@ Time-series records expose `metric`, `value`, `timestamp_ns`, and the aliases `t
 plus `tags` as a JSON object. `time_bucket(5m)` uses the record timestamp automatically. If you need
 an explicit column, use `time_bucket(5m, timestamp_ns)`.
 
+### Approximate Aggregates & Mergeable Rollups (Tier B SQL Analytics)
+
+Run bounded-memory statistical analytics over any `Table`, `TimeSeries`, or `Stream` collection without creating standalone sketch objects (ADR 0087 Layer 3):
+
+| Function | Kind | Arguments | Returns | Notes |
+|:---------|:-----|:----------|:--------|:------|
+| `APPROX_COUNT_DISTINCT(col)` | Aggregate | Expression | `Integer` | HyperLogLog (precision 14, ~0.81% std error, ~16 KB state) |
+| `APPROX_PERCENTILE(col, p)` | Aggregate | Numeric expr, quantile `p ∈ [0.0, 1.0]` (default `0.5`) | `Float` | Merging T-Digest approximate quantile |
+| `APPROX_TOP_K(col, k)` | Aggregate | Expression, `k` (default `10`) | `Array<Text>` | Space-Saving heavy-hitter frequency sketch |
+| `HLL_STATE(col)` | Aggregate | Expression | `Blob` | Binary HyperLogLog register state for storage in rollup tables |
+| `HLL_MERGE(state)` | Aggregate | `Blob` state column | `Blob` | Associative merge of multiple HLL state blobs |
+| `HLL_COUNT(state)` | Scalar | `Blob` state | `Integer` | Extract approximate distinct count from an HLL state blob |
+| `TDIGEST_STATE(col)` | Aggregate | Numeric expr | `Blob` | Binary T-Digest state (`RTD1`) for storage in rollup tables |
+| `TDIGEST_MERGE(state)` | Aggregate | `Blob` state column | `Blob` | Associative merge of multiple T-Digest state blobs |
+| `TDIGEST_QUANTILE(state, p)` | Scalar | `Blob` state, quantile `p ∈ [0.0, 1.0]` (default `0.5`) | `Float` | Extract quantile from a T-Digest state blob |
+
+#### Direct approximate analytics
+
+```sql
+SELECT
+  service,
+  APPROX_COUNT_DISTINCT(user_id) AS unique_users,
+  APPROX_PERCENTILE(latency_ms, 0.99) AS p99_ms,
+  APPROX_TOP_K(country, 5) AS top_countries
+FROM request_logs
+GROUP BY service;
+```
+
+#### Multi-tier composable rollups (hourly → daily without rescanning raw rows)
+
+```sql
+-- 1. Materialize compact hourly sketch states
+INSERT INTO hourly_rollup (day, hour, service, users_hll, latency_td)
+SELECT
+  day,
+  hour,
+  service,
+  HLL_STATE(user_id),
+  TDIGEST_STATE(latency_ms)
+FROM request_logs
+GROUP BY day, hour, service;
+
+-- 2. Re-aggregate hourly states into exact-merge daily metrics
+SELECT
+  day,
+  service,
+  HLL_COUNT(HLL_MERGE(users_hll)) AS daily_unique_users,
+  TDIGEST_QUANTILE(TDIGEST_MERGE(latency_td), 0.50) AS daily_p50_ms,
+  TDIGEST_QUANTILE(TDIGEST_MERGE(latency_td), 0.99) AS daily_p99_ms
+FROM hourly_rollup
+GROUP BY day, service
+ORDER BY day;
+```
+
+See [Probabilistic & Statistical Analytics](../data-models/probabilistic.md) for standalone `red.sketches` synopses (`CREATE HLL / SKETCH / FILTER`) vs inline Tier B SQL analytics.
+
 ## WITH EXPAND
 
 `WITH EXPAND` triggers automatic discovery of related entities. When present, RedDB performs a secondary lookup after the initial query and includes graph neighbors and cross-referenced entities in the result set.

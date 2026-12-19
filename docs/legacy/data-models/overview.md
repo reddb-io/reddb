@@ -23,7 +23,9 @@ RedDB exposes multiple kinds of "structure", and they are not all the same thing
   │          └─ yes ─── [Cache]
   │
   Is it a queue of jobs / events for workers?
-  ├─ yes ─── [Queues]
+  ├─ yes ─── Need per-message ACK / retries / DLQ?
+  │          ├─ yes ─── [Queues]
+  │          └─ no, append-only ordered event log ─── [Streams] (`CREATE COLLECTION ... KIND stream`)
   │
   Do you need similarity search over embeddings?
   ├─ yes ─── [Vectors]  (optionally combined with [Graphs] for RAG)
@@ -39,10 +41,7 @@ Most non-trivial workloads combine two or three of these on the same
 data; see [Competitive Positioning](/architecture/competitive-positioning.md)
 for why that's the RedDB advantage.
 
-The most important naming rule is this: a `collection` is the named logical container, while tables,
-documents, KV, cache, graphs, vectors, time-series, and queues are user-facing data models or semantics used
-on top of collections. RedDB does not use a hierarchy where a collection contains multiple tables and
-documents as separate child objects in the traditional sense.
+The most important naming rule is this: a `collection` is the named logical container, while the 8 core collection models (`table`, `document`, `kv`, `graph`, `vector`, `time_series`, `queue`, and `stream`) and their model-scoped profiles (`ledger`, `config`, `vault`, `tree`, `metrics`) define the contract layered on top. `BlobCache` and `red.sketches` are Layer 4 auxiliary engine services, not `CollectionModel`s. RedDB does not use a hierarchy where a collection contains multiple tables and documents as separate child objects, and `CollectionModel::Mixed` is retired.
 
 For application design, think in **user-facing data models** such as tables, documents, queues, and time-series.
 Analytics v0 sits above those models as a metric-centric catalog: raw data stays in ordinary collections,
@@ -175,20 +174,21 @@ collections, use Tier B SQL approximate aggregates (`APPROX_COUNT_DISTINCT`,
 
 Use this as the fast decision tree:
 
-- Need typed columns, constraints, and conventional SQL: use **Tables & Rows**.
-- Need tables where UPDATE/DELETE must be rejected (audit, ledger, events): use **Append-Only Tables**.
+- Need typed columns, constraints, and conventional SQL: use **Tables & Rows** (`Table(Standard)`).
+- Need tables where UPDATE/DELETE must be rejected (audit, events): use **Append-Only Tables** or **Hash-Chained Ledgers** (`Table(Ledger)` via `CREATE COLLECTION ... KIND ledger`).
 - Need flexible JSON payloads: use **Documents**.
-- Need direct lookup by key: use **Key-Value**.
-- Need arbitrary cached bytes, rich TTL, and explicit invalidation: use **Cache**.
-- Need relationships, traversals, or graph analytics: use **Graphs**.
-- Need embedding similarity or semantic retrieval: use **Vectors**.
-- Need Prometheus/Grafana-compatible operational telemetry: use **Metrics**; this is separate from the Analytics v0 descriptor catalog.
-- Need timestamp-first metrics with retention and downsampling: use **Time-Series**.
+- Need direct lookup by key (with durable RF=3 replication, config history, or sealed secrets): use **Key-Value** (`KV(Standard | Config | Vault)`).
+- Need arbitrary node-local cached bytes, rich TTL, and explicit invalidation without Raft/MVCC overhead: use **Blob Cache** (Layer 4 auxiliary engine service).
+- Need relationships, traversals, trees, or graph analytics: use **Graphs** (`Graph(Standard | Tree)`).
+- Need embedding similarity or semantic retrieval (standard HNSW/IVF or TurboQuant): use **Vectors**.
+- Need Prometheus/Grafana-compatible operational telemetry: use **Metrics** (`TimeSeries(Metrics)`); this is separate from the Analytics v0 descriptor catalog.
+- Need timestamp-first metrics with retention and downsampling: use **Time-Series** (`TimeSeries(Standard)`).
 - Need automatic chunk partitioning + `drop_chunks` + partition TTL: use **Hypertables**.
 - Need pre-aggregated dashboards with incremental refresh: use **Continuous Aggregates**.
 - Need named measures, KPI/SLI roles, or SLO objectives over existing data: use **Analytics v0** metric descriptors.
 - Need job processing, retries, DLQ, or consumer groups: use **Queues & Deques**.
-- Need approximate counting or membership at low memory cost: use **Probabilistic Structures**.
+- Need a durable, append-only ordered event log with automatic timestamps and retention sweeps: use **Streams** (`CREATE COLLECTION ... KIND stream`).
+- Need approximate counting, quantiles, top-K, or membership at low memory cost: use **Probabilistic & Statistical Analytics** (inline Tier B SQL aggregates or standalone `red.sketches`).
 
 ## See Also
 

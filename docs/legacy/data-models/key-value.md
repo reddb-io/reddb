@@ -1,11 +1,17 @@
 # Key-Value
 
-The key-value interface provides fast, direct access to data by key. It is ideal for caches, feature flags, session storage, and any lookup-by-name pattern.
+The key-value (`CollectionModel::Kv`) interface provides fast, durable, RF=3 replicated access to data by key. Under ADR 0087, `KV` is one core collection model with three typed profiles exposed as `model = 'kv'` + `profile` in `red.collections`:
+
+| Profile | DDL / Shortcut | `SHOW` filter | Semantics |
+|:--------|:---------------|:--------------|:----------|
+| `standard` | `CREATE KV <name>` | `SHOW KV` / `SHOW KVS` | Volatile or high-churn app state: TTL/EXPIRE, INCR/DECR, JSON Patch, tag invalidation, physical DELETE |
+| `config` | `CREATE CONFIG <name>` | `SHOW CONFIGS` | Stable operational configuration: plaintext readable, versioned rotation/rollback, no TTL |
+| `vault` | `CREATE VAULT <name>` | `SHOW VAULTS` | Sealed secrets: encrypted before WAL/page persistence, metadata-only reads, audited `UNSEAL` |
 
 > [!NOTE]
-> KV is a first-class user-facing model, but it does not currently introduce a separate native
-> storage entity kind in the core unified engine. It is exposed through dedicated KV APIs and
-> query semantics on top of the unified collection layer.
+> For ephemeral, node-local byte caching without MVCC or Raft overhead, use the Layer 4 **Blob Cache** engine service (`/cache/ns/*`, `db.cache`) rather than `KV`. See [Cache](cache.md).
+>
+> KV is a first-class user-facing model layered over the unified collection store with dedicated KV APIs, RedWire binary fast-paths, and SQL query semantics.
 
 ## SQL First
 
@@ -233,4 +239,4 @@ KV values can be any JSON-compatible type:
 | Cache entries | `{"key": "user:42:profile", "value": {"name": "Alice", "cached_at": "..."}}` |
 
 > [!NOTE]
-> KV pairs are stored as entities in the collection and participate in universal queries. You can mix KV entries with rows, nodes, and vectors in the same collection.
+> KV pairs are stored as entities in a typed `kv` collection (`CollectionModel::Kv`) and participate in cross-collection universal queries (`FROM ANY`). `CollectionModel::Mixed` is retired (ADR 0087) — keep rows, documents, nodes, vectors, and KV entries in their own typed collections and compose across them via `FROM ANY` or logical references.

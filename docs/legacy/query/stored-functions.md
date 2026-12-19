@@ -132,7 +132,7 @@ TurboQuant charges the filled lanes before each block of up to 32 vectors, then
 charges candidate conversion and exact reranking. Graph materialization charges
 each segment consulted and every visible candidate inspected in each of its two
 passes over all collections. Conservative physical-kind summaries skip segments
-that cannot contain the requested graph kind. Non-graph items in unpruned mixed
+that cannot contain the requested graph kind. Non-graph items in unpruned
 segments still count; skipped items do not, but consulting their segment does.
 It collects IDs and fetches/processes payloads only
 for the current pass's kind (nodes or edges), charging that processing separately.
@@ -167,8 +167,8 @@ cancel requests for CALL.
 
 CALL uses sequential fallbacks for the table/aggregate scan paths that would
 otherwise start workers without inheriting the thread-local execution context.
-Graph materialization filters entity kinds before copying payloads, including in
-mixed collections. Budgeted materialization collects only matching IDs under the
+Graph materialization filters entity kinds before copying payloads across
+segments. Budgeted materialization collects only matching IDs under the
 segment lock and fetches entities in batches of 256 before evaluating RLS outside that lock; it
 preserves the captured MVCC view. Unbudgeted graph materialization retains its
 existing scan path. Parallel budget propagation remains pending. Ordinary SQL retains its existing

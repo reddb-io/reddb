@@ -13,10 +13,40 @@ for the architectural rationale.
 | **Durable stream**         |   Y    |     N     |        Y         | Append-only log + offsets      | Event sourcing, audit logs, future CDC       |
 | **Ephemeral notification** |   N    |     N     |        N         | None — fire and forget         | Live UI hints, "deployed", "config reloaded" |
 
-This page documents the **durable stream** primitive landed by
-issue #721 against PRD #718.
+This page covers both:
 
-## Contract
+1. **The Layer 1 `Stream` core collection model (ADR 0087)** — durable, replicated, append-only time-ordered log collections created via SQL (`CREATE COLLECTION <name> KIND stream`) and surfaced in `red.collections` (`model = 'stream'`, `profile = 'standard'`, `traits` includes `append_only` and optional `retention`).
+2. **The in-process `StreamRegistry` offset primitive** (PRD #718 / issue #721) — explicit monotonic offset windows and per-consumer saved offsets.
+
+## Stream Collection Model (`CREATE COLLECTION ... KIND stream`)
+
+Under ADR 0087, `Stream` is one of RedDB's 8 core collection models (`CollectionModel::Stream`). Creating a stream collection automatically enables `append_only` (rejecting `UPDATE`/`DELETE`) and automatic timestamps (`timestamps_enabled = true`):
+
+```sql
+-- Create a durable append-only stream collection
+CREATE COLLECTION order_events KIND stream;
+
+-- Attach ordered retention (swept strictly on Range Owners in cluster mode)
+ALTER COLLECTION order_events SET RETENTION 7 d;
+
+-- Append events via ordinary SQL INSERT
+INSERT INTO order_events (order_id, status) VALUES ('ord-42', 'placed');
+INSERT INTO order_events (order_id, status) VALUES ('ord-42', 'paid');
+
+-- Read in order
+SELECT rid, created_at, order_id, status
+FROM order_events
+ORDER BY rid ASC;
+
+-- Inspect in the catalog (model = 'stream', profile = 'standard', traits = ['append_only', 'retention'])
+SELECT name, model, profile, traits
+FROM red.collections
+WHERE model = 'stream';
+```
+
+Stream collections participate in WAL durability, RF=3 cluster replication, `DROP COLLECTION` / `TRUNCATE COLLECTION`, and Tier B SQL approximate analytics (`APPROX_COUNT_DISTINCT`, `APPROX_PERCENTILE`, `APPROX_TOP_K`, `HLL_STATE`, `TDIGEST_STATE`).
+
+## In-Process Offset Registry Contract (`StreamRegistry`)
 
 A durable stream is an append-only event log. The engine assigns a
 monotonic `offset: u64` to each appended event and never reuses or
@@ -99,13 +129,11 @@ let one: Option<StreamDescriptor> = registry.describe(&scope, "orders");
 ```
 
 `StreamDescriptor` carries the stream's name, retention contract,
-`head_offset`, `tail_offset`, and `event_count`. A future
-`red.streams` virtual table will project the same fields; the SQL
-DDL (`CREATE STREAM`, `STREAM APPEND`, `STREAM READ FROM`) and
-HTTP/PG-wire transport bindings are deliberately deferred to a
-later slice — this slice ships the primitive and its authorization
-model so transports can wire on top without further changes to the
-registry contract.
+`head_offset`, `tail_offset`, and `event_count`. While `CollectionModel::Stream`
+(`CREATE COLLECTION <name> KIND stream`) is live in SQL and `red.collections`,
+the dedicated offset-oriented SQL verbs (`CREATE STREAM`, `STREAM APPEND`,
+`STREAM READ FROM`) and `red.streams` view on top of `StreamRegistry` are
+tracked as a follow-up slice.
 
 ## Retention contract (first cut)
 
@@ -164,13 +192,8 @@ exactly-once-per-table-mutation guarantee are all deferred.
 
 ## Transport availability
 
-The durable stream primitive landed as an in-process registry. The public
-SQL DDL (`CREATE STREAM`, `STREAM APPEND`, `STREAM READ FROM`) and the
-HTTP / RedWire / gRPC / Postgres-wire bindings are deliberately deferred to a
-later slice of PRD #718 — the registry contract is stable so transports can
-wire on top without further changes to the public event type. See
-[Event Workflow](event-workflow.md#transport-availability) for the cross-
-primitive matrix.
+- **Stream collection model (`CREATE COLLECTION <name> KIND stream`, `INSERT`, `SELECT`, `ALTER COLLECTION ... SET RETENTION`, `DROP/TRUNCATE COLLECTION`)** is available over all SQL-capable transports (HTTP, RedWire, gRPC, Postgres-wire) and appears in `red.collections` (`model = 'stream'`).
+- **Explicit offset-oriented stream commands (`CREATE STREAM`, `STREAM APPEND`, `STREAM READ FROM`)** over `StreamRegistry` remain deferred to a later slice of PRD #718 — the in-process registry contract is stable so transports can wire on top without changing the public event type. See [Event Workflow](event-workflow.md#transport-availability) for the cross-primitive matrix.
 
 Streams remain distinct from queues on the wire as well as in semantics: a
 queue read produces pending delivery state, while a stream read advances or

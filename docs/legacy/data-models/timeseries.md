@@ -4,7 +4,10 @@ RedDB includes a dedicated time-series data model optimized for high-volume,
 time-stamped metric data. No need for a separate InfluxDB or TimescaleDB.
 
 In the Analytics v0 ontology, Time-Series is storage/layout for timestamped
-samples and materializations. It is not the metric catalog itself: KPI and SLI
+samples and materializations. Under ADR 0087, `CollectionModel::TimeSeries` has
+two typed profiles surfaced in `red.collections` (`model = 'time_series'`):
+`standard` (`CREATE TIMESERIES`, `CREATE HYPERTABLE`) and `metrics`
+(`CREATE METRICS`, Prometheus-compatible telemetry). It is not the metric catalog itself: KPI and SLI
 meaning lives on metric descriptors, and SLOs are objectives over SLI metrics.
 Metric descriptors may read from or materialize into Time-Series collections,
 but Time-Series does not own product or reliability semantics.
@@ -134,6 +137,11 @@ Supported aggregation functions:
 | `count(*)` | Number of data points |
 | `first(value)` | First value in the bucket |
 | `last(value)` | Last value in the bucket |
+| `APPROX_COUNT_DISTINCT(col)` | Bounded-memory HLL approximate distinct count (Tier B SQL analytics) |
+| `APPROX_PERCENTILE(value, p)` | Merging T-Digest approximate quantile (`p ∈ [0.0, 1.0]`) |
+| `APPROX_TOP_K(col, k)` | Bounded-memory Space-Saving top-K heavy hitters |
+| `HLL_STATE(col)` / `HLL_MERGE(blob)` / `HLL_COUNT(blob)` | Two-step mergeable HLL rollup functions |
+| `TDIGEST_STATE(value)` / `TDIGEST_MERGE(blob)` / `TDIGEST_QUANTILE(blob, p)` | Two-step mergeable T-Digest quantile rollup functions |
 
 ### Tag Filtering
 
@@ -237,7 +245,8 @@ Duration units accepted everywhere: `ms`, `s`, `m`, `h`, `d`.
 
 The retention daemon sweeps policies on a configurable interval
 (`retention.interval_ms` in `red.config`) and drops expired chunks in
-constant time per chunk — no row-level scans. See
+constant time per chunk — no row-level scans. In cluster mode, chunk drops
+execute strictly on the Range Owner and replicate to hot mirrors (ADR 0087). See
 [Partition TTL](./partition-ttl.md) for the full cost model and
 mixed-TTL / per-chunk override recipes.
 

@@ -187,3 +187,10 @@ Yes, and they pair well. Append-only + partition TTL is the
 telemetry workloads want. No UPDATE path means the codec and
 layout decisions stay simple; TTL reclaims storage without any
 human ceremony.
+
+**Q: How does Universal TTL behave across other models and cluster mode (ADR 0087)?**
+- **Point-expiring models (`Table(Standard)`, `Document`, `KV(Standard)`, `Graph`, `Vector`, `Queue`)** use the ordered expiry projection + bounded deadline sweeper (zero overhead for non-expiring items).
+- **`Graph` node expiry cascades to incident edges** so dangling edges never accumulate.
+- **`Table(Ledger)` rejects TTL and per-row `WITH TTL` / `WITH EXPIRES AT`** at DDL/DML time because deleting a middle block breaks the hash chain.
+- **`TimeSeries` / `Hypertable`** drops expired chunks in O(1); **`Stream`** sweeps expired entries by retention window.
+- **Cluster mode**: all TTL sweeps and chunk drops run **strictly on Range Owners** and replicate deletions/truncations to hot mirrors; mirrors never sweep independently.

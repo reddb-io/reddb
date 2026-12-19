@@ -1,12 +1,18 @@
 # Probabilistic Commands
 
-SQL commands for HyperLogLog, Count-Min Sketch, and Cuckoo Filter. These are first-class data structures managed through the query language.
+SQL commands for standalone HyperLogLog, Count-Min Sketch, and Cuckoo Filter synopses (ADR 0087 Layer 4). These are durable auxiliary engine objects persisted in the single range-sharded, RF=3 replicated `red.sketches.state` system collection and inspected via `SELECT * FROM red.sketches` — they are **not** `CollectionModel`s and do not appear in user `red.collections` or `SHOW COLLECTIONS`.
 
-> **Feeding:** probabilistic structures are fed with their own `ADD` verbs
-> (`HLL ADD`, `SKETCH ADD`, `FILTER ADD`), **not** `INSERT INTO` — a collection
-> declared as `hll`/`sketch`/`filter` rejects table writes with
-> `INVALID_OPERATION`. See
-> [Feeding probabilistic structures](/data-models/probabilistic.md#feeding-probabilistic-structures).
+> **Feeding:** standalone sketches in `red.sketches` are fed with their own `ADD` verbs
+> (`HLL ADD`, `SKETCH ADD`, `FILTER ADD`), **not** `INSERT INTO` — table DML
+> against a sketch name fails with `INVALID_OPERATION`. See
+> [Feeding standalone sketches](/data-models/probabilistic.md#feeding-standalone-sketches).
+>
+> **Inline SQL analytics:** to compute approximate distinct counts, tail percentiles,
+> top-K heavy hitters, or mergeable rollups directly over any `Table`, `TimeSeries`,
+> or `Stream` collection without creating standalone sketches, use Tier B SQL
+> aggregates (`APPROX_COUNT_DISTINCT`, `APPROX_PERCENTILE`, `APPROX_TOP_K`,
+> `HLL_STATE`/`HLL_MERGE`/`HLL_COUNT`, `TDIGEST_STATE`/`TDIGEST_MERGE`/`TDIGEST_QUANTILE`).
+> See [SELECT › Approximate Aggregates & Mergeable Rollups](select.md#approximate-aggregates--mergeable-rollups-tier-b-sql-analytics).
 
 ## HyperLogLog (HLL)
 
@@ -96,6 +102,16 @@ FILTER CHECK sessions 'sess_abc123'
 FILTER DELETE sessions 'sess_abc123'
 FILTER CHECK sessions 'sess_abc123'
 -- {"exists": false}
+```
+
+## Inspecting Standalone Sketches
+
+Query the read-only [`red.sketches`](/reference/red-schema.md#redsketches) virtual view to list all live standalone synopses:
+
+```sql
+SELECT name, kind, estimate, memory_bytes, parameters
+FROM red.sketches
+ORDER BY name;
 ```
 
 ## See Also
