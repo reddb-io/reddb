@@ -1936,7 +1936,10 @@ mod tests {
         let scan = server.handle_scan("events", &Default::default());
         assert_eq!(scan.status, 200);
         let page = crate::json::parse_json(std::str::from_utf8(&scan.body).unwrap()).unwrap();
-        assert_eq!(page.get("total").and_then(|value| value.as_f64()), Some(1.0));
+        assert_eq!(
+            page.get("total").and_then(|value| value.as_f64()),
+            Some(1.0)
+        );
         // Resolve the fields by name for both named and positional storage.
         let stored = server.runtime.scan_collection("events", None, 2).unwrap();
         assert_eq!(stored.items.len(), 1);

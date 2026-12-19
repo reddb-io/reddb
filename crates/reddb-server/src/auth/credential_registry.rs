@@ -235,10 +235,8 @@ impl CredentialRegistry {
                 backend,
                 root,
                 cache,
-            } => Ok(
-                Self::read_local_grants(&**backend, root, cache, owner)?
-                    .and_then(|grants| select(&grants)),
-            ),
+            } => Ok(Self::read_local_grants(&**backend, root, cache, owner)?
+                .and_then(|grants| select(&grants))),
             Self::Shared(backend, root) => {
                 let record = Self::remote_read(&**backend, &format!("{root}/{owner}"))?;
                 Ok(select(&record.grants))
@@ -327,8 +325,7 @@ impl CredentialRegistry {
                                 .flatten()
                                 .unwrap_or((None, bytes.len() as u64));
                             let mut guard = cache.write();
-                            if guard.len() >= LOCAL_CACHE_MAX_OWNERS && !guard.contains_key(owner)
-                            {
+                            if guard.len() >= LOCAL_CACHE_MAX_OWNERS && !guard.contains_key(owner) {
                                 guard.clear();
                             }
                             guard.insert(

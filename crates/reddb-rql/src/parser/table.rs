@@ -1080,8 +1080,7 @@ impl<'a> Parser<'a> {
         if contains_nested_aggregate(&expr)
             && !is_plain_aggregate_expr(&expr)
             && !is_computed_array_aggregate(&expr)
-            && !conditional_max_condition(&expr)
-                .is_some_and(|condition| !contains_nested_aggregate(condition))
+            && conditional_max_condition(&expr).is_none_or(contains_nested_aggregate)
         {
             return Err(ParseError::new(
                 "aggregate function is not valid inside another expression".to_string(),

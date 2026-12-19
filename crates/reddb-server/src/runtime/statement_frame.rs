@@ -2691,8 +2691,8 @@ mod tests {
         let (done_tx, done_rx) = mpsc::channel();
         let worker_rt = rt.clone();
         let worker = std::thread::spawn(move || {
-            let r1 = worker_rt
-                .execute_query("CREATE TABLE IF NOT EXISTS busy_pub (id TEXT, note TEXT)");
+            let r1 =
+                worker_rt.execute_query("CREATE TABLE IF NOT EXISTS busy_pub (id TEXT, note TEXT)");
             let r2 = worker_rt
                 .execute_query("CREATE UNIQUE INDEX IF NOT EXISTS busy_pub_id ON busy_pub (id)");
             let _ = done_tx.send((r1.map(|_| ()), r2.map(|_| ())));

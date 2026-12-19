@@ -707,7 +707,8 @@ mod tests {
         // What a scan holds for as long as it runs.
         let reader = runtime
             .inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .store()
             .get_collection("scanned")
             .unwrap()
@@ -1352,7 +1353,8 @@ mod tests {
         // What a scan holds, for longer than a delta waits with writers held.
         let reader = runtime
             .inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .store()
             .get_collection("awaited")
             .unwrap()

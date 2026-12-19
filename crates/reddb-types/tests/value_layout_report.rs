@@ -66,8 +66,18 @@ fn measure() -> Vec<VariantMeasure> {
         v!("Uuid", [u8; 16], heap = false, scalar = false),
         v!("NodeRef", String, heap = true, scalar = false),
         v!("EdgeRef", String, heap = true, scalar = false),
-        v!("VectorRef", (std::sync::Arc<str>, u64), heap = true, scalar = false),
-        v!("RowRef", (std::sync::Arc<str>, u64), heap = true, scalar = false),
+        v!(
+            "VectorRef",
+            (std::sync::Arc<str>, u64),
+            heap = true,
+            scalar = false
+        ),
+        v!(
+            "RowRef",
+            (std::sync::Arc<str>, u64),
+            heap = true,
+            scalar = false
+        ),
         v!("Color", [u8; 3], heap = false, scalar = true),
         v!("Email", String, heap = true, scalar = false),
         v!("Url", String, heap = true, scalar = false),
@@ -97,7 +107,12 @@ fn measure() -> Vec<VariantMeasure> {
         v!("ColorAlpha", [u8; 4], heap = false, scalar = true),
         v!("BigInt", i64, heap = false, scalar = true),
         v!("KeyRef", Box<(String, String)>, heap = true, scalar = false),
-        v!("DocRef", (std::sync::Arc<str>, u64), heap = true, scalar = false),
+        v!(
+            "DocRef",
+            (std::sync::Arc<str>, u64),
+            heap = true,
+            scalar = false
+        ),
         v!("TableRef", String, heap = true, scalar = false),
         v!("PageRef", u32, heap = false, scalar = true),
         v!("Secret", Vec<u8>, heap = true, scalar = false),

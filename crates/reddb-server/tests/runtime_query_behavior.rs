@@ -987,15 +987,13 @@ fn show_collections_reports_declared_models_for_probabilistic_collections() {
              )",
         )
         .expect("show collections");
-    assert_eq!(rows.result.len(), 9);
+    // ADR 0087: standalone probabilistic structures live in `red.sketches`, not `SHOW COLLECTIONS`.
+    assert_eq!(rows.result.len(), 6);
 
     for (name, model) in [
-        ("f_seen", "filter"),
         ("g_graph", "graph"),
-        ("h_visitors", "hll"),
         ("kv_cache", "kv"),
         ("q_jobs", "queue"),
-        ("s_freqs", "sketch"),
         ("t_users", "table"),
         ("ts_metrics", "time_series"),
         ("v_embed", "vector"),
@@ -1012,6 +1010,32 @@ fn show_collections_reports_declared_models_for_probabilistic_collections() {
             row.get("model"),
             Some(&Value::text(model)),
             "unexpected model for {name}",
+        );
+    }
+
+    let sketches = rt
+        .execute_query(
+            "SELECT name, kind FROM red.sketches WHERE name IN ('f_seen', 'h_visitors', 's_freqs')",
+        )
+        .expect("red.sketches");
+    assert_eq!(sketches.result.len(), 3);
+    for (name, kind) in [
+        ("f_seen", "filter"),
+        ("h_visitors", "hll"),
+        ("s_freqs", "sketch"),
+    ] {
+        let row = sketches
+            .result
+            .records
+            .iter()
+            .find(
+                |record| matches!(record.get("name"), Some(Value::Text(value)) if &**value == name),
+            )
+            .unwrap_or_else(|| panic!("missing sketch row for {name}"));
+        assert_eq!(
+            row.get("kind"),
+            Some(&Value::text(kind)),
+            "unexpected sketch kind for {name}",
         );
     }
 }

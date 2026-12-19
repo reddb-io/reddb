@@ -485,7 +485,10 @@ impl RedDBServer {
                 } else {
                     let id = self.runtime.node_id();
                     object.insert("node_id".into(), crate::json::Value::String(id.clone()));
-                    object.insert("topology".into(), self.runtime.volume_topology(id, volume_bytes));
+                    object.insert(
+                        "topology".into(),
+                        self.runtime.volume_topology(id, volume_bytes),
+                    );
                 }
             }
         }

@@ -79,6 +79,13 @@ fn internal_metadata_keeps_large_registries_queryable() {
         .with_storage_profile(StorageDeployPreset::PrimaryReplicaProductionHa.selection())
         .unwrap();
     let runtime = RedDBRuntime::with_options(options).unwrap();
+    // Seed enough user collections to exceed the native registry sample limit (32)
+    // so native_registry_complete is genuinely false while internal_record stays queryable.
+    for index in 0..34 {
+        runtime
+            .execute_query(&format!("CREATE TABLE large_registry_{index} (id INT)"))
+            .unwrap();
+    }
     runtime.checkpoint().unwrap();
     let authority = runtime.physical_authority_status();
     assert_eq!(authority.preference, "internal_record");

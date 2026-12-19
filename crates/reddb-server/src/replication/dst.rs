@@ -386,7 +386,10 @@ mod tests {
             assert_eq!(tx.promoted_term.is_some(), result.is_elected());
             result
         };
-        let minority = ElectionOutcome::ProbeFailed { votes: 1, needed: 2 };
+        let minority = ElectionOutcome::ProbeFailed {
+            votes: 1,
+            needed: 2,
+        };
         net.partition("a", "b");
         net.partition("a", "c");
         assert_eq!(elect(&mut net, "a", 4, 100, 100), minority);

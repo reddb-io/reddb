@@ -942,7 +942,10 @@ fn chaos_live_set_join_and_drain_follow_writes_during_handoff() {
     let mut seed = SeedAuthority::new(join_three_member_cluster(), [(d.clone(), MemberKind::Data)]);
     let at_join = write(&catalog, &mut signals, &a, epoch);
     let request = JoinRequest::authenticated(cluster_id(), d.clone(), MemberKind::Data);
-    assert_eq!(seed.evaluate_join(request).unwrap().outcome, AdmissionOutcome::Admitted);
+    assert_eq!(
+        seed.evaluate_join(request).unwrap().outcome,
+        AdmissionOutcome::Admitted
+    );
     let mut members = seed.catalog().clone();
     assert_eq!(members.data_member_count(), 4);
 
@@ -966,7 +969,9 @@ fn chaos_live_set_join_and_drain_follow_writes_during_handoff() {
         commit_drain_removal(&a, &mut members, &catalog),
         Err(RemovalRejection::StillOwnsRanges { .. })
     ));
-    assert!(catalog.admit_public_write(&d, &orders, &KEY_LOW, epoch).is_err());
+    assert!(catalog
+        .admit_public_write(&d, &orders, &KEY_LOW, epoch)
+        .is_err());
     let latest = write(&catalog, &mut signals, &a, epoch);
     signals.set_catch_up(&orders, id, NODE_D, 1, latest);
     assert!(run_drain(&a, &members, &mut catalog, &signals).is_drained());
@@ -981,8 +986,13 @@ fn chaos_live_set_join_and_drain_follow_writes_during_handoff() {
     let promoted = catalog.range(&orders, id).unwrap();
     assert_eq!(promoted.owner(), &d);
     assert!(promoted.epoch().value() > epoch.value());
-    assert!(catalog.admit_public_write(&a, &orders, &KEY_LOW, epoch).is_err());
-    assert_eq!(write(&catalog, &mut signals, &d, promoted.epoch()), latest + 1);
+    assert!(catalog
+        .admit_public_write(&a, &orders, &KEY_LOW, epoch)
+        .is_err());
+    assert_eq!(
+        write(&catalog, &mut signals, &d, promoted.epoch()),
+        latest + 1
+    );
     catalog
         .admit_public_write(&ident(NODE_B), &orders, &KEY_HIGH, epoch)
         .expect("evacuating a replica must preserve the other owner's epoch");

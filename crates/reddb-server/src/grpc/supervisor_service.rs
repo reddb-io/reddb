@@ -169,7 +169,9 @@ impl RedDbSupervisor for GrpcSupervisorService {
         };
         let mut response = Response::new(status);
         if let Some(id) = self.node.inventory_id() {
-            response.metadata_mut().insert("x-reddb-inventory", id.parse().expect("hex digest"));
+            response
+                .metadata_mut()
+                .insert("x-reddb-inventory", id.parse().expect("hex digest"));
         }
         Ok(response)
     }
@@ -324,7 +326,9 @@ impl RedDbSupervisor for GrpcSupervisorService {
             return Err(Status::permission_denied(err));
         }
         let Some(coord) = self.node.cluster_coordinator() else {
-            return Err(Status::unimplemented("sharded cluster coordinator not active"));
+            return Err(Status::unimplemented(
+                "sharded cluster coordinator not active",
+            ));
         };
         let req = request.into_inner();
         coord

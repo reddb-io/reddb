@@ -34,6 +34,7 @@ pub(super) struct CachedProtectedState {
     pub(super) valid_bytes: u64,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(super) enum ProtectedAppend {
     Cached(CachedProtectedState),
     Fresh(File),

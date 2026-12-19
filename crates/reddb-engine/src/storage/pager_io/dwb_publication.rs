@@ -106,7 +106,9 @@ impl GuardedAuthority {
     }
 }
 
-pub(super) fn authority<F: VfsFile>(file: &mut F) -> Result<Option<GuardedAuthority>, PagerIoError> {
+pub(super) fn authority<F: VfsFile>(
+    file: &mut F,
+) -> Result<Option<GuardedAuthority>, PagerIoError> {
     Ok(selected_slot(file)?.map(|(selected, image)| GuardedAuthority { selected, image }))
 }
 

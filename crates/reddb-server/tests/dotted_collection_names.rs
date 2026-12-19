@@ -136,6 +136,7 @@ fn dotted_names_are_shared_by_collection_models_and_reserve_red() {
             "VECTOR" => " DIM 3",
             _ => "",
         };
+        let is_sketch = matches!(model, "HLL" | "SKETCH" | "FILTER");
         for (index, name) in [
             "app.audit.items",
             "\"app\".\"audit\".\"items\"",
@@ -148,11 +149,18 @@ fn dotted_names_are_shared_by_collection_models_and_reserve_red() {
             runtime
                 .execute_query(&sql)
                 .unwrap_or_else(|error| panic!("{sql}: {error}"));
-            assert!(runtime
-                .db()
-                .store()
-                .get_collection("app.audit.items")
-                .is_some());
+            if is_sketch {
+                let sketch = runtime
+                    .execute_query("SELECT name FROM red.sketches WHERE name = 'app.audit.items'")
+                    .unwrap_or_else(|error| panic!("query red.sketches for {model}: {error}"));
+                assert_eq!(sketch.result.records.len(), 1, "{model}/{index}");
+            } else {
+                assert!(runtime
+                    .db()
+                    .store()
+                    .get_collection("app.audit.items")
+                    .is_some());
+            }
             runtime
                 .execute_query(&format!("DROP {model} {name}"))
                 .unwrap_or_else(|error| panic!("drop {model}/{index}: {error}"));

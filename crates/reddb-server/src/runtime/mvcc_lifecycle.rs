@@ -399,7 +399,8 @@ impl RedDBRuntime {
         let published = deletions.publish(self, || {
             updates.prepare()?;
             self.inner
-                .db.snapshot()
+                .db
+                .snapshot()
                 .store()
                 .append_deferred_store_wal_actions(actions)
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
@@ -626,7 +627,8 @@ impl RedDBRuntime {
     pub(crate) fn chunk_checkpoints_for(&self, collection: &str, rows: usize) -> ChunkCheckpoints {
         let allowed = self
             .inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .store()
             .chunks_checkpoint_by_volume(collection, rows);
         ChunkCheckpoints(CHUNKS_CHECKPOINT_BY_VOLUME.with(|slot| slot.replace(allowed)))
@@ -662,7 +664,8 @@ impl RedDBRuntime {
         let published = deletions.publish(self, || {
             updates.prepare()?;
             self.inner
-                .db.snapshot()
+                .db
+                .snapshot()
                 .store()
                 .append_deferred_store_wal_actions(actions)
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;

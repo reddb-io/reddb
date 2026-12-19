@@ -35,7 +35,8 @@ impl RedDBRuntime {
         let pending_vault_versions = store.pending_vault_versions.read();
         let source = self
             .inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .store()
             .get_collection(collection)
             .ok_or_else(|| {

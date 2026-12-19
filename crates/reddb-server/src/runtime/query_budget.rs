@@ -787,9 +787,8 @@ mod tests {
 
     #[test]
     fn direct_join_aggregate_and_parallel_group_by_honor_request_cancellation() {
-        let runtime =
-            super::super::RedDBRuntime::with_options(crate::RedDBOptions::in_memory())
-                .expect("runtime");
+        let runtime = super::super::RedDBRuntime::with_options(crate::RedDBOptions::in_memory())
+            .expect("runtime");
         runtime
             .execute_query("CREATE TABLE j_orgs (id BIGINT PRIMARY KEY, plan TEXT NOT NULL)")
             .expect("create orgs");
@@ -799,7 +798,9 @@ mod tests {
             )
             .expect("create items");
         runtime
-            .execute_query("INSERT INTO j_orgs (id, plan) VALUES (1, 'free'), (2, 'pro'), (3, 'team')")
+            .execute_query(
+                "INSERT INTO j_orgs (id, plan) VALUES (1, 'free'), (2, 'pro'), (3, 'team')",
+            )
             .expect("seed orgs");
         runtime
             .execute_query(

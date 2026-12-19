@@ -185,7 +185,8 @@ impl RedDBRuntime {
         }
         if self
             .inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .save_generated_descriptions_if_version(
                 collection,
                 contract.version,
@@ -221,7 +222,8 @@ mod tests {
         let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
         runtime
             .inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .store()
             .set_config_tree(CONFIG_KEY, &crate::serde_json::Value::Bool(true));
         runtime.execute_query("BEGIN").expect("begin");
@@ -251,7 +253,8 @@ mod tests {
         let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
         runtime
             .inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .store()
             .set_config_tree(CONFIG_KEY, &crate::serde_json::Value::Bool(true));
         runtime.execute_query("BEGIN").expect("begin");
@@ -342,7 +345,8 @@ mod tests {
         );
         runtime
             .inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .store()
             .set_config_tree(CONFIG_KEY, &crate::serde_json::Value::Bool(true));
         runtime.schema_vocabulary_apply(
@@ -357,7 +361,8 @@ mod tests {
         loop {
             let contract = runtime
                 .inner
-                .db.snapshot()
+                .db
+                .snapshot()
                 .collection_contract("contacts_for_ai")
                 .unwrap();
             if contract.description.as_deref() == Some("Reading contacts") {

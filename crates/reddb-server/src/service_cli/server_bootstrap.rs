@@ -735,13 +735,7 @@ fn build_shared_grpc_server(
         .find(|bound| bound.descriptor.kind == TransportKind::Wire)
         .map(|bound| bound.descriptor.bind_addr.clone())
         .unwrap_or_default();
-    attach_env_supervisor(
-        grpc,
-        &context.runtime,
-        &bind_addr,
-        &http_addr,
-        &wire_addr,
-    ).map(Some)
+    attach_env_supervisor(grpc, &context.runtime, &bind_addr, &http_addr, &wire_addr).map(Some)
 }
 
 fn attach_env_supervisor(
@@ -770,20 +764,25 @@ fn attach_env_supervisor(
                 .iter()
                 .map(crate::cluster::ClusterPeerInfo::to_supervisor_peer)
                 .collect();
-            let mut sup_cfg = crate::replication::supervisor::SupervisorConfig::from_failover_profile(
-                cluster_cfg.node_id.clone(),
-                cluster_cfg.grpc_advertise_addr.clone(),
-                sup_peers,
-                profile,
-            )
-            .with_mode(crate::replication::supervisor::SupervisorMode::ShardedCluster);
+            let mut sup_cfg =
+                crate::replication::supervisor::SupervisorConfig::from_failover_profile(
+                    cluster_cfg.node_id.clone(),
+                    cluster_cfg.grpc_advertise_addr.clone(),
+                    sup_peers,
+                    profile,
+                )
+                .with_mode(crate::replication::supervisor::SupervisorMode::ShardedCluster);
             let env_sup = crate::replication::supervisor::SupervisorConfig::from_env(
                 &cluster_cfg.node_id,
                 &cluster_cfg.grpc_advertise_addr,
                 profile,
                 true,
             );
-            if let Some(env_sup) = if managed { env_sup? } else { env_sup.ok().flatten() } {
+            if let Some(env_sup) = if managed {
+                env_sup?
+            } else {
+                env_sup.ok().flatten()
+            } {
                 sup_cfg.heartbeat_interval_ms = env_sup.heartbeat_interval_ms;
                 sup_cfg.election_timeout_base_ms = env_sup.election_timeout_base_ms;
                 sup_cfg.election_timeout_jitter_ms = env_sup.election_timeout_jitter_ms;
@@ -796,13 +795,14 @@ fn attach_env_supervisor(
             } else {
                 None
             };
-            let supervisor = crate::replication::supervisor::SupervisorNode::new_data_with_inventory(
-                runtime.clone(), sup_cfg, inventory,
-            );
-            let coordinator = crate::cluster::LiveClusterCoordinator::new(
-                cluster_cfg,
-                Arc::clone(&supervisor),
-            );
+            let supervisor =
+                crate::replication::supervisor::SupervisorNode::new_data_with_inventory(
+                    runtime.clone(),
+                    sup_cfg,
+                    inventory,
+                );
+            let coordinator =
+                crate::cluster::LiveClusterCoordinator::new(cluster_cfg, Arc::clone(&supervisor));
             coordinator.attach_runtime(runtime.clone(), tokio::runtime::Handle::current())?;
             tracing::info!(
                 target: "reddb::cluster",
@@ -815,7 +815,9 @@ fn attach_env_supervisor(
             );
             return Ok(grpc.with_supervisor(supervisor));
         }
-        Ok(None) if managed => return Err("REDDB_CLUSTER_VOTERS requires REDDB_CLUSTER_PEERS".into()),
+        Ok(None) if managed => {
+            return Err("REDDB_CLUSTER_VOTERS requires REDDB_CLUSTER_PEERS".into())
+        }
         Err(err) if managed => return Err(err),
         Ok(None) => {}
         Err(err) => {
@@ -827,27 +829,31 @@ fn attach_env_supervisor(
         }
     }
 
-    Ok(match crate::replication::supervisor::SupervisorConfig::from_env(
-        &default_node_id,
-        &default_advertise,
-        profile,
-        false,
-    ) {
-        Ok(Some(sup_cfg)) => {
-            let supervisor =
-                crate::replication::supervisor::SupervisorNode::new_data(runtime.clone(), sup_cfg);
-            grpc.with_supervisor(supervisor)
-        }
-        Ok(None) => grpc,
-        Err(err) => {
-            tracing::error!(
-                target: "reddb::replication::supervisor",
-                error = %err,
-                "invalid supervisor environment configuration; supervisor disabled"
-            );
-            grpc
-        }
-    })
+    Ok(
+        match crate::replication::supervisor::SupervisorConfig::from_env(
+            &default_node_id,
+            &default_advertise,
+            profile,
+            false,
+        ) {
+            Ok(Some(sup_cfg)) => {
+                let supervisor = crate::replication::supervisor::SupervisorNode::new_data(
+                    runtime.clone(),
+                    sup_cfg,
+                );
+                grpc.with_supervisor(supervisor)
+            }
+            Ok(None) => grpc,
+            Err(err) => {
+                tracing::error!(
+                    target: "reddb::replication::supervisor",
+                    error = %err,
+                    "invalid supervisor environment configuration; supervisor disabled"
+                );
+                grpc
+            }
+        },
+    )
 }
 
 /// Boot a vote-only Witness node (`--role witness`, ADR 0030).

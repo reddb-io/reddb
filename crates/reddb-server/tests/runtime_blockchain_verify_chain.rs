@@ -198,9 +198,9 @@ fn canonical_encoder_matches_engine_genesis_hash() {
     let rt = rt();
     rt.execute_query("CREATE COLLECTION audit_log KIND blockchain")
         .expect("create");
-    let store = rt.db().store();
-    let blocks = reddb_server::runtime::blockchain_kind::collect_blocks(&store, "audit_log")
-        .expect("blocks");
+    let blocks =
+        reddb_server::runtime::blockchain_kind::collect_blocks_for_db(&rt.db(), "audit_log")
+            .expect("blocks");
     assert_eq!(blocks.len(), 1);
     assert_eq!(blocks[0].block_height, 0);
     assert_eq!(blocks[0].prev_hash, GENESIS_PREV_HASH);

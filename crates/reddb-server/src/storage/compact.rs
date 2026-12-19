@@ -305,10 +305,25 @@ fn recover_paged_wal_inner(
             )?;
             store.remember_startup_xid_high_water_mark(high);
         }
-        let recovered_contracts =
-            crate::physical::PhysicalMetadataFile::load_for_data_path(&staged_source)
-                .map(|meta| meta.collection_contracts)
-                .unwrap_or_default();
+        let recovered_contracts = store
+            .try_get_storage_metadata("physical")
+            .ok()
+            .flatten()
+            .and_then(|value| match value {
+                reddb_types::Value::Text(document) => {
+                    crate::physical::PhysicalMetadataFile::from_document_json(
+                        &document,
+                        "invalid internal physical metadata record",
+                    )
+                    .ok()
+                }
+                _ => None,
+            })
+            .or_else(|| {
+                crate::physical::PhysicalMetadataFile::load_for_data_path(&staged_source).ok()
+            })
+            .map(|meta| meta.collection_contracts)
+            .unwrap_or_default();
         // Turbo WAL is an index projection, while the persisted entity owns
         // its content and metadata. Do not discard a vector that cannot be
         // rebuilt exactly from the recovered entities.

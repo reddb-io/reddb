@@ -1768,5 +1768,9 @@ fn concurrent_primary_key_inserts_coalesce_paged_wal_fsyncs_and_stay_durable() {
         Some(reddb_types::Value::UnsignedInteger(n)) => *n as usize,
         other => panic!("unexpected count value: {other:?}"),
     };
-    assert_eq!(total, total_rows + 1, "every grouped commit must survive reopen");
+    assert_eq!(
+        total,
+        total_rows + 1,
+        "every grouped commit must survive reopen"
+    );
 }

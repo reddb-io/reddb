@@ -504,12 +504,8 @@ impl RedDBRuntime {
                         Some(&replica_id),
                         Some(snapshot_token),
                     )?;
-                let data_path = self
-                    .db()
-                    .options()
-                    .data_path
-                    .clone()
-                    .ok_or_else(|| {
+                let data_path =
+                    self.db().options().data_path.clone().ok_or_else(|| {
                         RedDBError::Internal("replica data path unavailable".into())
                     })?;
                 reddb_file::write_rebootstrap_ready_marker(

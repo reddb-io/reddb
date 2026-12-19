@@ -788,15 +788,13 @@ fn infer_indices(
         let relevant = matches!(
             (model, metric.kind),
             (_, IndexKind::BTree)
-                | (CollectionModel::GRAPH, IndexKind::GraphAdjacency)
+                | (CollectionModel::Graph(_), IndexKind::GraphAdjacency)
                 | (CollectionModel::Vector, IndexKind::VectorHnsw)
                 | (CollectionModel::Vector, IndexKind::VectorInverted)
                 | (CollectionModel::Vector, IndexKind::VectorTurbo)
                 | (CollectionModel::Document, IndexKind::FullText)
                 | (CollectionModel::Document, IndexKind::DocumentPathValue)
-                | (CollectionModel::KV, IndexKind::Hash)
-                | (CollectionModel::CONFIG, IndexKind::Hash)
-                | (CollectionModel::VAULT, IndexKind::Hash)
+                | (CollectionModel::Kv(_), IndexKind::Hash)
         );
 
         if relevant && metric.enabled {

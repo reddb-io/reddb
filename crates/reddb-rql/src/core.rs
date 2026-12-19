@@ -2644,6 +2644,7 @@ impl Projection {
 
 /// Filter condition
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum Filter {
     /// Comparison: field op value
     Compare {

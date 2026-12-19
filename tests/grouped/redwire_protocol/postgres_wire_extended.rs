@@ -210,7 +210,11 @@ async fn postgres_extended_execute_with_max_rows_suspends_portal() {
     write_frontend_frame(
         &mut stream,
         b'P',
-        parse_body("cursor_stmt", "SELECT id FROM pg_ext_cursor_items ORDER BY id", &[]),
+        parse_body(
+            "cursor_stmt",
+            "SELECT id FROM pg_ext_cursor_items ORDER BY id",
+            &[],
+        ),
     )
     .await;
     write_frontend_frame(
@@ -334,7 +338,13 @@ async fn postgres_extended_repeated_execute_reuses_prepared_shape() {
     write_frontend_frame(
         &mut stream,
         b'B',
-        bind_body("next_portal", "repeated_stmt", &[0], &[Some(b"42".as_slice())], &[]),
+        bind_body(
+            "next_portal",
+            "repeated_stmt",
+            &[0],
+            &[Some(b"42".as_slice())],
+            &[],
+        ),
     )
     .await;
     write_frontend_frame(&mut stream, b'D', describe_body(b'P', "next_portal")).await;
@@ -424,7 +434,10 @@ async fn postgres_extended_execute_rejects_stale_ddl_epoch() {
     )
     .await;
     let created = read_until_ready(&mut ddl).await;
-    assert_eq!(created.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(), b"CZ");
+    assert_eq!(
+        created.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(),
+        b"CZ"
+    );
     write_frontend_frame(&mut ddl, b'X', Vec::new()).await;
 
     write_frontend_frame(&mut stream, b'E', execute_body("epoch_portal", 0)).await;

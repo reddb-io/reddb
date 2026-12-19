@@ -85,8 +85,12 @@ impl RedDBRuntime {
 
         // Sync mode: consolidate immediately
         if config.mode == EcMode::Sync {
-            consolidation::consolidate(self.inner.db.snapshot().store().as_ref(), &config, Some(target_id))
-                .map_err(RedDBError::Internal)?;
+            consolidation::consolidate(
+                self.inner.db.snapshot().store().as_ref(),
+                &config,
+                Some(target_id),
+            )
+            .map_err(RedDBError::Internal)?;
         }
 
         Ok(id.raw())
@@ -99,8 +103,12 @@ impl RedDBRuntime {
         target_id: Option<u64>,
     ) -> RedDBResult<consolidation::ConsolidationResult> {
         let config = self.ec_config_or_default(collection, field);
-        consolidation::consolidate(self.inner.db.snapshot().store().as_ref(), &config, target_id)
-            .map_err(RedDBError::Internal)
+        consolidation::consolidate(
+            self.inner.db.snapshot().store().as_ref(),
+            &config,
+            target_id,
+        )
+        .map_err(RedDBError::Internal)
     }
 
     pub fn ec_status(
@@ -110,7 +118,11 @@ impl RedDBRuntime {
         target_id: u64,
     ) -> consolidation::EcStatus {
         let config = self.ec_config_or_default(collection, field);
-        consolidation::get_ec_status(self.inner.db.snapshot().store().as_ref(), &config, target_id)
+        consolidation::get_ec_status(
+            self.inner.db.snapshot().store().as_ref(),
+            &config,
+            target_id,
+        )
     }
 
     pub fn ec_register_field(&self, config: EcFieldConfig) {

@@ -451,7 +451,8 @@ mod tests {
                 .expect("prepare durable replay progress");
             runtime
                 .inner
-                .db.snapshot()
+                .db
+                .snapshot()
                 .store()
                 .publish_replica_control(None, &cursor)
                 .expect("replay cursor can publish while the health worker is blocked");
@@ -645,7 +646,8 @@ mod tests {
         runtime.persist_replication_health("connecting", "primary unavailable", None, None);
         runtime
             .inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .store()
             .set_config_tree("replication", &crate::json!({ "updated_at_unix_ms": 7 }));
 
@@ -1244,8 +1246,20 @@ impl RedDBRuntime {
         } else {
             format!("http://{primary_addr}")
         };
-        let poll_ms = self.inner.db.snapshot().options().replication.poll_interval_ms;
-        let max_count = self.inner.db.snapshot().options().replication.max_batch_size;
+        let poll_ms = self
+            .inner
+            .db
+            .snapshot()
+            .options()
+            .replication
+            .poll_interval_ms;
+        let max_count = self
+            .inner
+            .db
+            .snapshot()
+            .options()
+            .replication
+            .max_batch_size;
         let mut since_lsn = self.config_u64("replication.last_applied_lsn", 0);
         let force_reclone;
         match self.replica_rejoin_startup(since_lsn) {
@@ -1285,7 +1299,8 @@ impl RedDBRuntime {
                 return;
             }
             self.inner
-                .db.snapshot()
+                .db
+                .snapshot()
                 .store()
                 .set_config_tree("replication", &crate::json!({ "replica_id": principal }));
             principal.to_string()

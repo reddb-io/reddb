@@ -15,7 +15,9 @@ impl RedDBRuntime {
         #[cfg(not(target_family = "wasm"))]
         {
             let db = self.db();
-            let path = db.path().filter(|_| db.options().remote_backend.is_none())?;
+            let path = db
+                .path()
+                .filter(|_| db.options().remote_backend.is_none())?;
             let stats = fs2::statvfs(path).ok()?;
             Some((stats.total_space(), stats.available_space()))
         }
@@ -55,7 +57,8 @@ impl RedDBRuntime {
         self.refresh_replication_flow_control();
         self.inner.write_gate.check(kind)?;
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .store()
             .ensure_pager_writeback_available()
             .map_err(|error| RedDBError::Internal(error.to_string()))?;

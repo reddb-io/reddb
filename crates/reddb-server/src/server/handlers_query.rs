@@ -213,7 +213,8 @@ impl RedDBServer {
 
         let started = tracing::enabled!(target: "reddb::http::query", tracing::Level::TRACE)
             .then(std::time::Instant::now);
-        let executor = QueryRequestExecutor::new(&self.runtime, self.http_prepared_cache.registry());
+        let executor =
+            QueryRequestExecutor::new(&self.runtime, self.http_prepared_cache.registry());
 
         #[cfg(not(target_family = "wasm"))]
         let clustered = self.runtime.cluster_coordinator().is_some();

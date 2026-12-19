@@ -588,7 +588,8 @@ impl Relation {
             name: query.alias.as_ref().unwrap_or(&query.table).clone(),
             columns: runtime
                 .inner
-                .db.snapshot()
+                .db
+                .snapshot()
                 .collection_contract_arc(&query.table)
                 .map(|contract| {
                     contract

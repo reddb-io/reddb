@@ -584,8 +584,14 @@ mod tests {
             "INSERT INTO items VECTOR (dense,content) VALUES ([1,2],'a'),([2.0,0.5],'b')",
             r#"INSERT INTO docs DOCUMENT VALUES ({"id":1}),({"id":2,"name":"dog"})"#,
         ] {
-            let (statement, parsed) =
-                classify_cluster_query_with_expr(&runtime, sql, &[], None, |_| "id".into(), |_| None);
+            let (statement, parsed) = classify_cluster_query_with_expr(
+                &runtime,
+                sql,
+                &[],
+                None,
+                |_| "id".into(),
+                |_| None,
+            );
             let Some(QueryExpr::Insert(original)) = parsed else {
                 panic!("expected an insert for {sql}");
             };

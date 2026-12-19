@@ -163,8 +163,7 @@ pub(super) fn stream(
             scratch.clear();
             record.encode_binary_into(&mut scratch);
             let row_len = scratch.len();
-            if chunk_records == MAX_RECORDS
-                || (chunk_records > 0 && chunk_bytes + row_len > target)
+            if chunk_records == MAX_RECORDS || (chunk_records > 0 && chunk_bytes + row_len > target)
             {
                 chunk_index += 1;
                 chunk_records = 0;

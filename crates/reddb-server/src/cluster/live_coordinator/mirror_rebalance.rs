@@ -63,7 +63,9 @@ impl RangeWriteState {
         current_lsn: u64,
     ) -> RedDBResult<()> {
         if self.handoff_revision()? != revision || copied_lsn != current_lsn {
-            return Err(RedDBError::InvalidOperation("range changed during handoff".into()));
+            return Err(RedDBError::InvalidOperation(
+                "range changed during handoff".into(),
+            ));
         }
         self.handoff = Some((version, Instant::now()));
         Ok(())
@@ -571,14 +573,17 @@ impl LiveClusterCoordinator {
         version: u64,
     ) -> RedDBResult<()> {
         let mut fences = self.handoff_fences.lock();
-        fences.entry(collection.to_owned()).or_default().insert(range_id, version);
+        fences
+            .entry(collection.to_owned())
+            .or_default()
+            .insert(range_id, version);
         reddb_file::control_store::persist_range_handoffs(path, &fences)
             .map_err(|e| RedDBError::Internal(format!("persist owner fence: {e}")))
     }
 
     pub(super) fn restore_handoff_fences(&self, path: &std::path::Path) -> Result<(), String> {
-        let fences = reddb_file::control_store::load_range_handoffs(path)
-            .map_err(|e| e.to_string())?;
+        let fences =
+            reddb_file::control_store::load_range_handoffs(path).map_err(|e| e.to_string())?;
         for (collection, entries) in &fences {
             for (&id, &version) in entries {
                 self.range_write_lock(collection, id).lock().handoff =
@@ -661,7 +666,9 @@ mod tests {
         let name = old.collection().as_str();
         let version = old.version().value();
         let source = coordinator();
-        source.persist_handoff_fence(&path, name, id, version).unwrap();
+        source
+            .persist_handoff_fence(&path, name, id, version)
+            .unwrap();
         drop(source);
 
         let recovered = coordinator();
@@ -674,7 +681,9 @@ mod tests {
         }
         let barrier = old.update_replicas(old.hot_mirror_replicas().to_vec());
         assert_eq!(barrier.epoch(), old.epoch());
-        assert!(state.targets(&recovered, &barrier, CommitPolicy::Quorum).is_ok());
+        assert!(state
+            .targets(&recovered, &barrier, CommitPolicy::Quorum)
+            .is_ok());
     }
 
     #[test]
@@ -763,7 +772,10 @@ mod tests {
         assert!(vacant_slot(&current, current.owner()).is_none());
         assert!(vacant_slot(&current, &node_identity_for_id("b")).is_none());
         let updated = vacant_slot(&current, &c).unwrap();
-        assert_eq!(updated.hot_mirror_replicas(), &[node_identity_for_id("b"), c]);
+        assert_eq!(
+            updated.hot_mirror_replicas(),
+            &[node_identity_for_id("b"), c]
+        );
         assert_eq!(updated.epoch(), current.epoch());
         assert!(updated.version() > current.version());
         assert!(vacant_slot(&updated, &node_identity_for_id("d")).is_none());

@@ -628,7 +628,9 @@ fn credential_worker_process() {
         // Attaching the runtime loads persisted login settings. Only this
         // isolated worker issues one-second credentials for the expiry test.
         store.apply_login_settings(reddb_server::auth::login_config::resolve(
-            |_| None, |_| None, 1,
+            |_| None,
+            |_| None,
+            1,
         ));
         assert_eq!(store.session_ttl_secs(), 1);
     }
