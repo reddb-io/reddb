@@ -4936,3 +4936,78 @@ async fn cluster_scatter_executes_tier_b_approx_aggregates_across_shards() {
         n.kill();
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn cluster_singleflight_coalesces_hot_key_reads_without_stale_reads() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 3).await;
+
+    let rt0 = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        exec_sql(
+            &rt0,
+            "CREATE TABLE hot_accounts (id INTEGER PRIMARY KEY, balance INTEGER)",
+        )
+        .expect("create hot_accounts");
+        exec_sql(
+            &rt0,
+            "INSERT INTO hot_accounts (id, balance) VALUES (42, 100)",
+        )
+        .expect("insert hot key");
+    })
+    .await
+    .expect("join seed");
+
+    // Fire 24 concurrent readers on every node (covering both local owner and
+    // forwarded non-owner ingress paths) and verify exact results + coalescing.
+    for round in 0..3usize {
+        let expected = 100 + (round as i64) * 50;
+        if round > 0 {
+            let rt_w = nodes[round % nodes.len()].runtime.clone();
+            tokio::task::spawn_blocking(move || {
+                exec_sql(
+                    &rt_w,
+                    &format!("UPDATE hot_accounts SET balance = {expected} WHERE id = 42"),
+                )
+                .expect("update hot key");
+            })
+            .await
+            .expect("join update");
+        }
+
+        let target_rt = nodes[(round + 1) % nodes.len()].runtime.clone();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(24));
+        let mut handles = Vec::new();
+        for _ in 0..24 {
+            let rt = target_rt.clone();
+            let b = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let res = exec_sql(&rt, "SELECT balance FROM hot_accounts WHERE id = 42")
+                    .expect("hot key select");
+                assert_eq!(res.result.records.len(), 1);
+                assert_eq!(
+                    res.result.records[0].get("balance"),
+                    Some(&Value::Integer(expected)),
+                    "strict linearizability: every coalesced reader must observe {expected}"
+                );
+            }));
+        }
+        for h in handles {
+            h.join().expect("reader thread join");
+        }
+    }
+
+    let total_coalesced: u64 = nodes
+        .iter()
+        .map(|n| n.coordinator.singleflight_read_metrics().1)
+        .sum();
+    assert!(
+        total_coalesced > 0,
+        "expected hot-key storm to coalesce at least some concurrent reads, got 0"
+    );
+
+    for n in nodes {
+        n.kill();
+    }
+}
