@@ -24,7 +24,7 @@ use crate::wire::redwire::session::redwire_command_id;
 const STDIO_SOURCE: &str = include_str!("../rpc_stdio.rs");
 const REDWIRE_SESSION_SOURCE: &str = include_str!("../wire/redwire/session.rs");
 
-const REDWIRE_DISPATCH_KINDS: [MessageKind; 21] = [
+const REDWIRE_DISPATCH_KINDS: [MessageKind; 24] = [
     MessageKind::Query,
     MessageKind::QueryWithParams,
     MessageKind::QueryBinary,
@@ -34,6 +34,8 @@ const REDWIRE_DISPATCH_KINDS: [MessageKind; 21] = [
     MessageKind::Ping,
     MessageKind::BulkInsert,
     MessageKind::TypedInsert,
+    MessageKind::QueuePush,
+    MessageKind::QueueAck,
     MessageKind::BulkInsertBinary,
     MessageKind::BulkInsertPrevalidated,
     MessageKind::BulkStreamStart,
@@ -44,6 +46,7 @@ const REDWIRE_DISPATCH_KINDS: [MessageKind; 21] = [
     MessageKind::Delete,
     MessageKind::OpenStream,
     MessageKind::QueueWaitOpen,
+    MessageKind::QueueSubscribe,
     MessageKind::StreamChunk,
     MessageKind::StreamCancel,
 ];

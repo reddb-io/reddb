@@ -758,6 +758,132 @@ impl RedDBRuntime {
         }
     }
 
+    /// Validate privileges, queue existence, and consumer group once when a
+    /// persistent RedWire `QueueSubscribe` stream opens (`M-11` Wave 3).
+    pub(crate) async fn redwire_queue_subscribe_resolve(
+        &self,
+        queue: &str,
+        group: &str,
+        consumer: &str,
+        max_batch: usize,
+        auth_identity: Option<(String, crate::auth::Role)>,
+        auth_principal: Option<crate::auth::UserId>,
+        tenant: Option<String>,
+    ) -> RedDBResult<(String, String)> {
+        let probe = Arc::new(RedwireWaitProbe {
+            queue: queue.to_string(),
+            consumer: consumer.to_string(),
+            count: max_batch.max(1),
+            wait_ms: 0,
+            auth_identity,
+            auth_principal,
+            tenant,
+        });
+        let scope = probe.with_context(queue_wait_scope);
+        let group_owned = group.to_string();
+        let deadline = std::time::Instant::now() + self.execution_queue_timeout();
+        let resolved = self
+            .redwire_wait_blocking(deadline, move |runtime| {
+                probe.resolve_group(runtime, Some(&group_owned))
+            })
+            .await?;
+        let Some(res) = resolved else {
+            return Err(RedDBError::Query(
+                "queue subscribe timed out while resolving group".to_string(),
+            ));
+        };
+        Ok((res?, scope))
+    }
+
+    /// Claim up to `count` messages for an active credit-based `QueueSubscribe`
+    /// stream, returning raw [`DeliveredMessage`]s (zero JSON/UnifiedRecord
+    /// overhead on Standalone/Primary-Replica) plus the earliest future
+    /// delayed-message timestamp when empty.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn redwire_queue_subscribe_claim(
+        &self,
+        queue: &str,
+        group: &str,
+        consumer: &str,
+        count: usize,
+        auth_identity: Option<(String, crate::auth::Role)>,
+        auth_principal: Option<crate::auth::UserId>,
+        tenant: Option<String>,
+    ) -> RedDBResult<(
+        Vec<crate::runtime::queue_lifecycle::DeliveredMessage>,
+        Option<u64>,
+    )> {
+        let probe = RedwireWaitProbe {
+            queue: queue.to_string(),
+            consumer: consumer.to_string(),
+            count: count.clamp(1, 256),
+            wait_ms: 0,
+            auth_identity,
+            auth_principal,
+            tenant,
+        };
+        let group_owned = group.to_string();
+        let deadline = std::time::Instant::now() + self.execution_queue_timeout();
+        let probed = self
+            .redwire_wait_blocking(deadline, move |runtime| {
+                #[cfg(not(target_family = "wasm"))]
+                let is_clustered = runtime.cluster_coordinator().is_some();
+                #[cfg(target_family = "wasm")]
+                let is_clustered = false;
+                if !is_clustered {
+                    return probe.read(runtime, &group_owned);
+                }
+                probe.with_context(|| {
+                    let sql = format!(
+                        "QUEUE READ {} GROUP {} CONSUMER {} COUNT {}",
+                        probe.queue, group_owned, probe.consumer, probe.count
+                    );
+                    let expr = reddb_rql::ast::QueryExpr::QueueCommand(
+                        reddb_rql::ast::QueueCommand::GroupRead {
+                            queue: probe.queue.clone(),
+                            group: Some(group_owned.clone()),
+                            consumer: probe.consumer.clone(),
+                            count: probe.count,
+                            wait_ms: None,
+                        },
+                    );
+                    let qr = runtime.execute_prepared_query(&sql, expr)?;
+                    let mut delivered = Vec::with_capacity(qr.result.records.len());
+                    for rec in qr.result.records {
+                        let msg_id = match rec.get("message_id") {
+                            Some(Value::Text(s)) => parse_message_id(s)?.raw(),
+                            Some(Value::UnsignedInteger(u)) => *u,
+                            Some(Value::Integer(i)) if *i >= 0 => *i as u64,
+                            _ => continue,
+                        };
+                        let delivery_id = match rec.get("delivery_id") {
+                            Some(Value::Text(s)) => s.to_string(),
+                            _ => String::new(),
+                        };
+                        let payload = rec.get("payload").cloned().unwrap_or(Value::Null);
+                        let delivery_count = match rec.get("delivery_count") {
+                            Some(Value::UnsignedInteger(u)) => *u as u32,
+                            Some(Value::Integer(i)) if *i >= 0 => *i as u32,
+                            _ => 1,
+                        };
+                        delivered.push(crate::runtime::queue_lifecycle::DeliveredMessage {
+                            delivery_id,
+                            message_id: msg_id,
+                            payload,
+                            consumer: probe.consumer.clone(),
+                            delivery_count,
+                        });
+                    }
+                    Ok((delivered, None))
+                })
+            })
+            .await?;
+        let Some(res) = probed else {
+            return Ok((Vec::new(), None));
+        };
+        res
+    }
+
     pub(crate) fn enqueue_event_payload(
         &self,
         queue: &str,

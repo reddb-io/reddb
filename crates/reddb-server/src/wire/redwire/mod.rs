@@ -16,6 +16,7 @@ pub mod auth;
 pub mod input_stream;
 pub mod listener;
 pub mod output_stream;
+pub(crate) mod queue_stream;
 pub mod queue_wait;
 pub mod session;
 

@@ -439,6 +439,154 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         plan.cluster_shipper_concurrency
     );
 
+    let gov = runtime.hardware_governor().snapshot();
+    let _ = writeln!(
+        body,
+        "# HELP reddb_governor_greed_mode Live neighbor-aware hardware governor mode (0=yielding, 1=balanced, 2=greedy)."
+    );
+    let _ = writeln!(body, "# TYPE reddb_governor_greed_mode gauge");
+    let _ = writeln!(body, "reddb_governor_greed_mode {}", gov.mode.as_u8());
+
+    let _ = writeln!(
+        body,
+        "# HELP reddb_governor_bottleneck_info Current actionable hardware bottleneck classification."
+    );
+    let _ = writeln!(body, "# TYPE reddb_governor_bottleneck_info gauge");
+    let _ = writeln!(
+        body,
+        "reddb_governor_bottleneck_info{{mode=\"{}\",hint=\"{}\"}} 1",
+        gov.mode.as_str(),
+        gov.bottleneck_hint.as_str()
+    );
+
+    let _ = writeln!(
+        body,
+        "# HELP reddb_governor_psi_cpu_some_avg10 Linux CPU PSI some avg10 percentage."
+    );
+    let _ = writeln!(body, "# TYPE reddb_governor_psi_cpu_some_avg10 gauge");
+    let _ = writeln!(
+        body,
+        "reddb_governor_psi_cpu_some_avg10 {:.3}",
+        gov.psi_cpu_some_avg10
+    );
+
+    let _ = writeln!(
+        body,
+        "# HELP reddb_governor_psi_memory_some_avg10 Linux memory PSI some avg10 percentage."
+    );
+    let _ = writeln!(body, "# TYPE reddb_governor_psi_memory_some_avg10 gauge");
+    let _ = writeln!(
+        body,
+        "reddb_governor_psi_memory_some_avg10 {:.3}",
+        gov.psi_mem_some_avg10
+    );
+
+    let _ = writeln!(
+        body,
+        "# HELP reddb_governor_psi_memory_full_avg10 Linux memory PSI full avg10 percentage."
+    );
+    let _ = writeln!(body, "# TYPE reddb_governor_psi_memory_full_avg10 gauge");
+    let _ = writeln!(
+        body,
+        "reddb_governor_psi_memory_full_avg10 {:.3}",
+        gov.psi_mem_full_avg10
+    );
+
+    let _ = writeln!(
+        body,
+        "# HELP reddb_governor_psi_io_some_avg10 Linux IO PSI some avg10 percentage."
+    );
+    let _ = writeln!(body, "# TYPE reddb_governor_psi_io_some_avg10 gauge");
+    let _ = writeln!(
+        body,
+        "reddb_governor_psi_io_some_avg10 {:.3}",
+        gov.psi_io_some_avg10
+    );
+
+    let _ = writeln!(
+        body,
+        "# HELP reddb_governor_host_load_1m Host 1-minute runnable load average from /proc/loadavg."
+    );
+    let _ = writeln!(body, "# TYPE reddb_governor_host_load_1m gauge");
+    let _ = writeln!(body, "reddb_governor_host_load_1m {:.3}", gov.host_load_1m);
+
+    let _ = writeln!(
+        body,
+        "# HELP reddb_governor_host_runnable_tasks Current runnable kernel tasks on the host."
+    );
+    let _ = writeln!(body, "# TYPE reddb_governor_host_runnable_tasks gauge");
+    let _ = writeln!(
+        body,
+        "reddb_governor_host_runnable_tasks {}",
+        gov.host_runnable_tasks
+    );
+
+    let _ = writeln!(
+        body,
+        "# HELP reddb_governor_cpu_utilization_ratio Live cgroup CPU utilization ratio relative to effective vCPU quota."
+    );
+    let _ = writeln!(body, "# TYPE reddb_governor_cpu_utilization_ratio gauge");
+    let _ = writeln!(
+        body,
+        "reddb_governor_cpu_utilization_ratio {:.6}",
+        gov.cpu_utilization_ratio
+    );
+
+    let _ = writeln!(
+        body,
+        "# HELP reddb_governor_cpu_throttled_ratio Live cgroup CFS throttled ratio over the last governor window."
+    );
+    let _ = writeln!(body, "# TYPE reddb_governor_cpu_throttled_ratio gauge");
+    let _ = writeln!(
+        body,
+        "reddb_governor_cpu_throttled_ratio {:.6}",
+        gov.cpu_throttled_ratio
+    );
+
+    let _ = writeln!(
+        body,
+        "# HELP reddb_governor_elastic_reserve_bp Active elastic memory pool reserve floor in basis points."
+    );
+    let _ = writeln!(body, "# TYPE reddb_governor_elastic_reserve_bp gauge");
+    let _ = writeln!(
+        body,
+        "reddb_governor_elastic_reserve_bp {}",
+        gov.elastic_reserve_bp
+    );
+
+    let _ = writeln!(
+        body,
+        "# HELP reddb_governor_elastic_borrowing_paused Whether elastic memory borrowing is currently paused (1) or active (0)."
+    );
+    let _ = writeln!(body, "# TYPE reddb_governor_elastic_borrowing_paused gauge");
+    let _ = writeln!(
+        body,
+        "reddb_governor_elastic_borrowing_paused {}",
+        u8::from(gov.elastic_borrowing_paused)
+    );
+
+    let _ = writeln!(
+        body,
+        "# HELP reddb_governor_background_shed Whether non-critical background maintenance is currently yielding (1) or active (0)."
+    );
+    let _ = writeln!(body, "# TYPE reddb_governor_background_shed gauge");
+    let _ = writeln!(
+        body,
+        "reddb_governor_background_shed {}",
+        u8::from(gov.background_shed)
+    );
+
+    let _ = writeln!(
+        body,
+        "# HELP reddb_governor_mode_transitions_total Total hardware governor mode transitions since boot."
+    );
+    let _ = writeln!(body, "# TYPE reddb_governor_mode_transitions_total counter");
+    let _ = writeln!(
+        body,
+        "reddb_governor_mode_transitions_total {}",
+        gov.mode_transitions
+    );
+
     let cpu_usage = sample_cgroup_cpu_usage();
     if let Some(usage_secs) = cpu_usage.usage_seconds {
         let _ = writeln!(
@@ -658,5 +806,9 @@ mod tests {
         assert!(out.contains("reddb_resource_autotune_tokio_workers "));
         assert!(out.contains("reddb_resource_autotune_replication_wal_buffer_bytes "));
         assert!(out.contains("reddb_resource_autotune_cluster_shipper_concurrency "));
+        assert!(out.contains("reddb_governor_greed_mode "));
+        assert!(out.contains("reddb_governor_bottleneck_info{mode=\"balanced\",hint=\"none\"} 1"));
+        assert!(out.contains("reddb_governor_elastic_reserve_bp 2000"));
+        assert!(out.contains("reddb_governor_background_shed 0"));
     }
 }
