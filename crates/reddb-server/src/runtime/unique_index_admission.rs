@@ -473,9 +473,32 @@ impl RedDBRuntime {
         schema: &[String],
         rows: &[Vec<Value>],
     ) -> RedDBResult<()> {
-        let unique_indexes = self.index_store_ref().unique_indexes(collection);
+        self.enforce_unique_columnar_rows_with_options(collection, schema, rows, false)
+    }
+
+    pub(crate) fn enforce_unique_columnar_rows_with_options(
+        &self,
+        collection: &str,
+        schema: &[String],
+        rows: &[Vec<Value>],
+        skip_contract_rules: bool,
+    ) -> RedDBResult<()> {
+        let mut unique_indexes = self.index_store_ref().unique_indexes(collection);
         if unique_indexes.is_empty() || rows.is_empty() {
             return Ok(());
+        }
+        if skip_contract_rules {
+            if let Some(contract) = self.db().collection_contract_arc(collection) {
+                let rules =
+                    reddb_engine::catalog::enforcement::resolved_uniqueness_rules(&contract);
+                if !rules.is_empty() {
+                    unique_indexes
+                        .retain(|index| !rules.iter().any(|rule| rule.columns == index.columns));
+                    if unique_indexes.is_empty() {
+                        return Ok(());
+                    }
+                }
+            }
         }
         let store = self.db().store();
         let manager = store.get_collection(collection);

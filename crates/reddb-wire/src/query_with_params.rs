@@ -6,9 +6,17 @@
 use std::fmt;
 
 pub const FEATURE_PARAMS: u32 = 0x0000_0001;
+/// Advertised in `HelloAck.features` when the server honors
+/// [`QueryWithParamsOptions::binary_result`] (`RQP2`) and replies with
+/// zero-JSON binary result frames.
+pub const FEATURE_BINARY_RESULTS: u32 = 0x0000_0008;
 pub const MAX_PARAM_COUNT: usize = 65_536;
 
 const OPTIONS_MAGIC: &[u8; 4] = b"RQP1";
+const OPTIONS_MAGIC_V2: &[u8; 4] = b"RQP2";
+const OPTION_FLAG_BINARY_RESULT: u8 = 0x01;
+const OPTION_FLAG_COMMIT_POLICY: u8 = 0x02;
+const OPTION_FLAGS_KNOWN_MASK: u8 = OPTION_FLAG_BINARY_RESULT | OPTION_FLAG_COMMIT_POLICY;
 
 const TAG_NULL: u8 = 0x00;
 const TAG_BOOL: u8 = 0x01;
@@ -69,6 +77,22 @@ impl std::error::Error for ParamCodecError {}
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct QueryWithParamsOptions {
     pub commit_policy: Option<String>,
+    /// Request a zero-JSON binary result payload (`MessageKind::Result`)
+    /// instead of a JSON envelope when supported by the server
+    /// ([`FEATURE_BINARY_RESULTS`]).
+    pub binary_result: bool,
+}
+
+impl QueryWithParamsOptions {
+    pub fn with_commit_policy(mut self, commit_policy: impl Into<String>) -> Self {
+        self.commit_policy = Some(commit_policy.into());
+        self
+    }
+
+    pub fn with_binary_result(mut self, binary_result: bool) -> Self {
+        self.binary_result = binary_result;
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -107,7 +131,20 @@ pub fn encode_query_with_params_request(
     for value in params {
         encode_value(value, &mut out)?;
     }
-    if let Some(policy) = &options.commit_policy {
+    if options.binary_result {
+        let mut flags = OPTION_FLAG_BINARY_RESULT;
+        if let Some(policy) = &options.commit_policy {
+            if policy.len() > u32::MAX as usize {
+                return Err(ParamCodecError::LengthOverflow("commit_policy"));
+            }
+            flags |= OPTION_FLAG_COMMIT_POLICY;
+        }
+        out.extend_from_slice(OPTIONS_MAGIC_V2);
+        out.push(flags);
+        if let Some(policy) = &options.commit_policy {
+            write_len_prefixed(policy.as_bytes(), &mut out, "commit_policy")?;
+        }
+    } else if let Some(policy) = &options.commit_policy {
         if policy.len() > u32::MAX as usize {
             return Err(ParamCodecError::LengthOverflow("commit_policy"));
         }
@@ -161,17 +198,40 @@ fn decode_options(
     pos: &mut usize,
 ) -> Result<QueryWithParamsOptions, ParamCodecError> {
     let magic = read_bytes(payload, pos, OPTIONS_MAGIC.len(), "options_magic")?;
-    if magic != OPTIONS_MAGIC {
-        return Err(ParamCodecError::InvalidOptionsMagic);
+    if magic == OPTIONS_MAGIC {
+        let len = read_u32(payload, pos, "commit_policy_len")? as usize;
+        let bytes = read_bytes(payload, pos, len, "commit_policy")?;
+        let commit_policy = std::str::from_utf8(bytes)
+            .map_err(|_| ParamCodecError::InvalidUtf8("commit_policy"))?
+            .to_string();
+        return Ok(QueryWithParamsOptions {
+            commit_policy: Some(commit_policy),
+            binary_result: false,
+        });
     }
-    let len = read_u32(payload, pos, "commit_policy_len")? as usize;
-    let bytes = read_bytes(payload, pos, len, "commit_policy")?;
-    let commit_policy = std::str::from_utf8(bytes)
-        .map_err(|_| ParamCodecError::InvalidUtf8("commit_policy"))?
-        .to_string();
-    Ok(QueryWithParamsOptions {
-        commit_policy: Some(commit_policy),
-    })
+    if magic == OPTIONS_MAGIC_V2 {
+        let flags = read_bytes(payload, pos, 1, "options_flags")?[0];
+        if (flags & !OPTION_FLAGS_KNOWN_MASK) != 0 {
+            return Err(ParamCodecError::InvalidOptionsMagic);
+        }
+        let binary_result = (flags & OPTION_FLAG_BINARY_RESULT) != 0;
+        let commit_policy = if (flags & OPTION_FLAG_COMMIT_POLICY) != 0 {
+            let len = read_u32(payload, pos, "commit_policy_len")? as usize;
+            let bytes = read_bytes(payload, pos, len, "commit_policy")?;
+            Some(
+                std::str::from_utf8(bytes)
+                    .map_err(|_| ParamCodecError::InvalidUtf8("commit_policy"))?
+                    .to_string(),
+            )
+        } else {
+            None
+        };
+        return Ok(QueryWithParamsOptions {
+            commit_policy,
+            binary_result,
+        });
+    }
+    Err(ParamCodecError::InvalidOptionsMagic)
 }
 
 pub fn encode_value(value: &ParamValue, out: &mut Vec<u8>) -> Result<(), ParamCodecError> {
@@ -350,4 +410,55 @@ fn ensure_remaining(
         return Err(ParamCodecError::Truncated(field));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rqp2_round_trips_binary_result_with_and_without_commit_policy() {
+        let sql = "SELECT id, amount FROM orders WHERE id = $1";
+        let params = [ParamValue::Int(42)];
+
+        let plain = encode_query_with_params_request(
+            sql,
+            &params,
+            &QueryWithParamsOptions::default().with_binary_result(true),
+        )
+        .expect("encode rqp2 binary");
+        let decoded = decode_query_with_params_request(&plain).expect("decode rqp2 binary");
+        assert_eq!(decoded.sql, sql);
+        assert_eq!(decoded.params, params);
+        assert!(decoded.options.binary_result);
+        assert_eq!(decoded.options.commit_policy, None);
+
+        let with_policy = encode_query_with_params_request(
+            sql,
+            &params,
+            &QueryWithParamsOptions::default()
+                .with_binary_result(true)
+                .with_commit_policy("quorum"),
+        )
+        .expect("encode rqp2 binary+policy");
+        let decoded_policy =
+            decode_query_with_params_request(&with_policy).expect("decode rqp2 binary+policy");
+        assert!(decoded_policy.options.binary_result);
+        assert_eq!(
+            decoded_policy.options.commit_policy.as_deref(),
+            Some("quorum")
+        );
+
+        // Legacy RQP1 wire layout stays byte-identical when binary_result is false.
+        let rqp1 = encode_query_with_params_request(
+            sql,
+            &params,
+            &QueryWithParamsOptions::default().with_commit_policy("local"),
+        )
+        .expect("encode rqp1");
+        assert!(rqp1.windows(4).any(|w| w == OPTIONS_MAGIC));
+        let decoded_rqp1 = decode_query_with_params_request(&rqp1).expect("decode rqp1");
+        assert!(!decoded_rqp1.options.binary_result);
+        assert_eq!(decoded_rqp1.options.commit_policy.as_deref(), Some("local"));
+    }
 }

@@ -755,6 +755,7 @@ impl RedDBRuntime {
         self.inner.query_cache.write().clear();
         self.inner.fast_point_lookup_cache.write().clear();
         self.inner.fast_range_limit_cache.write().clear();
+        self.inner.fast_param_insert_cache.write().clear();
         {
             let mut blob_entries = self.inner.result_blob_entries.write();
             blob_entries.0.clear();

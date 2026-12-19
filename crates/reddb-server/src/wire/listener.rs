@@ -189,7 +189,7 @@ pub(crate) fn handle_bulk_insert(runtime: &RedDBRuntime, payload: &[u8]) -> Vec<
 
 pub(crate) use crate::runtime::memory_buffers::BinaryQueryResponse as LegacyQueryResponse;
 
-fn encode_result(
+pub(crate) fn encode_result(
     runtime: &RedDBRuntime,
     result: &crate::runtime::RuntimeQueryResult,
 ) -> LegacyQueryResponse {

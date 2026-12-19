@@ -32,7 +32,7 @@ use tokio::net::TcpStream;
 
 use reddb_wire::query_with_params::{
     encode_query_with_params, encode_query_with_params_request, ParamValue as RedWireParamValue,
-    QueryWithParamsOptions, FEATURE_PARAMS,
+    QueryWithParamsOptions, FEATURE_BINARY_RESULTS, FEATURE_PARAMS,
 };
 
 /// Boxed read+write trait object. Lets `RedWireClient` carry
@@ -396,6 +396,7 @@ impl RedWireClient {
         let wire_params = params.iter().map(param_to_redwire).collect::<Vec<_>>();
         let options = QueryWithParamsOptions {
             commit_policy: commit_policy.map(str::to_string),
+            binary_result: false,
         };
         let payload = encode_query_with_params_request(sql, &wire_params, &options)
             .map_err(|e| ClientError::new(ErrorCode::Protocol, format!("encode params: {e}")))?;
@@ -412,6 +413,30 @@ impl RedWireClient {
         let value = decode_query_result_payload(payload)
             .map_err(|e| ClientError::new(ErrorCode::Protocol, format!("decode result: {e}")))?;
         Ok(Ok(value))
+    }
+
+    /// Execute a parameterized query requesting a zero-JSON binary result
+    /// payload (`RQP2`) when the server advertises [`FEATURE_BINARY_RESULTS`].
+    pub async fn query_binary_with(
+        &mut self,
+        sql: &str,
+        params: &[crate::params::Value],
+    ) -> Result<Vec<u8>> {
+        if self.server_features & FEATURE_BINARY_RESULTS == 0 {
+            return Err(ClientError::new(
+                ErrorCode::ParamsUnsupported,
+                "server did not advertise RedWire binary-result support",
+            ));
+        }
+        let wire_params = params.iter().map(param_to_redwire).collect::<Vec<_>>();
+        let options = QueryWithParamsOptions::default().with_binary_result(true);
+        let payload = encode_query_with_params_request(sql, &wire_params, &options)
+            .map_err(|e| ClientError::new(ErrorCode::Protocol, format!("encode params: {e}")))?;
+        let corr = self.next_corr();
+        let req = build_query_with_params_frame(corr, payload).map_err(frame_build_err)?;
+        let resp = self.exchange(&req).await?;
+        let payload = expect_result_or_error(resp.kind, &resp.payload).map_err(reply_err)?;
+        Ok(payload.to_vec())
     }
 
     /// Insert a single row. `payload` is a JSON object with column

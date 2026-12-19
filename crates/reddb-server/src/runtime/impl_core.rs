@@ -558,6 +558,9 @@ impl RedDBRuntime {
         if let Some(result) = self.try_fast_param_indexed_lookup(query, params) {
             return result;
         }
+        if let Some(result) = self.try_fast_param_insert(query, params) {
+            return result;
+        }
         let parsed = self.parameterized_query_ast(query)?;
         let bound = crate::storage::query::user_params::bind(&parsed, params).map_err(|err| {
             RedDBError::Validation {

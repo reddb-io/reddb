@@ -547,6 +547,7 @@ impl RedDBRuntime {
                 ),
                 fast_point_lookup_cache: parking_lot::RwLock::new(HashMap::new()),
                 fast_range_limit_cache: parking_lot::RwLock::new(HashMap::new()),
+                fast_param_insert_cache: parking_lot::RwLock::new(HashMap::new()),
                 result_blob_cache,
                 result_cache_format_lock: parking_lot::Mutex::new(()),
                 result_blob_promotion: parking_lot::Mutex::new(()),

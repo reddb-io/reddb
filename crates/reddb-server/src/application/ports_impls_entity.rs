@@ -3173,7 +3173,8 @@ impl RedDBRuntime {
                         e
                     }
                 };
-                let result = engine.apply_columnar(collection, column_names, rows)?;
+                let result =
+                    engine.apply_columnar_after_contract_unique(collection, column_names, rows)?;
                 return Ok(result.ids.len());
             }
         }
