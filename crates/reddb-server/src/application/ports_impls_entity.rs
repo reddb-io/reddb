@@ -3490,44 +3490,62 @@ impl RedDBRuntime {
         mut pending: crate::runtime::mutation::PendingSingleRowCommit,
     ) -> RedDBResult<()> {
         let store = self.db().store();
-        if let Err(error) =
-            store.complete_grouped_actions(&mut pending.wal_pending, &pending.wal_actions)
-        {
-            // Canonical lock order for rollback: constraint_lock ->
-            // topology_lock -> vault_publication_lock. `complete_grouped_actions`
-            // already released any paged WAL epoch lease before returning Err.
-            let constraint_lock =
-                crate::application::collection_contract_enforcer::row_constraint_lock(
-                    self,
-                    &pending.collection,
-                );
-            let _constraint_guard = constraint_lock.as_ref().map(|lock| lock.lock());
-            let topology_lock = self
-                .index_store_ref()
-                .collection_topology_lock(&pending.collection);
-            let _topology_guard = topology_lock.read();
-            let _publication = store.vault_publication_lock.lock();
-            let _ = self.index_store_ref().index_entity_delete(
-                &pending.collection,
-                pending.id,
-                &pending.fields,
-            );
-            let _ = store.apply_replayed_action(
-                &crate::storage::unified::store::StoreWalAction::DeleteEntityRecord {
-                    collection: pending.collection.clone(),
-                    entity_id: pending.id.raw(),
-                },
-                true,
-            );
-            return Err(crate::RedDBError::Internal(error.to_string()));
+        if let Some(mut wal_pending) = pending.wal_pending.take() {
+            if let Err(error) =
+                store.complete_grouped_actions(&mut wal_pending, &pending.wal_actions)
+            {
+                // Canonical lock order for rollback: constraint_lock ->
+                // topology_lock -> vault_publication_lock. `complete_grouped_actions`
+                // already released any paged WAL epoch lease before returning Err.
+                let constraint_lock =
+                    crate::application::collection_contract_enforcer::row_constraint_lock(
+                        self,
+                        &pending.collection,
+                    );
+                let _constraint_guard = constraint_lock.as_ref().map(|lock| lock.lock());
+                let topology_lock = self
+                    .index_store_ref()
+                    .collection_topology_lock(&pending.collection);
+                let _topology_guard = topology_lock.read();
+                {
+                    let _publication = store.vault_publication_lock.lock();
+                    let _ = self.index_store_ref().index_entity_delete(
+                        &pending.collection,
+                        pending.id,
+                        &pending.fields,
+                    );
+                    let _ = store.apply_replayed_action(
+                        &crate::storage::unified::store::StoreWalAction::DeleteEntityRecord {
+                            collection: pending.collection.clone(),
+                            entity_id: pending.id.raw(),
+                        },
+                        true,
+                    );
+                }
+                drop(_topology_guard);
+                drop(_constraint_guard);
+                if let Some(outbox) = pending.primary_outbox.take() {
+                    return self
+                        .finalize_staged_primary_outbox(outbox, Err(error))
+                        .map(|_| ());
+                }
+                return Err(crate::RedDBError::Internal(error.to_string()));
+            }
         }
-        let lsn = self.cdc_emit_with_replaced_id(
-            crate::replication::cdc::ChangeOperation::Insert,
-            &pending.collection,
-            pending.id.raw(),
-            pending.cdc_item_kind,
-            None,
-        )?;
+        let lsn = if let Some(outbox) = pending.primary_outbox.take() {
+            self.finalize_staged_primary_outbox(outbox, Ok(()))?
+        } else if let Some((cdc_lsn, last_lsn)) = pending.already_durable_primary.take() {
+            self.publish_staged_primary_outbox_already_durable(last_lsn)?;
+            cdc_lsn
+        } else {
+            self.cdc_emit_with_replaced_id(
+                crate::replication::cdc::ChangeOperation::Insert,
+                &pending.collection,
+                pending.id.raw(),
+                pending.cdc_item_kind,
+                None,
+            )?
+        };
         if !pending.suppress_events {
             self.emit_insert_events_for_collection(&pending.collection, &[pending.id], &[lsn])?;
         }

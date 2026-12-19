@@ -13,6 +13,7 @@ pub(crate) fn read(store: &UnifiedStore, key: &str) -> io::Result<Option<Vec<u8>
         .map_err(io::Error::other)?
     {
         None => Ok(None),
+        Some(reddb_types::Value::Blob(bytes)) => Ok(Some(bytes)),
         Some(reddb_types::Value::Text(value)) => hex::decode(value.as_ref())
             .map(Some)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error)),
@@ -32,7 +33,7 @@ pub(crate) fn write(store: &UnifiedStore, key: &str, bytes: &[u8]) -> io::Result
     let _publication = store.vault_publication_lock.lock();
     timeline_crash_point(key, "timeline_before_wal");
     store
-        .try_set_storage_metadata(key, &crate::serde_json::Value::String(hex::encode(bytes)))
+        .try_set_storage_metadata_value(key, reddb_types::Value::Blob(bytes.to_vec()))
         .map_err(io::Error::other)?;
     timeline_crash_point(key, "timeline_after_wal");
     store.sync_control_metadata().map_err(io::Error::other)?;

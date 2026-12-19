@@ -2,11 +2,12 @@ use super::*;
 use reddb_types::encoding::hex;
 
 const DEFAULT_REPLICA_RELAY_MAX_SEGMENTS: usize = 64;
-// Keep the WAL-backed coalesced relay tail small enough to avoid O(N^2) hex-rewrite
-// write amplification inside the embedded WAL while still collapsing ~24 chunks
-// into a single sealed relay segment file on disk.
-const COALESCED_RELAY_MAX_RECORDS: usize = 24;
-const COALESCED_RELAY_MAX_BYTES: usize = 24 * 1024;
+// Keep the WAL-backed coalesced relay tail small enough to avoid O(N^2) rewrite
+// write amplification inside the WAL while still collapsing small bursts into a
+// single sealed relay segment file on disk. Stored as raw `Value::Blob` with
+// automatic C3 TOAST zstd compression (zero hex bloat).
+const COALESCED_RELAY_MAX_RECORDS: usize = 8;
+const COALESCED_RELAY_MAX_BYTES: usize = 8 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RelayDeferral {
@@ -1004,7 +1005,7 @@ impl RedDBRuntime {
             .max()
             .unwrap_or(*first_lsn);
         let mut manifest = self.current_replica_relay_manifest(replica_id, plan.timeline)?;
-        let mut pending = None;
+        let mut pending: Option<reddb_types::Value> = None;
         let mut deferral = RelayDeferral::Synced;
 
         if end_lsn > manifest.flushed_lsn {
@@ -1068,7 +1069,7 @@ impl RedDBRuntime {
                         manifest.flushed_lsn = manifest.flushed_lsn.max(merged.end_lsn);
                         let ready = merged.records.len() >= COALESCED_RELAY_MAX_RECORDS
                             || bytes.len() >= COALESCED_RELAY_MAX_BYTES;
-                        pending = Some(crate::json!(hex::encode(bytes)));
+                        pending = Some(reddb_types::Value::Blob(bytes));
                         deferral = if ready {
                             RelayDeferral::SealReady
                         } else {
@@ -1098,7 +1099,7 @@ impl RedDBRuntime {
                     let ready = force_seal
                         || segment.records.len() >= COALESCED_RELAY_MAX_RECORDS
                         || bytes.len() >= COALESCED_RELAY_MAX_BYTES;
-                    pending = Some(crate::json!(hex::encode(bytes)));
+                    pending = Some(reddb_types::Value::Blob(bytes));
                     let segment_ref = reddb_file::RelayLogSegmentRef::new(
                         relative_path,
                         start_lsn,
@@ -1170,13 +1171,13 @@ impl RedDBRuntime {
                 super::impl_replica_loop::REPLICA_LOOP_BEFORE_PROGRESS_COMMIT,
                 applied_lsn,
             );
-            let manifest = crate::json!(hex::encode(bytes));
             let pending_key = replica_relay_wal_key(replica_id);
-            let mut metadata = vec![(key.as_str(), &manifest)];
-            if let Some(value) = pending.as_ref() {
+            let mut metadata = Vec::with_capacity(if pending.is_some() { 2 } else { 1 });
+            metadata.push((key.as_str(), reddb_types::Value::Blob(bytes)));
+            if let Some(value) = pending {
                 metadata.push((pending_key.as_str(), value));
             }
-            store.publish_replica_control_with_wal(&metadata, cursor, replay_wal)?;
+            store.publish_replica_control_values_with_wal(&metadata, cursor, replay_wal)?;
             remove_pruned_relay_segments(&pruned_segment_paths);
             // Recovery prefers the committed native manifest. A failed cleanup
             // cannot make the already committed cursor pending again.
@@ -1504,5 +1505,86 @@ mod tests {
             assert_eq!(data.fields.get("region"), Some(&Value::text("south")));
         }
         task.abort();
+    }
+
+    #[test]
+    fn replica_relay_control_records_store_raw_blob_and_read_legacy_hex() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime =
+            RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join("blob_relay.rdb")))
+                .expect("open runtime");
+        let store = runtime.db().store();
+
+        // Legacy `Value::Text` hex record must remain readable for upgrades.
+        let legacy_key = "replication.test.legacy_hex";
+        let payload = b"legacy-hex-payload-bytes";
+        store
+            .try_set_storage_metadata(
+                legacy_key,
+                &crate::serde_json::Value::String(hex::encode(payload)),
+            )
+            .expect("write legacy hex");
+        assert_eq!(
+            crate::replication::metadata::read(&store, legacy_key).expect("read legacy"),
+            Some(payload.to_vec())
+        );
+
+        // New `metadata::write` stores raw `Value::Blob` (no hex expansion).
+        let blob_key = "replication.test.raw_blob";
+        crate::replication::metadata::write(&store, blob_key, payload).expect("write blob");
+        assert_eq!(
+            store
+                .try_get_storage_metadata(blob_key)
+                .expect("raw storage value"),
+            Some(Value::Blob(payload.to_vec()))
+        );
+        assert_eq!(
+            crate::replication::metadata::read(&store, blob_key).expect("read blob"),
+            Some(payload.to_vec())
+        );
+
+        // Coalesced WAL-backed relay commit stores both manifest and pending
+        // segment as raw `Value::Blob`, never hex strings.
+        let replica = "replica-blob";
+        let cursor = crate::json!({ "last_applied_lsn": 1u64 });
+        let mut replay_wal = crate::storage::unified::DeferredStoreWalActions::default();
+        replay_wal.push(
+            crate::storage::unified::store::StoreWalAction::DeleteEntityRecord {
+                collection: "dummy".into(),
+                entity_id: 999999,
+            },
+        );
+        runtime
+            .record_replica_relay_batch_with_cursor(
+                replica,
+                &[(1, b"row-payload".to_vec())],
+                1,
+                Some(&cursor),
+                replay_wal,
+                true,
+            )
+            .expect("record coalesced blob relay");
+        let manifest_key = format!("replication.relay.{}", hex::encode(replica));
+        let pending_key = replica_relay_wal_key(replica);
+        assert!(
+            matches!(
+                store
+                    .try_get_storage_metadata(&manifest_key)
+                    .expect("manifest value"),
+                Some(Value::Blob(_))
+            ),
+            "relay manifest must be stored as Value::Blob"
+        );
+        assert!(
+            matches!(
+                store
+                    .try_get_storage_metadata(&pending_key)
+                    .expect("pending value"),
+                Some(Value::Blob(_))
+            ),
+            "pending relay tail must be stored as Value::Blob"
+        );
+        assert!(runtime.replica_relay_manifest(replica).unwrap().is_some());
+        runtime.validate_replica_relay_history(replica).unwrap();
     }
 }

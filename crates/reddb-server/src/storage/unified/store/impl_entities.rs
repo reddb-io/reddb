@@ -407,6 +407,21 @@ impl UnifiedStore {
         self.try_set_key_value_tree("red.storage.metadata", key, value, None)
     }
 
+    /// Store a typed `Value` (such as binary `Value::Blob` with automatic C3
+    /// TOAST compression) under `red.storage.metadata`.
+    pub(crate) fn try_set_storage_metadata_value(
+        &self,
+        key: &str,
+        value: reddb_types::Value,
+    ) -> Result<usize, StoreError> {
+        self.try_set_key_value_pairs(
+            "red.storage.metadata",
+            key,
+            vec![(key.to_string(), value)],
+            None,
+        )
+    }
+
     /// A reserved SQL identity range is a control write. Its values are
     /// consumed even if the statement inserting them is rolled back.
     pub(crate) fn publish_sql_identity_current(
@@ -510,16 +525,52 @@ impl UnifiedStore {
         result
     }
 
+    /// Binary-native variant of [`Self::publish_replica_control_with_wal`]
+    /// storing raw `Value::Blob` metadata entries (automatic C3 TOAST zstd
+    /// compression, zero hex bloat) updated in place with the replica cursor
+    /// and replayed user rows inside a single WAL `fdatasync`.
+    pub(crate) fn publish_replica_control_values_with_wal(
+        &self,
+        metadata: &[(&str, reddb_types::Value)],
+        config: &crate::serde_json::Value,
+        replay_wal: DeferredStoreWalActions,
+    ) -> Result<(), StoreError> {
+        let _publication = self.vault_publication_lock.lock();
+        let mut rows = RowPublication::default();
+        for (key, value) in metadata {
+            self.try_set_key_value_pairs(
+                "red.storage.metadata",
+                key,
+                vec![((*key).to_string(), value.clone())],
+                Some(&mut rows),
+            )?;
+        }
+        self.try_set_key_value_tree("red.config", "replication", config, Some(&mut rows))?;
+        let result = self.publish_control_rows(rows, replay_wal);
+        self.config_reads.write().values.clear();
+        result
+    }
+
     fn try_set_key_value_tree(
         &self,
         collection: &str,
         prefix: &str,
         json: &crate::serde_json::Value,
+        publication: Option<&mut RowPublication>,
+    ) -> Result<usize, StoreError> {
+        let mut pairs = Vec::new();
+        flatten_config_json(prefix, json, &mut pairs);
+        self.try_set_key_value_pairs(collection, prefix, pairs, publication)
+    }
+
+    fn try_set_key_value_pairs(
+        &self,
+        collection: &str,
+        prefix: &str,
+        pairs: Vec<(String, reddb_types::Value)>,
         mut publication: Option<&mut RowPublication>,
     ) -> Result<usize, StoreError> {
         let _publication = self.vault_publication_lock.lock();
-        let mut pairs = Vec::new();
-        flatten_config_json(prefix, json, &mut pairs);
         if Self::canonical_collection(collection) == "red.config" {
             for (key, _) in &pairs {
                 super::config_keys::validate_config_key(key)?;
@@ -1511,6 +1562,112 @@ impl UnifiedStore {
             }
         }
         Ok((id, None))
+    }
+
+    /// Stage a single-row insert in memory and B-tree under the caller's
+    /// unbroken `vault_publication_lock` without enqueuing its WAL action yet.
+    ///
+    /// Used by autocommit Primary replication (`M-07`) to fuse the user data
+    /// row and its `RBO1` replication outbox row into ONE atomic `TxCommitBatch`
+    /// and ONE coalesced `.rdb` WAL `fdatasync`, while also returning the
+    /// serialized entity bytes for CDC so no second store lookup is required.
+    pub(crate) fn insert_auto_staged(
+        &self,
+        collection: &str,
+        entity: UnifiedEntity,
+    ) -> Result<(EntityId, Option<StoreWalAction>, Option<Vec<u8>>), StoreError> {
+        let collection = Self::canonical_collection(collection);
+        super::config_keys::validate_config_entity(collection, &entity)?;
+        let _publication = self.vault_publication_lock.lock();
+        let manager = self.get_or_create_collection(collection);
+        let mut entity = entity;
+        entity.canonicalize_system_collection_names();
+        if entity.id.raw() == 0 {
+            entity.id = self.next_entity_id();
+        } else {
+            self.register_entity_id(entity.id);
+        }
+        if let EntityKind::TableRow { ref mut row_id, .. } = entity.kind {
+            if *row_id == 0 {
+                *row_id = manager.next_row_id();
+            } else {
+                manager.register_row_id(*row_id);
+            }
+        }
+        entity.ensure_table_logical_id();
+
+        let graph_node_label: Option<String> = if let EntityKind::GraphNode(ref node) = entity.kind
+        {
+            Some(node.label.clone())
+        } else {
+            None
+        };
+        self.resident
+            .context_index
+            .index_entity(collection, &entity);
+
+        let persist_record = self.pager.is_some() || self.config.embedded_wal_path.is_some();
+        if self.config.auto_index_refs {
+            self.index_cross_refs(&entity, collection)?;
+        }
+
+        let paged_btree = if persist_record
+            && !Self::deferred_store_wal_capture_active()
+            && !self.immutable_paged_base()?
+        {
+            self.get_or_create_btree(collection)
+        } else {
+            None
+        };
+        let persist_fence = paged_btree
+            .as_ref()
+            .map(|_| self.btree_indices.read_recursive());
+        let format_version = self.format_version();
+        let (id, serialized_record, entity_bytes) = if persist_record {
+            let (id, (rec, ent_bytes)) = manager.insert_and_map(entity, |stored| {
+                (
+                    Self::serialize_entity_record(stored, None, format_version),
+                    Self::serialize_entity(stored, format_version),
+                )
+            })?;
+            (id, Some(rec), Some(ent_bytes))
+        } else {
+            let (id, ent_bytes) = manager.insert_and_map(entity, |stored| {
+                Self::serialize_entity(stored, format_version)
+            })?;
+            (id, None, Some(ent_bytes))
+        };
+
+        if let Some(ref label) = graph_node_label {
+            self.update_graph_label_index(collection, label, id);
+        }
+
+        let mut registry_dirty = false;
+        if let (Some(btree), Some(record)) = (paged_btree.as_ref(), serialized_record.as_ref()) {
+            let root_before = btree.root_page_id();
+            let key = id.raw().to_be_bytes();
+            btree.insert(&key, record).map_err(|e| {
+                StoreError::Io(std::io::Error::other(format!(
+                    "B-tree insert error while inserting '{collection}'/{id}: {e}"
+                )))
+            })?;
+            registry_dirty = root_before != btree.root_page_id();
+        }
+        drop(persist_fence);
+
+        if registry_dirty {
+            self.mark_paged_registry_dirty();
+        }
+        let wal_action = if persist_record {
+            serialized_record.map(|record| StoreWalAction::UpsertEntityRecord {
+                collection: collection.to_string(),
+                record,
+            })
+        } else {
+            self.note_in_memory_result_mutation(collection)?;
+            None
+        };
+        Ok((id, wal_action, entity_bytes))
     }
 
     /// Get an entity from a collection
