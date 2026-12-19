@@ -252,6 +252,14 @@ fn render_queue_command(qc: &QueueCommand) -> String {
                 render_value_sql(value)
             )
         }
+        QueueCommand::PushBatch { queue, values, .. } => {
+            let rendered: Vec<String> = values.iter().map(render_value_sql).collect();
+            format!(
+                "QUEUE PUSH {} BATCH ({})",
+                render_identifier(queue),
+                rendered.join(", ")
+            )
+        }
         _ => String::new(),
     }
 }

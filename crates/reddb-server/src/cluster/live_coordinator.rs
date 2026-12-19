@@ -10542,6 +10542,7 @@ where
             use reddb_rql::ast::QueueCommand;
             match q {
                 QueueCommand::Push { queue, .. }
+                | QueueCommand::PushBatch { queue, .. }
                 | QueueCommand::Pop { queue, .. }
                 | QueueCommand::Purge { queue }
                 | QueueCommand::GroupCreate { queue, .. }

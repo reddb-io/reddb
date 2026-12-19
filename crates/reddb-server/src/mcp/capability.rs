@@ -310,6 +310,7 @@ fn query_expr_capability(expr: &reddb_rql::ast::QueryExpr) -> McpCapability {
                 McpCapability::ReadOnly
             }
             QueueCommand::Push { .. }
+            | QueueCommand::PushBatch { .. }
             | QueueCommand::Pop { .. }
             | QueueCommand::Purge { .. }
             | QueueCommand::GroupCreate { .. }

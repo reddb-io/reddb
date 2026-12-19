@@ -1313,6 +1313,7 @@ impl RedDBRuntime {
     }
 
     pub(crate) fn finalize_pending_queue_wakes(&self, conn_id: u64) {
+        self.inner.queue_hot_index.flush_txn_dirty(conn_id);
         let Some(pending) = self.inner.pending_queue_wakes.write().remove(&conn_id) else {
             return;
         };
@@ -1322,6 +1323,7 @@ impl RedDBRuntime {
     }
 
     pub(crate) fn discard_pending_queue_wakes(&self, conn_id: u64) {
+        self.inner.queue_hot_index.flush_txn_dirty(conn_id);
         self.inner.pending_queue_wakes.write().remove(&conn_id);
     }
 

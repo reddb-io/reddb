@@ -138,6 +138,7 @@ fn collect_query_expr_result_cache_scopes(scopes: &mut HashSet<String>, expr: &Q
         QueryExpr::QueueSelect(query) => cache_scope_insert(scopes, &query.queue),
         QueryExpr::QueueCommand(query) => match query {
             QueueCommand::Push { queue, .. }
+            | QueueCommand::PushBatch { queue, .. }
             | QueueCommand::Pop { queue, .. }
             | QueueCommand::Peek { queue, .. }
             | QueueCommand::Len { queue }

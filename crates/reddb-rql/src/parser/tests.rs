@@ -8133,6 +8133,39 @@ fn queue_ack_batch_is_bounded_and_keeps_single_ack_syntax() {
 }
 
 #[test]
+fn queue_push_batch_is_bounded_and_keeps_single_push_syntax() {
+    let query = parse("QUEUE PUSH tasks BATCH ('one', 'two', 'three')").expect("batch");
+    assert!(matches!(
+        query,
+        QueryExpr::QueueCommand(QueueCommand::PushBatch { queue, values, side, .. })
+        if queue == "tasks"
+            && side == crate::ast::QueueSide::Right
+            && values == [Value::text("one"), Value::text("two"), Value::text("three")]
+    ));
+    let lbatch = parse("QUEUE LPUSH tasks BATCH ('a', 'b') KEY 'k1'").expect("lpush batch");
+    assert!(matches!(
+        lbatch,
+        QueryExpr::QueueCommand(QueueCommand::PushBatch { side, key, .. })
+        if side == crate::ast::QueueSide::Left && key.as_deref() == Some("k1")
+    ));
+    for bad in [
+        "QUEUE PUSH tasks BATCH ()",
+        "QUEUE PUSH tasks BATCH ('one',)",
+        "QUEUE PUSH tasks BATCH ('one', 'two') DEDUP 'dup1'",
+    ] {
+        assert!(parse(bad).is_err(), "expected parse error for: {bad}");
+    }
+    let vals = vec!["'x'"; 256].join(",");
+    assert!(parse(&format!("QUEUE PUSH tasks BATCH ({vals})")).is_ok());
+    assert!(parse(&format!("QUEUE PUSH tasks BATCH ({vals}, 'extra')")).is_err());
+    // Single literal string 'BATCH' still parses as regular single Push.
+    assert!(matches!(
+        parse("QUEUE PUSH tasks 'BATCH'").expect("single literal BATCH"),
+        QueryExpr::QueueCommand(QueueCommand::Push { value, .. }) if value == Value::text("BATCH")
+    ));
+}
+
+#[test]
 fn hash_is_a_column_in_dex_migrations_and_queries() {
     let QueryExpr::CreateTable(table) = parse(
         "CREATE TABLE password (email TEXT NOT NULL PRIMARY KEY, \
