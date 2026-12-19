@@ -758,7 +758,7 @@ fn attach_env_supervisor(
         http_addr,
         redwire_addr,
     ) {
-        Ok(Some(cluster_cfg)) => {
+        Ok(Some(mut cluster_cfg)) => {
             let sup_peers: Vec<_> = cluster_cfg
                 .peers
                 .iter()
@@ -789,6 +789,21 @@ fn attach_env_supervisor(
                 sup_cfg.lease_window_ms = env_sup.lease_window_ms;
                 sup_cfg.lease_safety_margin_ms = env_sup.lease_safety_margin_ms;
                 sup_cfg.shared_secret = env_sup.shared_secret;
+            }
+            if managed {
+                let explicit_failover_ms = std::env::var("REDDB_CLUSTER_FAILOVER_MS")
+                    .ok()
+                    .is_some_and(|v| !v.trim().is_empty());
+                let explicit_election_timeout_ms =
+                    std::env::var("REDDB_SUPERVISOR_ELECTION_TIMEOUT_MS")
+                        .ok()
+                        .is_some_and(|v| !v.trim().is_empty());
+                apply_managed_cluster_default_timings(
+                    &mut cluster_cfg,
+                    &mut sup_cfg,
+                    explicit_failover_ms,
+                    explicit_election_timeout_ms,
+                );
             }
             let inventory = if managed {
                 Some(cluster_cfg.prepare_inventory(&mut sup_cfg)?)
@@ -1212,6 +1227,30 @@ fn plaintext_listener_needs_warning(
     plaintext && !crate::transport::is_loopback_bind(&descriptor.bind_addr)
 }
 
+/// Align managed-cluster timing defaults with the strict ordering invariant
+/// enforced by `ClusterConfig::validate_inventory`:
+///   `heartbeat < lease_safety_margin < lease_window < failover_unreachable_ms`
+///   and `election_timeout_base_ms >= lease_window`.
+///
+/// Operator-supplied `REDDB_CLUSTER_FAILOVER_MS` and
+/// `REDDB_SUPERVISOR_ELECTION_TIMEOUT_MS` values are preserved untouched so
+/// invalid explicit configurations continue to fail validation loudly (B-31).
+fn apply_managed_cluster_default_timings(
+    cluster_cfg: &mut crate::cluster::ClusterConfig,
+    sup_cfg: &mut crate::replication::supervisor::SupervisorConfig,
+    explicit_failover_ms: bool,
+    explicit_election_timeout_ms: bool,
+) {
+    if !explicit_election_timeout_ms && sup_cfg.election_timeout_base_ms < sup_cfg.lease_window_ms {
+        sup_cfg.election_timeout_base_ms = sup_cfg.lease_window_ms;
+    }
+    if !explicit_failover_ms && cluster_cfg.failover_unreachable_ms <= sup_cfg.lease_window_ms {
+        cluster_cfg.failover_unreachable_ms = sup_cfg
+            .lease_window_ms
+            .saturating_add(sup_cfg.lease_safety_margin_ms.max(1_000));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1232,5 +1271,64 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn b31_managed_cluster_default_timings_satisfy_invariants_for_all_profiles() {
+        use crate::cluster::ClusterConfig;
+        use crate::replication::supervisor::{SupervisorConfig, SupervisorMode};
+        use crate::replication::FailoverProfile;
+
+        for profile in [
+            FailoverProfile::CONSERVATIVE,
+            FailoverProfile::BALANCED,
+            FailoverProfile::AGGRESSIVE,
+        ] {
+            let mut cluster_cfg = ClusterConfig::new(
+                "cluster-1",
+                "n1",
+                "http://127.0.0.1:6101",
+                "http://127.0.0.1:5001",
+                "127.0.0.1:5002",
+                Vec::new(),
+            );
+            let mut sup_cfg = SupervisorConfig::from_failover_profile(
+                "n1",
+                "127.0.0.1:6101",
+                Vec::new(),
+                profile,
+            )
+            .with_mode(SupervisorMode::ShardedCluster);
+
+            apply_managed_cluster_default_timings(&mut cluster_cfg, &mut sup_cfg, false, false);
+
+            assert!(sup_cfg.heartbeat_interval_ms < sup_cfg.lease_safety_margin_ms);
+            assert!(sup_cfg.lease_safety_margin_ms < sup_cfg.lease_window_ms);
+            assert!(sup_cfg.lease_window_ms < cluster_cfg.failover_unreachable_ms);
+            assert!(sup_cfg.election_timeout_base_ms >= sup_cfg.lease_window_ms);
+        }
+
+        // Explicit invalid operator overrides must NOT be silently rewritten.
+        let mut cluster_cfg = ClusterConfig::new(
+            "cluster-1",
+            "n1",
+            "http://127.0.0.1:6101",
+            "http://127.0.0.1:5001",
+            "127.0.0.1:5002",
+            Vec::new(),
+        );
+        cluster_cfg.failover_unreachable_ms = 600;
+        let mut sup_cfg = SupervisorConfig::from_failover_profile(
+            "n1",
+            "127.0.0.1:6101",
+            Vec::new(),
+            FailoverProfile::BALANCED,
+        )
+        .with_mode(SupervisorMode::ShardedCluster);
+        sup_cfg.election_timeout_base_ms = 1_000;
+
+        apply_managed_cluster_default_timings(&mut cluster_cfg, &mut sup_cfg, true, true);
+        assert_eq!(cluster_cfg.failover_unreachable_ms, 600);
+        assert_eq!(sup_cfg.election_timeout_base_ms, 1_000);
     }
 }

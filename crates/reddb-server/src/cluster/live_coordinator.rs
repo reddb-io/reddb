@@ -28,7 +28,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1051,7 +1051,7 @@ const MAX_CONCURRENT_SNAPSHOT_APPLIES: usize = 2;
 struct SnapshotApplyGate {
     active: Mutex<usize>,
     cv: Condvar,
-    limit: usize,
+    limit: AtomicUsize,
 }
 
 struct SnapshotApplyGuard<'a> {
@@ -1063,15 +1063,32 @@ impl SnapshotApplyGate {
         Self {
             active: Mutex::new(0),
             cv: Condvar::new(),
-            limit: limit.max(1),
+            limit: AtomicUsize::new(limit.max(1)),
         }
+    }
+
+    fn set_limit(&self, limit: usize) {
+        let clamped = limit.max(1);
+        let prev = self.limit.swap(clamped, Ordering::AcqRel);
+        if clamped > prev {
+            // Wake any queued snapshot receivers that can now proceed under
+            // the hardware-tuned concurrency budget.
+            let _guard = self.active.lock();
+            self.cv.notify_all();
+        }
+    }
+
+    fn current_limit(&self) -> usize {
+        self.limit.load(Ordering::Acquire)
     }
 
     fn acquire(&self, timeout: Duration) -> Option<SnapshotApplyGuard<'_>> {
         let deadline = Instant::now() + timeout;
         let mut active = self.active.lock();
-        while *active >= self.limit {
-            if self.cv.wait_until(&mut active, deadline).timed_out() && *active >= self.limit {
+        while *active >= self.limit.load(Ordering::Acquire) {
+            if self.cv.wait_until(&mut active, deadline).timed_out()
+                && *active >= self.limit.load(Ordering::Acquire)
+            {
                 return None;
             }
         }
@@ -1281,6 +1298,9 @@ impl LiveClusterCoordinator {
         }
         let tag = self.config.entity_id_node_tag();
         runtime.db().store().set_cluster_entity_id_prefix(tag);
+        let tuning = runtime.auto_tuning_plan();
+        self.snapshot_apply_gate
+            .set_limit(tuning.snapshot_apply_concurrency);
         let _ = self.runtime.set(runtime.clone());
         let _ = self.tokio_handle.set(handle);
         self.sync_from_supervisor_log();
@@ -16139,5 +16159,30 @@ mod tests {
         assert_eq!(top.len(), 2);
         assert!(top.contains(&"hot-alpha"));
         assert!(top.contains(&"hot-beta"));
+    }
+
+    #[test]
+    fn snapshot_apply_gate_set_limit_updates_capacity_and_wakes_waiters() {
+        let gate = SnapshotApplyGate::new(1);
+        assert_eq!(gate.current_limit(), 1);
+        let _g1 = gate
+            .acquire(Duration::from_millis(20))
+            .expect("first slot acquired");
+        assert!(
+            gate.acquire(Duration::from_millis(10)).is_none(),
+            "second slot should block while limit=1"
+        );
+        gate.set_limit(3);
+        assert_eq!(gate.current_limit(), 3);
+        let _g2 = gate
+            .acquire(Duration::from_millis(20))
+            .expect("second slot acquired after raising limit");
+        let _g3 = gate
+            .acquire(Duration::from_millis(20))
+            .expect("third slot acquired after raising limit");
+        assert!(
+            gate.acquire(Duration::from_millis(10)).is_none(),
+            "fourth slot should block while limit=3"
+        );
     }
 }

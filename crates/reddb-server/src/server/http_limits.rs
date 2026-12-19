@@ -147,9 +147,29 @@ impl HttpLimitsResolved {
             max_inflight_per_principal: default_max_inflight_per_principal(max_handlers),
         }
     }
+
+    /// Derive HTTP admission and synchronous execution defaults from the
+    /// boot-time [`crate::utils::AutoTuningPlan`] (B-30).
+    ///
+    /// Keeps `ExecutionAdmission` and `HttpConnectionLimiter` aligned with
+    /// the cgroup-aware `HardwareEnvelope` instead of falling back to raw
+    /// `available_parallelism()`, which capped 4-core nodes at 4 active / 4
+    /// queued slots and rejected 8-worker bursts with `execution_queue_full`.
+    pub fn from_tuning_plan(plan: &crate::utils::AutoTuningPlan) -> Self {
+        let max_handlers = plan.http_max_handlers.max(1);
+        let execution_workers = plan.io_execution_workers.max(1).min(max_handlers);
+        Self {
+            max_handlers,
+            execution_workers,
+            handler_timeout_ms: DEFAULT_HANDLER_TIMEOUT_MS,
+            retry_after_secs: DEFAULT_RETRY_AFTER_SECS,
+            max_inflight_per_principal: default_max_inflight_per_principal(max_handlers),
+        }
+    }
 }
 
-/// Apply the `flag > red.config > env > default` chain.
+/// Apply the `flag > red.config > env > default` chain using static host
+/// defaults.
 ///
 /// `config_lookup` is a closure so this function is independent of the
 /// runtime/config-store type — keeps the resolver pure and testable.
@@ -159,8 +179,34 @@ pub fn resolve_http_limits<F>(input: &HttpLimitsCliInput, config_lookup: F) -> H
 where
     F: Fn(&str) -> Option<String>,
 {
-    let defaults = HttpLimitsResolved::builtin_defaults();
+    resolve_http_limits_with_defaults(input, HttpLimitsResolved::builtin_defaults(), config_lookup)
+}
 
+/// Apply the `flag > red.config > env > auto_tuning_plan` chain so servers
+/// inherit hardware-probed defaults unless explicitly overridden by operators.
+pub fn resolve_http_limits_with_plan<F>(
+    input: &HttpLimitsCliInput,
+    plan: &crate::utils::AutoTuningPlan,
+    config_lookup: F,
+) -> HttpLimitsResolved
+where
+    F: Fn(&str) -> Option<String>,
+{
+    resolve_http_limits_with_defaults(
+        input,
+        HttpLimitsResolved::from_tuning_plan(plan),
+        config_lookup,
+    )
+}
+
+fn resolve_http_limits_with_defaults<F>(
+    input: &HttpLimitsCliInput,
+    defaults: HttpLimitsResolved,
+    config_lookup: F,
+) -> HttpLimitsResolved
+where
+    F: Fn(&str) -> Option<String>,
+{
     let max_handlers = input
         .max_handlers_flag
         .or_else(|| {
@@ -452,5 +498,54 @@ mod tests {
             0
         );
         assert!(validate_max_inflight_per_principal(0).is_ok());
+    }
+
+    #[test]
+    fn b30_resolve_http_limits_with_plan_uses_autotune_defaults_and_honors_overrides() {
+        let storage = reddb_file::fs_probe::StorageHardwareProbe {
+            fs: reddb_file::fs_probe::FsProfile::from_linux_magic(0xEF53, 4096),
+            tier: reddb_file::fs_probe::StorageTier::SdOrNetwork,
+            baseline_fsync_us: 1_500,
+            hw_queues: 1,
+            available_disk_bytes: 32 * 1024 * 1024 * 1024,
+        };
+        let env = crate::utils::HardwareEnvelope::from_parts(
+            4.0,
+            crate::utils::CpuQuotaSource::Host,
+            4,
+            crate::storage::memory_budget::MemoryBudget {
+                resolved_bytes: 2 * 1024 * 1024 * 1024,
+                source: crate::storage::memory_budget::MemoryBudgetSource::CgroupV2,
+            },
+            storage,
+        );
+        let plan = env.derive_tuning_plan(crate::storage::profile::DeployProfile::Embedded);
+
+        let resolved =
+            resolve_http_limits_with_plan(&HttpLimitsCliInput::default(), &plan, no_config());
+        assert_eq!(resolved.max_handlers, plan.http_max_handlers);
+        assert_eq!(
+            resolved.execution_workers,
+            plan.io_execution_workers.min(plan.http_max_handlers)
+        );
+        assert!(
+            resolved.execution_workers >= 16,
+            "4-core node should comfortably admit 8+ concurrent clients without execution_queue_full, got {}",
+            resolved.execution_workers
+        );
+        assert!(resolved.max_handlers > resolved.execution_workers);
+
+        // Explicit CLI flags still take precedence over AutoTuningPlan defaults.
+        let overridden = resolve_http_limits_with_plan(
+            &HttpLimitsCliInput {
+                max_handlers_flag: Some(24),
+                execution_workers_flag: Some(12),
+                ..Default::default()
+            },
+            &plan,
+            no_config(),
+        );
+        assert_eq!(overridden.max_handlers, 24);
+        assert_eq!(overridden.execution_workers, 12);
     }
 }

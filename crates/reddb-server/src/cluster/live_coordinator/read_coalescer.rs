@@ -121,7 +121,7 @@ impl Drop for ActiveLeaderGuard<'_> {
         if let Some(wave) = self.wave.take() {
             wave.complete(CoalescedOutcome::Fallback);
         }
-        let mut map = self.coalescer.shards[self.shard_idx].lock();
+        let mut map = self.coalescer.shards[self.shard_idx].0.lock();
         let mut st = self.slot.state.lock();
         st.active = false;
         if st.next_wave.is_some() {
@@ -135,10 +135,20 @@ impl Drop for ActiveLeaderGuard<'_> {
     }
 }
 
+/// 64-byte cache-line-aligned shard wrapper so concurrent readers hitting
+/// distinct shards never bounce each other's L1 cache lines (M-08).
+#[repr(align(64))]
+struct CachePaddedShard(Mutex<HashMap<SingleFlightKey, Arc<KeySlot>>>);
+
+/// 64-byte cache-line-aligned atomic counter preventing false sharing between
+/// `waves_executed`, `reads_coalesced`, and adjacent shard locks.
+#[repr(align(64))]
+struct CachePaddedCounter(AtomicU64);
+
 pub(super) struct SingleFlightReadCoalescer {
-    shards: [Mutex<HashMap<SingleFlightKey, Arc<KeySlot>>>; SHARD_COUNT],
-    waves_executed: AtomicU64,
-    reads_coalesced: AtomicU64,
+    shards: [CachePaddedShard; SHARD_COUNT],
+    waves_executed: CachePaddedCounter,
+    reads_coalesced: CachePaddedCounter,
 }
 
 impl Default for SingleFlightReadCoalescer {
@@ -150,16 +160,16 @@ impl Default for SingleFlightReadCoalescer {
 impl SingleFlightReadCoalescer {
     pub(super) fn new() -> Self {
         Self {
-            shards: std::array::from_fn(|_| Mutex::new(HashMap::new())),
-            waves_executed: AtomicU64::new(0),
-            reads_coalesced: AtomicU64::new(0),
+            shards: std::array::from_fn(|_| CachePaddedShard(Mutex::new(HashMap::new()))),
+            waves_executed: CachePaddedCounter(AtomicU64::new(0)),
+            reads_coalesced: CachePaddedCounter(AtomicU64::new(0)),
         }
     }
 
     pub(super) fn metrics(&self) -> (u64, u64) {
         (
-            self.waves_executed.load(Ordering::Relaxed),
-            self.reads_coalesced.load(Ordering::Relaxed),
+            self.waves_executed.0.load(Ordering::Relaxed),
+            self.reads_coalesced.0.load(Ordering::Relaxed),
         )
     }
 
@@ -192,7 +202,7 @@ impl SingleFlightReadCoalescer {
         }
 
         let role = {
-            let mut map = self.shards[shard_idx].lock();
+            let mut map = self.shards[shard_idx].0.lock();
             if let Some(slot) = map.get(&key).cloned() {
                 let mut st = slot.state.lock();
                 if !st.active && st.next_wave.is_none() {
@@ -224,7 +234,7 @@ impl SingleFlightReadCoalescer {
             Role::Bypass => exec(),
             Role::Follow(wave) => {
                 if let Some(res) = wave.wait() {
-                    self.reads_coalesced.fetch_add(1, Ordering::Relaxed);
+                    self.reads_coalesced.0.fetch_add(1, Ordering::Relaxed);
                     Ok(Some(res))
                 } else {
                     exec()
@@ -238,7 +248,7 @@ impl SingleFlightReadCoalescer {
                     slot,
                     wave: None,
                 };
-                self.waves_executed.fetch_add(1, Ordering::Relaxed);
+                self.waves_executed.0.fetch_add(1, Ordering::Relaxed);
                 exec()
             }
             Role::LeadNext(slot, wave) => {
@@ -263,7 +273,7 @@ impl SingleFlightReadCoalescer {
                     slot,
                     wave: Some(Arc::clone(&wave)),
                 };
-                self.waves_executed.fetch_add(1, Ordering::Relaxed);
+                self.waves_executed.0.fetch_add(1, Ordering::Relaxed);
                 let result = exec();
                 match &result {
                     Ok(Some(res)) => {
@@ -480,5 +490,21 @@ mod tests {
         assert!(!is_sql_coalesceable(
             "SELECT * FROM accounts WHERE id = 1 FOR UPDATE"
         ));
+    }
+
+    #[test]
+    fn cache_line_padding_prevents_false_sharing_across_shards_and_counters() {
+        assert!(std::mem::align_of::<CachePaddedShard>() >= 64);
+        assert!(std::mem::align_of::<CachePaddedCounter>() >= 64);
+        assert!(std::mem::size_of::<CachePaddedShard>() >= 64);
+        assert!(std::mem::size_of::<CachePaddedCounter>() >= 64);
+
+        let coalescer = SingleFlightReadCoalescer::new();
+        let shard0 = &coalescer.shards[0] as *const CachePaddedShard as usize;
+        let shard1 = &coalescer.shards[1] as *const CachePaddedShard as usize;
+        let waves = &coalescer.waves_executed as *const CachePaddedCounter as usize;
+        let coalesced = &coalescer.reads_coalesced as *const CachePaddedCounter as usize;
+        assert!(shard1 - shard0 >= 64);
+        assert!(coalesced.abs_diff(waves) >= 64);
     }
 }
