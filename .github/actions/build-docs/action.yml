@@ -5,6 +5,10 @@ inputs:
     description: Stable release version. Omit for a manual documentation rebuild.
     required: false
     default: ''
+  run-tests:
+    description: Run Playwright tests inside this action. Set to false when tests are sharded downstream.
+    required: false
+    default: 'true'
 
 runs:
   using: composite
@@ -45,12 +49,20 @@ runs:
       shell: bash
       run: node packages/docs-site/build.mjs
     - name: Exercise the published examples and reader controls
+      if: inputs.run-tests == 'true'
       shell: bash
       run: |
         pnpm --filter @reddb-io/browser-example exec playwright install --with-deps chromium firefox
-        node --test --test-skip-pattern='^Nano installer' packages/browser-example/test/docs.test.mjs
-        REDDB_DOCS_TEST_BROWSER=firefox node --test --test-name-pattern='first-time itinerary|Lisbon to Rome reopens offline|narrow dock keeps|narrow drawer and console' packages/browser-example/test/docs.test.mjs
+        node --test --test-skip-pattern='^Nano installer' packages/browser-example/test/docs.test.mjs &
+        pid_chromium=$!
+        REDDB_DOCS_TEST_BROWSER=firefox node --test --test-name-pattern='first-time itinerary|Lisbon to Rome reopens offline|narrow dock keeps|narrow drawer and console' packages/browser-example/test/docs.test.mjs &
+        pid_firefox=$!
+        status=0
+        wait "$pid_chromium" || status=$?
+        wait "$pid_firefox" || status=$?
+        exit "$status"
     - name: Check the Web Serial installer with a simulated port
+      if: inputs.run-tests == 'true'
       shell: bash
       continue-on-error: ${{ inputs.version != '' }}
       run: node --test --test-name-pattern='^Nano installer' packages/browser-example/test/docs.test.mjs
