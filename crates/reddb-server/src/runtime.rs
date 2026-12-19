@@ -2007,7 +2007,7 @@ mod impl_timeseries;
 mod table_projection;
 pub(crate) use impl_timeseries::{
     intern_timeseries_series, load_timeseries_series_tags_map, resolve_timeseries_series_tags,
-    TimeseriesBatchInterner,
+    TimeseriesBatchInterner, TimeseriesSeriesCache,
 };
 pub(crate) use table_projection::{key as table_projection_key, verify_table_projection};
 mod impl_tree;

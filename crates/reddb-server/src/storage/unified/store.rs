@@ -443,6 +443,12 @@ pub struct UnifiedStore {
     /// The collections under version control, valid for one state of the VCS
     /// settings collection. Every statement asks; see `config_reads`.
     versioned_reads: parking_lot::RwLock<Option<(ConfigStamp, Arc<Vec<String>>)>>,
+    /// Live in-memory `red.timeseries.series` dictionary cache (B-23),
+    /// self-validated via `ConfigStamp` so any delete/drop/replay/checkpoint
+    /// automatically invalidates stale entries without holding `vault_publication_lock`
+    /// on the existing-series fast path.
+    pub(crate) timeseries_series_cache:
+        parking_lot::RwLock<Option<crate::runtime::TimeseriesSeriesCache>>,
     /// The immediately previous published trees and any older reader-pinned
     /// trees. Root identities are persisted with the paged catalog.
     retired_btrees: parking_lot::Mutex<Vec<RetiredBTree>>,
@@ -547,13 +553,23 @@ pub(crate) use impl_pages::{
     take_republished_collections,
 };
 
-/// Identity of the `red.config` contents a cached read was taken from: the
+/// Identity of a system collection's contents a cached read was taken from: the
 /// collection itself, its published base and that base's read allowance, its
 /// physical row count and every resident segment's mutation counter. Any
 /// write, and any change to what a read of the base may return, moves one.
-type ConfigStamp = (usize, Option<u32>, Option<usize>, usize, Vec<(u64, u64)>);
+pub(crate) type ConfigStamp = (usize, Option<u32>, Option<usize>, usize, Vec<(u64, u64)>);
 
 impl UnifiedStore {
+    pub(crate) fn collection_stamp(manager: &Arc<SegmentManager>) -> ConfigStamp {
+        (
+            Arc::as_ptr(manager) as usize,
+            manager.backing_root_page(),
+            manager.backing_read_bytes_max(),
+            manager.count(),
+            manager.checkpoint_revisions(),
+        )
+    }
+
     fn dense_checkpoint_rows(&self, name: &str) -> Option<DenseCheckpointRows> {
         self.checkpoint_compression
             .get()
