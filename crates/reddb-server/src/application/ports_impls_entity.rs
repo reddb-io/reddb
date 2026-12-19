@@ -3135,7 +3135,7 @@ impl RedDBRuntime {
         &self,
         collection: String,
         column_names: std::sync::Arc<Vec<String>>,
-        mut rows: Vec<Vec<reddb_types::Value>>,
+        rows: Vec<Vec<reddb_types::Value>>,
         suppress_events: bool,
     ) -> RedDBResult<usize> {
         if rows.is_empty() {
@@ -3148,39 +3148,60 @@ impl RedDBRuntime {
                 .collection_moderate_policy(&collection)
                 .is_some_and(|p| p.sync_gate)
             || self.vcs_is_versioned(&collection)?;
+        let mut rows_slot = Some(rows);
         if !needs_named_fallback {
-            let branch_store = self.db().store();
-            let _branch_publication = self
-                .needs_constraint_publication(&collection)
-                .then(|| branch_store.vault_publication_lock.lock());
-            let constraint_lock =
-                crate::application::collection_contract_enforcer::row_constraint_lock(
-                    self,
-                    &collection,
-                );
-            let _constraint_guard = constraint_lock.as_ref().map(|lock| lock.lock());
-            self.check_batch_size(rows.len())?;
-            self.check_db_size()?;
-            let db = self.db();
-            let contract = CollectionContractWriteEnforcer::new(self, &db, &collection);
-            contract.ensure_model(crate::catalog::CollectionModel::TABLE)?;
-            if contract.normalize_and_check_columnar_batch(&column_names, &mut rows)? {
-                let engine = {
-                    let e = self.mutation_engine();
-                    if suppress_events {
-                        e.with_suppress_events()
-                    } else {
-                        e
-                    }
-                };
-                let result =
-                    engine.apply_columnar_after_contract_unique(collection, column_names, rows)?;
-                return Ok(result.ids.len());
+            let (inserted_count, pending_wal) = {
+                let branch_store = self.db().store();
+                let _branch_publication = self
+                    .needs_constraint_publication(&collection)
+                    .then(|| branch_store.vault_publication_lock.lock());
+                let constraint_lock =
+                    crate::application::collection_contract_enforcer::row_constraint_lock(
+                        self,
+                        &collection,
+                    );
+                let _constraint_guard = constraint_lock.as_ref().map(|lock| lock.lock());
+                let rows_ref = rows_slot.as_mut().expect("rows present");
+                self.check_batch_size(rows_ref.len())?;
+                self.check_db_size()?;
+                let db = self.db();
+                let contract = CollectionContractWriteEnforcer::new(self, &db, &collection);
+                contract.ensure_model(crate::catalog::CollectionModel::TABLE)?;
+                if contract.normalize_and_check_columnar_batch(&column_names, rows_ref)? {
+                    let engine = {
+                        let e = self.mutation_engine();
+                        if suppress_events {
+                            e.with_suppress_events()
+                        } else {
+                            e
+                        }
+                    };
+                    let taken_rows = rows_slot.take().expect("rows present");
+                    let defer = taken_rows.len() == 1 && _branch_publication.is_none();
+                    let (result, pending) = engine.apply_columnar_after_contract_unique_deferred(
+                        collection.clone(),
+                        std::sync::Arc::clone(&column_names),
+                        taken_rows,
+                        defer,
+                    )?;
+                    (Some(result.ids.len()), pending)
+                } else {
+                    (None, None)
+                }
+            };
+            // Both `row_constraint_lock` and `vault_publication_lock` are
+            // dropped before awaiting the coalesced `WalDurableGrouped` fsync.
+            if let Some(pending) = pending_wal {
+                self.complete_pending_single_row_commit(pending)?;
+            }
+            if let Some(count) = inserted_count {
+                return Ok(count);
             }
         }
         // Fallback: materialize `CreateRowInput` for tables with TTL/VCS/RLS/
         // tenant/moderation/generated/CHECK/subset columns.
-        let inputs = rows
+        let inputs = rows_slot
+            .expect("rows retained on fallback")
             .into_iter()
             .map(|values| CreateRowInput {
                 collection: collection.clone(),

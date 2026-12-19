@@ -379,28 +379,45 @@ fn encode_stack_hash_key(val: &Value) -> Option<StackHashKey<'_>> {
     }
 }
 
-fn is_simple_kv_ident_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b':'
+fn is_plain_rql_ident(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes[1..]
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+        && !reddb_rql::lexer::is_keyword_or_special_token(s)
 }
 
-/// Split `<collection>.<key>` for the zero-parse KV fast path. Rejects dotted
-/// collection names, quotes, spaces, or empty segments so the full RQL parser
-/// handles anything non-trivial.
+/// Split `<collection>.<key>` for the zero-parse KV fast path.
+///
+/// Mirrors `reddb_rql::parser::kv::parse_kv_key` strictly:
+/// - `<collection>` must be a plain non-keyword identifier (`[A-Za-z_][A-Za-z0-9_]*`).
+/// - `<key>` may be either a plain non-keyword identifier or a simple single-quoted
+///   string literal (`'...'` with no embedded quotes or backslashes, e.g. `cache.'user:42'`).
+/// - Any RQL keyword token (such as bare `k` which RQL lexes as `Token::K` → `"K"`),
+///   unquoted punctuation (`:`, `-`), or dotted multi-segment path returns `None` so
+///   the full RQL parser handles it identically across `KV PUT`, `KV GET`, and `KV DELETE`.
 fn parse_simple_kv_target(target: &str) -> Option<(&str, &str)> {
     let dot = target.find('.')?;
     let collection = &target[..dot];
-    let key = &target[dot + 1..];
-    if collection.is_empty()
-        || key.is_empty()
-        || key.contains('.')
-        || !collection
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        || !key.bytes().all(is_simple_kv_ident_char)
-    {
+    let raw_key = &target[dot + 1..];
+    if !is_plain_rql_ident(collection) || raw_key.is_empty() {
         return None;
     }
-    Some((collection, key))
+    if raw_key.len() >= 2 && raw_key.starts_with('\'') && raw_key.ends_with('\'') {
+        let inner = &raw_key[1..raw_key.len() - 1];
+        if !inner.is_empty() && !inner.contains('\'') && !inner.contains('\\') {
+            return Some((collection, inner));
+        }
+        return None;
+    }
+    if !is_plain_rql_ident(raw_key) {
+        return None;
+    }
+    Some((collection, raw_key))
 }
 
 impl RedDBRuntime {
@@ -3464,15 +3481,33 @@ mod tests {
         let rt = RedDBRuntime::in_memory().expect("in_memory");
         rt.execute_query("CREATE KV cache_kv").expect("create kv");
 
+        // Plain non-keyword identifier key hits the Express KV fast path.
+        let put_plain = rt
+            .try_fast_kv_command("KV PUT cache_kv.user_42 = 'hello-plain'")
+            .expect("plain KV PUT hits fast path")
+            .expect("KV PUT succeeds");
+        assert_eq!(put_plain.affected_rows, 1);
+
+        let get_plain = rt
+            .try_fast_kv_command("KV GET cache_kv.user_42")
+            .expect("plain KV GET hits fast path")
+            .expect("KV GET succeeds");
+        assert_eq!(get_plain.result.records.len(), 1);
+        assert_eq!(
+            get_plain.result.records[0].get("value"),
+            Some(&Value::text("hello-plain"))
+        );
+
+        // Single-quoted key with colon hits the Express KV fast path cleanly.
         let put_res = rt
-            .try_fast_kv_command("KV PUT cache_kv.user:42 = 'hello-world'")
-            .expect("simple KV PUT hits fast path")
+            .try_fast_kv_command("KV PUT cache_kv.'user:42' = 'hello-world'")
+            .expect("quoted KV PUT hits fast path")
             .expect("KV PUT succeeds");
         assert_eq!(put_res.affected_rows, 1);
 
         let get_res = rt
-            .try_fast_kv_command("KV GET cache_kv.user:42")
-            .expect("simple KV GET hits fast path")
+            .try_fast_kv_command("KV GET cache_kv.'user:42'")
+            .expect("quoted KV GET hits fast path")
             .expect("KV GET succeeds");
         assert_eq!(get_res.result.records.len(), 1);
         assert_eq!(
@@ -3480,11 +3515,31 @@ mod tests {
             Some(&Value::text("hello-world"))
         );
 
+        // Unquoted colons and RQL keyword tokens (like bare `k` -> Token::K) must
+        // fall back to the RQL parser so PUT/GET/DELETE normalize identically.
         assert!(rt
-            .try_fast_kv_command("KV PUT cache_kv.user:42 = 'v' TTL 60s")
+            .try_fast_kv_command("KV PUT cache_kv.user:42 = 'v'")
             .is_none());
         assert!(rt
-            .try_fast_kv_command("KV PUT cache_kv.user:42 = 'it\\'s'")
+            .try_fast_kv_command("KV PUT conf_kv_del.k = 'v'")
+            .is_none());
+        assert!(rt.try_fast_kv_command("KV GET conf_kv_del.k").is_none());
+
+        rt.execute_query("KV PUT conf_kv_del.k = 'v'")
+            .expect("keyword-key PUT");
+        let del = rt
+            .execute_query("KV DELETE conf_kv_del.k")
+            .expect("keyword-key DELETE");
+        assert_eq!(
+            del.affected_rows, 1,
+            "KV DELETE must match KV PUT for RQL keyword-token keys like `k`"
+        );
+
+        assert!(rt
+            .try_fast_kv_command("KV PUT cache_kv.user_42 = 'v' TTL 60s")
+            .is_none());
+        assert!(rt
+            .try_fast_kv_command("KV PUT cache_kv.user_42 = 'it\\'s'")
             .is_none());
         assert!(rt.try_fast_kv_command("KV GET a.b.c").is_none());
     }
@@ -3561,5 +3616,85 @@ mod tests {
             .expect("returning insert");
         assert_eq!(with_ret.engine, "runtime-dml");
         assert_eq!(with_ret.result.records.len(), 1);
+    }
+
+    #[test]
+    fn fast_param_insert_coalesces_concurrent_wal_durable_grouped_commits() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("fast_param_grouped.rdb");
+        let options = crate::RedDBOptions::persistent(&db_path)
+            .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
+            .with_group_commit_window_ms(5)
+            .with_group_commit_max_statements(32);
+        let rt = std::sync::Arc::new(RedDBRuntime::with_options(options).expect("open runtime"));
+        rt.execute_query(
+            "CREATE TABLE accounts (id BIGINT PRIMARY KEY, tenant TEXT, balance BIGINT, payload TEXT)",
+        )
+        .expect("create table");
+
+        // Warm FastParamInsertPlan once so all 8 workers hit the compiled path.
+        let sql = "INSERT INTO accounts (id, tenant, balance, payload) VALUES ($1, $2, $3, $4)";
+        let warm = rt
+            .execute_query_with_params(
+                sql,
+                &[
+                    Value::Integer(0),
+                    Value::text("t0"),
+                    Value::Integer(100),
+                    Value::text("seed"),
+                ],
+            )
+            .expect("warm insert");
+        assert_eq!(warm.engine, "runtime-dml-fast");
+
+        const WORKERS: usize = 8;
+        const ROWS_PER_WORKER: usize = 16;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(WORKERS));
+        let mut handles = Vec::with_capacity(WORKERS);
+        for w in 0..WORKERS {
+            let rt_w = std::sync::Arc::clone(&rt);
+            let barrier_w = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier_w.wait();
+                for i in 0..ROWS_PER_WORKER {
+                    let id = (w * 1000 + i + 1) as i64;
+                    let res = rt_w
+                        .execute_query_with_params(
+                            sql,
+                            &[
+                                Value::Integer(id),
+                                Value::text(format!("tenant-{w}")),
+                                Value::Integer(id * 10),
+                                Value::text("x".repeat(64)),
+                            ],
+                        )
+                        .expect("concurrent fast param insert");
+                    assert_eq!(res.affected_rows, 1);
+                    assert_eq!(res.engine, "runtime-dml-fast");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("worker join");
+        }
+
+        let count_res = rt
+            .execute_query("SELECT COUNT(*) AS cnt FROM accounts")
+            .expect("count accounts");
+        assert_eq!(
+            count_res.result.records[0].get("cnt"),
+            Some(&Value::Integer((1 + WORKERS * ROWS_PER_WORKER) as i64))
+        );
+
+        // Verify WAL coalescing occurred (fewer fsyncs than total concurrent writes)
+        // when the paged WAL coordinator is active.
+        let fsyncs = rt.db().store().wal_fsync_count();
+        let total_writes = (WORKERS * ROWS_PER_WORKER) as u64;
+        if fsyncs > 0 {
+            assert!(
+                fsyncs < total_writes,
+                "expected FastParamInsertPlan to coalesce grouped WAL fsyncs across 8 writers (fsyncs={fsyncs}, writes={total_writes})"
+            );
+        }
     }
 }
