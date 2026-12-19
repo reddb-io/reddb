@@ -1,0 +1,578 @@
+//! Live hardware resource-saturation and replication projection-efficiency
+//! telemetry rendered on `GET /metrics`.
+//!
+//! Zero unsafe code, best-effort Linux cgroup v2/v1 and `/proc/self` sampling,
+//! and cross-platform `MemoryAccounting` + `PrimaryReplication` counters.
+
+use std::fmt::Write as _;
+
+use crate::runtime::RedDBRuntime;
+
+/// Parsed cgroup CPU quota + usage counters.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub(crate) struct CgroupCpuSample {
+    pub effective_vcpus: f64,
+    pub usage_seconds: Option<f64>,
+    pub throttled_seconds: Option<f64>,
+}
+
+/// Parsed Linux `/proc/self/io` counters.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ProcessIoSample {
+    pub read_bytes: u64,
+    pub write_bytes: u64,
+    pub write_syscalls: u64,
+}
+
+/// Parse cgroup v2 `cpu.max` (`"<quota> <period>"` or `"max <period>"`).
+pub(crate) fn parse_cgroup_v2_cpu_max(content: &str) -> Option<f64> {
+    let mut parts = content.split_whitespace();
+    let quota = parts.next()?;
+    let period = parts.next()?.parse::<f64>().ok()?;
+    if quota == "max" || period <= 0.0 {
+        return None;
+    }
+    let quota_val = quota.parse::<f64>().ok()?;
+    if quota_val <= 0.0 {
+        return None;
+    }
+    Some(quota_val / period)
+}
+
+/// Parse cgroup v2 `cpu.stat` (`usage_usec`, `throttled_usec`).
+pub(crate) fn parse_cgroup_v2_cpu_stat(content: &str) -> (Option<f64>, Option<f64>) {
+    let mut usage_secs = None;
+    let mut throttled_secs = None;
+    for line in content.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(key) = parts.next() else {
+            continue;
+        };
+        let Some(val) = parts.next().and_then(|v| v.parse::<u64>().ok()) else {
+            continue;
+        };
+        match key {
+            "usage_usec" => usage_secs = Some(val as f64 / 1_000_000.0),
+            "throttled_usec" => throttled_secs = Some(val as f64 / 1_000_000.0),
+            _ => {}
+        }
+    }
+    (usage_secs, throttled_secs)
+}
+
+/// Parse Linux `/proc/self/io` (`read_bytes`, `write_bytes`, `syscw`).
+pub(crate) fn parse_proc_self_io(content: &str) -> Option<ProcessIoSample> {
+    let mut sample = ProcessIoSample::default();
+    let mut found = false;
+    for line in content.lines() {
+        let Some((key, raw_val)) = line.split_once(':') else {
+            continue;
+        };
+        let Ok(val) = raw_val.trim().parse::<u64>() else {
+            continue;
+        };
+        match key.trim() {
+            "read_bytes" => {
+                sample.read_bytes = val;
+                found = true;
+            }
+            "write_bytes" => {
+                sample.write_bytes = val;
+                found = true;
+            }
+            "syscw" => {
+                sample.write_syscalls = val;
+                found = true;
+            }
+            _ => {}
+        }
+    }
+    found.then_some(sample)
+}
+
+/// Parse `VmRSS:` (in KiB) from `/proc/self/status` into bytes.
+pub(crate) fn parse_proc_self_vm_rss_bytes(content: &str) -> Option<u64> {
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let kib = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+            return Some(kib.saturating_mul(1024));
+        }
+    }
+    None
+}
+
+fn host_logical_vcpus() -> f64 {
+    std::thread::available_parallelism()
+        .map(|n| n.get() as f64)
+        .unwrap_or(1.0)
+}
+
+#[cfg(target_os = "linux")]
+fn sample_cgroup_cpu() -> CgroupCpuSample {
+    let host_vcpus = host_logical_vcpus();
+    let quota_vcpus = std::fs::read_to_string("/sys/fs/cgroup/cpu.max")
+        .ok()
+        .and_then(|s| parse_cgroup_v2_cpu_max(&s))
+        .or_else(|| {
+            let quota = std::fs::read_to_string("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")
+                .ok()?
+                .trim()
+                .parse::<i64>()
+                .ok()?;
+            let period = std::fs::read_to_string("/sys/fs/cgroup/cpu/cpu.cfs_period_us")
+                .ok()?
+                .trim()
+                .parse::<i64>()
+                .ok()?;
+            if quota > 0 && period > 0 {
+                Some(quota as f64 / period as f64)
+            } else {
+                None
+            }
+        });
+    let effective_vcpus = quota_vcpus.map_or(host_vcpus, |q| q.min(host_vcpus).max(0.01));
+    let (usage_seconds, throttled_seconds) = std::fs::read_to_string("/sys/fs/cgroup/cpu.stat")
+        .ok()
+        .map(|s| parse_cgroup_v2_cpu_stat(&s))
+        .unwrap_or((None, None));
+    CgroupCpuSample {
+        effective_vcpus,
+        usage_seconds,
+        throttled_seconds,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sample_cgroup_cpu() -> CgroupCpuSample {
+    CgroupCpuSample {
+        effective_vcpus: host_logical_vcpus(),
+        usage_seconds: None,
+        throttled_seconds: None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn sample_cgroup_memory() -> (Option<u64>, Option<u64>) {
+    let current = std::fs::read_to_string("/sys/fs/cgroup/memory.current")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .or_else(|| {
+            std::fs::read_to_string("/sys/fs/cgroup/memory/memory.usage_in_bytes")
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+        });
+    let max = std::fs::read_to_string("/sys/fs/cgroup/memory.max")
+        .ok()
+        .and_then(|s| {
+            let trimmed = s.trim();
+            if trimmed == "max" {
+                None
+            } else {
+                trimmed.parse::<u64>().ok()
+            }
+        })
+        .or_else(|| {
+            std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .filter(|&v| v < (1u64 << 60))
+        });
+    (current, max)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sample_cgroup_memory() -> (Option<u64>, Option<u64>) {
+    (None, None)
+}
+
+#[cfg(target_os = "linux")]
+fn sample_process_rss_bytes() -> Option<u64> {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| parse_proc_self_vm_rss_bytes(&s))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sample_process_rss_bytes() -> Option<u64> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn sample_process_io() -> Option<ProcessIoSample> {
+    std::fs::read_to_string("/proc/self/io")
+        .ok()
+        .and_then(|s| parse_proc_self_io(&s))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sample_process_io() -> Option<ProcessIoSample> {
+    None
+}
+
+/// Render live hardware-saturation, memory-pool, and primary projection metrics
+/// in Prometheus / OpenMetrics text format.
+pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime) {
+    runtime.refresh_memory_accounting();
+    let accounting = runtime.memory_accounting();
+    let budget_bytes = accounting.budget().resolved_bytes;
+    let total_used = accounting.total_used_bytes();
+    let enforcement = accounting.enforcement_snapshot();
+    let utilization = if budget_bytes > 0 {
+        total_used as f64 / budget_bytes as f64
+    } else {
+        0.0
+    };
+
+    let _ = writeln!(
+        body,
+        "# HELP reddb_resource_memory_budget_bytes Resolved process memory budget ceiling in bytes."
+    );
+    let _ = writeln!(body, "# TYPE reddb_resource_memory_budget_bytes gauge");
+    let _ = writeln!(body, "reddb_resource_memory_budget_bytes {budget_bytes}");
+
+    let _ = writeln!(
+        body,
+        "# HELP reddb_resource_memory_used_bytes Total accounted memory currently in use across all pools."
+    );
+    let _ = writeln!(body, "# TYPE reddb_resource_memory_used_bytes gauge");
+    let _ = writeln!(body, "reddb_resource_memory_used_bytes {total_used}");
+
+    let _ = writeln!(
+        body,
+        "# HELP reddb_resource_memory_high_water_bytes Peak accounted memory observed across all pools."
+    );
+    let _ = writeln!(body, "# TYPE reddb_resource_memory_high_water_bytes gauge");
+    let _ = writeln!(
+        body,
+        "reddb_resource_memory_high_water_bytes {}",
+        enforcement.high_water_bytes
+    );
+
+    let _ = writeln!(
+        body,
+        "# HELP reddb_resource_memory_utilization_ratio Ratio of accounted memory used to resolved budget (0..1+)."
+    );
+    let _ = writeln!(body, "# TYPE reddb_resource_memory_utilization_ratio gauge");
+    let _ = writeln!(
+        body,
+        "reddb_resource_memory_utilization_ratio {:.6}",
+        utilization
+    );
+
+    let pools = accounting.snapshot();
+    let _ = writeln!(
+        body,
+        "# HELP reddb_resource_memory_pool_used_bytes Live memory usage per named pool."
+    );
+    let _ = writeln!(body, "# TYPE reddb_resource_memory_pool_used_bytes gauge");
+    for usage in &pools {
+        let _ = writeln!(
+            body,
+            "reddb_resource_memory_pool_used_bytes{{pool=\"{}\"}} {}",
+            usage.pool.as_str(),
+            usage.used_bytes
+        );
+    }
+
+    let _ = writeln!(
+        body,
+        "# HELP reddb_resource_memory_pool_share_bytes Configured budget share per named pool."
+    );
+    let _ = writeln!(body, "# TYPE reddb_resource_memory_pool_share_bytes gauge");
+    for usage in &pools {
+        let _ = writeln!(
+            body,
+            "reddb_resource_memory_pool_share_bytes{{pool=\"{}\"}} {}",
+            usage.pool.as_str(),
+            usage.share_bytes
+        );
+    }
+
+    let _ = writeln!(
+        body,
+        "# HELP reddb_resource_memory_pool_utilization_ratio Utilization ratio (used/share) per named pool."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_resource_memory_pool_utilization_ratio gauge"
+    );
+    for usage in &pools {
+        let ratio = if usage.share_bytes > 0 {
+            usage.used_bytes as f64 / usage.share_bytes as f64
+        } else {
+            0.0
+        };
+        let _ = writeln!(
+            body,
+            "reddb_resource_memory_pool_utilization_ratio{{pool=\"{}\"}} {:.6}",
+            usage.pool.as_str(),
+            ratio
+        );
+    }
+
+    let _ = writeln!(
+        body,
+        "# HELP reddb_resource_memory_admissions_denied_total Admissions denied due to memory budget exhaustion."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_resource_memory_admissions_denied_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_resource_memory_admissions_denied_total {}",
+        enforcement.admissions_denied
+    );
+
+    let _ = writeln!(
+        body,
+        "# HELP reddb_resource_memory_pressure_reclamations_total Pressure-driven cache reclamations triggered."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_resource_memory_pressure_reclamations_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_resource_memory_pressure_reclamations_total {}",
+        enforcement.pressure_reclamations_triggered
+    );
+
+    let _ = writeln!(
+        body,
+        "# HELP reddb_resource_memory_pressure_reclaimed_bytes_total Total bytes reclaimed under memory pressure."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_resource_memory_pressure_reclaimed_bytes_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_resource_memory_pressure_reclaimed_bytes_total {}",
+        enforcement.pressure_bytes_reclaimed
+    );
+
+    let cpu = sample_cgroup_cpu();
+    let _ = writeln!(
+        body,
+        "# HELP reddb_resource_effective_vcpus Effective vCPU ceiling derived from cgroup quota or host logical CPUs."
+    );
+    let _ = writeln!(body, "# TYPE reddb_resource_effective_vcpus gauge");
+    let _ = writeln!(
+        body,
+        "reddb_resource_effective_vcpus {:.3}",
+        cpu.effective_vcpus
+    );
+
+    if let Some(usage_secs) = cpu.usage_seconds {
+        let _ = writeln!(
+            body,
+            "# HELP reddb_resource_cgroup_cpu_usage_seconds_total Cumulative cgroup CPU time consumed in seconds."
+        );
+        let _ = writeln!(
+            body,
+            "# TYPE reddb_resource_cgroup_cpu_usage_seconds_total counter"
+        );
+        let _ = writeln!(
+            body,
+            "reddb_resource_cgroup_cpu_usage_seconds_total {:.6}",
+            usage_secs
+        );
+    }
+    if let Some(throttled_secs) = cpu.throttled_seconds {
+        let _ = writeln!(
+            body,
+            "# HELP reddb_resource_cgroup_cpu_throttled_seconds_total Cumulative cgroup CPU throttled time in seconds."
+        );
+        let _ = writeln!(
+            body,
+            "# TYPE reddb_resource_cgroup_cpu_throttled_seconds_total counter"
+        );
+        let _ = writeln!(
+            body,
+            "reddb_resource_cgroup_cpu_throttled_seconds_total {:.6}",
+            throttled_secs
+        );
+    }
+
+    let (cgroup_mem_current, cgroup_mem_limit) = sample_cgroup_memory();
+    if let Some(current) = cgroup_mem_current {
+        let _ = writeln!(
+            body,
+            "# HELP reddb_resource_cgroup_memory_current_bytes Current cgroup memory usage in bytes."
+        );
+        let _ = writeln!(
+            body,
+            "# TYPE reddb_resource_cgroup_memory_current_bytes gauge"
+        );
+        let _ = writeln!(body, "reddb_resource_cgroup_memory_current_bytes {current}");
+    }
+    if let Some(limit) = cgroup_mem_limit {
+        let _ = writeln!(
+            body,
+            "# HELP reddb_resource_cgroup_memory_limit_bytes Configured cgroup memory limit in bytes."
+        );
+        let _ = writeln!(
+            body,
+            "# TYPE reddb_resource_cgroup_memory_limit_bytes gauge"
+        );
+        let _ = writeln!(body, "reddb_resource_cgroup_memory_limit_bytes {limit}");
+    }
+
+    if let Some(rss) = sample_process_rss_bytes() {
+        let _ = writeln!(
+            body,
+            "# HELP reddb_resource_process_rss_bytes Resident set size (VmRSS) of the RedDB process in bytes."
+        );
+        let _ = writeln!(body, "# TYPE reddb_resource_process_rss_bytes gauge");
+        let _ = writeln!(body, "reddb_resource_process_rss_bytes {rss}");
+    }
+
+    if let Some(io_sample) = sample_process_io() {
+        let _ = writeln!(
+            body,
+            "# HELP reddb_resource_process_io_read_bytes_total Cumulative physical storage bytes read by the process."
+        );
+        let _ = writeln!(
+            body,
+            "# TYPE reddb_resource_process_io_read_bytes_total counter"
+        );
+        let _ = writeln!(
+            body,
+            "reddb_resource_process_io_read_bytes_total {}",
+            io_sample.read_bytes
+        );
+        let _ = writeln!(
+            body,
+            "# HELP reddb_resource_process_io_write_bytes_total Cumulative physical storage bytes written by the process."
+        );
+        let _ = writeln!(
+            body,
+            "# TYPE reddb_resource_process_io_write_bytes_total counter"
+        );
+        let _ = writeln!(
+            body,
+            "reddb_resource_process_io_write_bytes_total {}",
+            io_sample.write_bytes
+        );
+        let _ = writeln!(
+            body,
+            "# HELP reddb_resource_process_io_write_syscalls_total Cumulative write syscalls issued by the process."
+        );
+        let _ = writeln!(
+            body,
+            "# TYPE reddb_resource_process_io_write_syscalls_total counter"
+        );
+        let _ = writeln!(
+            body,
+            "reddb_resource_process_io_write_syscalls_total {}",
+            io_sample.write_syscalls
+        );
+    }
+
+    if let Some(primary) = runtime.primary_replication() {
+        let (current_lsn, durable_lsn, syncs_total, records_total) = primary.projection_stats();
+        let buffered = current_lsn.saturating_sub(durable_lsn);
+        let _ = writeln!(
+            body,
+            "# HELP reddb_primary_wal_durable_projection_lsn Highest LSN sync_data()-durable in primary WAL segments and spool."
+        );
+        let _ = writeln!(
+            body,
+            "# TYPE reddb_primary_wal_durable_projection_lsn gauge"
+        );
+        let _ = writeln!(
+            body,
+            "reddb_primary_wal_durable_projection_lsn {durable_lsn}"
+        );
+
+        let _ = writeln!(
+            body,
+            "# HELP reddb_primary_wal_projection_buffered_records Outbox-backed logical records buffered in page cache awaiting the next grouped projection sync."
+        );
+        let _ = writeln!(
+            body,
+            "# TYPE reddb_primary_wal_projection_buffered_records gauge"
+        );
+        let _ = writeln!(
+            body,
+            "reddb_primary_wal_projection_buffered_records {buffered}"
+        );
+
+        let _ = writeln!(
+            body,
+            "# HELP reddb_primary_wal_projection_syncs_total Total sync_data() barriers executed on primary WAL projections."
+        );
+        let _ = writeln!(
+            body,
+            "# TYPE reddb_primary_wal_projection_syncs_total counter"
+        );
+        let _ = writeln!(
+            body,
+            "reddb_primary_wal_projection_syncs_total {syncs_total}"
+        );
+
+        let _ = writeln!(
+            body,
+            "# HELP reddb_primary_wal_projection_records_total Total logical replication records projected to primary WAL files."
+        );
+        let _ = writeln!(
+            body,
+            "# TYPE reddb_primary_wal_projection_records_total counter"
+        );
+        let _ = writeln!(
+            body,
+            "reddb_primary_wal_projection_records_total {records_total}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::RedDBOptions;
+
+    #[test]
+    fn parses_cgroup_v2_cpu_max_and_stat() {
+        assert_eq!(parse_cgroup_v2_cpu_max("200000 100000\n"), Some(2.0));
+        assert_eq!(parse_cgroup_v2_cpu_max("150000 100000"), Some(1.5));
+        assert_eq!(parse_cgroup_v2_cpu_max("max 100000\n"), None);
+        assert_eq!(
+            parse_cgroup_v2_cpu_stat(
+                "usage_usec 1250000\nuser_usec 900000\nsystem_usec 350000\nthrottled_usec 42000\n"
+            ),
+            (Some(1.25), Some(0.042))
+        );
+    }
+
+    #[test]
+    fn parses_proc_self_io_and_vm_rss() {
+        let io = parse_proc_self_io(
+            "rchar: 100\nwchar: 200\nsyscr: 10\nsyscw: 77\nread_bytes: 4096\nwrite_bytes: 8192\n",
+        )
+        .expect("io sample");
+        assert_eq!(
+            io,
+            ProcessIoSample {
+                read_bytes: 4096,
+                write_bytes: 8192,
+                write_syscalls: 77,
+            }
+        );
+        assert_eq!(
+            parse_proc_self_vm_rss_bytes("Name:\tred\nVmSize:\t123456 kB\nVmRSS:\t42000 kB\n"),
+            Some(42000 * 1024)
+        );
+    }
+
+    #[test]
+    fn render_resource_metrics_emits_memory_and_cpu_series() {
+        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        let mut out = String::new();
+        render_resource_metrics(&mut out, &runtime);
+        assert!(out.contains("reddb_resource_memory_budget_bytes "));
+        assert!(out.contains("reddb_resource_memory_utilization_ratio "));
+        assert!(out.contains("reddb_resource_memory_pool_used_bytes{pool=\"page_cache\"} "));
+        assert!(out.contains("reddb_resource_effective_vcpus "));
+    }
+}

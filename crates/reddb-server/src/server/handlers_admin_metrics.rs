@@ -1623,6 +1623,9 @@ impl RedDBServer {
         // substrate; this surface only shapes it (ADR 0017 boundary).
         self.http_request_metrics().render(&mut body);
 
+        // Live hardware resource-saturation and primary projection efficiency.
+        crate::server::resource_metrics::render_resource_metrics(&mut body, &self.runtime);
+
         HttpResponse {
             status: 200,
             content_type: "text/plain; version=0.0.4",

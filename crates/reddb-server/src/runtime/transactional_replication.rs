@@ -496,7 +496,7 @@ impl RedDBRuntime {
             );
             let mut retired_deletes = Vec::new();
             if let Some(primary) = self.primary_replication() {
-                let published_head = primary.current_logical_lsn();
+                let durable_head = primary.durable_projection_lsn();
                 if let Some(manager) = store.get_collection(OUTBOX_COLLECTION) {
                     let _ =
                         manager.try_for_each_entity(usize::MAX, &mut |entity: &UnifiedEntity| {
@@ -511,7 +511,7 @@ impl RedDBRuntime {
                                         });
                                     if is_outbox
                                         && old_last_lsn
-                                            .is_some_and(|old_lsn| old_lsn <= published_head)
+                                            .is_some_and(|old_lsn| old_lsn <= durable_head)
                                     {
                                         retired_deletes.push(StoreWalAction::DeleteEntityRecord {
                                             collection: OUTBOX_COLLECTION.into(),
@@ -684,7 +684,7 @@ impl RedDBRuntime {
         // extra synchronous `store.delete(OUTBOX_COLLECTION, previous)` fsync.
         let mut retired_deletes = Vec::new();
         if let Some(primary) = self.primary_replication() {
-            let published_head = primary.current_logical_lsn();
+            let durable_head = primary.durable_projection_lsn();
             if let Some(manager) = store.get_collection(OUTBOX_COLLECTION) {
                 let _ = manager.try_for_each_entity(usize::MAX, &mut |entity: &UnifiedEntity| {
                     if !self.snapshot_manager().is_active(entity.xmin) {
@@ -696,7 +696,7 @@ impl RedDBRuntime {
                                 _ => None,
                             });
                             if is_outbox
-                                && old_last_lsn.is_some_and(|old_lsn| old_lsn <= published_head)
+                                && old_last_lsn.is_some_and(|old_lsn| old_lsn <= durable_head)
                             {
                                 retired_deletes.push(StoreWalAction::DeleteEntityRecord {
                                     collection: OUTBOX_COLLECTION.into(),
@@ -882,6 +882,7 @@ impl RedDBRuntime {
     fn publish_transaction_outbox(
         &self,
         records: impl Iterator<Item = DurableLogicalRecord>,
+        sync_immediately: bool,
     ) -> RedDBResult<()> {
         let Some(primary) = self.primary_replication() else {
             return Ok(());
@@ -890,10 +891,19 @@ impl RedDBRuntime {
         let mut publishes_new = false;
         let mut pending =
             Vec::with_capacity(reddb_file::PrimaryReplicaFilePlan::WAL_APPEND_BATCH_LIMIT);
-        let flush = |pending: &mut Vec<(u64, Vec<u8>)>| -> RedDBResult<()> {
-            primary
-                .try_append_logical_records(pending)
-                .map_err(|error| RedDBError::Internal(error.to_string()))?;
+        let flush = |pending: &mut Vec<(u64, Vec<u8>)>, force_sync: bool| -> RedDBResult<()> {
+            if pending.is_empty() {
+                return Ok(());
+            }
+            if force_sync || sync_immediately {
+                primary
+                    .try_append_logical_records(pending)
+                    .map_err(|error| RedDBError::Internal(error.to_string()))?;
+            } else {
+                primary
+                    .try_append_logical_records_outbox_backed(pending)
+                    .map_err(|error| RedDBError::Internal(error.to_string()))?;
+            }
             pending.clear();
             Ok(())
         };
@@ -901,7 +911,7 @@ impl RedDBRuntime {
             publishes_new |= record.lsn > head;
             if let Some(catalog) = &record.catalog_transaction {
                 // Keep the previous records visible before applying catalog changes.
-                flush(&mut pending)?;
+                flush(&mut pending, false)?;
                 if record.lsn > primary.current_logical_lsn() {
                     use crate::replication::logical::{ApplyMode, LogicalChangeApplier};
                     LogicalChangeApplier::apply_record(
@@ -911,14 +921,15 @@ impl RedDBRuntime {
                     )?;
                 }
             }
+            let is_catalog = record.catalog_transaction.is_some();
             pending.push((record.lsn, record.bytes));
             if pending.len() == reddb_file::PrimaryReplicaFilePlan::WAL_APPEND_BATCH_LIMIT
-                || record.catalog_transaction.is_some()
+                || is_catalog
             {
-                flush(&mut pending)?;
+                flush(&mut pending, is_catalog)?;
             }
         }
-        flush(&mut pending)?;
+        flush(&mut pending, false)?;
         if publishes_new {
             replication_crash_point("after_projection");
         }
@@ -932,7 +943,11 @@ impl RedDBRuntime {
         let store = self.inner.db.snapshot().store();
         let storage = store.vault_publication_lock.lock();
         let publication = self.inner.logical_publication.lock();
+        let boot_reconcile = primary.needs_boot_projection_reconcile();
         let Some(manager) = store.get_collection(OUTBOX_COLLECTION) else {
+            if boot_reconcile {
+                primary.mark_boot_projection_reconciled();
+            }
             return Ok(());
         };
         let published_head = primary.current_logical_lsn();
@@ -966,9 +981,11 @@ impl RedDBRuntime {
                             self.inner
                                 .logical_allocated_lsn
                                 .fetch_max(lsn, Ordering::AcqRel);
-                            // Already durably published into primary WAL & spool;
-                            // skip JSON decoding on the hot path.
-                            if lsn <= published_head {
+                            // Already published into primary WAL & spool; skip JSON
+                            // decoding on the steady-state hot path (on boot we
+                            // reconcile unretired outboxes idempotently in case a
+                            // power loss split the segment/spool flush).
+                            if !boot_reconcile && lsn <= published_head {
                                 return true;
                             }
                         }
@@ -984,6 +1001,9 @@ impl RedDBRuntime {
             })
             .map_err(|error| RedDBError::Internal(error.to_string()))?;
         if batches.is_empty() {
+            if boot_reconcile {
+                primary.mark_boot_projection_reconciled();
+            }
             return Ok(());
         }
         let mut decoded = Vec::with_capacity(batches.len());
@@ -1048,6 +1068,7 @@ impl RedDBRuntime {
                 group
                     .iter_mut()
                     .flat_map(|(_, _, records)| records.drain(..)),
+                boot_reconcile,
             )?;
             // Retain the latest durable envelope as the logical and CDC frontier.
             for (id, _, _) in group {
@@ -1056,11 +1077,20 @@ impl RedDBRuntime {
                 }
             }
         }
+        if boot_reconcile {
+            primary
+                .sync_durable_projections()
+                .map_err(|error| RedDBError::Internal(error.to_string()))?;
+            primary.mark_boot_projection_reconciled();
+        }
         drop(publication);
         // Normal commits retire already-published outbox rows for free inside
         // the next `persist_logical_outbox` WAL batch; only pay an explicit
         // cleanup WAL append here when recovering a large backlog.
         if to_retire.len() >= 64 {
+            primary
+                .sync_durable_projections()
+                .map_err(|error| RedDBError::Internal(error.to_string()))?;
             let _retire_storage = store.vault_publication_lock.lock();
             let capture = crate::storage::unified::store::StoreWalCaptureGuard::begin(None);
             for prev in to_retire {

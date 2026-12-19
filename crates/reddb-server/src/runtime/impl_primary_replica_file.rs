@@ -252,6 +252,10 @@ impl RedDBRuntime {
         let Some(plan) = self.primary_replica_file_plan_result()? else {
             return Ok(None);
         };
+        if let Some(repl) = self.primary_replication() {
+            repl.sync_durable_projections()
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        }
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         self.flush()?;

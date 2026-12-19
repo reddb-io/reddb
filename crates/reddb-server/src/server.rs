@@ -172,6 +172,7 @@ mod patch_support;
 mod request_body;
 mod request_context;
 mod request_identity;
+mod resource_metrics;
 mod rest;
 pub(crate) mod route_catalog;
 mod routes;
