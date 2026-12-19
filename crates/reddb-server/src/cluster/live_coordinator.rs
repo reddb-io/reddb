@@ -1105,6 +1105,22 @@ impl Drop for SnapshotApplyGuard<'_> {
     }
 }
 
+/// Live cluster readiness snapshot surfaced by `/health/ready` and
+/// `/health/startup` (B-09) so orchestrators and load balancers wait until
+/// catalog recovery, range awareness, quorum lease, and local range snapshot
+/// installs are complete before routing traffic to a restarted node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClusterReadinessSnapshot {
+    pub node_id: String,
+    pub has_quorum_lease: bool,
+    pub catalog_version: u64,
+    pub applied_cp_index: u64,
+    pub owned_ranges: usize,
+    pub mirror_ranges: usize,
+    pub incomplete_snapshot_installs: usize,
+    pub data_complete: bool,
+}
+
 pub struct LiveClusterCoordinator {
     config: ClusterConfig,
     cluster_id: ClusterId,
@@ -1276,6 +1292,38 @@ impl LiveClusterCoordinator {
         });
         supervisor.attach_cluster_coordinator(&coord);
         coord
+    }
+
+    /// Snapshot this cluster member's live readiness state (B-09).
+    pub fn readiness_snapshot(&self) -> ClusterReadinessSnapshot {
+        let (catalog_version, owned_ranges, mirror_ranges) = {
+            let catalog = self.catalog.read();
+            let mut owned = 0usize;
+            let mut mirrors = 0usize;
+            for range in catalog.entries() {
+                match range.role_of(&self.local_identity) {
+                    RangeRole::Owner => owned += 1,
+                    RangeRole::Replica => mirrors += 1,
+                    _ => {}
+                }
+            }
+            (
+                catalog.topology_snapshot().version().value(),
+                owned,
+                mirrors,
+            )
+        };
+        let incomplete_snapshot_installs = self.snapshot_installs.incomplete_count();
+        ClusterReadinessSnapshot {
+            node_id: self.config.node_id.clone(),
+            has_quorum_lease: self.supervisor.has_valid_cluster_lease(),
+            catalog_version,
+            applied_cp_index: self.applied_cp_index.load(Ordering::Acquire),
+            owned_ranges,
+            mirror_ranges,
+            incomplete_snapshot_installs,
+            data_complete: incomplete_snapshot_installs == 0,
+        }
     }
 
     /// Return `(waves_executed, reads_coalesced)` from the cluster single-flight
@@ -16208,5 +16256,18 @@ mod tests {
             gate.acquire(Duration::from_millis(10)).is_none(),
             "fourth slot should block while limit=3"
         );
+    }
+
+    #[test]
+    fn b09_readiness_snapshot_reflects_incomplete_snapshot_installs() {
+        let installs = snapshot_installs::SnapshotInstalls::default();
+        assert_eq!(installs.incomplete_count(), 0);
+        installs.begin(None, "orders", 0, 8192).expect("begin 0");
+        installs.begin(None, "orders", 1, 16384).expect("begin 1");
+        assert_eq!(installs.incomplete_count(), 2);
+        installs.finish(None, "orders", 0, 8192).expect("finish 0");
+        assert_eq!(installs.incomplete_count(), 1);
+        installs.finish(None, "orders", 1, 16384).expect("finish 1");
+        assert_eq!(installs.incomplete_count(), 0);
     }
 }

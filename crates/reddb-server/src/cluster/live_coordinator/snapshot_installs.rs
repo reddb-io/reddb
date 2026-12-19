@@ -35,6 +35,15 @@ impl SnapshotInstalls {
         Ok(())
     }
 
+    pub(super) fn incomplete_count(&self) -> usize {
+        self.state
+            .read()
+            .pending
+            .values()
+            .map(std::collections::BTreeMap::len)
+            .sum()
+    }
+
     pub(super) fn begin(
         &self,
         path: Option<&Path>,
