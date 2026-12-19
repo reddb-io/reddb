@@ -1262,7 +1262,8 @@ impl RedDBRuntime {
     pub(crate) fn stage_serverless_generation(&self) -> RedDBResult<StagedGeneration> {
         let data_path = self
             .inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .path()
             .ok_or_else(|| {
                 RedDBError::InvalidOperation("serverless generations need a local data path".into())

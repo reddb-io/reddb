@@ -1488,8 +1488,8 @@ impl ShardOwnershipCatalog {
                         attempted: range_id,
                     });
                 }
-                let old_lower = (current.bounds() != entry.bounds())
-                    .then(|| current.bounds().lower().clone());
+                let old_lower =
+                    (current.bounds() != entry.bounds()).then(|| current.bounds().lower().clone());
                 let collection = entry.collection().clone();
                 let mode = entry.shard_key_mode();
                 self.collections.insert(collection.clone(), mode);
@@ -3078,16 +3078,13 @@ mod tests {
             }) if attempted == RangeId::new(9_999)
         ));
 
-        let widened_retained = catalog
-            .range(&orders, target_id)
-            .unwrap()
-            .with_bounds(
-                RangeBounds::new(
-                    RangeBound::key(HashSlot::new(8_192).unwrap().range_key()),
-                    RangeBound::key(HashSlot::new(8_201).unwrap().range_key()),
-                )
-                .unwrap(),
-            );
+        let widened_retained = catalog.range(&orders, target_id).unwrap().with_bounds(
+            RangeBounds::new(
+                RangeBound::key(HashSlot::new(8_192).unwrap().range_key()),
+                RangeBound::key(HashSlot::new(8_201).unwrap().range_key()),
+            )
+            .unwrap(),
+        );
         assert!(matches!(
             catalog.apply_update(widened_retained),
             Err(CatalogError::OverlappingRange {

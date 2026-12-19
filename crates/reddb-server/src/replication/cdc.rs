@@ -522,7 +522,10 @@ impl CdcBuffer {
         }
         let state = self.state.lock();
         if state.events.is_empty()
-            || state.events.back().is_some_and(|last| last.lsn <= since_lsn)
+            || state
+                .events
+                .back()
+                .is_some_and(|last| last.lsn <= since_lsn)
         {
             return Vec::new();
         }

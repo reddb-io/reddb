@@ -1654,7 +1654,10 @@ pub fn verify_recovered(records: &[UnifiedRecord], contract: &CollectionContract
         );
         assert_eq!(projected.get("unit_price"), Some(&Value::Integer(5)));
         let zero = projections("SELECT quantity / 0 AS zero_divisor FROM orders");
-        assert_eq!(project(&host, source, &zero).expect_err("division by zero after recovery"), EvalError::DivisionByZero.to_string());
+        assert_eq!(
+            project(&host, source, &zero).expect_err("division by zero after recovery"),
+            EvalError::DivisionByZero.to_string()
+        );
     }
     assert_eq!(
         host.fallback_calls.get(),

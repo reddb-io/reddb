@@ -2487,8 +2487,10 @@ impl StoreCommitCoordinator {
                                     state.pending_statements.saturating_sub(drained_stmts);
                                 state.pending_wal_bytes =
                                     state.pending_wal_bytes.saturating_sub(drained_bytes);
-                                state.first_pending_at =
-                                    state.next_pending_at.take().or_else(|| Some(Instant::now()));
+                                state.first_pending_at = state
+                                    .next_pending_at
+                                    .take()
+                                    .or_else(|| Some(Instant::now()));
                             }
                             state.last_error = None;
                             cond.notify_all();
@@ -2621,7 +2623,12 @@ impl StoreCommitCoordinator {
                 guard.flushing = true;
                 let drained_stmts = guard.pending_statements;
                 let drained_bytes = guard.pending_wal_bytes;
-                (guard.pending_target_lsn, started, drained_stmts, drained_bytes)
+                (
+                    guard.pending_target_lsn,
+                    started,
+                    drained_stmts,
+                    drained_bytes,
+                )
             };
 
             // Drain the current epoch even when reset is waiting: outstanding
@@ -3222,7 +3229,8 @@ impl UnifiedStore {
             let mut extra_actions = Vec::new();
             let epoch_guard =
                 self.append_result_cache_epoch_action_for(actions, &mut extra_actions)?;
-            let mut payloads: Vec<Vec<u8>> = Vec::with_capacity(actions.len() + extra_actions.len());
+            let mut payloads: Vec<Vec<u8>> =
+                Vec::with_capacity(actions.len() + extra_actions.len());
             for action in actions {
                 payloads.push(action.encode());
             }
@@ -6211,9 +6219,18 @@ mod tests {
             "expected sustained concurrent writes to coalesce fsyncs ({fsyncs} < {total_commits})"
         );
         let state = coord.state.0.lock();
-        assert_eq!(state.pending_statements, 0, "pending_statements must reset to 0");
-        assert_eq!(state.pending_wal_bytes, 0, "pending_wal_bytes must reset to 0");
-        assert!(state.first_pending_at.is_none(), "first_pending_at must reset to None");
+        assert_eq!(
+            state.pending_statements, 0,
+            "pending_statements must reset to 0"
+        );
+        assert_eq!(
+            state.pending_wal_bytes, 0,
+            "pending_wal_bytes must reset to 0"
+        );
+        assert!(
+            state.first_pending_at.is_none(),
+            "first_pending_at must reset to None"
+        );
         drop(state);
 
         drop(coord);
@@ -6277,7 +6294,9 @@ mod bounded_wal_replay_tests {
         // collections and brand-new collections.
         {
             let store = UnifiedStore::open_with_config(&path, config.clone()).expect("open G0");
-            store.create_collection("seed_col").expect("create seed_col");
+            store
+                .create_collection("seed_col")
+                .expect("create seed_col");
             for id in 1..=20u64 {
                 store
                     .insert(
@@ -6322,8 +6341,7 @@ mod bounded_wal_replay_tests {
             // Cross-flush-boundary updates and deletes on `events` and `seed_col`
             let events_mgr = store.get_collection("events").expect("events manager");
             for id in 1..=50u64 {
-                let updated =
-                    make_named_row("events", id, "updated_v2", 8 * 1024, 3000 + id, 0);
+                let updated = make_named_row("events", id, "updated_v2", 8 * 1024, 3000 + id, 0);
                 events_mgr.update(updated.clone()).expect("update event");
                 store
                     .persist_entities_to_pager("events", &[updated])
@@ -6331,14 +6349,15 @@ mod bounded_wal_replay_tests {
             }
             for id in 51..=100u64 {
                 assert!(
-                    store.delete("events", EntityId::new(id)).expect("delete event"),
+                    store
+                        .delete("events", EntityId::new(id))
+                        .expect("delete event"),
                     "expected event {id} to exist"
                 );
             }
             let seed_mgr = store.get_collection("seed_col").expect("seed manager");
             for id in 1..=10u64 {
-                let updated =
-                    make_named_row("seed_col", id, "seed_v2", 2048, 4000 + id, 4500 + id);
+                let updated = make_named_row("seed_col", id, "seed_v2", 2048, 4000 + id, 4500 + id);
                 seed_mgr.update(updated.clone()).expect("update seed");
                 store
                     .persist_entities_to_pager("seed_col", &[updated])
@@ -6372,7 +6391,10 @@ mod bounded_wal_replay_tests {
                 "{label}: events count"
             );
             assert_eq!(
-                store.get_collection("documents").expect("documents").count(),
+                store
+                    .get_collection("documents")
+                    .expect("documents")
+                    .count(),
                 400,
                 "{label}: documents count"
             );

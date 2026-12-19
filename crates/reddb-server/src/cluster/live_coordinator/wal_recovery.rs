@@ -1109,9 +1109,8 @@ impl LiveClusterCoordinator {
                             if existing.branch_version().is_some() {
                                 return None;
                             }
-                            let key = extract_entity_shard_key_for_collection(
-                                &existing, &shard, bucket,
-                            )?;
+                            let key =
+                                extract_entity_shard_key_for_collection(&existing, &shard, bucket)?;
                             let slot = hash_shard_key_to_slot(&key).value();
                             if !bounds.contains(&slot) {
                                 return None;
@@ -1335,8 +1334,7 @@ impl LiveClusterCoordinator {
             if req.base_digest != tail || req.base_lsn != held.lsn {
                 return None;
             }
-            let exact_same_authority =
-                held.epoch == req.ownership_epoch && held.term == req.term;
+            let exact_same_authority = held.epoch == req.ownership_epoch && held.term == req.term;
             let records = if req.target_lsn == req.base_lsn && req.wal.is_empty() {
                 Vec::new()
             } else if exact_same_authority {
@@ -1574,7 +1572,9 @@ mod tests {
             dir.path().join("owner.rdb"),
         ))
         .unwrap();
-        owner.execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#).unwrap();
+        owner
+            .execute_query(r#"CREATE TABLE "kv" (id INT PRIMARY KEY)"#)
+            .unwrap();
         LogicalChangeApplier::new(0)
             .apply_fenced_batch(&owner.db(), &rows, ApplyMode::Replica, None)
             .unwrap();
@@ -1759,7 +1759,11 @@ mod tests {
         assert!(wal.suffix(&mut req, 1).is_some());
         for lsn in 5..=CACHE_BATCHES as u64 + 5 {
             let rows = [mirror_row(lsn, 1)];
-            wal.retain(&rows, Arc::new(encode_change_record_fragments(&rows)), false);
+            wal.retain(
+                &rows,
+                Arc::new(encode_change_record_fragments(&rows)),
+                false,
+            );
         }
         assert_eq!(wal.total_batches, CACHE_BATCHES);
         assert!(wal.suffix(&mut req, 1).is_none());
@@ -2104,7 +2108,9 @@ mod tests {
         std::thread::scope(|scope| {
             let writer = lock.lock();
             let attempt = scope.spawn(|| {
-                let ids = peer.prove_position_suffix(&promoted, &mut valid, 2).unwrap();
+                let ids = peer
+                    .prove_position_suffix(&promoted, &mut valid, 2)
+                    .unwrap();
                 assert_eq!(ids, BTreeSet::from([records[1].entity_id]));
                 // Decode the retained WAL once and independently verify the reissued WAL.
                 assert_eq!(SUFFIX_DECODES.get(), 2);
@@ -2433,7 +2439,9 @@ mod tests {
             );
             let wire = WireRangeOwnership::from_range(&lower);
             assert_eq!(
-                peer.snapshot_rows(&rt.db().store(), &wire, 1).unwrap().len(),
+                peer.snapshot_rows(&rt.db().store(), &wire, 1)
+                    .unwrap()
+                    .len(),
                 1
             );
 
@@ -2448,7 +2456,9 @@ mod tests {
                 assert!(!peer.range_mirrors.lock().contains_key(&("kv".into(), 0)));
                 assert_eq!(peer.evicted_range_rows_total(), 1);
                 assert_eq!(
-                    peer.snapshot_rows(&rt.db().store(), &wire, 1).unwrap().len(),
+                    peer.snapshot_rows(&rt.db().store(), &wire, 1)
+                        .unwrap()
+                        .len(),
                     0
                 );
             } else {
@@ -2756,10 +2766,7 @@ mod tests {
             range_id: Some(0),
             ownership_epoch: Some(1),
         };
-        let insert_rec = ChangeRecord {
-            lsn: 5,
-            ..row3
-        };
+        let insert_rec = ChangeRecord { lsn: 5, ..row3 };
         let dml_suffix = vec![update_rec, delete_rec, insert_rec];
 
         let authority = RangeAuthority {
@@ -2805,7 +2812,8 @@ mod tests {
         assert_eq!(probed.position_hash, held_hash);
 
         // Cross-term reissue MUST fail closed for pre-existing UPDATE/DELETE.
-        let cross_term_suffix: Vec<_> = dml_suffix.iter().cloned().map(|r| r.with_term(2)).collect();
+        let cross_term_suffix: Vec<_> =
+            dml_suffix.iter().cloned().map(|r| r.with_term(2)).collect();
         peer.supervisor.persist_self_vote_and_term(2).unwrap();
         let cross_term_req = ClusterRangeWalRequest {
             term: 2,
@@ -3028,7 +3036,12 @@ mod tests {
             let decoded = decode_change_batch_binary(&req.change_records_binary).unwrap();
             let offset = chunk_count as u64 * 512;
             LogicalChangeApplier::new(offset)
-                .apply_fenced_batch(&target_rt.db(), &decoded, ApplyMode::Replica, Some(&authority))
+                .apply_fenced_batch(
+                    &target_rt.db(),
+                    &decoded,
+                    ApplyMode::Replica,
+                    Some(&authority),
+                )
                 .unwrap();
             chunk_count += 1;
         }

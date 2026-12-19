@@ -333,7 +333,10 @@ mod tests {
             result = peer.prepare_joined_member(&joining, true) => panic!("unexpected join: {result:?}"),
             _ = tokio::task::yield_now() => {}
         }
-        assert_eq!(*peer.managed.displaced.lock(), BTreeSet::from(["kv".into()]));
+        assert_eq!(
+            *peer.managed.displaced.lock(),
+            BTreeSet::from(["kv".into()])
+        );
     }
 
     fn config() -> (ClusterConfig, SupervisorConfig) {

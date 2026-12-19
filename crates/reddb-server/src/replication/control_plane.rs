@@ -237,7 +237,10 @@ impl DurableControlPlane {
         self.has_quorum = has_quorum;
     }
 
-    pub fn commit_up_to(&self, index: ControlPlaneLogIndex) -> Result<ControlPlaneLogIndex, String> {
+    pub fn commit_up_to(
+        &self,
+        index: ControlPlaneLogIndex,
+    ) -> Result<ControlPlaneLogIndex, String> {
         self.log
             .advance_commit_index(index)
             .map_err(|err| err.to_string())

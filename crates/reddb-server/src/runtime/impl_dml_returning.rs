@@ -14,9 +14,9 @@ use crate::application::entity::{
 };
 use crate::application::ports::entity_row_fields_snapshot;
 use crate::storage::query::unified::{
-    sys_key_collection, sys_key_created_at, sys_key_kind, sys_key_rcollection,
-    sys_key_rcreated_at, sys_key_rid, sys_key_rkind, sys_key_rtenant, sys_key_rupdated_at,
-    sys_key_tenant, sys_key_updated_at,
+    sys_key_collection, sys_key_created_at, sys_key_kind, sys_key_rcollection, sys_key_rcreated_at,
+    sys_key_rid, sys_key_rkind, sys_key_rtenant, sys_key_rupdated_at, sys_key_tenant,
+    sys_key_updated_at,
 };
 use reddb_rql::ast::ReturningItem;
 

@@ -377,7 +377,8 @@ impl RedDBRuntime {
             }
         }
 
-        let records = scan_runtime_table_source_records_limited(&self.inner.db.snapshot(), table, Some(1))?;
+        let records =
+            scan_runtime_table_source_records_limited(&self.inner.db.snapshot(), table, Some(1))?;
         Ok(records
             .first()
             .map(|record| {

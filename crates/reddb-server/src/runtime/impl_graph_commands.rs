@@ -1442,13 +1442,14 @@ impl RedDBRuntime {
             return crate::geo::recognize_geo_value(&value);
         }
 
-        let is_document_collection =
-            self.inner
-                .db.snapshot()
-                .collection_contract(collection)
-                .is_some_and(|contract| {
-                    contract.declared_model == crate::catalog::CollectionModel::Document
-                });
+        let is_document_collection = self
+            .inner
+            .db
+            .snapshot()
+            .collection_contract(collection)
+            .is_some_and(|contract| {
+                contract.declared_model == crate::catalog::CollectionModel::Document
+            });
         if is_document_collection {
             return None;
         }

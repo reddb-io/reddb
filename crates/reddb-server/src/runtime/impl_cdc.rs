@@ -59,7 +59,8 @@ impl RedDBRuntime {
         entity_id: u64,
     ) -> Option<reddb_wire::replication::ChangeRecordJsonValue> {
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .store()
             .get_metadata(collection, EntityId::new(entity_id))
             .map(|metadata| server_json_to_wire_json(metadata_to_json(&metadata)))

@@ -22,10 +22,11 @@ fn fixture(turbo: bool) -> (tempfile::TempDir, RedDBRuntime) {
     })
     .expect("vector collection");
     if !turbo {
-        // Legacy collections predate the TurboQuant marker installed by CREATE VECTOR.
+        // Legacy collections predate the TurboQuant strategy installed by CREATE VECTOR.
         let db = rt.db();
         let mut contract = db.collection_contract("template").expect("vector contract");
         contract.name = "embeddings".to_string();
+        contract.vector_index_strategy = reddb::catalog::VectorIndexStrategy::Standard;
         db.store()
             .create_collection("embeddings")
             .expect("legacy collection");

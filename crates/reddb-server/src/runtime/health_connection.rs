@@ -25,8 +25,11 @@ impl RedDBRuntime {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             (pool.active, pool.idle.len())
         };
-        let (readiness_for_query, readiness_for_write, readiness_for_repair) =
-            self.inner.db.snapshot().readiness_flags_from_health(&report);
+        let (readiness_for_query, readiness_for_write, readiness_for_repair) = self
+            .inner
+            .db
+            .snapshot()
+            .readiness_flags_from_health(&report);
         report = report.with_diagnostic(
             "runtime.mode",
             if self.inner.layout.is_persistent() {

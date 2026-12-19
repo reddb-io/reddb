@@ -471,7 +471,9 @@ impl ChangeRecord {
         let publication = if (flags & BIN_FLAG_PUBLICATION) != 0 {
             let name_count = take_u32(cursor)? as usize;
             if name_count > MAX_BINARY_COLLECTION_ITEMS {
-                return Err(format!("publication names count {name_count} exceeds limit"));
+                return Err(format!(
+                    "publication names count {name_count} exceeds limit"
+                ));
             }
             let mut names = Vec::with_capacity(name_count);
             for _ in 0..name_count {
@@ -479,7 +481,9 @@ impl ChangeRecord {
             }
             let col_count = take_u32(cursor)? as usize;
             if col_count > MAX_BINARY_COLLECTION_ITEMS {
-                return Err(format!("publication columns count {col_count} exceeds limit"));
+                return Err(format!(
+                    "publication columns count {col_count} exceeds limit"
+                ));
             }
             let mut columns = Vec::with_capacity(col_count);
             for _ in 0..col_count {
@@ -719,7 +723,9 @@ pub fn decode_change_batch_binary(bytes: &[u8]) -> Result<Vec<ChangeRecord>, Str
     }
     let version = bytes[4];
     if version != CHANGE_BATCH_VERSION {
-        return Err(format!("unsupported binary ChangeRecord batch version {version}"));
+        return Err(format!(
+            "unsupported binary ChangeRecord batch version {version}"
+        ));
     }
     let codec = bytes[5];
     let count = u32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]) as usize;
@@ -1070,7 +1076,10 @@ mod tests {
             metadata: Some(serde_json::json!({"tenant": "acme", "ttl": 3600})),
             publication: Some(PublishedRelation {
                 names: vec!["pub_a".to_string()],
-                columns: vec![("id".to_string(), 23, true), ("cpu".to_string(), 701, false)],
+                columns: vec![
+                    ("id".to_string(), 23, true),
+                    ("cpu".to_string(), 701, false),
+                ],
             }),
             old_key: Some(vec![("id".to_string(), "42".to_string())]),
             refresh_records: Some(vec![vec![1, 2, 3], vec![4, 5]]),
@@ -1130,7 +1139,10 @@ mod tests {
             &[frag_a.as_slice(), frag_b.as_slice()],
             DEFAULT_CHANGE_BATCH_COMPRESS_THRESHOLD,
         );
-        assert_eq!(framed[5], CHANGE_BATCH_CODEC_ZSTD, "repetitive telemetry batch must compress");
+        assert_eq!(
+            framed[5], CHANGE_BATCH_CODEC_ZSTD,
+            "repetitive telemetry batch must compress"
+        );
         let json_size: usize = batch_a
             .iter()
             .chain(batch_b.iter())

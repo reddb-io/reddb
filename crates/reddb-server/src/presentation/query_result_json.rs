@@ -422,7 +422,11 @@ fn write_search_selection_json<W: std::fmt::Write + ?Sized>(
         out.write_str(",")?;
     }
     out.write_str("\"scope\":")?;
-    out.write_str(if has_filter { "\"filtered\"" } else { "\"any\"" })?;
+    out.write_str(if has_filter {
+        "\"filtered\""
+    } else {
+        "\"any\""
+    })?;
     out.write_str("}")
 }
 
@@ -1436,8 +1440,8 @@ mod descriptor_tests {
         let entity_types = Some(vec!["table".to_string()]);
         let capabilities = None;
 
-        let expected = runtime_query_json(&runtime_result, &entity_types, &capabilities)
-            .to_string_compact();
+        let expected =
+            runtime_query_json(&runtime_result, &entity_types, &capabilities).to_string_compact();
         let mut streamed = String::new();
         write_runtime_query_json(&runtime_result, &entity_types, &capabilities, &mut streamed)
             .expect("streamed JSON writes cleanly");

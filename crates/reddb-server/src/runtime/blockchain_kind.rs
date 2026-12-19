@@ -303,6 +303,13 @@ pub fn collect_blocks(store: &UnifiedStore, collection: &str) -> Option<Vec<Bloc
     try_collect_blocks(store, collection).ok().flatten()
 }
 
+pub fn collect_blocks_for_db(
+    db: &crate::storage::unified::devx::RedDB,
+    collection: &str,
+) -> Option<Vec<Block>> {
+    try_collect_blocks_for_db(db, collection).ok().flatten()
+}
+
 pub fn try_collect_blocks_for_db(
     db: &crate::storage::unified::devx::RedDB,
     collection: &str,

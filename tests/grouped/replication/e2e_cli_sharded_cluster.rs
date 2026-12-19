@@ -209,7 +209,10 @@ fn cli_three_os_process_sharded_cluster_multi_writer_and_sigkill_failover() {
             .query_for_key(
                 "items",
                 key.as_bytes(),
-                &format!("INSERT INTO items (id, owner_hint, val) VALUES ({id}, 'init', {})", id * 7),
+                &format!(
+                    "INSERT INTO items (id, owner_hint, val) VALUES ({id}, 'init', {})",
+                    id * 7
+                ),
                 Some("quorum"),
             )
             .expect("1-hop quorum insert");
@@ -258,7 +261,9 @@ fn cli_three_os_process_sharded_cluster_multi_writer_and_sigkill_failover() {
         procs[0].read_log(),
         procs[2].read_log(),
     );
-    eprintln!("[phase-c-cli-e2e] 3-OS-process SIGKILL hot-mirror failover completed in {failover_ms} ms");
+    eprintln!(
+        "[phase-c-cli-e2e] 3-OS-process SIGKILL hot-mirror failover completed in {failover_ms} ms"
+    );
 
     // Verify ZERO committed rows lost for every key originally owned by killed node-2!
     for id in &owned_by_node2 {

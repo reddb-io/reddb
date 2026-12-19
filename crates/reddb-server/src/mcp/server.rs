@@ -188,11 +188,7 @@ impl McpServer {
     // MCP lifecycle
     // ------------------------------------------------------------------
 
-    fn handle_initialize(
-        &mut self,
-        id: Option<&JsonValue>,
-        params: Option<&JsonValue>,
-    ) -> String {
+    fn handle_initialize(&mut self, id: Option<&JsonValue>, params: Option<&JsonValue>) -> String {
         self.initialized = true;
 
         let requested_version = params
@@ -266,12 +262,9 @@ impl McpServer {
                 JsonValue::Object(obj)
             })
             .collect();
-        if self
-            .capability
-            .permits(super::capability::tool_capability(
-                crate::runtime::ai::mcp_ask_tool::TOOL_NAME,
-            ))
-        {
+        if self.capability.permits(super::capability::tool_capability(
+            crate::runtime::ai::mcp_ask_tool::TOOL_NAME,
+        )) {
             tools_json.push(tools::ask_descriptor());
         }
 
@@ -1960,9 +1953,7 @@ impl McpServer {
         let mut obj = Map::new();
         obj.insert(
             "head_ref".into(),
-            status
-                .head_ref
-                .map_or(JsonValue::Null, JsonValue::String),
+            status.head_ref.map_or(JsonValue::Null, JsonValue::String),
         );
         obj.insert(
             "head_commit".into(),

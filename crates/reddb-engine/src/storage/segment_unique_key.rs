@@ -10,6 +10,7 @@ use super::entity::{EntityData, EntityId, UnifiedEntity};
 /// Unique keys store their single `EntityId` inline (16 bytes total, zero heap
 /// allocation) instead of allocating a separate `Vec<EntityId>` per distinct
 /// key (24 B inline + 32–48 B heap block per key).
+#[allow(clippy::box_collection)]
 enum UniqueKeyPostings {
     One(EntityId),
     Many(Box<Vec<EntityId>>),

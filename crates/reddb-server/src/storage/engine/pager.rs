@@ -537,7 +537,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn native_pager_drop_releases_lock_with_inherited_descriptor() {
-                let directory = tempfile::tempdir().expect("lock fixture");
+        let directory = tempfile::tempdir().expect("lock fixture");
         let path = directory.path().join("owner.rdb");
         let file = std::fs::OpenOptions::new()
             .read(true)

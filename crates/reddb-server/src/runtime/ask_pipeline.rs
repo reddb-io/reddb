@@ -490,7 +490,8 @@ pub fn text_search_bm25_scoped(
 
     runtime
         .inner
-        .db.snapshot()
+        .db
+        .snapshot()
         .store()
         .context_index()
         .search_bm25(question, top_k, Some(&allowed))
@@ -774,7 +775,8 @@ pub fn match_schema(
             // default for AI commands.
             runtime
                 .inner
-                .db.snapshot()
+                .db
+                .snapshot()
                 .store()
                 .list_collections()
                 .into_iter()
@@ -1565,7 +1567,8 @@ mod tests {
         assert_eq!(hits.len(), 1, "RLS should hide the globex hit: {hits:?}");
         let entity = rt
             .inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .store()
             .get(
                 "docs",

@@ -987,7 +987,8 @@ fn recovered_named_rows_share_declared_schema_before_serving_queries() {
         let runtime = RedDBRuntime::with_options(options.clone()).expect("reopen");
         let manager = runtime
             .inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .store()
             .get_collection("recovery_memory")
             .expect("collection");
@@ -1105,14 +1106,16 @@ fn paged_recovery_keeps_bootstrap_and_declared_schema_metadata_readable() {
         assert_eq!(
             runtime
                 .inner
-                .db.snapshot()
+                .db
+                .snapshot()
                 .store()
                 .get_config(crate::service_cli::BOOTSTRAP_PRESET_KEY),
             Some(reddb_types::Value::text("production"))
         );
         let manager = runtime
             .inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .store()
             .get_collection("bootstrap_recovery")
             .expect("table");
@@ -1461,7 +1464,8 @@ fn dynamic_recovery_shape_preserves_compiled_filters_and_projections() {
         .expect("table");
     let manager = runtime
         .inner
-        .db.snapshot()
+        .db
+        .snapshot()
         .store()
         .get_collection("dynamic_recovery")
         .expect("manager");

@@ -607,7 +607,8 @@ impl RedDBRuntime {
         self.recover_transactional_replication()?;
         if self
             .inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .store()
             .get_collection(&record.collection)
             .is_none()

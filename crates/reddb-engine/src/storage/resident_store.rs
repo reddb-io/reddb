@@ -1137,9 +1137,6 @@ mod entity_id_prefix_tests {
             EntityId::new((3u64 << 48) | 100),
         ]);
         store.set_cluster_entity_id_prefix(1);
-        assert_eq!(
-            store.next_entity_id(),
-            EntityId::new((1u64 << 48) | 11_521)
-        );
+        assert_eq!(store.next_entity_id(), EntityId::new((1u64 << 48) | 11_521));
     }
 }

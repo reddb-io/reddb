@@ -148,10 +148,7 @@ pub(crate) fn storage_value_to_json(value: &Value) -> JsonValue {
         }
         Value::DocRef(col, id) => {
             let mut object = Map::new();
-            object.insert(
-                "collection".to_string(),
-                JsonValue::String(col.to_string()),
-            );
+            object.insert("collection".to_string(), JsonValue::String(col.to_string()));
             object.insert("id".to_string(), exact_u64_to_json(*id));
             JsonValue::Object(object)
         }
@@ -631,10 +628,8 @@ pub(crate) fn write_unified_record_json<W: std::fmt::Write + ?Sized>(
     }
     out.write_str("],\"values\":{")?;
     if columns.is_empty() {
-        let mut fields: Vec<(&str, &Value)> = record
-            .iter_fields()
-            .map(|(k, v)| (k.as_ref(), v))
-            .collect();
+        let mut fields: Vec<(&str, &Value)> =
+            record.iter_fields().map(|(k, v)| (k.as_ref(), v)).collect();
         fields.sort_by(|a, b| a.0.cmp(b.0));
         let mut dedup: Vec<(&str, &Value)> = Vec::with_capacity(fields.len());
         for pair in fields {

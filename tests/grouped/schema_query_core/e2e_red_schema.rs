@@ -482,6 +482,9 @@ fn select_from_red_collections_materializes_catalog_rows() {
             "session_gap_ms",
             "description",
             "description_generated",
+            // Canonical collection taxonomy columns (ADR 0087).
+            "profile",
+            "traits",
         ]
     );
     assert_eq!(result.result.records.len(), 1);
@@ -573,6 +576,9 @@ fn red_schema_introspection_is_stable_across_virtual_tables() {
                 "session_gap_ms",
                 "description",
                 "description_generated",
+                // Canonical collection taxonomy columns (ADR 0087).
+                "profile",
+                "traits",
             ],
         ),
         (

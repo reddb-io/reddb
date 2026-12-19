@@ -611,8 +611,8 @@ mod native_helpers;
 mod recovery_xid;
 pub mod secondary_index;
 
-pub(crate) use self::commit::{DeferredStoreWalActions, StoreWalCaptureGuard};
 use self::commit::StoreCommitCoordinator;
+pub(crate) use self::commit::{DeferredStoreWalActions, StoreWalCaptureGuard};
 use self::native_helpers::*;
 
 #[cfg(test)]

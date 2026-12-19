@@ -893,7 +893,10 @@ mod tests {
                 DataType::AssetCode,
                 Value::AssetCode(format!("ASSET{seed}")),
             ),
-            (DataType::Money, Value::money("BRL", -1_234_567 + seed as i64, 2)),
+            (
+                DataType::Money,
+                Value::money("BRL", -1_234_567 + seed as i64, 2),
+            ),
             (DataType::ColorAlpha, Value::ColorAlpha([seed, 2, 3, 4])),
             (DataType::BigInt, Value::BigInt(i64::MAX - seed as i64)),
             (

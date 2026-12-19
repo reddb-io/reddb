@@ -103,7 +103,10 @@ async fn flow_control_throttles_on_in_quorum_lag_and_releases_on_recovery() {
 
     // Setup must admit the whole fixture even when admission refreshes
     // between statements. Exercise the small limit against a fixed lag.
-    runtime.write_gate().flow_control().configure_soft_target(1024);
+    runtime
+        .write_gate()
+        .flow_control()
+        .configure_soft_target(1024);
 
     let store = Arc::new(AuthStore::new(AuthConfig {
         enabled: true,

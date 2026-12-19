@@ -619,14 +619,9 @@ mod tests {
             for subset in subsets {
                 let surviving: Vec<ErasureShard> =
                     subset.iter().map(|&idx| shards[idx].clone()).collect();
-                let decoded = decode_erasure_shards(
-                    &surviving,
-                    k,
-                    m,
-                    payload.len() as u64,
-                    payload_crc,
-                )
-                .expect("every k-subset of Cauchy RS shards must decode");
+                let decoded =
+                    decode_erasure_shards(&surviving, k, m, payload.len() as u64, payload_crc)
+                        .expect("every k-subset of Cauchy RS shards must decode");
                 assert_eq!(decoded.payload, payload);
                 assert_eq!(decoded.corrupt_shards_rejected, 0);
                 let expected_parity = subset.iter().filter(|&&idx| idx >= usize::from(k)).count();
