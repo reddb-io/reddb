@@ -782,18 +782,28 @@ fn encode_wal_frame(
 ) -> RdbFileResult<(Vec<u8>, u32)> {
     let payload_len = u32::try_from(payload.len())
         .map_err(|_| RdbFileError::InvalidOperation("embedded wal payload too large".into()))?;
+    let mut payload_hasher = crc32fast::Hasher::new();
+    payload_hasher.update(payload);
+    let payload_crc = payload_hasher.clone().finalize();
     let mut frame = Vec::with_capacity(WAL_FRAME_HEADER_BYTES + payload.len());
     frame.extend_from_slice(WAL_FRAME_MAGIC);
     frame.extend_from_slice(&WAL_FRAME_VERSION.to_le_bytes());
     frame.extend_from_slice(&(WAL_FRAME_HEADER_BYTES as u16).to_le_bytes());
     frame.extend_from_slice(&sequence.to_le_bytes());
     frame.extend_from_slice(&payload_len.to_le_bytes());
-    frame.extend_from_slice(&crc32(payload).to_le_bytes());
+    frame.extend_from_slice(&payload_crc.to_le_bytes());
     frame.extend_from_slice(&previous_frame_crc.to_le_bytes());
-    let header_crc = crc32(&frame);
+    let mut header_hasher = crc32fast::Hasher::new();
+    header_hasher.update(&frame);
+    let header_crc = header_hasher.clone().finalize();
     frame.extend_from_slice(&header_crc.to_le_bytes());
+    // Combine the 36-byte header CRC with the already-computed payload CRC so
+    // `payload` is hashed once instead of twice; mathematically identical to
+    // `crc32(&frame)`.
+    header_hasher.update(&header_crc.to_le_bytes());
+    header_hasher.combine(&payload_hasher);
+    let frame_crc = header_hasher.finalize();
     frame.extend_from_slice(payload);
-    let frame_crc = crc32(&frame);
     Ok((frame, frame_crc))
 }
 

@@ -56,6 +56,8 @@ struct EmbeddedPathState {
     tail: Option<CachedWalTail>,
     #[cfg(windows)]
     writer: std::sync::Weak<windows::Writer>,
+    #[cfg(unix)]
+    unix_writer: std::sync::Weak<unix_cache::Writer>,
 }
 
 struct CachedWalTail {
@@ -71,13 +73,83 @@ struct CachedWalTail {
 // The superblock detects cooperating writers/checkpoints. File identity and
 // mutation times also invalidate replacement or in-place edits. On platforms
 // without this identity vocabulary, append keeps the validated full scan.
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct FileMutationStamp {
     device: u64,
     inode: u64,
     len: u64,
     modified: (i64, i64),
     changed: (i64, i64),
+}
+
+#[cfg(unix)]
+mod unix_cache {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    pub(super) struct CachedUnixState {
+        pub(super) file: File,
+        pub(super) stamp: FileMutationStamp,
+        pub(super) open: EmbeddedRdbOpen,
+        pub(super) next_sequence: u64,
+        pub(super) previous_frame_crc: u32,
+        pub(super) valid_bytes: u64,
+    }
+
+    pub(super) struct Writer {
+        identity: (u64, u64),
+        validated: Mutex<Option<CachedUnixState>>,
+    }
+
+    impl Writer {
+        pub(super) fn new(fence: &File) -> Option<Arc<Self>> {
+            let meta = fence.metadata().ok()?;
+            Some(Arc::new(Self {
+                identity: (meta.dev(), meta.ino()),
+                validated: Mutex::new(None),
+            }))
+        }
+
+        pub(super) fn invalidate(&self) {
+            self.validated
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take();
+        }
+
+        pub(super) fn check_identity(&self, file: &File) -> std::io::Result<()> {
+            let meta = file.metadata()?;
+            if (meta.dev(), meta.ino()) != self.identity {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "embedded writer path no longer names the fenced file",
+                ));
+            }
+            Ok(())
+        }
+
+        pub(super) fn check_path_identity(&self, path: &Path) -> std::io::Result<()> {
+            let meta = fs::metadata(path)?;
+            if (meta.dev(), meta.ino()) != self.identity {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "embedded writer path no longer names the fenced file",
+                ));
+            }
+            Ok(())
+        }
+
+        pub(super) fn take_cached(&self) -> Option<CachedUnixState> {
+            self.validated
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take()
+        }
+
+        pub(super) fn remember(&self, state: CachedUnixState) {
+            *self.validated.lock().unwrap_or_else(|p| p.into_inner()) = Some(state);
+        }
+    }
 }
 
 fn file_mutation_stamp(file: &File) -> std::io::Result<Option<FileMutationStamp>> {
@@ -118,6 +190,8 @@ pub struct EmbeddedRdbWriterLock {
     _data_file: Option<File>,
     #[cfg(windows)]
     windows_writer: Option<Arc<windows::Writer>>,
+    #[cfg(unix)]
+    unix_writer: Option<Arc<unix_cache::Writer>>,
 }
 
 impl EmbeddedRdbWriterLock {
@@ -158,6 +232,8 @@ impl EmbeddedRdbWriterLock {
                     _data_file: None,
                     #[cfg(windows)]
                     windows_writer: None,
+                    #[cfg(unix)]
+                    unix_writer: None,
                 };
                 let (mut data_file, created) = match OpenOptions::new()
                     .read(true)
@@ -220,6 +296,14 @@ impl EmbeddedRdbWriterLock {
                         .writer = Arc::downgrade(&writer);
                     guard.windows_writer = Some(writer);
                 }
+                #[cfg(unix)]
+                if let Some(writer) = unix_cache::Writer::new(&data_file) {
+                    embedded_path_lock(data_path)
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .unix_writer = Arc::downgrade(&writer);
+                    guard.unix_writer = Some(writer);
+                }
                 guard._data_file = Some(data_file);
                 return Ok(guard);
             }
@@ -231,6 +315,10 @@ impl Drop for EmbeddedRdbWriterLock {
     fn drop(&mut self) {
         #[cfg(windows)]
         drop(self.windows_writer.take());
+        #[cfg(unix)]
+        if let Some(writer) = self.unix_writer.take() {
+            writer.invalidate();
+        }
         // Unlink while still holding the lock so a closed store is back to
         // one operator-visible artifact. Rust opens Windows files with delete
         // sharing, so the same ordering also closes the long-standing Windows
@@ -345,12 +433,22 @@ impl EmbeddedRdbArtifact {
         if let Some(writer) = &writer {
             writer.invalidate();
         }
+        #[cfg(unix)]
+        let unix_writer = path_guard.unix_writer.upgrade();
+        #[cfg(unix)]
+        if let Some(writer) = &unix_writer {
+            writer.invalidate();
+        }
         // One handle for the whole operation: it carries the exclusive lock,
         // and on Windows that lock would deny any *other* handle this module
         // opened to the same path (see `open_inner_with_file`).
         let mut file = OpenOptions::new().read(true).write(true).open(path)?;
         #[cfg(windows)]
         if let Some(writer) = &writer {
+            writer.check_identity(&file)?;
+        }
+        #[cfg(unix)]
+        if let Some(writer) = &unix_writer {
             writer.check_identity(&file)?;
         }
         native_lock::lock_exclusive(&file)?;
@@ -433,9 +531,19 @@ impl EmbeddedRdbArtifact {
         if let Some(writer) = &writer {
             writer.invalidate();
         }
+        #[cfg(unix)]
+        let unix_writer = path_guard.unix_writer.upgrade();
+        #[cfg(unix)]
+        if let Some(writer) = &unix_writer {
+            writer.invalidate();
+        }
         let mut file = OpenOptions::new().read(true).write(true).open(path)?;
         #[cfg(windows)]
         if let Some(writer) = &writer {
+            writer.check_identity(&file)?;
+        }
+        #[cfg(unix)]
+        if let Some(writer) = &unix_writer {
             writer.check_identity(&file)?;
         }
         native_lock::lock_exclusive(&file)?;
@@ -540,13 +648,93 @@ impl EmbeddedRdbArtifact {
             None => (false, None),
         };
         #[cfg(not(windows))]
-        let cached_file = None;
+        let cached_file: Option<File> = None;
+        #[cfg(unix)]
+        let unix_writer = path_guard.unix_writer.upgrade();
+        #[cfg(unix)]
+        if let Some(writer) = &unix_writer {
+            if let Some(mut state) = writer.take_cached() {
+                // Verify the path still names the fenced inode, then acquire
+                // the exclusive lock and re-verify the inode mutation stamp
+                // under lock to close any external-write TOCTOU window.
+                writer.check_path_identity(path)?;
+                native_lock::lock_exclusive(&state.file)?;
+                let unchanged = file_mutation_stamp(&state.file)? == Some(state.stamp.clone());
+                if unchanged {
+                    let wal_scan = WalScan {
+                        next_sequence: state.next_sequence,
+                        previous_frame_crc: state.previous_frame_crc,
+                        valid_bytes: state.valid_bytes,
+                        payloads: Vec::new(),
+                    };
+                    let open_clone = state.open.clone();
+                    let append_res = append_file(
+                        &mut NativeFile(&mut state.file),
+                        path,
+                        payloads,
+                        state.open,
+                        wal_scan,
+                        true,
+                        true,
+                    );
+                    let published = match append_res {
+                        Ok(published) => published,
+                        Err(RdbFileError::InvalidOperation(msg))
+                            if msg.contains("embedded wal region full") =>
+                        {
+                            let _ = native_lock::unlock(&state.file);
+                            writer.remember(unix_cache::CachedUnixState {
+                                file: state.file,
+                                stamp: state.stamp,
+                                open: open_clone,
+                                next_sequence: state.next_sequence,
+                                previous_frame_crc: state.previous_frame_crc,
+                                valid_bytes: state.valid_bytes,
+                            });
+                            return Err(RdbFileError::InvalidOperation(msg));
+                        }
+                        Err(err) => {
+                            let _ = native_lock::unlock(&state.file);
+                            return Err(err);
+                        }
+                    };
+                    let next_stamp = file_mutation_stamp(&state.file)?;
+                    native_lock::unlock(&state.file)?;
+                    let out_open = published.open.clone();
+                    if let Some(stamp) = next_stamp.filter(|_| {
+                        published.open.selected_superblock.generation == published.generation
+                    }) {
+                        path_guard.tail = Some(CachedWalTail {
+                            stamp: stamp.clone(),
+                            superblock: published.open.selected_superblock,
+                            next_sequence: published.next_sequence,
+                            previous_frame_crc: published.previous_frame_crc,
+                            valid_bytes: published.valid_bytes,
+                        });
+                        writer.remember(unix_cache::CachedUnixState {
+                            file: state.file,
+                            stamp,
+                            open: published.open,
+                            next_sequence: published.next_sequence,
+                            previous_frame_crc: published.previous_frame_crc,
+                            valid_bytes: published.valid_bytes,
+                        });
+                    }
+                    return Ok(out_open);
+                }
+                let _ = native_lock::unlock(&state.file);
+            }
+        }
         let mut file = match cached_file {
             Some(file) => file,
             None => OpenOptions::new().read(true).write(true).open(path)?,
         };
         #[cfg(windows)]
         if let Some(writer) = &writer {
+            writer.check_identity(&file)?;
+        }
+        #[cfg(unix)]
+        if let Some(writer) = &unix_writer {
             writer.check_identity(&file)?;
         }
         native_lock::lock_exclusive(&file)?;
@@ -626,6 +814,8 @@ impl EmbeddedRdbArtifact {
         if let Some(stamp) = next_stamp
             .filter(|_| published.open.selected_superblock.generation == published.generation)
         {
+            #[cfg(unix)]
+            let cache_stamp = stamp.clone();
             path_guard.tail = Some(CachedWalTail {
                 stamp,
                 superblock: published.open.selected_superblock,
@@ -633,6 +823,18 @@ impl EmbeddedRdbArtifact {
                 previous_frame_crc: published.previous_frame_crc,
                 valid_bytes: published.valid_bytes,
             });
+            #[cfg(unix)]
+            if let Some(writer) = &unix_writer {
+                writer.remember(unix_cache::CachedUnixState {
+                    file,
+                    stamp: cache_stamp,
+                    open: published.open.clone(),
+                    next_sequence: published.next_sequence,
+                    previous_frame_crc: published.previous_frame_crc,
+                    valid_bytes: published.valid_bytes,
+                });
+                return Ok(published.open);
+            }
         }
         #[cfg(windows)]
         if let Some(writer) = writer.filter(|_| retain) {

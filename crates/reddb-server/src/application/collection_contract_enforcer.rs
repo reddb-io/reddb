@@ -520,6 +520,32 @@ mod write_adapter {
             Ok(())
         }
 
+        /// Normalize a single columnar row in place against the table contract
+        /// without touching storage or uniqueness indexes. Returns `Ok(true)`
+        /// when normalization succeeded in place, or `Ok(false)` when features
+        /// like default TTL, managed timestamps, generated columns, or `CHECK`
+        /// expressions require the named-row fallback.
+        pub(crate) fn normalize_columnar_single_row_in_place(
+            &self,
+            schema: &[String],
+            row: &mut Vec<Value>,
+        ) -> RedDBResult<bool> {
+            if self.default_ttl_plan().ttl_ms.is_some() {
+                return Ok(false);
+            }
+            let Some(contract) = self.db.collection_contract_arc(self.collection) else {
+                return Ok(true);
+            };
+            let now_ms = current_unix_ms_u64();
+            let default_time_ms = crate::runtime::sql_transaction_timestamp_ms();
+            if let Some(normalizer) =
+                InsertNormalizer::new(&contract, self.collection, now_ms, default_time_ms)?
+            {
+                return Ok(normalizer.normalize_columnar_batch(schema, std::slice::from_mut(row))?);
+            }
+            Ok(true)
+        }
+
         /// Direct columnar normalization & uniqueness admission for uniform
         /// table batches (e.g. PGWire `COPY ... FROM STDIN`). Returns
         /// `Ok(true)` when handled completely in place, or `Ok(false)` when
@@ -600,8 +626,9 @@ mod write_adapter {
                 // Hoist the existing-row check for single-column unique-indexed rules
                 // out of the per-row loop (1 read lock instead of N x 6 locks).
                 if let Some(slot) = single_slot {
-                    if has_existing_rows && has_unique_target[key_index] {
-                        if self
+                    if has_existing_rows
+                        && has_unique_target[key_index]
+                        && self
                             .runtime
                             .unique_conflict_for_columnar_column(
                                 self.collection,
@@ -610,9 +637,8 @@ mod write_adapter {
                                 rows,
                             )?
                             .is_some()
-                        {
-                            return Err(row_uniqueness_error(rule, self.collection).into());
-                        }
+                    {
+                        return Err(row_uniqueness_error(rule, self.collection).into());
                     }
                 }
                 // Monotonic i64 fast path: zero allocation & zero SipHash while
@@ -954,26 +980,84 @@ fn current_unix_ms_u64() -> u64 {
 /// Hold across validation and installation, not for the transaction lifetime.
 /// Unconstrained collections do not acquire this gate. Pending rows themselves
 /// reserve keys until their creator/deleter's outcome is known.
+///
+/// Lock hierarchy (strictly ascending, cycle-free):
+///   `serial` -> `stripe_gate` -> `stripes[i]` -> `updates` -> `topology_lock` -> `vault_publication_lock`.
+///
+/// Exclusive collection-wide callers (`lock()`) take `serial` -> `stripe_gate.write()` -> `updates.write()`.
+/// Single-PK striped inserts (`lock_pk_stripe(h)`) take `stripe_gate.read()` -> `stripes[h & 63].lock()` -> `updates.read()`,
+/// allowing concurrent single-row inserts on distinct primary keys to execute in parallel while
+/// strictly serializing duplicate-PK races and fencing against batch/composite/DDL operations.
 pub(crate) struct RowConstraintLock {
     serial: std::sync::Arc<parking_lot::ReentrantMutex<()>>,
+    stripe_gate: std::sync::Arc<parking_lot::RwLock<()>>,
+    stripes: std::sync::Arc<
+        [parking_lot::Mutex<()>; reddb_engine::storage::manager::ROW_CONSTRAINT_STRIPES],
+    >,
     updates: std::sync::Arc<parking_lot::RwLock<()>>,
 }
 
 pub(crate) struct RowConstraintGuard<'a> {
+    // Dropped top-to-bottom (LIFO inverse of acquisition order).
     _updates: Option<parking_lot::RwLockWriteGuard<'a, ()>>,
+    _stripe_gate: Option<parking_lot::RwLockWriteGuard<'a, ()>>,
     _serial: parking_lot::ReentrantMutexGuard<'a, ()>,
+}
+
+pub(crate) struct RowConstraintStripeGuard<'a> {
+    // Dropped top-to-bottom (LIFO inverse of acquisition order).
+    _updates: parking_lot::RwLockReadGuard<'a, ()>,
+    _stripe: parking_lot::MutexGuard<'a, ()>,
+    _stripe_gate: parking_lot::RwLockReadGuard<'a, ()>,
+}
+
+/// Hash a normalized primary-key value into one of `ROW_CONSTRAINT_STRIPES`
+/// buckets using the exact canonical byte encoding of the hash index so any
+/// two colliding keys map to the same stripe.
+pub(crate) fn pk_value_stripe(value: &Value) -> usize {
+    let mut stack = [0u8; 16];
+    let bytes = crate::runtime::value_to_bytes_cow(value, &mut stack);
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes.as_ref() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    // Murmur3 avalanche finalizer so sequential integer PKs spread evenly.
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 33;
+    (h as usize) & (reddb_engine::storage::manager::ROW_CONSTRAINT_STRIPES - 1)
 }
 
 impl RowConstraintLock {
     pub(crate) fn lock(&self) -> RowConstraintGuard<'_> {
         // The outer constraint holder already fences concurrent point
-        // updates. INSERT ... ON CONFLICT can enter this lock recursively.
+        // updates and PK-striped inserts. INSERT ... ON CONFLICT can enter
+        // this lock recursively.
         let outer = !self.serial.is_owned_by_current_thread();
         let serial = self.serial.lock();
+        let stripe_gate = outer.then(|| self.stripe_gate.write());
+        let updates = outer.then(|| self.updates.write());
         RowConstraintGuard {
-            _updates: outer.then(|| self.updates.write()),
+            _updates: updates,
+            _stripe_gate: stripe_gate,
             _serial: serial,
         }
+    }
+
+    pub(crate) fn lock_pk_stripe(&self, stripe: usize) -> Option<RowConstraintStripeGuard<'_>> {
+        if self.serial.is_owned_by_current_thread() {
+            return None;
+        }
+        let stripe_gate = self.stripe_gate.read();
+        let idx = stripe & (reddb_engine::storage::manager::ROW_CONSTRAINT_STRIPES - 1);
+        let stripe_guard = self.stripes[idx].lock();
+        let updates = self.updates.read();
+        Some(RowConstraintStripeGuard {
+            _updates: updates,
+            _stripe: stripe_guard,
+            _stripe_gate: stripe_gate,
+        })
     }
 
     pub(crate) fn lock_for_point_update(&self) -> Option<parking_lot::RwLockReadGuard<'_, ()>> {
@@ -1003,8 +1087,23 @@ pub(crate) fn row_constraint_lock(
         .get_collection(collection)
         .map(|manager| RowConstraintLock {
             serial: manager.row_constraint_lock(),
+            stripe_gate: manager.row_constraint_stripe_gate(),
+            stripes: manager.row_constraint_stripes(),
             updates: manager.row_update_gate(),
         })
+}
+
+/// Fast-path lock constructor when the caller already resolved the table's
+/// `SegmentManager` and knows it carries a constraint.
+pub(crate) fn row_constraint_lock_for_manager(
+    manager: &reddb_engine::storage::manager::SegmentManager,
+) -> RowConstraintLock {
+    RowConstraintLock {
+        serial: manager.row_constraint_lock(),
+        stripe_gate: manager.row_constraint_stripe_gate(),
+        stripes: manager.row_constraint_stripes(),
+        updates: manager.row_update_gate(),
+    }
 }
 
 fn enforce_row_uniqueness(

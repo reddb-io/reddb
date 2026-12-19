@@ -1970,6 +1970,7 @@ mod impl_events;
 mod impl_failover;
 pub use impl_failover::{HotDemotionOutcome, HotPromotionOutcome, OnlineRebootstrapOutcome};
 mod impl_fast_path;
+pub(crate) use impl_fast_path::FastParamInsertPlan;
 mod impl_graph;
 mod impl_graph_commands;
 pub mod impl_kv;

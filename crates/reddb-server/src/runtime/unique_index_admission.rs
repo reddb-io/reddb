@@ -165,6 +165,54 @@ impl RedDBRuntime {
         Ok(None)
     }
 
+    /// Zero-allocation fast-path unique conflict check for a single normalized
+    /// primary-key value against a pre-resolved non-paged resident hash pocket.
+    ///
+    /// Returns:
+    /// - `Some(Ok(None))` when the pocket is resident and contains no matching key
+    ///   (1 read lock, 0 heap allocations).
+    /// - `Some(Ok(Some(id)))` on a live MVCC conflict.
+    /// - `Some(Err(err))` on storage/index error.
+    /// - `None` when the pocket became paged or missing and the caller should
+    ///   fall back to the general path.
+    pub(crate) fn try_unique_conflict_for_single_pk_pocket(
+        &self,
+        collection: &str,
+        pocket: &str,
+        column: &str,
+        value: &Value,
+    ) -> Option<RedDBResult<Option<EntityId>>> {
+        if matches!(value, Value::Null) {
+            return Some(Ok(None));
+        }
+        let idx_store = self.index_store_ref();
+        if idx_store.hash.is_paged(collection, pocket) {
+            return None;
+        }
+        let mut stack = [0u8; 16];
+        let key = super::index_store::value_to_bytes_cow(value, &mut stack);
+        let mut found_index = false;
+        let mut maybe_conflict = false;
+        idx_store.hash.with_index(collection, pocket, |opt_idx| {
+            if let Some(hash_idx) = opt_idx {
+                found_index = true;
+                maybe_conflict = hash_idx.contains_key(&key);
+            }
+        });
+        if !found_index {
+            return None;
+        }
+        if !maybe_conflict {
+            return Some(Ok(None));
+        }
+        let target = [column.to_string()];
+        let index = idx_store
+            .unique_indexes(collection)
+            .into_iter()
+            .find(|idx| matches_target(idx, Some(&target)))?;
+        Some(self.unique_key_conflict(&index, &key, None))
+    }
+
     /// Single-column value conflict probe for non-columnar single-row paths.
     pub(crate) fn unique_conflict_for_single_column_value(
         &self,

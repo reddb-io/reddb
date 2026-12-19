@@ -356,6 +356,15 @@ impl crate::RedDBRuntime {
         operation: &str,
         growth_bytes: u64,
     ) -> RedDBResult<MemoryReservation<'_>> {
+        self.admit_non_evictable_growth_lazy(pool, || operation.to_string(), growth_bytes)
+    }
+
+    pub(crate) fn admit_non_evictable_growth_lazy(
+        &self,
+        pool: MemoryPool,
+        operation: impl FnOnce() -> String,
+        growth_bytes: u64,
+    ) -> RedDBResult<MemoryReservation<'_>> {
         let reservation = self.try_reserve_memory_growth(growth_bytes);
         if pool == MemoryPool::SegmentArena {
             self.drain_committed_writes_under_pressure(growth_bytes)?;
@@ -397,8 +406,9 @@ impl crate::RedDBRuntime {
 
         self.refresh_memory_accounting();
         accounting.record_admission_denied();
+        let op = operation();
         Err(RedDBError::InvalidOperation(
-            self.didactic_budget_error(operation, growth_bytes),
+            self.didactic_budget_error(&op, growth_bytes),
         ))
     }
 
