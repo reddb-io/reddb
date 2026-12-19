@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.62.6
+
+### Patch Changes
+
+- [#3533](https://github.com/reddb-io/reddb/pull/3533) [`f7698f2`](https://github.com/reddb-io/reddb/commit/f7698f2bd8969d304a6f5675efce04132036162b) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Eliminate multi-fsync replica apply stalls and Primary outbox scan/double-JSON overhead in Primary+Replica replication: enable single-fsync combined row+cursor+coalesced-relay publication on paged replicas for all plain batches (`len >= 1`, including `INSERT`/`UPDATE`/`DELETE`), encode Primary outbox rows in compact binary `RBO1` framing (`Value::Blob`, with legacy JSON compatibility), and track unretired/ready outbox batches in memory for O(1) retirement and zero-scan/zero-redecode publication.
+
+- [#3531](https://github.com/reddb-io/reddb/pull/3531) [`7f7df31`](https://github.com/reddb-io/reddb/commit/7f7df31b6cb59883faeeb7a4df7085cb7468a16b) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Overlap sharded-cluster owner local `WalDurableGrouped` `fdatasync` in parallel with outbound hot-mirror replication RPCs via a panic-safe `DeferredFsyncScope` (releasing `range_write_lock` before fsync so concurrent same-range writers coalesce into one owner fsync and one mirror RPC), and update single-row replication control/range-cursor entries in place to cut WAL and B-tree write amplification in half.
+
+- [#3534](https://github.com/reddb-io/reddb/pull/3534) [`5f90120`](https://github.com/reddb-io/reddb/commit/5f901203ee71df1a2880813cae2509e2fc742393) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Add lock-free cache-line-padded EWMA `BurstLingerPredictor` across embedded and paged WAL group commit (0 µs linger for lone writers, bounded sector/width coalescing during concurrent bursts), default single-device `AutoTuningPlan::wal_lanes` to 1 (+32% throughput / -31% disk wIO on single NVMe mounts while keeping `REDDB_WAL_LANES=2..4` opt-in), and introduce opt-in Redis-style bounded delayed durability (`ASYNC_WINDOW(ms)` / `everysec`) with explicit ring backpressure via `RedDBOptions`, `REDDB_DURABILITY`, live `SET CONFIG durability.mode`, and per-collection `CREATE TABLE ... WITH (durability = 'async_window(ms)')`.
+
 ## 1.62.5
 
 ### Patch Changes
