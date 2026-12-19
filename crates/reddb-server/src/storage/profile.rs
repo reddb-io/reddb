@@ -27,7 +27,7 @@ impl DeployProfile {
 
     pub fn parse(raw: &str) -> Option<Self> {
         match normalize(raw).as_str() {
-            "embedded" => Some(Self::Embedded),
+            "embedded" | "standalone" => Some(Self::Embedded),
             "serverless" => Some(Self::Serverless),
             "primaryreplica" | "primary" | "replica" => Some(Self::PrimaryReplica),
             "cluster" => Some(Self::Cluster),
@@ -167,8 +167,9 @@ impl StorageDeployPreset {
 
     pub fn parse(raw: &str) -> Option<Self> {
         match normalize(raw).as_str() {
-            "embedded" => Some(Self::Embedded),
+            "embedded" | "standalone" => Some(Self::Embedded),
             "serverless" => Some(Self::Serverless),
+            "primaryreplica" => Some(Self::PrimaryReplicaSmall),
             "primaryreplicadev" | "replicadev" | "dev" => Some(Self::PrimaryReplicaDev),
             "primaryreplicasmall" | "replicasmall" | "small" => Some(Self::PrimaryReplicaSmall),
             "primaryreplicaproductionha" | "productionha" | "ha" => {
@@ -234,12 +235,7 @@ impl StorageProfileSelection {
             ));
         }
 
-        if matches!(
-            self.deploy_profile,
-            DeployProfile::Serverless | DeployProfile::Cluster
-        ) && self.replica_count > 0
-            && self.deploy_profile != DeployProfile::Cluster
-        {
+        if self.deploy_profile == DeployProfile::Serverless && self.replica_count > 0 {
             return Err(format!(
                 "storage deploy profile `{}` does not accept replica_count={}",
                 self.deploy_profile.as_str(),
@@ -357,5 +353,37 @@ mod tests {
             wal_retention: false,
         };
         assert_eq!(custom.preset_name(), "custom");
+    }
+
+    #[test]
+    fn canonical_four_topology_aliases_parse_consistently() {
+        assert_eq!(
+            DeployProfile::parse("standalone"),
+            Some(DeployProfile::Embedded)
+        );
+        assert_eq!(
+            DeployProfile::parse("embedded"),
+            Some(DeployProfile::Embedded)
+        );
+        assert_eq!(
+            DeployProfile::parse("primary-replica"),
+            Some(DeployProfile::PrimaryReplica)
+        );
+        assert_eq!(
+            DeployProfile::parse("cluster"),
+            Some(DeployProfile::Cluster)
+        );
+        assert_eq!(
+            DeployProfile::parse("serverless"),
+            Some(DeployProfile::Serverless)
+        );
+        assert_eq!(
+            StorageDeployPreset::parse("standalone"),
+            Some(StorageDeployPreset::Embedded)
+        );
+        assert_eq!(
+            StorageDeployPreset::parse("primary-replica"),
+            Some(StorageDeployPreset::PrimaryReplicaSmall)
+        );
     }
 }

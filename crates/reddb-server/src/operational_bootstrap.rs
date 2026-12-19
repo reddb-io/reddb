@@ -22,10 +22,10 @@ pub enum OperationalTopology {
 
 impl OperationalTopology {
     pub fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "standalone" => Some(Self::Standalone),
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "standalone" | "embedded" => Some(Self::Standalone),
             "serverless" => Some(Self::Serverless),
-            "primary-replica" => Some(Self::PrimaryReplica),
+            "primary-replica" | "primary_replica" => Some(Self::PrimaryReplica),
             "cluster" => Some(Self::Cluster),
             _ => None,
         }
@@ -200,14 +200,15 @@ fn parse_optional_node_role(raw: Option<&str>) -> Result<Option<OperationalNodeR
 
 fn parse_process_role(raw: Option<&str>) -> Result<Option<OperationalNodeRole>, String> {
     raw.filter(|value| !value.trim().is_empty())
-        .map(|value| match value {
+        .map(|value| match value.trim().to_ascii_lowercase().as_str() {
             "standalone" => Ok(OperationalNodeRole::Standalone),
+            "serverless" => Ok(OperationalNodeRole::Serverless),
             "primary" => Ok(OperationalNodeRole::Primary),
             "replica" => Ok(OperationalNodeRole::Replica),
             "witness" => Ok(OperationalNodeRole::Witness),
             "cluster-member" => Ok(OperationalNodeRole::ClusterMember),
             _ => Err(format!(
-                "process role {value:?} is not recognised (expected standalone, primary, replica, witness, or cluster-member)"
+                "process role {value:?} is not recognised (expected standalone, serverless, primary, replica, witness, or cluster-member)"
             )),
         })
         .transpose()

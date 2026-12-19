@@ -105,7 +105,11 @@ impl ServerlessLocalCache {
         let path = self.path_for_request(request);
         let payload = fs::read(&path)?;
         request.validate_payload(&payload)?;
-        write_bytes(&path, &payload)?;
+        // Touch mtime in place for LRU eviction without rewriting or fsyncing
+        // the entire cache file + parent directory on every cache hit.
+        if let Ok(file) = fs::OpenOptions::new().write(true).open(&path) {
+            let _ = file.set_modified(SystemTime::now());
+        }
         Ok(ServerlessHydratedRange {
             request: request.clone(),
             payload,

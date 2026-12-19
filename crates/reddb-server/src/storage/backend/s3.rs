@@ -13,12 +13,10 @@
 //!
 //! # Transport
 //!
-//! Uses `curl` via `std::process::Command` for HTTP transport. This avoids pulling in a
-//! TLS library while remaining universally available on all target platforms.
-//!
-//! Cross-platform note: the null device path differs per OS (`/dev/null` on
-//! Unix, `NUL` on Windows). `null_device()` below picks the right one so
-//! `curl -o` discards response bodies correctly on every platform.
+//! Uses a connection-pooled native Rust HTTP/TLS client (`ureq` with `rustls`)
+//! for all S3/R2/MinIO/GCS traffic — eliminating per-request `curl(1)` process
+//! forks, keeping TLS sessions warm across WAL archive/lease/range operations,
+//! and streaming uploads/downloads + HTTP `Range:` GET directly.
 //!
 //! # Example
 //! ```ignore
@@ -39,7 +37,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -173,11 +171,13 @@ impl S3Config {
 
 /// S3-compatible storage backend.
 ///
-/// Implements AWS Signature Version 4 for request authentication and
-/// delegates HTTP transport to `curl(1)`.
+/// Implements AWS Signature Version 4 for request authentication over a
+/// connection-pooled native `ureq` HTTP/TLS client with streaming uploads,
+/// atomic downloads, and HTTP `Range:` extent reads.
 pub struct S3Backend {
     config: S3Config,
     credentials_file: Option<PathBuf>,
+    agent: ureq::Agent,
 }
 
 struct TemporaryCredentials {
@@ -230,11 +230,22 @@ impl crate::serde_json::JsonDecode for TemporaryCredentials {
 }
 
 impl S3Backend {
+    fn build_http_agent() -> ureq::Agent {
+        ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(CURL_CONNECT_TIMEOUT_SECS)))
+            .timeout_recv_response(Some(Duration::from_secs(CURL_STALL_TIMEOUT_SECS)))
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .build()
+            .into()
+    }
+
     /// Create a new S3 backend with the given configuration.
     pub fn new(config: S3Config) -> Self {
         Self {
             config,
             credentials_file: None,
+            agent: Self::build_http_agent(),
         }
     }
 
@@ -405,6 +416,7 @@ impl S3Backend {
         Ok(headers)
     }
 
+    #[cfg(test)]
     fn split_status(stdout: &[u8]) -> (u16, Vec<u8>) {
         // Search the raw bytes: an index into a lossily decoded copy does not
         // line up with `stdout` once a non-UTF-8 byte was replaced.
@@ -424,6 +436,7 @@ impl S3Backend {
         }
     }
 
+    #[cfg(test)]
     fn header_value(headers: &[u8], name: &str) -> Option<String> {
         let needle = format!("{}:", name.to_ascii_lowercase());
         String::from_utf8_lossy(headers)
@@ -477,24 +490,9 @@ impl S3Backend {
         format!("{}{}", self.config.key_prefix, remote_key)
     }
 
-    /// Execute a curl command and return its output.
-    fn exec_curl(cmd: &mut std::process::Command) -> Result<std::process::Output, BackendError> {
-        // A request must never hang forever: bound the connect, and abort a
-        // transfer that stalls below 1 KiB/s for a minute. Large objects
-        // still stream for as long as they keep moving.
-        cmd.arg("--connect-timeout")
-            .arg(CURL_CONNECT_TIMEOUT_SECS.to_string())
-            .arg("--speed-limit")
-            .arg("1024")
-            .arg("--speed-time")
-            .arg(CURL_STALL_TIMEOUT_SECS.to_string());
-        cmd.output()
-            .map_err(|e| BackendError::Transport(format!("curl not available: {e}")))
-    }
-
     /// Streamed SHA-256 of an upload body plus a size check against the
     /// single-PUT limit (multipart is not implemented yet).
-    fn upload_body_hash(local_path: &Path) -> Result<String, BackendError> {
+    fn upload_body_hash_and_size(local_path: &Path) -> Result<(String, u64), BackendError> {
         let size = fs::metadata(local_path)
             .map_err(|e| BackendError::Transport(format!("stat local file: {e}")))?
             .len();
@@ -505,8 +503,52 @@ impl S3Backend {
                 local_path.display()
             )));
         }
-        reddb_file::sha256_file_hex(local_path)
-            .map_err(|e| BackendError::Transport(format!("hash local file: {e}")))
+        let hash = reddb_file::sha256_file_hex(local_path)
+            .map_err(|e| BackendError::Transport(format!("hash local file: {e}")))?;
+        Ok((hash, size))
+    }
+
+    fn apply_signed_headers<B>(
+        mut req: ureq::RequestBuilder<B>,
+        headers: &BTreeMap<String, String>,
+    ) -> ureq::RequestBuilder<B> {
+        for (k, v) in headers {
+            // `ureq` emits the `Host` header from the URL authority; sending a
+            // second one would produce duplicate `Host:` lines on the wire.
+            if k.eq_ignore_ascii_case("host") {
+                continue;
+            }
+            req = req.header(k.as_str(), v.as_str());
+        }
+        req
+    }
+
+    fn response_etag(resp: &ureq::http::Response<ureq::Body>) -> Option<String> {
+        resp.headers()
+            .get("etag")
+            .and_then(|value| value.to_str().ok())
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    }
+
+    fn send_put_file(
+        &self,
+        url: &str,
+        headers: &BTreeMap<String, String>,
+        local_path: &Path,
+        size: u64,
+    ) -> Result<ureq::http::Response<ureq::Body>, BackendError> {
+        let mut req = Self::apply_signed_headers(self.agent.put(url), headers);
+        req = req.header("Content-Length", &size.to_string());
+        if size == 0 {
+            req.send_empty()
+                .map_err(|e| BackendError::Transport(format!("s3 PUT {url} failed: {e}")))
+        } else {
+            let mut file = fs::File::open(local_path)
+                .map_err(|e| BackendError::Transport(format!("open upload file: {e}")))?;
+            req.send(ureq::SendBody::from_reader(&mut file))
+                .map_err(|e| BackendError::Transport(format!("s3 PUT {url} failed: {e}")))
+        }
     }
 
     /// Sibling temporary path for a download, so the target is replaced
@@ -523,21 +565,6 @@ impl S3Backend {
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ))
     }
-
-    /// Platform-specific "null device" for `curl -o`. On Unix it's
-    /// `/dev/null`; on Windows it's `NUL`. Callers that pass this to
-    /// the `-o` flag get discarded response bodies on every platform.
-    #[inline]
-    fn null_device() -> &'static str {
-        #[cfg(windows)]
-        {
-            "NUL"
-        }
-        #[cfg(not(windows))]
-        {
-            "/dev/null"
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -552,44 +579,24 @@ impl RemoteBackend for S3Backend {
     fn download(&self, remote_key: &str, local_path: &Path) -> Result<bool, BackendError> {
         let object_key = self.full_key(remote_key);
         let url = self.object_url(&object_key);
-
         let headers = self.build_signed_request("GET", &object_key, &[])?;
 
-        // Callers download over live files (`/admin/restore` targets the
-        // data file). Write a sibling temporary file and rename it into
-        // place only after a complete 2xx; on any other outcome the target
-        // is left untouched.
         let temp = Self::download_temp_path(local_path);
-        let mut cmd = std::process::Command::new("curl");
-        cmd.arg("-sS")
-            .arg("-o")
-            .arg(temp.as_os_str())
-            .arg("-w")
-            .arg("HTTPSTATUS:%{http_code}");
-        for (k, v) in &headers {
-            cmd.arg("-H").arg(format!("{k}: {v}"));
-        }
-        cmd.arg(&url);
-
         let result = (|| {
-            let output = Self::exec_curl(&mut cmd)?;
-            if !output.status.success() {
-                return Err(BackendError::Transport(format!(
-                    "download failed (exit {}): {}",
-                    output.status.code().unwrap_or(-1),
-                    String::from_utf8_lossy(&output.stderr)
-                )));
-            }
-            let (code, _) = Self::split_status(&output.stdout);
+            let mut resp = Self::apply_signed_headers(self.agent.get(&url), &headers)
+                .call()
+                .map_err(|e| BackendError::Transport(format!("s3 GET {url} failed: {e}")))?;
+            let code = resp.status().as_u16();
             if !Self::read_status("GET", &url, code)? {
                 return Ok(false);
             }
-            let file = fs::OpenOptions::new()
-                .read(true)
-                .open(&temp)
-                .map_err(|e| BackendError::Transport(format!("open downloaded file: {e}")))?;
-            file.sync_all()
+            let mut out = fs::File::create(&temp)
+                .map_err(|e| BackendError::Transport(format!("create download temp file: {e}")))?;
+            std::io::copy(&mut resp.body_mut().as_reader(), &mut out)
+                .map_err(|e| BackendError::Transport(format!("stream download body: {e}")))?;
+            out.sync_all()
                 .map_err(|e| BackendError::Transport(format!("sync downloaded file: {e}")))?;
+            drop(out);
             fs::rename(&temp, local_path)
                 .map_err(|e| BackendError::Transport(format!("install downloaded file: {e}")))?;
             Ok(true)
@@ -598,94 +605,119 @@ impl RemoteBackend for S3Backend {
         result
     }
 
-    fn upload(&self, local_path: &Path, remote_key: &str) -> Result<(), BackendError> {
-        let body_hash = Self::upload_body_hash(local_path)?;
-
+    fn download_range(
+        &self,
+        remote_key: &str,
+        offset: u64,
+        length: usize,
+    ) -> Result<Option<Vec<u8>>, BackendError> {
+        if length == 0 {
+            return Ok(self.exists(remote_key)?.then(Vec::new));
+        }
+        let end = offset
+            .checked_add(length as u64 - 1)
+            .ok_or_else(|| BackendError::Config("s3 byte range overflow".into()))?;
+        let range_header = format!("bytes={offset}-{end}");
         let object_key = self.full_key(remote_key);
         let url = self.object_url(&object_key);
+        let headers = self.build_signed_request_with_query_and_headers(
+            "GET",
+            &object_key,
+            "",
+            &[],
+            &[("range", range_header.as_str())],
+        )?;
+        let mut resp = Self::apply_signed_headers(self.agent.get(&url), &headers)
+            .call()
+            .map_err(|e| BackendError::Transport(format!("s3 range GET {url} failed: {e}")))?;
+        let code = resp.status().as_u16();
+        match code {
+            206 | 200 => {
+                let mut buf = Vec::with_capacity(length);
+                resp.body_mut()
+                    .as_reader()
+                    .take((length as u64).saturating_add(1))
+                    .read_to_end(&mut buf)
+                    .map_err(|e| BackendError::Transport(format!("s3 range read failed: {e}")))?;
+                if code == 200 {
+                    let start = usize::try_from(offset).map_err(|_| {
+                        BackendError::Transport("s3 full-body range offset overflow".into())
+                    })?;
+                    let slice_end = start.saturating_add(length);
+                    if slice_end > buf.len() {
+                        return Err(BackendError::Transport(format!(
+                            "s3 range GET {url} returned {} bytes, shorter than requested [{offset}..={end}]",
+                            buf.len()
+                        )));
+                    }
+                    return Ok(Some(buf[start..slice_end].to_vec()));
+                }
+                if buf.len() != length {
+                    return Err(BackendError::Transport(format!(
+                        "s3 range GET {url} returned {} bytes, expected {length}",
+                        buf.len()
+                    )));
+                }
+                Ok(Some(buf))
+            }
+            404 => Ok(None),
+            401 | 403 => Err(BackendError::Auth(format!(
+                "s3 range GET {url} returned status {code}"
+            ))),
+            other => Err(BackendError::Transport(format!(
+                "s3 range GET {url} returned status {other}"
+            ))),
+        }
+    }
 
+    fn upload(&self, local_path: &Path, remote_key: &str) -> Result<(), BackendError> {
+        let (body_hash, size) = Self::upload_body_hash_and_size(local_path)?;
+        let object_key = self.full_key(remote_key);
+        let url = self.object_url(&object_key);
         let headers =
             self.build_signed_request_with_body_hash("PUT", &object_key, "", &body_hash, &[])?;
 
-        // `-T` streams the file from disk; `--data-binary @file` buffers it.
-        let mut cmd = std::process::Command::new("curl");
-        cmd.arg("-sf").arg("-T").arg(local_path.as_os_str());
-        for (k, v) in &headers {
-            cmd.arg("-H").arg(format!("{k}: {v}"));
-        }
-        cmd.arg(&url);
-
-        let output = Self::exec_curl(&mut cmd)?;
-
-        if output.status.success() {
-            Ok(())
-        } else {
-            Err(BackendError::Transport(format!(
-                "upload failed (exit {}): {}",
-                output.status.code().unwrap_or(-1),
-                String::from_utf8_lossy(&output.stderr)
-            )))
+        let resp = self.send_put_file(&url, &headers, local_path, size)?;
+        let code = resp.status().as_u16();
+        match code {
+            200..=299 => Ok(()),
+            401 | 403 => Err(BackendError::Auth(format!(
+                "s3 PUT {url} returned status {code}"
+            ))),
+            other => Err(BackendError::Transport(format!(
+                "s3 PUT {url} returned status {other}"
+            ))),
         }
     }
 
     fn exists(&self, remote_key: &str) -> Result<bool, BackendError> {
         let object_key = self.full_key(remote_key);
         let url = self.object_url(&object_key);
-
         let headers = self.build_signed_request("HEAD", &object_key, &[])?;
 
-        let mut cmd = std::process::Command::new("curl");
-        cmd.arg("-sS")
-            .arg("-I") // HEAD request
-            .arg("-o")
-            .arg(Self::null_device())
-            .arg("-w")
-            .arg("HTTPSTATUS:%{http_code}");
-        for (k, v) in &headers {
-            cmd.arg("-H").arg(format!("{k}: {v}"));
-        }
-        cmd.arg(&url);
-
-        let output = Self::exec_curl(&mut cmd)?;
-        if !output.status.success() {
-            return Err(BackendError::Transport(format!(
-                "exists check failed (exit {}): {}",
-                output.status.code().unwrap_or(-1),
-                String::from_utf8_lossy(&output.stderr)
-            )));
-        }
-        let (code, _) = Self::split_status(&output.stdout);
-        Self::read_status("HEAD", &url, code)
+        let resp = Self::apply_signed_headers(self.agent.head(&url), &headers)
+            .call()
+            .map_err(|e| BackendError::Transport(format!("s3 HEAD {url} failed: {e}")))?;
+        Self::read_status("HEAD", &url, resp.status().as_u16())
     }
 
     fn delete(&self, remote_key: &str) -> Result<(), BackendError> {
         let object_key = self.full_key(remote_key);
         let url = self.object_url(&object_key);
-
         let headers = self.build_signed_request("DELETE", &object_key, &[])?;
 
-        let mut cmd = std::process::Command::new("curl");
-        cmd.arg("-sf")
-            .arg("-X")
-            .arg("DELETE")
-            .arg("-o")
-            .arg(Self::null_device());
-        for (k, v) in &headers {
-            cmd.arg("-H").arg(format!("{k}: {v}"));
-        }
-        cmd.arg(&url);
-
-        let output = Self::exec_curl(&mut cmd)?;
-
-        // S3 returns 204 on successful delete, or 404 if already gone -- both are fine.
-        if output.status.success() || output.status.code() == Some(22) {
-            Ok(())
-        } else {
-            Err(BackendError::Transport(format!(
-                "delete failed (exit {}): {}",
-                output.status.code().unwrap_or(-1),
-                String::from_utf8_lossy(&output.stderr)
-            )))
+        let resp = Self::apply_signed_headers(self.agent.delete(&url), &headers)
+            .call()
+            .map_err(|e| BackendError::Transport(format!("s3 DELETE {url} failed: {e}")))?;
+        let code = resp.status().as_u16();
+        match code {
+            200..=299 | 404 => Ok(()),
+            401 | 403 => Err(BackendError::Auth(format!(
+                "s3 DELETE {url} returned status {code}"
+            ))),
+            other => Err(BackendError::Transport(format!(
+                "s3 DELETE {url} returned status {other}"
+            ))),
         }
     }
 
@@ -693,10 +725,7 @@ impl RemoteBackend for S3Backend {
         let object_prefix = self.full_key(prefix);
         let mut keys = Vec::new();
         let mut continuation: Option<String> = None;
-        // ListObjectsV2 returns at most 1000 keys per page. Restore treats a
-        // missing archived WAL segment as data loss, so every page is read.
         loop {
-            // SigV4 canonical query parameters are sorted by name.
             let canonical_querystring = match &continuation {
                 Some(token) => format!(
                     "continuation-token={}&list-type=2&prefix={}",
@@ -712,23 +741,24 @@ impl RemoteBackend for S3Backend {
             let headers =
                 self.build_signed_request_with_query("GET", "", &canonical_querystring, &[])?;
 
-            let mut cmd = std::process::Command::new("curl");
-            cmd.arg("-sf");
-            for (k, v) in &headers {
-                cmd.arg("-H").arg(format!("{k}: {v}"));
+            let mut resp = Self::apply_signed_headers(self.agent.get(&url), &headers)
+                .call()
+                .map_err(|e| BackendError::Transport(format!("s3 LIST {url} failed: {e}")))?;
+            let code = resp.status().as_u16();
+            match code {
+                200..=299 => {}
+                401 | 403 => {
+                    return Err(BackendError::Auth(format!(
+                        "s3 LIST {url} returned status {code}"
+                    )));
+                }
+                other => {
+                    return Err(BackendError::Transport(format!(
+                        "s3 LIST {url} returned status {other}"
+                    )));
+                }
             }
-            cmd.arg(&url);
-
-            let output = Self::exec_curl(&mut cmd)?;
-            if !output.status.success() {
-                return Err(BackendError::Transport(format!(
-                    "list failed (exit {}): {}",
-                    output.status.code().unwrap_or(-1),
-                    String::from_utf8_lossy(&output.stderr)
-                )));
-            }
-
-            let xml = String::from_utf8(output.stdout).map_err(|err| {
+            let xml = resp.body_mut().read_to_string().map_err(|err| {
                 BackendError::Transport(format!("list response was not utf-8: {err}"))
             })?;
             keys.extend(parse_list_objects_keys(&xml).into_iter().filter_map(|key| {
@@ -758,33 +788,12 @@ impl AtomicRemoteBackend for S3Backend {
         let url = self.object_url(&object_key);
         let headers = self.build_signed_request("HEAD", &object_key, &[])?;
 
-        let mut cmd = std::process::Command::new("curl");
-        cmd.arg("-sS")
-            .arg("-D")
-            .arg("-")
-            .arg("-o")
-            .arg(Self::null_device())
-            .arg("-w")
-            .arg("HTTPSTATUS:%{http_code}")
-            // `-I`, not `-X HEAD`: with `-X HEAD` curl still waits for the
-            // `Content-Length` body a HEAD response never sends, and blocks
-            // until the server drops the connection (minutes on R2).
-            .arg("-I");
-        for (k, v) in &headers {
-            cmd.arg("-H").arg(format!("{k}: {v}"));
-        }
-        cmd.arg(&url);
-
-        let output = Self::exec_curl(&mut cmd)?;
-        if !output.status.success() {
-            return Err(BackendError::Transport(format!(
-                "s3 HEAD {url}: curl failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            )));
-        }
-        let (code, body) = Self::split_status(&output.stdout);
+        let resp = Self::apply_signed_headers(self.agent.head(&url), &headers)
+            .call()
+            .map_err(|e| BackendError::Transport(format!("s3 HEAD {url} failed: {e}")))?;
+        let code = resp.status().as_u16();
         match code {
-            200..=299 => Self::header_value(&body, "etag")
+            200..=299 => Self::response_etag(&resp)
                 .map(BackendObjectVersion::new)
                 .map(Some)
                 .ok_or_else(|| BackendError::Internal(format!("s3 HEAD {url} missing ETag"))),
@@ -804,7 +813,7 @@ impl AtomicRemoteBackend for S3Backend {
         remote_key: &str,
         condition: ConditionalPut,
     ) -> Result<BackendObjectVersion, BackendError> {
-        let body_hash = Self::upload_body_hash(local_path)?;
+        let (body_hash, size) = Self::upload_body_hash_and_size(local_path)?;
         let object_key = self.full_key(remote_key);
         let url = self.object_url(&object_key);
         let condition_header = match &condition {
@@ -819,30 +828,26 @@ impl AtomicRemoteBackend for S3Backend {
             &[condition_header],
         )?;
 
-        let mut cmd = std::process::Command::new("curl");
-        cmd.arg("-sS")
-            .arg("-D")
-            .arg("-")
-            .arg("-o")
-            .arg(Self::null_device())
-            .arg("-w")
-            .arg("HTTPSTATUS:%{http_code}")
-            .arg("-T")
-            .arg(local_path.as_os_str());
-        for (k, v) in &headers {
-            cmd.arg("-H").arg(format!("{k}: {v}"));
+        let resp = self.send_put_file(&url, &headers, local_path, size)?;
+        let code = resp.status().as_u16();
+        match code {
+            200..=299 => Self::response_etag(&resp)
+                .map(BackendObjectVersion::new)
+                .ok_or_else(|| {
+                    BackendError::Internal(format!(
+                        "s3 conditional PUT {url} response missing ETag"
+                    ))
+                }),
+            404 | 409 | 412 => Err(BackendError::PreconditionFailed(format!(
+                "s3 conditional PUT {url} returned status {code}"
+            ))),
+            401 | 403 => Err(BackendError::Auth(format!(
+                "s3 conditional PUT {url} returned status {code}"
+            ))),
+            other => Err(BackendError::Transport(format!(
+                "s3 conditional PUT {url} returned status {other}"
+            ))),
         }
-        cmd.arg(&url);
-
-        let output = Self::exec_curl(&mut cmd)?;
-        if !output.status.success() {
-            return Err(BackendError::Transport(format!(
-                "s3 conditional PUT {url}: curl failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            )));
-        }
-        let (code, response_headers) = Self::split_status(&output.stdout);
-        Self::conditional_put_version(&url, code, &response_headers)
     }
 
     fn delete_conditional(
@@ -861,27 +866,12 @@ impl AtomicRemoteBackend for S3Backend {
             &[("if-match", version.token.as_str())],
         )?;
 
-        let mut cmd = std::process::Command::new("curl");
-        cmd.arg("-sS")
-            .arg("-o")
-            .arg(Self::null_device())
-            .arg("-w")
-            .arg("HTTPSTATUS:%{http_code}")
-            .arg("-X")
-            .arg("DELETE");
-        for (k, v) in &headers {
-            cmd.arg("-H").arg(format!("{k}: {v}"));
-        }
-        cmd.arg(&url);
-
-        let output = Self::exec_curl(&mut cmd)?;
-        if !output.status.success() {
-            return Err(BackendError::Transport(format!(
-                "s3 conditional DELETE {url}: curl failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            )));
-        }
-        let (code, _) = Self::split_status(&output.stdout);
+        let resp = Self::apply_signed_headers(self.agent.delete(&url), &headers)
+            .call()
+            .map_err(|e| {
+                BackendError::Transport(format!("s3 conditional DELETE {url} failed: {e}"))
+            })?;
+        let code = resp.status().as_u16();
         match code {
             200..=299 => Ok(()),
             404 | 409 | 412 => Err(BackendError::PreconditionFailed(format!(
@@ -922,6 +912,7 @@ impl S3Backend {
     /// successor CASes the object, the HEAD returns the successor's ETag, and
     /// this writer's next `If-Match` would overwrite the successor. A 2xx
     /// without an ETag therefore fails closed instead of falling back to HEAD.
+    #[cfg(test)]
     fn conditional_put_version(
         url: &str,
         code: u16,
@@ -1614,5 +1605,80 @@ mod tests {
         }
         let denied = S3Backend::conditional_put_version("https://s3/b/k", 403, b"");
         assert!(matches!(denied, Err(BackendError::Auth(_))));
+    }
+
+    #[test]
+    fn download_range_sends_signed_range_header_and_reads_partial_extent() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let endpoint = format!("http://{}", listener.local_addr().expect("addr"));
+        let full_object = b"0123456789abcdefghijklmnopqrstuvwxyz";
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                let mut request_line = String::new();
+                let _ = reader.read_line(&mut request_line);
+                let mut range_hdr = None;
+                let mut auth_hdr = None;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    let lower = line.to_ascii_lowercase();
+                    if let Some(v) = lower.strip_prefix("range:") {
+                        range_hdr = Some(v.trim().to_string());
+                    }
+                    if lower.starts_with("authorization:") {
+                        auth_hdr = Some(line.trim().to_string());
+                    }
+                }
+                if request_line.contains("missing.redpack") {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                    );
+                } else if range_hdr.as_deref() == Some("bytes=10-15") {
+                    assert!(
+                        auth_hdr
+                            .as_deref()
+                            .is_some_and(|a| a.contains("SignedHeaders=") && a.contains("range")),
+                        "Range header must be included in SigV4 SignedHeaders"
+                    );
+                    let slice = &full_object[10..=15];
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 206 Partial Content\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                        slice.len()
+                    );
+                    let _ = stream.write_all(slice);
+                } else {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 416 Range Not Satisfiable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                    );
+                }
+            }
+        });
+
+        let backend = S3Backend::new(S3Config::generic(&endpoint, "b", "k", "s"));
+        let slice = backend
+            .download_range("extents/g1.redpack", 10, 6)
+            .expect("206 range succeeds")
+            .expect("extent exists");
+        assert_eq!(slice, b"abcdef");
+
+        let missing = backend
+            .download_range("missing.redpack", 0, 4)
+            .expect("404 maps to Ok(None)");
+        assert!(missing.is_none());
+
+        let oob = backend.download_range("extents/g1.redpack", 999, 8);
+        assert!(matches!(oob, Err(BackendError::Transport(_))));
+
+        server.join().expect("server thread");
     }
 }

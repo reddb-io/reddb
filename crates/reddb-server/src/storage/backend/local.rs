@@ -123,6 +123,34 @@ impl RemoteBackend for LocalBackend {
             .map_err(|e| BackendError::Transport(format!("local download failed: {e}")))
     }
 
+    fn download_range(
+        &self,
+        remote_key: &str,
+        offset: u64,
+        length: usize,
+    ) -> Result<Option<Vec<u8>>, BackendError> {
+        use std::io::{Read, Seek, SeekFrom};
+        let path = confined_path(remote_key)?;
+        let mut file = match fs::File::open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(BackendError::Transport(format!(
+                    "local range open failed: {e}"
+                )))
+            }
+        };
+        if length == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|e| BackendError::Transport(format!("local range seek failed: {e}")))?;
+        let mut buf = vec![0u8; length];
+        file.read_exact(&mut buf)
+            .map_err(|e| BackendError::Transport(format!("local range read failed: {e}")))?;
+        Ok(Some(buf))
+    }
+
     fn upload(&self, local_path: &Path, remote_key: &str) -> Result<(), BackendError> {
         let unique = LOCAL_UPLOAD_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         reddb_file::local_backend_atomic_upload(
