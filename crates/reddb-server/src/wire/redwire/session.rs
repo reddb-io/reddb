@@ -456,19 +456,35 @@ fn redwire_query_may_park(frame: &Frame) -> bool {
         || contains_ascii_ci(bytes, b"ASK\t")
 }
 
-fn can_run_redwire_inline() -> bool {
+/// Returns `true` when this runtime can safely execute RedWire frames inline
+/// via `tokio::task::block_in_place` without starving Tokio's network I/O
+/// reactor.
+///
+/// Standalone nodes and read-replicas serve queries locally in microseconds,
+/// where avoiding the `spawn_blocking` thread hop is a major win. Cluster nodes
+/// (`cluster_coordinator`) and Primary replication nodes (`primary_replication`)
+/// may block for milliseconds waiting on peer Raft gRPC quorum RPCs or replica
+/// ACKs that run on the same Tokio reactor; offloading them to `spawn_blocking`
+/// keeps Tokio's I/O worker threads 100% free (B-29).
+fn can_run_redwire_inline_for_runtime(runtime: &RedDBRuntime) -> bool {
+    runtime.cluster_coordinator().is_none() && runtime.primary_replication().is_none()
+}
+
+fn can_run_redwire_inline(runtime: &RedDBRuntime) -> bool {
     #[cfg(test)]
     {
+        let _ = runtime;
         false
     }
     #[cfg(not(test))]
     {
-        tokio::runtime::Handle::try_current().is_ok_and(|h| {
-            matches!(
-                h.runtime_flavor(),
-                tokio::runtime::RuntimeFlavor::MultiThread
-            )
-        })
+        can_run_redwire_inline_for_runtime(runtime)
+            && tokio::runtime::Handle::try_current().is_ok_and(|h| {
+                matches!(
+                    h.runtime_flavor(),
+                    tokio::runtime::RuntimeFlavor::MultiThread
+                )
+            })
     }
 }
 
@@ -699,7 +715,7 @@ where
             // admission permits, cancellation, and `/health/ready` watchdog safety.
             if session.browser_login.is_none()
                 && !redwire_query_may_park(&frame)
-                && can_run_redwire_inline()
+                && can_run_redwire_inline(runtime.as_ref())
             {
                 let response = tokio::task::block_in_place(|| {
                     let _permit = permit;
@@ -958,7 +974,7 @@ where
             MessageKind::TypedInsert => {
                 let role = session.role;
                 let correlation_id = frame.correlation_id;
-                if can_run_redwire_inline() {
+                if can_run_redwire_inline(runtime.as_ref()) {
                     let permit = match redwire_execution_permit(runtime.as_ref()).await {
                         Ok(permit) => permit,
                         Err(error) => {
@@ -3959,6 +3975,39 @@ mod tests {
         use crate::auth::login_guard::LoginGuardCounter as C;
         assert_eq!(guard.counter(C::Failures), 3);
         assert_eq!(guard.counter(C::SourceBans), 1);
+    }
+
+    #[test]
+    fn b29_redwire_inline_guard_allows_standalone_and_replica_but_blocks_primary() {
+        let standalone = RedDBRuntime::in_memory().expect("standalone runtime");
+        assert!(
+            can_run_redwire_inline_for_runtime(&standalone),
+            "standalone runtime should use the fast inline RedWire path"
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let primary = RedDBRuntime::with_options(
+            crate::RedDBOptions::persistent(dir.path().join("primary.rdb"))
+                .with_replication(crate::replication::ReplicationConfig::primary()),
+        )
+        .expect("primary runtime");
+        assert!(
+            !can_run_redwire_inline_for_runtime(&primary),
+            "primary replication runtime must offload RedWire frames off Tokio I/O workers (B-29)"
+        );
+
+        let replica = RedDBRuntime::with_options(
+            crate::RedDBOptions::persistent(dir.path().join("replica.rdb"))
+                .with_replication(crate::replication::ReplicationConfig::replica(
+                    "http://127.0.0.1:5000",
+                ))
+                .with_replica_loop_enabled(false),
+        )
+        .expect("replica runtime");
+        assert!(
+            can_run_redwire_inline_for_runtime(&replica),
+            "read-replica runtime should stay on the fast inline RedWire path"
+        );
     }
 }
 
