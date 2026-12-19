@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.62.5
+
+### Patch Changes
+
+- [#3527](https://github.com/reddb-io/reddb/pull/3527) [`2220729`](https://github.com/reddb-io/reddb/commit/222072964cf30de0261bc909e17d9b22a8a6d9e8) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Wire `AutoTuningPlan` into HTTP/execution admission defaults (fixing B-30 `execution_queue_full` on 4-core nodes), align default managed-cluster timing constants across all `FailoverProfile` presets (fixing B-31 out-of-the-box K3s cluster startup), wire `SnapshotApplyGate` concurrency to `AutoTuningPlan::snapshot_apply_concurrency`, and 64-byte cache-line-pad `SingleFlightReadCoalescer` shards and atomic counters to prevent false sharing.
+
 ## 1.62.4
 
 ### Patch Changes
