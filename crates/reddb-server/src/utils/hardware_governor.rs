@@ -35,7 +35,8 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 
 use crate::storage::profile::DeployProfile;
-use crate::utils::hardware_envelope::{AutoTuningPlan, HardwareEnvelope};
+use crate::utils::hardware_envelope::{AutoTuningPlan, HardwareEnvelope, StorageTier};
+use crate::utils::oom_rescue::{global_oom_rescue, OomRescueSnapshot};
 
 /// Default interval between live procfs/cgroup reads on `reddb-maintenance`.
 pub const GOVERNOR_SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
@@ -211,6 +212,8 @@ pub struct HardwareGovernor {
     effective_vcpus: f64,
     physical_cpus: usize,
     base_io_concurrency: usize,
+    memory_budget_bytes: u64,
+    storage_tier: StorageTier,
     is_serverless: bool,
     mode_code: AtomicU8,
     shed_background: AtomicBool,
@@ -218,16 +221,61 @@ pub struct HardwareGovernor {
     inner: Mutex<GovernorInner>,
 }
 
+fn write_governor_params_for_mode(
+    mode: HardwareGreedMode,
+    memory_budget_bytes: u64,
+    storage_tier: StorageTier,
+    is_serverless: bool,
+) -> (u64, u64) {
+    let base_ceiling = reddb_file::compute_dirty_ceiling(memory_budget_bytes);
+    if base_ceiling == 0 {
+        return (0, 0);
+    }
+    let tier_kick = match storage_tier {
+        StorageTier::SdOrNetwork => reddb_file::MIN_KICK_WINDOW_BYTES,
+        StorageTier::Ssd => reddb_file::DEFAULT_KICK_WINDOW_BYTES,
+        StorageTier::Nvme | StorageTier::Tmpfs => 8 * 1024 * 1024,
+    };
+    match mode {
+        HardwareGreedMode::Greedy if !is_serverless => {
+            let kick = match storage_tier {
+                StorageTier::Nvme | StorageTier::Tmpfs => reddb_file::MAX_KICK_WINDOW_BYTES,
+                StorageTier::Ssd => 8 * 1024 * 1024,
+                StorageTier::SdOrNetwork => 2 * 1024 * 1024,
+            };
+            (base_ceiling, kick.min(base_ceiling))
+        }
+        HardwareGreedMode::Yielding => {
+            let tight_ceiling =
+                (base_ceiling / 2).max(reddb_file::MIN_KICK_WINDOW_BYTES.min(base_ceiling));
+            (
+                tight_ceiling,
+                reddb_file::MIN_KICK_WINDOW_BYTES.min(tight_ceiling),
+            )
+        }
+        _ => (base_ceiling, tier_kick.min(base_ceiling)),
+    }
+}
+
 impl HardwareGovernor {
     /// Construct a governor initialized cleanly in [`HardwareGreedMode::Balanced`]
     /// until live host signals arrive.
     pub fn new(envelope: &HardwareEnvelope, plan: &AutoTuningPlan, profile: DeployProfile) -> Self {
+        let is_serverless = matches!(profile, DeployProfile::Serverless);
         let initial_posture = posture_for_mode(
             HardwareGreedMode::Balanced,
             plan.io_execution_workers,
             envelope.effective_vcpus,
-            matches!(profile, DeployProfile::Serverless),
+            is_serverless,
         );
+        let (dirty_ceiling, kick_window) = write_governor_params_for_mode(
+            HardwareGreedMode::Balanced,
+            envelope.memory_budget_bytes,
+            envelope.storage_tier,
+            is_serverless,
+        );
+        reddb_file::global_write_governor().reconfigure(dirty_ceiling, kick_window);
+        global_oom_rescue().configure_for_budget(envelope.memory_budget_bytes, profile);
         let snapshot = HardwareGovernorSnapshot {
             mode: initial_posture.mode,
             bottleneck_hint: BottleneckHint::None,
@@ -254,7 +302,9 @@ impl HardwareGovernor {
             effective_vcpus: envelope.effective_vcpus.max(0.5),
             physical_cpus: envelope.physical_cpus.max(1),
             base_io_concurrency: plan.io_execution_workers.max(1),
-            is_serverless: matches!(profile, DeployProfile::Serverless),
+            memory_budget_bytes: envelope.memory_budget_bytes,
+            storage_tier: envelope.storage_tier,
+            is_serverless,
             mode_code: AtomicU8::new(HardwareGreedMode::Balanced.as_u8()),
             shed_background: AtomicBool::new(false),
             pressure_trim: AtomicBool::new(false),
@@ -266,6 +316,16 @@ impl HardwareGovernor {
                 snapshot,
             }),
         }
+    }
+
+    /// Snapshot of the process-wide bulk-write dirty-page governor.
+    pub fn write_governor_snapshot(&self) -> reddb_file::WriteGovernorSnapshot {
+        reddb_file::global_write_governor().snapshot()
+    }
+
+    /// Snapshot of the process-wide emergency OOM rescue reserve & condemnation counters.
+    pub fn oom_rescue_snapshot(&self) -> OomRescueSnapshot {
+        global_oom_rescue().snapshot()
     }
 
     /// Lock-free current governor mode.
@@ -471,6 +531,29 @@ impl HardwareGovernor {
             .store(posture.shed_background_maintenance, Ordering::Relaxed);
         self.pressure_trim
             .store(posture.pressure_trim_requested, Ordering::Relaxed);
+
+        // Keep the bulk-write dirty-page governor aligned with live posture.
+        if transitioned {
+            let (dirty_ceiling, kick_window) = write_governor_params_for_mode(
+                next_mode,
+                self.memory_budget_bytes,
+                self.storage_tier,
+                self.is_serverless,
+            );
+            reddb_file::global_write_governor().reconfigure(dirty_ceiling, kick_window);
+        }
+
+        // Release emergency OOM rescue reserve under imminent OOM pressure,
+        // and opportunistically re-arm once host memory pressure clears.
+        if mem_psi_full >= 5.0 || mem_util >= 0.95 {
+            let _ = global_oom_rescue().release_reserve();
+        } else if next_mode != HardwareGreedMode::Yielding
+            && mem_util < 0.75
+            && mem_psi_some < 2.0
+            && mem_psi_full < 0.5
+        {
+            let _ = global_oom_rescue().rearm_reserve();
+        }
 
         if transitioned {
             tracing::info!(
@@ -1004,5 +1087,47 @@ mod tests {
             );
         }
         assert_eq!(gov.mode(), HardwareGreedMode::Greedy);
+    }
+
+    #[test]
+    fn write_governor_params_adapt_across_postures_and_storage_tiers() {
+        const MIB: u64 = 1024 * 1024;
+        let budget = 2 * 1024 * MIB; // 2 GiB -> base dirty ceiling 64 MiB
+
+        let (bal_c, bal_k) = write_governor_params_for_mode(
+            HardwareGreedMode::Balanced,
+            budget,
+            StorageTier::Nvme,
+            false,
+        );
+        let (grd_c, grd_k) = write_governor_params_for_mode(
+            HardwareGreedMode::Greedy,
+            budget,
+            StorageTier::Nvme,
+            false,
+        );
+        let (yld_c, yld_k) = write_governor_params_for_mode(
+            HardwareGreedMode::Yielding,
+            budget,
+            StorageTier::Nvme,
+            false,
+        );
+
+        assert_eq!(bal_c, 64 * MIB);
+        assert_eq!(grd_c, 64 * MIB);
+        assert_eq!(grd_k, 16 * MIB);
+        assert!(grd_k > bal_k);
+        assert_eq!(yld_c, 32 * MIB);
+        assert_eq!(yld_k, MIB);
+
+        // MicroSD / network storage stays at 1 MiB kick window in Balanced mode.
+        let (sd_c, sd_k) = write_governor_params_for_mode(
+            HardwareGreedMode::Balanced,
+            512 * MIB,
+            StorageTier::SdOrNetwork,
+            false,
+        );
+        assert_eq!(sd_c, 32 * MIB);
+        assert_eq!(sd_k, MIB);
     }
 }

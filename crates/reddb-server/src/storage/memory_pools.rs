@@ -23,8 +23,108 @@
 //! buffers. The ledger never holds storage locks or samples storage itself;
 //! callbacks can reserve output while the sampler waits for their read locks.
 
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Once;
+
+/// Per-thread batched accounting slack (`1 MiB`, `Wave 5F-A / M-12B`).
+///
+/// Under 32–128 thread stress, updating shared pool atomics on every small
+/// allocation/release causes severe cross-core cache-line bouncing. Accumulating
+/// signed deltas per thread up to `±THREAD_LEDGER_SLACK_BYTES` and flushing at
+/// threshold or request/batch boundaries eliminates almost all shared atomic
+/// traffic while keeping total drift strictly bounded.
+pub const THREAD_LEDGER_SLACK_BYTES: u64 = 1024 * 1024;
+
+/// Cache-line-isolated (`128 B`) atomic `u64` preventing false sharing across
+/// both x86 adjacent-line prefetch pairs (128 B) and ARM64 Graviton / Apple
+/// Silicon coherency granules.
+#[repr(align(128))]
+#[derive(Debug)]
+struct PaddedAtomicU64(AtomicU64);
+
+impl PaddedAtomicU64 {
+    const fn new(value: u64) -> Self {
+        Self(AtomicU64::new(value))
+    }
+
+    #[inline]
+    fn load(&self, order: Ordering) -> u64 {
+        self.0.load(order)
+    }
+
+    #[inline]
+    fn store(&self, value: u64, order: Ordering) {
+        self.0.store(value, order);
+    }
+
+    #[inline]
+    fn fetch_add(&self, value: u64, order: Ordering) -> u64 {
+        self.0.fetch_add(value, order)
+    }
+
+    #[inline]
+    fn fetch_update<F>(&self, set_order: Ordering, fetch_order: Ordering, f: F) -> Result<u64, u64>
+    where
+        F: FnMut(u64) -> Option<u64>,
+    {
+        self.0.fetch_update(set_order, fetch_order, f)
+    }
+
+    #[inline]
+    fn compare_exchange_weak(
+        &self,
+        current: u64,
+        new: u64,
+        success: Ordering,
+        failure: Ordering,
+    ) -> Result<u64, u64> {
+        self.0.compare_exchange_weak(current, new, success, failure)
+    }
+}
+
+static NEXT_ACCOUNTING_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Default)]
+struct ThreadPoolLedger {
+    accounting_id: u64,
+    deltas: [i64; MEMORY_POOL_COUNT],
+}
+
+impl ThreadPoolLedger {
+    const fn new() -> Self {
+        Self {
+            accounting_id: 0,
+            deltas: [0; MEMORY_POOL_COUNT],
+        }
+    }
+
+    #[inline]
+    fn slot_for(&mut self, accounting_id: u64) -> &mut [i64; MEMORY_POOL_COUNT] {
+        if self.accounting_id != accounting_id {
+            self.accounting_id = accounting_id;
+            self.deltas = [0; MEMORY_POOL_COUNT];
+        }
+        &mut self.deltas
+    }
+}
+
+thread_local! {
+    static THREAD_LEDGER: RefCell<ThreadPoolLedger> = const { RefCell::new(ThreadPoolLedger::new()) };
+}
+
+/// RAII scope guard that flushes this thread's buffered [`MemoryAccounting`]
+/// deltas back to the shared 128-byte-padded pool atomics on drop (e.g. at
+/// request or batch completion).
+pub struct ThreadLedgerGuard<'a> {
+    accounting: &'a MemoryAccounting,
+}
+
+impl Drop for ThreadLedgerGuard<'_> {
+    fn drop(&mut self) {
+        self.accounting.flush_thread_ledger();
+    }
+}
 
 use super::engine::page_cache::MIN_CACHE_CAPACITY;
 use super::memory_budget::MemoryBudget;
@@ -335,18 +435,21 @@ pub struct MemoryEnforcementSnapshot {
 /// synchronisation: no other memory is published through them.
 #[derive(Debug)]
 pub struct MemoryAccounting {
+    accounting_id: u64,
     budget: MemoryBudget,
     shares: BudgetShares,
     elastic_borrowing_enabled: bool,
-    governor_reserve_bp: AtomicU64,
+    effective_ledger_slack_bytes: u64,
+    governor_reserve_bp: PaddedAtomicU64,
     governor_borrowing_paused: AtomicBool,
     // Soft working-set targets only. Admission always uses the original budget.
-    working_set_quarters: AtomicU64,
-    used_bytes: [AtomicU64; MEMORY_POOL_COUNT],
-    admissions_denied: AtomicU64,
-    pressure_reclamations_triggered: AtomicU64,
-    pressure_bytes_reclaimed: AtomicU64,
-    high_water_bytes: AtomicU64,
+    working_set_quarters: PaddedAtomicU64,
+    used_bytes: [PaddedAtomicU64; MEMORY_POOL_COUNT],
+    admissions_denied: PaddedAtomicU64,
+    pressure_reclamations_triggered: PaddedAtomicU64,
+    pressure_bytes_reclaimed: PaddedAtomicU64,
+    high_water_bytes: PaddedAtomicU64,
+    ledger_flushes_total: PaddedAtomicU64,
     // Sampled storage plus outstanding mutation growth. This short ledger lock
     // never covers sampling or storage access: read callbacks can admit output
     // while a sampler waits for their segment lock without an ABBA deadlock.
@@ -367,20 +470,52 @@ impl MemoryAccounting {
         );
         // Serverless strictly enforces static per-pool bounds (ADR 0038 §1).
         let elastic_borrowing_enabled = shares.policy() != SERVERLESS_POLICY;
+        // Scale per-thread ledger slack down cleanly for tiny budgets and
+        // disable slack on Serverless so strict per-pool bounds never overshoot.
+        let effective_ledger_slack_bytes = if !elastic_borrowing_enabled
+            || budget.resolved_bytes < 2 * THREAD_LEDGER_SLACK_BYTES
+        {
+            0
+        } else {
+            (budget.resolved_bytes / 64).min(THREAD_LEDGER_SLACK_BYTES)
+        };
         Self {
+            accounting_id: NEXT_ACCOUNTING_ID.fetch_add(1, Ordering::Relaxed),
             budget,
             shares,
             elastic_borrowing_enabled,
-            governor_reserve_bp: AtomicU64::new(2_000),
+            effective_ledger_slack_bytes,
+            governor_reserve_bp: PaddedAtomicU64::new(2_000),
             governor_borrowing_paused: AtomicBool::new(false),
-            working_set_quarters: AtomicU64::new(4),
-            used_bytes: std::array::from_fn(|_| AtomicU64::new(0)),
-            admissions_denied: AtomicU64::new(0),
-            pressure_reclamations_triggered: AtomicU64::new(0),
-            pressure_bytes_reclaimed: AtomicU64::new(0),
-            high_water_bytes: AtomicU64::new(0),
+            working_set_quarters: PaddedAtomicU64::new(4),
+            used_bytes: std::array::from_fn(|_| PaddedAtomicU64::new(0)),
+            admissions_denied: PaddedAtomicU64::new(0),
+            pressure_reclamations_triggered: PaddedAtomicU64::new(0),
+            pressure_bytes_reclaimed: PaddedAtomicU64::new(0),
+            high_water_bytes: PaddedAtomicU64::new(0),
+            ledger_flushes_total: PaddedAtomicU64::new(0),
             admission_non_query_bytes: parking_lot::Mutex::new(0),
         }
+    }
+
+    /// Active per-thread `LEDGER_SLACK` threshold in bytes (`1 MiB` on normal
+    /// server budgets `>= 64 MiB`, `0` on Serverless or tiny `< 2 MiB` budgets).
+    #[inline]
+    pub fn effective_ledger_slack_bytes(&self) -> u64 {
+        self.effective_ledger_slack_bytes
+    }
+
+    /// Total thread-local ledger flushes committed to shared pool atomics.
+    #[inline]
+    pub fn ledger_flushes_total(&self) -> u64 {
+        self.ledger_flushes_total.load(Ordering::Relaxed)
+    }
+
+    /// Create an RAII scope guard that flushes this thread's batched ledger
+    /// deltas when dropped at request or batch completion.
+    #[inline]
+    pub fn thread_ledger_guard(&self) -> ThreadLedgerGuard<'_> {
+        ThreadLedgerGuard { accounting: self }
     }
 
     /// Whether elastic pool borrowing is enabled for this profile (`false` on Serverless).
@@ -543,10 +678,18 @@ impl MemoryAccounting {
     /// Overwrite a pool's live usage. The reporting shape for pools whose
     /// footprint is a measured total rather than a running delta.
     pub fn report(&self, pool: MemoryPool, bytes: u64) {
-        self.used_bytes[pool.index()].store(bytes, Ordering::Relaxed);
+        let id = self.accounting_id;
+        let idx = pool.index();
+        THREAD_LEDGER.with(|cell| {
+            let mut ledger = cell.borrow_mut();
+            if ledger.accounting_id == id {
+                ledger.deltas[idx] = 0;
+            }
+        });
+        self.used_bytes[idx].store(bytes, Ordering::Relaxed);
     }
 
-    /// Charge `bytes` to a pool. One relaxed fetch-add.
+    /// Charge `bytes` to a pool. One relaxed fetch-add on a 128-byte-padded atomic.
     pub fn charge(&self, pool: MemoryPool, bytes: u64) {
         self.used_bytes[pool.index()].fetch_add(bytes, Ordering::Relaxed);
     }
@@ -561,6 +704,151 @@ impl MemoryAccounting {
         let _ = slot.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
             Some(used.saturating_sub(bytes))
         });
+    }
+
+    /// High-concurrency hot-path charge backed by per-thread `±1 MiB`
+    /// `LEDGER_SLACK`. Accumulates in thread-local storage and only hits the
+    /// shared 128-byte-padded atomic when `|delta| >= effective_ledger_slack_bytes`
+    /// or when [`Self::flush_thread_ledger`] / [`ThreadLedgerGuard`] flushes.
+    pub fn charge_batched(&self, pool: MemoryPool, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let slack = self.effective_ledger_slack_bytes;
+        if slack == 0 {
+            self.charge(pool, bytes);
+            return;
+        }
+        if bytes >= slack {
+            let prev = self.take_thread_delta(pool);
+            if prev != 0 {
+                self.apply_signed_delta(pool, prev);
+                self.ledger_flushes_total.fetch_add(1, Ordering::Relaxed);
+            }
+            self.charge(pool, bytes);
+            return;
+        }
+        let flush_delta = THREAD_LEDGER.with(|cell| {
+            let mut ledger = cell.borrow_mut();
+            let deltas = ledger.slot_for(self.accounting_id);
+            let entry = &mut deltas[pool.index()];
+            *entry = entry.saturating_add(bytes as i64);
+            if entry.unsigned_abs() >= slack {
+                Some(std::mem::replace(entry, 0))
+            } else {
+                None
+            }
+        });
+        if let Some(delta) = flush_delta {
+            self.apply_signed_delta(pool, delta);
+            self.ledger_flushes_total.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// High-concurrency hot-path release paired with [`Self::charge_batched`].
+    /// Intra-request charge/release pairs cancel out in thread-local storage
+    /// with zero cross-core atomic bus traffic.
+    pub fn release_batched(&self, pool: MemoryPool, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let slack = self.effective_ledger_slack_bytes;
+        if slack == 0 {
+            self.release(pool, bytes);
+            return;
+        }
+        if bytes >= slack {
+            let prev = self.take_thread_delta(pool);
+            if prev != 0 {
+                self.apply_signed_delta(pool, prev);
+                self.ledger_flushes_total.fetch_add(1, Ordering::Relaxed);
+            }
+            self.release(pool, bytes);
+            return;
+        }
+        let flush_delta = THREAD_LEDGER.with(|cell| {
+            let mut ledger = cell.borrow_mut();
+            let deltas = ledger.slot_for(self.accounting_id);
+            let entry = &mut deltas[pool.index()];
+            *entry = entry.saturating_sub(bytes as i64);
+            if entry.unsigned_abs() >= slack {
+                Some(std::mem::replace(entry, 0))
+            } else {
+                None
+            }
+        });
+        if let Some(delta) = flush_delta {
+            self.apply_signed_delta(pool, delta);
+            self.ledger_flushes_total.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Flush all buffered per-thread `LEDGER_SLACK` deltas for this accounting
+    /// instance into the shared 128-byte-padded pool atomics. Returns the number
+    /// of pools that had non-zero deltas flushed.
+    pub fn flush_thread_ledger(&self) -> usize {
+        let id = self.accounting_id;
+        let deltas = THREAD_LEDGER.with(|cell| {
+            let mut ledger = cell.borrow_mut();
+            if ledger.accounting_id != id {
+                return [0i64; MEMORY_POOL_COUNT];
+            }
+            std::mem::replace(&mut ledger.deltas, [0i64; MEMORY_POOL_COUNT])
+        });
+        let mut flushed = 0usize;
+        for pool in MEMORY_POOLS {
+            let delta = deltas[pool.index()];
+            if delta != 0 {
+                self.apply_signed_delta(pool, delta);
+                flushed += 1;
+            }
+        }
+        if flushed > 0 {
+            self.ledger_flushes_total.fetch_add(1, Ordering::Relaxed);
+        }
+        flushed
+    }
+
+    /// Live pool usage including this thread's un-flushed `LEDGER_SLACK` delta.
+    pub fn used_bytes_with_local_slack(&self, pool: MemoryPool) -> u64 {
+        let global = self.used_bytes(pool);
+        let id = self.accounting_id;
+        let local = THREAD_LEDGER.with(|cell| {
+            let ledger = cell.borrow();
+            if ledger.accounting_id == id {
+                ledger.deltas[pool.index()]
+            } else {
+                0
+            }
+        });
+        if local >= 0 {
+            global.saturating_add(local as u64)
+        } else {
+            global.saturating_sub(local.unsigned_abs())
+        }
+    }
+
+    #[inline]
+    fn take_thread_delta(&self, pool: MemoryPool) -> i64 {
+        let id = self.accounting_id;
+        let idx = pool.index();
+        THREAD_LEDGER.with(|cell| {
+            let mut ledger = cell.borrow_mut();
+            if ledger.accounting_id == id {
+                std::mem::replace(&mut ledger.deltas[idx], 0)
+            } else {
+                0
+            }
+        })
+    }
+
+    #[inline]
+    fn apply_signed_delta(&self, pool: MemoryPool, delta: i64) {
+        if delta > 0 {
+            self.charge(pool, delta as u64);
+        } else if delta < 0 {
+            self.release(pool, delta.unsigned_abs());
+        }
     }
 
     /// Publish a completed storage sample and its still-outstanding mutation
@@ -1010,6 +1298,93 @@ mod tests {
         sl.apply_governor_posture(1_500, false);
         assert!(sl.elastic_borrowing_paused());
         assert!(!sl.try_borrow_elastic(MemoryPool::SegmentArena, 4096));
+    }
+
+    #[test]
+    fn padded_atomics_are_128_byte_aligned() {
+        assert_eq!(std::mem::align_of::<PaddedAtomicU64>(), 128);
+        assert!(std::mem::size_of::<PaddedAtomicU64>() >= 128);
+    }
+
+    #[test]
+    fn thread_ledger_slack_batches_small_deltas_and_flushes_at_1_mib_or_guard_drop() {
+        let accounting = MemoryAccounting::new(budget(GIB), DeployProfile::Embedded);
+        assert_eq!(
+            accounting.effective_ledger_slack_bytes(),
+            THREAD_LEDGER_SLACK_BYTES
+        );
+        assert_eq!(accounting.ledger_flushes_total(), 0);
+
+        {
+            let _guard = accounting.thread_ledger_guard();
+            // Intra-request charge+release pairs cancel out completely in TLS with
+            // zero shared atomic traffic.
+            for _ in 0..2_000 {
+                accounting.charge_batched(MemoryPool::QueryBuffers, 16 * 1024);
+                accounting.release_batched(MemoryPool::QueryBuffers, 16 * 1024);
+            }
+            assert_eq!(accounting.ledger_flushes_total(), 0);
+            assert_eq!(accounting.used_bytes(MemoryPool::QueryBuffers), 0);
+
+            // Net accumulation below 1 MiB stays buffered locally.
+            accounting.charge_batched(MemoryPool::SegmentArena, 512 * 1024);
+            assert_eq!(accounting.ledger_flushes_total(), 0);
+            assert_eq!(accounting.used_bytes(MemoryPool::SegmentArena), 0);
+            assert_eq!(
+                accounting.used_bytes_with_local_slack(MemoryPool::SegmentArena),
+                512 * 1024
+            );
+
+            // Crossing 1 MiB flushes automatically in a single shared atomic op.
+            accounting.charge_batched(MemoryPool::SegmentArena, 512 * 1024);
+            assert_eq!(accounting.ledger_flushes_total(), 1);
+            assert_eq!(accounting.used_bytes(MemoryPool::SegmentArena), MIB);
+
+            // Remaining 128 KiB delta flushes automatically when `_guard` drops.
+            accounting.charge_batched(MemoryPool::SegmentArena, 128 * 1024);
+            assert_eq!(accounting.used_bytes(MemoryPool::SegmentArena), MIB);
+        }
+
+        assert_eq!(accounting.ledger_flushes_total(), 2);
+        assert_eq!(
+            accounting.used_bytes(MemoryPool::SegmentArena),
+            MIB + 128 * 1024
+        );
+    }
+
+    #[test]
+    fn thread_ledger_slack_disabled_on_serverless_and_accurate_under_multithread_stress() {
+        let sl = MemoryAccounting::new(budget(256 * MIB), DeployProfile::Serverless);
+        assert_eq!(sl.effective_ledger_slack_bytes(), 0);
+        sl.charge_batched(MemoryPool::QueryBuffers, 4096);
+        assert_eq!(sl.used_bytes(MemoryPool::QueryBuffers), 4096);
+
+        let accounting =
+            std::sync::Arc::new(MemoryAccounting::new(budget(GIB), DeployProfile::Cluster));
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            let acc = std::sync::Arc::clone(&accounting);
+            handles.push(std::thread::spawn(move || {
+                let _guard = acc.thread_ledger_guard();
+                for _ in 0..1_000 {
+                    acc.charge_batched(MemoryPool::SegmentArena, 4096);
+                    acc.release_batched(MemoryPool::SegmentArena, 2048);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("worker join");
+        }
+        // 16 threads × 1,000 × net +2,048 B = 32 MiB exact, with far fewer flushes than 32,000 ops!
+        assert_eq!(
+            accounting.used_bytes(MemoryPool::SegmentArena),
+            16 * 1_000 * 2048
+        );
+        assert!(
+            accounting.ledger_flushes_total() <= 64,
+            "expected <= 64 shared flushes for 32,000 batched ops, got {}",
+            accounting.ledger_flushes_total()
+        );
     }
 
     proptest::proptest! {

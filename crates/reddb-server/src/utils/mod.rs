@@ -6,6 +6,7 @@ pub mod hardware_envelope;
 pub mod hardware_governor;
 pub mod hex;
 pub mod json;
+pub mod oom_rescue;
 pub mod time;
 
 pub use env_secret::{conflicting_secret_env, env_with_file_fallback};
@@ -18,4 +19,9 @@ pub use hardware_governor::{
     HardwareGreedMode,
 };
 pub use hex::{to_hex, to_hex_prefix};
+pub use oom_rescue::{
+    check_current_statement_not_condemned, condemn_current_statement, global_oom_rescue,
+    install_statement_condemnation, is_current_statement_condemned, OomRescue, OomRescueSnapshot,
+    StatementCondemnationGuard, StatementCondemnationToken,
+};
 pub use time::{now_unix_millis, now_unix_nanos, now_unix_secs};
