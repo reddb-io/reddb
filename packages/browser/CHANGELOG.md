@@ -1,5 +1,11 @@
 # @reddb-io/browser
 
+## 1.62.1
+
+### Patch Changes
+
+- [#3502](https://github.com/reddb-io/reddb/pull/3502) [`b0b7907`](https://github.com/reddb-io/reddb/commit/b0b79075e7b461700138a41bbec7bf3de916f76a) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Gate cluster range-owner sweep guards behind `#[cfg(not(target_family = "wasm"))]` so `reddb-io-ffi` and `@reddb-io/browser` build cleanly for `wasm32-wasip1`, and update browser parity assertions for ADR 0087 (`CollectionModel::Stream`).
+
 ## 1.62.0
 
 ## 1.61.15
