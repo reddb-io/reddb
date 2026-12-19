@@ -1,17 +1,17 @@
-//! Live hardware resource-saturation and replication projection-efficiency
-//! telemetry rendered on `GET /metrics`.
+//! Live hardware resource-saturation, `HardwareEnvelope` / `AutoTuningPlan`,
+//! and replication projection-efficiency telemetry rendered on `GET /metrics`.
 //!
-//! Zero unsafe code, best-effort Linux cgroup v2/v1 and `/proc/self` sampling,
-//! and cross-platform `MemoryAccounting` + `PrimaryReplication` counters.
+//! Single-source cgroup CPU quota & hardware envelope detection is delegated to
+//! [`RedDBRuntime::hardware_envelope`] / [`crate::utils::cgroup_cpu`]. Zero
+//! unsafe code; best-effort Linux cgroup v2/v1 and `/proc/self` sampling.
 
 use std::fmt::Write as _;
 
 use crate::runtime::RedDBRuntime;
 
-/// Parsed cgroup CPU quota + usage counters.
+/// Parsed live cgroup CPU usage & throttle counters (seconds).
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
-pub(crate) struct CgroupCpuSample {
-    pub effective_vcpus: f64,
+pub(crate) struct CgroupCpuUsageSample {
     pub usage_seconds: Option<f64>,
     pub throttled_seconds: Option<f64>,
 }
@@ -24,25 +24,10 @@ pub(crate) struct ProcessIoSample {
     pub write_syscalls: u64,
 }
 
-/// Parse cgroup v2 `cpu.max` (`"<quota> <period>"` or `"max <period>"`).
-pub(crate) fn parse_cgroup_v2_cpu_max(content: &str) -> Option<f64> {
-    let mut parts = content.split_whitespace();
-    let quota = parts.next()?;
-    let period = parts.next()?.parse::<f64>().ok()?;
-    if quota == "max" || period <= 0.0 {
-        return None;
-    }
-    let quota_val = quota.parse::<f64>().ok()?;
-    if quota_val <= 0.0 {
-        return None;
-    }
-    Some(quota_val / period)
-}
-
 /// Parse cgroup v2 `cpu.stat` (`usage_usec`, `throttled_usec`).
-pub(crate) fn parse_cgroup_v2_cpu_stat(content: &str) -> (Option<f64>, Option<f64>) {
-    let mut usage_secs = None;
-    let mut throttled_secs = None;
+pub(crate) fn parse_cgroup_v2_cpu_stat(content: &str) -> CgroupCpuUsageSample {
+    let mut usage_seconds = None;
+    let mut throttled_seconds = None;
     for line in content.lines() {
         let mut parts = line.split_whitespace();
         let Some(key) = parts.next() else {
@@ -52,12 +37,15 @@ pub(crate) fn parse_cgroup_v2_cpu_stat(content: &str) -> (Option<f64>, Option<f6
             continue;
         };
         match key {
-            "usage_usec" => usage_secs = Some(val as f64 / 1_000_000.0),
-            "throttled_usec" => throttled_secs = Some(val as f64 / 1_000_000.0),
+            "usage_usec" => usage_seconds = Some(val as f64 / 1_000_000.0),
+            "throttled_usec" => throttled_seconds = Some(val as f64 / 1_000_000.0),
             _ => {}
         }
     }
-    (usage_secs, throttled_secs)
+    CgroupCpuUsageSample {
+        usage_seconds,
+        throttled_seconds,
+    }
 }
 
 /// Parse Linux `/proc/self/io` (`read_bytes`, `write_bytes`, `syscw`).
@@ -101,54 +89,17 @@ pub(crate) fn parse_proc_self_vm_rss_bytes(content: &str) -> Option<u64> {
     None
 }
 
-fn host_logical_vcpus() -> f64 {
-    std::thread::available_parallelism()
-        .map(|n| n.get() as f64)
-        .unwrap_or(1.0)
-}
-
 #[cfg(target_os = "linux")]
-fn sample_cgroup_cpu() -> CgroupCpuSample {
-    let host_vcpus = host_logical_vcpus();
-    let quota_vcpus = std::fs::read_to_string("/sys/fs/cgroup/cpu.max")
-        .ok()
-        .and_then(|s| parse_cgroup_v2_cpu_max(&s))
-        .or_else(|| {
-            let quota = std::fs::read_to_string("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")
-                .ok()?
-                .trim()
-                .parse::<i64>()
-                .ok()?;
-            let period = std::fs::read_to_string("/sys/fs/cgroup/cpu/cpu.cfs_period_us")
-                .ok()?
-                .trim()
-                .parse::<i64>()
-                .ok()?;
-            if quota > 0 && period > 0 {
-                Some(quota as f64 / period as f64)
-            } else {
-                None
-            }
-        });
-    let effective_vcpus = quota_vcpus.map_or(host_vcpus, |q| q.min(host_vcpus).max(0.01));
-    let (usage_seconds, throttled_seconds) = std::fs::read_to_string("/sys/fs/cgroup/cpu.stat")
+fn sample_cgroup_cpu_usage() -> CgroupCpuUsageSample {
+    std::fs::read_to_string("/sys/fs/cgroup/cpu.stat")
         .ok()
         .map(|s| parse_cgroup_v2_cpu_stat(&s))
-        .unwrap_or((None, None));
-    CgroupCpuSample {
-        effective_vcpus,
-        usage_seconds,
-        throttled_seconds,
-    }
+        .unwrap_or_default()
 }
 
 #[cfg(not(target_os = "linux"))]
-fn sample_cgroup_cpu() -> CgroupCpuSample {
-    CgroupCpuSample {
-        effective_vcpus: host_logical_vcpus(),
-        usage_seconds: None,
-        throttled_seconds: None,
-    }
+fn sample_cgroup_cpu_usage() -> CgroupCpuUsageSample {
+    CgroupCpuUsageSample::default()
 }
 
 #[cfg(target_os = "linux")]
@@ -209,8 +160,9 @@ fn sample_process_io() -> Option<ProcessIoSample> {
     None
 }
 
-/// Render live hardware-saturation, memory-pool, and primary projection metrics
-/// in Prometheus / OpenMetrics text format.
+/// Render live hardware-saturation, `HardwareEnvelope` / `AutoTuningPlan`,
+/// memory-pool, and primary projection metrics in Prometheus / OpenMetrics
+/// text format.
 pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime) {
     runtime.refresh_memory_accounting();
     let accounting = runtime.memory_accounting();
@@ -352,7 +304,10 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         enforcement.pressure_bytes_reclaimed
     );
 
-    let cpu = sample_cgroup_cpu();
+    // Boot-probed HardwareEnvelope and derived AutoTuningPlan (single source of truth).
+    let envelope = runtime.hardware_envelope();
+    let plan = runtime.auto_tuning_plan();
+
     let _ = writeln!(
         body,
         "# HELP reddb_resource_effective_vcpus Effective vCPU ceiling derived from cgroup quota or host logical CPUs."
@@ -361,10 +316,131 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
     let _ = writeln!(
         body,
         "reddb_resource_effective_vcpus {:.3}",
-        cpu.effective_vcpus
+        envelope.effective_vcpus
     );
 
-    if let Some(usage_secs) = cpu.usage_seconds {
+    let _ = writeln!(
+        body,
+        "# HELP reddb_resource_physical_cpus Host logical CPU count reported by the OS."
+    );
+    let _ = writeln!(body, "# TYPE reddb_resource_physical_cpus gauge");
+    let _ = writeln!(
+        body,
+        "reddb_resource_physical_cpus {}",
+        envelope.physical_cpus
+    );
+
+    let _ = writeln!(
+        body,
+        "# HELP reddb_resource_hardware_envelope_info Boot-probed storage tier, filesystem family, and CPU quota source."
+    );
+    let _ = writeln!(body, "# TYPE reddb_resource_hardware_envelope_info gauge");
+    let _ = writeln!(
+        body,
+        "reddb_resource_hardware_envelope_info{{storage_tier=\"{}\",fs_kind=\"{}\",cpu_quota_source=\"{}\"}} 1",
+        envelope.storage_tier.as_str(),
+        envelope.fs_kind.as_str(),
+        envelope.cpu_quota_source_str()
+    );
+
+    let _ = writeln!(
+        body,
+        "# HELP reddb_resource_storage_baseline_fsync_microseconds Boot-probed preallocated 4 KiB sync_data() latency in microseconds."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_resource_storage_baseline_fsync_microseconds gauge"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_resource_storage_baseline_fsync_microseconds {}",
+        envelope.baseline_fsync_us
+    );
+
+    let _ = writeln!(
+        body,
+        "# HELP reddb_resource_storage_hw_queues Detected backing block-device multi-queue count."
+    );
+    let _ = writeln!(body, "# TYPE reddb_resource_storage_hw_queues gauge");
+    let _ = writeln!(
+        body,
+        "reddb_resource_storage_hw_queues {}",
+        envelope.hw_queues
+    );
+
+    let _ = writeln!(
+        body,
+        "# HELP reddb_resource_storage_available_bytes Available free disk space on the data volume in bytes."
+    );
+    let _ = writeln!(body, "# TYPE reddb_resource_storage_available_bytes gauge");
+    let _ = writeln!(
+        body,
+        "reddb_resource_storage_available_bytes {}",
+        envelope.available_disk_bytes
+    );
+
+    let _ = writeln!(
+        body,
+        "# HELP reddb_resource_autotune_wal_lanes Hardware-derived parallel striped WAL lane count."
+    );
+    let _ = writeln!(body, "# TYPE reddb_resource_autotune_wal_lanes gauge");
+    let _ = writeln!(body, "reddb_resource_autotune_wal_lanes {}", plan.wal_lanes);
+
+    let _ = writeln!(
+        body,
+        "# HELP reddb_resource_autotune_tokio_workers Hardware-derived Tokio runtime worker count."
+    );
+    let _ = writeln!(body, "# TYPE reddb_resource_autotune_tokio_workers gauge");
+    let _ = writeln!(
+        body,
+        "reddb_resource_autotune_tokio_workers {}",
+        plan.tokio_workers
+    );
+
+    let _ = writeln!(
+        body,
+        "# HELP reddb_resource_autotune_io_execution_workers Hardware-derived synchronous execution worker permits."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_resource_autotune_io_execution_workers gauge"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_resource_autotune_io_execution_workers {}",
+        plan.io_execution_workers
+    );
+
+    let _ = writeln!(
+        body,
+        "# HELP reddb_resource_autotune_replication_wal_buffer_bytes Hardware-derived in-memory replication WAL catch-up buffer ceiling."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_resource_autotune_replication_wal_buffer_bytes gauge"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_resource_autotune_replication_wal_buffer_bytes {}",
+        plan.replication_wal_buffer_bytes
+    );
+
+    let _ = writeln!(
+        body,
+        "# HELP reddb_resource_autotune_cluster_shipper_concurrency Hardware-derived parallel shard replication shipper concurrency."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_resource_autotune_cluster_shipper_concurrency gauge"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_resource_autotune_cluster_shipper_concurrency {}",
+        plan.cluster_shipper_concurrency
+    );
+
+    let cpu_usage = sample_cgroup_cpu_usage();
+    if let Some(usage_secs) = cpu_usage.usage_seconds {
         let _ = writeln!(
             body,
             "# HELP reddb_resource_cgroup_cpu_usage_seconds_total Cumulative cgroup CPU time consumed in seconds."
@@ -379,7 +455,7 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
             usage_secs
         );
     }
-    if let Some(throttled_secs) = cpu.throttled_seconds {
+    if let Some(throttled_secs) = cpu_usage.throttled_seconds {
         let _ = writeln!(
             body,
             "# HELP reddb_resource_cgroup_cpu_throttled_seconds_total Cumulative cgroup CPU throttled time in seconds."
@@ -533,15 +609,15 @@ mod tests {
     use crate::api::RedDBOptions;
 
     #[test]
-    fn parses_cgroup_v2_cpu_max_and_stat() {
-        assert_eq!(parse_cgroup_v2_cpu_max("200000 100000\n"), Some(2.0));
-        assert_eq!(parse_cgroup_v2_cpu_max("150000 100000"), Some(1.5));
-        assert_eq!(parse_cgroup_v2_cpu_max("max 100000\n"), None);
+    fn parses_cgroup_v2_cpu_stat() {
         assert_eq!(
             parse_cgroup_v2_cpu_stat(
                 "usage_usec 1250000\nuser_usec 900000\nsystem_usec 350000\nthrottled_usec 42000\n"
             ),
-            (Some(1.25), Some(0.042))
+            CgroupCpuUsageSample {
+                usage_seconds: Some(1.25),
+                throttled_seconds: Some(0.042),
+            }
         );
     }
 
@@ -566,7 +642,7 @@ mod tests {
     }
 
     #[test]
-    fn render_resource_metrics_emits_memory_and_cpu_series() {
+    fn render_resource_metrics_emits_hardware_envelope_and_autotune_series() {
         let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
         let mut out = String::new();
         render_resource_metrics(&mut out, &runtime);
@@ -574,5 +650,13 @@ mod tests {
         assert!(out.contains("reddb_resource_memory_utilization_ratio "));
         assert!(out.contains("reddb_resource_memory_pool_used_bytes{pool=\"page_cache\"} "));
         assert!(out.contains("reddb_resource_effective_vcpus "));
+        assert!(out.contains("reddb_resource_physical_cpus "));
+        assert!(out.contains("reddb_resource_hardware_envelope_info{storage_tier=\""));
+        assert!(out.contains("reddb_resource_storage_baseline_fsync_microseconds "));
+        assert!(out.contains("reddb_resource_storage_hw_queues "));
+        assert!(out.contains("reddb_resource_autotune_wal_lanes "));
+        assert!(out.contains("reddb_resource_autotune_tokio_workers "));
+        assert!(out.contains("reddb_resource_autotune_replication_wal_buffer_bytes "));
+        assert!(out.contains("reddb_resource_autotune_cluster_shipper_concurrency "));
     }
 }
