@@ -12,6 +12,16 @@ const PROB_SKETCH_STATE_PREFIX: &str = "probabilistic.sketch.";
 const PROB_FILTER_STATE_PREFIX: &str = "probabilistic.filter.";
 const PROB_ENCODING_MARKER_KEY: &str = "probabilistic.state_encoding";
 const PROB_STATE_KIND_FIELD: &str = "prob_kind";
+const PROB_STATE_VERSION_FIELD: &str = "prob_version";
+
+fn prob_model_for_kind_tag(kind_tag: &str) -> Option<crate::catalog::CollectionModel> {
+    match kind_tag {
+        "hll" => Some(crate::catalog::CollectionModel::Hll),
+        "sketch" => Some(crate::catalog::CollectionModel::Sketch),
+        "filter" => Some(crate::catalog::CollectionModel::Filter),
+        _ => None,
+    }
+}
 
 fn prob_kind_tag_for_prefix(prefix: &str) -> Option<&'static str> {
     match prefix {
@@ -101,13 +111,14 @@ enum ProbabilisticReadProjection {
 struct ProbabilisticStateEntry {
     name: String,
     bytes: Vec<u8>,
-    migrated_from_legacy_hex: bool,
 }
 
 impl RedDBRuntime {
     pub(crate) fn load_probabilistic_state(&self) -> RedDBResult<()> {
+        // 1. Read-only backward-compatibility fallback for legacy databases that
+        //    persisted probabilistic blobs in `red.config`. Never write new
+        //    probabilistic state back into `red.config`.
         let reject_legacy_hex = self.probabilistic_raw_encoding_marker()?;
-        let mut migrated_legacy_hex = false;
         {
             let entries = self.latest_probabilistic_state_entries(
                 PROB_HLL_STATE_PREFIX,
@@ -118,21 +129,13 @@ impl RedDBRuntime {
                 probabilistic_write(&self.inner.probabilistic.hlls, "probabilistic HLL store");
             for entry in entries {
                 let Some(hll) = crate::storage::primitives::hyperloglog::HyperLogLog::from_bytes(
-                    entry.bytes.clone(),
+                    entry.bytes,
                 ) else {
                     return Err(RedDBError::Internal(format!(
                         "invalid persisted HLL state for '{}'",
                         entry.name
                     )));
                 };
-                if entry.migrated_from_legacy_hex {
-                    self.persist_probabilistic_config_blob(
-                        PROB_HLL_STATE_PREFIX,
-                        &entry.name,
-                        &entry.bytes,
-                    )?;
-                    migrated_legacy_hex = true;
-                }
                 hlls.insert(entry.name, hll);
             }
         }
@@ -158,14 +161,6 @@ impl RedDBRuntime {
                             entry.name
                         ))
                     })?;
-                if entry.migrated_from_legacy_hex {
-                    self.persist_probabilistic_config_blob(
-                        PROB_SKETCH_STATE_PREFIX,
-                        &entry.name,
-                        &entry.bytes,
-                    )?;
-                    migrated_legacy_hex = true;
-                }
                 sketches.insert(entry.name, sketch);
             }
         }
@@ -190,32 +185,18 @@ impl RedDBRuntime {
                         entry.name
                     ))
                 })?;
-                if entry.migrated_from_legacy_hex {
-                    self.persist_probabilistic_config_blob(
-                        PROB_FILTER_STATE_PREFIX,
-                        &entry.name,
-                        &entry.bytes,
-                    )?;
-                    migrated_legacy_hex = true;
-                }
                 filters.insert(entry.name, filter);
             }
         }
 
-        if migrated_legacy_hex {
-            self.persist_probabilistic_encoding_marker()?;
-        }
-        // Replay local probabilistic WAL deltas against the `red.config` base
-        // BEFORE overlaying cluster-replicated collection rows. In cluster mode,
-        // a node that previously owned or checkpointed a probabilistic range can
-        // still carry an older `PROB_WAL_OP_SNAPSHOT` in its local WAL even after
-        // receiving newer quorum-replicated collection rows from another owner;
-        // applying local WAL deltas second would rewind in-memory HLL/Sketch/Filter
-        // state back to the stale local snapshot. Standalone and primary-replica
-        // databases have no `probabilistic_state` collection rows, so the overlay
-        // is a no-op there.
-        self.apply_replayed_probabilistic_deltas()?;
+        // 2. Load authoritative state from each probabilistic structure's own
+        //    collection (`<name>`), overriding any legacy `red.config` fallback.
         self.load_probabilistic_collection_states()?;
+        // 3. Apply standalone post-checkpoint probabilistic WAL deltas on top
+        //    of the collection base. In cluster mode, mutations persist directly
+        //    into the replicated collection and never write local probabilistic
+        //    WAL deltas, so this is a no-op there.
+        self.apply_replayed_probabilistic_deltas()?;
         Ok(())
     }
 
@@ -259,7 +240,7 @@ impl RedDBRuntime {
             let Some(manager) = store.get_collection(&coll_name) else {
                 continue;
             };
-            let mut latest: Option<((u64, u64), String, Vec<u8>)> = None;
+            let mut latest: Option<((u64, u64, u64), String, Vec<u8>)> = None;
             manager.try_for_each_entity(usize::MAX, |entity| {
                 if !crate::storage::SegmentManager::scan_entity_visible(None, entity) {
                     return true;
@@ -273,11 +254,15 @@ impl RedDBRuntime {
                 let Some(Value::Blob(bytes)) = row.get_field("value") else {
                     return true;
                 };
+                let version = match row.get_field(PROB_STATE_VERSION_FIELD) {
+                    Some(Value::UnsignedInteger(v)) => *v,
+                    Some(Value::Integer(v)) if *v > 0 => *v as u64,
+                    _ => 0,
+                };
                 let id = entity.id.raw();
-                // Cluster entity IDs pack `(node_id << 48) | monotonic_seq`.
-                // Compare by monotonic sequence first so an older row written by a
-                // higher-numbered node cannot beat a newer row from a lower node.
-                let order_key = (id & ((1u64 << 48) - 1), id);
+                // Prefer monotonic logical state version first, then monotonic
+                // cluster entity sequence (`id & ((1 << 48) - 1)`), then raw id.
+                let order_key = (version, id & ((1u64 << 48) - 1), id);
                 if latest.as_ref().is_none_or(|(prev, _, _)| order_key > *prev) {
                     latest = Some((order_key, kind.to_string(), bytes.clone()));
                 }
@@ -517,11 +502,7 @@ impl RedDBRuntime {
                 continue;
             };
             match value {
-                Value::Blob(bytes) => entries.push(ProbabilisticStateEntry {
-                    name,
-                    bytes,
-                    migrated_from_legacy_hex: false,
-                }),
+                Value::Blob(bytes) => entries.push(ProbabilisticStateEntry { name, bytes }),
                 Value::Text(_) if reject_legacy_hex => {
                     return Err(RedDBError::Internal(format!(
                         "legacy hex-encoded {kind} state for '{name}' is rejected after probabilistic state migrated to raw bytes"
@@ -533,11 +514,7 @@ impl RedDBRuntime {
                             "invalid legacy hex-encoded {kind} state for '{name}': {err}"
                         ))
                     })?;
-                    entries.push(ProbabilisticStateEntry {
-                        name,
-                        bytes,
-                        migrated_from_legacy_hex: true,
-                    });
+                    entries.push(ProbabilisticStateEntry { name, bytes });
                 }
                 _ => {}
             }
@@ -574,30 +551,14 @@ impl RedDBRuntime {
         Ok(latest.map(|(_, is_raw)| is_raw).unwrap_or(false))
     }
 
-    fn persist_probabilistic_config_blob(
-        &self,
-        prefix: &str,
-        name: &str,
-        bytes: &[u8],
-    ) -> RedDBResult<()> {
-        let key = format!("{prefix}{}", hex::encode(name.as_bytes()));
-        self.compact_config_key(&key)?;
-        self.insert_config_value(&key, Value::Blob(bytes.to_vec()))?;
-        self.persist_probabilistic_encoding_marker()?;
-        Ok(())
-    }
-
     fn persist_probabilistic_blob(
         &self,
         prefix: &str,
         name: &str,
         bytes: &[u8],
     ) -> RedDBResult<()> {
-        self.persist_probabilistic_config_blob(prefix, name, bytes)?;
-        if self.has_cluster_coordinator() {
-            if let Some(kind_tag) = prob_kind_tag_for_prefix(prefix) {
-                self.persist_probabilistic_collection_state(kind_tag, name, bytes)?;
-            }
+        if let Some(kind_tag) = prob_kind_tag_for_prefix(prefix) {
+            self.persist_probabilistic_collection_state(kind_tag, name, bytes)?;
         }
         Ok(())
     }
@@ -609,13 +570,30 @@ impl RedDBRuntime {
         bytes: &[u8],
     ) -> RedDBResult<()> {
         let store = self.inner.db.snapshot().store();
-        let Some(manager) = store.get_collection(name) else {
-            return Ok(());
+        let manager = match store.get_collection(name) {
+            Some(manager) => manager,
+            None => {
+                let Some(model) = prob_model_for_kind_tag(kind_tag) else {
+                    return Ok(());
+                };
+                self.create_probabilistic_catalog_entry(name, model)?;
+                let Some(manager) = self.inner.db.snapshot().store().get_collection(name) else {
+                    return Ok(());
+                };
+                manager
+            }
         };
         let mut old_ids = Vec::new();
+        let mut max_version = 0u64;
         manager.try_for_each_entity(usize::MAX, |entity| {
             if let EntityData::Row(row) = &entity.data {
                 if row.get_field(PROB_STATE_KIND_FIELD).is_some() {
+                    let version = match row.get_field(PROB_STATE_VERSION_FIELD) {
+                        Some(Value::UnsignedInteger(v)) => *v,
+                        Some(Value::Integer(v)) if *v > 0 => *v as u64,
+                        _ => 0,
+                    };
+                    max_version = max_version.max(version);
                     old_ids.push(entity.id);
                 }
             }
@@ -630,6 +608,7 @@ impl RedDBRuntime {
                 "probabilistic_state",
             )?;
         }
+        let next_version = max_version.saturating_add(1);
         let entity = UnifiedEntity::new(
             EntityId::new(0),
             EntityKind::TableRow {
@@ -644,6 +623,10 @@ impl RedDBRuntime {
                         (
                             PROB_STATE_KIND_FIELD.to_string(),
                             Value::text(kind_tag.to_string()),
+                        ),
+                        (
+                            PROB_STATE_VERSION_FIELD.to_string(),
+                            Value::UnsignedInteger(next_version),
                         ),
                         ("value".to_string(), Value::Blob(bytes.to_vec())),
                     ]
@@ -665,14 +648,22 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    fn delete_probabilistic_blob(&self, prefix: &str, name: &str) -> RedDBResult<()> {
+    /// Remove any legacy `probabilistic.*` row from `red.config` if an upgraded
+    /// database still had one, without inserting new rows into `red.config`.
+    fn cleanup_legacy_probabilistic_config_key(&self, prefix: &str, name: &str) -> RedDBResult<()> {
         let key = format!("{prefix}{}", hex::encode(name.as_bytes()));
         self.compact_config_key(&key)?;
-        self.insert_config_value(&key, Value::Null)?;
         Ok(())
     }
 
     pub(crate) fn persist_probabilistic_snapshots(&self) -> RedDBResult<()> {
+        // In cluster mode every probabilistic mutation is already persisted
+        // atomically to its own replicated collection on the range owner and
+        // quorum-replicated to mirrors. Local checkpoints must never mutate
+        // replicated cluster collections or write blobs into `red.config`.
+        if self.has_cluster_coordinator() {
+            return Ok(());
+        }
         let replayed_names = self.inner.probabilistic.replayed_names.lock().clone();
         for (kind, name) in replayed_names {
             let (prefix, present) = match kind {
@@ -696,7 +687,8 @@ impl RedDBRuntime {
             };
             if !present {
                 self.append_probabilistic_drop_delta(kind, &name)?;
-                self.delete_probabilistic_blob(prefix, &name)?;
+                let _ = self.drop_probabilistic_catalog_entry(&name);
+                self.cleanup_legacy_probabilistic_config_key(prefix, &name)?;
             }
         }
         let hll_snapshots: Vec<(String, Vec<u8>)> = {
@@ -712,7 +704,8 @@ impl RedDBRuntime {
             if std::env::var_os("REDDB_TEST_EXIT_AFTER_PROBABILISTIC_SNAPSHOT_WAL").is_some() {
                 std::process::exit(213);
             }
-            self.persist_probabilistic_config_blob(PROB_HLL_STATE_PREFIX, &name, &bytes)?;
+            self.persist_probabilistic_collection_state("hll", &name, &bytes)?;
+            self.cleanup_legacy_probabilistic_config_key(PROB_HLL_STATE_PREFIX, &name)?;
             #[cfg(test)]
             if std::env::var_os("REDDB_TEST_EXIT_AFTER_PROBABILISTIC_SNAPSHOT_BLOB").is_some() {
                 std::process::exit(214);
@@ -731,7 +724,8 @@ impl RedDBRuntime {
         };
         for (name, bytes) in sketch_snapshots {
             self.append_probabilistic_snapshot_delta(PROB_WAL_KIND_SKETCH, &name, bytes.clone())?;
-            self.persist_probabilistic_config_blob(PROB_SKETCH_STATE_PREFIX, &name, &bytes)?;
+            self.persist_probabilistic_collection_state("sketch", &name, &bytes)?;
+            self.cleanup_legacy_probabilistic_config_key(PROB_SKETCH_STATE_PREFIX, &name)?;
         }
 
         let filter_snapshots: Vec<(String, Vec<u8>)> = {
@@ -746,7 +740,8 @@ impl RedDBRuntime {
         };
         for (name, bytes) in filter_snapshots {
             self.append_probabilistic_snapshot_delta(PROB_WAL_KIND_FILTER, &name, bytes.clone())?;
-            self.persist_probabilistic_config_blob(PROB_FILTER_STATE_PREFIX, &name, &bytes)?;
+            self.persist_probabilistic_collection_state("filter", &name, &bytes)?;
+            self.cleanup_legacy_probabilistic_config_key(PROB_FILTER_STATE_PREFIX, &name)?;
         }
 
         Ok(())
@@ -790,6 +785,13 @@ impl RedDBRuntime {
         name: &str,
         operands: Vec<Vec<u8>>,
     ) -> RedDBResult<()> {
+        // In cluster mode every probabilistic mutation is persisted directly to
+        // its own replicated collection in the engine WAL and quorum-replicated
+        // across mirrors. Skipping the node-local probabilistic delta WAL avoids
+        // stale local WAL snapshots rewinding newer replicated state on reboot.
+        if self.has_cluster_coordinator() {
+            return Ok(());
+        }
         self.inner
             .db.snapshot()
             .store()
@@ -914,10 +916,12 @@ impl RedDBRuntime {
             };
             if let Some(bytes) = bytes {
                 self.append_probabilistic_snapshot_delta(kind, &name, bytes.clone())?;
-                self.persist_probabilistic_config_blob(prefix, &name, &bytes)?;
+                self.persist_probabilistic_blob(prefix, &name, &bytes)?;
+                self.cleanup_legacy_probabilistic_config_key(prefix, &name)?;
             } else {
                 self.append_probabilistic_drop_delta(kind, &name)?;
-                self.delete_probabilistic_blob(prefix, &name)?;
+                let _ = self.drop_probabilistic_catalog_entry(&name);
+                self.cleanup_legacy_probabilistic_config_key(prefix, &name)?;
             }
         }
         Ok(())
@@ -1038,14 +1042,6 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    fn persist_probabilistic_encoding_marker(&self) -> RedDBResult<()> {
-        self.compact_config_key(PROB_ENCODING_MARKER_KEY)?;
-        self.insert_config_value(
-            PROB_ENCODING_MARKER_KEY,
-            Value::text(PROB_ENCODING_RAW_V1.to_string()),
-        )
-    }
-
     fn compact_config_key(&self, key: &str) -> RedDBResult<()> {
         let store = self.inner.db.snapshot().store();
         let Some(manager) = store.get_collection("red.config") else {
@@ -1069,40 +1065,6 @@ impl RedDBRuntime {
                 "probabilistic_state",
             )?;
         }
-        Ok(())
-    }
-
-    fn insert_config_value(&self, key: &str, value: Value) -> RedDBResult<()> {
-        let store = self.inner.db.snapshot().store();
-        let _ = store.get_or_create_collection("red.config");
-        let entity = UnifiedEntity::new(
-            EntityId::new(0),
-            EntityKind::TableRow {
-                table: std::sync::Arc::from("red.config"),
-                row_id: 0,
-            },
-            EntityData::Row(crate::storage::RowData {
-                columns: Vec::new(),
-                named: Some(Box::new(
-                    [
-                        ("key".to_string(), Value::text(key.to_string())),
-                        ("value".to_string(), value),
-                    ]
-                    .into_iter()
-                    .collect(),
-                )),
-                schema: None,
-            }),
-        );
-        let id = store
-            .insert_auto("red.config", entity)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        self.cdc_emit(
-            crate::replication::cdc::ChangeOperation::Insert,
-            "red.config",
-            id.raw(),
-            "probabilistic_state",
-        )?;
         Ok(())
     }
 
@@ -1299,8 +1261,14 @@ impl RedDBRuntime {
                         hll.as_bytes().to_vec(),
                     )?;
                 }
-                if persist_legacy {
-                    self.persist_probabilistic_blob(PROB_HLL_STATE_PREFIX, name, hll.as_bytes())?;
+                if persist_legacy && !self.has_cluster_coordinator() {
+                    // Cluster DDL runs independently on every node; never insert
+                    // an unreplicated local empty row into the replicated range
+                    // collection during CREATE (mirrors would accumulate orphan
+                    // empty rows with divergent local EntityIds). In standalone
+                    // and primary-replica modes, store the initial empty state
+                    // directly in the HLL's own collection (never `red.config`).
+                    self.persist_probabilistic_collection_state("hll", name, hll.as_bytes())?;
                 }
                 hlls.insert(name.clone(), hll);
                 Ok(RuntimeQueryResult::ok_message(
@@ -1522,7 +1490,7 @@ impl RedDBRuntime {
                     self.append_probabilistic_drop_delta(PROB_WAL_KIND_HLL, name)?;
                 }
                 if persist_legacy {
-                    self.delete_probabilistic_blob(PROB_HLL_STATE_PREFIX, name)?;
+                    self.cleanup_legacy_probabilistic_config_key(PROB_HLL_STATE_PREFIX, name)?;
                 }
                 Ok(RuntimeQueryResult::ok_message(
                     raw_query.to_string(),
@@ -1569,9 +1537,9 @@ impl RedDBRuntime {
                         sketch.as_bytes(),
                     )?;
                 }
-                if persist_legacy {
-                    self.persist_probabilistic_blob(
-                        PROB_SKETCH_STATE_PREFIX,
+                if persist_legacy && !self.has_cluster_coordinator() {
+                    self.persist_probabilistic_collection_state(
+                        "sketch",
                         name,
                         &sketch.as_bytes(),
                     )?;
@@ -1744,7 +1712,7 @@ impl RedDBRuntime {
                     self.append_probabilistic_drop_delta(PROB_WAL_KIND_SKETCH, name)?;
                 }
                 if persist_legacy {
-                    self.delete_probabilistic_blob(PROB_SKETCH_STATE_PREFIX, name)?;
+                    self.cleanup_legacy_probabilistic_config_key(PROB_SKETCH_STATE_PREFIX, name)?;
                 }
                 Ok(RuntimeQueryResult::ok_message(
                     raw_query.to_string(),
@@ -1788,9 +1756,9 @@ impl RedDBRuntime {
                         filter.as_bytes(),
                     )?;
                 }
-                if persist_legacy {
-                    self.persist_probabilistic_blob(
-                        PROB_FILTER_STATE_PREFIX,
+                if persist_legacy && !self.has_cluster_coordinator() {
+                    self.persist_probabilistic_collection_state(
+                        "filter",
                         name,
                         &filter.as_bytes(),
                     )?;
@@ -1960,7 +1928,7 @@ impl RedDBRuntime {
                     self.append_probabilistic_drop_delta(PROB_WAL_KIND_FILTER, name)?;
                 }
                 if persist_legacy {
-                    self.delete_probabilistic_blob(PROB_FILTER_STATE_PREFIX, name)?;
+                    self.cleanup_legacy_probabilistic_config_key(PROB_FILTER_STATE_PREFIX, name)?;
                 }
                 Ok(RuntimeQueryResult::ok_message(
                     raw_query.to_string(),
@@ -2363,15 +2331,40 @@ mod recovery_tests {
     }
 
     #[test]
-    fn replicated_probabilistic_collection_state_survives_stale_local_wal_snapshot_on_restart() {
+    fn probabilistic_state_persists_in_own_collection_without_polluting_red_config() {
         let directory = tempfile::tempdir().expect("temporary database");
         let path = directory.path().join("data.rdb");
         let options = RedDBOptions::persistent(&path)
             .with_memory_budget(64 * 1024 * 1024)
             .with_bounded_disk_residency(true);
 
-        // Phase 1-3: Node creates probabilistic structures and records older local WAL
-        // state (`sketch=15`, `filter={evt-freeze}`, `hll={t1,t2,t3}`).
+        let assert_red_config_clean = |rt: &RedDBRuntime| {
+            let store = rt.inner.db.snapshot().store();
+            if let Some(manager) = store.get_collection("red.config") {
+                let mut polluted = Vec::new();
+                manager
+                    .try_for_each_entity(usize::MAX, |entity| {
+                        if let super::EntityData::Row(row) = &entity.data {
+                            if let Some(super::Value::Text(key)) = row.get_field("key") {
+                                if key.starts_with(super::PROB_HLL_STATE_PREFIX)
+                                    || key.starts_with(super::PROB_SKETCH_STATE_PREFIX)
+                                    || key.starts_with(super::PROB_FILTER_STATE_PREFIX)
+                                    || key.as_ref() == super::PROB_ENCODING_MARKER_KEY
+                                {
+                                    polluted.push(key.to_string());
+                                }
+                            }
+                        }
+                        true
+                    })
+                    .expect("scan red.config");
+                assert!(
+                    polluted.is_empty(),
+                    "red.config must not contain probabilistic keys, found: {polluted:?}"
+                );
+            }
+        };
+
         let runtime = RedDBRuntime::with_options(options.clone()).expect("open runtime");
         for query in [
             "CREATE HLL active_tenants_hll",
@@ -2379,138 +2372,27 @@ mod recovery_tests {
             "CREATE FILTER dedup_events_filter CAPACITY 5000",
             "HLL ADD active_tenants_hll 't1' 't2' 't3'",
             "SKETCH ADD top_endpoints_sketch '/v1/metrics' 15",
-            "FILTER ADD dedup_events_filter 'evt-freeze'",
+            "FILTER ADD dedup_events_filter 'evt-seed'",
         ] {
             runtime.execute_query(query).expect("seed query");
         }
-        // Persist a local WAL snapshot of the older Phase 3 state (as happens during
-        // prior ownership or checkpoints), while keeping it in the active WAL.
-        let stale_sketch_bytes = runtime
-            .inner
-            .probabilistic
-            .sketches
-            .read()
-            .get("top_endpoints_sketch")
-            .expect("sketch")
-            .as_bytes();
-        let stale_filter_bytes = runtime
-            .inner
-            .probabilistic
-            .filters
-            .read()
-            .get("dedup_events_filter")
-            .expect("filter")
-            .as_bytes();
-        runtime
-            .append_probabilistic_snapshot_delta(
-                super::PROB_WAL_KIND_SKETCH,
-                "top_endpoints_sketch",
-                stale_sketch_bytes.clone(),
-            )
-            .expect("stale sketch wal snapshot");
-        runtime
-            .append_probabilistic_snapshot_delta(
-                super::PROB_WAL_KIND_FILTER,
-                "dedup_events_filter",
-                stale_filter_bytes.clone(),
-            )
-            .expect("stale filter wal snapshot");
+        assert_red_config_clean(&runtime);
+        runtime.checkpoint().expect("checkpoint 1");
+        assert_red_config_clean(&runtime);
 
-        // Phase 4: Another owner commits newer state (`sketch=20`, `filter+='evt-sigkill'`,
-        // `hll+='t4'`) and replicates it into this node's probabilistic collections.
-        let mut newer_sketch =
-            crate::storage::primitives::count_min_sketch::CountMinSketch::from_bytes(
-                &stale_sketch_bytes,
-            )
-            .expect("decode sketch");
-        newer_sketch.add(b"/v1/metrics", 5);
-        let mut newer_filter =
-            crate::storage::primitives::cuckoo_filter::CuckooFilter::from_bytes(
-                &stale_filter_bytes,
-            )
-            .expect("decode filter");
-        assert!(newer_filter.insert(b"evt-sigkill"));
-        let stale_hll_bytes = runtime
-            .inner
-            .probabilistic
-            .hlls
-            .read()
-            .get("active_tenants_hll")
-            .expect("hll")
-            .as_bytes()
-            .to_vec();
-        let mut newer_hll =
-            crate::storage::primitives::hyperloglog::HyperLogLog::from_bytes(stale_hll_bytes)
-                .expect("decode hll");
-        newer_hll.add(b"t4");
-
-        runtime
-            .persist_probabilistic_collection_state(
-                "sketch",
-                "top_endpoints_sketch",
-                &newer_sketch.as_bytes(),
-            )
-            .expect("replicate newer sketch row");
-        runtime
-            .persist_probabilistic_collection_state(
-                "filter",
-                "dedup_events_filter",
-                &newer_filter.as_bytes(),
-            )
-            .expect("replicate newer filter row");
-        runtime
-            .persist_probabilistic_collection_state(
-                "hll",
-                "active_tenants_hll",
-                newer_hll.as_bytes(),
-            )
-            .expect("replicate newer hll row");
-        // Verify persist_probabilistic_snapshots() does not mutate the replicated
-        // collection entity IDs when writing config snapshots.
-        let before_ids: Vec<u64> = {
-            let store = runtime.inner.db.snapshot().store();
-            let manager = store
-                .get_collection("top_endpoints_sketch")
-                .expect("sketch collection");
-            let mut ids = Vec::new();
-            manager
-                .try_for_each_entity(usize::MAX, |e| {
-                    ids.push(e.id.raw());
-                    true
-                })
-                .expect("scan sketch collection");
-            ids
-        };
-        runtime
-            .persist_probabilistic_snapshots()
-            .expect("persist snapshots");
-        let after_ids: Vec<u64> = {
-            let store = runtime.inner.db.snapshot().store();
-            let manager = store
-                .get_collection("top_endpoints_sketch")
-                .expect("sketch collection");
-            let mut ids = Vec::new();
-            manager
-                .try_for_each_entity(usize::MAX, |e| {
-                    ids.push(e.id.raw());
-                    true
-                })
-                .expect("scan sketch collection");
-            ids
-        };
-        assert!(
-            !before_ids.is_empty(),
-            "replicated sketch collection must have persisted state row"
-        );
-        assert_eq!(
-            before_ids, after_ids,
-            "checkpoint snapshot persistence must not rewrite replicated collection rows"
-        );
-        // Drop without checkpointing so the stale local WAL snapshot stays in the WAL.
+        // Post-checkpoint WAL deltas must replay cleanly on top of own-collection state.
+        for query in [
+            "HLL ADD active_tenants_hll 't4'",
+            "SKETCH ADD top_endpoints_sketch '/v1/metrics' 5",
+            "FILTER ADD dedup_events_filter 'evt-sigkill'",
+        ] {
+            runtime.execute_query(query).expect("delta query");
+        }
+        assert_red_config_clean(&runtime);
         drop(runtime);
 
-        // Phase 5: Restart node. Replicated collection state MUST win over stale local WAL.
-        let reopened = RedDBRuntime::with_options(options).expect("reopen runtime");
+        let reopened = RedDBRuntime::with_options(options.clone()).expect("reopen runtime");
+        assert_red_config_clean(&reopened);
         let sketch = reopened
             .execute_query("SKETCH COUNT top_endpoints_sketch '/v1/metrics'")
             .expect("sketch count");
@@ -2519,20 +2401,20 @@ mod recovery_tests {
                 .get("estimate")
                 .expect("estimate")
                 .display_string(),
-            "20",
-            "replicated sketch count must not rewind to stale local WAL snapshot"
+            "20"
         );
-        let filter = reopened
-            .execute_query("FILTER CHECK dedup_events_filter 'evt-sigkill'")
-            .expect("filter check");
-        assert_eq!(
-            filter.result.records[0]
-                .get("exists")
-                .expect("exists")
-                .display_string(),
-            "true",
-            "replicated filter entry must not vanish after restart"
-        );
+        for elem in ["evt-seed", "evt-sigkill"] {
+            let filter = reopened
+                .execute_query(&format!("FILTER CHECK dedup_events_filter '{elem}'"))
+                .expect("filter check");
+            assert_eq!(
+                filter.result.records[0]
+                    .get("exists")
+                    .expect("exists")
+                    .display_string(),
+                "true"
+            );
+        }
         let hll = reopened
             .execute_query("HLL COUNT active_tenants_hll")
             .expect("hll count");
@@ -2543,6 +2425,109 @@ mod recovery_tests {
                 .display_string(),
             "4"
         );
+        reopened
+            .execute_query("DROP SKETCH top_endpoints_sketch")
+            .expect("drop sketch");
+        reopened.checkpoint().expect("checkpoint after drop");
+        assert_red_config_clean(&reopened);
         reopened.graceful_shutdown(false).expect("shutdown");
+        drop(reopened);
+
+        let reopened_after_drop = RedDBRuntime::with_options(options).expect("reopen after drop");
+        assert_red_config_clean(&reopened_after_drop);
+        assert!(
+            reopened_after_drop
+                .execute_query("SKETCH COUNT top_endpoints_sketch '/v1/metrics'")
+                .is_err(),
+            "dropped sketch must stay dropped after restart"
+        );
+        reopened_after_drop
+            .graceful_shutdown(false)
+            .expect("shutdown");
+    }
+
+    #[test]
+    fn probabilistic_versioned_collection_state_beats_stale_higher_entity_id() {
+        let directory = tempfile::tempdir().expect("temporary database");
+        let path = directory.path().join("data.rdb");
+        let options = RedDBOptions::persistent(&path)
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_bounded_disk_residency(true);
+        let runtime = RedDBRuntime::with_options(options.clone()).expect("open runtime");
+        runtime
+            .execute_query("CREATE FILTER ddl_filter CAPACITY 1000")
+            .expect("create filter");
+        runtime.checkpoint().expect("baseline checkpoint");
+
+        // Persist a versioned replicated row (`prob_version >= 2`) alongside a
+        // stale unversioned row with a much higher raw EntityId (`3 << 48 | 999_999`).
+        let mut live_filter =
+            crate::storage::primitives::cuckoo_filter::CuckooFilter::new(1000);
+        assert!(live_filter.insert(b"evt-seed"));
+        assert!(live_filter.insert(b"evt-sigkill"));
+        runtime
+            .persist_probabilistic_collection_state(
+                "filter",
+                "ddl_filter",
+                &live_filter.as_bytes(),
+            )
+            .expect("persist versioned filter");
+        let empty_filter =
+            crate::storage::primitives::cuckoo_filter::CuckooFilter::new(1000);
+        let stale_high_id = super::EntityId::new((3u64 << 48) | 999_999);
+        let stale_entity = super::UnifiedEntity::new(
+            stale_high_id,
+            super::EntityKind::TableRow {
+                table: std::sync::Arc::from("ddl_filter"),
+                row_id: 999_999,
+            },
+            super::EntityData::Row(crate::storage::RowData {
+                columns: Vec::new(),
+                named: Some(Box::new(
+                    [
+                        (
+                            "key".to_string(),
+                            super::Value::text("ddl_filter".to_string()),
+                        ),
+                        (
+                            super::PROB_STATE_KIND_FIELD.to_string(),
+                            super::Value::text("filter".to_string()),
+                        ),
+                        (
+                            "value".to_string(),
+                            super::Value::Blob(empty_filter.as_bytes()),
+                        ),
+                    ]
+                    .into_iter()
+                    .collect(),
+                )),
+                schema: None,
+            }),
+        );
+        runtime
+            .inner
+            .db
+            .snapshot()
+            .store()
+            .insert_auto("ddl_filter", stale_entity)
+            .expect("insert stale unversioned high-id row");
+        drop(runtime);
+
+        let reopened = RedDBRuntime::with_options(options).expect("reopen runtime");
+        for elem in ["evt-seed", "evt-sigkill"] {
+            let res = reopened
+                .execute_query(&format!("FILTER CHECK ddl_filter '{elem}'"))
+                .expect("filter check");
+            assert_eq!(
+                res.result.records[0]
+                    .get("exists")
+                    .expect("exists")
+                    .display_string(),
+                "true",
+                "versioned replicated filter state must beat unversioned high EntityId row for {elem}"
+            );
+        }
+        reopened.graceful_shutdown(false).expect("shutdown");
+        drop(reopened);
     }
 }
