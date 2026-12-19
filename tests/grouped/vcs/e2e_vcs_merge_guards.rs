@@ -115,36 +115,12 @@ fn check_merge_guard(model: CollectionModel, create: &str, mutation: Option<&str
     let source = commit("source");
     checkout("main");
     let read_state = || {
-        let query = match model {
-            CollectionModel::Hll => Some("SELECT CARDINALITY FROM items"),
-            CollectionModel::Sketch => Some("SELECT FREQ('agent') FROM items"),
-            CollectionModel::Filter => Some("SELECT CONTAINS('agent') FROM items"),
-            _ => None,
-        };
-        if let Some(query) = query {
-            let result = runtime.execute_query(query).expect("probabilistic read");
-            let field = match model {
-                CollectionModel::Hll => "cardinality",
-                CollectionModel::Sketch => "freq",
-                _ => "contains",
-            };
-            match result.result.records[0].get(field).expect("state") {
-                reddb_types::Value::UnsignedInteger(value) => *value as usize,
-                reddb_types::Value::Boolean(value) => usize::from(*value),
-                value => panic!("unexpected state {value:?}"),
-            }
-        } else {
-            runtime
-                .scan_collection("items", None, 10)
-                .expect("data scan")
-                .total
-        }
+        runtime
+            .scan_collection("items", None, 10)
+            .expect("data scan")
+            .total
     };
-    let source_value = if model == CollectionModel::Sketch {
-        3
-    } else {
-        1
-    };
+    let source_value = 1;
     let assert_head = || {
         let status = runtime
             .vcs_status(StatusInput {
@@ -247,19 +223,6 @@ merge_guard!(
     Kv,
     "CREATE KV items",
     Some("KV PUT items.'agent' = 'value'")
-);
-merge_guard!(hll, Hll, "CREATE HLL items", Some("HLL ADD items 'agent'"));
-merge_guard!(
-    sketch,
-    Sketch,
-    "CREATE SKETCH items",
-    Some("SKETCH ADD items 'agent' 3")
-);
-merge_guard!(
-    filter,
-    Filter,
-    "CREATE FILTER items",
-    Some("FILTER ADD items 'agent'")
 );
 merge_guard!(
     config,

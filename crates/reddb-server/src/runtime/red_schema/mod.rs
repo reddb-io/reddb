@@ -155,6 +155,10 @@ pub(super) const HYPERTABLE_CHUNKS_INTERNAL: &str = "__red_schema_hypertable_chu
 // thread-discussion decision on #748.
 pub(super) const TIMESERIES_WRITES: &str = "red.timeseries_writes";
 pub(super) const TIMESERIES_WRITES_INTERNAL: &str = "__red_schema_timeseries_writes";
+// ADR 0087 — standalone probabilistic sketches (`HLL`, `CountMinSketch`,
+// `CuckooFilter`) live in `red.sketches` rather than `red.collections`.
+pub(super) const SKETCHES: &str = "red.sketches";
+pub(super) const SKETCHES_INTERNAL: &str = "__red_schema_sketches";
 pub(super) const COMMITS: &str = "red.commits";
 pub(super) const COMMITS_INTERNAL: &str = "__red_schema_commits";
 pub(super) const BRANCHES: &str = "red.branches";
@@ -671,6 +675,8 @@ const SUBSCRIPTION_COLUMNS: [&str; 11] = [
     "created_at",
 ];
 
+const SKETCH_COLUMNS: [&str; 5] = ["name", "kind", "estimate", "memory_bytes", "parameters"];
+
 pub(super) fn rewrite_virtual_names(query: &str) -> Option<String> {
     let mut rewritten = query.to_string();
     let mut changed = false;
@@ -718,6 +724,7 @@ pub(super) fn rewrite_virtual_names(query: &str) -> Option<String> {
         (HYPERTABLE_CHUNKS, HYPERTABLE_CHUNKS_INTERNAL),
         (TIMESERIES, TIMESERIES_INTERNAL),
         (METRICS, METRICS_INTERNAL),
+        (SKETCHES, SKETCHES_INTERNAL),
         (COMMITS, COMMITS_INTERNAL),
         (BRANCHES, BRANCHES_INTERNAL),
         (TAGS, TAGS_INTERNAL),
@@ -838,6 +845,8 @@ pub(super) fn is_virtual_table(table: &str) -> bool {
         || table.eq_ignore_ascii_case(HYPERTABLE_CHUNKS)
         || table.eq_ignore_ascii_case(TIMESERIES_WRITES_INTERNAL)
         || table.eq_ignore_ascii_case(TIMESERIES_WRITES)
+        || table.eq_ignore_ascii_case(SKETCHES_INTERNAL)
+        || table.eq_ignore_ascii_case(SKETCHES)
         || table.eq_ignore_ascii_case(COMMITS_INTERNAL)
         || table.eq_ignore_ascii_case(COMMITS)
         || table.eq_ignore_ascii_case(BRANCHES_INTERNAL)
@@ -979,6 +988,7 @@ pub(super) fn red_query(
         VirtualTableKind::TimeseriesWrites => {
             model_views::timeseries_writes_snapshot(runtime, tenant, visible_collections, query)
         }
+        VirtualTableKind::Sketches => catalog_views::sketches_snapshot(runtime),
         VirtualTableKind::Commits => vcs_views::commits_snapshot(runtime, query)?,
         VirtualTableKind::Branches => vcs_views::refs_snapshot(runtime, Some("refs/heads/"))?,
         VirtualTableKind::Tags => vcs_views::refs_snapshot(runtime, Some("refs/tags/"))?,
@@ -1114,6 +1124,7 @@ enum VirtualTableKind {
     Metrics,
     HypertableChunks,
     TimeseriesWrites,
+    Sketches,
     Commits,
     Branches,
     Tags,
@@ -1160,6 +1171,7 @@ impl VirtualTableKind {
             Self::Metrics => &METRICS_COLUMNS,
             Self::HypertableChunks => &HYPERTABLE_CHUNK_COLUMNS,
             Self::TimeseriesWrites => &TIMESERIES_WRITES_COLUMNS,
+            Self::Sketches => &SKETCH_COLUMNS,
             Self::Commits => &COMMIT_COLUMNS,
             Self::Branches | Self::Tags => &REF_COLUMNS,
             Self::Status => &STATUS_COLUMNS,
@@ -1205,6 +1217,7 @@ impl VirtualTableKind {
             Self::Metrics => METRICS,
             Self::HypertableChunks => HYPERTABLE_CHUNKS,
             Self::TimeseriesWrites => TIMESERIES_WRITES,
+            Self::Sketches => SKETCHES,
             Self::Commits => COMMITS,
             Self::Branches => BRANCHES,
             Self::Tags => TAGS,
@@ -1349,6 +1362,9 @@ fn virtual_table_kind(name: &str) -> RedDBResult<VirtualTableKind> {
     {
         return Ok(VirtualTableKind::TimeseriesWrites);
     }
+    if name.eq_ignore_ascii_case(SKETCHES_INTERNAL) || name.eq_ignore_ascii_case(SKETCHES) {
+        return Ok(VirtualTableKind::Sketches);
+    }
     if name.eq_ignore_ascii_case(COMMITS_INTERNAL) || name.eq_ignore_ascii_case(COMMITS) {
         return Ok(VirtualTableKind::Commits);
     }
@@ -1474,6 +1490,14 @@ mod tests {
             None
         );
         assert_eq!(rewrite_virtual_names("SELECT * FROM red.queue.meta"), None);
+        assert_eq!(
+            rewrite_virtual_names("SELECT * FROM red.sketches.state"),
+            None
+        );
+        assert_eq!(
+            rewrite_virtual_names("SELECT * FROM red.sketches").as_deref(),
+            Some("SELECT * FROM __red_schema_sketches")
+        );
     }
 
     #[test]

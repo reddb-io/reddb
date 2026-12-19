@@ -70,6 +70,12 @@ impl CollectionContractGate {
         kind: MutationKind,
     ) -> RedDBResult<()> {
         runtime.check_legacy_uuid_writable(table)?;
+        if let Some(sketch_kind) = runtime.sketch_kind_for(table) {
+            return Err(RedDBError::InvalidOperation(format!(
+                "'{table}' is a '{sketch_kind}' sketch in red.sketches and does not allow '{}' writes",
+                kind.verb()
+            )));
+        }
         let Some(contract) = runtime.db().collection_contract_arc(table) else {
             return Ok(());
         };

@@ -8,6 +8,31 @@
 use super::helpers::*;
 use super::*;
 
+pub(super) fn sketches_snapshot(runtime: &RedDBRuntime) -> Vec<UnifiedRecord> {
+    let schema = Arc::new(
+        SKETCH_COLUMNS
+            .iter()
+            .map(|name| Arc::<str>::from(*name))
+            .collect::<Vec<_>>(),
+    );
+    runtime
+        .list_sketch_entries()
+        .into_iter()
+        .map(|(name, kind, estimate, memory_bytes, parameters)| {
+            UnifiedRecord::with_schema(
+                Arc::clone(&schema),
+                vec![
+                    Value::text(name),
+                    Value::text(kind),
+                    Value::UnsignedInteger(estimate),
+                    Value::UnsignedInteger(memory_bytes),
+                    Value::text(parameters),
+                ],
+            )
+        })
+        .collect()
+}
+
 pub(super) fn indices_snapshot(
     runtime: &RedDBRuntime,
     visible_collections: Option<&std::collections::HashSet<String>>,

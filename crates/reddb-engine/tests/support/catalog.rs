@@ -81,9 +81,6 @@ fn contract_round_trip() {
         "kv",
         "config",
         "vault",
-        "hll",
-        "sketch",
-        "filter",
         "timeseries",
         "queue",
         "stream",
@@ -178,14 +175,16 @@ fn legacy_defaults_and_corruption() {
             "typed failure for {field}"
         );
     }
-    let mut legacy_mixed = collection_contract_to_json(&contract());
-    legacy_mixed["declared_model"] = reddb_types::json::Value::String("mixed".into());
-    let error = collection_contract_from_json(&legacy_mixed)
-        .expect_err("retired mixed collection model must fail closed");
-    assert!(
-        is_collection_contract_decode_error(&error),
-        "typed failure for retired mixed model"
-    );
+    for retired in ["mixed", "hll", "sketch", "filter"] {
+        let mut legacy = collection_contract_to_json(&contract());
+        legacy["declared_model"] = reddb_types::json::Value::String(retired.into());
+        let error = collection_contract_from_json(&legacy)
+            .expect_err("retired collection model must fail closed");
+        assert!(
+            is_collection_contract_decode_error(&error),
+            "typed failure for retired model {retired}"
+        );
+    }
 }
 
 fn schema_resolution() {

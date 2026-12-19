@@ -154,9 +154,6 @@ pub enum CollectionModel {
     Document,
     Graph,
     Vector,
-    Hll,
-    Sketch,
-    Filter,
     Kv,
     Config,
     Vault,
@@ -178,9 +175,6 @@ impl CollectionModel {
             Self::TimeSeries | Self::Metrics => "timeseries",
             Self::Queue => "queue",
             Self::Stream => "stream",
-            Self::Hll => "hll",
-            Self::Sketch => "sketch",
-            Self::Filter => "filter",
         }
     }
 
@@ -197,10 +191,7 @@ impl CollectionModel {
             | Self::Kv
             | Self::TimeSeries
             | Self::Queue
-            | Self::Stream
-            | Self::Hll
-            | Self::Sketch
-            | Self::Filter => "standard",
+            | Self::Stream => "standard",
         }
     }
 }

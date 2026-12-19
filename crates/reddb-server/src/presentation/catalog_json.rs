@@ -904,11 +904,7 @@ fn ui_capabilities_for_model(model: CollectionModel) -> Vec<&'static str> {
         ],
         CollectionModel::Metrics => vec!["query", "describe", "drop_collection"],
         CollectionModel::Stream => vec!["append", "read", "describe", "drop_collection"],
-        CollectionModel::Hll
-        | CollectionModel::Sketch
-        | CollectionModel::Filter
-        | CollectionModel::Config
-        | CollectionModel::Vault => vec!["describe", "drop_collection"],
+        CollectionModel::Config | CollectionModel::Vault => vec!["describe", "drop_collection"],
     }
 }
 
@@ -1561,9 +1557,6 @@ fn collection_model_str(model: CollectionModel) -> &'static str {
         CollectionModel::Document => "document",
         CollectionModel::Graph => "graph",
         CollectionModel::Vector => "vector",
-        CollectionModel::Hll => "hll",
-        CollectionModel::Sketch => "sketch",
-        CollectionModel::Filter => "filter",
         CollectionModel::Kv => "kv",
         CollectionModel::Config => "config",
         CollectionModel::Vault => "vault",
