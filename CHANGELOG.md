@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.62.2
+
+### Patch Changes
+
+- [#3507](https://github.com/reddb-io/reddb/pull/3507) [`5d44bc8`](https://github.com/reddb-io/reddb/commit/5d44bc8fb542e98ccee727ccbe14862cce2249f7) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Fix cluster-mode distributed Tier B SQL approximate aggregates (`APPROX_COUNT_DISTINCT`, `APPROX_PERCENTILE`, `APPROX_TOP_K`, `HLL_STATE`/`HLL_MERGE`, `TDIGEST_STATE`/`TDIGEST_MERGE`), replicate `CREATE TABLE` (with primary key index & schema) and `CREATE INDEX` DDL to read replicas, enable `TCP_NODELAY` and batched WAL apply on the primary-replica stream while avoiding per-write audit ledger writes on normal `ack_n` commits, and expose HTTP/execution-worker limit flags on `red replica`.
+
+- [#3509](https://github.com/reddb-io/reddb/pull/3509) [`a2a8786`](https://github.com/reddb-io/reddb/commit/a2a878699e175301fa02226aea5795dc203a7c0d) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Add linearizable double-buffered single-flight read coalescing for hot-key cluster reads (`B-24`) and race read-only forwarded/scatter RPCs against catalog reassignment to eliminate multi-second failover stalls and post-reassignment retry sleeps.
+
 ## 1.62.1
 
 ## 1.62.0
