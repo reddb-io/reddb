@@ -512,7 +512,7 @@ struct SecretResolver {
 }
 
 pub(crate) struct SecretStoreGuard {
-    previous: Option<SecretResolver>,
+    previous: Option<Box<SecretResolver>>,
 }
 
 impl SecretStoreGuard {
@@ -523,13 +523,15 @@ impl SecretStoreGuard {
                 values: HashMap::new(),
             }))
         });
-        Self { previous }
+        Self {
+            previous: previous.map(Box::new),
+        }
     }
 }
 
 impl Drop for SecretStoreGuard {
     fn drop(&mut self) {
-        let previous = self.previous.take();
+        let previous = self.previous.take().map(|boxed| *boxed);
         CURRENT_SECRET_RESOLVER.with(|cell| {
             cell.replace(previous);
         });
@@ -1178,7 +1180,7 @@ pub(crate) fn kv_read_permitted(collection: &str, key: &str) -> bool {
 }
 
 pub(crate) struct ConfigSnapshotGuard {
-    previous: Option<ConfigResolver>,
+    previous: Option<Box<ConfigResolver>>,
 }
 
 impl ConfigSnapshotGuard {
@@ -1199,13 +1201,15 @@ impl ConfigSnapshotGuard {
                 values: None,
             }))
         });
-        Self { previous }
+        Self {
+            previous: previous.map(Box::new),
+        }
     }
 }
 
 impl Drop for ConfigSnapshotGuard {
     fn drop(&mut self) {
-        let previous = self.previous.take();
+        let previous = self.previous.take().map(|boxed| *boxed);
         CURRENT_CONFIG_RESOLVER.with(|cell| {
             cell.replace(previous);
         });
@@ -1232,20 +1236,22 @@ pub fn clear_current_snapshot() {
 /// from inside another statement dispatch (e.g. vector source subqueries)
 /// doesn't strip visibility from the outer scan.
 pub(crate) struct CurrentSnapshotGuard {
-    previous: Option<SnapshotContext>,
+    previous: Option<Box<SnapshotContext>>,
 }
 
 impl CurrentSnapshotGuard {
     pub(crate) fn install(ctx: SnapshotContext) -> Self {
-        let previous = CURRENT_SNAPSHOT.with(|cell| cell.borrow().clone());
-        set_current_snapshot(ctx);
-        Self { previous }
+        let previous = CURRENT_SNAPSHOT.with(|cell| cell.borrow_mut().replace(ctx));
+        HAS_SNAPSHOT.with(|c| c.set(true));
+        Self {
+            previous: previous.map(Box::new),
+        }
     }
 }
 
 impl Drop for CurrentSnapshotGuard {
     fn drop(&mut self) {
-        let prev = self.previous.take();
+        let prev = self.previous.take().map(|boxed| *boxed);
         let has = prev.is_some();
         CURRENT_SNAPSHOT.with(|cell| *cell.borrow_mut() = prev);
         HAS_SNAPSHOT.with(|c| c.set(has));

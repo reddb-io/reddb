@@ -36,6 +36,56 @@ thread_local! {
     static LABEL_TICKET: RefCell<Option<Arc<ExecutionTicket>>> = const { RefCell::new(None) };
 }
 
+fn monotonic_ms_now() -> u64 {
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let origin = EPOCH.get_or_init(Instant::now);
+    origin
+        .elapsed()
+        .as_millis()
+        .min(u128::from(u64::MAX - 1))
+        .max(1) as u64
+}
+
+/// Zero-spawn per-session watchdog slot for fast inline RedWire executions.
+/// Arming/disarming costs two atomic stores (~2 ns) instead of spawning and
+/// aborting a Tokio timer task on every microsecond-scale query.
+#[derive(Debug)]
+pub(crate) struct FastWatchdogSlot {
+    deadline_ms: AtomicU64,
+    started_ms: AtomicU64,
+    origin: &'static str,
+}
+
+impl FastWatchdogSlot {
+    pub(crate) fn arm(&self, timeout: Duration) -> FastWatchdogGuard<'_> {
+        let now = monotonic_ms_now();
+        let timeout_ms = timeout.as_millis().min(u128::from(u64::MAX / 2)).max(1) as u64;
+        self.started_ms.store(now, Ordering::Relaxed);
+        self.deadline_ms
+            .store(now.saturating_add(timeout_ms), Ordering::Release);
+        FastWatchdogGuard { slot: self }
+    }
+
+    fn overdue_secs(&self, now_ms: u64) -> Option<u64> {
+        let deadline = self.deadline_ms.load(Ordering::Acquire);
+        if deadline == 0 || now_ms < deadline {
+            return None;
+        }
+        let started = self.started_ms.load(Ordering::Relaxed);
+        Some(now_ms.saturating_sub(started) / 1000)
+    }
+}
+
+pub(crate) struct FastWatchdogGuard<'a> {
+    slot: &'a FastWatchdogSlot,
+}
+
+impl Drop for FastWatchdogGuard<'_> {
+    fn drop(&mut self) {
+        self.slot.deadline_ms.store(0, Ordering::Release);
+    }
+}
+
 /// Tracks handler work that exceeded its public deadline but is still running
 /// on the blocking executor. Readiness consults only the aggregate atomic, so
 /// Kubernetes probes never contend with storage or add synthetic queries.
@@ -45,6 +95,8 @@ pub(crate) struct ExecutionWatchdog {
     /// Executions declared overdue. Touched only when one times out and when
     /// an unready probe asks what is stuck, never on the request path.
     overdue: Arc<Mutex<Vec<Weak<ExecutionTicket>>>>,
+    /// Per-session zero-spawn watchdog slots registered once at session boot.
+    fast_slots: Arc<parking_lot::Mutex<Vec<Weak<FastWatchdogSlot>>>>,
     #[cfg(test)]
     parked_checks: Arc<AtomicUsize>,
 }
@@ -80,39 +132,79 @@ impl ExecutionWatchdog {
         self.parked_checks.load(Ordering::Acquire)
     }
 
+    pub(crate) fn register_fast_slot(&self, origin: &'static str) -> Arc<FastWatchdogSlot> {
+        let slot = Arc::new(FastWatchdogSlot {
+            deadline_ms: AtomicU64::new(0),
+            started_ms: AtomicU64::new(0),
+            origin,
+        });
+        let mut slots = self.fast_slots.lock();
+        slots.retain(|existing| existing.strong_count() > 0);
+        slots.push(Arc::downgrade(&slot));
+        slot
+    }
+
+    fn has_overdue_fast_slot(&self) -> bool {
+        let slots = self.fast_slots.lock();
+        if slots.is_empty() {
+            return false;
+        }
+        let now = monotonic_ms_now();
+        slots.iter().any(|weak| {
+            weak.upgrade()
+                .is_some_and(|slot| slot.overdue_secs(now).is_some())
+        })
+    }
+
     pub(crate) fn is_ready(&self) -> bool {
-        self.timed_out_inflight.load(Ordering::Acquire) == 0
+        self.timed_out_inflight.load(Ordering::Acquire) == 0 && !self.has_overdue_fast_slot()
     }
 
     /// Executions still running past their deadline, longest-running first,
     /// with the exact total. Lists at most [`OVERDUE_LISTED_MAX`].
     pub(crate) fn overdue_executions(&self) -> (usize, Vec<OverdueExecution>) {
-        let Ok(mut overdue) = self.overdue.lock() else {
-            return (0, Vec::new());
-        };
-        let mut live: Vec<Arc<ExecutionTicket>> = Vec::new();
-        overdue.retain(|ticket| match ticket.upgrade() {
-            Some(ticket) if ticket.is_overdue() => {
-                live.push(ticket);
+        let mut listed = Vec::new();
+        let mut total = 0usize;
+        if let Ok(mut overdue) = self.overdue.lock() {
+            let mut live: Vec<Arc<ExecutionTicket>> = Vec::new();
+            overdue.retain(|ticket| match ticket.upgrade() {
+                Some(ticket) if ticket.is_overdue() => {
+                    live.push(ticket);
+                    true
+                }
+                _ => false,
+            });
+            drop(overdue);
+            live.sort_by_key(|ticket| ticket.origin);
+            total += live.len();
+            listed.extend(live.iter().take(OVERDUE_LISTED_MAX).map(|ticket| {
+                OverdueExecution {
+                    origin: ticket
+                        .origin_label
+                        .lock()
+                        .ok()
+                        .and_then(|label| label.clone()),
+                    running_secs: ticket.origin.elapsed().as_secs(),
+                }
+            }));
+        }
+        let now = monotonic_ms_now();
+        let mut fast_slots = self.fast_slots.lock();
+        fast_slots.retain(|weak| match weak.upgrade() {
+            Some(slot) => {
+                if let Some(running_secs) = slot.overdue_secs(now) {
+                    total += 1;
+                    if listed.len() < OVERDUE_LISTED_MAX {
+                        listed.push(OverdueExecution {
+                            origin: Some(slot.origin.to_string()),
+                            running_secs,
+                        });
+                    }
+                }
                 true
             }
-            _ => false,
+            None => false,
         });
-        drop(overdue);
-        live.sort_by_key(|ticket| ticket.origin);
-        let total = live.len();
-        let listed = live
-            .iter()
-            .take(OVERDUE_LISTED_MAX)
-            .map(|ticket| OverdueExecution {
-                origin: ticket
-                    .origin_label
-                    .lock()
-                    .ok()
-                    .and_then(|label| label.clone()),
-                running_secs: ticket.origin.elapsed().as_secs(),
-            })
-            .collect();
         (total, listed)
     }
 }
@@ -745,5 +837,29 @@ mod tests {
             .expect("marker trips a stuck resumed span")
             .expect("marker task");
         assert!(!watchdog.is_ready(), "a stuck resumed worker still trips");
+    }
+
+    #[test]
+    fn fast_watchdog_slot_tracks_overdue_and_recovers_on_drop() {
+        let watchdog = ExecutionWatchdog::default();
+        let slot = watchdog.register_fast_slot("RedWire");
+        assert!(watchdog.is_ready());
+        assert_eq!(watchdog.overdue_executions().0, 0);
+
+        let guard = slot.arm(Duration::from_millis(5));
+        std::thread::sleep(Duration::from_millis(20));
+
+        assert!(
+            !watchdog.is_ready(),
+            "overdue fast slot must degrade readiness"
+        );
+        let (total, listed) = watchdog.overdue_executions();
+        assert_eq!(total, 1);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].origin.as_deref(), Some("RedWire"));
+
+        drop(guard);
+        assert!(watchdog.is_ready(), "dropping guard must restore readiness");
+        assert_eq!(watchdog.overdue_executions().0, 0);
     }
 }

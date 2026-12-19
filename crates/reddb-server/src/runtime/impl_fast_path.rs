@@ -360,7 +360,88 @@ fn encode_stack_hash_key(val: &Value) -> Option<StackHashKey<'_>> {
     }
 }
 
+fn is_simple_kv_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b':'
+}
+
+/// Split `<collection>.<key>` for the zero-parse KV fast path. Rejects dotted
+/// collection names, quotes, spaces, or empty segments so the full RQL parser
+/// handles anything non-trivial.
+fn parse_simple_kv_target(target: &str) -> Option<(&str, &str)> {
+    let dot = target.find('.')?;
+    let collection = &target[..dot];
+    let key = &target[dot + 1..];
+    if collection.is_empty()
+        || key.is_empty()
+        || key.contains('.')
+        || !collection
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        || !key.bytes().all(is_simple_kv_ident_char)
+    {
+        return None;
+    }
+    Some((collection, key))
+}
+
 impl RedDBRuntime {
+    /// Zero-parse Express path for simple `KV GET <col>.<key>` and
+    /// `KV PUT <col>.<key> = '<text>'` commands, bypassing RQL lexing/parsing
+    /// while preserving full `execute_kv_command` durability, stats, and guards.
+    pub(crate) fn try_fast_kv_command(
+        &self,
+        query: &str,
+    ) -> Option<RedDBResult<RuntimeQueryResult>> {
+        if !self.fast_point_lookup_context_eligible() {
+            return None;
+        }
+        if crate::runtime::query_budget::request_cancelled() {
+            return Some(Err(RedDBError::QuotaExceeded(
+                "duration:query_cancelled:request_deadline".to_string(),
+            )));
+        }
+        let trimmed = query.trim().trim_end_matches(';').trim_end();
+        let bytes = trimmed.as_bytes();
+        if bytes.len() < 9 || !bytes[..3].eq_ignore_ascii_case(b"KV ") {
+            return None;
+        }
+        let rest = trimmed[3..].trim_start();
+        let rest_bytes = rest.as_bytes();
+        if rest_bytes.len() > 4 && rest_bytes[..4].eq_ignore_ascii_case(b"GET ") {
+            let target = rest[4..].trim();
+            let (collection, key) = parse_simple_kv_target(target)?;
+            let cmd = reddb_rql::ast::KvCommand::Get {
+                model: crate::catalog::CollectionModel::KV,
+                collection: collection.to_string(),
+                key: key.to_string(),
+            };
+            return Some(self.execute_kv_command(query, &cmd));
+        }
+        if rest_bytes.len() > 4 && rest_bytes[..4].eq_ignore_ascii_case(b"PUT ") {
+            let body = rest[4..].trim();
+            let eq_pos = body.find('=')?;
+            let target = body[..eq_pos].trim();
+            let (collection, key) = parse_simple_kv_target(target)?;
+            let val_part = body[eq_pos + 1..].trim();
+            if val_part.len() >= 2 && val_part.starts_with('\'') && val_part.ends_with('\'') {
+                let inner = &val_part[1..val_part.len() - 1];
+                if !inner.contains('\'') && !inner.contains('\\') {
+                    let cmd = reddb_rql::ast::KvCommand::Put {
+                        model: crate::catalog::CollectionModel::KV,
+                        collection: collection.to_string(),
+                        key: key.to_string(),
+                        value: Value::text(inner.to_string()),
+                        ttl_ms: None,
+                        tags: Vec::new(),
+                        if_not_exists: false,
+                    };
+                    return Some(self.execute_kv_command(query, &cmd));
+                }
+            }
+        }
+        None
+    }
+
     /// Compiled zero-AST-clone fast path for single-equality hash-indexed point lookups:
     /// `SELECT <cols> FROM <table> WHERE <indexed_col> = $1 [LIMIT N]`.
     ///
@@ -3120,5 +3201,35 @@ mod tests {
             "majority of concurrent PK reads must stay on fast path during updates, got {}",
             fast_hits.load(Ordering::Relaxed)
         );
+    }
+
+    #[test]
+    fn wave_2_fast_kv_command_roundtrip_and_fallback() {
+        let rt = RedDBRuntime::in_memory().expect("in_memory");
+        rt.execute_query("CREATE KV cache_kv").expect("create kv");
+
+        let put_res = rt
+            .try_fast_kv_command("KV PUT cache_kv.user:42 = 'hello-world'")
+            .expect("simple KV PUT hits fast path")
+            .expect("KV PUT succeeds");
+        assert_eq!(put_res.affected_rows, 1);
+
+        let get_res = rt
+            .try_fast_kv_command("KV GET cache_kv.user:42")
+            .expect("simple KV GET hits fast path")
+            .expect("KV GET succeeds");
+        assert_eq!(get_res.result.records.len(), 1);
+        assert_eq!(
+            get_res.result.records[0].get("value"),
+            Some(&Value::text("hello-world"))
+        );
+
+        assert!(rt
+            .try_fast_kv_command("KV PUT cache_kv.user:42 = 'v' TTL 60s")
+            .is_none());
+        assert!(rt
+            .try_fast_kv_command("KV PUT cache_kv.user:42 = 'it\\'s'")
+            .is_none());
+        assert!(rt.try_fast_kv_command("KV GET a.b.c").is_none());
     }
 }

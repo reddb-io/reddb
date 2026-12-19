@@ -339,20 +339,16 @@ pub(super) struct StatementExecutionFrame {
     /// lock-acquisition path short-circuits when this is `None`.
     lock_intent: LockIntent,
     /// Set of collection ids the active `(tenant, role)` scope is
-    /// allowed to observe. Computed at frame-build time via the
-    /// `AuthStore` visibility cache and consumed by `AuthorizedSearch`
-    /// to gate SEARCH SIMILAR / SEARCH CONTEXT candidate sets before
-    /// scoring (issue #119). `None` when no auth store is wired
-    /// (embedded test mode) — AI search refuses on `None`.
-    visible_collections: Option<HashSet<String>>,
-    /// Per-owner buffer arena for query-result row chunks (#885). Owned
-    /// by the frame because the frame already owns the query lifecycle;
-    /// lent to the row-streaming path (`execute_runtime_table_query_in`)
-    /// so chunk buffers are reused across the statement's chunk-fetches
-    /// instead of allocated fresh per chunk. Reclaimed when the frame
-    /// drops at statement end — no `thread_local!` scratch, which would
-    /// be unsound under tokio's work-stealing runtime.
-    row_arena: Rc<RefCell<super::query_exec::RowBufferArena>>,
+    /// allowed to observe, resolved lazily on first access so hot OLTP
+    /// statements never pay catalog listing + HashSet cloning when no AI
+    /// search or `red.*` system view consults it (issue #119).
+    auth_store: Option<Arc<crate::auth::store::AuthStore>>,
+    db_snapshot: Arc<crate::storage::RedDB>,
+    visible_collections: std::cell::OnceCell<Option<HashSet<String>>>,
+    /// Per-owner buffer arena for query-result row chunks (#885), allocated
+    /// lazily on first call to `row_arena()` so point lookups and DML never
+    /// heap-allocate an unused arena.
+    row_arena: RefCell<Option<Rc<RefCell<super::query_exec::RowBufferArena>>>>,
 }
 
 thread_local! {
@@ -502,8 +498,8 @@ impl StatementExecutionFrame {
             let _publication = uses_vcs.then(|| store.vault_publication_lock.lock());
             let (snapshot, as_of_floor, retention) =
                 runtime.statement_snapshot(query, identity_source)?;
-            let as_of = peek_top_level_as_of_with_table(query).map(|(spec, _)| spec);
             let branch = if uses_vcs {
+                let as_of = peek_top_level_as_of_with_table(query).map(|(spec, _)| spec);
                 runtime.vcs_branch_read_view(&snapshot, as_of.as_ref())?
             } else {
                 None
@@ -570,22 +566,8 @@ impl StatementExecutionFrame {
         let required_privilege = classify_privilege(query);
         let lock_intent = classify_lock_intent(query);
 
-        // Issue #119: resolve the visible-collections set for the
-        // active (tenant, role) scope. Only meaningful when an auth
-        // store is wired *and* an identity was captured — embedded
-        // anonymous callers fall back to `None`, and AI search call
-        // sites refuse on `None`.
-        let visible_collections = match (runtime.inner.auth_store.read().clone(), identity.as_ref())
-        {
-            (Some(store), Some((principal, role))) => Some(scope_visible_collections(
-                &runtime.inner.db.snapshot(),
-                &store,
-                effective_scope.as_deref(),
-                *role,
-                principal,
-            )),
-            _ => None,
-        };
+        let auth_store = runtime.inner.auth_store.read().clone();
+        let db_snapshot = runtime.inner.db.snapshot();
 
         Ok(Self {
             sql_time_ms: tx_context
@@ -611,17 +593,22 @@ impl StatementExecutionFrame {
             hidden_writers_only,
             required_privilege,
             lock_intent,
-            visible_collections,
-            row_arena: Rc::new(RefCell::new(super::query_exec::RowBufferArena::new())),
+            auth_store,
+            db_snapshot,
+            visible_collections: std::cell::OnceCell::new(),
+            row_arena: RefCell::new(None),
         })
     }
 
     /// Lend the frame's per-owner row-buffer arena (#885) to the
-    /// row-streaming path. Returns a cloned `Rc` handle; the frame remains
-    /// the owner and the arena is reclaimed when the frame drops at
-    /// statement end.
+    /// row-streaming path, allocating it lazily on first use.
     pub(super) fn row_arena(&self) -> Rc<RefCell<super::query_exec::RowBufferArena>> {
-        Rc::clone(&self.row_arena)
+        let mut slot = self.row_arena.borrow_mut();
+        Rc::clone(
+            slot.get_or_insert_with(|| {
+                Rc::new(RefCell::new(super::query_exec::RowBufferArena::new()))
+            }),
+        )
     }
 
     pub(super) fn install(&self, runtime: &RedDBRuntime) -> StatementFrameGuards {
@@ -629,11 +616,11 @@ impl StatementExecutionFrame {
             _sql_time: SqlTimeGuard(SQL_TIME_MS.with(|time| time.replace(Some(self.sql_time_ms)))),
             _tx_local_guard: TxLocalTenantGuard::install(self.tx_local_tenant.clone()),
             _config_snapshot_guard: ConfigSnapshotGuard::install(
-                runtime.inner.db.snapshot(),
-                runtime.inner.auth_store.read().clone(),
+                Arc::clone(&self.db_snapshot),
+                self.auth_store.clone(),
             ),
             _secret_store_guard: SecretStoreGuard::install(runtime),
-            _kv_store_guard: KvStoreGuard::install(runtime.inner.auth_store.read().clone()),
+            _kv_store_guard: KvStoreGuard::install(self.auth_store.clone()),
             _snapshot_guard: CurrentSnapshotGuard::install(SnapshotContext {
                 branch: self.branch.clone(),
                 snapshot: self.snapshot.clone(),
@@ -1139,7 +1126,20 @@ impl ReadFrame for StatementExecutionFrame {
     }
 
     fn visible_collections(&self) -> Option<&HashSet<String>> {
-        self.visible_collections.as_ref()
+        self.visible_collections
+            .get_or_init(
+                || match (self.auth_store.as_ref(), self.identity.as_ref()) {
+                    (Some(store), Some((principal, role))) => Some(scope_visible_collections(
+                        &self.db_snapshot,
+                        store,
+                        self.effective_scope.as_deref(),
+                        *role,
+                        principal,
+                    )),
+                    _ => None,
+                },
+            )
+            .as_ref()
     }
 }
 
@@ -2707,6 +2707,31 @@ mod tests {
         let _ = release_tx.send(());
         blocker.join().expect("blocker thread");
         worker.join().expect("worker thread");
+    }
+
+    #[test]
+    fn wave_2_statement_frame_guards_stay_compact_and_lazy() {
+        assert!(
+            std::mem::size_of::<StatementFrameGuards>() <= 128,
+            "StatementFrameGuards must stay compact on the stack, got {} bytes",
+            std::mem::size_of::<StatementFrameGuards>()
+        );
+        let rt = RedDBRuntime::in_memory().expect("in_memory");
+        let frame = StatementExecutionFrame::build(&rt, StatementIdentity::Text("SELECT 1"))
+            .expect("build frame");
+        assert!(
+            frame.row_arena.borrow().is_none(),
+            "row_arena must be allocated lazily"
+        );
+        assert!(
+            frame.visible_collections.get().is_none(),
+            "visible_collections must be resolved lazily"
+        );
+        let _arena = frame.row_arena();
+        assert!(frame.row_arena.borrow().is_some());
+        let _guards = frame.install(&rt);
+        assert!(frame.visible_collections().is_none());
+        assert!(frame.visible_collections.get().is_some());
     }
 }
 

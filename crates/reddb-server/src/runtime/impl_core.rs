@@ -537,6 +537,24 @@ impl RedDBRuntime {
         query: &str,
         params: &[Value],
     ) -> RedDBResult<RuntimeQueryResult> {
+        if params.is_empty() {
+            if let Some(result) = self.try_fast_kv_command(query) {
+                return result;
+            }
+            if !self
+                .inner
+                .transaction_state
+                .in_transaction(current_connection_id())
+                && !self.inner.query_audit.has_rules()
+            {
+                if let Some(result) = self.try_fast_entity_lookup(query) {
+                    return result;
+                }
+                if let Some(result) = self.try_fast_literal_indexed_lookup(query) {
+                    return result;
+                }
+            }
+        }
         if let Some(result) = self.try_fast_param_indexed_lookup(query, params) {
             return result;
         }
@@ -590,10 +608,11 @@ impl RedDBRuntime {
             self,
             super::statement_frame::StatementIdentity::Text(execution_query),
         )?;
-        // Box the guards so the ~640-byte StatementFrameGuards struct lives on
-        // the heap rather than the call stack — important for recursive paths
-        // (view refresh, nested queries) where the stack can be as small as 2 MB.
-        let _frame_guards = Box::new(frame.install(self));
+        // All heavy nested-state fields inside `StatementFrameGuards` are boxed
+        // only when saving an enclosing statement's state, so the guard itself
+        // stays small on the stack (~72 B) with zero heap allocation on top-level
+        // statements.
+        let _frame_guards = frame.install(self);
         let _log_span = crate::telemetry::span::query_span(query).entered();
 
         let expr = self.rewrite_view_refs(expr);
@@ -799,6 +818,9 @@ impl RedDBRuntime {
                 .transaction_state
                 .in_transaction(current_connection_id())
         {
+            if let Some(result) = self.try_fast_kv_command(query) {
+                return result;
+            }
             if let Some(result) = self.try_fast_entity_lookup(query) {
                 return result;
             }
@@ -921,7 +943,7 @@ impl RedDBRuntime {
             self,
             super::statement_frame::StatementIdentity::Text(execution_query),
         )?;
-        let _frame_guards = Box::new(frame.install(self));
+        let _frame_guards = frame.install(self);
 
         // Phase 6 logging: enter a span stamped with conn_id / tenant
         // / query_len. Every downstream tracing::info!/warn!/error!
@@ -937,7 +959,15 @@ impl RedDBRuntime {
         }
 
         // ── TURBO: bypass SQL parse for SELECT * FROM x WHERE _entity_id = N ──
-        if !self.inner.query_audit.has_rules() {
+        // Pre-frame already handled unrewritten autocommit queries; only re-run
+        // when virtual-name rewriting changed the query or we are inside a tx.
+        if !self.inner.query_audit.has_rules()
+            && (rewritten_query.is_some()
+                || self
+                    .inner
+                    .transaction_state
+                    .in_transaction(current_connection_id()))
+        {
             if let Some(result) = self.try_fast_entity_lookup(execution_query) {
                 return result;
             }
@@ -2822,7 +2852,7 @@ impl RedDBRuntime {
             self,
             super::statement_frame::StatementIdentity::Expr(&expr),
         )?;
-        let _frame_guards = Box::new(frame.install(self));
+        let _frame_guards = frame.install(self);
         // View rewrite (Phase 2.1): substitute any `QueryExpr::Table(tq)`
         // whose `tq.table` matches a registered view with the view's
         // underlying query. Safe to call even when no views are registered.
