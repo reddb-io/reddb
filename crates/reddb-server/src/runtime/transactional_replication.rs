@@ -235,6 +235,31 @@ impl PendingLogicalChanges {
     }
 }
 
+/// Deferred Primary replication outbox handle whose `RBO1` outbox row was
+/// enqueued into the **same** atomic `.rdb` WAL `TxCommitBatch` as the user
+/// data row under an unbroken `vault_publication_lock -> logical_publication`
+/// fence (`M-07`), collapsing 2 `.rdb` WAL `fdatasync`s into 1.
+pub(crate) struct PendingPrimaryOutbox {
+    cdc_lsn: u64,
+    first_lsn: u64,
+    last_lsn: u64,
+    outbox_id: EntityId,
+    durable_records: Vec<DurableLogicalRecord>,
+    retired_deletes: Vec<StoreWalAction>,
+}
+
+pub(crate) enum StagedPrimaryOutbox {
+    PendingFsync {
+        wal_pending: crate::storage::unified::store::PendingResultCacheAppend,
+        wal_actions: Vec<StoreWalAction>,
+        outbox: PendingPrimaryOutbox,
+    },
+    AlreadyDurable {
+        cdc_lsn: u64,
+        last_lsn: u64,
+    },
+}
+
 impl RedDBRuntime {
     /// Under the store publication fence, an explicit transaction with logical
     /// changes consumes exactly one LSN. Its receipt can be included in that
@@ -489,6 +514,302 @@ impl RedDBRuntime {
                 .map_err(|error| RedDBError::Internal(error.to_string()));
         }
         self.persist_logical_outbox(records, outbox_xid, actions)
+    }
+
+    /// Returns true when an autocommit single-row insert on a Primary server
+    /// can fuse its user data row and `RBO1` replication outbox row into ONE
+    /// atomic `.rdb` WAL `TxCommitBatch` and ONE coalesced `fdatasync`.
+    pub(crate) fn can_fuse_autocommit_primary_insert(&self) -> bool {
+        if self.primary_replication().is_none()
+            || self.current_xid().is_some()
+            || UnifiedStore::deferred_store_wal_capture_active()
+        {
+            return false;
+        }
+        let deferred_receipt = COMMIT_RECEIPTS.with(|frames| {
+            frames.borrow().last().is_some_and(|(owner, _, defer)| {
+                *defer && *owner == Arc::as_ptr(&self.inner) as usize
+            })
+        });
+        !deferred_receipt
+    }
+
+    /// Enqueue a single autocommit Primary `INSERT` row action together with
+    /// its `RBO1` `Value::Blob` replication outbox row and O(1) retired-outbox
+    /// deletes as ONE atomic `TxCommitBatch`.
+    ///
+    /// Caller MUST hold `store.vault_publication_lock` continuously from
+    /// `UnifiedStore::insert_auto_staged` through this call so no checkpoint
+    /// can observe the user row without its matching outbox row.
+    pub(crate) fn enqueue_autocommit_primary_outbox_with_actions(
+        &self,
+        collection: &str,
+        entity_id: EntityId,
+        entity_kind: &str,
+        entity_bytes: Option<Vec<u8>>,
+        row_action: Option<StoreWalAction>,
+    ) -> RedDBResult<StagedPrimaryOutbox> {
+        let cdc_lsn = self.inner.cdc.emit(
+            ChangeOperation::Insert,
+            collection,
+            entity_id.raw(),
+            entity_kind,
+        );
+        self.invalidate_result_cache_for_table(collection);
+
+        let mut record = ChangeRecord {
+            term: self.current_replication_term(),
+            lsn: cdc_lsn,
+            timestamp: crate::utils::now_unix_millis(),
+            operation: ChangeOperation::Insert,
+            collection: collection.to_string(),
+            entity_id: entity_id.raw(),
+            entity_kind: entity_kind.to_string(),
+            entity_bytes,
+            metadata: None,
+            publication: None,
+            old_key: None,
+            refresh_records: None,
+            range_id: None,
+            ownership_epoch: None,
+        };
+        self.capture_publication(&mut record);
+
+        let store = self.inner.db.snapshot().store();
+        let _storage = store.vault_publication_lock.lock();
+        let _publication = self.inner.logical_publication.lock();
+
+        let first = self.inner.logical_allocated_lsn.load(Ordering::Acquire);
+        let last = first
+            .checked_add(1)
+            .ok_or_else(|| RedDBError::Internal("logical replication LSN exhausted".into()))?;
+        record.lsn = last;
+        let durable_records = vec![DurableLogicalRecord::from_record(&record)];
+        let payload_bytes = encode_outbox_payload_binary(&durable_records);
+        let outbox_id = store.next_entity_id();
+        let mut outbox = UnifiedEntity::new(
+            outbox_id,
+            EntityKind::TableRow {
+                table: Arc::from(OUTBOX_COLLECTION),
+                row_id: 0,
+            },
+            EntityData::Row(RowData {
+                columns: Vec::new(),
+                named: Some(Box::new(
+                    [
+                        ("key".into(), reddb_types::Value::text(OUTBOX_KEY)),
+                        ("value".into(), reddb_types::Value::Blob(payload_bytes)),
+                        (
+                            "cdc_lsn".into(),
+                            reddb_types::Value::UnsignedInteger(self.inner.cdc.current_lsn()),
+                        ),
+                        ("last_lsn".into(), reddb_types::Value::UnsignedInteger(last)),
+                    ]
+                    .into_iter()
+                    .collect(),
+                )),
+                schema: None,
+            }),
+        );
+        outbox.set_xmin(0);
+        let outbox_action =
+            StoreWalAction::upsert_entity(OUTBOX_COLLECTION, &outbox, None, store.format_version());
+        let mut retired_deletes = Vec::new();
+        if let Some(primary) = self.primary_replication() {
+            let durable_head = primary.durable_projection_lsn();
+            let mut tracker = self.inner.outbox_tracker.lock();
+            if tracker.seeded {
+                while retired_deletes.len() < 64
+                    && tracker
+                        .unretired
+                        .front()
+                        .is_some_and(|&(old_lsn, _)| old_lsn <= durable_head)
+                {
+                    let (_, old_id) = tracker.unretired.pop_front().expect("checked");
+                    retired_deletes.push(StoreWalAction::DeleteEntityRecord {
+                        collection: OUTBOX_COLLECTION.into(),
+                        entity_id: old_id.raw(),
+                    });
+                }
+            } else {
+                drop(tracker);
+                if let Some(manager) = store.get_collection(OUTBOX_COLLECTION) {
+                    let _ =
+                        manager.try_for_each_entity(usize::MAX, &mut |entity: &UnifiedEntity| {
+                            if !self.snapshot_manager().is_active(entity.xmin) {
+                                if let EntityData::Row(row) = &entity.data {
+                                    let is_outbox = row.get_field("key").and_then(|v| v.as_text())
+                                        == Some(OUTBOX_KEY);
+                                    let old_last_lsn =
+                                        row.get_field("last_lsn").and_then(|v| match v {
+                                            reddb_types::Value::UnsignedInteger(v) => Some(*v),
+                                            _ => None,
+                                        });
+                                    if is_outbox
+                                        && old_last_lsn
+                                            .is_some_and(|old_lsn| old_lsn <= durable_head)
+                                    {
+                                        retired_deletes.push(StoreWalAction::DeleteEntityRecord {
+                                            collection: OUTBOX_COLLECTION.into(),
+                                            entity_id: entity.id.raw(),
+                                        });
+                                    }
+                                }
+                            }
+                            true
+                        });
+                }
+            }
+        }
+
+        store.get_or_create_collection(OUTBOX_COLLECTION);
+        store
+            .apply_replayed_action(&outbox_action, true)
+            .map_err(|error| RedDBError::Internal(error.to_string()))?;
+
+        let mut actions = DeferredStoreWalActions::default();
+        if let Some(row_action) = row_action {
+            actions.push(row_action);
+        }
+        actions.push(outbox_action);
+        for delete_action in &retired_deletes {
+            actions.push(delete_action.clone());
+        }
+
+        replication_crash_point("before_wal");
+        self.inner.pending_outbox_lsns.lock().insert(last);
+        let pending_wal = match store.enqueue_deferred_store_wal_actions(actions) {
+            Ok(pending) => pending,
+            Err(error) => {
+                self.inner.outbox_tracker.lock().invalidate();
+                self.inner.pending_outbox_lsns.lock().remove(&last);
+                self.inner.pending_outbox_cv.notify_all();
+                store
+                    .apply_replayed_action(
+                        &StoreWalAction::DeleteEntityRecord {
+                            collection: OUTBOX_COLLECTION.into(),
+                            entity_id: outbox_id.raw(),
+                        },
+                        true,
+                    )
+                    .map_err(|undo| RedDBError::Internal(undo.to_string()))?;
+                return Err(RedDBError::Internal(error.to_string()));
+            }
+        };
+        self.inner
+            .logical_allocated_lsn
+            .store(last, Ordering::Release);
+        COMMIT_RECEIPTS.with(|frames| {
+            for (runtime, receipt, _) in frames.borrow_mut().iter_mut() {
+                if *runtime == Arc::as_ptr(&self.inner) as usize {
+                    *receipt = Some(last);
+                }
+            }
+        });
+
+        match pending_wal {
+            Some((wal_pending, wal_actions)) => Ok(StagedPrimaryOutbox::PendingFsync {
+                wal_pending,
+                wal_actions,
+                outbox: PendingPrimaryOutbox {
+                    cdc_lsn,
+                    first_lsn: last,
+                    last_lsn: last,
+                    outbox_id,
+                    durable_records,
+                    retired_deletes,
+                },
+            }),
+            None => {
+                for delete_action in &retired_deletes {
+                    let _ = store.apply_replayed_action(delete_action, true);
+                }
+                {
+                    let mut tracker = self.inner.outbox_tracker.lock();
+                    if tracker.seeded {
+                        tracker.unretired.push_back((last, outbox_id));
+                        tracker
+                            .ready_to_publish
+                            .insert(last, (outbox_id, last, durable_records));
+                    }
+                }
+                self.inner.pending_outbox_lsns.lock().remove(&last);
+                self.inner.pending_outbox_cv.notify_all();
+                replication_crash_point("after_wal");
+                Ok(StagedPrimaryOutbox::AlreadyDurable {
+                    cdc_lsn,
+                    last_lsn: last,
+                })
+            }
+        }
+    }
+
+    /// Complete or roll back a fused Primary outbox after the caller has
+    /// released all collection/stripe locks and awaited the single coalesced
+    /// `.rdb` WAL `fdatasync`.
+    pub(crate) fn finalize_staged_primary_outbox(
+        &self,
+        outbox: PendingPrimaryOutbox,
+        fsync_result: Result<(), crate::storage::unified::store::StoreError>,
+    ) -> RedDBResult<u64> {
+        let store = self.inner.db.snapshot().store();
+        if let Err(error) = fsync_result {
+            self.inner.outbox_tracker.lock().invalidate();
+            {
+                let _storage = store.vault_publication_lock.lock();
+                let _ = store.apply_replayed_action(
+                    &StoreWalAction::DeleteEntityRecord {
+                        collection: OUTBOX_COLLECTION.into(),
+                        entity_id: outbox.outbox_id.raw(),
+                    },
+                    true,
+                );
+            }
+            self.inner
+                .pending_outbox_lsns
+                .lock()
+                .remove(&outbox.last_lsn);
+            self.inner.pending_outbox_cv.notify_all();
+            return Err(RedDBError::Internal(error.to_string()));
+        }
+        if !outbox.retired_deletes.is_empty() {
+            let _storage = store.vault_publication_lock.lock();
+            for delete_action in &outbox.retired_deletes {
+                let _ = store.apply_replayed_action(delete_action, true);
+            }
+        }
+        {
+            let mut tracker = self.inner.outbox_tracker.lock();
+            if tracker.seeded {
+                tracker
+                    .unretired
+                    .push_back((outbox.last_lsn, outbox.outbox_id));
+                tracker.ready_to_publish.insert(
+                    outbox.first_lsn,
+                    (outbox.outbox_id, outbox.last_lsn, outbox.durable_records),
+                );
+            }
+        }
+        self.inner
+            .pending_outbox_lsns
+            .lock()
+            .remove(&outbox.last_lsn);
+        self.inner.pending_outbox_cv.notify_all();
+        replication_crash_point("after_wal");
+        self.publish_staged_primary_outbox_already_durable(outbox.last_lsn)?;
+        Ok(outbox.cdc_lsn)
+    }
+
+    pub(crate) fn publish_staged_primary_outbox_already_durable(
+        &self,
+        target_lsn: u64,
+    ) -> RedDBResult<()> {
+        self.wait_for_prior_outboxes_durable(target_lsn);
+        self.publish_ready_outboxes_fast().map_err(|error| {
+            RedDBError::Internal(format!(
+                "commit is locally durable; replication publication is pending: {error}"
+            ))
+        })
     }
 
     fn wait_for_prior_outboxes_durable(&self, target_lsn: u64) {
@@ -1683,5 +2004,51 @@ mod receipt_tests {
             );
             assert!(rt.primary_logical_head_lsn() >= 51);
         }
+    }
+
+    #[test]
+    fn primary_autocommit_single_row_insert_uses_single_wal_fsync() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("primary_single_fsync.rdb");
+        let opts = RedDBOptions::persistent(&path)
+            .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
+            .with_replication(crate::replication::ReplicationConfig::primary());
+        let rt = RedDBRuntime::with_options(opts).expect("open paged primary");
+        rt.execute_query("CREATE TABLE items (id INT PRIMARY KEY, body TEXT)")
+            .expect("create table");
+        // Warm up once so boot reconciliation and table collection creation settle.
+        rt.execute_query("INSERT INTO items (id, body) VALUES (1, 'warmup')")
+            .expect("warmup insert");
+
+        let store = rt.db().store();
+        let fsyncs_before = store.wal_fsync_count();
+        let rows = 8;
+        for i in 2..=(1 + rows) {
+            rt.execute_query(&format!(
+                "INSERT INTO items (id, body) VALUES ({i}, 'payload-{i}')"
+            ))
+            .expect("fused primary insert");
+        }
+        let fsyncs_after = store.wal_fsync_count();
+        let delta = fsyncs_after.saturating_sub(fsyncs_before);
+        assert!(
+            delta <= rows as u64,
+            "expected <= 1 .rdb WAL fsync per Primary single-row INSERT (got {delta} fsyncs for {rows} inserts)"
+        );
+        assert!(rt.primary_logical_head_lsn() >= 1 + rows as u64);
+
+        // Reopen to confirm every fused row + outbox survived cleanly.
+        drop(store);
+        drop(rt);
+        let reopened = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&path)
+                .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
+                .with_replication(crate::replication::ReplicationConfig::primary()),
+        )
+        .expect("reopen paged primary");
+        let res = reopened
+            .execute_query("SELECT id FROM items")
+            .expect("select items");
+        assert_eq!(res.result.records.len(), 1 + rows);
     }
 }

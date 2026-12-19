@@ -57,8 +57,11 @@ pub(crate) struct PendingSingleRowCommit {
     pub(crate) fields: Vec<(String, Value)>,
     pub(crate) cdc_item_kind: &'static str,
     pub(crate) suppress_events: bool,
-    pub(crate) wal_pending: crate::storage::unified::store::PendingResultCacheAppend,
+    pub(crate) wal_pending: Option<crate::storage::unified::store::PendingResultCacheAppend>,
     pub(crate) wal_actions: Vec<crate::storage::unified::store::StoreWalAction>,
+    pub(crate) primary_outbox:
+        Option<crate::runtime::transactional_replication::PendingPrimaryOutbox>,
+    pub(crate) already_durable_primary: Option<(u64, u64)>,
 }
 
 impl MutationResult {
@@ -600,11 +603,43 @@ impl<'rt> MutationEngine<'rt> {
             // Single-row fast path under `WalDurableGrouped`: enqueue the WAL
             // batch and drop `vault_publication_lock` immediately so concurrent
             // writers coalesce into a single fsync after releasing collection locks.
+            // On a Primary server, fuse the user data row and its `RBO1`
+            // replication outbox row into ONE atomic `TxCommitBatch` under an
+            // unbroken `vault_publication_lock -> logical_publication` fence.
             let entity = entities.remove(0);
-            let (id, deferred_wal) = self
-                .store
-                .insert_auto_enqueued(&collection, entity)
-                .map_err(|e| RedDBError::Internal(format!("{e:?}")))?;
+            let (id, deferred_wal, staged_primary) =
+                if self.runtime.can_fuse_autocommit_primary_insert() {
+                    let _pub_guard = self.store.vault_publication_lock.lock();
+                    let (id, row_action, entity_bytes) = self
+                        .store
+                        .insert_auto_staged(&collection, entity)
+                        .map_err(|e| RedDBError::Internal(format!("{e:?}")))?;
+                    match self.runtime.enqueue_autocommit_primary_outbox_with_actions(
+                        &collection,
+                        id,
+                        cdc_item_kind,
+                        entity_bytes,
+                        row_action,
+                    ) {
+                        Ok(staged) => (id, None, Some(staged)),
+                        Err(err) => {
+                            let _ = self.store.apply_replayed_action(
+                            &crate::storage::unified::store::StoreWalAction::DeleteEntityRecord {
+                                collection: collection.clone(),
+                                entity_id: id.raw(),
+                            },
+                            true,
+                        );
+                            return Err(err);
+                        }
+                    }
+                } else {
+                    let (id, deferred_wal) = self
+                        .store
+                        .insert_auto_enqueued(&collection, entity)
+                        .map_err(|e| RedDBError::Internal(format!("{e:?}")))?;
+                    (id, deferred_wal, None)
+                };
             if !hypertable_timestamps.is_empty() {
                 let db_snap = self.runtime.db();
                 let registry = db_snap.hypertables();
@@ -614,7 +649,8 @@ impl<'rt> MutationEngine<'rt> {
             }
             drop(_branch_publication);
             if has_secondary_indexes {
-                self.runtime
+                if let Err(err) = self
+                    .runtime
                     .index_store_ref()
                     .index_entity_insert_columnar_batch(
                         &collection,
@@ -622,10 +658,79 @@ impl<'rt> MutationEngine<'rt> {
                         indexed_schema,
                         &indexed_rows,
                     )
-                    .map_err(RedDBError::Internal)?;
+                    .map_err(RedDBError::Internal)
+                {
+                    if let Some(
+                        crate::runtime::transactional_replication::StagedPrimaryOutbox::PendingFsync {
+                            outbox,
+                            ..
+                        },
+                    ) = staged_primary
+                    {
+                        let _ = self.runtime.finalize_staged_primary_outbox(
+                            outbox,
+                            Err(crate::storage::unified::StoreError::Io(
+                                std::io::Error::other(err.to_string()),
+                            )),
+                        );
+                    }
+                    let _pub_guard = self.store.vault_publication_lock.lock();
+                    let _ = self.store.apply_replayed_action(
+                        &crate::storage::unified::store::StoreWalAction::DeleteEntityRecord {
+                            collection: collection.clone(),
+                            entity_id: id.raw(),
+                        },
+                        true,
+                    );
+                    return Err(err);
+                }
             }
             drop(publication);
             drop(topology_guard);
+
+            if let Some(staged) = staged_primary {
+                let rollback_fields: Vec<(String, Value)> = if has_secondary_indexes {
+                    indexed_schema
+                        .iter()
+                        .cloned()
+                        .zip(indexed_rows.pop().unwrap_or_default())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let pending = match staged {
+                    crate::runtime::transactional_replication::StagedPrimaryOutbox::PendingFsync {
+                        wal_pending,
+                        wal_actions,
+                        outbox,
+                    } => PendingSingleRowCommit {
+                        collection,
+                        id,
+                        fields: rollback_fields,
+                        cdc_item_kind,
+                        suppress_events: self.suppress_events,
+                        wal_pending: Some(wal_pending),
+                        wal_actions,
+                        primary_outbox: Some(outbox),
+                        already_durable_primary: None,
+                    },
+                    crate::runtime::transactional_replication::StagedPrimaryOutbox::AlreadyDurable {
+                        cdc_lsn,
+                        last_lsn,
+                    } => PendingSingleRowCommit {
+                        collection,
+                        id,
+                        fields: rollback_fields,
+                        cdc_item_kind,
+                        suppress_events: self.suppress_events,
+                        wal_pending: None,
+                        wal_actions: Vec::new(),
+                        primary_outbox: None,
+                        already_durable_primary: Some((cdc_lsn, last_lsn)),
+                    },
+                };
+                return Ok((MutationResult { ids: vec![id] }, Some(pending)));
+            }
 
             if let Some((wal_pending, wal_actions, _unversioned_before)) = deferred_wal {
                 // Only indexed columns are needed for secondary-index rollback
@@ -647,8 +752,10 @@ impl<'rt> MutationEngine<'rt> {
                         fields: rollback_fields,
                         cdc_item_kind,
                         suppress_events: self.suppress_events,
-                        wal_pending,
+                        wal_pending: Some(wal_pending),
                         wal_actions,
+                        primary_outbox: None,
+                        already_durable_primary: None,
                     }),
                 ));
             }
@@ -936,16 +1043,45 @@ impl<'rt> MutationEngine<'rt> {
         } else {
             index_store.begin_insert_publication(&collection, writer_xid)
         };
+        let cdc_item_kind =
+            self.collection_cdc_item_kind_for_fields(&collection, Some(row.fields.as_slice()));
         let can_defer_wal = defer_wal_wait
             && self.keyed_previous.is_none()
             && row.metadata.is_empty()
             && !versioned;
-        let (id, deferred_wal) = if can_defer_wal {
-            let (id, pending) = self
-                .store
-                .insert_auto_enqueued(&collection, entity)
-                .map_err(|e| RedDBError::Internal(format!("{e:?}")))?;
-            (id, pending)
+        let (id, deferred_wal, staged_primary) = if can_defer_wal {
+            if self.runtime.can_fuse_autocommit_primary_insert() {
+                let _pub_guard = self.store.vault_publication_lock.lock();
+                let (id, row_action, entity_bytes) = self
+                    .store
+                    .insert_auto_staged(&collection, entity)
+                    .map_err(|e| RedDBError::Internal(format!("{e:?}")))?;
+                match self.runtime.enqueue_autocommit_primary_outbox_with_actions(
+                    &collection,
+                    id,
+                    cdc_item_kind,
+                    entity_bytes,
+                    row_action,
+                ) {
+                    Ok(staged) => (id, None, Some(staged)),
+                    Err(err) => {
+                        let _ = self.store.apply_replayed_action(
+                            &crate::storage::unified::store::StoreWalAction::DeleteEntityRecord {
+                                collection: collection.clone(),
+                                entity_id: id.raw(),
+                            },
+                            true,
+                        );
+                        return Err(err);
+                    }
+                }
+            } else {
+                let (id, pending) = self
+                    .store
+                    .insert_auto_enqueued(&collection, entity)
+                    .map_err(|e| RedDBError::Internal(format!("{e:?}")))?;
+                (id, pending, None)
+            }
         } else if let Some(previous) = self.keyed_previous {
             let metadata = (!row.metadata.is_empty())
                 .then(|| Metadata::with_fields(row.metadata.iter().cloned().collect()));
@@ -953,13 +1089,13 @@ impl<'rt> MutationEngine<'rt> {
                 .store
                 .write_keyed_row(&collection, entity, metadata, previous)
                 .map_err(|e| RedDBError::Internal(format!("{e:?}")))?;
-            (id, None)
+            (id, None, None)
         } else {
             let id = self
                 .store
                 .insert_auto(&collection, entity)
                 .map_err(|e| RedDBError::Internal(format!("{e:?}")))?;
-            (id, None)
+            (id, None, None)
         };
 
         #[cfg(test)]
@@ -985,17 +1121,76 @@ impl<'rt> MutationEngine<'rt> {
                 .index_entity_delete(&collection, previous, &fields)
                 .map_err(RedDBError::Internal)?;
         }
-        self.runtime
+        if let Err(err) = self
+            .runtime
             .index_store_ref()
             .index_entity_insert(&collection, id, &row.fields)
-            .map_err(RedDBError::Internal)?;
+            .map_err(RedDBError::Internal)
+        {
+            if let Some(
+                crate::runtime::transactional_replication::StagedPrimaryOutbox::PendingFsync {
+                    outbox,
+                    ..
+                },
+            ) = staged_primary
+            {
+                let _ = self.runtime.finalize_staged_primary_outbox(
+                    outbox,
+                    Err(crate::storage::unified::StoreError::Io(
+                        std::io::Error::other(err.to_string()),
+                    )),
+                );
+            }
+            let _pub_guard = self.store.vault_publication_lock.lock();
+            let _ = self.store.apply_replayed_action(
+                &crate::storage::unified::store::StoreWalAction::DeleteEntityRecord {
+                    collection: collection.clone(),
+                    entity_id: id.raw(),
+                },
+                true,
+            );
+            return Err(err);
+        }
         drop(publication);
 
         // Callbacks may write again, including to this collection.
         drop(topology_guard);
 
-        let cdc_item_kind =
-            self.collection_cdc_item_kind_for_fields(&collection, Some(row.fields.as_slice()));
+        if let Some(staged) = staged_primary {
+            let pending = match staged {
+                crate::runtime::transactional_replication::StagedPrimaryOutbox::PendingFsync {
+                    wal_pending,
+                    wal_actions,
+                    outbox,
+                } => PendingSingleRowCommit {
+                    collection,
+                    id,
+                    fields: row.fields,
+                    cdc_item_kind,
+                    suppress_events: self.suppress_events,
+                    wal_pending: Some(wal_pending),
+                    wal_actions,
+                    primary_outbox: Some(outbox),
+                    already_durable_primary: None,
+                },
+                crate::runtime::transactional_replication::StagedPrimaryOutbox::AlreadyDurable {
+                    cdc_lsn,
+                    last_lsn,
+                } => PendingSingleRowCommit {
+                    collection,
+                    id,
+                    fields: row.fields,
+                    cdc_item_kind,
+                    suppress_events: self.suppress_events,
+                    wal_pending: None,
+                    wal_actions: Vec::new(),
+                    primary_outbox: None,
+                    already_durable_primary: Some((cdc_lsn, last_lsn)),
+                },
+            };
+            return Ok((MutationResult { ids: vec![id] }, Some(pending)));
+        }
+
         if let Some((wal_pending, wal_actions, _unversioned_before)) = deferred_wal {
             return Ok((
                 MutationResult { ids: vec![id] },
@@ -1005,8 +1200,10 @@ impl<'rt> MutationEngine<'rt> {
                     fields: row.fields,
                     cdc_item_kind,
                     suppress_events: self.suppress_events,
-                    wal_pending,
+                    wal_pending: Some(wal_pending),
                     wal_actions,
+                    primary_outbox: None,
+                    already_durable_primary: None,
                 }),
             ));
         }
