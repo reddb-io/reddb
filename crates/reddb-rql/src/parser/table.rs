@@ -105,6 +105,15 @@ fn is_scalar_function(name: &str) -> bool {
             | "ARRAY_AGG"
             | "COUNT_DISTINCT"
             | "SUM_DISTINCT"
+            | "APPROX_COUNT_DISTINCT"
+            | "APPROX_PERCENTILE"
+            | "APPROX_TOP_K"
+            | "HLL_STATE"
+            | "HLL_MERGE"
+            | "HLL_COUNT"
+            | "TDIGEST_STATE"
+            | "TDIGEST_MERGE"
+            | "TDIGEST_QUANTILE"
             | "MONEY"
             | "MONEY_ASSET"
             | "MONEY_MINOR"
@@ -134,6 +143,13 @@ pub(super) fn is_aggregate_function(name: &str) -> bool {
             | "ARRAY_AGG"
             | "COUNT_DISTINCT"
             | "SUM_DISTINCT"
+            | "APPROX_COUNT_DISTINCT"
+            | "APPROX_PERCENTILE"
+            | "APPROX_TOP_K"
+            | "HLL_STATE"
+            | "HLL_MERGE"
+            | "TDIGEST_STATE"
+            | "TDIGEST_MERGE"
     )
 }
 
@@ -1151,8 +1167,15 @@ pub(super) fn contains_nested_aggregate(expr: &Expr) -> bool {
 // themselves still cannot contain another aggregate.
 pub fn is_computed_array_aggregate(expr: &Expr) -> bool {
     let is_array_aggregate = |expr: &Expr| {
-        matches!(expr, Expr::FunctionCall { name, .. } if name.eq_ignore_ascii_case("ARRAY_AGG"))
-            && is_plain_aggregate_expr(expr)
+        matches!(
+            expr,
+            Expr::FunctionCall { name, .. }
+                if name.eq_ignore_ascii_case("ARRAY_AGG")
+                    || name.eq_ignore_ascii_case("HLL_STATE")
+                    || name.eq_ignore_ascii_case("HLL_MERGE")
+                    || name.eq_ignore_ascii_case("TDIGEST_STATE")
+                    || name.eq_ignore_ascii_case("TDIGEST_MERGE")
+        ) && is_plain_aggregate_expr(expr)
     };
     let allowed = |expr: &Expr| {
         is_array_aggregate(expr)

@@ -909,7 +909,7 @@ pub fn validate_aggregate_projection_shape_with_host<H: AggregateShapeHost>(
                     Err("references a column outside GROUP BY")
                 }
                 Node::Expr(Expr::FunctionCall { name, .. })
-                    if name.eq_ignore_ascii_case("ARRAY_AGG") =>
+                    if is_aggregate_function(&name.to_ascii_uppercase()) =>
                 {
                     Ok(false)
                 }

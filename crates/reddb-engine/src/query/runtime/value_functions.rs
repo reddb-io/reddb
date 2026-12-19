@@ -53,6 +53,32 @@ pub fn evaluate_value_function_with_host<H: ValueFunctionHost>(
             Value::Blob(b) => Some(Value::Integer(b.len() as i64)),
             _ => Some(Value::Null),
         },
+        "HLL_COUNT" => match args.first()? {
+            Value::Null => Some(Value::Null),
+            Value::Blob(bytes) => Some(
+                super::sketches::HyperLogLog::from_bytes(bytes.clone())
+                    .map(|hll| Value::Integer(hll.count() as i64))
+                    .unwrap_or(Value::Null),
+            ),
+            _ => Some(Value::Null),
+        },
+        "TDIGEST_QUANTILE" => match args.first()? {
+            Value::Null => Some(Value::Null),
+            Value::Blob(bytes) => {
+                let q = args
+                    .get(1)
+                    .and_then(super::aggregation::aggregate_value_to_f64)
+                    .unwrap_or(0.5)
+                    .clamp(0.0, 1.0);
+                Some(
+                    super::sketches::TDigest::from_bytes(bytes)
+                        .and_then(|td| td.quantile(q))
+                        .map(Value::Float)
+                        .unwrap_or(Value::Null),
+                )
+            }
+            _ => Some(Value::Null),
+        },
         "BIT_LENGTH" => match args.first()? {
             Value::Text(s) => i64::try_from(s.len())
                 .ok()?
