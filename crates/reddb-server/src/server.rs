@@ -451,7 +451,7 @@ impl RedDBServer {
     }
 
     pub fn with_options(runtime: RedDBRuntime, options: ServerOptions) -> Self {
-        let http_limits = HttpLimitsResolved::builtin_defaults();
+        let http_limits = HttpLimitsResolved::from_tuning_plan(&runtime.auto_tuning_plan());
         let execution_admission = runtime.configure_execution_admission(
             http_limits.execution_workers,
             http_limits

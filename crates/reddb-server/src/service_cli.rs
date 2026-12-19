@@ -2987,15 +2987,17 @@ fn apply_http_limits(
     runtime: &RedDBRuntime,
 ) -> RedDBServer {
     let store = runtime.db().store();
-    let resolved =
-        crate::server::http_limits::resolve_http_limits(&config.http_limits_cli, |key| match store
-            .get_config(key)
-        {
+    let tuning_plan = runtime.auto_tuning_plan();
+    let resolved = crate::server::http_limits::resolve_http_limits_with_plan(
+        &config.http_limits_cli,
+        &tuning_plan,
+        |key| match store.get_config(key) {
             Some(reddb_types::Value::Text(v)) => Some(v.to_string()),
             Some(reddb_types::Value::Integer(n)) if n >= 0 => Some(n.to_string()),
             Some(reddb_types::Value::UnsignedInteger(n)) => Some(n.to_string()),
             _ => None,
-        });
+        },
+    );
     tracing::info!(
         target: "reddb::http_limits",
         max_handlers = resolved.max_handlers,
