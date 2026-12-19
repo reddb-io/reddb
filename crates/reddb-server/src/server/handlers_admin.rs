@@ -1067,14 +1067,130 @@ impl RedDBServer {
         }
 
         let execution_ready = self.runtime.execution_watchdog().is_ready();
-        if phase.accepts_queries() && execution_ready {
+
+        // B-08: Distinct replica readiness/apply/resync/halted telemetry so
+        // probes and load balancers never route traffic to a permanently halted
+        // or diverged replica while still distinguishing healthy lagging reads.
+        let mut replica_halted_reason: Option<String> = None;
+        if self.runtime.is_replica() {
+            let store = self.runtime.db().store();
+            let state = match store.get_config("replication.state") {
+                Some(reddb_types::Value::Text(v)) if !v.is_empty() => v.to_string(),
+                _ => "healthy".to_string(),
+            };
+            let last_error = match store.get_config("replication.last_error") {
+                Some(reddb_types::Value::Text(v)) => v.to_string(),
+                _ => String::new(),
+            };
+            let catchup_mode = match store.get_config("replication.catchup_mode") {
+                Some(reddb_types::Value::Text(v)) => v.to_string(),
+                _ => String::new(),
+            };
+            let config_u64 = |key: &str| match store.get_config(key) {
+                Some(reddb_types::Value::UnsignedInteger(v)) => v,
+                Some(reddb_types::Value::Integer(v)) if v >= 0 => v as u64,
+                Some(reddb_types::Value::Text(v)) => v.parse::<u64>().unwrap_or(0),
+                _ => 0,
+            };
+            let last_applied_lsn = config_u64("replication.last_applied_lsn");
+            let primary_lsn = config_u64("replication.last_seen_primary_lsn");
+            let lag_lsn = primary_lsn.saturating_sub(last_applied_lsn);
+            let halted = is_replica_halted_state(&state);
+            let resyncing = is_replica_resyncing_state(&state);
+            let consistent_reads_ready = !halted && !resyncing && lag_lsn == 0;
+
+            let mut rep_obj = Map::new();
+            rep_obj.insert("role".to_string(), JsonValue::String("replica".to_string()));
+            rep_obj.insert("state".to_string(), JsonValue::String(state.clone()));
+            if !last_error.is_empty() {
+                rep_obj.insert("last_error".to_string(), JsonValue::String(last_error));
+            }
+            if !catchup_mode.is_empty() {
+                rep_obj.insert("catchup_mode".to_string(), JsonValue::String(catchup_mode));
+            }
+            rep_obj.insert(
+                "last_applied_lsn".to_string(),
+                JsonValue::Number(last_applied_lsn as f64),
+            );
+            rep_obj.insert(
+                "primary_lsn".to_string(),
+                JsonValue::Number(primary_lsn as f64),
+            );
+            rep_obj.insert("lag_lsn".to_string(), JsonValue::Number(lag_lsn as f64));
+            rep_obj.insert("halted".to_string(), JsonValue::Bool(halted));
+            rep_obj.insert("resyncing".to_string(), JsonValue::Bool(resyncing));
+            rep_obj.insert(
+                "consistent_reads_ready".to_string(),
+                JsonValue::Bool(consistent_reads_ready),
+            );
+            object.insert("replication".to_string(), JsonValue::Object(rep_obj));
+
+            if halted {
+                replica_halted_reason = Some(format!("replica_{state}"));
+            }
+        }
+
+        // B-09: True cluster readiness covering quorum lease, catalog recovery,
+        // range awareness, and local snapshot install completeness. Startup
+        // probes require local data completeness without blocking ordered
+        // StatefulSet peer bootstrap on quorum lease.
+        let mut cluster_unready_reason: Option<&'static str> = None;
+        if let Some(coord) = self.runtime.cluster_coordinator() {
+            let snap = coord.readiness_snapshot();
+            let mut cluster_obj = Map::new();
+            cluster_obj.insert("node_id".to_string(), JsonValue::String(snap.node_id));
+            cluster_obj.insert(
+                "has_quorum_lease".to_string(),
+                JsonValue::Bool(snap.has_quorum_lease),
+            );
+            cluster_obj.insert(
+                "catalog_version".to_string(),
+                JsonValue::Number(snap.catalog_version as f64),
+            );
+            cluster_obj.insert(
+                "applied_cp_index".to_string(),
+                JsonValue::Number(snap.applied_cp_index as f64),
+            );
+            cluster_obj.insert(
+                "owned_ranges".to_string(),
+                JsonValue::Number(snap.owned_ranges as f64),
+            );
+            cluster_obj.insert(
+                "mirror_ranges".to_string(),
+                JsonValue::Number(snap.mirror_ranges as f64),
+            );
+            cluster_obj.insert(
+                "incomplete_snapshot_installs".to_string(),
+                JsonValue::Number(snap.incomplete_snapshot_installs as f64),
+            );
+            cluster_obj.insert(
+                "data_complete".to_string(),
+                JsonValue::Bool(snap.data_complete),
+            );
+            object.insert("cluster".to_string(), JsonValue::Object(cluster_obj));
+
+            if !snap.data_complete {
+                cluster_unready_reason = Some("cluster_snapshot_install_in_progress");
+            } else if probe != "startup" && !snap.has_quorum_lease {
+                cluster_unready_reason = Some("cluster_quorum_lease_unavailable");
+            }
+        }
+
+        if phase.accepts_queries()
+            && execution_ready
+            && replica_halted_reason.is_none()
+            && cluster_unready_reason.is_none()
+        {
             object.insert("status".to_string(), JsonValue::String("ready".to_string()));
             json_response(200, JsonValue::Object(object))
         } else {
             object.insert(
                 "status".to_string(),
                 JsonValue::String(
-                    if execution_ready {
+                    if execution_ready
+                        && replica_halted_reason.is_none()
+                        && cluster_unready_reason.is_none()
+                    {
                         phase.as_str()
                     } else {
                         "unready"
@@ -1091,6 +1207,10 @@ impl RedDBServer {
                     "overdue_executions".to_string(),
                     overdue_executions_json(self.runtime.execution_watchdog()),
                 );
+            } else if let Some(reason) = replica_halted_reason {
+                object.insert("reason".to_string(), JsonValue::String(reason));
+            } else if let Some(reason) = cluster_unready_reason {
+                object.insert("reason".to_string(), JsonValue::String(reason.to_string()));
             } else if let Some(reason) = lifecycle.not_ready_reason() {
                 object.insert("reason".to_string(), JsonValue::String(reason));
             } else {
@@ -1108,6 +1228,29 @@ impl RedDBServer {
             json_response(503, JsonValue::Object(object))
         }
     }
+}
+
+fn is_replica_halted_state(state: &str) -> bool {
+    matches!(
+        state,
+        "divergence"
+            | "stalled_gap"
+            | "stale_term_fenced"
+            | "authority_divergence"
+            | "apply_error"
+            | "relay_error"
+            | "cursor_error"
+            | "reclone_required"
+            | "rebootstrap_required"
+            | "rejoin_primary_behind"
+    )
+}
+
+fn is_replica_resyncing_state(state: &str) -> bool {
+    matches!(
+        state,
+        "connecting" | "bootstrapping" | "rebootstrap_in_progress" | "resyncing" | "ack_error"
+    )
 }
 
 /// What is holding readiness down: how many executions outlived their
@@ -1894,5 +2037,90 @@ mod tests {
                 None => std::env::remove_var("RED_ADMIN_TOKEN"),
             }
         }
+    }
+
+    #[test]
+    fn b08_replica_health_ready_distinguishes_lag_and_fails_503_when_halted() {
+        let runtime = crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory())
+            .expect("in-memory runtime");
+        runtime
+            .write_gate()
+            .set_role(crate::replication::ReplicationRole::Replica {
+                primary_addr: "http://127.0.0.1:55055".to_string(),
+            });
+        let server = crate::server::RedDBServer::new(runtime.clone());
+        let store = runtime.db().store();
+
+        // 1. Healthy replica with replication_lag_lsn > 0 returns 200 with
+        // consistent_reads_ready=false so load balancers can route eventual reads.
+        store
+            .publish_replica_control(
+                None,
+                &crate::json!({
+                    "state": "healthy",
+                    "last_applied_lsn": 100,
+                    "last_seen_primary_lsn": 108
+                }),
+            )
+            .expect("seed lagging replica config");
+        let resp = server.handle_health_ready();
+        assert_eq!(resp.status, 200);
+        let body: JsonValue = crate::json::from_slice(&resp.body).expect("json");
+        assert_eq!(
+            body["replication"]["state"],
+            JsonValue::String("healthy".into())
+        );
+        assert_eq!(body["replication"]["lag_lsn"], JsonValue::Integer(8));
+        assert_eq!(body["replication"]["halted"], JsonValue::Bool(false));
+        assert_eq!(
+            body["replication"]["consistent_reads_ready"],
+            JsonValue::Bool(false)
+        );
+
+        // 2. Caught-up healthy replica flips consistent_reads_ready=true.
+        store
+            .publish_replica_control(
+                None,
+                &crate::json!({
+                    "state": "healthy",
+                    "last_applied_lsn": 108,
+                    "last_seen_primary_lsn": 108
+                }),
+            )
+            .expect("seed caught-up replica config");
+        let resp = server.handle_health_ready();
+        assert_eq!(resp.status, 200);
+        let body: JsonValue = crate::json::from_slice(&resp.body).expect("json");
+        assert_eq!(body["replication"]["lag_lsn"], JsonValue::Integer(0));
+        assert_eq!(
+            body["replication"]["consistent_reads_ready"],
+            JsonValue::Bool(true)
+        );
+
+        // 3. Halted/diverged replica MUST return 503 with halted=true & explicit reason.
+        store
+            .publish_replica_control(
+                None,
+                &crate::json!({
+                    "state": "divergence",
+                    "last_error": "payload hash mismatch at LSN 109",
+                    "last_applied_lsn": 108,
+                    "last_seen_primary_lsn": 120
+                }),
+            )
+            .expect("seed diverged replica config");
+        let resp = server.handle_health_ready();
+        assert_eq!(resp.status, 503);
+        let body: JsonValue = crate::json::from_slice(&resp.body).expect("json");
+        assert_eq!(body["status"], JsonValue::String("unready".into()));
+        assert_eq!(
+            body["reason"],
+            JsonValue::String("replica_divergence".into())
+        );
+        assert_eq!(body["replication"]["halted"], JsonValue::Bool(true));
+        assert_eq!(
+            body["replication"]["consistent_reads_ready"],
+            JsonValue::Bool(false)
+        );
     }
 }
