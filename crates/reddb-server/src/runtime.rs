@@ -1241,6 +1241,8 @@ struct RuntimeInner {
     pub(crate) hardware_envelope: crate::utils::HardwareEnvelope,
     /// Hardware-derived concurrency, WAL, replication, and maintenance plan.
     pub(crate) auto_tuning_plan: crate::utils::AutoTuningPlan,
+    /// Live neighbor-aware runtime hardware governor (`HardwareEnvelope` v2).
+    pub(crate) hardware_governor: Arc<crate::utils::HardwareGovernor>,
     /// The one shared accounting pool (ADR 0073 §2): each big consumer's share
     /// of the budget above, and the live usage they report into it.
     pub(crate) memory_accounting: Arc<crate::storage::memory_pools::MemoryAccounting>,

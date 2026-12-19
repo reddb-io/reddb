@@ -17,9 +17,11 @@ pub(super) struct AllocatorPressure {
 impl AllocatorPressure {
     pub(super) fn tick(&mut self, runtime: &RedDBRuntime) {
         let now = Instant::now();
+        let governor_trim = runtime.hardware_governor().pressure_trim_requested();
         let mut external = None;
         if !self.check(
             now,
+            governor_trim,
             || {
                 external = cgroup_usage();
                 external
@@ -29,7 +31,7 @@ impl AllocatorPressure {
             return;
         }
         runtime.refresh_memory_accounting();
-        self.adjust(runtime, external.or_else(host_usage));
+        self.adjust_with_pressure(runtime, external.or_else(host_usage), governor_trim);
         let accounting = runtime.memory_accounting();
         let store = runtime.db().store();
         if store.config().resident_memory_bytes_max.is_none()
@@ -54,15 +56,31 @@ impl AllocatorPressure {
         }
     }
 
-    fn adjust(&mut self, runtime: &RedDBRuntime, external: Option<(u64, u64)>) {
+    fn adjust_with_pressure(
+        &mut self,
+        runtime: &RedDBRuntime,
+        external: Option<(u64, u64)>,
+        governor_trim: bool,
+    ) {
         let accounting = runtime.memory_accounting();
         let previous = accounting.working_set_quarters();
         let used = accounting.total_used_bytes();
         let limit = accounting.budget().resolved_bytes;
-        let quarters = self.next_quarters(previous, (used, limit), external);
+        let effective_external = if governor_trim {
+            Some((90, 100))
+        } else {
+            external
+        };
+        let quarters = self.next_quarters(previous, (used, limit), effective_external);
         if quarters != previous {
             accounting.set_working_set_quarters(quarters);
-            tracing::info!(used, limit, quarters, "adjusted memory working set");
+            tracing::info!(
+                used,
+                limit,
+                quarters,
+                governor_trim,
+                "adjusted memory working set"
+            );
         }
 
         let cache = runtime.result_blob_cache();
@@ -107,6 +125,7 @@ impl AllocatorPressure {
     fn check(
         &mut self,
         now: Instant,
+        governor_trim: bool,
         usage: impl FnOnce() -> Option<(u64, u64)>,
         release: impl FnOnce(u64, u64),
     ) -> bool {
@@ -115,9 +134,11 @@ impl AllocatorPressure {
         }
         self.next_check = Some(now + CHECK_INTERVAL);
         if let Some((used, limit)) = usage() {
-            if limit > 0 && used >= limit - limit / 4 {
+            if governor_trim || (limit > 0 && used >= limit - limit / 4) {
                 release(used, limit);
             }
+        } else if governor_trim {
+            release(0, 0);
         }
         true
     }
@@ -233,16 +254,19 @@ mod tests {
         let limit = store.config().resident_memory_bytes_max;
         let accounting = runtime.memory_accounting();
         let budget = accounting.budget().resolved_bytes;
-        pressure.adjust(&runtime, Some((90, 100)));
+        pressure.adjust_with_pressure(&runtime, Some((90, 100)), false);
         assert!(pager.cache_target() <= capacity * 3 / 4);
         assert_eq!(accounting.working_set_target(1024), 768);
         assert_eq!(store.config().resident_memory_bytes_max, limit);
         assert_eq!(accounting.budget().resolved_bytes, budget);
-        pressure.adjust(&runtime, Some((10, 100)));
+        pressure.adjust_with_pressure(&runtime, Some((10, 100)), false);
         assert_eq!(accounting.working_set_target(1024), 768);
-        pressure.adjust(&runtime, Some((10, 100)));
+        pressure.adjust_with_pressure(&runtime, Some((10, 100)), false);
         assert_eq!(pager.cache_target(), capacity);
         assert_eq!(accounting.working_set_target(u64::MAX), u64::MAX);
+        // Governor PSI pressure trims working set smoothly even when local usage is low.
+        pressure.adjust_with_pressure(&runtime, Some((10, 100)), true);
+        assert_eq!(accounting.working_set_target(1024), 768);
     }
 
     #[test]
@@ -264,14 +288,16 @@ mod tests {
         let now = Instant::now();
         let releases = Cell::new(0);
         let mut pressure = AllocatorPressure::default();
-        pressure.check(now, || Some((75, 100)), |_, _| releases.set(1));
+        pressure.check(now, false, || Some((75, 100)), |_, _| releases.set(1));
         pressure.check(
             now + Duration::from_millis(200),
+            false,
             || panic!("the maintenance hot path must not read controller files"),
             |_, _| panic!("allocator reclamation must be paced"),
         );
         pressure.check(
             now + CHECK_INTERVAL,
+            false,
             || Some((99, 100)),
             |_, _| releases.set(2),
         );
@@ -283,10 +309,20 @@ mod tests {
         for usage in [None, Some((74, 100)), Some((0, 0)), Some((1, u64::MAX))] {
             AllocatorPressure::default().check(
                 Instant::now(),
+                false,
                 || usage,
                 |_, _| panic!("no bounded pressure"),
             );
         }
+        // Governor PSI pressure does request allocator trim even when local usage is low.
+        let trimmed = Cell::new(false);
+        AllocatorPressure::default().check(
+            Instant::now(),
+            true,
+            || Some((20, 100)),
+            |_, _| trimmed.set(true),
+        );
+        assert!(trimmed.get());
     }
 
     #[test]
