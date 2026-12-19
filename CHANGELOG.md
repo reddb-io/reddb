@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.62.3
+
+### Patch Changes
+
+- [#3514](https://github.com/reddb-io/reddb/pull/3514) [`3740470`](https://github.com/reddb-io/reddb/commit/3740470e6d5a48cab0bfecd23aef8c1c79128215) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Eliminate per-chunk replica relay segment file creation/rename/dir-fsync stalls by combining multi-record replica apply + cursor + coalesced WAL-backed relay tail into a single embedded WAL `fdatasync` (sealing files every 256 records / 256 KiB / idle / validation), release `vault_publication_lock` during primary non-DDL logical WAL flushes so concurrent writers coalesce outbox flushes automatically, batch outbox retirement deletes, and switch `LogicalWalSpool` to `sync_data()`.
+
 ## 1.62.2
 
 ### Patch Changes
