@@ -1047,171 +1047,208 @@ impl RedDBRuntime {
                     None
                 };
 
-            let mut rows = Vec::with_capacity(effective_rows.len());
-            let mut accepted_row_fields: Vec<Vec<(String, Value)>> = Vec::new();
-            let mut updated_conflicts = std::collections::HashSet::new();
-            for (position, row_values) in effective_rows.iter().enumerate() {
-                if row_values.len() != query.columns.len() {
-                    return Err(RedDBError::Query(format!(
-                        "INSERT column count ({}) does not match value count ({})",
-                        query.columns.len(),
-                        row_values.len()
-                    )));
+            let can_use_columnar_batch = effective_rows.len() > 1
+                && declared_model == Some(crate::catalog::CollectionModel::TABLE)
+                && !chain_mode
+                && !signed_mode
+                && query.on_conflict.is_none()
+                && query.returning.is_none()
+                && query.auto_embed.is_none()
+                && query.ttl_ms.is_none()
+                && query.expires_at_ms.is_none()
+                && query.with_metadata.is_empty()
+                && identity.is_empty()
+                && !secret_columns.iter().any(|&s| s)
+                && !super::execution_context::VisitorInsert::active()
+                && !query.columns.is_empty()
+                && query
+                    .columns
+                    .iter()
+                    .all(|col| resolve_sql_ttl_metadata_key(col).is_none());
+
+            if can_use_columnar_batch {
+                for row_values in &effective_rows {
+                    if row_values.len() != query.columns.len() {
+                        return Err(RedDBError::Query(format!(
+                            "INSERT column count ({}) does not match value count ({})",
+                            query.columns.len(),
+                            row_values.len()
+                        )));
+                    }
                 }
-                let (mut fields, mut metadata) =
-                    split_insert_metadata(self, &secret_columns, &query.columns, row_values)?;
-                fields.extend(identity.iter().map(|range| {
-                    (
-                        range.column.clone(),
-                        Value::Integer(range.first + position as i64),
-                    )
-                }));
-                let visitor = super::execution_context::VisitorInsert::active();
-                // Probe uniqueness with the same declared types used by storage
-                // (e.g. a BIGINT key arriving as a pgwire int64 parameter).
-                if visitor || query.on_conflict.is_some() {
-                    fields = crate::application::collection_contract_enforcer::CollectionContractWriteEnforcer::new(
+                inserted_count += self.create_rows_batch_columnar_count(
+                    query.table.clone(),
+                    Arc::new(query.columns.clone()),
+                    effective_rows,
+                    query.suppress_events,
+                )? as u64;
+            } else {
+                let mut rows = Vec::with_capacity(effective_rows.len());
+                let mut accepted_row_fields: Vec<Vec<(String, Value)>> = Vec::new();
+                let mut updated_conflicts = std::collections::HashSet::new();
+                for (position, row_values) in effective_rows.iter().enumerate() {
+                    if row_values.len() != query.columns.len() {
+                        return Err(RedDBError::Query(format!(
+                            "INSERT column count ({}) does not match value count ({})",
+                            query.columns.len(),
+                            row_values.len()
+                        )));
+                    }
+                    let (mut fields, mut metadata) =
+                        split_insert_metadata(self, &secret_columns, &query.columns, row_values)?;
+                    fields.extend(identity.iter().map(|range| {
+                        (
+                            range.column.clone(),
+                            Value::Integer(range.first + position as i64),
+                        )
+                    }));
+                    let visitor = super::execution_context::VisitorInsert::active();
+                    // Probe uniqueness with the same declared types used by storage
+                    // (e.g. a BIGINT key arriving as a pgwire int64 parameter).
+                    if visitor || query.on_conflict.is_some() {
+                        fields = crate::application::collection_contract_enforcer::CollectionContractWriteEnforcer::new(
                         self,
                         &self.db(),
                         &query.table,
                     )
                     .normalize_insert_fields(fields)?;
-                }
-                // A duplicate also needs to pass the policy. DO NOTHING skips
-                // the mutation kernel entirely when it finds an existing key.
-                if visitor {
-                    self.check_collection_privilege(
-                        reddb_rql::ast::PolicyAction::Insert,
-                        &query.table,
-                    )?;
-                    self.mutation_engine()
-                        .check_insert_row_policy(&query.table, &fields)?;
-                }
-                if let Some(clause) = &query.on_conflict {
-                    if select_conflict.is_some() {
-                        self.authorize_insert_conflict_row(query, &mut fields)?;
                     }
-                    let conflict_id = crate::application::collection_contract_enforcer::CollectionContractWriteEnforcer::new(
+                    // A duplicate also needs to pass the policy. DO NOTHING skips
+                    // the mutation kernel entirely when it finds an existing key.
+                    if visitor {
+                        self.check_collection_privilege(
+                            reddb_rql::ast::PolicyAction::Insert,
+                            &query.table,
+                        )?;
+                        self.mutation_engine()
+                            .check_insert_row_policy(&query.table, &fields)?;
+                    }
+                    if let Some(clause) = &query.on_conflict {
+                        if select_conflict.is_some() {
+                            self.authorize_insert_conflict_row(query, &mut fields)?;
+                        }
+                        let conflict_id = crate::application::collection_contract_enforcer::CollectionContractWriteEnforcer::new(
                         self,
                         &self.db(),
                         &query.table,
                     )
                     .row_uniqueness_conflict_id(&fields, clause.target.as_deref())?;
-                    if let (Some(conflict_id), Some(returning)) =
-                        (conflict_id, select_returning.as_deref())
-                    {
-                        return self.return_insert_conflict(
-                            raw_query,
-                            query,
-                            conflict_id,
-                            returning,
-                        );
-                    }
-                    let conflict_id = conflict_id.filter(|conflict_id| {
-                        store
-                            .get(&query.table, *conflict_id)
-                            .is_some_and(|entity| !self.snapshot_manager().is_aborted(entity.xmin))
-                    });
-                    if let Some(conflict_id) = conflict_id {
-                        if let Some(conflicting) = store.get(&query.table, conflict_id) {
-                            let conflicting_xid = conflicting.xmin;
-                            if self.snapshot_manager().is_active(conflicting_xid)
-                                && !self.own_transaction_xids().contains(&conflicting_xid)
-                            {
-                                return Err(RedDBError::Query(format!(
+                        if let (Some(conflict_id), Some(returning)) =
+                            (conflict_id, select_returning.as_deref())
+                        {
+                            return self.return_insert_conflict(
+                                raw_query,
+                                query,
+                                conflict_id,
+                                returning,
+                            );
+                        }
+                        let conflict_id = conflict_id.filter(|conflict_id| {
+                            store.get(&query.table, *conflict_id).is_some_and(|entity| {
+                                !self.snapshot_manager().is_aborted(entity.xmin)
+                            })
+                        });
+                        if let Some(conflict_id) = conflict_id {
+                            if let Some(conflicting) = store.get(&query.table, conflict_id) {
+                                let conflicting_xid = conflicting.xmin;
+                                if self.snapshot_manager().is_active(conflicting_xid)
+                                    && !self.own_transaction_xids().contains(&conflicting_xid)
+                                {
+                                    return Err(RedDBError::Query(format!(
                                     "serialization conflict: ON CONFLICT key in '{}' is owned by active transaction {conflicting_xid}; retry the statement after that transaction resolves",
                                     query.table
                                 )));
+                                }
+                                #[cfg(not(target_family = "wasm"))]
+                                if matches!(clause.action, OnConflictAction::DoNothing) {
+                                    crate::cluster::live_coordinator::record_skipped_row(
+                                        query,
+                                        conflicting.logical_id(),
+                                    );
+                                }
                             }
-                            #[cfg(not(target_family = "wasm"))]
-                            if matches!(clause.action, OnConflictAction::DoNothing) {
-                                crate::cluster::live_coordinator::record_skipped_row(
-                                    query,
-                                    conflicting.logical_id(),
-                                );
+                            match &clause.action {
+                                OnConflictAction::DoNothing => continue,
+                                OnConflictAction::DoSelect => {
+                                    unreachable!("DO SELECT was handled above")
+                                }
+                                OnConflictAction::DoUpdate {
+                                    assignments,
+                                    predicate,
+                                } => {
+                                    let logical_id = store
+                                        .get(&query.table, conflict_id)
+                                        .map_or(conflict_id, |entity| entity.logical_id());
+                                    if batch_upsert && updated_conflicts.contains(&logical_id) {
+                                        return Err(RedDBError::Query(
+                                            "ON CONFLICT DO UPDATE cannot affect a row twice"
+                                                .into(),
+                                        ));
+                                    }
+                                    let assignment_exprs = assignments
+                                        .iter()
+                                        .map(|(column, expr)| {
+                                            Ok((
+                                                column.clone(),
+                                                resolve_excluded_assignment(expr, &fields)?,
+                                            ))
+                                        })
+                                        .collect::<RedDBResult<Vec<_>>>()?;
+                                    let literal_assignments = assignment_exprs
+                                        .iter()
+                                        .filter_map(|(column, expr)| {
+                                            fold_expr_to_value(expr.clone())
+                                                .ok()
+                                                .map(|value| (column.clone(), value))
+                                        })
+                                        .collect();
+                                    // Uniqueness identifies a physical version. The UPDATE
+                                    // resolves the logical row and checks the predicate while
+                                    // holding its write guard, including after a concurrent UPDATE.
+                                    let identity = Filter::Compare {
+                                        field: FieldRef::column("", "rid"),
+                                        op: CompareOp::Eq,
+                                        value: Value::UnsignedInteger(logical_id.raw()),
+                                    };
+                                    let filter = match predicate {
+                                        Some(predicate) => Filter::And(
+                                            Box::new(identity),
+                                            Box::new(reddb_rql::sql_lowering::expr_to_filter(
+                                                &resolve_excluded_assignment(predicate, &fields)?,
+                                            )),
+                                        ),
+                                        None => identity,
+                                    };
+                                    let update = UpdateQuery {
+                                        table: query.table.clone(),
+                                        source: None,
+                                        target: UpdateTarget::Rows,
+                                        compound_assignment_ops: vec![None; assignment_exprs.len()],
+                                        assignment_exprs,
+                                        assignments: literal_assignments,
+                                        where_expr: None,
+                                        filter: Some(filter),
+                                        ttl_ms: None,
+                                        expires_at_ms: None,
+                                        with_metadata: Vec::new(),
+                                        returning: query.returning.clone(),
+                                        claim_limit: None,
+                                        claim_exact: false,
+                                        order_by: Vec::new(),
+                                        limit: None,
+                                        suppress_events: query.suppress_events,
+                                    };
+                                    let updated = self.execute_update(raw_query, &update)?;
+                                    if batch_upsert && updated.affected_rows != 0 {
+                                        updated_conflicts.insert(logical_id);
+                                    }
+                                    inserted_count += updated.affected_rows;
+                                    conflict_returning_records.extend(updated.result.records);
+                                    continue;
+                                }
                             }
                         }
-                        match &clause.action {
-                            OnConflictAction::DoNothing => continue,
-                            OnConflictAction::DoSelect => {
-                                unreachable!("DO SELECT was handled above")
-                            }
-                            OnConflictAction::DoUpdate {
-                                assignments,
-                                predicate,
-                            } => {
-                                let logical_id = store
-                                    .get(&query.table, conflict_id)
-                                    .map_or(conflict_id, |entity| entity.logical_id());
-                                if batch_upsert && updated_conflicts.contains(&logical_id) {
-                                    return Err(RedDBError::Query(
-                                        "ON CONFLICT DO UPDATE cannot affect a row twice".into(),
-                                    ));
-                                }
-                                let assignment_exprs = assignments
-                                    .iter()
-                                    .map(|(column, expr)| {
-                                        Ok((
-                                            column.clone(),
-                                            resolve_excluded_assignment(expr, &fields)?,
-                                        ))
-                                    })
-                                    .collect::<RedDBResult<Vec<_>>>()?;
-                                let literal_assignments = assignment_exprs
-                                    .iter()
-                                    .filter_map(|(column, expr)| {
-                                        fold_expr_to_value(expr.clone())
-                                            .ok()
-                                            .map(|value| (column.clone(), value))
-                                    })
-                                    .collect();
-                                // Uniqueness identifies a physical version. The UPDATE
-                                // resolves the logical row and checks the predicate while
-                                // holding its write guard, including after a concurrent UPDATE.
-                                let identity = Filter::Compare {
-                                    field: FieldRef::column("", "rid"),
-                                    op: CompareOp::Eq,
-                                    value: Value::UnsignedInteger(logical_id.raw()),
-                                };
-                                let filter = match predicate {
-                                    Some(predicate) => Filter::And(
-                                        Box::new(identity),
-                                        Box::new(reddb_rql::sql_lowering::expr_to_filter(
-                                            &resolve_excluded_assignment(predicate, &fields)?,
-                                        )),
-                                    ),
-                                    None => identity,
-                                };
-                                let update = UpdateQuery {
-                                    table: query.table.clone(),
-                                    source: None,
-                                    target: UpdateTarget::Rows,
-                                    compound_assignment_ops: vec![None; assignment_exprs.len()],
-                                    assignment_exprs,
-                                    assignments: literal_assignments,
-                                    where_expr: None,
-                                    filter: Some(filter),
-                                    ttl_ms: None,
-                                    expires_at_ms: None,
-                                    with_metadata: Vec::new(),
-                                    returning: query.returning.clone(),
-                                    claim_limit: None,
-                                    claim_exact: false,
-                                    order_by: Vec::new(),
-                                    limit: None,
-                                    suppress_events: query.suppress_events,
-                                };
-                                let updated = self.execute_update(raw_query, &update)?;
-                                if batch_upsert && updated.affected_rows != 0 {
-                                    updated_conflicts.insert(logical_id);
-                                }
-                                inserted_count += updated.affected_rows;
-                                conflict_returning_records.extend(updated.result.records);
-                                continue;
-                            }
-                        }
-                    }
-                    if (batch_upsert || matches!(&clause.action, OnConflictAction::DoNothing))
+                        if (batch_upsert || matches!(&clause.action, OnConflictAction::DoNothing))
                         && crate::application::collection_contract_enforcer::CollectionContractWriteEnforcer::new(
                             self,
                             &self.db(),
@@ -1228,74 +1265,88 @@ impl RedDBRuntime {
                         }
                         continue;
                     }
-                }
-                if chain_mode {
-                    use crate::runtime::blockchain_kind::{
-                        chain_conflict_error, COL_BLOCK_HEIGHT, COL_HASH, COL_PREV_HASH,
-                        COL_TIMESTAMP, RESERVED_COLUMNS,
-                    };
-                    let supplied_height = fields
-                        .iter()
-                        .find(|(k, _)| k == COL_BLOCK_HEIGHT)
-                        .map(|(_, v)| v.clone());
-                    let supplied_prev = fields
-                        .iter()
-                        .find(|(k, _)| k == COL_PREV_HASH)
-                        .map(|(_, v)| v.clone());
-                    let supplied_ts = fields
-                        .iter()
-                        .find(|(k, _)| k == COL_TIMESTAMP)
-                        .map(|(_, v)| v.clone());
-                    let supplied_hash = fields.iter().any(|(k, _)| k == COL_HASH);
-                    let user_supplied_any = supplied_height.is_some()
-                        || supplied_prev.is_some()
-                        || supplied_ts.is_some()
-                        || supplied_hash;
+                    }
+                    if chain_mode {
+                        use crate::runtime::blockchain_kind::{
+                            chain_conflict_error, COL_BLOCK_HEIGHT, COL_HASH, COL_PREV_HASH,
+                            COL_TIMESTAMP, RESERVED_COLUMNS,
+                        };
+                        let supplied_height = fields
+                            .iter()
+                            .find(|(k, _)| k == COL_BLOCK_HEIGHT)
+                            .map(|(_, v)| v.clone());
+                        let supplied_prev = fields
+                            .iter()
+                            .find(|(k, _)| k == COL_PREV_HASH)
+                            .map(|(_, v)| v.clone());
+                        let supplied_ts = fields
+                            .iter()
+                            .find(|(k, _)| k == COL_TIMESTAMP)
+                            .map(|(_, v)| v.clone());
+                        let supplied_hash = fields.iter().any(|(k, _)| k == COL_HASH);
+                        let user_supplied_any = supplied_height.is_some()
+                            || supplied_prev.is_some()
+                            || supplied_ts.is_some()
+                            || supplied_hash;
 
-                    fields.retain(|(k, _)| !RESERVED_COLUMNS.contains(&k.as_str()));
-                    let payload = crate::runtime::blockchain_kind::canonical_payload(&fields);
+                        fields.retain(|(k, _)| !RESERVED_COLUMNS.contains(&k.as_str()));
+                        let payload = crate::runtime::blockchain_kind::canonical_payload(&fields);
 
-                    let (tip_prev_hash, tip_next_height) = match &chain_tip_full {
-                        Some(t) => (t.hash, t.height + 1),
-                        None => (crate::storage::blockchain::GENESIS_PREV_HASH, 0u64),
-                    };
-                    let server_now = crate::runtime::blockchain_kind::now_ms();
+                        let (tip_prev_hash, tip_next_height) = match &chain_tip_full {
+                            Some(t) => (t.hash, t.height + 1),
+                            None => (crate::storage::blockchain::GENESIS_PREV_HASH, 0u64),
+                        };
+                        let server_now = crate::runtime::blockchain_kind::now_ms();
 
-                    let (use_prev, use_height, use_ts) = if user_supplied_any {
-                        // Caller is participating in the chain protocol —
-                        // every field must be supplied AND match the tip.
-                        if supplied_hash {
-                            return Err(chain_conflict_error(
-                                tip_next_height.saturating_sub(1),
-                                tip_prev_hash,
-                                chain_tip_full.as_ref().map(|t| t.timestamp_ms).unwrap_or(0),
-                                server_now,
-                                "hash column is engine-computed and cannot be supplied",
-                            ));
-                        }
-                        let caller_prev = match &supplied_prev {
-                            Some(Value::Blob(b)) if b.len() == 32 => {
-                                let mut a = [0u8; 32];
-                                a.copy_from_slice(b);
-                                a
+                        let (use_prev, use_height, use_ts) = if user_supplied_any {
+                            // Caller is participating in the chain protocol —
+                            // every field must be supplied AND match the tip.
+                            if supplied_hash {
+                                return Err(chain_conflict_error(
+                                    tip_next_height.saturating_sub(1),
+                                    tip_prev_hash,
+                                    chain_tip_full.as_ref().map(|t| t.timestamp_ms).unwrap_or(0),
+                                    server_now,
+                                    "hash column is engine-computed and cannot be supplied",
+                                ));
                             }
-                            Some(Value::Text(s)) if s.len() == 64 => {
-                                // Accept hex-encoded prev_hash so JSON / SQL
-                                // callers without literal-blob syntax can
-                                // still participate in the chain protocol.
-                                let mut a = [0u8; 32];
-                                let mut ok = true;
-                                for (i, slot) in a.iter_mut().enumerate() {
-                                    let pair = &s.as_ref()[i * 2..i * 2 + 2];
-                                    match u8::from_str_radix(pair, 16) {
-                                        Ok(byte) => *slot = byte,
-                                        Err(_) => {
-                                            ok = false;
-                                            break;
+                            let caller_prev = match &supplied_prev {
+                                Some(Value::Blob(b)) if b.len() == 32 => {
+                                    let mut a = [0u8; 32];
+                                    a.copy_from_slice(b);
+                                    a
+                                }
+                                Some(Value::Text(s)) if s.len() == 64 => {
+                                    // Accept hex-encoded prev_hash so JSON / SQL
+                                    // callers without literal-blob syntax can
+                                    // still participate in the chain protocol.
+                                    let mut a = [0u8; 32];
+                                    let mut ok = true;
+                                    for (i, slot) in a.iter_mut().enumerate() {
+                                        let pair = &s.as_ref()[i * 2..i * 2 + 2];
+                                        match u8::from_str_radix(pair, 16) {
+                                            Ok(byte) => *slot = byte,
+                                            Err(_) => {
+                                                ok = false;
+                                                break;
+                                            }
                                         }
                                     }
+                                    if !ok {
+                                        return Err(chain_conflict_error(
+                                            tip_next_height.saturating_sub(1),
+                                            tip_prev_hash,
+                                            chain_tip_full
+                                                .as_ref()
+                                                .map(|t| t.timestamp_ms)
+                                                .unwrap_or(0),
+                                            server_now,
+                                            "prev_hash is not valid hex",
+                                        ));
+                                    }
+                                    a
                                 }
-                                if !ok {
+                                _ => {
                                     return Err(chain_conflict_error(
                                         tip_next_height.saturating_sub(1),
                                         tip_prev_hash,
@@ -1304,287 +1355,285 @@ impl RedDBRuntime {
                                             .map(|t| t.timestamp_ms)
                                             .unwrap_or(0),
                                         server_now,
-                                        "prev_hash is not valid hex",
+                                        "prev_hash missing or not a 32-byte Blob",
                                     ));
                                 }
-                                a
-                            }
-                            _ => {
+                            };
+                            if caller_prev != tip_prev_hash {
                                 return Err(chain_conflict_error(
                                     tip_next_height.saturating_sub(1),
                                     tip_prev_hash,
                                     chain_tip_full.as_ref().map(|t| t.timestamp_ms).unwrap_or(0),
                                     server_now,
-                                    "prev_hash missing or not a 32-byte Blob",
+                                    "prev_hash does not match current tip",
                                 ));
                             }
-                        };
-                        if caller_prev != tip_prev_hash {
-                            return Err(chain_conflict_error(
-                                tip_next_height.saturating_sub(1),
-                                tip_prev_hash,
-                                chain_tip_full.as_ref().map(|t| t.timestamp_ms).unwrap_or(0),
-                                server_now,
-                                "prev_hash does not match current tip",
-                            ));
-                        }
-                        let caller_height = match &supplied_height {
-                            Some(Value::UnsignedInteger(v)) => *v,
-                            Some(Value::Integer(v)) if *v >= 0 => *v as u64,
-                            _ => {
+                            let caller_height = match &supplied_height {
+                                Some(Value::UnsignedInteger(v)) => *v,
+                                Some(Value::Integer(v)) if *v >= 0 => *v as u64,
+                                _ => {
+                                    return Err(chain_conflict_error(
+                                        tip_next_height.saturating_sub(1),
+                                        tip_prev_hash,
+                                        chain_tip_full
+                                            .as_ref()
+                                            .map(|t| t.timestamp_ms)
+                                            .unwrap_or(0),
+                                        server_now,
+                                        "block_height missing or not an unsigned integer",
+                                    ));
+                                }
+                            };
+                            if caller_height != tip_next_height {
                                 return Err(chain_conflict_error(
                                     tip_next_height.saturating_sub(1),
                                     tip_prev_hash,
                                     chain_tip_full.as_ref().map(|t| t.timestamp_ms).unwrap_or(0),
                                     server_now,
-                                    "block_height missing or not an unsigned integer",
+                                    "block_height does not match tip+1",
                                 ));
                             }
-                        };
-                        if caller_height != tip_next_height {
-                            return Err(chain_conflict_error(
-                                tip_next_height.saturating_sub(1),
-                                tip_prev_hash,
-                                chain_tip_full.as_ref().map(|t| t.timestamp_ms).unwrap_or(0),
-                                server_now,
-                                "block_height does not match tip+1",
-                            ));
-                        }
-                        let caller_ts = match &supplied_ts {
-                            Some(Value::UnsignedInteger(v)) => *v,
-                            Some(Value::Integer(v)) if *v >= 0 => *v as u64,
-                            _ => {
+                            let caller_ts = match &supplied_ts {
+                                Some(Value::UnsignedInteger(v)) => *v,
+                                Some(Value::Integer(v)) if *v >= 0 => *v as u64,
+                                _ => {
+                                    return Err(chain_conflict_error(
+                                        tip_next_height.saturating_sub(1),
+                                        tip_prev_hash,
+                                        chain_tip_full
+                                            .as_ref()
+                                            .map(|t| t.timestamp_ms)
+                                            .unwrap_or(0),
+                                        server_now,
+                                        "timestamp missing or not an unsigned integer",
+                                    ));
+                                }
+                            };
+                            let drift = (caller_ts as i128) - (server_now as i128);
+                            if drift.abs() > 60_000 {
                                 return Err(chain_conflict_error(
                                     tip_next_height.saturating_sub(1),
                                     tip_prev_hash,
                                     chain_tip_full.as_ref().map(|t| t.timestamp_ms).unwrap_or(0),
                                     server_now,
-                                    "timestamp missing or not an unsigned integer",
+                                    "timestamp outside ±60s of server_time",
                                 ));
                             }
+                            (caller_prev, caller_height, caller_ts)
+                        } else {
+                            (tip_prev_hash, tip_next_height, server_now)
                         };
-                        let drift = (caller_ts as i128) - (server_now as i128);
-                        if drift.abs() > 60_000 {
-                            return Err(chain_conflict_error(
-                                tip_next_height.saturating_sub(1),
-                                tip_prev_hash,
-                                chain_tip_full.as_ref().map(|t| t.timestamp_ms).unwrap_or(0),
-                                server_now,
-                                "timestamp outside ±60s of server_time",
-                            ));
-                        }
-                        (caller_prev, caller_height, caller_ts)
-                    } else {
-                        (tip_prev_hash, tip_next_height, server_now)
-                    };
 
-                    let (reserved, new_hash) =
-                        crate::runtime::blockchain_kind::make_block_reserved_fields(
-                            use_prev, use_height, use_ts, &payload,
-                        );
-                    fields.extend(reserved);
-                    chain_tip_full = Some(crate::runtime::blockchain_kind::ChainTipFull {
-                        height: use_height,
-                        hash: new_hash,
-                        timestamp_ms: use_ts,
-                    });
-                }
-                // Issue #522 — signed-writes verification. On collections
-                // created with `SIGNED_BY (...)` the row must carry valid
-                // `signer_pubkey` + `signature` reserved columns. Runs
-                // after chain_mode so canonical payload covers user-supplied
-                // fields only (blockchain reserved columns are filtered by
-                // `canonical_payload`; the two signed-writes reserved
-                // columns are split out before payload computation, then
-                // re-attached for storage). The blockchain + SIGNED_BY
-                // composition is owned by issue #526; we keep #522 to the
-                // non-chain path and let chain_mode collections punt to that
-                // slice rather than half-wire it here.
-                if signed_mode {
-                    let (pk_col, sig_col, residual) =
-                        crate::runtime::signed_writes_kind::split_signature_fields(fields);
-                    let payload = crate::runtime::blockchain_kind::canonical_payload(&residual);
-                    let reg =
-                        crate::runtime::signed_writes_kind::try_registry(&store, &query.table)?;
-                    crate::runtime::signed_writes_kind::verify_row(
-                        &reg,
-                        pk_col.as_ref().map(|c| c.bytes.as_slice()),
-                        sig_col.as_ref().map(|c| c.bytes.as_slice()),
-                        &payload,
-                    )
-                    .map_err(crate::runtime::signed_writes_kind::map_error)?;
-                    fields = residual;
-                    // Round-trip the reserved columns with the value
-                    // type the caller supplied (Text/hex on the SQL path,
-                    // Blob on the binary path). Keeps SELECT and WHERE
-                    // predicates symmetric with the INSERT shape.
-                    if let Some(col) = pk_col {
-                        fields.push((
-                            crate::storage::signed_writes::RESERVED_SIGNER_PUBKEY_COL.to_string(),
-                            col.raw_value,
-                        ));
+                        let (reserved, new_hash) =
+                            crate::runtime::blockchain_kind::make_block_reserved_fields(
+                                use_prev, use_height, use_ts, &payload,
+                            );
+                        fields.extend(reserved);
+                        chain_tip_full = Some(crate::runtime::blockchain_kind::ChainTipFull {
+                            height: use_height,
+                            hash: new_hash,
+                            timestamp_ms: use_ts,
+                        });
                     }
-                    if let Some(col) = sig_col {
-                        fields.push((
-                            crate::storage::signed_writes::RESERVED_SIGNATURE_COL.to_string(),
-                            col.raw_value,
-                        ));
+                    // Issue #522 — signed-writes verification. On collections
+                    // created with `SIGNED_BY (...)` the row must carry valid
+                    // `signer_pubkey` + `signature` reserved columns. Runs
+                    // after chain_mode so canonical payload covers user-supplied
+                    // fields only (blockchain reserved columns are filtered by
+                    // `canonical_payload`; the two signed-writes reserved
+                    // columns are split out before payload computation, then
+                    // re-attached for storage). The blockchain + SIGNED_BY
+                    // composition is owned by issue #526; we keep #522 to the
+                    // non-chain path and let chain_mode collections punt to that
+                    // slice rather than half-wire it here.
+                    if signed_mode {
+                        let (pk_col, sig_col, residual) =
+                            crate::runtime::signed_writes_kind::split_signature_fields(fields);
+                        let payload = crate::runtime::blockchain_kind::canonical_payload(&residual);
+                        let reg =
+                            crate::runtime::signed_writes_kind::try_registry(&store, &query.table)?;
+                        crate::runtime::signed_writes_kind::verify_row(
+                            &reg,
+                            pk_col.as_ref().map(|c| c.bytes.as_slice()),
+                            sig_col.as_ref().map(|c| c.bytes.as_slice()),
+                            &payload,
+                        )
+                        .map_err(crate::runtime::signed_writes_kind::map_error)?;
+                        fields = residual;
+                        // Round-trip the reserved columns with the value
+                        // type the caller supplied (Text/hex on the SQL path,
+                        // Blob on the binary path). Keeps SELECT and WHERE
+                        // predicates symmetric with the INSERT shape.
+                        if let Some(col) = pk_col {
+                            fields.push((
+                                crate::storage::signed_writes::RESERVED_SIGNER_PUBKEY_COL
+                                    .to_string(),
+                                col.raw_value,
+                            ));
+                        }
+                        if let Some(col) = sig_col {
+                            fields.push((
+                                crate::storage::signed_writes::RESERVED_SIGNATURE_COL.to_string(),
+                                col.raw_value,
+                            ));
+                        }
                     }
-                }
-                merge_with_clauses(
-                    &mut metadata,
-                    query.ttl_ms,
-                    query.expires_at_ms,
-                    &query.with_metadata,
-                );
-                if has_internal_ttl_metadata(&metadata)
-                    && self
-                        .db()
-                        .collection_contract_arc(&query.table)
-                        .is_some_and(|contract| contract.is_ledger())
-                {
-                    return Err(RedDBError::InvalidOperation(format!(
+                    merge_with_clauses(
+                        &mut metadata,
+                        query.ttl_ms,
+                        query.expires_at_ms,
+                        &query.with_metadata,
+                    );
+                    if has_internal_ttl_metadata(&metadata)
+                        && self
+                            .db()
+                            .collection_contract_arc(&query.table)
+                            .is_some_and(|contract| contract.is_ledger())
+                    {
+                        return Err(RedDBError::InvalidOperation(format!(
                         "ledger collection '{}' does not allow per-row TTL metadata because deleting a block breaks the hash chain",
                         query.table
                     )));
+                    }
+                    if let Some(snaps) = returning_snapshots.as_mut() {
+                        snaps.push(fields.clone());
+                    }
+                    if query.on_conflict.is_some() {
+                        accepted_row_fields.push(fields.clone());
+                    }
+                    rows.push(CreateRowInput {
+                        collection: query.table.clone(),
+                        fields,
+                        metadata,
+                        node_links: Vec::new(),
+                        vector_links: Vec::new(),
+                    });
                 }
-                if let Some(snaps) = returning_snapshots.as_mut() {
-                    snaps.push(fields.clone());
-                }
-                if query.on_conflict.is_some() {
-                    accepted_row_fields.push(fields.clone());
-                }
-                rows.push(CreateRowInput {
-                    collection: query.table.clone(),
-                    fields,
-                    metadata,
-                    node_links: Vec::new(),
-                    vector_links: Vec::new(),
-                });
-            }
-            if select_conflict.is_some() {
-                // The proposed row was already normalized for the arbiter.
-                // Check every uniqueness rule before passing it to the writer.
-                let db = self.db();
-                let contract = crate::application::collection_contract_enforcer::CollectionContractWriteEnforcer::new(
+                if select_conflict.is_some() {
+                    // The proposed row was already normalized for the arbiter.
+                    // Check every uniqueness rule before passing it to the writer.
+                    let db = self.db();
+                    let contract = crate::application::collection_contract_enforcer::CollectionContractWriteEnforcer::new(
                     self, &db, &query.table,
                 );
-                for row in &rows {
-                    contract.enforce_row_uniqueness(&row.fields, None)?;
+                    for row in &rows {
+                        contract.enforce_row_uniqueness(&row.fields, None)?;
+                    }
                 }
-            }
-            let returning = select_returning.as_deref().or(query.returning.as_deref());
-            let batch = CreateRowsBatchInput {
-                collection: query.table.clone(),
-                rows,
-                suppress_events: query.suppress_events,
-            };
-            #[cfg(not(target_family = "wasm"))]
-            let capture_ids = query.on_conflict.is_some()
-                && crate::cluster::live_coordinator::capture_insert_ids(query);
-            #[cfg(target_family = "wasm")]
-            let capture_ids = false;
-            let needs_outputs = returning.is_some() || query.auto_embed.is_some() || capture_ids;
-            let outputs = if select_conflict.is_some()
-                || query
-                    .on_conflict
-                    .as_ref()
-                    .is_some_and(|clause| clause.target.is_none())
-            {
-                let out = self.create_rows_batch_prevalidated_with_outputs(batch)?;
-                inserted_count += out.len() as u64;
-                Some(out)
-            } else if needs_outputs {
-                let out = self.create_rows_batch(batch)?;
-                inserted_count += out.len() as u64;
-                Some(out)
-            } else if !chain_mode
-                && !signed_mode
-                && query.on_conflict.is_none()
-                && _branch_publication.is_none()
-                && batch.rows.len() == 1
-            {
-                let (cnt, pending_wal) = self.create_rows_batch_count_deferred(batch)?;
-                inserted_count += cnt as u64;
-                // Release the outer collection-wide `row_constraint_lock` before
-                // awaiting the coalesced `WalDurableGrouped` fsync!
-                drop(outer_constraint_guard.take());
-                if let Some(pending) = pending_wal {
-                    self.complete_pending_single_row_commit(pending)?;
+                let returning = select_returning.as_deref().or(query.returning.as_deref());
+                let batch = CreateRowsBatchInput {
+                    collection: query.table.clone(),
+                    rows,
+                    suppress_events: query.suppress_events,
+                };
+                #[cfg(not(target_family = "wasm"))]
+                let capture_ids = query.on_conflict.is_some()
+                    && crate::cluster::live_coordinator::capture_insert_ids(query);
+                #[cfg(target_family = "wasm")]
+                let capture_ids = false;
+                let needs_outputs =
+                    returning.is_some() || query.auto_embed.is_some() || capture_ids;
+                let outputs = if select_conflict.is_some()
+                    || query
+                        .on_conflict
+                        .as_ref()
+                        .is_some_and(|clause| clause.target.is_none())
+                {
+                    let out = self.create_rows_batch_prevalidated_with_outputs(batch)?;
+                    inserted_count += out.len() as u64;
+                    Some(out)
+                } else if needs_outputs {
+                    let out = self.create_rows_batch(batch)?;
+                    inserted_count += out.len() as u64;
+                    Some(out)
+                } else if !chain_mode
+                    && !signed_mode
+                    && query.on_conflict.is_none()
+                    && _branch_publication.is_none()
+                    && batch.rows.len() == 1
+                {
+                    let (cnt, pending_wal) = self.create_rows_batch_count_deferred(batch)?;
+                    inserted_count += cnt as u64;
+                    // Release the outer collection-wide `row_constraint_lock` before
+                    // awaiting the coalesced `WalDurableGrouped` fsync!
+                    drop(outer_constraint_guard.take());
+                    if let Some(pending) = pending_wal {
+                        self.complete_pending_single_row_commit(pending)?;
+                    }
+                    None
+                } else {
+                    inserted_count += self.create_rows_batch_count(batch)? as u64;
+                    None
+                };
+                #[cfg(not(target_family = "wasm"))]
+                if capture_ids {
+                    if let Some(outputs) = &outputs {
+                        crate::cluster::live_coordinator::record_insert_ids(
+                            outputs.iter().map(|o| o.id),
+                        );
+                    }
                 }
-                None
-            } else {
-                inserted_count += self.create_rows_batch_count(batch)? as u64;
-                None
-            };
-            #[cfg(not(target_family = "wasm"))]
-            if capture_ids {
-                if let Some(outputs) = &outputs {
-                    crate::cluster::live_coordinator::record_insert_ids(
-                        outputs.iter().map(|o| o.id),
-                    );
+                if query.auto_embed.is_some() {
+                    if let Some(ref outputs) = outputs {
+                        auto_embed_ids.extend(outputs.iter().map(|output| output.id));
+                    }
                 }
-            }
-            if query.auto_embed.is_some() {
-                if let Some(ref outputs) = outputs {
-                    auto_embed_ids.extend(outputs.iter().map(|output| output.id));
-                }
-            }
 
-            // Chain mode: commit the new tip to the in-memory cache only after
-            // the batch persisted successfully. If the batch threw mid-way the
-            // cache stays on the previous tip and the chain lock releases.
-            if chain_mode {
-                if let Some(new_tip) = chain_tip_full.as_ref() {
-                    self.inner
-                        .chain_tip_cache
-                        .lock()
-                        .insert(query.table.clone(), new_tip.clone());
+                // Chain mode: commit the new tip to the in-memory cache only after
+                // the batch persisted successfully. If the batch threw mid-way the
+                // cache stays on the previous tip and the chain lock releases.
+                if chain_mode {
+                    if let Some(new_tip) = chain_tip_full.as_ref() {
+                        self.inner
+                            .chain_tip_cache
+                            .lock()
+                            .insert(query.table.clone(), new_tip.clone());
+                    }
                 }
-            }
 
-            // Hypertable chunk routing: if this table was declared via
-            // CREATE HYPERTABLE, register each row's time-column value
-            // with the registry so chunk metadata (bounds, row counts,
-            // TTL eligibility) stays current. This is what lets
-            // HYPERTABLE_PRUNE_CHUNKS answer real questions + lets the
-            // retention daemon sweep expired chunks without scanning
-            // every row.
-            if let Some(spec) = self.inner.db.snapshot().hypertables().get(&query.table) {
-                let time_col = &spec.time_column;
-                // Find the column's index in the INSERT column list.
-                if let Some(idx) = query.columns.iter().position(|c| c == time_col) {
-                    for row in &effective_rows {
-                        if let Some(Value::Integer(n) | Value::BigInt(n)) = row.get(idx) {
-                            if *n >= 0 {
+                // Hypertable chunk routing: if this table was declared via
+                // CREATE HYPERTABLE, register each row's time-column value
+                // with the registry so chunk metadata (bounds, row counts,
+                // TTL eligibility) stays current. This is what lets
+                // HYPERTABLE_PRUNE_CHUNKS answer real questions + lets the
+                // retention daemon sweep expired chunks without scanning
+                // every row.
+                if let Some(spec) = self.inner.db.snapshot().hypertables().get(&query.table) {
+                    let time_col = &spec.time_column;
+                    // Find the column's index in the INSERT column list.
+                    if let Some(idx) = query.columns.iter().position(|c| c == time_col) {
+                        for row in &effective_rows {
+                            if let Some(Value::Integer(n) | Value::BigInt(n)) = row.get(idx) {
+                                if *n >= 0 {
+                                    let _ = self
+                                        .inner
+                                        .db
+                                        .snapshot()
+                                        .hypertables()
+                                        .route(&query.table, *n as u64);
+                                }
+                            } else if let Some(Value::UnsignedInteger(n)) = row.get(idx) {
                                 let _ = self
                                     .inner
                                     .db
                                     .snapshot()
                                     .hypertables()
-                                    .route(&query.table, *n as u64);
+                                    .route(&query.table, *n);
                             }
-                        } else if let Some(Value::UnsignedInteger(n)) = row.get(idx) {
-                            let _ = self
-                                .inner
-                                .db
-                                .snapshot()
-                                .hypertables()
-                                .route(&query.table, *n);
                         }
                     }
                 }
-            }
 
-            if let (Some(items), Some(snaps), Some(outputs)) =
-                (returning, returning_snapshots.take(), outputs.as_ref())
-            {
-                let snaps = row_insert_returning_snapshots(outputs, snaps);
-                let mut result = build_returning_result(items, &snaps, Some(outputs));
-                result
-                    .records
-                    .splice(0..0, conflict_returning_records.drain(..));
-                returning_result = Some(result);
+                if let (Some(items), Some(snaps), Some(outputs)) =
+                    (returning, returning_snapshots.take(), outputs.as_ref())
+                {
+                    let snaps = row_insert_returning_snapshots(outputs, snaps);
+                    let mut result = build_returning_result(items, &snaps, Some(outputs));
+                    result
+                        .records
+                        .splice(0..0, conflict_returning_records.drain(..));
+                    returning_result = Some(result);
+                }
             }
         } else {
             // Issue #419: surface the inserted entity id on every INSERT path.

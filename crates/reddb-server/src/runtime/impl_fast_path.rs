@@ -662,9 +662,6 @@ impl RedDBRuntime {
         let Some(manager) = store.get_collection(&tq.table) else {
             return Some(Err(()));
         };
-        if manager.has_backing() {
-            return None;
-        }
         let row_schema = manager.column_schema().unwrap_or_else(|| {
             Arc::new(
                 contract
@@ -687,6 +684,22 @@ impl RedDBRuntime {
         let idx_store = self.index_store_ref();
         let idx = idx_store.find_hash_index_for_column(&tq.table, &filter_col)?;
         let hash_index_name: Arc<str> = Arc::from(idx.hash_lookup_name().as_ref());
+        let is_unique_column = idx.unique
+            || contract.table_def.as_ref().is_some_and(|td| {
+                (td.primary_key.len() == 1 && td.primary_key[0] == filter_col)
+                    || td.constraints.iter().any(|c| {
+                        matches!(
+                            c.constraint_type,
+                            reddb_types::table::ConstraintType::PrimaryKey
+                                | reddb_types::table::ConstraintType::Unique
+                        ) && c.columns.len() == 1
+                            && c.columns[0] == filter_col
+                    })
+                    || td
+                        .indexes
+                        .iter()
+                        .any(|i| i.unique && i.columns.len() == 1 && i.columns[0] == filter_col)
+            });
 
         let projections = effective_table_projections(&tq);
         if projections.is_empty() {
@@ -736,7 +749,7 @@ impl RedDBRuntime {
         Some(Ok(Arc::new(FastPointLookupPlan {
             table: tq.table,
             hash_index_name,
-            is_unique_index: idx.unique,
+            is_unique_index: is_unique_column,
             filter_col_idx,
             filter_col_type,
             out_columns,
@@ -771,9 +784,7 @@ impl RedDBRuntime {
 
         let store = self.inner.db.snapshot().store();
         let manager = store.get_collection(&plan.table)?;
-        if manager.has_backing() {
-            return None;
-        }
+        let has_backing = manager.has_backing();
         if let Some(current_schema) = manager.column_schema() {
             if !Arc::ptr_eq(&current_schema, &plan.expected_row_schema)
                 && current_schema.as_slice() != plan.expected_row_schema.as_slice()
@@ -783,124 +794,183 @@ impl RedDBRuntime {
         }
 
         let snap_mgr = self.snapshot_manager();
-        let gen_before = idx_store.indexed_mutation_generation_for(&plan.table);
-
-        // A native insert can already be visible in storage while its hash
-        // posting is still pending. Let the snapshot-aware executor handle it.
-        if idx_store.has_pending_insert_publications(&plan.table) {
-            return None;
-        }
-
-        // Copy candidate EntityIds out under the hash-index read lock so we never
-        // nest segment locks inside hash-index locks. Stack array handles up to 4
-        // candidates (covers 99.99% of PK lookups with zero heap allocation).
-        let mut stack_ids = [crate::storage::unified::EntityId::new(0); 4];
-        let mut stack_len = 0usize;
-        let mut spill_ids: Option<Vec<crate::storage::unified::EntityId>> = None;
-        let resident_ok = idx_store
-            .hash
-            .lookup_resident_with(
-                &plan.table,
-                &plan.hash_index_name,
-                key.as_bytes(),
-                |slice| {
-                    if slice.len() <= stack_ids.len() {
-                        stack_ids[..slice.len()].copy_from_slice(slice);
-                        stack_len = slice.len();
-                    } else {
-                        spill_ids = Some(slice.to_vec());
-                    }
-                },
-            )
-            .ok()?;
-        resident_ok?;
-
-        let candidates: &[crate::storage::unified::EntityId] = match spill_ids.as_deref() {
-            Some(v) => v,
-            None => &stack_ids[..stack_len],
+        let db_snap = self.inner.db.snapshot();
+        let row_limit = plan.limit.unwrap_or(usize::MAX);
+        let project_entity = |entity: &crate::storage::UnifiedEntity| -> Result<
+            Option<crate::storage::query::unified::UnifiedRecord>,
+            (),
+        > {
+            let Some(visible) = snap_mgr.try_autocommit_point_visible(entity.xmin, entity.xmax)
+            else {
+                return Err(());
+            };
+            if !visible || !db_snap.entity_visible_at_read(&plan.table, entity) {
+                return Ok(None);
+            }
+            let Some(row) = entity.data.as_row() else {
+                return Err(());
+            };
+            let Some(filter_val) = row_col_val(row, &plan.expected_row_schema, plan.filter_col_idx)
+            else {
+                return Err(());
+            };
+            if !crate::runtime::join_filter::compare_runtime_values(
+                filter_val,
+                coerced.as_ref(),
+                CompareOp::Eq,
+            ) {
+                return Ok(None);
+            }
+            let mut values = Vec::with_capacity(plan.out_schema.len());
+            for &ci in &plan.out_col_indices {
+                let Some(v) = row_col_val(row, &plan.expected_row_schema, ci) else {
+                    return Err(());
+                };
+                values.push(v.clone());
+            }
+            Ok(Some(projected_table_row(
+                entity,
+                row,
+                Arc::clone(&plan.out_schema),
+                values,
+            )))
         };
 
-        let row_limit = plan.limit.unwrap_or(usize::MAX);
-        let mut records: Vec<crate::storage::query::unified::UnifiedRecord> =
-            Vec::with_capacity(candidates.len().min(row_limit).min(4));
-        let mut fallback = false;
+        // For unique-key point reads during a concurrent hot-row UPDATE, an
+        // in-place `replace_entity_id` swap completes within a few microseconds
+        // after `commit()`. Retry briefly if we observe an empty unique result
+        // during an active indexed mutation rather than falling back straight
+        // to the snapshot/await_real_writers slow path.
+        let max_attempts = if plan.is_unique_index { 4usize } else { 1usize };
+        let mut records: Vec<crate::storage::query::unified::UnifiedRecord> = Vec::new();
         let mut scanned = 0u64;
 
-        for &id in candidates {
-            if records.len() >= row_limit {
-                break;
+        for attempt in 0..max_attempts {
+            let gen_before = idx_store.indexed_mutation_generation_for(&plan.table);
+
+            // A native insert can already be visible in storage while its hash
+            // posting is still pending. Let the snapshot-aware executor handle it.
+            if idx_store.has_pending_insert_publications(&plan.table) {
+                return None;
             }
-            let Some(outcome) = manager.get_with(id, |entity| {
-                scanned += 1;
-                let Some(visible) = snap_mgr.try_autocommit_point_visible(entity.xmin, entity.xmax)
-                else {
-                    return Err(());
-                };
-                if !visible
-                    || !self
-                        .inner
-                        .db
-                        .snapshot()
-                        .entity_visible_at_read(&plan.table, entity)
-                {
-                    return Ok(None);
+
+            // Copy candidate EntityIds out under the hash-index read lock so we never
+            // nest segment locks inside hash-index locks. Stack array handles up to 4
+            // candidates (covers 99.99% of PK lookups with zero heap allocation).
+            // When the hash index is paged (after checkpoint on persistent DBs),
+            // probe via `lookup_owned` so backed tables stay on the fast path too.
+            let mut stack_ids = [crate::storage::unified::EntityId::new(0); 4];
+            let mut stack_len = 0usize;
+            let mut spill_ids: Option<Vec<crate::storage::unified::EntityId>> = None;
+            let mut owned_candidates: Option<crate::storage::unified::hash_index::HashCandidates> =
+                None;
+            let resident_ok = idx_store
+                .hash
+                .lookup_resident_with(
+                    &plan.table,
+                    &plan.hash_index_name,
+                    key.as_bytes(),
+                    |slice| {
+                        if slice.len() <= stack_ids.len() {
+                            stack_ids[..slice.len()].copy_from_slice(slice);
+                            stack_len = slice.len();
+                        } else {
+                            spill_ids = Some(slice.to_vec());
+                        }
+                    },
+                )
+                .ok()?;
+            if resident_ok.is_some() {
+                if let Some(v) = spill_ids.as_mut() {
+                    if v.len() > 1 {
+                        v.sort_unstable();
+                    }
+                } else if stack_len > 1 {
+                    stack_ids[..stack_len].sort_unstable();
                 }
-                let Some(row) = entity.data.as_row() else {
-                    return Err(());
-                };
-                let Some(filter_val) =
-                    row_col_val(row, &plan.expected_row_schema, plan.filter_col_idx)
-                else {
-                    return Err(());
-                };
-                if !crate::runtime::join_filter::compare_runtime_values(
-                    filter_val,
-                    coerced.as_ref(),
-                    CompareOp::Eq,
-                ) {
-                    return Ok(None);
+            } else {
+                let mut owned = idx_store
+                    .hash
+                    .lookup_owned(&plan.table, &plan.hash_index_name, key.as_bytes())
+                    .ok()?;
+                if owned.len() > 1 {
+                    owned.as_mut_slice().sort_unstable();
                 }
-                let mut values = Vec::with_capacity(plan.out_schema.len());
-                for &ci in &plan.out_col_indices {
-                    let Some(v) = row_col_val(row, &plan.expected_row_schema, ci) else {
-                        return Err(());
+                owned_candidates = Some(owned);
+            }
+
+            let candidates: &[crate::storage::unified::EntityId] =
+                if let Some(owned) = owned_candidates.as_deref() {
+                    owned
+                } else if let Some(v) = spill_ids.as_deref() {
+                    v
+                } else {
+                    &stack_ids[..stack_len]
+                };
+
+            records.clear();
+            records.reserve(candidates.len().min(row_limit).min(4));
+            let mut fallback = false;
+
+            for &id in candidates {
+                if records.len() >= row_limit {
+                    break;
+                }
+                let outcome = if !has_backing {
+                    let Some(outcome) = manager.get_with(id, |entity| {
+                        scanned += 1;
+                        project_entity(entity)
+                    }) else {
+                        continue;
                     };
-                    values.push(v.clone());
-                }
-                Ok(Some(projected_table_row(
-                    entity,
-                    row,
-                    Arc::clone(&plan.out_schema),
-                    values,
-                )))
-            }) else {
-                continue;
-            };
-            match outcome {
-                Ok(Some(rec)) => {
-                    records.push(rec);
-                    if plan.is_unique_index {
+                    outcome
+                } else {
+                    match store.try_get(&plan.table, id, usize::MAX) {
+                        Ok(Some(entity)) => {
+                            scanned += 1;
+                            project_entity(&entity)
+                        }
+                        Ok(None) => continue,
+                        Err(_) => Err(()),
+                    }
+                };
+                match outcome {
+                    Ok(Some(rec)) => {
+                        records.push(rec);
+                        if plan.is_unique_index {
+                            break;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(()) => {
+                        fallback = true;
                         break;
                     }
                 }
-                Ok(None) => {}
-                Err(()) => {
-                    fallback = true;
-                    break;
-                }
             }
-        }
 
-        if fallback {
-            return None;
-        }
-        if (!plan.is_unique_index || records.is_empty())
-            && (!snap_mgr.is_idle_for_point_read()
-                || idx_store.indexed_mutation_active_for(&plan.table))
-        {
-            return None;
-        }
-        if idx_store.indexed_mutation_generation_for(&plan.table) != gen_before {
+            if fallback {
+                return None;
+            }
+            // Linearizability invariant: if `plan.is_unique_index` and we found
+            // THE MVCC-visible, TTL-visible, filter-verified unique row at
+            // `try_autocommit_point_visible`'s linearization instant `t*`, at
+            // most one row for this unique key can be visible at `t*`, so
+            // concurrent updates to other rows (or later updates to this row)
+            // cannot invalidate this result.
+            if plan.is_unique_index && !records.is_empty() {
+                break;
+            }
+            let clean_read = snap_mgr.is_idle_for_point_read()
+                && !idx_store.indexed_mutation_active_for(&plan.table)
+                && idx_store.indexed_mutation_generation_for(&plan.table) == gen_before;
+            if clean_read {
+                break;
+            }
+            if plan.is_unique_index && attempt + 1 < max_attempts {
+                std::thread::yield_now();
+                continue;
+            }
             return None;
         }
 
@@ -2875,6 +2945,180 @@ mod tests {
         assert_eq!(
             check.result.records[0].get("balance"),
             Some(&Value::BigInt(7000))
+        );
+    }
+
+    #[test]
+    fn wave_1_fast_point_lookup_works_on_checkpointed_persistent_table() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("wave_1_backed.rdb");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path))
+            .expect("open persistent db");
+        rt.execute_query(
+            "CREATE TABLE users (id BIGINT PRIMARY KEY, name TEXT NOT NULL, score INT NOT NULL)",
+        )
+        .expect("create table");
+        // Multi-row SQL INSERT exercises the columnar batch fast path.
+        let values = (1..=25i64)
+            .map(|id| format!("({id}, 'u-{id}', {})", id * 10))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let inserted = rt
+            .execute_query(&format!(
+                "INSERT INTO users (id, name, score) VALUES {values}"
+            ))
+            .expect("batch insert");
+        assert_eq!(inserted.affected_rows, 25);
+
+        rt.checkpoint()
+            .expect("checkpoint so table has paged backing");
+
+        let mgr = rt.db().store().get_collection("users").expect("users");
+        assert!(
+            mgr.has_backing(),
+            "checkpointed persistent table must have paged backing"
+        );
+
+        let hit = rt
+            .try_fast_param_indexed_lookup(
+                "SELECT id, name, score FROM users WHERE id = $1",
+                &[Value::Integer(17)],
+            )
+            .expect("fast point lookup must run on backed table")
+            .expect("query ok");
+        assert_eq!(hit.result.records.len(), 1);
+        assert_eq!(
+            hit.result.records[0].get("name"),
+            Some(&Value::text("u-17"))
+        );
+
+        rt.execute_query("UPDATE users SET score = 999 WHERE id = 17")
+            .expect("update");
+        rt.execute_query("DELETE FROM users WHERE id = 5")
+            .expect("delete");
+
+        let updated = rt
+            .try_fast_param_indexed_lookup(
+                "SELECT id, score FROM users WHERE id = $1",
+                &[Value::Integer(17)],
+            )
+            .expect("fast lookup after update")
+            .expect("ok");
+        assert_eq!(
+            updated.result.records[0].get("score"),
+            Some(&Value::Integer(999))
+        );
+
+        let deleted = rt
+            .try_fast_param_indexed_lookup(
+                "SELECT id FROM users WHERE id = $1",
+                &[Value::Integer(5)],
+            )
+            .expect("fast lookup after delete")
+            .expect("ok");
+        assert!(deleted.result.records.is_empty());
+    }
+
+    #[test]
+    fn wave_1_concurrent_oltp_pk_reads_stay_linearizable_during_updates() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let rt = std::sync::Arc::new(RedDBRuntime::in_memory().expect("in_memory"));
+        rt.execute_query(
+            "CREATE TABLE accounts (id BIGINT PRIMARY KEY, balance BIGINT NOT NULL, note TEXT NOT NULL)",
+        )
+        .expect("create table");
+        let vals = (1..=64i64)
+            .map(|id| format!("({id}, 100, 'init-{id}')"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        rt.execute_query(&format!(
+            "INSERT INTO accounts (id, balance, note) VALUES {vals}"
+        ))
+        .expect("seed");
+
+        // Warm the compiled fast point-lookup plan.
+        let warm = rt
+            .try_fast_param_indexed_lookup(
+                "SELECT id, balance FROM accounts WHERE id = $1",
+                &[Value::Integer(1)],
+            )
+            .expect("warm fast lookup")
+            .expect("ok");
+        assert_eq!(warm.result.records.len(), 1);
+
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let fast_hits = std::sync::Arc::new(AtomicUsize::new(0));
+
+        let mut writers = Vec::new();
+        for t in 0..2i64 {
+            let rt_w = std::sync::Arc::clone(&rt);
+            let stop_w = std::sync::Arc::clone(&stop);
+            writers.push(std::thread::spawn(move || {
+                let mut iter = 0i64;
+                while !stop_w.load(Ordering::Relaxed) && iter < 150 {
+                    let id = ((iter * 7 + t * 13) % 64) + 1;
+                    let bal = 100 + iter + 1;
+                    rt_w.execute_query(&format!(
+                        "UPDATE accounts SET balance = {bal} WHERE id = {id}"
+                    ))
+                    .expect("concurrent update");
+                    iter += 1;
+                }
+            }));
+        }
+
+        let mut readers = Vec::new();
+        for t in 0..4i64 {
+            let rt_r = std::sync::Arc::clone(&rt);
+            let stop_r = std::sync::Arc::clone(&stop);
+            let hits_r = std::sync::Arc::clone(&fast_hits);
+            readers.push(std::thread::spawn(move || {
+                for iter in 0..400i64 {
+                    if stop_r.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let id = ((iter * 11 + t * 5) % 64) + 1;
+                    let res = match rt_r.try_fast_param_indexed_lookup(
+                        "SELECT id, balance FROM accounts WHERE id = $1",
+                        &[Value::Integer(id)],
+                    ) {
+                        Some(r) => {
+                            hits_r.fetch_add(1, Ordering::Relaxed);
+                            r.expect("fast read ok")
+                        }
+                        None => rt_r
+                            .execute_query_with_params(
+                                "SELECT id, balance FROM accounts WHERE id = $1",
+                                &[Value::Integer(id)],
+                            )
+                            .expect("fallback read ok"),
+                    };
+                    assert_eq!(
+                        res.result.records.len(),
+                        1,
+                        "existing PK row {id} must never disappear mid-update"
+                    );
+                    let got_id =
+                        extract_int_value(res.result.records[0].get("id").unwrap()).unwrap();
+                    let got_bal =
+                        extract_int_value(res.result.records[0].get("balance").unwrap()).unwrap();
+                    assert_eq!(got_id, id);
+                    assert!(got_bal >= 100, "balance must be monotonic >= 100");
+                }
+            }));
+        }
+
+        for r in readers {
+            r.join().expect("reader thread");
+        }
+        stop.store(true, Ordering::Relaxed);
+        for w in writers {
+            w.join().expect("writer thread");
+        }
+        assert!(
+            fast_hits.load(Ordering::Relaxed) > 1000,
+            "majority of concurrent PK reads must stay on fast path during updates, got {}",
+            fast_hits.load(Ordering::Relaxed)
         );
     }
 }

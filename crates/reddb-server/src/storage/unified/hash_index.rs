@@ -268,6 +268,29 @@ impl CompactPostings {
     }
 
     #[inline]
+    pub(crate) fn replace_first(&mut self, old_id: EntityId, new_id: EntityId) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::One(existing) => {
+                if *existing == old_id {
+                    *existing = new_id;
+                    true
+                } else {
+                    false
+                }
+            }
+            Self::Many(ids) => {
+                if let Some(slot) = ids.iter_mut().find(|id| **id == old_id) {
+                    *slot = new_id;
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    #[inline]
     pub(crate) fn retain<F>(&mut self, mut keep: F)
     where
         F: FnMut(&EntityId) -> bool,
@@ -560,6 +583,38 @@ impl HashIndex {
         }
     }
 
+    /// Atomically swap `old_id` for `new_id` under the same key without
+    /// deleting the key, reallocating, or leaving a missing-key gap.
+    /// Preserves compact `Fixed8Unique` layout on MVCC row updates.
+    pub fn replace_entity_id(&mut self, key: &[u8], old_id: EntityId, new_id: EntityId) -> bool {
+        if self.paged.is_some() {
+            return true;
+        }
+        if old_id == new_id {
+            return self.contains_key(key);
+        }
+        match &mut self.entries {
+            HashIndexEntries::Empty => false,
+            HashIndexEntries::Fixed8Unique(map) => {
+                if let Some(k) = key_as_u64(key) {
+                    if let Some(slot) = map.get_mut(&k) {
+                        if *slot == old_id {
+                            *slot = new_id;
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+            HashIndexEntries::Generic(map) => {
+                if let Some(ids) = map.get_mut(key) {
+                    return ids.replace_first(old_id, new_id);
+                }
+                false
+            }
+        }
+    }
+
     /// Remove a specific entity ID from a key.
     pub fn remove(&mut self, key: &[u8], entity_id: EntityId) -> bool {
         match &mut self.entries {
@@ -736,10 +791,15 @@ pub(crate) trait HashCandidateAdmission: Send + Sync {
     fn reserve(&self, bytes: usize) -> Result<Box<dyn Send + Sync>, HashIndexError>;
 }
 
-/// Manager for all hash indices across collections
+/// Manager for all hash indices across collections.
+///
+/// Uses a two-level lock structure: the outer `RwLock` protects only the
+/// collection/index directory (DDL), while each individual [`HashIndex`] owns
+/// its own `Arc<RwLock<HashIndex>>` so mutations on one collection or index
+/// never block concurrent lookups or updates on other indexes.
 pub struct HashIndexManager {
-    /// Collection → index name → backing; borrowed probes allocate no names.
-    indices: RwLock<HashMap<String, HashMap<String, HashIndex>>>,
+    /// Collection → index name → per-index lock; borrowed probes allocate no names.
+    indices: RwLock<HashMap<String, HashMap<String, Arc<RwLock<HashIndex>>>>>,
     candidate_admission: OnceLock<Arc<dyn HashCandidateAdmission>>,
     /// Fast atomic flag tracking whether any paged hash index has ever been
     /// installed, letting hot insert/delete paths skip `indices.read()` scans.
@@ -747,6 +807,23 @@ pub struct HashIndexManager {
 }
 
 impl HashIndexManager {
+    #[inline]
+    fn get_index_handle(
+        &self,
+        collection: &str,
+        index_name: &str,
+    ) -> Result<Arc<RwLock<HashIndex>>, HashIndexError> {
+        self.indices
+            .read()
+            .get(collection)
+            .and_then(|indexes| indexes.get(index_name))
+            .cloned()
+            .ok_or_else(|| HashIndexError::MissingIndex {
+                collection: collection.to_string(),
+                name: index_name.to_string(),
+            })
+    }
+
     pub(crate) fn merge_prepared_indexes(&self, prepared: Self) {
         let prepared_has_paged = prepared
             .has_paged
@@ -797,7 +874,10 @@ impl HashIndexManager {
         indices
             .entry(config.collection.clone())
             .or_default()
-            .insert(config.name.clone(), HashIndex::new(config.unique));
+            .insert(
+                config.name.clone(),
+                Arc::new(RwLock::new(HashIndex::new(config.unique))),
+            );
         Ok(())
     }
 
@@ -822,18 +902,9 @@ impl HashIndexManager {
         key: Vec<u8>,
         entity_id: EntityId,
     ) -> Result<(), HashIndexError> {
-        let mut indices = self.indices.write();
-        if let Some(index) = indices
-            .get_mut(collection)
-            .and_then(|indexes| indexes.get_mut(index_name))
-        {
-            index.insert(key, entity_id)
-        } else {
-            Err(HashIndexError::MissingIndex {
-                collection: collection.to_string(),
-                name: index_name.to_string(),
-            })
-        }
+        let handle = self.get_index_handle(collection, index_name)?;
+        let mut index = handle.write();
+        index.insert(key, entity_id)
     }
 
     /// Zero-alloc slice variant of `insert` for stack-encoded scalar keys.
@@ -844,54 +915,59 @@ impl HashIndexManager {
         key: &[u8],
         entity_id: EntityId,
     ) -> Result<(), HashIndexError> {
-        let mut indices = self.indices.write();
-        if let Some(index) = indices
-            .get_mut(collection)
-            .and_then(|indexes| indexes.get_mut(index_name))
-        {
-            index.insert_slice(key, entity_id)
-        } else {
-            Err(HashIndexError::MissingIndex {
-                collection: collection.to_string(),
-                name: index_name.to_string(),
-            })
-        }
+        let handle = self.get_index_handle(collection, index_name)?;
+        let mut index = handle.write();
+        index.insert_slice(key, entity_id)
+    }
+
+    /// Atomically replace `old_id` with `new_id` under the same key in a single
+    /// per-index write lock (zero gap where the key disappears from the index).
+    pub fn replace_entity_id(
+        &self,
+        collection: &str,
+        index_name: &str,
+        key: &[u8],
+        old_id: EntityId,
+        new_id: EntityId,
+    ) -> Result<bool, HashIndexError> {
+        let handle = self.get_index_handle(collection, index_name)?;
+        let mut index = handle.write();
+        Ok(index.replace_entity_id(key, old_id, new_id))
     }
 
     /// Insert a batch of `(key, entity_id)` entries into one named index under
-    /// a single write-lock acquisition.
+    /// a single per-index write-lock acquisition.
     pub fn with_index_mut<R>(
         &self,
         collection: &str,
         index_name: &str,
         f: impl FnOnce(&mut HashIndex) -> Result<R, HashIndexError>,
     ) -> Result<R, HashIndexError> {
-        let mut indices = self.indices.write();
-        if let Some(index) = indices
-            .get_mut(collection)
-            .and_then(|indexes| indexes.get_mut(index_name))
-        {
-            f(index)
-        } else {
-            Err(HashIndexError::MissingIndex {
-                collection: collection.to_string(),
-                name: index_name.to_string(),
-            })
-        }
+        let handle = self.get_index_handle(collection, index_name)?;
+        let mut index = handle.write();
+        f(&mut index)
     }
 
-    /// Borrow a named index under a single read-lock acquisition.
+    /// Borrow a named index under a single per-index read-lock acquisition.
     pub fn with_index<R>(
         &self,
         collection: &str,
         index_name: &str,
         f: impl FnOnce(Option<&HashIndex>) -> R,
     ) -> R {
-        let indices = self.indices.read();
-        let index = indices
+        let handle = self
+            .indices
+            .read()
             .get(collection)
-            .and_then(|indexes| indexes.get(index_name));
-        f(index)
+            .and_then(|indexes| indexes.get(index_name))
+            .cloned();
+        match handle {
+            Some(handle) => {
+                let index = handle.read();
+                f(Some(&index))
+            }
+            None => f(None),
+        }
     }
 
     pub(crate) fn install_paged(
@@ -906,7 +982,7 @@ impl HashIndexManager {
             .write()
             .entry(collection.into())
             .or_default()
-            .insert(name.into(), index);
+            .insert(name.into(), Arc::new(RwLock::new(index)));
         self.has_paged
             .store(true, std::sync::atomic::Ordering::Release);
     }
@@ -919,22 +995,23 @@ impl HashIndexManager {
         if !self.has_paged.load(std::sync::atomic::Ordering::Acquire) {
             return Vec::new();
         }
-        let indices = self.indices.read();
-        if let Some(wanted) = collection {
-            return indices
-                .get(wanted)
-                .map(|indexes| {
-                    indexes
-                        .values()
-                        .filter_map(|index| index.paged.clone())
-                        .collect()
-                })
-                .unwrap_or_default();
-        }
-        indices
-            .values()
-            .flat_map(|indexes| indexes.values())
-            .filter_map(|index| index.paged.clone())
+        let handles: Vec<Arc<RwLock<HashIndex>>> = {
+            let indices = self.indices.read();
+            if let Some(wanted) = collection {
+                indices
+                    .get(wanted)
+                    .map(|indexes| indexes.values().cloned().collect())
+                    .unwrap_or_default()
+            } else {
+                indices
+                    .values()
+                    .flat_map(|indexes| indexes.values().cloned())
+                    .collect()
+            }
+        };
+        handles
+            .into_iter()
+            .filter_map(|handle| handle.read().paged.clone())
             .collect()
     }
 
@@ -982,15 +1059,20 @@ impl HashIndexManager {
 
     /// See [`PagedHashIndex::clear_retired`].
     pub(crate) fn clear_paged_retired(&self, deferred: &DeferredRowsByCollection) {
-        let providers: Vec<(String, Arc<dyn PagedHashIndex>)> = self
+        let entries: Vec<(String, Arc<RwLock<HashIndex>>)> = self
             .indices
             .read()
             .iter()
             .flat_map(|(collection, indexes)| {
                 indexes
                     .values()
-                    .filter_map(|index| index.paged.clone())
-                    .map(move |paged| (collection.clone(), paged))
+                    .map(move |handle| (collection.clone(), Arc::clone(handle)))
+            })
+            .collect();
+        let providers: Vec<(String, Arc<dyn PagedHashIndex>)> = entries
+            .into_iter()
+            .filter_map(|(collection, handle)| {
+                handle.read().paged.clone().map(|paged| (collection, paged))
             })
             .collect();
         for (collection, provider) in providers {
@@ -999,11 +1081,16 @@ impl HashIndexManager {
     }
 
     pub(crate) fn is_paged(&self, collection: &str, name: &str) -> bool {
-        self.indices
+        if !self.has_paged.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
+        let handle = self
+            .indices
             .read()
             .get(collection)
             .and_then(|indexes| indexes.get(name))
-            .is_some_and(|index| index.paged.is_some())
+            .cloned();
+        handle.is_some_and(|handle| handle.read().paged.is_some())
     }
 
     pub(crate) fn lookup_paged_integer_range(
@@ -1012,12 +1099,16 @@ impl HashIndexManager {
         name: &str,
         keys: RangeInclusive<i64>,
     ) -> Result<Option<HashCandidates>, HashIndexError> {
-        let provider = self
+        if !self.has_paged.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(None);
+        }
+        let handle = self
             .indices
             .read()
             .get(collection)
             .and_then(|indexes| indexes.get(name))
-            .and_then(|index| index.paged.clone());
+            .cloned();
+        let provider = handle.and_then(|handle| handle.read().paged.clone());
         match provider {
             Some(provider) => provider.lookup_integer_range(keys),
             None => Ok(None),
@@ -1032,18 +1123,12 @@ impl HashIndexManager {
         name: &str,
         key: &[u8],
     ) -> Result<Option<Vec<EntityId>>, HashIndexError> {
-        let indices = self.indices.read();
-        let index = indices
-            .get(collection)
-            .and_then(|indexes| indexes.get(name))
-            .ok_or_else(|| HashIndexError::MissingIndex {
-                collection: collection.into(),
-                name: name.into(),
-            })?;
+        let handle = self.get_index_handle(collection, name)?;
+        let index = handle.read();
         Ok(index.paged.is_none().then(|| index.get(key).to_vec()))
     }
 
-    /// Borrow resident HASH posting slice under the shared read lock without
+    /// Borrow resident HASH posting slice under the per-index read lock without
     /// heap-allocating a `Vec<EntityId>`. Returns `Ok(None)` when the index is paged.
     pub(crate) fn lookup_resident_with<R>(
         &self,
@@ -1052,20 +1137,14 @@ impl HashIndexManager {
         key: &[u8],
         visit: impl FnOnce(&[EntityId]) -> R,
     ) -> Result<Option<R>, HashIndexError> {
-        let indices = self.indices.read();
-        let index = indices
-            .get(collection)
-            .and_then(|indexes| indexes.get(name))
-            .ok_or_else(|| HashIndexError::MissingIndex {
-                collection: collection.into(),
-                name: name.into(),
-            })?;
+        let handle = self.get_index_handle(collection, name)?;
+        let index = handle.read();
         Ok(index.paged.is_none().then(|| visit(index.get(key))))
     }
 
-    /// Probe multiple resident HASH keys in a single read-lock acquisition and
-    /// single pass (no recount pass, no heap allocation). Returns `Ok(None)`
-    /// when the index is paged.
+    /// Probe multiple resident HASH keys in a single per-index read-lock
+    /// acquisition and single pass (no recount pass, no heap allocation).
+    /// Returns `Ok(None)` when the index is paged.
     pub(crate) fn lookup_resident_many_with<'a>(
         &self,
         collection: &str,
@@ -1073,14 +1152,8 @@ impl HashIndexManager {
         keys: impl IntoIterator<Item = &'a [u8]>,
         mut visit: impl FnMut(&[EntityId]),
     ) -> Result<Option<()>, HashIndexError> {
-        let indices = self.indices.read();
-        let index = indices
-            .get(collection)
-            .and_then(|indexes| indexes.get(name))
-            .ok_or_else(|| HashIndexError::MissingIndex {
-                collection: collection.into(),
-                name: name.into(),
-            })?;
+        let handle = self.get_index_handle(collection, name)?;
+        let index = handle.read();
         if index.paged.is_some() {
             return Ok(None);
         }
@@ -1149,12 +1222,16 @@ impl HashIndexManager {
         index_name: &str,
         keys: &[JoinHashKey],
     ) -> Result<Option<JoinHashCandidates>, HashIndexError> {
-        let provider = self
+        if !self.has_paged.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(None);
+        }
+        let handle = self
             .indices
             .read()
             .get(collection)
             .and_then(|indexes| indexes.get(index_name))
-            .and_then(|index| index.paged.clone());
+            .cloned();
+        let provider = handle.and_then(|handle| handle.read().paged.clone());
         match provider {
             Some(provider) => provider.lookup_join_batch(keys),
             None => Ok(None),
@@ -1192,15 +1269,18 @@ impl HashIndexManager {
         let mut sampled = false;
         loop {
             let indices = self.indices.read();
-            let index = indices
+            let handle = indices
                 .get(collection)
                 .and_then(|indexes| indexes.get(index_name))
+                .cloned()
                 .ok_or_else(|| HashIndexError::MissingIndex {
                     collection: collection.into(),
                     name: index_name.into(),
                 })?;
+            let index = handle.read();
             if let Some(provider) = &index.paged {
                 let provider = Arc::clone(provider);
+                drop(index);
                 drop(indices);
                 return paged_key.map(|key| provider.lookup(key)).transpose();
             }
@@ -1217,6 +1297,7 @@ impl HashIndexManager {
                 if !sampled {
                     // The sampler reads index/storage locks. Re-probe after it:
                     // concurrent DDL may replace the backing while unlocked.
+                    drop(index);
                     drop(indices);
                     admission.sample()?;
                     sampled = true;
@@ -1252,18 +1333,9 @@ impl HashIndexManager {
         key: &[u8],
         entity_id: EntityId,
     ) -> Result<bool, HashIndexError> {
-        let mut indices = self.indices.write();
-        if let Some(index) = indices
-            .get_mut(collection)
-            .and_then(|indexes| indexes.get_mut(index_name))
-        {
-            Ok(index.remove(key, entity_id))
-        } else {
-            Err(HashIndexError::MissingIndex {
-                collection: collection.to_string(),
-                name: index_name.to_string(),
-            })
-        }
+        let handle = self.get_index_handle(collection, index_name)?;
+        let mut index = handle.write();
+        Ok(index.remove(key, entity_id))
     }
 
     /// List all indices for a collection
@@ -1278,29 +1350,35 @@ impl HashIndexManager {
 
     /// Get stats for a specific index
     pub fn index_stats(&self, collection: &str, name: &str) -> Option<HashIndexStats> {
-        let indices = self.indices.read();
-        indices
+        let handle = self
+            .indices
+            .read()
             .get(collection)
             .and_then(|indexes| indexes.get(name))
-            .filter(|idx| idx.paged.is_none())
-            .map(|idx| HashIndexStats {
-                name: name.to_string(),
-                collection: collection.to_string(),
-                unique: idx.unique,
-                distinct_keys: idx.len(),
-                total_entries: idx.entry_count(),
-                memory_bytes: idx.memory_bytes(),
-            })
+            .cloned()?;
+        let idx = handle.read();
+        (idx.paged.is_none()).then(|| HashIndexStats {
+            name: name.to_string(),
+            collection: collection.to_string(),
+            unique: idx.unique,
+            distinct_keys: idx.len(),
+            total_entries: idx.entry_count(),
+            memory_bytes: idx.memory_bytes(),
+        })
     }
 
     /// Approximate resident bytes across every hash index — this manager's
     /// contribution to the `index_memory` pool (ADR 0073 §2).
     pub fn memory_bytes(&self) -> u64 {
-        self.indices
+        let handles: Vec<Arc<RwLock<HashIndex>>> = self
+            .indices
             .read()
             .values()
-            .flat_map(|indexes| indexes.values())
-            .map(|idx| idx.memory_bytes() as u64)
+            .flat_map(|indexes| indexes.values().cloned())
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.read().memory_bytes() as u64)
             .sum()
     }
 }
@@ -1602,6 +1680,53 @@ mod tests {
         assert_eq!(
             non_unique.get(&7i64.to_le_bytes()),
             &[EntityId::new(1), EntityId::new(2)]
+        );
+    }
+
+    #[test]
+    fn test_replace_entity_id_swaps_in_place_and_preserves_fixed8() {
+        let mgr = HashIndexManager::new();
+        mgr.create_index(&HashIndexConfig {
+            name: "idx_pk".to_string(),
+            collection: "accounts".to_string(),
+            columns: vec!["id".to_string()],
+            unique: true,
+        })
+        .unwrap();
+        let k42 = 42i64.to_le_bytes();
+        mgr.insert_slice("accounts", "idx_pk", &k42, EntityId::new(10))
+            .unwrap();
+        assert!(mgr
+            .replace_entity_id(
+                "accounts",
+                "idx_pk",
+                &k42,
+                EntityId::new(10),
+                EntityId::new(99)
+            )
+            .unwrap());
+        assert_eq!(
+            mgr.lookup("accounts", "idx_pk", &k42).unwrap(),
+            vec![EntityId::new(99)]
+        );
+        // Must remain in compact Fixed8Unique representation.
+        mgr.with_index("accounts", "idx_pk", |opt| {
+            let idx = opt.expect("index exists");
+            assert!(matches!(idx.entries, HashIndexEntries::Fixed8Unique(_)));
+        });
+        // Non-matching old_id leaves the slot untouched and returns false.
+        assert!(!mgr
+            .replace_entity_id(
+                "accounts",
+                "idx_pk",
+                &k42,
+                EntityId::new(10),
+                EntityId::new(100)
+            )
+            .unwrap());
+        assert_eq!(
+            mgr.lookup("accounts", "idx_pk", &k42).unwrap(),
+            vec![EntityId::new(99)]
         );
     }
 }
