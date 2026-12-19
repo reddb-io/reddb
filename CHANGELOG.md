@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.62.4
+
+### Patch Changes
+
+- [#3520](https://github.com/reddb-io/reddb/pull/3520) [`1d318ae`](https://github.com/reddb-io/reddb/commit/1d318ae444d78ec142b69238f4db66c591bff921) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Fix RedWire inline `block_in_place` Tokio I/O starvation in cluster and primary-replication modes (`B-29`) while keeping standalone and read-replica paths inline, and deduplicate `/metrics` resource telemetry onto `HardwareEnvelope` / `AutoTuningPlan`.
+
+- [#3519](https://github.com/reddb-io/reddb/pull/3519) [`0036846`](https://github.com/reddb-io/reddb/commit/0036846078b26efeec95c32f95d388ed2cb97173) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Amortize outbox-backed primary logical WAL projection barriers (eliminating per-commit dual projection `fdatasync`s and OS thread spawns while preserving strict outbox-backed crash durability) and expose live CPU/RAM/I/O resource saturation and projection efficiency metrics on `GET /metrics`.
+
+- [#3516](https://github.com/reddb-io/reddb/pull/3516) [`d389dad`](https://github.com/reddb-io/reddb/commit/d389dad5dc45aa945cbf49a391422d0ad3e42912) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Use split-phase `WalDurableGrouped` commit for primary logical replication outboxes, skip JSON-decoding already-published outbox rows in `recover_transactional_replication`, avoid redundant synchronous outbox-retirement fsyncs on steady-state primary writes, and cap the WAL-backed coalesced replica relay tail to `24` records / `24 KiB` to cut replica embedded-WAL write amplification.
+
 ## 1.62.3
 
 ### Patch Changes
