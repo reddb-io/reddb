@@ -1065,10 +1065,39 @@ fn configure_remote_backend_from_env(options: &mut RedDBOptions) {
                 );
             }
         }
-        // Filesystem backend (NFS/EFS/SMB/local-disk). PLAN.md spec
-        // calls it `fs`; legacy code shipped it as `local`. Both
-        // names map to LocalBackend, with the remote_key derived
-        // from `RED_FS_PATH` + a per-database suffix when provided.
+        // Shared-network-filesystem backend (NFSv3/v4, AWS EFS, GCP Filestore,
+        // Azure Files, CephFS) using atomic `O_CREAT | O_EXCL` lockfile CAS so
+        // serverless leases and generation publishes stay split-brain-free even
+        // on `nolock` NFS mounts.
+        "nfs" | "efs" => {
+            let base_path = env_nonempty("RED_NFS_PATH")
+                .or_else(|| env_nonempty("REDDB_NFS_PATH"))
+                .or_else(|| env_nonempty("RED_FS_PATH"))
+                .or_else(|| env_nonempty("REDDB_FS_PATH"));
+            let remote_key = match (
+                base_path,
+                env_nonempty("RED_REMOTE_KEY").or_else(|| env_nonempty("REDDB_REMOTE_KEY")),
+            ) {
+                (Some(base), Some(rel)) => Some(format!(
+                    "{}/{}",
+                    base.trim_end_matches('/'),
+                    rel.trim_start_matches('/')
+                )),
+                (Some(base), None) => Some(reddb_file::remote_database_key(&format!(
+                    "{}/clusters/dev",
+                    base.trim_end_matches('/')
+                ))),
+                (None, Some(rel)) => Some(rel),
+                (None, None) => None,
+            };
+            if let Some(key) = remote_key {
+                let backend = Arc::new(crate::storage::backend::NfsBackend);
+                options.remote_backend = Some(backend.clone());
+                options.remote_backend_atomic = Some(backend);
+                options.remote_key = Some(key);
+            }
+        }
+        // Local filesystem backend (`fs` / `local`).
         "fs" | "local" => {
             let base_path = env_nonempty("RED_FS_PATH").or_else(|| env_nonempty("REDDB_FS_PATH"));
             let remote_key = match (
@@ -1165,7 +1194,7 @@ fn configure_remote_backend_from_env(options: &mut RedDBOptions) {
         other => {
             tracing::warn!(
                 backend = %other,
-                "unknown RED_BACKEND value — supported: s3 | fs | http | none"
+                "unknown RED_BACKEND value — supported: s3 | nfs | fs | http | none"
             );
         }
     }
@@ -4977,5 +5006,37 @@ mod tests {
         assert_eq!(readiness.failed.len(), 1);
         assert!(!readiness.failed[0].explicit);
         assert_eq!(readiness.failed[0].bind_addr, addr);
+    }
+
+    #[test]
+    fn red_backend_nfs_configures_atomic_nfs_backend_for_serverless() {
+        let _g = no_auth_env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            std::env::set_var("RED_BACKEND", "nfs");
+            std::env::set_var("RED_NFS_PATH", "/mnt/efs/reddb");
+            std::env::remove_var("RED_REMOTE_KEY");
+            std::env::remove_var("REDDB_REMOTE_KEY");
+        }
+
+        let mut options = RedDBOptions::in_memory();
+        configure_remote_backend_from_env(&mut options);
+
+        assert_eq!(
+            options.remote_backend.as_ref().map(|b| b.name()),
+            Some("nfs")
+        );
+        assert_eq!(
+            options.remote_backend_atomic.as_ref().map(|b| b.name()),
+            Some("nfs")
+        );
+        assert_eq!(
+            options.remote_key.as_deref(),
+            Some(reddb_file::remote_database_key("/mnt/efs/reddb/clusters/dev").as_str())
+        );
+
+        unsafe {
+            std::env::remove_var("RED_BACKEND");
+            std::env::remove_var("RED_NFS_PATH");
+        }
     }
 }

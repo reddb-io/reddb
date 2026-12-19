@@ -223,7 +223,7 @@ pub trait AtomicRemoteBackend: RemoteBackend {
 #[cfg(feature = "backend-d1")]
 pub use d1::{D1Backend, D1Config};
 pub use http::{AtomicHttpBackend, HttpBackend, HttpBackendConfig};
-pub use local::LocalBackend;
+pub use local::{LocalBackend, NfsBackend};
 #[cfg(feature = "backend-s3")]
 pub use s3::{S3Backend, S3Config};
 #[cfg(feature = "backend-turso")]
