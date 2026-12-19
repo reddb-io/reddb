@@ -28,6 +28,42 @@ pub(crate) struct CatalogCreateOptions {
     pub owner: Option<String>,
     pub tenant_column: Option<String>,
     pub partition: Option<(String, String)>,
+    #[serde(default)]
+    pub default_ttl_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
+pub(crate) struct ReplicatedIndexSpec {
+    pub name: String,
+    pub table: String,
+    pub columns: Vec<String>,
+    pub method: String,
+    pub unique: bool,
+}
+
+fn decode_replicated_index(db: &RedDB, record: &ChangeRecord) -> RedDBResult<ReplicatedIndexSpec> {
+    let invalid = || {
+        RedDBError::InvalidOperation(format!(
+            "invalid replicated {} payload",
+            record.operation.as_wire_str()
+        ))
+    };
+    if db.options().read_only
+        || record.collection.is_empty()
+        || crate::runtime::is_system_schema_name(&record.collection)
+    {
+        return Err(invalid());
+    }
+    let metadata = record.metadata.clone().ok_or_else(invalid)?;
+    let spec: ReplicatedIndexSpec = ::serde_json::from_value(metadata).map_err(|_| invalid())?;
+    if spec.name.is_empty()
+        || spec.table.is_empty()
+        || spec.table != record.collection
+        || spec.columns.is_empty()
+    {
+        return Err(invalid());
+    }
+    Ok(spec)
 }
 
 fn decode_catalog_create(
@@ -48,7 +84,7 @@ fn decode_catalog_create(
     {
         return Err(invalid());
     }
-    let (model, options) = match record.operation {
+    let (expect_table, model, options) = match record.operation {
         ChangeOperation::CreateKv => {
             let owner = record
                 .metadata
@@ -62,6 +98,7 @@ fn decode_catalog_create(
                 })
                 .transpose()?;
             (
+                false,
                 CollectionModel::KV,
                 CatalogCreateOptions {
                     owner,
@@ -81,7 +118,22 @@ fn decode_catalog_create(
             {
                 return Err(invalid());
             }
-            (CollectionModel::TABLE, options)
+            (true, CollectionModel::TABLE, options)
+        }
+        ChangeOperation::CreateTable => {
+            let options: CatalogCreateOptions = match record.metadata.clone() {
+                Some(metadata) => ::serde_json::from_value(metadata).map_err(|_| invalid())?,
+                None => CatalogCreateOptions::default(),
+            };
+            if options.owner.as_deref().is_some_and(str::is_empty)
+                || options.tenant_column.as_deref().is_some_and(str::is_empty)
+                || options.partition.as_ref().is_some_and(|(kind, column)| {
+                    !matches!(kind.as_str(), "range" | "list" | "hash") || column.is_empty()
+                })
+            {
+                return Err(invalid());
+            }
+            (true, CollectionModel::TABLE, options)
         }
         _ => return Err(invalid()),
     };
@@ -89,77 +141,123 @@ fn decode_catalog_create(
     let mut contracts =
         crate::physical::deserialize_collection_contracts(bytes).map_err(|_| invalid())?;
     let contract = contracts.pop().ok_or_else(invalid)?;
-    if !contracts.is_empty()
-        || contract.name != record.collection
-        || contract.declared_model != model
-    {
+    let model_ok = if expect_table {
+        contract.declared_model.is_table()
+    } else {
+        contract.declared_model == model
+    };
+    if !contracts.is_empty() || contract.name != record.collection || !model_ok {
         return Err(invalid());
     }
     Ok((contract, options))
 }
 
 pub(crate) fn validate_catalog_create(db: &RedDB, record: &ChangeRecord) -> RedDBResult<()> {
+    if record.operation == ChangeOperation::CreateIndex {
+        let _ = decode_replicated_index(db, record)?;
+        return Ok(());
+    }
     let (contract, options) = decode_catalog_create(db, record)?;
     catalog_already_installed(db, &contract, &options)?;
     Ok(())
 }
 
 pub(crate) fn apply_catalog_create(db: &RedDB, record: &ChangeRecord) -> RedDBResult<()> {
+    if record.operation == ChangeOperation::CreateIndex {
+        let spec = decode_replicated_index(db, record)?;
+        if let Some(runtime) = db
+            .runtime
+            .get()
+            .and_then(crate::runtime::WeakRuntime::upgrade)
+        {
+            // The primary already built and registered the index locally before
+            // enqueuing the CreateIndex record (and still holds the collection
+            // topology write lock); only replicas/restore paths need to build it.
+            if runtime.primary_replication().is_none() {
+                runtime.apply_replicated_create_index(&spec)?;
+            }
+        }
+        return Ok(());
+    }
     let (contract, options) = decode_catalog_create(db, record)?;
-    let store = db.store();
-    let _publication = store.vault_publication_lock.lock();
-    let name = &record.collection;
-    let exists = catalog_already_installed(db, &contract, &options)?;
+    let pk_columns = contract
+        .table_def
+        .as_ref()
+        .map(|table| table.primary_key.clone())
+        .unwrap_or_default();
+    let tenant_column = options.tenant_column.clone();
     let runtime = db
         .runtime
         .get()
         .and_then(crate::runtime::WeakRuntime::upgrade);
-    if let Some(column) = &options.tenant_column {
-        // Replay can resume from a crash after the marker became durable.
-        // Publish the live policy before the collection can receive rows.
+    {
+        let store = db.store();
+        let _publication = store.vault_publication_lock.lock();
+        let name = &record.collection;
+        let exists = catalog_already_installed(db, &contract, &options)?;
+        if let Some(column) = &options.tenant_column {
+            // Replay can resume from a crash after the marker became durable.
+            // Publish the live policy before the collection can receive rows.
+            if !exists {
+                store.try_set_config_tree(
+                    &format!("tenant_tables.{name}.column"),
+                    &crate::json!(column),
+                )?;
+            }
+            if let Some(runtime) = &runtime {
+                runtime.install_tenant_policy(name, column);
+            }
+        }
         if !exists {
-            store.try_set_config_tree(
-                &format!("tenant_tables.{name}.column"),
-                &crate::json!(column),
-            )?;
-        }
-        if let Some(runtime) = &runtime {
-            runtime.install_tenant_policy(name, column);
-        }
-    }
-    if !exists {
-        // Install ownership and the model before exposing the collection.
-        // After a crash, either metadata write may already be durable.
-        if let Some(owner) = options.owner {
+            // Install ownership and the model before exposing the collection.
+            // After a crash, either metadata write may already be durable.
+            if let Some(owner) = options.owner {
+                store.try_set_config_tree(
+                    &format!("collection_tenants.{name}"),
+                    &crate::json!(owner),
+                )?;
+            }
+            if let Some((kind, column)) = options.partition {
+                store.try_set_config_tree(
+                    &format!("partition.{name}"),
+                    &crate::json!({"by": kind, "column": column}),
+                )?;
+            }
+            if let Some(default_ttl_ms) = options.default_ttl_ms {
+                db.set_collection_default_ttl_ms(name, default_ttl_ms);
+            }
+            let columns: Vec<_> = contract
+                .declared_columns
+                .iter()
+                .map(|column| column.name.clone())
+                .collect();
+            db.save_collection_contract(contract)
+                .map_err(|error| RedDBError::Internal(error.to_string()))?;
             store
-                .try_set_config_tree(&format!("collection_tenants.{name}"), &crate::json!(owner))?;
+                .create_collection(name)
+                .map_err(|error| RedDBError::Internal(error.to_string()))?;
+            if !columns.is_empty() {
+                store
+                    .get_collection(name)
+                    .expect("created collection")
+                    .set_column_schema_if_empty(columns);
+            }
         }
-        if let Some((kind, column)) = options.partition {
-            store.try_set_config_tree(
-                &format!("partition.{name}"),
-                &crate::json!({"by": kind, "column": column}),
-            )?;
-        }
-        let columns: Vec<_> = contract
-            .declared_columns
-            .iter()
-            .map(|column| column.name.clone())
-            .collect();
-        db.save_collection_contract(contract)
+        db.persist_metadata()
             .map_err(|error| RedDBError::Internal(error.to_string()))?;
-        store
-            .create_collection(name)
-            .map_err(|error| RedDBError::Internal(error.to_string()))?;
-        if !columns.is_empty() {
-            store
-                .get_collection(name)
-                .expect("created collection")
-                .set_column_schema_if_empty(columns);
-        }
     }
-    db.persist_metadata()
-        .map_err(|error| RedDBError::Internal(error.to_string()))?;
     if let Some(runtime) = runtime {
+        // On a primary, execute_create_table installs PK and tenant indexes
+        // right after releasing vault_publication_lock. On replicas/restore,
+        // install them here so point lookups use O(1) indexes instead of scans.
+        if runtime.primary_replication().is_none() {
+            if !pk_columns.is_empty() {
+                runtime.ensure_primary_key_index(&record.collection, &pk_columns);
+            }
+            if let Some(column) = &tenant_column {
+                runtime.ensure_tenant_index(&record.collection, column);
+            }
+        }
         runtime.invalidate_result_cache_process_only();
     }
     Ok(())
@@ -790,6 +888,15 @@ impl LogicalChangeApplier {
         self.apply_batch(db, records, ApplyMode::Replica, Some(range), true)
     }
 
+    pub(crate) fn apply_replica_batch(
+        &self,
+        db: &RedDB,
+        records: &[ChangeRecord],
+        range_fence: Option<&RangeAuthority>,
+    ) -> Result<usize, LogicalApplyError> {
+        self.apply_batch(db, records, ApplyMode::Replica, range_fence, false)
+    }
+
     fn apply_batch(
         &self,
         db: &RedDB,
@@ -1156,6 +1263,8 @@ impl LogicalChangeApplier {
             ChangeOperation::Delete => 0,
             ChangeOperation::CreateKv
             | ChangeOperation::CreateTenantTable
+            | ChangeOperation::CreateTable
+            | ChangeOperation::CreateIndex
             | ChangeOperation::Transaction => {
                 unreachable!("transaction members are validated")
             }
@@ -1584,6 +1693,8 @@ impl LogicalChangeApplier {
             }
             ChangeOperation::CreateKv
             | ChangeOperation::CreateTenantTable
+            | ChangeOperation::CreateTable
+            | ChangeOperation::CreateIndex
             | ChangeOperation::Transaction => {
                 unreachable!("transaction members are validated")
             }
@@ -1625,6 +1736,8 @@ impl LogicalChangeApplier {
                         ChangeOperation::Delete => Vec::new(),
                         ChangeOperation::CreateKv
                         | ChangeOperation::CreateTenantTable
+                        | ChangeOperation::CreateTable
+                        | ChangeOperation::CreateIndex
                         | ChangeOperation::Transaction => {
                             unreachable!("transaction members are validated")
                         }

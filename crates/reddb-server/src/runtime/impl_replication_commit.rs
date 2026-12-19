@@ -317,66 +317,40 @@ impl RedDBRuntime {
             .unwrap_or(5_000);
         let outcome =
             self.await_replica_acks(post_lsn, n, std::time::Duration::from_millis(timeout_ms));
-        {
-            use crate::runtime::control_events::{EventKind, Outcome, Sensitivity};
-            let (event_outcome, fields) = match &outcome {
-                crate::replication::AwaitOutcome::Reached(count) => (
-                    Outcome::Allowed,
-                    vec![
-                        (
-                            "post_lsn".to_string(),
-                            Sensitivity::raw(post_lsn.to_string()),
-                        ),
-                        ("required".to_string(), Sensitivity::raw(n.to_string())),
-                        ("observed".to_string(), Sensitivity::raw(count.to_string())),
-                        (
-                            "timeout_ms".to_string(),
-                            Sensitivity::raw(timeout_ms.to_string()),
-                        ),
-                    ],
-                ),
-                crate::replication::AwaitOutcome::TimedOut { observed, required } => (
-                    Outcome::Error,
-                    vec![
-                        (
-                            "post_lsn".to_string(),
-                            Sensitivity::raw(post_lsn.to_string()),
-                        ),
-                        (
-                            "required".to_string(),
-                            Sensitivity::raw(required.to_string()),
-                        ),
-                        (
-                            "observed".to_string(),
-                            Sensitivity::raw(observed.to_string()),
-                        ),
-                        (
-                            "timeout_ms".to_string(),
-                            Sensitivity::raw(timeout_ms.to_string()),
-                        ),
-                    ],
-                ),
-                crate::replication::AwaitOutcome::NotRequired => (Outcome::Allowed, Vec::new()),
-            };
-            if !fields.is_empty() {
-                self.emit_control_event(
-                    EventKind::ReplicationSafety,
-                    event_outcome,
-                    "replication_commit_policy",
-                    Some(format!("replication:lsn:{post_lsn}")),
-                    None,
-                    fields,
-                ).map_err(|error| {
-                    if matches!(outcome, crate::replication::AwaitOutcome::TimedOut { .. }) {
-                        RedDBError::CommitUncertain {
-                            lsn: post_lsn,
-                            detail: format!("replica ACK threshold missed; recording the outcome also failed: {error}"),
-                        }
-                    } else { error }
-                })?;
-            }
-        }
         if let crate::replication::AwaitOutcome::TimedOut { observed, required } = &outcome {
+            use crate::runtime::control_events::{EventKind, Outcome, Sensitivity};
+            let fields = vec![
+                (
+                    "post_lsn".to_string(),
+                    Sensitivity::raw(post_lsn.to_string()),
+                ),
+                (
+                    "required".to_string(),
+                    Sensitivity::raw(required.to_string()),
+                ),
+                (
+                    "observed".to_string(),
+                    Sensitivity::raw(observed.to_string()),
+                ),
+                (
+                    "timeout_ms".to_string(),
+                    Sensitivity::raw(timeout_ms.to_string()),
+                ),
+            ];
+            self.emit_control_event(
+                EventKind::ReplicationSafety,
+                Outcome::Error,
+                "replication_commit_policy",
+                Some(format!("replication:lsn:{post_lsn}")),
+                None,
+                fields,
+            )
+            .map_err(|error| RedDBError::CommitUncertain {
+                lsn: post_lsn,
+                detail: format!(
+                    "replica ACK threshold missed; recording the outcome also failed: {error}"
+                ),
+            })?;
             tracing::warn!(
                 target: "reddb::commit",
                 post_lsn,

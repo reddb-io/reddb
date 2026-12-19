@@ -4856,3 +4856,83 @@ async fn cluster_replicates_and_fails_over_all_five_aux_models() {
         n.kill();
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn cluster_scatter_executes_tier_b_approx_aggregates_across_shards() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let nodes = boot_three_node_cluster(dir.path(), CommitPolicy::Quorum, 3).await;
+
+    let rt0 = nodes[0].runtime.clone();
+    tokio::task::spawn_blocking(move || {
+        exec_sql(
+            &rt0,
+            "CREATE TABLE kpis (id INTEGER PRIMARY KEY, tenant TEXT, revenue_cents INTEGER)",
+        )
+        .expect("create kpis");
+        for i in 1..=120i64 {
+            let tenant = format!("t-{:02}", i % 10);
+            exec_sql(
+                &rt0,
+                &format!(
+                    "INSERT INTO kpis (id, tenant, revenue_cents) VALUES ({i}, '{tenant}', {})",
+                    i * 100
+                ),
+            )
+            .expect("insert kpi");
+        }
+    })
+    .await
+    .expect("join seed");
+
+    // Query from every node (including non-primary scatter legs) and verify
+    // ungrouped + grouped Tier B approximate aggregates merge across shards.
+    for (idx, node) in nodes.iter().enumerate() {
+        let rt = node.runtime.clone();
+        tokio::task::spawn_blocking(move || {
+            let res = exec_sql(
+                &rt,
+                "SELECT APPROX_COUNT_DISTINCT(tenant) AS approx_tenants, \
+                 APPROX_PERCENTILE(revenue_cents, 0.99) AS p99_rev, \
+                 APPROX_TOP_K(tenant, 3) AS top_tenants FROM kpis",
+            )
+            .unwrap_or_else(|e| panic!("node-{idx} approx query failed: {e}"));
+            assert_eq!(res.result.records.len(), 1);
+            let row = &res.result.records[0];
+            let approx_tenants = match row.get("approx_tenants") {
+                Some(Value::Integer(n)) => *n,
+                other => panic!("node-{idx} unexpected approx_tenants: {other:?}"),
+            };
+            assert!(
+                (9..=11).contains(&approx_tenants),
+                "node-{idx} expected ~10 distinct tenants, got {approx_tenants}"
+            );
+            let p99 = match row.get("p99_rev") {
+                Some(Value::Float(f)) => *f,
+                other => panic!("node-{idx} unexpected p99_rev: {other:?}"),
+            };
+            assert!(
+                (11_000.0..=12_000.0).contains(&p99),
+                "node-{idx} expected p99 ~11880, got {p99}"
+            );
+            let top = match row.get("top_tenants") {
+                Some(Value::Array(arr)) => arr.len(),
+                other => panic!("node-{idx} unexpected top_tenants: {other:?}"),
+            };
+            assert_eq!(top, 3, "node-{idx} expected 3 top_tenants");
+
+            let grp = exec_sql(
+                &rt,
+                "SELECT tenant, APPROX_PERCENTILE(revenue_cents, 0.5) AS p50_rev \
+                 FROM kpis GROUP BY tenant",
+            )
+            .unwrap_or_else(|e| panic!("node-{idx} grouped approx query failed: {e}"));
+            assert_eq!(grp.result.records.len(), 10);
+        })
+        .await
+        .expect("join verify");
+    }
+
+    for n in nodes {
+        n.kill();
+    }
+}
