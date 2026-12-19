@@ -1000,14 +1000,25 @@ impl UnifiedStore {
         // REDDB_BULK_TIMING=1 prints a per-call breakdown of the bulk
         // insert path to stderr. Off by default — used by the reddb
         // benchmark harness to locate ingest bottlenecks.
+        #[cfg(not(test))]
+        let trace = {
+            static BULK_TIMING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *BULK_TIMING.get_or_init(|| {
+                matches!(
+                    std::env::var("REDDB_BULK_TIMING").ok().as_deref(),
+                    Some("1") | Some("true") | Some("on")
+                )
+            })
+        };
+        #[cfg(test)]
         let trace = matches!(
             std::env::var("REDDB_BULK_TIMING").ok().as_deref(),
             Some("1") | Some("true") | Some("on")
         );
-        let t_start = std::time::Instant::now();
+        let t_start = trace.then(std::time::Instant::now);
         let n = entities.len();
         let manager = self.get_or_create_collection(collection);
-        let t_get_coll = t_start.elapsed();
+        let t_get_coll = t_start.map_or(std::time::Duration::ZERO, |t| t.elapsed());
 
         // Assign IDs and per-table row_ids before serialization. Bulk
         // insert must follow the same global ID semantics as
@@ -1017,7 +1028,7 @@ impl UnifiedStore {
         // row_id==0" (the wire bulk insert path). Any entity that
         // already carries an id or row_id falls back to the individual
         // register_* path to preserve those semantics exactly.
-        let t0 = std::time::Instant::now();
+        let t0 = trace.then(std::time::Instant::now);
         let n_missing_entity_ids = entities.iter().filter(|e| e.id.raw() == 0).count() as u64;
         let n_missing_row_ids = entities
             .iter()
@@ -1053,7 +1064,7 @@ impl UnifiedStore {
             }
             entity.ensure_table_logical_id();
         }
-        let t_assign_ids = t0.elapsed();
+        let t_assign_ids = t0.map_or(std::time::Duration::ZERO, |t| t.elapsed());
 
         // Capture graph node labels only when GraphNode entities are present
         // (zero allocation for TableRow batches).
@@ -1067,14 +1078,27 @@ impl UnifiedStore {
 
         // Move entities into segment before serializing their canonical image:
         // bulk insertion assigns sequence identities used by checkpoint proofs.
-        let t0 = std::time::Instant::now();
+        let t0 = trace.then(std::time::Instant::now);
         let ids = manager.bulk_insert(entities)?;
-        let t_manager = t0.elapsed();
+        let t_manager = t0.map_or(std::time::Duration::ZERO, |t| t.elapsed());
         self.register_entity_ids(&ids);
 
         // Compute `immutable_base` and `skip_btree` BEFORE serializing so
         // WAL-only batches (`serverless` with tree proofs and `embedded`) skip
         // allocating 25k temporary 8-byte key `Vec<u8>`s.
+        #[cfg(not(test))]
+        let skip_btree_requested = {
+            static SKIP_PERSIST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *SKIP_PERSIST.get_or_init(|| {
+                matches!(
+                    std::env::var("REDDB_BULK_SKIP_PERSIST_UNSAFE")
+                        .ok()
+                        .as_deref(),
+                    Some("1") | Some("true") | Some("on")
+                )
+            })
+        };
+        #[cfg(test)]
         let skip_btree_requested = matches!(
             std::env::var("REDDB_BULK_SKIP_PERSIST_UNSAFE")
                 .ok()
@@ -1108,7 +1132,7 @@ impl UnifiedStore {
         // Serialize for B-tree and WAL from the installed segment rows.
         // `serialize_entity_record` is pure; with `n >= 512` the rayon
         // fan-out amortises dispatch overhead across cores.
-        let t0 = std::time::Instant::now();
+        let t0 = trace.then(std::time::Instant::now);
         let mut serialized_btree: Option<Vec<(Vec<u8>, Vec<u8>)>> = None;
         let mut serialized_wal_only: Option<Vec<Vec<u8>>> = None;
         if self.pager.is_some() || self.config.embedded_wal_path.is_some() {
@@ -1172,7 +1196,7 @@ impl UnifiedStore {
                 }
             }
         }
-        let t_serialize = t0.elapsed();
+        let t_serialize = t0.map_or(std::time::Duration::ZERO, |t| t.elapsed());
 
         // Update graph label index for bulk-inserted GraphNode entities
         for (label, entity_id) in &graph_labels {
@@ -1185,24 +1209,24 @@ impl UnifiedStore {
         let mut t_flush = std::time::Duration::ZERO;
         if needs_btree {
             if let (Some(pager), Some(batch)) = (&self.pager, serialized_btree.as_ref()) {
-                let t0 = std::time::Instant::now();
+                let t0 = trace.then(std::time::Instant::now);
                 let mut btree_indices = self.btree_indices.write();
                 let btree = btree_indices
                     .entry(collection.to_string())
                     .or_insert_with(|| Arc::new(BTree::new(Arc::clone(pager))));
                 let root_before = btree.root_page_id();
-                t_btree_lock = t0.elapsed();
+                t_btree_lock = t0.map_or(std::time::Duration::ZERO, |t| t.elapsed());
 
-                let t0 = std::time::Instant::now();
+                let t0 = trace.then(std::time::Instant::now);
                 let _ = btree.bulk_insert_sorted(batch);
-                t_btree_insert = t0.elapsed();
+                t_btree_insert = t0.map_or(std::time::Duration::ZERO, |t| t.elapsed());
                 let registry_dirty = root_before != btree.root_page_id();
 
-                let t0 = std::time::Instant::now();
+                let t0 = trace.then(std::time::Instant::now);
                 if registry_dirty {
                     self.mark_paged_registry_dirty();
                 }
-                t_flush = t0.elapsed();
+                t_flush = t0.map_or(std::time::Duration::ZERO, |t| t.elapsed());
             }
         }
 
@@ -1227,9 +1251,30 @@ impl UnifiedStore {
         // tree is skipped whenever the base is immutable, not only under
         // bounded residency: without the image the checkpoint has neither the
         // rows nor their proof and rebuilds the whole collection.
-        if let Err(error) = self.finish_paged_write_for_projection(actions, immutable_base) {
+        //
+        // Split-phase WAL unlock: enqueue into the group-commit ring while
+        // still fenced by `_publication`, then release `vault_publication_lock`
+        // BEFORE waiting on `fdatasync` so concurrent batches and readers never
+        // stall behind disk latency.
+        let pending_grouped = if !actions.is_empty() {
+            self.enqueue_grouped_actions_with_projection(&actions, immutable_base)
+        } else {
+            Ok(None)
+        };
+        let wal_result = match pending_grouped {
+            Ok(Some(mut pending)) => {
+                drop(_publication);
+                let res = self.complete_grouped_actions_with_resident(&mut pending, &actions, true);
+                drop(pending);
+                res
+            }
+            Ok(None) => self.finish_paged_write_for_projection(actions, immutable_base),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = wal_result {
             // Rows are already installed in the resident segment. A failed
             // WAL publication must not leave a successful-looking scan.
+            let _rollback_publication = self.vault_publication_lock.lock();
             for id in &ids {
                 self.apply_replayed_action(
                     &StoreWalAction::DeleteEntityRecord {
@@ -1242,7 +1287,7 @@ impl UnifiedStore {
             return Err(error);
         }
 
-        if trace {
+        if let Some(t_start) = t_start {
             tracing::debug!(
                 n,
                 total = ?t_start.elapsed(),

@@ -135,6 +135,16 @@ impl<F: VfsFile> VfsBufWriter<F> {
     fn get_mut(&mut self) -> &mut F {
         &mut self.file
     }
+
+    #[cfg(target_os = "linux")]
+    fn is_buf_empty(&self) -> bool {
+        self.buffer.is_empty()
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    fn has_test_fault(&self) -> bool {
+        self.test_fail_flush_after.is_some()
+    }
 }
 
 impl<F: VfsFile> Drop for VfsBufWriter<F> {
@@ -238,6 +248,13 @@ pub struct WalWriter<V: Vfs = StdVfs> {
     fua_effective: bool,
     /// Optional hardware-tuned V4 preallocation growth cap (`AutoTuningPlan::wal_prealloc_bytes`).
     prealloc_target_bytes: Option<u64>,
+    /// Probed Linux `io_uring` ring handle for single-syscall linked
+    /// `IORING_OP_WRITE | IOSQE_IO_LINK` + `IORING_OP_FSYNC` durability.
+    /// `None` on non-Linux targets, volatile filesystems, or restricted containers.
+    io_uring: Option<reddb_file::IoUringWalHandle>,
+    /// Set after positional `io_uring` writes so any subsequent cursor-based
+    /// `VfsFile` write re-seeks lazily to `current_lsn`.
+    cursor_desynced: bool,
     #[cfg(test)]
     last_sync_method: Option<WalSyncMethod>,
 }
@@ -453,6 +470,22 @@ impl<V: Vfs> WalWriter<V> {
         };
 
         let sync_handle = Arc::new(raw.try_clone()?);
+        let io_uring = if !fs_profile.is_volatile {
+            #[cfg(target_os = "linux")]
+            {
+                if raw.raw_fd().is_some() {
+                    reddb_file::IoUringWalHandle::try_probe()
+                } else {
+                    None
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                reddb_file::IoUringWalHandle::try_probe()
+            }
+        } else {
+            None
+        };
         let file = VfsBufWriter::with_capacity(WAL_BUFFER_BYTES, raw);
 
         let mut writer = Self {
@@ -475,6 +508,8 @@ impl<V: Vfs> WalWriter<V> {
             path: path.to_path_buf(),
             fua_effective,
             prealloc_target_bytes,
+            io_uring,
+            cursor_desynced: false,
             #[cfg(test)]
             last_sync_method: None,
         };
@@ -487,6 +522,23 @@ impl<V: Vfs> WalWriter<V> {
     /// Return the probed filesystem profile for this WAL file.
     pub fn fs_profile(&self) -> &reddb_file::FsProfile {
         &self.fs_profile
+    }
+
+    /// Whether this writer is using the probed Linux `io_uring` linked
+    /// `WRITE + FSYNC` backend.
+    pub fn io_uring_active(&self) -> bool {
+        self.io_uring.is_some()
+    }
+
+    #[inline]
+    fn resync_cursor_if_needed(&mut self) -> io::Result<()> {
+        if self.cursor_desynced {
+            self.file
+                .get_mut()
+                .seek(SeekFrom::Start(self.current_lsn))?;
+            self.cursor_desynced = false;
+        }
+        Ok(())
     }
 
     /// Keep buffered growth writes on the same file as the open WAL handle.
@@ -577,6 +629,7 @@ impl<V: Vfs> WalWriter<V> {
         self.synced_vdl_len = target;
         self.preallocated_to = target;
         self.last_synced_size = target;
+        self.cursor_desynced = false;
         Ok(())
     }
 
@@ -591,10 +644,14 @@ impl<V: Vfs> WalWriter<V> {
     /// `ENOSPC` on its own). Never grows the file's logical length, so it is
     /// invisible to crash recovery.
     fn ensure_preallocated(&mut self) -> io::Result<()> {
+        self.ensure_preallocated_for(self.current_lsn)
+    }
+
+    fn ensure_preallocated_for(&mut self, frontier: u64) -> io::Result<()> {
         if !self.prealloc_supported {
             return Ok(());
         }
-        let target = reddb_file::next_main_wal_segment_boundary(self.current_lsn);
+        let target = reddb_file::next_main_wal_segment_boundary(frontier);
         if target <= self.preallocated_to {
             return Ok(());
         }
@@ -624,6 +681,7 @@ impl<V: Vfs> WalWriter<V> {
     pub fn append(&mut self, record: &WalRecord) -> io::Result<u64> {
         let bytes = record.encode();
         self.ensure_v4_capacity(self.current_lsn.saturating_add(bytes.len() as u64))?;
+        self.resync_cursor_if_needed()?;
         self.file.write_all(&bytes)?;
 
         let record_lsn = self.current_lsn;
@@ -686,14 +744,86 @@ impl<V: Vfs> WalWriter<V> {
                 self.preallocated_to = target;
                 self.last_synced_size = target;
                 self.prealloc_metadata_dirty = false;
+                self.cursor_desynced = false;
                 return Ok(record_lsn);
             }
         }
         self.ensure_v4_capacity(needed_end)?;
+        self.resync_cursor_if_needed()?;
         self.file.write_all(bytes)?;
         self.current_lsn = needed_end;
         self.ensure_preallocated()?;
         Ok(record_lsn)
+    }
+
+    /// Append already-encoded WAL bytes and make them durable in one call.
+    ///
+    /// On Linux kernels where `io_uring` is permitted (and not disabled via
+    /// `REDDB_WAL_IO_URING=0`), submits a single linked
+    /// `IORING_OP_WRITE | IOSQE_IO_LINK` + `IORING_OP_FSYNC` chain in one
+    /// `io_uring_enter` syscall; falls back seamlessly to `append_bytes` +
+    /// `sync` on all other platforms or when containers block `io_uring`.
+    pub fn append_bytes_and_sync(&mut self, bytes: &[u8]) -> io::Result<u64> {
+        self.file.check_write_error()?;
+        if bytes.is_empty() {
+            self.sync()?;
+            return Ok(self.current_lsn);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let record_lsn = self.current_lsn;
+            let needed_end = record_lsn.saturating_add(bytes.len() as u64);
+            let use_large_v4_shortcut = self.preallocated_v4
+                && needed_end > self.synced_vdl_len
+                && bytes.len() >= 256 * 1024
+                && self.file.get_ref().is_write_through();
+            #[cfg(test)]
+            let fault_armed = self.file.has_test_fault();
+            #[cfg(not(test))]
+            let fault_armed = false;
+
+            if self.io_uring.is_some()
+                && !use_large_v4_shortcut
+                && !fault_armed
+                && self.file.is_buf_empty()
+            {
+                if let Some(fd) = self.file.get_ref().raw_fd() {
+                    self.ensure_v4_capacity(needed_end)?;
+                    self.ensure_preallocated_for(needed_end)?;
+                    let method = self.next_sync_method_for_end(needed_end);
+                    let sync_mode = match method {
+                        WalSyncMethod::WriteThrough => reddb_file::IoUringSyncMode::None,
+                        WalSyncMethod::Data => reddb_file::IoUringSyncMode::DataSync,
+                        WalSyncMethod::All => reddb_file::IoUringSyncMode::FullSync,
+                    };
+                    let ring_result = self
+                        .io_uring
+                        .as_mut()
+                        .expect("io_uring checked above")
+                        .write_and_sync(fd, record_lsn, bytes, sync_mode);
+                    match ring_result {
+                        Ok(()) => {
+                            self.current_lsn = needed_end;
+                            self.durable_lsn = needed_end;
+                            self.cursor_desynced = true;
+                            self.mark_sync_complete(method, needed_end);
+                            return Ok(record_lsn);
+                        }
+                        Err(reddb_file::IoUringWriteError::Unsupported(_)) => {
+                            // Kernel/seccomp rejected before touching file: permanently
+                            // fall back to standard VFS write + fsync.
+                            self.io_uring = None;
+                        }
+                        Err(reddb_file::IoUringWriteError::Io(err)) => {
+                            self.file.record_write_result(Err(err))?;
+                        }
+                    }
+                }
+            }
+        }
+        let start = self.append_bytes(bytes)?;
+        self.sync()?;
+        Ok(start)
     }
 
     /// Rewind the writer's LSN counter to a specific value. Used
@@ -747,6 +877,7 @@ impl<V: Vfs> WalWriter<V> {
         self.durable_lsn = valid_lsn;
         self.last_synced_size = self.preallocated_to.max(valid_lsn);
         self.prealloc_metadata_dirty = false;
+        self.cursor_desynced = false;
         Ok(())
     }
 
@@ -799,15 +930,16 @@ impl<V: Vfs> WalWriter<V> {
     }
 
     fn next_sync_method(&self) -> WalSyncMethod {
+        self.next_sync_method_for_end(self.current_lsn)
+    }
+
+    fn next_sync_method_for_end(&self, end_lsn: u64) -> WalSyncMethod {
         if self.fs_profile.is_volatile {
             // RAM-backed tmpfs/ramfs has no non-volatile media to flush.
             WalSyncMethod::WriteThrough
-        } else if self.preallocated_v4
-            && self.fua_effective
-            && self.current_lsn <= self.synced_vdl_len
-        {
+        } else if self.preallocated_v4 && self.fua_effective && end_lsn <= self.synced_vdl_len {
             WalSyncMethod::WriteThrough
-        } else if !self.prealloc_metadata_dirty && self.current_lsn <= self.last_synced_size {
+        } else if !self.prealloc_metadata_dirty && end_lsn <= self.last_synced_size {
             WalSyncMethod::Data
         } else {
             WalSyncMethod::All
@@ -924,6 +1056,7 @@ impl<V: Vfs> WalWriter<V> {
         self.durable_lsn = reddb_file::WAL_FILE_HEADER_BYTES as u64;
         self.last_synced_size = reddb_file::WAL_FILE_HEADER_BYTES as u64;
         self.prealloc_metadata_dirty = false;
+        self.cursor_desynced = false;
         #[cfg(test)]
         {
             self.last_sync_method = Some(WalSyncMethod::All);
@@ -1953,9 +2086,51 @@ mod tests {
                 profile: reddb_file::FsProfile::from_kind(reddb_file::FsKind::Tmpfs, "tmpfs", 4096),
             };
             let mut w = WalWriter::open_preallocated_with_vfs(vfs, &path).expect("open tmpfs");
+            assert!(
+                !w.io_uring_active(),
+                "volatile tmpfs must not allocate io_uring"
+            );
             w.append(&WalRecord::Begin { tx_id: 9 }).expect("append");
             w.sync().expect("sync");
             assert_eq!(w.last_sync_method, Some(WalSyncMethod::WriteThrough));
+        }
+    }
+
+    #[test]
+    fn test_append_bytes_and_sync_preserves_order_and_cursor_resync() {
+        for (tag, preallocated) in [("legacy", false), ("v4", true)] {
+            let (_guard, path) = temp_wal(&format!("append_and_sync_{tag}"));
+            let mut w = if preallocated {
+                WalWriter::open_preallocated(&path).expect("open v4")
+            } else {
+                WalWriter::open(&path).expect("open legacy")
+            };
+            let r1 = WalRecord::Begin { tx_id: 101 };
+            let r2 = WalRecord::Commit { tx_id: 101 };
+            let r3 = WalRecord::Begin { tx_id: 102 };
+            let r4 = WalRecord::Commit { tx_id: 102 };
+
+            let mut wave1 = r1.encode();
+            wave1.extend_from_slice(&r2.encode());
+            let start1 = w.append_bytes_and_sync(&wave1).expect("wave1");
+            assert_eq!(start1, reddb_file::WAL_FILE_HEADER_BYTES as u64);
+            assert_eq!(w.durable_lsn(), start1 + wave1.len() as u64);
+
+            // Interleave cursor-based append after append_bytes_and_sync to verify
+            // lazy cursor resync works seamlessly when io_uring is active or absent.
+            let start3 = w.append(&r3).expect("append r3");
+            assert_eq!(start3, start1 + wave1.len() as u64);
+            w.sync().expect("sync r3");
+
+            let r4_bytes = r4.encode();
+            let start4 = w.append_bytes_and_sync(&r4_bytes).expect("wave4");
+            assert_eq!(start4, w.durable_lsn() - r4_bytes.len() as u64);
+            drop(w);
+
+            let reader = crate::storage::wal::WalReader::open(&path).expect("open reader");
+            let decoded: Vec<WalRecord> =
+                reader.iter().map(|item| item.expect("decode").1).collect();
+            assert_eq!(decoded, vec![r1, r2, r3, r4]);
         }
     }
 }

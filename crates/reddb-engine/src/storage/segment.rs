@@ -461,6 +461,35 @@ impl GraphEntityKind {
 /// Maximum physical positions examined under one segment read guard.
 pub const SCAN_BATCH_SIZE: usize = 256;
 
+/// L1/L2-resident SoA visibility chunk width (`2048 × 32 B = 64 KiB`).
+/// Streaming visibility and field-bloom pre-filters across `FlatRowHeader`
+/// chunks fits cleanly inside L2 cache with 2 headers per 64-byte L1 line.
+pub const SOA_L2_CHUNK_ROWS: usize = 2048;
+
+/// Compact 32-byte Structure-of-Arrays (SoA) hot header mirrored alongside
+/// `GrowingSegment::flat_entities` for L1/L2-friendly MVCC visibility and
+/// field-bloom pre-filtering without striding across full `UnifiedEntity` rows.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlatRowHeader {
+    pub id: u64,
+    pub xmin: u64,
+    pub xmax: u64,
+    pub field_bloom: u64,
+}
+
+impl FlatRowHeader {
+    #[inline]
+    pub fn from_entity(entity: &UnifiedEntity) -> Self {
+        Self {
+            id: entity.id.raw(),
+            xmin: entity.xmin,
+            xmax: entity.xmax,
+            field_bloom: entity.field_bloom,
+        }
+    }
+}
+
 /// Maximum distinct dirty physical IDs tracked per segment and checkpoint projection.
 pub const CHECKPOINT_MUTATIONS_MAX: usize = 16_384;
 
@@ -568,6 +597,9 @@ pub struct GrowingSegment {
     /// Flat entity storage for bulk inserts (no HashMap overhead, O(1) by offset)
     /// Used when entity IDs are sequential from base_entity_id
     flat_entities: Vec<UnifiedEntity>,
+    /// Compact 32-byte SoA visibility/bloom headers mirroring `flat_entities`
+    /// in strict lockstep (2 headers per 64 B L1 cache line, 2048 rows = 64 KiB L2).
+    flat_headers: Vec<FlatRowHeader>,
     /// Base entity ID for flat_entities (flat_entities[0].id == base_entity_id)
     base_entity_id: u64,
     /// Whether flat storage is active (bulk insert mode)
@@ -764,6 +796,84 @@ impl GrowingSegment {
         true
     }
 
+    /// Borrow the L1/L2-compact 32-byte SoA visibility/bloom header strip
+    /// mirroring `flat_entities` (empty when flat storage is inactive).
+    #[inline]
+    pub fn flat_headers(&self) -> &[FlatRowHeader] {
+        &self.flat_headers
+    }
+
+    /// L1/L2-resident SoA-filtered scan over the segment.
+    ///
+    /// Streams across `flat_headers` in `SOA_L2_CHUNK_ROWS` (`64 KiB`) L2-sized
+    /// chunks so non-matching rows (e.g. invisible MVCC versions or field-bloom
+    /// misses) are rejected from a 32-byte sequential strip without touching
+    /// the full `UnifiedEntity` payload lines.
+    #[inline]
+    pub fn for_each_fast_filtered<H, F>(&self, mut header_match: H, mut f: F) -> bool
+    where
+        H: FnMut(&FlatRowHeader) -> bool,
+        F: FnMut(&UnifiedEntity) -> bool,
+    {
+        if self.use_flat {
+            let headers = &self.flat_headers;
+            let entities = &self.flat_entities;
+            let len = headers.len().min(entities.len());
+            let mut offset = 0;
+            if self.deleted.is_empty() {
+                while offset < len {
+                    let end = (offset + SOA_L2_CHUNK_ROWS).min(len);
+                    for idx in offset..end {
+                        if header_match(&headers[idx]) && !f(&entities[idx]) {
+                            return false;
+                        }
+                    }
+                    offset = end;
+                }
+                for entity in self.entities.values() {
+                    let h = FlatRowHeader::from_entity(entity);
+                    if header_match(&h) && !f(entity) {
+                        return false;
+                    }
+                }
+            } else {
+                while offset < len {
+                    let end = (offset + SOA_L2_CHUNK_ROWS).min(len);
+                    for idx in offset..end {
+                        let header = &headers[idx];
+                        if !header_match(header)
+                            || self.deleted.contains_key(&EntityId::new(header.id))
+                        {
+                            continue;
+                        }
+                        if !f(&entities[idx]) {
+                            return false;
+                        }
+                    }
+                    offset = end;
+                }
+                for entity in self.entities.values() {
+                    let h = FlatRowHeader::from_entity(entity);
+                    if !header_match(&h) || self.deleted.contains_key(&entity.id) {
+                        continue;
+                    }
+                    if !f(entity) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+        self.for_each_fast(|entity| {
+            let h = FlatRowHeader::from_entity(entity);
+            if header_match(&h) {
+                f(entity)
+            } else {
+                true
+            }
+        })
+    }
+
     /// Direct iteration without Box<dyn> trait dispatch. Returns false to stop early.
     /// Uses concrete iterator types to avoid heap allocation per call.
     #[inline]
@@ -839,6 +949,7 @@ impl GrowingSegment {
             entities: HashMap::new(),
             hash_scan_ids: Vec::new(),
             flat_entities: Vec::new(),
+            flat_headers: Vec::new(),
             base_entity_id: 0,
             use_flat: false,
             deleted: HashMap::new(),
@@ -1042,6 +1153,9 @@ impl GrowingSegment {
                     let snapshot = UpdateIndexSnapshot::from_entity(slot);
                     let old_bytes = Self::estimate_entity_size(slot);
                     slot.clone_from(entity);
+                    if let Some(hdr) = self.flat_headers.get_mut(idx) {
+                        *hdr = FlatRowHeader::from_entity(slot);
+                    }
                     self.replace_entity_memory(old_bytes, Self::estimate_entity_size(entity));
                     return Ok(snapshot);
                 }
@@ -1138,11 +1252,13 @@ impl GrowingSegment {
         if !self.state.is_writable() || self.deleted.contains_key(&id) {
             return None;
         }
+        let mut flat_idx: Option<usize> = None;
         let slot: &mut UnifiedEntity = if self.use_flat {
             let raw = id.raw();
             if raw >= self.base_entity_id {
                 let idx = (raw - self.base_entity_id) as usize;
                 if let Some(s) = self.flat_entities.get_mut(idx).filter(|s| s.id == id) {
+                    flat_idx = Some(idx);
                     s
                 } else {
                     self.entities.get_mut(&id)?
@@ -1159,11 +1275,17 @@ impl GrowingSegment {
         } else {
             slot.set_xmax(stamp);
         }
+        let updated_xmax = slot.xmax;
         if !self.row_count.unavailable {
             self.row_count.rows -= u64::from(old_included);
             self.row_count.add(slot);
         }
         let postimage = slot.clone();
+        if let Some(idx) = flat_idx {
+            if let Some(hdr) = self.flat_headers.get_mut(idx) {
+                hdr.xmax = updated_xmax;
+            }
+        }
         self.mark_checkpoint_entity_dirty(id);
         Some(postimage)
     }
@@ -1182,11 +1304,13 @@ impl GrowingSegment {
         {
             return false;
         }
+        let mut flat_idx: Option<usize> = None;
         let slot: Option<&mut UnifiedEntity> = if self.use_flat {
             let raw = id.raw();
             if raw >= self.base_entity_id {
                 let idx = (raw - self.base_entity_id) as usize;
                 if let Some(s) = self.flat_entities.get_mut(idx).filter(|s| s.id == id) {
+                    flat_idx = Some(idx);
                     Some(s)
                 } else {
                     self.entities.get_mut(&id)
@@ -1206,9 +1330,15 @@ impl GrowingSegment {
         } else {
             slot.set_xmax(stamp);
         }
+        let updated_xmax = slot.xmax;
         if !self.row_count.unavailable {
             self.row_count.rows -= u64::from(old_included);
             self.row_count.add(slot);
+        }
+        if let Some(idx) = flat_idx {
+            if let Some(hdr) = self.flat_headers.get_mut(idx) {
+                hdr.xmax = updated_xmax;
+            }
         }
         if record_dirty {
             self.mark_checkpoint_entity_dirty(id);
@@ -1583,8 +1713,11 @@ impl GrowingSegment {
             let target = needed.max(cap.saturating_add(step));
             self.flat_entities
                 .reserve_exact(target - self.flat_entities.len());
+            self.flat_headers
+                .reserve_exact(target.saturating_sub(self.flat_headers.len()));
         } else {
             self.flat_entities.reserve(additional);
+            self.flat_headers.reserve(additional);
         }
     }
 
@@ -2497,6 +2630,7 @@ impl GrowingSegment {
                     if self.entities.contains_key(&id) {
                         self.row_count.unavailable = true;
                     }
+                    self.flat_headers.push(FlatRowHeader::from_entity(&entity));
                     self.flat_entities.push(entity);
                 } else {
                     if (self.base_entity_id..expected).contains(&id.raw()) {
@@ -2633,6 +2767,7 @@ impl GrowingSegment {
             self.deleted = HashMap::new();
             self.hash_scan_ids = Vec::new();
             self.flat_entities = Vec::new();
+            self.flat_headers = Vec::new();
             self.entities = HashMap::new();
             self.dead_entity_bytes = 0;
             self.dead_resident_count = 0;
@@ -2650,6 +2785,7 @@ impl GrowingSegment {
                 self.base_entity_id = live[0].id.raw();
                 self.use_flat = true;
                 live.shrink_to_fit();
+                self.flat_headers = live.iter().map(FlatRowHeader::from_entity).collect();
                 self.flat_entities = live;
                 self.published_flat_len
                     .store(self.flat_entities.len(), Ordering::Release);
@@ -2709,6 +2845,7 @@ impl GrowingSegment {
             self.publish_count();
         } else {
             self.flat_entities.shrink_to_fit();
+            self.flat_headers.shrink_to_fit();
             self.entities.shrink_to_fit();
             self.hash_scan_ids.shrink_to_fit();
             self.deleted.shrink_to_fit();
@@ -2874,6 +3011,7 @@ impl UnifiedSegment for GrowingSegment {
                 self.replace_entity_memory(old_size, new_size);
                 self.index_entity(&entity, false);
                 self.update_col_zones_from_entity(&entity);
+                self.flat_headers[idx] = FlatRowHeader::from_entity(&entity);
                 self.flat_entities[idx] = entity;
                 self.publish_count();
                 self.last_write_at = current_unix_secs();
@@ -2910,6 +3048,7 @@ impl UnifiedSegment for GrowingSegment {
         // Store
         if append_flat {
             self.reserve_flat_entities(1);
+            self.flat_headers.push(FlatRowHeader::from_entity(&entity));
             self.flat_entities.push(entity);
             self.published_flat_len
                 .store(self.flat_entities.len(), Ordering::Release);
@@ -4215,5 +4354,55 @@ mod tests {
             flat.insert(keyed_row(51, "dup", 2, 0)),
             Err(SegmentError::AlreadyExists(id)) if id == EntityId::new(51)
         ));
+    }
+
+    #[test]
+    fn flat_soa_headers_stay_in_lockstep_and_filter_in_l2_chunks() {
+        assert_eq!(std::mem::size_of::<FlatRowHeader>(), 32);
+        assert_eq!(
+            SOA_L2_CHUNK_ROWS * std::mem::size_of::<FlatRowHeader>(),
+            64 * 1024
+        );
+
+        let mut seg = GrowingSegment::new(7, "orders");
+        let rows: Vec<UnifiedEntity> = (1..=64u64)
+            .map(|id| {
+                let mut e = UnifiedEntity::table_row(
+                    EntityId::new(id),
+                    "orders",
+                    id,
+                    vec![Value::Integer(id as i64)],
+                );
+                e.xmin = id;
+                e
+            })
+            .collect();
+        seg.bulk_insert(rows).unwrap();
+        assert_eq!(seg.flat_headers().len(), 64);
+
+        // Stamp xmax on even rows and verify SoA header updates in lockstep.
+        for id in (2..=64u64).step_by(2) {
+            assert!(seg.set_xmax_in_place_no_clone(EntityId::new(id), 100, None, false));
+        }
+        let mut live_ids = Vec::new();
+        seg.for_each_fast_filtered(
+            |hdr| hdr.xmin <= 50 && hdr.xmax == 0,
+            |entity| {
+                live_ids.push(entity.id.raw());
+                true
+            },
+        );
+        let expected: Vec<u64> = (1..=50u64).step_by(2).collect();
+        assert_eq!(live_ids, expected);
+
+        // Compact dead tombstones preserves SoA header lockstep.
+        seg.delete_batch(&[EntityId::new(1), EntityId::new(2)])
+            .unwrap();
+        seg.compact_dead_tombstones(false);
+        assert_eq!(seg.flat_headers().len(), 62);
+        assert_eq!(seg.flat_headers()[0].id, 3);
+        assert_eq!(seg.flat_headers()[0].xmax, 0);
+        assert_eq!(seg.flat_headers()[1].id, 4);
+        assert_eq!(seg.flat_headers()[1].xmax, 100);
     }
 }

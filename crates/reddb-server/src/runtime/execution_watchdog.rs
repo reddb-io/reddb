@@ -49,6 +49,10 @@ fn monotonic_ms_now() -> u64 {
 /// Zero-spawn per-session watchdog slot for fast inline RedWire executions.
 /// Arming/disarming costs two atomic stores (~2 ns) instead of spawning and
 /// aborting a Tokio timer task on every microsecond-scale query.
+///
+/// Aligned to a full 64-byte cache line so concurrent sessions never suffer
+/// MESI false sharing when arming/disarming adjacent slots.
+#[repr(align(64))]
 #[derive(Debug)]
 pub(crate) struct FastWatchdogSlot {
     deadline_ms: AtomicU64,
@@ -861,5 +865,6 @@ mod tests {
         drop(guard);
         assert!(watchdog.is_ready(), "dropping guard must restore readiness");
         assert_eq!(watchdog.overdue_executions().0, 0);
+        assert_eq!(std::mem::align_of::<FastWatchdogSlot>(), 64);
     }
 }

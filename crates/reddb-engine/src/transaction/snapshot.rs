@@ -114,8 +114,37 @@ impl TxnContext {
 /// or `aborted` so they look like already-committed transactions to
 /// every snapshot — identical visibility semantics to the legacy
 /// `begin()/commit()` pair (which also leaves the xid in neither set).
+/// Cache-line-padded wrapper (`#[repr(align(64))]`) preventing cross-core L1/L2
+/// MESI false sharing between write-hot transaction allocators and read-hot
+/// MVCC snapshot state.
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
+impl<T> CachePadded<T> {
+    const fn new(value: T) -> Self {
+        Self(value)
+    }
+}
+
+impl<T> std::ops::Deref for CachePadded<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 pub struct SnapshotManager {
-    next_xid: AtomicU64,
+    next_xid: CachePadded<AtomicU64>,
+    /// Reservation window for the autocommit pool. Isolated onto its own
+    /// 64-byte cache line so single-row autocommit writers never invalidate
+    /// the L1/L2 lines holding `state` or `last_real_xid` for concurrent readers.
+    autocommit_pool: CachePadded<parking_lot::Mutex<AutocommitPool>>,
+    /// Bumped on every commit/rollback; isolated from reader-only MVCC metadata.
+    visibility_revision: CachePadded<AtomicU64>,
+    /// Reader-hot MVCC active/aborted snapshot state.
+    state: CachePadded<parking_lot::RwLock<ManagerState>>,
     /// Newest xid handed out by `begin`, never one from the autocommit pool.
     last_real_xid: AtomicU64,
     /// Newest of those that did not name the one collection it changes.
@@ -123,25 +152,13 @@ pub struct SnapshotManager {
     /// A replayed change used a pool xid: from then on the pool no longer
     /// serves inserts alone and every hidden xid counts as a writer.
     replays_changes: std::sync::atomic::AtomicBool,
-    visibility_revision: AtomicU64,
-    state: parking_lot::RwLock<ManagerState>,
     /// Count of threads currently parked in `await_real_writers_of`.
     /// Keeps `commit()`/`rollback()` completely wait-free when nobody waits.
-    active_waiters: std::sync::atomic::AtomicUsize,
+    active_waiters: CachePadded<std::sync::atomic::AtomicUsize>,
     /// Condition variable notified on writer commit/rollback so waiters wake
     /// in microseconds instead of sleeping on the OS timer quantum.
     active_wait_mu: parking_lot::Mutex<u64>,
     active_wait_cv: parking_lot::Condvar,
-    /// Reservation window for the autocommit pool. A single
-    /// `parking_lot::Mutex` protects two `u64`s — `next` (next xid to
-    /// hand out) and `end` (exclusive upper bound). When `next == end`
-    /// the next caller refills by reserving `AUTOCOMMIT_POOL_BATCH`
-    /// xids in a single `next_xid.fetch_add`, dropping the lock cost
-    /// from one acquire-per-xid (the legacy `begin()`+`commit()` pair)
-    /// to one acquire-per-`AUTOCOMMIT_POOL_BATCH` xids. A plain Mutex
-    /// is enough here — the critical section is two stores and an
-    /// atomic add, and contention is bounded by the writer count.
-    autocommit_pool: parking_lot::Mutex<AutocommitPool>,
 }
 
 pub type LogicalRowKey = (String, EntityId);
@@ -244,17 +261,17 @@ impl SnapshotManager {
     pub fn new() -> Self {
         Self {
             // Start at 1 so xid=0 keeps its pre-MVCC "everyone sees it" meaning.
-            next_xid: AtomicU64::new(1),
+            next_xid: CachePadded::new(AtomicU64::new(1)),
+            // Pool starts empty — first caller triggers a refill.
+            autocommit_pool: CachePadded::new(parking_lot::Mutex::new(AutocommitPool::default())),
+            visibility_revision: CachePadded::new(AtomicU64::new(0)),
+            state: CachePadded::new(parking_lot::RwLock::new(ManagerState::default())),
             last_real_xid: AtomicU64::new(0),
             last_unscoped_xid: AtomicU64::new(0),
             replays_changes: std::sync::atomic::AtomicBool::new(false),
-            visibility_revision: AtomicU64::new(0),
-            state: parking_lot::RwLock::new(ManagerState::default()),
-            active_waiters: std::sync::atomic::AtomicUsize::new(0),
+            active_waiters: CachePadded::new(std::sync::atomic::AtomicUsize::new(0)),
             active_wait_mu: parking_lot::Mutex::new(0),
             active_wait_cv: parking_lot::Condvar::new(),
-            // Pool starts empty — first caller triggers a refill.
-            autocommit_pool: parking_lot::Mutex::new(AutocommitPool::default()),
         }
     }
 
@@ -1502,5 +1519,19 @@ mod tests {
         assert!(!captured.sees(beyond_pool, XID_NONE));
         assert!(manager.fresh_read_snapshot().sees(beyond_pool, XID_NONE));
         assert!(manager.allocate_committed_xid() > beyond_pool);
+    }
+
+    #[test]
+    fn snapshot_manager_isolates_hot_write_and_read_cache_lines() {
+        assert_eq!(std::mem::align_of::<SnapshotManager>(), 64);
+        let mgr = SnapshotManager::new();
+        let next_xid_addr = &mgr.next_xid as *const _ as usize;
+        let pool_addr = &mgr.autocommit_pool as *const _ as usize;
+        let vis_addr = &mgr.visibility_revision as *const _ as usize;
+        let state_addr = &mgr.state as *const _ as usize;
+        assert_ne!(next_xid_addr / 64, pool_addr / 64);
+        assert_ne!(pool_addr / 64, vis_addr / 64);
+        assert_ne!(vis_addr / 64, state_addr / 64);
+        assert_ne!(next_xid_addr / 64, state_addr / 64);
     }
 }

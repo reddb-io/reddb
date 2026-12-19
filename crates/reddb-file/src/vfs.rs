@@ -183,6 +183,12 @@ pub trait VfsFile: Sized {
             "file preallocation is not supported by this VFS",
         ))
     }
+    /// Return the underlying Linux file descriptor when backed by a native OS
+    /// file, enabling single-syscall `io_uring` linked `WRITE + FSYNC` WAL I/O.
+    #[cfg(target_os = "linux")]
+    fn raw_fd(&self) -> Option<std::os::unix::io::RawFd> {
+        None
+    }
 }
 
 /// A durable-I/O namespace for files and directory entries.
@@ -419,6 +425,12 @@ impl VfsFile for StdFile {
         } else {
             Err(io::Error::last_os_error())
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn raw_fd(&self) -> Option<std::os::unix::io::RawFd> {
+        use std::os::unix::io::AsRawFd;
+        Some(self.file.as_raw_fd())
     }
 }
 

@@ -1,0 +1,5 @@
+---
+"@reddb-io/cli": patch
+---
+
+Wave 5D CPU cache-hierarchy, multi-row batch INSERT, fast-NVMe zero-timer-linger tuning, and probed Linux `io_uring` WAL acceleration: cache-line-pad (`#[repr(align(64))]`) `SnapshotManager`, `SegmentManager`, and `FastWatchdogSlot`; shard `HashIndexManager` into 16 cache-line-isolated hash shards (`ShardedHashIndex`) to cut Mixed OLTP read/write lock contention; pack `UnifiedEntity`'s hot scan header into the first 64-byte L1 line with an L2-chunked 32-byte SoA `FlatRowHeader` strip on `GrowingSegment`; add a zero-AST single-pass literal batch `INSERT` fast path (`try_fast_literal_batch_insert`) and split-phase `bulk_insert` WAL unlock; disable artificial timer linger on fast NVMe (`ewma_fsync_us < 800 µs -> 0 µs`) in `BurstLingerPredictor` so 8-thread closed-loop NVMe writers rely on zero-stall in-flight piggybacking while slow `>= 800 µs` microSD/network media keep adaptive burst coalescing; and add a zero-dependency probed Linux `io_uring` linked `WRITE + FSYNC` WAL backend with automatic `pwrite + fdatasync` fallback on restricted containers or non-Linux targets.
