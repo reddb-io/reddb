@@ -155,6 +155,14 @@ pub struct SnapshotManager {
     /// Count of threads currently parked in `await_real_writers_of`.
     /// Keeps `commit()`/`rollback()` completely wait-free when nobody waits.
     active_waiters: CachePadded<std::sync::atomic::AtomicUsize>,
+    /// Lock-free count of currently active (`begin`..`commit`/`rollback`) xids.
+    active_count: CachePadded<AtomicU64>,
+    /// Lock-free count of currently recorded aborted xids.
+    aborted_count: CachePadded<AtomicU64>,
+    /// Minimum currently active xid (`u64::MAX` when no writer is active).
+    /// Maintained under `state.write()` with `SeqCst` paired with `aborted_count`
+    /// so `try_autocommit_point_visible` resolves committed rows with zero locks.
+    min_active_xid: CachePadded<AtomicU64>,
     /// Condition variable notified on writer commit/rollback so waiters wake
     /// in microseconds instead of sleeping on the OS timer quantum.
     active_wait_mu: parking_lot::Mutex<u64>,
@@ -270,9 +278,29 @@ impl SnapshotManager {
             last_unscoped_xid: AtomicU64::new(0),
             replays_changes: std::sync::atomic::AtomicBool::new(false),
             active_waiters: CachePadded::new(std::sync::atomic::AtomicUsize::new(0)),
+            active_count: CachePadded::new(AtomicU64::new(0)),
+            aborted_count: CachePadded::new(AtomicU64::new(0)),
+            min_active_xid: CachePadded::new(AtomicU64::new(u64::MAX)),
             active_wait_mu: parking_lot::Mutex::new(0),
             active_wait_cv: parking_lot::Condvar::new(),
         }
+    }
+
+    /// Publish lock-free visibility bounds while holding `self.state.write()`.
+    ///
+    /// Ordering contract (paired with `try_autocommit_point_visible`):
+    /// `aborted_count` is published with `SeqCst` BEFORE `min_active_xid`
+    /// advances on `rollback`, while lock-free readers load `min_active_xid`
+    /// BEFORE `aborted_count` (`SeqCst`). Thus a reader can never observe an
+    /// advanced `min_active_xid` without also seeing `aborted_count > 0`.
+    #[inline]
+    fn sync_fast_visibility_atomics(&self, state: &ManagerState) {
+        let min_active = state.active.iter().copied().min().unwrap_or(u64::MAX);
+        self.aborted_count
+            .store(state.aborted.len() as u64, Ordering::SeqCst);
+        self.min_active_xid.store(min_active, Ordering::SeqCst);
+        self.active_count
+            .store(state.active.len() as u64, Ordering::Release);
     }
 
     #[inline]
@@ -357,6 +385,7 @@ impl SnapshotManager {
         if cache_coherent {
             state.cache_coherent_updates.insert(xid);
         }
+        self.sync_fast_visibility_atomics(&state);
         self.visibility_revision.fetch_add(1, Ordering::Release);
         xid
     }
@@ -598,6 +627,7 @@ impl SnapshotManager {
         // that touched this xid (defensive; normally a no-op).
         let was_aborted = state.aborted.remove(&xid);
         if was_active || was_aborted {
+            self.sync_fast_visibility_atomics(&state);
             self.visibility_revision.fetch_add(1, Ordering::Release);
         }
         if let Some(ssi) = state.serializable.get_mut(&xid) {
@@ -673,6 +703,7 @@ impl SnapshotManager {
                 .expect("visibility invalidation counter must not overflow");
         }
         if was_active || newly_aborted {
+            self.sync_fast_visibility_atomics(&state);
             self.visibility_revision.fetch_add(1, Ordering::Release);
         }
         state.serializable.remove(&xid);
@@ -840,15 +871,30 @@ impl SnapshotManager {
         self.state.read().active.contains(&xid)
     }
 
-    /// Read-locked autocommit visibility check for point reads.
+    /// Lock-free-first autocommit visibility check for point reads.
     ///
-    /// Evaluates exact MVCC visibility for `(xmin, xmax)` under `state.read()`
-    /// without allocating a `Snapshot` or acquiring `state.write()`, even while
-    /// concurrent writers are active on other rows. Returns `None` only when
-    /// WAL replay mode requires a full snapshot.
+    /// When replay is inactive and no aborted transactions are recorded, any
+    /// `xmin < min_active_xid` (with `xmax == 0`) is guaranteed committed and
+    /// any `xmax < min_active_xid` is guaranteed deleted with zero lock
+    /// acquisitions or shared cache-line bouncing across CPU cores. Falls back
+    /// seamlessly to `state.read()` whenever aborted xids exist or an xid lies
+    /// at/above `min_active_xid`.
     pub fn try_autocommit_point_visible(&self, xmin: Xid, xmax: Xid) -> Option<bool> {
         if self.replays_changes.load(Ordering::Acquire) {
             return None;
+        }
+        // Load `min_active_xid` BEFORE `aborted_count` (SeqCst Dekker pair
+        // with `sync_fast_visibility_atomics` so a concurrent rollback cannot
+        // slip past the fast path).
+        let min_active = self.min_active_xid.load(Ordering::SeqCst);
+        if self.aborted_count.load(Ordering::SeqCst) == 0 {
+            if xmax == XID_NONE {
+                if xmin == XID_NONE || xmin < min_active {
+                    return Some(true);
+                }
+            } else if xmax < min_active {
+                return Some(false);
+            }
         }
         let state = self.state.read();
         if xmin != XID_NONE && (state.active.contains(&xmin) || state.aborted.contains(&xmin)) {
@@ -862,7 +908,8 @@ impl SnapshotManager {
 
     /// Returns `true` iff no active writers exist and replay is inactive.
     pub fn is_idle_for_point_read(&self) -> bool {
-        !self.replays_changes.load(Ordering::Acquire) && self.state.read().active.is_empty()
+        !self.replays_changes.load(Ordering::Acquire)
+            && self.active_count.load(Ordering::Acquire) == 0
     }
 
     pub fn record_contested_predecessor(&self, row: EntityId, epoch: Option<u64>, writer: Xid) {
@@ -1005,6 +1052,7 @@ impl SnapshotManager {
         let previous = aborted.len();
         aborted.retain(|&x| x >= below || pinned.contains_key(&x));
         if previous != aborted.len() {
+            self.sync_fast_visibility_atomics(&state);
             self.visibility_revision.fetch_add(1, Ordering::Release);
         }
     }
@@ -1533,5 +1581,49 @@ mod tests {
         assert_ne!(pool_addr / 64, vis_addr / 64);
         assert_ne!(vis_addr / 64, state_addr / 64);
         assert_ne!(next_xid_addr / 64, state_addr / 64);
+    }
+
+    #[test]
+    fn try_autocommit_point_visible_lock_free_handles_commit_active_and_rollback() {
+        let mgr = SnapshotManager::new();
+        assert!(mgr.is_idle_for_point_read());
+
+        let c1 = mgr.allocate_committed_xid();
+        assert_eq!(mgr.try_autocommit_point_visible(c1, XID_NONE), Some(true));
+
+        let active = mgr.begin();
+        assert!(!mgr.is_idle_for_point_read());
+        // Older committed row stays visible via lock-free `c1 < min_active_xid`.
+        assert_eq!(mgr.try_autocommit_point_visible(c1, XID_NONE), Some(true));
+        // Active writer's uncommitted insert is invisible; its uncommitted delete leaves c1 visible.
+        assert_eq!(
+            mgr.try_autocommit_point_visible(active, XID_NONE),
+            Some(false)
+        );
+        assert_eq!(mgr.try_autocommit_point_visible(c1, active), Some(true));
+
+        // After commit, new row is visible and deleted old row is invisible.
+        mgr.commit(active);
+        assert!(mgr.is_idle_for_point_read());
+        assert_eq!(
+            mgr.try_autocommit_point_visible(active, XID_NONE),
+            Some(true)
+        );
+        assert_eq!(mgr.try_autocommit_point_visible(c1, active), Some(false));
+
+        // Rolled-back transaction forces fallback to aborted check (`aborted_count > 0`).
+        let aborted = mgr.begin();
+        mgr.rollback(aborted);
+        assert!(mgr.is_idle_for_point_read());
+        assert_eq!(
+            mgr.try_autocommit_point_visible(aborted, XID_NONE),
+            Some(false)
+        );
+        assert_eq!(mgr.try_autocommit_point_visible(c1, aborted), Some(true));
+
+        // Pruning aborted restores `aborted_count == 0` lock-free fast path.
+        mgr.prune_aborted(aborted + 1);
+        assert_eq!(mgr.aborted_count.load(Ordering::Acquire), 0);
+        assert_eq!(mgr.try_autocommit_point_visible(c1, XID_NONE), Some(true));
     }
 }

@@ -151,6 +151,11 @@ impl DurabilityMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GroupCommitOptions {
     pub window_ms: u64,
+    /// Optional sub-millisecond or zero group-commit window override derived
+    /// from [`crate::utils::AutoTuningPlan::group_commit_window_us`] (e.g.
+    /// `Some(0)` on fast NVMe so `StoreCommitCoordinator::resolve_window` uses
+    /// `Duration::ZERO` instead of falling back to the 200 µs floor).
+    pub window_us_override: Option<u64>,
     pub max_statements: usize,
     pub max_wal_bytes: u64,
     /// Upper bound on queued WAL bytes in the opt-in delayed-durability ring
@@ -163,6 +168,7 @@ impl Default for GroupCommitOptions {
     fn default() -> Self {
         Self {
             window_ms: DEFAULT_GROUP_COMMIT_WINDOW_MS,
+            window_us_override: None,
             max_statements: DEFAULT_GROUP_COMMIT_MAX_STATEMENTS,
             max_wal_bytes: DEFAULT_GROUP_COMMIT_MAX_WAL_BYTES,
             async_ring_max_bytes: DEFAULT_ASYNC_RING_MAX_BYTES,

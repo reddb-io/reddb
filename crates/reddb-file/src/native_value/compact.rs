@@ -35,14 +35,40 @@ fn write_dense(out: &mut Vec<u8>, value: &Value, tag: u8, bytes: &[u8], mode: Re
     }
 }
 
-/// One logical record owns its vocabulary. The common single-name case needs
-/// no hash table. Offsets are local to this record, including during WAL replay.
-#[derive(Default)]
+/// Stack-inline vocabulary capacity (exceeds the 127-byte compact record
+/// vocabulary budget so ordinary table rows allocate zero heap bytes).
+const INLINE_VOCAB_BYTES: usize = 160;
+/// Stack-inline lookup slot count (covers all common tables up to 16 distinct
+/// interned table/column/reference names with zero `HashMap` or `String` allocs).
+const INLINE_NAME_SLOTS: usize = 16;
+
+/// One logical record owns its vocabulary. Ordinary rows (<= 16 distinct names
+/// and <= 160 vocabulary bytes) stay 100% stack-resident with zero `HashMap`,
+/// `String`, or `Vec` heap allocations, spilling transparently for wider rows.
+/// Offsets are local to this record, including during WAL replay.
 pub struct StorageValueWriter {
-    names: Vec<u8>,
-    first_name: std::ops::Range<usize>,
-    other: HashMap<String, u32>,
+    inline_names: [u8; INLINE_VOCAB_BYTES],
+    inline_names_len: u16,
+    heap_names: Vec<u8>,
+    /// `(vocab_offset, text_start, text_len)` inside the active names buffer.
+    inline_slots: [(u32, u32, u16); INLINE_NAME_SLOTS],
+    inline_slot_len: u8,
+    other: Option<HashMap<String, u32>>,
     compression: Option<ReplicaCompression>,
+}
+
+impl Default for StorageValueWriter {
+    fn default() -> Self {
+        Self {
+            inline_names: [0u8; INLINE_VOCAB_BYTES],
+            inline_names_len: 0,
+            heap_names: Vec::new(),
+            inline_slots: [(0, 0, 0); INLINE_NAME_SLOTS],
+            inline_slot_len: 0,
+            other: None,
+            compression: None,
+        }
+    }
 }
 
 impl StorageValueWriter {
@@ -55,8 +81,13 @@ impl StorageValueWriter {
         }
     }
 
+    #[inline]
     pub fn names(&self) -> &[u8] {
-        &self.names
+        if self.heap_names.is_empty() {
+            &self.inline_names[..self.inline_names_len as usize]
+        } else {
+            &self.heap_names
+        }
     }
 
     /// Intern a short identifier (table/column/property name) only if the
@@ -71,24 +102,63 @@ impl StorageValueWriter {
     }
 
     fn intern_with_limit(&mut self, name: &str, limit: usize) -> Option<u32> {
-        if !self.names.is_empty() && self.names[self.first_name.clone()] == *name.as_bytes() {
-            return Some(0);
+        let name_bytes = name.as_bytes();
+        let name_len = name_bytes.len();
+        {
+            let buf = self.names();
+            let count = self.inline_slot_len as usize;
+            for &(offset, start, len) in &self.inline_slots[..count] {
+                if len as usize == name_len {
+                    let s = start as usize;
+                    if &buf[s..s + name_len] == name_bytes {
+                        return Some(offset);
+                    }
+                }
+            }
         }
-        if let Some(offset) = self.other.get(name) {
-            return Some(*offset);
+        if let Some(other) = self.other.as_ref() {
+            if let Some(&offset) = other.get(name) {
+                return Some(offset);
+            }
         }
         // Very large row-local vocabularies keep the established inline spelling.
-        let len_prefix = var_len(name.len() as u64);
-        if name.len() > u16::MAX as usize || self.names.len() + len_prefix + name.len() > limit {
+        let len_prefix = var_len(name_len as u64);
+        let cur_len = self.names().len();
+        let needed = cur_len.checked_add(len_prefix)?.checked_add(name_len)?;
+        if name_len > u16::MAX as usize || needed > limit {
             return None;
         }
-        let offset = self.names.len() as u32;
-        write_native_varu32(&mut self.names, name.len() as u32);
-        self.names.extend_from_slice(name.as_bytes());
-        if offset == 0 {
-            self.first_name = self.names.len() - name.len()..self.names.len();
+        let offset = cur_len as u32;
+        let text_start = (cur_len + len_prefix) as u32;
+        if self.heap_names.is_empty() && needed <= INLINE_VOCAB_BYTES {
+            let mut pos = cur_len;
+            let mut v = name_len as u32;
+            while v >= 0x80 {
+                self.inline_names[pos] = (v as u8) | 0x80;
+                v >>= 7;
+                pos += 1;
+            }
+            self.inline_names[pos] = v as u8;
+            pos += 1;
+            self.inline_names[pos..pos + name_len].copy_from_slice(name_bytes);
+            self.inline_names_len = (pos + name_len) as u16;
         } else {
-            self.other.insert(name.to_owned(), offset);
+            if self.heap_names.is_empty() {
+                self.heap_names.reserve(needed.max(256));
+                self.heap_names
+                    .extend_from_slice(&self.inline_names[..self.inline_names_len as usize]);
+            }
+            write_native_varu32(&mut self.heap_names, name_len as u32);
+            self.heap_names.extend_from_slice(name_bytes);
+        }
+        let slot_idx = self.inline_slot_len as usize;
+        if slot_idx < INLINE_NAME_SLOTS {
+            self.inline_slots[slot_idx] = (offset, text_start, name_len as u16);
+            self.inline_slot_len = (slot_idx + 1) as u8;
+        } else {
+            self.other
+                .get_or_insert_with(HashMap::new)
+                .insert(name.to_owned(), offset);
         }
         Some(offset)
     }
@@ -341,5 +411,59 @@ mod tests {
             }
             assert_eq!(fast, expected);
         }
+    }
+
+    #[test]
+    fn storage_value_writer_inline_and_spill_vocab_round_trip() {
+        // 1. Common table row (<= 16 names, <= 160 B): stays 100% stack-inline.
+        let mut w = StorageValueWriter::default();
+        let mut seen = Vec::new();
+        for name in ["items", "id", "org_id", "score", "title", "payload"] {
+            let off = w
+                .intern_name_bounded(name, 127)
+                .expect("fits compact budget");
+            seen.push((name, off));
+        }
+        assert!(w.heap_names.is_empty(), "must not spill to heap_names");
+        assert!(w.other.is_none(), "must not allocate HashMap");
+        for (name, expected_off) in &seen {
+            assert_eq!(w.intern_name_bounded(name, 127), Some(*expected_off));
+        }
+        let mut out = Vec::new();
+        w.write(&mut out, &Value::RowRef("items".into(), 42));
+        let mut pos = 0;
+        let decoded = NativeReader::new(&out, &mut pos)
+            .with_reference_names(w.names())
+            .value()
+            .expect("decode inline rowref");
+        assert_eq!(decoded, Value::RowRef("items".into(), 42));
+
+        // 2. Wide row (> 16 distinct names & > 160 B): spills transparently to heap + HashMap.
+        let mut wide = StorageValueWriter::default();
+        let mut wide_offsets = Vec::new();
+        for i in 0..24 {
+            let name = format!("wide_column_identifier_{i:02}");
+            let off = wide.intern(&name).expect("wide intern");
+            wide_offsets.push((name, off));
+        }
+        assert!(!wide.heap_names.is_empty());
+        assert!(wide.other.is_some());
+        for (name, expected_off) in &wide_offsets {
+            assert_eq!(wide.intern(name), Some(*expected_off));
+        }
+        let mut wide_out = Vec::new();
+        wide.write(
+            &mut wide_out,
+            &Value::RowRef("wide_column_identifier_23".into(), 99),
+        );
+        let mut pos = 0;
+        let decoded_wide = NativeReader::new(&wide_out, &mut pos)
+            .with_reference_names(wide.names())
+            .value()
+            .expect("decode spilled rowref");
+        assert_eq!(
+            decoded_wide,
+            Value::RowRef("wide_column_identifier_23".into(), 99)
+        );
     }
 }

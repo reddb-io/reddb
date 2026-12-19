@@ -81,6 +81,7 @@ fn schema_manifest_from_persisted(
                 .group_commit_window_ms
                 .unwrap_or(crate::api::DEFAULT_GROUP_COMMIT_WINDOW_MS)
                 .max(1),
+            window_us_override: None,
             max_statements: options
                 .group_commit_max_statements
                 .unwrap_or(crate::api::DEFAULT_GROUP_COMMIT_MAX_STATEMENTS)

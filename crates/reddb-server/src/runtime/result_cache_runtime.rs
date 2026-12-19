@@ -423,6 +423,12 @@ impl RedDBRuntime {
         entries.3 = entries.3.wrapping_add(1);
         entries.4.clear();
         entries.5 = None;
+        self.inner
+            .result_cache_revision
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner
+            .result_cache_populated
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let mut ask = self.inner.ask_answer_cache_entries.write();
         ask.0.clear();
         ask.1.clear();
@@ -491,13 +497,17 @@ impl RedDBRuntime {
                 let version = pager.header().ok()?.version.max(required_version);
                 pager.fence_file_format_version(version).ok()?;
             } else {
-                // Sealing the epoch appends WAL and rotates the alternate root onto
-                // the selected snapshot. An embedded snapshot validated on open
-                // already fences older readers when both roots reference it.
+                // Sealing the epoch appends WAL in V3 single-barrier mode (which
+                // no longer overwrites the alternate superblock on every commit).
+                // Mirror the active snapshot copy onto the inactive superblock so
+                // both roots fence older readers before any result is cached.
                 if store.config().embedded_wal_path.is_none()
                     || !store.result_cache_snapshot_format_current()
                 {
                     self.checkpoint_local().ok()?;
+                    if let Some(path) = store.config().embedded_wal_path.as_deref() {
+                        crate::storage::EmbeddedRdbArtifact::mirror_active_superblock(path).ok()?;
+                    }
                 }
                 #[cfg(test)]
                 self.index_store_ref().mutation_test_hook(
@@ -521,16 +531,25 @@ impl RedDBRuntime {
         } else {
             Some(0)
         };
+        let rev = self
+            .inner
+            .result_cache_revision
+            .load(std::sync::atomic::Ordering::SeqCst);
         let cache = self.inner.result_blob_entries.read();
         if cache.6 != 0 || !cache.0.is_empty() || epoch.unwrap_or(0) == 0 {
-            return (epoch, cache.3);
+            return (epoch, rev);
         }
         drop(cache);
         let mut cache = self.inner.result_blob_entries.write();
         if cache.6 == 0 && cache.0.is_empty() {
             cache.6 = epoch.unwrap_or(0);
         }
-        (epoch, cache.3)
+        (
+            epoch,
+            self.inner
+                .result_cache_revision
+                .load(std::sync::atomic::Ordering::SeqCst),
+        )
     }
 
     pub fn result_cache_metrics(&self) -> (u64, u64, u64) {
@@ -622,17 +641,33 @@ impl RedDBRuntime {
         key: &str,
         epoch: u64,
     ) -> Option<RuntimeQueryResult> {
+        if !self
+            .inner
+            .result_cache_populated
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return None;
+        }
         // Backed configuration reads can take the publication fence. Writers
         // already hold that fence when invalidating the map. Drop the map
         // first and check its revision again after reading the TTL or capacity.
         let (revision, volatile) = {
             let cache = self.inner.result_blob_entries.read();
-            (cache.3, cache.4.contains(key))
+            let rev = self
+                .inner
+                .result_cache_revision
+                .load(std::sync::atomic::Ordering::SeqCst);
+            (rev, cache.4.contains(key))
         };
         if volatile {
             let ttl = self.result_cache_ttl_secs();
             let cache = self.inner.result_blob_entries.read();
-            if cache.3 != revision {
+            if self
+                .inner
+                .result_cache_revision
+                .load(std::sync::atomic::Ordering::SeqCst)
+                != revision
+            {
                 return None;
             }
             let entry = cache.0.get(key)?;
@@ -650,7 +685,12 @@ impl RedDBRuntime {
             .get(RESULT_CACHE_BLOB_NAMESPACE, key)?;
         {
             let cache = self.inner.result_blob_entries.read();
-            if cache.3 != revision {
+            if self
+                .inner
+                .result_cache_revision
+                .load(std::sync::atomic::Ordering::SeqCst)
+                != revision
+            {
                 return None;
             }
             if let Some(entry) = cache.0.get(key) {
@@ -681,9 +721,20 @@ impl RedDBRuntime {
             return None;
         }
         let capacity = self.result_cache_capacity();
+        self.inner
+            .result_cache_populated
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let mut cache = self.inner.result_blob_entries.write();
-        if cache.3 != revision {
+        if self
+            .inner
+            .result_cache_revision
+            .load(std::sync::atomic::Ordering::SeqCst)
+            != revision
+        {
             return None;
+        }
+        if cache.0.is_empty() {
+            cache.6 = data_epoch;
         }
         let (ref mut map, ref mut order, ref mut untracked, ..) = *cache;
         // Single hash lookup: drive the LRU-order push_back only on Vacant.
@@ -702,6 +753,9 @@ impl RedDBRuntime {
             let (ref map, _, _, _, ref mut volatile_keys, ..) = *cache;
             volatile_keys.retain(|key| map.contains_key(key));
         }
+        self.inner
+            .result_cache_populated
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         drop(cache);
         self.record_result_cache_evictions(evicted);
         Some(result)
@@ -777,6 +831,12 @@ impl RedDBRuntime {
             }
         }
         cache.3 = cache.3.wrapping_add(1);
+        self.inner
+            .result_cache_revision
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner
+            .result_cache_populated
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub(super) fn put_result_cache_entry(
@@ -812,11 +872,25 @@ impl RedDBRuntime {
         let Some(_promotion) = self.inner.result_blob_promotion.try_lock() else {
             return;
         };
+        // Dekker SeqCst fence paired with empty-cache fast invalidation:
+        // mark populated BEFORE checking `result_cache_revision` so a concurrent
+        // writer either sees `populated == true` (and takes the lock path) or
+        // bumps `result_cache_revision` before our check below.
+        self.inner
+            .result_cache_populated
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let mut cache = self.inner.result_blob_entries.write();
-        if cache.3 != revision
+        if self
+            .inner
+            .result_cache_revision
+            .load(std::sync::atomic::Ordering::SeqCst)
+            != revision
             || self.inner.db.snapshot().store().result_cache_epoch() != Some(entry.data_epoch)
         {
             return;
+        }
+        if cache.0.is_empty() {
+            cache.6 = entry.data_epoch;
         }
         // The statement keeps its result in memory only. Writing it to the
         // durable tier is a WAL append that waits for an fsync under the
@@ -827,7 +901,7 @@ impl RedDBRuntime {
         }
         cache.4.insert(key.to_string());
         let capacity = self.result_cache_capacity();
-        let (ref mut map, ref mut order, ref mut untracked, ref mut revision, ..) = *cache;
+        let (ref mut map, ref mut order, ref mut untracked, ref mut cache_rev, ..) = *cache;
         // Single hash lookup: drive the LRU-order push_back only on Vacant.
         match map.entry(key.to_string()) {
             Entry::Occupied(mut slot) => {
@@ -840,7 +914,13 @@ impl RedDBRuntime {
         }
         let evicted = trim_result_cache(map, order, capacity);
         *untracked |= evicted > 0;
-        *revision = revision.wrapping_add(1);
+        *cache_rev = cache_rev.wrapping_add(1);
+        self.inner
+            .result_cache_revision
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner
+            .result_cache_populated
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         if evicted > 0 {
             let (ref map, _, _, _, ref mut volatile_keys, ..) = *cache;
             volatile_keys.retain(|key| map.contains_key(key));
@@ -876,6 +956,20 @@ impl RedDBRuntime {
             self.invalidate_result_cache_during_wal_capture();
             return;
         }
+        // Lock-free empty-cache short-circuit: bump the global revision with
+        // SeqCst BEFORE loading `result_cache_populated` (Dekker pair with
+        // `put_blob_result_cache_entry`). When empty, OLTP writes pay zero
+        // store/promotion/cache locks.
+        self.inner
+            .result_cache_revision
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if !self
+            .inner
+            .result_cache_populated
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         let _promotion = self.inner.result_blob_promotion.lock();
@@ -889,6 +983,9 @@ impl RedDBRuntime {
         }
         blob_entries.2 = self.invalidate_blob_result_namespace();
         blob_entries.3 = blob_entries.3.wrapping_add(1);
+        self.inner
+            .result_cache_revision
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if !self.inner.ask_answer_cache_entries.read().0.is_empty() {
             let mut ask_entries = self.inner.ask_answer_cache_entries.write();
             ask_entries.0.clear();
@@ -902,6 +999,18 @@ impl RedDBRuntime {
             self.inner
                 .result_blob_cache
                 .invalidate_namespace(super::ASK_ANSWER_CACHE_NAMESPACE);
+        }
+        if blob_entries.0.is_empty()
+            && !blob_entries.2
+            && self.inner.ask_answer_cache_entries.read().0.is_empty()
+            && !self
+                .inner
+                .result_blob_cache
+                .namespace_exists(super::ASK_ANSWER_CACHE_NAMESPACE)
+        {
+            self.inner
+                .result_cache_populated
+                .store(false, std::sync::atomic::Ordering::Release);
         }
     }
 
@@ -923,10 +1032,23 @@ impl RedDBRuntime {
             self.invalidate_result_cache_during_wal_capture();
             return;
         }
+        // Lock-free empty-cache short-circuit: eliminates `vault_publication_lock`
+        // + `result_blob_promotion` + `result_blob_entries.write()` contention on
+        // every single INSERT/UPDATE/DELETE when no cached query results exist.
+        self.inner
+            .result_cache_revision
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if !self
+            .inner
+            .result_cache_populated
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         let _promotion = self.inner.result_blob_promotion.lock();
-        {
+        let cache_now_empty = {
             let mut blob_entries = self.inner.result_blob_entries.write();
             let previous_epoch = blob_entries.6;
             let mut retained_ranges = std::collections::HashSet::new();
@@ -962,6 +1084,9 @@ impl RedDBRuntime {
             }
             // A query that started before any write must not publish after it.
             blob_entries.3 = blob_entries.3.wrapping_add(1);
+            self.inner
+                .result_cache_revision
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let invalidated = |key: &String, entry: &RuntimeResultCacheEntry| {
                 entry.scopes.contains(table) && !retained_ranges.contains(key)
             };
@@ -995,7 +1120,8 @@ impl RedDBRuntime {
                 volatile_keys.extend(retained_ranges);
                 blob_entries.5 = Some(std::time::Instant::now() + RESULT_CACHE_WRITE_QUIET_PERIOD);
             }
-        }
+            blob_entries.0.is_empty() && !blob_entries.2
+        };
         if !self.inner.ask_answer_cache_entries.read().0.is_empty() {
             let mut ask_entries = self.inner.ask_answer_cache_entries.write();
             ask_entries.0.clear();
@@ -1009,6 +1135,17 @@ impl RedDBRuntime {
             self.inner
                 .result_blob_cache
                 .invalidate_namespace(super::ASK_ANSWER_CACHE_NAMESPACE);
+        }
+        if cache_now_empty
+            && self.inner.ask_answer_cache_entries.read().0.is_empty()
+            && !self
+                .inner
+                .result_blob_cache
+                .namespace_exists(super::ASK_ANSWER_CACHE_NAMESPACE)
+        {
+            self.inner
+                .result_cache_populated
+                .store(false, std::sync::atomic::Ordering::Release);
         }
     }
 }
@@ -1794,7 +1931,6 @@ mod crash_tests {
             ("transaction", Some(vec![1, 2])),
             ("wal_after_frame_write", None),
             ("wal_after_frame_sync", None),
-            ("wal_after_superblock_write", None),
         ] {
             let path = dir.path().join(format!("cache-gap-{operation}.rdb"));
             let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
@@ -1962,7 +2098,6 @@ mod crash_tests {
             ("format_seal:before", 86),
             ("format_seal:wal_after_frame_write", 173),
             ("format_seal:wal_after_frame_sync", 173),
-            ("format_seal:wal_after_superblock_write", 173),
         ] {
             let path = directory
                 .path()

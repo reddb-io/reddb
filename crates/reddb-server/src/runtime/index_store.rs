@@ -1922,9 +1922,15 @@ const UNSCOPED_MUTATION: &str = "\0unscoped";
 struct CollectionMutationState {
     active: AtomicUsize,
     generation: AtomicU64,
+    /// Lock-free count of in-flight insert publications (`inserting.len()`),
+    /// eliminating mutex contention on `has_pending_insert_publications`.
+    inserting_count: std::sync::atomic::AtomicU32,
     /// Xids of the inserts between publishing their row and publishing its
     /// index entries. `0` stands for an insert whose xid is not known here.
     inserting: parking_lot::Mutex<Vec<u64>>,
+    /// Condition variable signaled when an insert publication completes so
+    /// `await_insert_publications` wakes in microseconds instead of sleeping.
+    inserting_cv: parking_lot::Condvar,
 }
 
 impl Drop for IndexedMutationGuard<'_> {
@@ -1934,6 +1940,10 @@ impl Drop for IndexedMutationGuard<'_> {
             if let Some(position) = inserting.iter().position(|open| *open == xid) {
                 inserting.swap_remove(position);
             }
+            self.1
+                .inserting_count
+                .store(inserting.len() as u32, Ordering::Release);
+            self.1.inserting_cv.notify_all();
             return;
         }
         self.1.generation.fetch_add(1, Ordering::SeqCst);
@@ -2082,7 +2092,13 @@ impl IndexStore {
     ) -> IndexedMutationGuard<'_> {
         let admission = self.admit_mutation();
         let state = self.collection_mutation_state(collection);
-        state.inserting.lock().push(xid);
+        {
+            let mut inserting = state.inserting.lock();
+            inserting.push(xid);
+            state
+                .inserting_count
+                .store(inserting.len() as u32, Ordering::Release);
+        }
         IndexedMutationGuard(self, state, Some(xid), admission)
     }
 
@@ -2098,23 +2114,29 @@ impl IndexStore {
         let Some(state) = self.collection_mutations.read().get(collection).cloned() else {
             return true;
         };
-        let pending = || {
-            state.inserting.lock().iter().any(|xid| {
-                *xid == 0
-                    || snapshot.is_none_or(|snapshot| {
-                        *xid <= snapshot.xid && !snapshot.in_progress.contains(xid)
-                    })
-            })
-        };
+        if state.inserting_count.load(Ordering::Acquire) == 0 {
+            return true;
+        }
         let deadline = std::time::Instant::now() + INSERT_PUBLICATION_WAIT;
-        while pending() {
-            if std::time::Instant::now() >= deadline {
-                return false;
+        let mut inserting = state.inserting.lock();
+        while inserting.iter().any(|xid| {
+            *xid == 0
+                || snapshot.is_none_or(|snapshot| {
+                    *xid <= snapshot.xid && !snapshot.in_progress.contains(xid)
+                })
+        }) {
+            if state
+                .inserting_cv
+                .wait_until(&mut inserting, deadline)
+                .timed_out()
+            {
+                return !inserting.iter().any(|xid| {
+                    *xid == 0
+                        || snapshot.is_none_or(|snapshot| {
+                            *xid <= snapshot.xid && !snapshot.in_progress.contains(xid)
+                        })
+                });
             }
-            #[cfg(windows)]
-            std::thread::yield_now();
-            #[cfg(not(windows))]
-            std::thread::sleep(std::time::Duration::from_micros(100));
         }
         true
     }
@@ -2136,13 +2158,12 @@ impl IndexStore {
     }
 
     /// Whether any insert is currently in its index-publication window on
-    /// `collection` (fast lock-free-on-miss check for multi-row fast reads).
+    /// `collection` (lock-free atomic check on `CollectionMutationState`).
     pub(crate) fn has_pending_insert_publications(&self, collection: &str) -> bool {
-        let Some(state) = self.collection_mutations.read().get(collection).cloned() else {
-            return false;
-        };
-        let pending = !state.inserting.lock().is_empty();
-        pending
+        self.collection_mutations
+            .read()
+            .get(collection)
+            .is_some_and(|state| state.inserting_count.load(Ordering::Acquire) != 0)
     }
 
     /// Changes whenever a mutation of `collection` starts or finishes.

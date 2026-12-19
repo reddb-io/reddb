@@ -365,13 +365,18 @@ impl RedDBRuntime {
         let auto_tuning_plan =
             hardware_envelope.derive_tuning_plan(options.storage_profile.deploy_profile);
         hardware_envelope.log_once(&auto_tuning_plan);
-        // Apply hardware-derived group-commit coalescing window on slow media
-        // (e.g. Raspberry Pi microSD / network mounts where `baseline_fsync_us`
-        // yields `group_commit_window_us >= 1000`) when the caller left
-        // `window_ms` at the auto default (`0`). Fast NVMe/SSD (`< 1000 µs`)
-        // keeps sub-ms caller-thread `XLogFlush` leader election.
-        if options.group_commit.window_ms == 0 && auto_tuning_plan.group_commit_window_us >= 1_000 {
-            options.group_commit.window_ms = auto_tuning_plan.group_commit_window_us / 1_000;
+        // Propagate the hardware-derived group-commit window directly into
+        // `GroupCommitOptions` when the caller left `window_ms` at auto (`0`).
+        // Fast NVMe (`group_commit_window_us == 0`) gets `Some(0)` -> true
+        // `Duration::ZERO` (preventing fallback to the 200 µs floor), while
+        // slow microSD/network mounts (`>= 1000 µs`) set `window_ms` and
+        // `window_us_override`.
+        if options.group_commit.window_ms == 0 && options.group_commit.window_us_override.is_none()
+        {
+            options.group_commit.window_us_override = Some(auto_tuning_plan.group_commit_window_us);
+            if auto_tuning_plan.group_commit_window_us >= 1_000 {
+                options.group_commit.window_ms = auto_tuning_plan.group_commit_window_us / 1_000;
+            }
         }
         if options.wal_lanes.is_none() {
             options.wal_lanes = Some(auto_tuning_plan.wal_lanes);
@@ -536,6 +541,8 @@ impl RedDBRuntime {
             options.storage_profile.deploy_profile,
         ));
         let bg_maintenance_low_priority = auto_tuning_plan.bg_maintenance_low_priority;
+        let has_persisted_result_cache = result_blob_cache.namespace_exists("runtime.result_cache")
+            || result_blob_cache.namespace_exists(ASK_ANSWER_CACHE_NAMESPACE);
         let runtime = Self {
             background_tasks: Some(Arc::new(background_tasks::RuntimeBackgroundTasks::default())),
             inner: Arc::new(RuntimeInner {
@@ -615,7 +622,7 @@ impl RedDBRuntime {
                 result_blob_entries: parking_lot::RwLock::new((
                     HashMap::new(),
                     std::collections::VecDeque::new(),
-                    true,
+                    has_persisted_result_cache,
                     0,
                     HashSet::new(),
                     None,
@@ -629,6 +636,10 @@ impl RedDBRuntime {
                 result_cache_hits: std::sync::atomic::AtomicU64::new(0),
                 result_cache_misses: std::sync::atomic::AtomicU64::new(0),
                 result_cache_evictions: std::sync::atomic::AtomicU64::new(0),
+                result_cache_revision: std::sync::atomic::AtomicU64::new(0),
+                result_cache_populated: std::sync::atomic::AtomicBool::new(
+                    has_persisted_result_cache,
+                ),
                 ask_daily_spend: parking_lot::RwLock::new(HashMap::new()),
                 queue_message_locks: parking_lot::RwLock::new(HashMap::new()),
                 rmw_locks: RmwLockTable::new(),

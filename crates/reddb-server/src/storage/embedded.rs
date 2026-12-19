@@ -126,6 +126,12 @@ impl EmbeddedRdbArtifact {
         ))
     }
 
+    pub fn mirror_active_superblock(path: impl AsRef<Path>) -> RedDBResult<EmbeddedRdbOpen> {
+        map_result(reddb_file::EmbeddedRdbArtifact::mirror_active_superblock(
+            path,
+        ))
+    }
+
     pub fn wal_payloads_encoded_len(payloads: &[Vec<u8>]) -> RedDBResult<u64> {
         map_result(reddb_file::EmbeddedRdbArtifact::wal_payloads_encoded_len(
             payloads,

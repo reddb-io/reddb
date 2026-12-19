@@ -2952,7 +2952,6 @@ impl RedDBRuntime {
         let Some(_point_guard) = constraint_lock.lock_for_point_update() else {
             return Ok(None);
         };
-        let _indexed_mutation = self.index_store_ref().begin_indexed_mutation(&query.table);
         let topology_lock = self
             .index_store_ref()
             .collection_topology_lock(&query.table);
@@ -3020,6 +3019,7 @@ impl RedDBRuntime {
             return Ok(None);
         };
         let ids = self.filter_claim_locked_target_ids(&query.table, vec![id])?;
+        let _indexed_mutation = self.index_store_ref().begin_indexed_mutation(&query.table);
         let (result, _) = self.execute_update_inner_tracked_locked(
             raw_query,
             query,

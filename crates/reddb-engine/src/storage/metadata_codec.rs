@@ -28,20 +28,49 @@ fn read_count(data: &[u8], position: &mut usize, bytes_min: usize) -> Result<usi
     Ok(count)
 }
 
+/// Maximum capacity retained by the per-thread entity serialization scratch
+/// buffer so oversized blob rows never pin memory on worker threads.
+const ENTITY_ENCODE_SCRATCH_RETAIN_MAX: usize = 64 * 1024;
+
+std::thread_local! {
+    static ENTITY_ENCODE_SCRATCH: std::cell::RefCell<Vec<u8>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn with_encode_scratch<R>(f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
+    ENTITY_ENCODE_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut scratch) => {
+            scratch.clear();
+            let result = f(&mut scratch);
+            if scratch.capacity() > ENTITY_ENCODE_SCRATCH_RETAIN_MAX {
+                *scratch = Vec::new();
+            }
+            result
+        }
+        Err(_) => {
+            let mut fallback = Vec::with_capacity(256);
+            f(&mut fallback)
+        }
+    })
+}
+
 /// Preserve native entity/value and optional typed metadata framing.
 pub fn serialize_entity_record(
     entity: &UnifiedEntity,
     metadata: Option<&Metadata>,
     version: u32,
 ) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(256);
-    super::entity_codec::write_entity_binary(&mut bytes, entity, version);
-    let entity = bytes;
-    if metadata.is_some_and(|metadata| !metadata.fields.is_empty()) {
-        reddb_file::encode_native_entity_record_frame(&entity, Some(&serialize_metadata(metadata)))
-    } else {
-        reddb_file::encode_native_entity_record_frame(&entity, None)
-    }
+    with_encode_scratch(|bytes| {
+        super::entity_codec::write_entity_binary(bytes, entity, version);
+        if metadata.is_some_and(|metadata| !metadata.fields.is_empty()) {
+            reddb_file::encode_native_entity_record_frame(
+                bytes,
+                Some(&serialize_metadata(metadata)),
+            )
+        } else {
+            reddb_file::encode_native_entity_record_frame(bytes, None)
+        }
+    })
 }
 
 /// A portable record for the paged tree and its logical redo. Only the leaf
@@ -68,16 +97,17 @@ pub fn serialize_paged_entity_record_with_compression(
     let mut writer = compression
         .map(StorageValueWriter::for_replica)
         .unwrap_or_default();
-    let mut body = Vec::with_capacity(256);
-    super::entity_codec::write_entity_paged(&mut body, entity, version, &mut writer);
-    let metadata = metadata
-        .filter(|m| !m.is_empty())
-        .map(|m| serialize_metadata(Some(m)));
-    reddb_file::native_store::encode_native_record_with_names(
-        &body,
-        metadata.as_deref(),
-        writer.names(),
-    )
+    with_encode_scratch(|body| {
+        super::entity_codec::write_entity_paged(body, entity, version, &mut writer);
+        let metadata = metadata
+            .filter(|m| !m.is_empty())
+            .map(|m| serialize_metadata(Some(m)));
+        reddb_file::native_store::encode_native_record_with_names(
+            body,
+            metadata.as_deref(),
+            writer.names(),
+        )
+    })
 }
 
 /// Decode the existing framed record, retaining the pre-V7 entity-only fallback.

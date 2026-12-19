@@ -3591,6 +3591,9 @@ impl RedDBRuntime {
                     .ttl_ms(ttl_ms)
                     .priority(220),
             );
+        self.inner
+            .result_cache_populated
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         if self
             .inner
             .result_blob_cache
@@ -3615,6 +3618,9 @@ impl RedDBRuntime {
                     evicted.push(old_key);
                 }
             }
+            self.inner
+                .result_cache_populated
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             evicted
         };
         // Durable invalidation enters the store publication fence. Never
