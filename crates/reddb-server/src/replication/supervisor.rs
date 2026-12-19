@@ -2998,6 +2998,8 @@ impl SupervisorNode {
         let endpoint = Endpoint::from_shared(normalized.clone())
             .map_err(|err| err.to_string())?
             .connect_timeout(connect_timeout)
+            .initial_connection_window_size(Some(16 * 1024 * 1024))
+            .initial_stream_window_size(Some(4 * 1024 * 1024))
             .tcp_nodelay(true);
         let channel = tokio::time::timeout(connect_timeout, endpoint.connect())
             .await
@@ -3009,7 +3011,7 @@ impl SupervisorNode {
         Ok(channel)
     }
 
-    fn evict_peer_channel(&self, addr: &str) {
+    pub(crate) fn evict_peer_channel(&self, addr: &str) {
         let normalized = normalize_endpoint_addr(addr);
         self.peer_channels.lock().remove(&normalized);
     }
@@ -3250,6 +3252,45 @@ impl SupervisorNode {
             Err(_) => {
                 self.evict_peer_channel(addr);
                 Err("replicate_range_batch timeout".to_string())
+            }
+        }
+    }
+
+    pub async fn open_replicate_range_stream(
+        &self,
+        addr: &str,
+        outbound: tokio_stream::wrappers::ReceiverStream<
+            reddb_grpc_proto::supervisor::ClusterRangeStreamFrame,
+        >,
+        timeout: Duration,
+    ) -> Result<tonic::Streaming<reddb_grpc_proto::supervisor::ClusterRangeStreamAck>, tonic::Status>
+    {
+        let channel = self
+            .peer_channel(addr, timeout)
+            .await
+            .map_err(tonic::Status::unavailable)?;
+        let max_message = crate::transport::grpc_max_message_bytes();
+        let mut client = RedDbSupervisorClient::new(channel)
+            .max_decoding_message_size(max_message)
+            .max_encoding_message_size(max_message);
+        match tokio::time::timeout(
+            timeout,
+            client.replicate_range_stream(self.decorate_outbound(outbound)),
+        )
+        .await
+        {
+            Ok(Ok(response)) => Ok(response.into_inner()),
+            Ok(Err(status)) => {
+                if status.code() != tonic::Code::Unimplemented {
+                    self.evict_peer_channel(addr);
+                }
+                Err(status)
+            }
+            Err(_) => {
+                self.evict_peer_channel(addr);
+                Err(tonic::Status::deadline_exceeded(
+                    "replicate_range_stream open timeout",
+                ))
             }
         }
     }

@@ -165,6 +165,9 @@ fn configured_transport_builder() -> tonic::transport::Server {
     tonic::transport::Server::builder()
         .max_concurrent_streams(Some(GRPC_MAX_CONCURRENT_STREAMS))
         .concurrency_limit_per_connection(GRPC_CONCURRENCY_LIMIT_PER_CONNECTION)
+        .initial_connection_window_size(Some(16 * 1024 * 1024))
+        .initial_stream_window_size(Some(4 * 1024 * 1024))
+        .tcp_nodelay(true)
         .http2_keepalive_interval(Some(GRPC_KEEPALIVE_INTERVAL))
         .http2_keepalive_timeout(Some(GRPC_KEEPALIVE_TIMEOUT))
 }
