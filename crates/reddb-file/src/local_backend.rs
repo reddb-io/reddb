@@ -59,6 +59,19 @@ pub fn local_backend_atomic_upload(
     Ok(())
 }
 
+/// Atomically create an exclusive lock file (`O_CREAT | O_EXCL`) with caller-supplied
+/// metadata body and flush it durably to the filesystem (used for NFS CAS fencing).
+pub fn local_backend_create_exclusive_lock_file(lock_path: &Path, body: &str) -> io::Result<()> {
+    use std::io::Write;
+    let mut file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(lock_path)?;
+    let _ = file.write_all(body.as_bytes());
+    let _ = file.sync_all();
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

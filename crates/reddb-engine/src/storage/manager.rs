@@ -302,6 +302,28 @@ struct UuidCheck {
     segments: Vec<(u64, u64)>,
 }
 
+/// Cache-line-padded mutex preventing false sharing across adjacent PK stripes
+/// on multi-core writers (`parking_lot::Mutex<()>` is 1 byte, so 64 unpadded
+/// mutexes would collide on a single 64-byte L1 cache line).
+#[repr(align(64))]
+pub struct CachePaddedMutex(parking_lot::Mutex<()>);
+
+impl CachePaddedMutex {
+    pub const fn new() -> Self {
+        Self(parking_lot::Mutex::new(()))
+    }
+
+    pub fn lock(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.0.lock()
+    }
+}
+
+impl Default for CachePaddedMutex {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Number of primary-key hash stripes for single-row constraint admission.
 /// Power of two so stripe selection is a single bitmask after hashing.
 pub const ROW_CONSTRAINT_STRIPES: usize = 64;
@@ -314,7 +336,7 @@ pub struct SegmentManager {
     /// Coordinates exclusive collection-wide constraint holders (`write`) with
     /// concurrent single-PK striped inserts (`read` + per-stripe mutex).
     row_constraint_stripe_gate: Arc<RwLock<()>>,
-    row_constraint_stripes: Arc<[parking_lot::Mutex<()>; ROW_CONSTRAINT_STRIPES]>,
+    row_constraint_stripes: Arc<[CachePaddedMutex; ROW_CONSTRAINT_STRIPES]>,
     row_update_gate: Arc<RwLock<()>>,
     /// Collection name
     collection: String,
@@ -396,7 +418,7 @@ impl SegmentManager {
         Self {
             row_constraint_lock: Arc::new(parking_lot::ReentrantMutex::new(())),
             row_constraint_stripe_gate: Arc::new(RwLock::new(())),
-            row_constraint_stripes: Arc::new(std::array::from_fn(|_| parking_lot::Mutex::new(()))),
+            row_constraint_stripes: Arc::new(std::array::from_fn(|_| CachePaddedMutex::new())),
             row_update_gate: Arc::new(RwLock::new(())),
             uuid_check: parking_lot::Mutex::new(None),
             physical_root_cache: parking_lot::Mutex::new(None),
@@ -440,7 +462,7 @@ impl SegmentManager {
     }
 
     #[doc(hidden)]
-    pub fn row_constraint_stripes(&self) -> Arc<[parking_lot::Mutex<()>; ROW_CONSTRAINT_STRIPES]> {
+    pub fn row_constraint_stripes(&self) -> Arc<[CachePaddedMutex; ROW_CONSTRAINT_STRIPES]> {
         Arc::clone(&self.row_constraint_stripes)
     }
 

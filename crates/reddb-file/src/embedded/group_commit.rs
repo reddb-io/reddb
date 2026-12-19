@@ -154,10 +154,18 @@ impl GroupCommit {
         payloads: &[Vec<u8>],
         options: EmbeddedGroupCommitOptions,
     ) -> RdbFileResult<Completion> {
+        self.enqueue_owned(payloads.to_vec(), options)
+    }
+
+    fn enqueue_owned(
+        &self,
+        payloads: Vec<Vec<u8>>,
+        options: EmbeddedGroupCommitOptions,
+    ) -> RdbFileResult<Completion> {
         let deadline = Instant::now().checked_add(options.window).ok_or_else(|| {
             RdbFileError::InvalidOperation("embedded group commit window is too large".into())
         })?;
-        let bytes = EmbeddedRdbArtifact::wal_payloads_encoded_len(payloads)?;
+        let bytes = EmbeddedRdbArtifact::wal_payloads_encoded_len(&payloads)?;
         let completion = Arc::new(Mutex::new(None));
         let mut state = lock(&self.state);
         if let Some(error) = &state.failure {
@@ -181,7 +189,7 @@ impl GroupCommit {
             RdbFileError::InvalidOperation("embedded group commit byte count overflow".into())
         })?;
         state.pending.push_back(PendingAppend {
-            payloads: payloads.to_vec(),
+            payloads,
             bytes,
             completion: Arc::clone(&completion),
             options,
@@ -348,6 +356,19 @@ impl EmbeddedGroupCommitSession {
         })
     }
 
+    pub fn enqueue_owned(
+        &self,
+        payloads: Vec<Vec<u8>>,
+        options: EmbeddedGroupCommitOptions,
+    ) -> RdbFileResult<PendingEmbeddedAppend> {
+        let completion = self.group.enqueue_owned(payloads, options)?;
+        Ok(PendingEmbeddedAppend {
+            group: Arc::clone(&self.group),
+            completion,
+            path: self.path.clone(),
+        })
+    }
+
     pub fn append(
         &self,
         payloads: &[Vec<u8>],
@@ -468,11 +489,7 @@ mod tests {
             .expect("injected crash exits before returning");
             panic!("crash injection did not fire");
         }
-        for point in [
-            "wal_after_frame_write",
-            "wal_after_frame_sync",
-            "wal_after_superblock_write",
-        ] {
+        for point in ["wal_after_frame_write", "wal_after_frame_sync"] {
             let directory = tempfile::tempdir().expect("directory");
             let path = directory.path().join("crash.rdb");
             EmbeddedRdbArtifact::create(&path).expect("artifact");
@@ -648,8 +665,8 @@ mod tests {
                                 },
                             )
                             .expect("durable append")
-                            .selected_superblock
-                            .generation
+                            .manifest
+                            .wal_live_bytes
                     })
                 })
                 .collect();
@@ -659,9 +676,12 @@ mod tests {
                 .collect::<Vec<_>>()
         });
         assert_eq!(writes.load(Ordering::Relaxed), 1);
-        assert!(generations
-            .iter()
-            .all(|generation| *generation == initial.selected_superblock.generation + 1));
+        let expected_live = EmbeddedRdbArtifact::wal_payloads_encoded_len(
+            &(0_u8..8).map(|v| vec![v]).collect::<Vec<_>>(),
+        )
+        .expect("encoded len");
+        assert!(generations.iter().all(|live| *live == expected_live));
+        let _ = initial;
         let reopened = EmbeddedRdbArtifact::open(&path).expect("reopen");
         let mut payloads = EmbeddedRdbArtifact::read_wal_payloads(&reopened).expect("payloads");
         payloads.sort();
@@ -740,7 +760,7 @@ mod tests {
         )
         .expect("checkpoint drains the queue itself");
         let committed = pending.wait().expect("durable publication");
-        assert!(committed.selected_superblock.wal_live_bytes > 0);
+        assert!(committed.manifest.wal_live_bytes > 0);
         assert!(
             committed.selected_superblock.generation < checkpoint.selected_superblock.generation
         );

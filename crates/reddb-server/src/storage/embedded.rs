@@ -41,6 +41,13 @@ impl EmbeddedCommitSession {
     ) -> RedDBResult<PendingEmbeddedAppend> {
         map_result(self.0.enqueue(payloads, options)).map(PendingEmbeddedAppend)
     }
+    pub(crate) fn enqueue_owned(
+        &self,
+        payloads: Vec<Vec<u8>>,
+        options: reddb_file::embedded::EmbeddedGroupCommitOptions,
+    ) -> RedDBResult<PendingEmbeddedAppend> {
+        map_result(self.0.enqueue_owned(payloads, options)).map(PendingEmbeddedAppend)
+    }
 }
 
 pub(crate) struct PendingEmbeddedAppend(reddb_file::embedded::PendingEmbeddedAppend);

@@ -992,7 +992,8 @@ pub(crate) struct RowConstraintLock {
     serial: std::sync::Arc<parking_lot::ReentrantMutex<()>>,
     stripe_gate: std::sync::Arc<parking_lot::RwLock<()>>,
     stripes: std::sync::Arc<
-        [parking_lot::Mutex<()>; reddb_engine::storage::manager::ROW_CONSTRAINT_STRIPES],
+        [reddb_engine::storage::manager::CachePaddedMutex;
+            reddb_engine::storage::manager::ROW_CONSTRAINT_STRIPES],
     >,
     updates: std::sync::Arc<parking_lot::RwLock<()>>,
 }

@@ -388,9 +388,7 @@ fn nfs_node_identity() -> (u32, u64) {
 }
 
 fn nfs_lock_path_for(dest: &Path) -> PathBuf {
-    let mut name = dest.file_name().unwrap_or_default().to_os_string();
-    name.push(".nfs.cas.lock");
-    dest.with_file_name(name)
+    reddb_file::layout::local_nfs_cas_lock_path(dest)
 }
 
 struct NfsExclusiveLockGuard {
@@ -405,20 +403,13 @@ impl NfsExclusiveLockGuard {
         let mut backoff = std::time::Duration::from_millis(5);
 
         loop {
-            match OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&lock_path)
-            {
-                Ok(mut file) => {
-                    use std::io::Write;
-                    let _ = writeln!(
-                        file,
-                        "node={node_tag:08x} salt={salt:016x} pid={} ts_ns={}",
-                        std::process::id(),
-                        crate::utils::now_unix_nanos()
-                    );
-                    let _ = file.sync_all();
+            let body = format!(
+                "node={node_tag:08x} salt={salt:016x} pid={} ts_ns={}\n",
+                std::process::id(),
+                crate::utils::now_unix_nanos()
+            );
+            match reddb_file::local_backend_create_exclusive_lock_file(&lock_path, &body) {
+                Ok(()) => {
                     return Ok(Self { lock_path });
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {

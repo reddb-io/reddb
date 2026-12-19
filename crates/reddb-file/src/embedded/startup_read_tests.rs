@@ -86,54 +86,132 @@ fn unchanged_checkpoint_validates_the_published_image_once() {
 }
 
 #[test]
-fn validated_append_refuses_to_acknowledge_a_lost_root_write() {
+fn v3_single_barrier_append_never_rewrites_superblock_and_fences_checkpoints() {
     let directory = tempfile::tempdir().expect("tempdir");
-    let path = directory.path().join("lost-root.rdb");
-    let open = EmbeddedRdbArtifact::create_with_snapshot(&path, b"RDST-intact").expect("create");
-    let mut file = CountingFile {
-        file: std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&path)
-            .expect("open"),
-        bytes_read: 0,
-        discard_superblock: true,
-    };
-    let scan = WalScan {
-        next_sequence: 1,
-        ..WalScan::default()
-    };
-    let attempt = append_file(
-        &mut file,
-        &path,
-        &[b"lost".to_vec()],
-        open,
-        scan,
-        true,
-        false,
+    let path = directory.path().join("single-barrier.rdb");
+    let created = EmbeddedRdbArtifact::create_with_snapshot(&path, b"RDST-intact").expect("create");
+    let initial_sb_bytes = std::fs::read(&path).expect("read initial")[..8192].to_vec();
+
+    // Multiple V3 appends must leave both superblock copies completely untouched
+    // on disk (zero 4 KiB superblock rewrites, 1 sync barrier per append).
+    let mut open = created;
+    for i in 0..8u8 {
+        let mut file = CountingFile {
+            file: std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .expect("open"),
+            bytes_read: 0,
+            discard_superblock: true,
+        };
+        let scan =
+            scan_wal_with_file_mode(&mut file, &open, open.manifest.wal_region_offset, false)
+                .expect("scan");
+        let published = append_file(&mut file, &path, &[vec![i; 64]], open, scan, true, true)
+            .expect("v3 single-barrier append succeeds without superblock write");
+        open = published.open;
+    }
+
+    let after_sb_bytes = std::fs::read(&path).expect("read after")[..8192].to_vec();
+    assert_eq!(
+        after_sb_bytes, initial_sb_bytes,
+        "V3 single-barrier WAL appends must not overwrite superblock bytes"
     );
-    assert!(matches!(attempt, Err(RdbFileError::InvalidOperation(_))));
-    let recovered = EmbeddedRdbArtifact::open(&path).expect("old root");
-    assert!(EmbeddedRdbArtifact::read_wal_payloads(&recovered)
-        .expect("wal")
+
+    let reopened = EmbeddedRdbArtifact::open(&path).expect("reopen");
+    let recovered = EmbeddedRdbArtifact::read_wal_payloads(&reopened).expect("read wal");
+    assert_eq!(recovered.len(), 8);
+    assert_eq!(recovered[0], vec![0u8; 64]);
+    assert_eq!(recovered[7], vec![7u8; 64]);
+
+    // Checkpoint advances generation; stale V3 frames from prior generation in
+    // the circular WAL ring must never be replayed.
+    let checkpointed =
+        EmbeddedRdbArtifact::write_snapshot(&path, b"RDST-gen2").expect("checkpoint");
+    assert!(checkpointed.selected_superblock.generation > reopened.selected_superblock.generation);
+    assert!(EmbeddedRdbArtifact::read_wal_payloads(&checkpointed)
+        .expect("post-checkpoint wal")
         .is_empty());
 }
 
 #[test]
+fn v2_legacy_embedded_wal_recovers_and_upgrades_to_v3_seamlessly() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let path = directory.path().join("legacy-v2.rdb");
+    let created = EmbeddedRdbArtifact::create_with_snapshot(&path, b"RDST-v2").expect("create");
+
+    // Hand-craft a V2 36-byte header WAL frame and publish it in the alternate
+    // superblock copy (matching pre-Wave-5B V2 files on disk).
+    let payload = b"legacy-v2-record";
+    let mut v2_frame = Vec::with_capacity(WAL_FRAME_V2_HEADER_BYTES + payload.len());
+    v2_frame.extend_from_slice(WAL_FRAME_MAGIC);
+    v2_frame.extend_from_slice(&WAL_FRAME_VERSION_V2.to_le_bytes());
+    v2_frame.extend_from_slice(&(WAL_FRAME_V2_HEADER_BYTES as u16).to_le_bytes());
+    v2_frame.extend_from_slice(&1u64.to_le_bytes());
+    v2_frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    v2_frame.extend_from_slice(&crc32(payload).to_le_bytes());
+    v2_frame.extend_from_slice(&0u32.to_le_bytes());
+    let header_crc = crc32(&v2_frame);
+    v2_frame.extend_from_slice(&header_crc.to_le_bytes());
+    v2_frame.extend_from_slice(payload);
+
+    let mut raw = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .expect("open");
+    raw.seek(SeekFrom::Start(created.manifest.wal_region_offset))
+        .expect("seek wal");
+    raw.write_all(&v2_frame).expect("write v2 frame");
+    let next_sb = EmbeddedRdbSuperblock {
+        copy_index: 0,
+        generation: created.selected_superblock.generation + 1,
+        wal_live_bytes: v2_frame.len() as u64,
+        wal_recovery_boundary: created.manifest.wal_region_offset + v2_frame.len() as u64,
+        checksum: 0,
+        ..created.selected_superblock
+    };
+    EmbeddedRdbArtifact::write_superblock_copy(&mut raw, &next_sb).expect("write v2 sb");
+    raw.sync_all().expect("sync");
+    drop(raw);
+
+    let opened = EmbeddedRdbArtifact::open(&path).expect("open v2 file");
+    assert_eq!(
+        EmbeddedRdbArtifact::read_wal_payloads(&opened).expect("read v2 wal"),
+        vec![payload.to_vec()]
+    );
+
+    // Appending a V3 single-barrier frame on top of the V2 prefix chains cleanly.
+    let upgraded = EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"v3-followup".to_vec()])
+        .expect("append v3 on v2");
+    assert_eq!(
+        EmbeddedRdbArtifact::read_wal_payloads(&upgraded).expect("read v2+v3 wal"),
+        vec![payload.to_vec(), b"v3-followup".to_vec()]
+    );
+}
+
+#[test]
 fn encode_wal_frame_combined_crc_matches_full_frame_crc() {
-    for (seq, prev_crc, payload) in [
-        (1u64, 0u32, Vec::new()),
-        (2, 0x1234_5678, vec![0xAB]),
-        (3, 0xDEAD_BEEF, b"embedded single-pass crc combine".to_vec()),
-        (4, 0xCAFE_BABE, vec![0x5A; 4096]),
+    for (base_gen, seq, prev_crc, payload) in [
+        (2u64, 1u64, 0u32, Vec::new()),
+        (2, 2, 0x1234_5678, vec![0xAB]),
         (
+            3,
+            3,
+            0xDEAD_BEEF,
+            b"embedded single-pass crc combine".to_vec(),
+        ),
+        (4, 4, 0xCAFE_BABE, vec![0x5A; 4096]),
+        (
+            5,
             5,
             0xFFFF_FFFF,
             (0..131_072).map(|i| (i % 251) as u8).collect(),
         ),
     ] {
         let (frame, combined_crc) =
-            encode_wal_frame(seq, prev_crc, &payload).expect("encode_wal_frame");
+            encode_wal_frame(base_gen, seq, prev_crc, &payload).expect("encode_wal_frame");
         assert_eq!(
             combined_crc,
             crc32(&frame),

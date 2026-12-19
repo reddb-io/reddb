@@ -155,12 +155,7 @@ fn warm_append_crash_preserves_snapshot_and_published_wal() {
         panic!("crash injection did not exit");
     }
     let dir = temp_dir("warm-append-crash");
-    for point in [
-        "wal_after_frame_write",
-        "wal_after_frame_sync",
-        "wal_after_superblock_write",
-        "wal_after_superblock_sync",
-    ] {
+    for point in ["wal_after_frame_write", "wal_after_frame_sync"] {
         let path = dir.path().join(format!("{point}.rdb"));
         EmbeddedRdbArtifact::create_with_snapshot(&path, b"RDST-original").expect("create");
         run_crash_child(TEST_NAME, &path, "warm-wal", point);
@@ -174,12 +169,8 @@ fn warm_append_crash_preserves_snapshot_and_published_wal() {
             recovered == [b"warm".to_vec()] || recovered == [b"warm".to_vec(), b"crash".to_vec()],
             "unexpected recovered WAL at {point}: {recovered:?}"
         );
-        match point {
-            "wal_after_frame_write" | "wal_after_frame_sync" => assert_eq!(recovered, [b"warm"]),
-            "wal_after_superblock_sync" => {
-                assert_eq!(recovered, [b"warm".to_vec(), b"crash".to_vec()])
-            }
-            _ => {}
+        if point == "wal_after_frame_sync" {
+            assert_eq!(recovered, [b"warm".to_vec(), b"crash".to_vec()]);
         }
         let open = EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"after".to_vec()])
             .expect("append after recovery");
@@ -517,7 +508,8 @@ fn embedded_wal_frames_are_versioned_ordered_and_chained() {
 
     let first_frame_len =
         EmbeddedRdbArtifact::wal_payloads_encoded_len(&[b"first".to_vec()]).unwrap();
-    let second_previous_crc_offset = artifact.manifest.wal_region_offset + first_frame_len + 28;
+    // V3 header layout: magic(8) + version(2) + header_len(2) + base_gen(8) + seq(8) + len(4) + payload_crc(4) = 36
+    let second_previous_crc_offset = artifact.manifest.wal_region_offset + first_frame_len + 36;
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -641,11 +633,7 @@ fn embedded_wal_crash_injection_preserves_last_published_prefix() {
     }
 
     let dir = temp_dir("wal_crash_inject");
-    for point in [
-        "wal_after_frame_write",
-        "wal_after_frame_sync",
-        "wal_after_superblock_write",
-    ] {
+    for point in ["wal_after_frame_write", "wal_after_frame_sync"] {
         let path = dir.path().join(format!("{point}.rdb"));
         EmbeddedRdbArtifact::create(&path).expect("create embedded rdb");
         EmbeddedRdbArtifact::append_wal_payloads(&path, &[b"base".to_vec()])
@@ -860,11 +848,7 @@ fn embedded_wal_growth_crash_preserves_acknowledged_prefix() {
         ),
         (
             "grown_append",
-            &[
-                "wal_after_frame_write",
-                "wal_after_frame_sync",
-                "wal_after_superblock_write",
-            ][..],
+            &["wal_after_frame_write", "wal_after_frame_sync"][..],
         ),
     ] {
         for point in points {

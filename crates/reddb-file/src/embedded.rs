@@ -148,9 +148,13 @@ const WAL_REGION_BYTES: u64 = 64 * 1024;
 const SNAPSHOT_ALIGNMENT: u64 = 4096;
 const SNAPSHOT_MAGIC: &[u8; 4] = b"RDST";
 const WAL_FRAME_MAGIC: &[u8; 8] = b"RDBEWAL1";
-const WAL_FRAME_VERSION: u16 = 2;
-const WAL_FRAME_HEADER_BYTES: usize = 8 + 2 + 2 + 8 + 4 + 4 + 4 + 4;
+const WAL_FRAME_VERSION_V2: u16 = 2;
+const WAL_FRAME_VERSION: u16 = 3;
+const WAL_FRAME_V2_HEADER_BYTES: usize = 8 + 2 + 2 + 8 + 4 + 4 + 4 + 4;
+const WAL_FRAME_HEADER_BYTES: usize = 8 + 2 + 2 + 8 + 8 + 4 + 4 + 4 + 4;
 const LEGACY_WAL_FRAME_HEADER_BYTES: usize = 8 + 4 + 4;
+const WAL_SCAN_INITIAL_CHUNK_BYTES: usize = 4 * 1024;
+const WAL_SCAN_GROWTH_CHUNK_BYTES: usize = 64 * 1024;
 #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
 const CRASH_INJECT_ENV: &str = "REDDB_EMBEDDED_RDB_CRASH_AT";
 
@@ -199,6 +203,7 @@ struct WalScan {
     next_sequence: u64,
     previous_frame_crc: u32,
     valid_bytes: u64,
+    corrupt_tail_detected: bool,
 }
 
 pub struct EmbeddedRdbArtifact;
@@ -271,21 +276,40 @@ impl EmbeddedRdbArtifact {
             manifest.wal_recovery_boundary = selected_superblock.wal_recovery_boundary;
             manifest.wal_live_bytes = selected_superblock.wal_live_bytes;
             let snapshot = if validate_snapshot_refs {
-                let Some(snapshot) = read_valid_snapshot_reference(file, &manifest)? else {
-                    continue;
-                };
-                (manifest.snapshot_bytes != 0).then_some(snapshot)
+                match read_valid_snapshot_reference(file, &manifest)? {
+                    Some(snapshot) => (manifest.snapshot_bytes != 0).then_some(snapshot),
+                    None => {
+                        // Once V3 single-barrier WAL frames have been committed
+                        // on top of this generation, falling back to an older
+                        // superblock copy would silently resurrect pre-checkpoint
+                        // state and discard acknowledged commits — fail closed.
+                        let probe = EmbeddedRdbOpen {
+                            path: path.to_path_buf(),
+                            selected_superblock,
+                            manifest,
+                        };
+                        if let Some(wal_start) = wal_region_start_checked(&probe)? {
+                            let scan = scan_wal_with_file_mode(file, &probe, wal_start, false)?;
+                            if scan.valid_bytes > 0 || scan.corrupt_tail_detected {
+                                return Err(RdbFileError::ZoneUnrecoverable {
+                                    zone: "snapshot",
+                                    path: path.to_path_buf(),
+                                });
+                            }
+                        }
+                        continue;
+                    }
+                }
             } else {
                 None
             };
-            return Ok((
-                EmbeddedRdbOpen {
-                    path: path.to_path_buf(),
-                    selected_superblock,
-                    manifest,
-                },
-                snapshot,
-            ));
+            let mut open = EmbeddedRdbOpen {
+                path: path.to_path_buf(),
+                selected_superblock,
+                manifest,
+            };
+            sync_open_with_v3_wal(file, &mut open)?;
+            return Ok((open, snapshot));
         }
 
         Err(RdbFileError::ZoneUnrecoverable {
@@ -510,10 +534,92 @@ fn wal_region_start_checked(open: &EmbeddedRdbOpen) -> RdbFileResult<Option<u64>
             open.manifest.wal_live_bytes
         )));
     }
-    if open.manifest.wal_live_bytes == 0 {
+    if open.manifest.wal_region_bytes == 0 {
         return Ok(None);
     }
     Ok(Some(wal_start))
+}
+
+/// Advance `open.manifest.wal_live_bytes` and `open.manifest.wal_recovery_boundary`
+/// to cover any V3 single-barrier WAL frames committed past `selected_superblock`.
+fn sync_open_with_v3_wal(file: &mut impl VfsFile, open: &mut EmbeddedRdbOpen) -> RdbFileResult<()> {
+    let Some(wal_start) = wal_region_start_checked(open)? else {
+        return Ok(());
+    };
+    let scan = scan_wal_with_file_mode(file, open, wal_start, false)?;
+    if scan.valid_bytes > open.manifest.wal_live_bytes {
+        let boundary = wal_boundary_after_live_bytes(open, scan.valid_bytes)?;
+        open.manifest.wal_live_bytes = scan.valid_bytes;
+        open.manifest.wal_recovery_boundary = boundary;
+    }
+    Ok(())
+}
+
+/// Circular chunked reader over the embedded WAL ring starting at `live_start`.
+/// Stops reading as soon as the V3 chain terminates so an empty or small WAL
+/// reads at most one 4 KiB page even on a multi-MiB WAL reservation.
+struct CircularWalReader<'a, F: VfsFile> {
+    file: &'a mut F,
+    wal_start: u64,
+    region_bytes: u64,
+    file_len: u64,
+    relative: u64,
+    remaining_cap: u64,
+    buf: Vec<u8>,
+}
+
+impl<'a, F: VfsFile> CircularWalReader<'a, F> {
+    fn new(file: &'a mut F, open: &EmbeddedRdbOpen, file_len: u64) -> RdbFileResult<Self> {
+        let live_start = wal_live_start_relative(open)?;
+        let region_bytes = open.manifest.wal_region_bytes;
+        let max_bytes = region_bytes.min(file_len.saturating_sub(open.manifest.wal_region_offset));
+        Ok(Self {
+            file,
+            wal_start: open.manifest.wal_region_offset,
+            region_bytes,
+            file_len,
+            relative: live_start,
+            remaining_cap: max_bytes,
+            buf: Vec::new(),
+        })
+    }
+
+    fn ensure_len(&mut self, needed: usize) -> RdbFileResult<bool> {
+        while self.buf.len() < needed && self.remaining_cap > 0 {
+            let chunk_target = if self.buf.is_empty() {
+                WAL_SCAN_INITIAL_CHUNK_BYTES.max(needed)
+            } else {
+                WAL_SCAN_GROWTH_CHUNK_BYTES.max(needed - self.buf.len())
+            };
+            let to_read = (chunk_target as u64).min(self.remaining_cap);
+            let mut left = to_read;
+            while left > 0 {
+                if self.relative == self.region_bytes {
+                    self.relative = 0;
+                }
+                let offset = self.wal_start + self.relative;
+                if offset >= self.file_len {
+                    self.remaining_cap = 0;
+                    break;
+                }
+                let contiguous = (self.region_bytes - self.relative)
+                    .min(self.file_len - offset)
+                    .min(left);
+                if contiguous == 0 {
+                    self.remaining_cap = 0;
+                    break;
+                }
+                self.file.seek(SeekFrom::Start(offset))?;
+                let start = self.buf.len();
+                self.buf.resize(start + contiguous as usize, 0);
+                self.file.read_exact(&mut self.buf[start..])?;
+                self.relative += contiguous;
+                self.remaining_cap -= contiguous;
+                left -= contiguous;
+            }
+        }
+        Ok(self.buf.len() >= needed)
+    }
 }
 
 /// Scan the WAL through an already-open handle â€” see
@@ -534,38 +640,104 @@ fn scan_wal_with_file_mode(
     collect_payloads: bool,
 ) -> RdbFileResult<WalScan> {
     let file_len = file.file_len()?;
-    if file_len <= wal_start || open.manifest.wal_live_bytes == 0 {
+    if file_len <= wal_start || open.manifest.wal_region_bytes == 0 {
         return Ok(WalScan {
             next_sequence: 1,
             ..WalScan::default()
         });
     }
-    let bytes = read_circular_wal_bytes(file, open, file_len)?;
-    Ok(scan_wal_bytes_mode(&bytes, collect_payloads))
-}
-
-fn read_circular_wal_bytes(
-    file: &mut impl VfsFile,
-    open: &EmbeddedRdbOpen,
-    file_len: u64,
-) -> RdbFileResult<Vec<u8>> {
-    let live_start = wal_live_start_relative(open)?;
-    let region_bytes = open.manifest.wal_region_bytes;
-    let live_bytes = open.manifest.wal_live_bytes;
-    let mut remaining = live_bytes.min(file_len.saturating_sub(open.manifest.wal_region_offset));
-    let mut relative = live_start;
-    let mut bytes = Vec::with_capacity(remaining as usize);
-    while remaining > 0 {
-        let contiguous = (region_bytes - relative).min(remaining);
-        let offset = open.manifest.wal_region_offset + relative;
-        file.seek(SeekFrom::Start(offset))?;
-        let start = bytes.len();
-        bytes.resize(start + contiguous as usize, 0);
-        file.read_exact(&mut bytes[start..])?;
-        remaining -= contiguous;
-        relative = 0;
+    let sb_live_bytes = open.selected_superblock.wal_live_bytes as usize;
+    let base_generation = open.selected_superblock.generation;
+    let mut reader = CircularWalReader::new(file, open, file_len)?;
+    if sb_live_bytes > 0 {
+        let _ = reader.ensure_len(sb_live_bytes)?;
     }
-    Ok(bytes)
+
+    let mut scan = WalScan {
+        next_sequence: 1,
+        ..WalScan::default()
+    };
+    let mut cursor = 0usize;
+    loop {
+        let in_legacy_sb_prefix = cursor < sb_live_bytes;
+        let min_header = if in_legacy_sb_prefix {
+            LEGACY_WAL_FRAME_HEADER_BYTES
+        } else {
+            WAL_FRAME_HEADER_BYTES
+        };
+        if !reader.ensure_len(cursor + min_header)? {
+            break;
+        }
+        let header_slice = &reader.buf[cursor..];
+        if &header_slice[..WAL_FRAME_MAGIC.len()] != WAL_FRAME_MAGIC {
+            break;
+        }
+        let version = u16::from_le_bytes(
+            header_slice[WAL_FRAME_MAGIC.len()..WAL_FRAME_MAGIC.len() + 2]
+                .try_into()
+                .unwrap(),
+        );
+        if version == WAL_FRAME_VERSION {
+            if !reader.ensure_len(cursor + WAL_FRAME_HEADER_BYTES)? {
+                break;
+            }
+            let h = &reader.buf[cursor..cursor + WAL_FRAME_HEADER_BYTES];
+            let header_len = u16::from_le_bytes(h[10..12].try_into().unwrap()) as usize;
+            let frame_gen = u64::from_le_bytes(h[12..20].try_into().unwrap());
+            let sequence = u64::from_le_bytes(h[20..28].try_into().unwrap());
+            if header_len != WAL_FRAME_HEADER_BYTES
+                || frame_gen != base_generation
+                || sequence != scan.next_sequence
+            {
+                break;
+            }
+            let payload_len = u32::from_le_bytes(h[28..32].try_into().unwrap()) as usize;
+            let Some(frame_end) = cursor
+                .checked_add(WAL_FRAME_HEADER_BYTES)
+                .and_then(|s| s.checked_add(payload_len))
+            else {
+                scan.corrupt_tail_detected = true;
+                break;
+            };
+            if !reader.ensure_len(frame_end)? {
+                scan.corrupt_tail_detected = true;
+                break;
+            }
+            match decode_v3_wal_frame(&reader.buf, cursor, base_generation, &scan) {
+                Some(frame) => {
+                    if collect_payloads {
+                        scan.payloads
+                            .push(reader.buf[frame.payload_start..frame.end].to_vec());
+                    }
+                    scan.next_sequence = scan.next_sequence.saturating_add(1);
+                    scan.previous_frame_crc = frame.frame_crc;
+                    cursor = frame.end;
+                    scan.valid_bytes = cursor as u64;
+                }
+                None => {
+                    scan.corrupt_tail_detected = true;
+                    break;
+                }
+            }
+        } else if in_legacy_sb_prefix {
+            let limit = sb_live_bytes.min(reader.buf.len());
+            let Some(frame) = decode_legacy_or_v2_wal_frame(&reader.buf[..limit], cursor, &scan)
+            else {
+                break;
+            };
+            if collect_payloads {
+                scan.payloads
+                    .push(reader.buf[frame.payload_start..frame.end].to_vec());
+            }
+            scan.next_sequence = scan.next_sequence.saturating_add(1);
+            scan.previous_frame_crc = frame.frame_crc;
+            cursor = frame.end;
+            scan.valid_bytes = cursor as u64;
+        } else {
+            break;
+        }
+    }
+    Ok(scan)
 }
 
 fn write_circular_wal_bytes(
@@ -629,35 +801,17 @@ fn wal_boundary_after_live_bytes(open: &EmbeddedRdbOpen, live_bytes: u64) -> Rdb
         .ok_or_else(|| RdbFileError::InvalidOperation("embedded wal boundary overflow".into()))
 }
 
-fn scan_wal_bytes_mode(bytes: &[u8], collect_payloads: bool) -> WalScan {
-    let mut scan = WalScan {
-        next_sequence: 1,
-        ..WalScan::default()
-    };
-    let mut cursor = 0usize;
-    while cursor < bytes.len() {
-        let Some(frame) = decode_next_wal_frame(bytes, cursor, &scan) else {
-            break;
-        };
-        if collect_payloads {
-            scan.payloads
-                .push(bytes[frame.payload_start..frame.end].to_vec());
-        }
-        scan.next_sequence = scan.next_sequence.saturating_add(1);
-        scan.previous_frame_crc = frame.frame_crc;
-        cursor = frame.end;
-        scan.valid_bytes = cursor as u64;
-    }
-    scan
-}
-
 struct DecodedWalFrame {
     payload_start: usize,
     frame_crc: u32,
     end: usize,
 }
 
-fn decode_next_wal_frame(bytes: &[u8], start: usize, scan: &WalScan) -> Option<DecodedWalFrame> {
+fn decode_legacy_or_v2_wal_frame(
+    bytes: &[u8],
+    start: usize,
+    scan: &WalScan,
+) -> Option<DecodedWalFrame> {
     let remaining = bytes.len().checked_sub(start)?;
     if remaining < WAL_FRAME_MAGIC.len() {
         return None;
@@ -670,15 +824,72 @@ fn decode_next_wal_frame(bytes: &[u8], start: usize, scan: &WalScan) -> Option<D
     }
     let version_offset = start + WAL_FRAME_MAGIC.len();
     let version = u16::from_le_bytes(bytes[version_offset..version_offset + 2].try_into().ok()?);
-    if version == WAL_FRAME_VERSION {
+    if version == WAL_FRAME_VERSION_V2 {
         decode_v2_wal_frame(bytes, start, scan)
     } else {
         decode_legacy_wal_frame(bytes, start)
     }
 }
 
-fn decode_v2_wal_frame(bytes: &[u8], start: usize, scan: &WalScan) -> Option<DecodedWalFrame> {
+fn decode_v3_wal_frame(
+    bytes: &[u8],
+    start: usize,
+    expected_base_generation: u64,
+    scan: &WalScan,
+) -> Option<DecodedWalFrame> {
     if bytes.len().checked_sub(start)? < WAL_FRAME_HEADER_BYTES {
+        return None;
+    }
+    let header_len = u16::from_le_bytes(bytes[start + 10..start + 12].try_into().ok()?) as usize;
+    if header_len != WAL_FRAME_HEADER_BYTES {
+        return None;
+    }
+    let base_generation = u64::from_le_bytes(bytes[start + 12..start + 20].try_into().ok()?);
+    if base_generation != expected_base_generation {
+        return None;
+    }
+    let sequence = u64::from_le_bytes(bytes[start + 20..start + 28].try_into().ok()?);
+    if sequence != scan.next_sequence {
+        return None;
+    }
+    let payload_len = u32::from_le_bytes(bytes[start + 28..start + 32].try_into().ok()?) as usize;
+    let payload_crc = u32::from_le_bytes(bytes[start + 32..start + 36].try_into().ok()?);
+    let previous_frame_crc = u32::from_le_bytes(bytes[start + 36..start + 40].try_into().ok()?);
+    if previous_frame_crc != scan.previous_frame_crc {
+        return None;
+    }
+    let header_crc_offset = start + 40;
+    let header_crc = u32::from_le_bytes(
+        bytes[header_crc_offset..header_crc_offset + 4]
+            .try_into()
+            .ok()?,
+    );
+    let mut header_hasher = crc32fast::Hasher::new();
+    header_hasher.update(&bytes[start..header_crc_offset]);
+    if header_crc != header_hasher.clone().finalize() {
+        return None;
+    }
+    let payload_start = start.checked_add(header_len)?;
+    let end = payload_start.checked_add(payload_len)?;
+    if end > bytes.len() {
+        return None;
+    }
+    let mut payload_hasher = crc32fast::Hasher::new();
+    payload_hasher.update(&bytes[payload_start..end]);
+    if payload_hasher.clone().finalize() != payload_crc {
+        return None;
+    }
+    header_hasher.update(&bytes[header_crc_offset..header_crc_offset + 4]);
+    header_hasher.combine(&payload_hasher);
+    Some(DecodedWalFrame {
+        payload_start,
+        frame_crc: header_hasher.finalize(),
+        end,
+    })
+}
+
+fn decode_v2_wal_frame(bytes: &[u8], start: usize, scan: &WalScan) -> Option<DecodedWalFrame> {
+    if bytes.len().checked_sub(start)? < WAL_FRAME_V2_HEADER_BYTES {
         return None;
     }
     let header_len_offset = start + 10;
@@ -687,7 +898,7 @@ fn decode_v2_wal_frame(bytes: &[u8], start: usize, scan: &WalScan) -> Option<Dec
             .try_into()
             .ok()?,
     ) as usize;
-    if header_len != WAL_FRAME_HEADER_BYTES {
+    if header_len != WAL_FRAME_V2_HEADER_BYTES {
         return None;
     }
     let sequence_offset = start + 12;
@@ -776,6 +987,7 @@ fn decode_legacy_wal_frame(bytes: &[u8], start: usize) -> Option<DecodedWalFrame
 }
 
 fn encode_wal_frame(
+    base_generation: u64,
     sequence: u64,
     previous_frame_crc: u32,
     payload: &[u8],
@@ -789,6 +1001,7 @@ fn encode_wal_frame(
     frame.extend_from_slice(WAL_FRAME_MAGIC);
     frame.extend_from_slice(&WAL_FRAME_VERSION.to_le_bytes());
     frame.extend_from_slice(&(WAL_FRAME_HEADER_BYTES as u16).to_le_bytes());
+    frame.extend_from_slice(&base_generation.to_le_bytes());
     frame.extend_from_slice(&sequence.to_le_bytes());
     frame.extend_from_slice(&payload_len.to_le_bytes());
     frame.extend_from_slice(&payload_crc.to_le_bytes());
@@ -797,7 +1010,7 @@ fn encode_wal_frame(
     header_hasher.update(&frame);
     let header_crc = header_hasher.clone().finalize();
     frame.extend_from_slice(&header_crc.to_le_bytes());
-    // Combine the 36-byte header CRC with the already-computed payload CRC so
+    // Combine the 44-byte header CRC with the already-computed payload CRC so
     // `payload` is hashed once instead of twice; mathematically identical to
     // `crc32(&frame)`.
     header_hasher.update(&header_crc.to_le_bytes());
@@ -1441,7 +1654,7 @@ fn append_file(
 ) -> RdbFileResult<PublishedAppend> {
     // Recovery may salvage a valid prefix, but appending after a corrupt
     // published frame would acknowledge an unreachable new commit.
-    if wal_scan.valid_bytes != open.manifest.wal_live_bytes {
+    if wal_scan.valid_bytes != open.manifest.wal_live_bytes || wal_scan.corrupt_tail_detected {
         return Err(RdbFileError::ZoneUnrecoverable {
             zone: "wal",
             path: path.to_path_buf(),
@@ -1458,88 +1671,51 @@ fn append_file(
             "embedded wal region full".into(),
         ));
     }
+    if !skip_readback
+        && !snapshot_validated
+        && read_valid_snapshot_reference(file, &open.manifest)?.is_none()
+    {
+        return Err(RdbFileError::ZoneUnrecoverable {
+            zone: "snapshot",
+            path: path.to_path_buf(),
+        });
+    }
+    let base_generation = open.selected_superblock.generation;
     let mut sequence = wal_scan.next_sequence;
     let mut previous_frame_crc = wal_scan.previous_frame_crc;
     let mut encoded = Vec::with_capacity(encoded_len as usize);
     for payload in payloads {
-        let (frame, frame_crc) = encode_wal_frame(sequence, previous_frame_crc, payload)?;
+        let (frame, frame_crc) =
+            encode_wal_frame(base_generation, sequence, previous_frame_crc, payload)?;
         encoded.extend_from_slice(&frame);
         previous_frame_crc = frame_crc;
         sequence = sequence.saturating_add(1);
     }
-    let next_boundary = wal_boundary_after_live_bytes(&open, wal_scan.valid_bytes + encoded_len)?;
+    let next_live_bytes = wal_scan.valid_bytes + encoded_len;
+    let next_boundary = wal_boundary_after_live_bytes(&open, next_live_bytes)?;
 
+    // Single-barrier V3 publication: write chained, base-generation-stamped
+    // WAL frames directly into the preallocated circular WAL ring and issue
+    // ONE durability barrier (`sync_data` / FUA write-through). Zero 4 KiB
+    // alternate-superblock write and zero second `fdatasync` per commit.
     write_circular_wal_bytes(file, &open, &encoded)?;
     crash_inject("wal_after_frame_write");
     file.sync_data()?;
     crash_inject("wal_after_frame_sync");
 
-    let next_copy_index = if open.selected_superblock.copy_index == 0 {
-        1
-    } else {
-        0
-    };
-    let mut next_superblock = EmbeddedRdbSuperblock {
-        copy_index: next_copy_index,
-        generation: open.selected_superblock.generation.saturating_add(1),
-        wal_recovery_boundary: next_boundary,
-        wal_live_bytes: wal_scan.valid_bytes + encoded_len,
-        checksum: 0,
-        ..open.selected_superblock
-    };
-    let sb_checksum = write_superblock_copy_checked(file, &next_superblock)?;
-    crash_inject("wal_after_superblock_write");
-    // File length never changes during circular WAL append (both superblock
-    // copies and the WAL ring are preallocated on create/checkpoint), so
-    // `sync_data` guarantees full superblock durability without an extra
-    // filesystem inode metadata barrier.
-    file.sync_data()?;
-    crash_inject("wal_after_superblock_sync");
-    let next_open = if skip_readback && snapshot_validated {
-        next_superblock.checksum = sb_checksum;
-        let mut manifest = open.manifest;
-        manifest.wal_recovery_boundary = next_superblock.wal_recovery_boundary;
-        manifest.wal_live_bytes = next_superblock.wal_live_bytes;
-        EmbeddedRdbOpen {
-            path: open.path,
-            selected_superblock: next_superblock,
-            manifest,
-        }
-    } else {
-        // A warm append writes only WAL bytes and the alternate superblock:
-        // it does not change the snapshot. The caller either verified the bytes
-        // under the publication lock or carries a valid proof for this file.
-        // Cache misses (including unsupported platforms) retain the full
-        // checksum pass. Normal open/read/scrub always verify snapshot bytes;
-        // this reuse is not a substitute for detecting bit rot on read.
-        let next_open = EmbeddedRdbArtifact::open_inner_with_file(file, path, !snapshot_validated)?;
-        // Recovery may select an older readable root. Do not acknowledge it as
-        // this append or bind an existing snapshot proof to that other root.
-        let selected = EmbeddedRdbSuperblock {
-            checksum: 0,
-            ..next_open.selected_superblock
-        };
-        let expected = EmbeddedRdbSuperblock {
-            checksum: 0,
-            ..next_superblock
-        };
-        if snapshot_validated && selected != expected {
-            return Err(RdbFileError::InvalidOperation(
-                "published embedded WAL root did not survive read-back".into(),
-            ));
-        }
-        next_open
-    };
+    let mut next_open = open;
+    next_open.manifest.wal_recovery_boundary = next_boundary;
+    next_open.manifest.wal_live_bytes = next_live_bytes;
     Ok(PublishedAppend {
         open: next_open,
         #[cfg(feature = "full")]
-        generation: next_superblock.generation,
+        generation: base_generation,
         #[cfg(feature = "full")]
         next_sequence: sequence,
         #[cfg(feature = "full")]
         previous_frame_crc,
         #[cfg(feature = "full")]
-        valid_bytes: wal_scan.valid_bytes + encoded_len,
+        valid_bytes: next_live_bytes,
     })
 }
 
