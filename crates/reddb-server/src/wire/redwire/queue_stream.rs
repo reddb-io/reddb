@@ -175,6 +175,7 @@ pub(crate) fn run_queue_push(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
     let is_clustered = runtime.cluster_coordinator().is_some();
     #[cfg(target_family = "wasm")]
     let is_clustered = false;
+    let notify_queue = is_clustered.then(|| req.queue.clone());
 
     let sql_owned;
     let raw_sql: &str = if !is_clustered {
@@ -239,7 +240,7 @@ pub(crate) fn run_queue_push(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
         })
     };
 
-    let result = match runtime.execute_prepared_query(raw_sql, expr) {
+    let result = match runtime.execute_prepared_query_clustered(raw_sql, expr) {
         Ok(res) => res,
         Err(err) => {
             return build_error_frame_lossy(
@@ -248,6 +249,10 @@ pub(crate) fn run_queue_push(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
             );
         }
     };
+    if let Some(queue_name) = notify_queue {
+        let scope = crate::runtime::impl_core::current_tenant().unwrap_or_default();
+        runtime.queue_wait_registry().notify(&scope, &queue_name);
+    }
     let mut ids = Vec::with_capacity(result.result.records.len());
     for rec in &result.result.records {
         if let Some(id) = parse_numeric_message_id(rec.get("message_id")) {
@@ -302,7 +307,7 @@ pub(crate) fn run_queue_ack(
         message_ids: id_strings,
     });
 
-    if let Err(err) = runtime.execute_prepared_query(raw_sql, expr) {
+    if let Err(err) = runtime.execute_prepared_query_clustered(raw_sql, expr) {
         return build_error_frame_lossy(
             frame.correlation_id,
             &crate::api::client_facing_message(&err),
@@ -415,6 +420,11 @@ pub(crate) async fn run_queue_subscribe_task(
 
     let registry = runtime.queue_wait_registry();
     let max_batch = usize::from(req.max_batch).clamp(1, 256);
+    #[cfg(not(target_family = "wasm"))]
+    let is_clustered = runtime.cluster_coordinator().is_some();
+    #[cfg(target_family = "wasm")]
+    let is_clustered = false;
+    let mut consecutive_empty: u32 = 0;
 
     loop {
         if state.is_cancelled() || registry.is_cancelled() {
@@ -468,6 +478,7 @@ pub(crate) async fn run_queue_subscribe_task(
         };
 
         if !delivered.is_empty() {
+            consecutive_empty = 0;
             let count = delivered.len() as u32;
             state.consume_credits(count);
             let wire_msgs: Vec<BinaryDeliveredMessage> = delivered
@@ -501,17 +512,25 @@ pub(crate) async fn run_queue_subscribe_task(
 
         // Queue currently empty: park asynchronously until a push wakes us,
         // a delayed message matures, or the client cancels the stream.
+        // In clustered mode, another cluster node may push to the queue owner
+        // without triggering this node's local `QueueWaitRegistry`, so bound
+        // the park horizon with a smooth adaptive remote-wake interval.
+        let max_park = if is_clustered {
+            crate::runtime::impl_queue::clustered_wait_poll_interval(consecutive_empty)
+        } else {
+            Duration::from_secs(5)
+        };
+        consecutive_empty = consecutive_empty.saturating_add(1);
         let park_horizon = match next_available_at_ns {
             Some(at_ns) => {
                 let now_ns = crate::utils::now_unix_nanos().min(u128::from(u64::MAX)) as u64;
                 if at_ns <= now_ns {
                     Instant::now()
                 } else {
-                    Instant::now()
-                        + Duration::from_nanos(at_ns - now_ns).min(Duration::from_secs(5))
+                    Instant::now() + Duration::from_nanos(at_ns - now_ns).min(max_park)
                 }
             }
-            None => Instant::now() + Duration::from_secs(5),
+            None => Instant::now() + max_park,
         };
 
         let cancel_fut = state.cancel_notify.notified();
@@ -521,8 +540,10 @@ pub(crate) async fn run_queue_subscribe_task(
         }
         tokio::select! {
             outcome = registry.wait_until_async(&waiter, park_horizon) => {
-                if matches!(outcome, WaitOutcome::Cancelled) {
-                    break;
+                match outcome {
+                    WaitOutcome::Cancelled => break,
+                    WaitOutcome::Woken => consecutive_empty = 0,
+                    WaitOutcome::Timeout => {}
                 }
             }
             _ = &mut cancel_fut => break,
@@ -769,5 +790,53 @@ mod tests {
             Some(&Value::UnsignedInteger(0))
         );
         server.abort();
+    }
+
+    #[test]
+    fn clustered_wait_poll_interval_scales_smoothly_and_caps_at_50ms() {
+        use crate::runtime::impl_queue::clustered_wait_poll_interval;
+        assert_eq!(clustered_wait_poll_interval(0), Duration::from_millis(2));
+        assert_eq!(clustered_wait_poll_interval(4), Duration::from_millis(2));
+        assert_eq!(clustered_wait_poll_interval(5), Duration::from_millis(5));
+        assert_eq!(clustered_wait_poll_interval(19), Duration::from_millis(5));
+        assert_eq!(clustered_wait_poll_interval(20), Duration::from_millis(15));
+        assert_eq!(clustered_wait_poll_interval(59), Duration::from_millis(15));
+        assert_eq!(clustered_wait_poll_interval(60), Duration::from_millis(50));
+        assert_eq!(
+            clustered_wait_poll_interval(u32::MAX),
+            Duration::from_millis(50)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn queue_read_count_zero_validates_group_without_claiming_messages() {
+        let rt = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("rt"));
+        rt.execute_query("CREATE QUEUE qzero LEASE_DURABILITY VOLATILE")
+            .expect("create queue");
+        rt.execute_query("QUEUE GROUP CREATE qzero workers")
+            .expect("create group");
+        rt.execute_query("QUEUE PUSH qzero 'stay-ready'")
+            .expect("push");
+
+        // COUNT 0 validates queue + group with zero claims.
+        let probe = rt
+            .execute_query("QUEUE READ qzero GROUP workers CONSUMER c0 COUNT 0")
+            .expect("count 0 probe");
+        assert!(probe.result.records.is_empty());
+
+        // Missing group still fails cleanly.
+        let err = rt
+            .execute_query("QUEUE READ qzero GROUP missing_grp CONSUMER c0 COUNT 0")
+            .expect_err("missing group must fail");
+        assert!(
+            err.to_string().contains("missing_grp"),
+            "unexpected error: {err}"
+        );
+
+        // Message must remain unclaimed and deliverable to the next real read.
+        let real = rt
+            .execute_query("QUEUE READ qzero GROUP workers CONSUMER c0 COUNT 1")
+            .expect("real read");
+        assert_eq!(real.result.records.len(), 1);
     }
 }

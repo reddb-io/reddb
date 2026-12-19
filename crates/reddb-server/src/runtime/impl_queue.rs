@@ -103,6 +103,46 @@ impl RedwireWaitProbe {
 
     fn resolve_group(&self, runtime: &RedDBRuntime, group: Option<&str>) -> RedDBResult<String> {
         self.with_context(|| {
+            #[cfg(not(target_family = "wasm"))]
+            let is_clustered = runtime.cluster_coordinator().is_some();
+            #[cfg(target_family = "wasm")]
+            let is_clustered = false;
+
+            if is_clustered {
+                let sql = match group {
+                    Some(g) => format!(
+                        "QUEUE READ {} GROUP {} CONSUMER {} COUNT 0",
+                        self.queue, g, self.consumer
+                    ),
+                    None => format!(
+                        "QUEUE READ {} CONSUMER {} COUNT 0",
+                        self.queue, self.consumer
+                    ),
+                };
+                let expr = reddb_rql::ast::QueryExpr::QueueCommand(
+                    reddb_rql::ast::QueueCommand::GroupRead {
+                        queue: self.queue.clone(),
+                        group: group.map(str::to_string),
+                        consumer: self.consumer.clone(),
+                        count: 0,
+                        wait_ms: None,
+                    },
+                );
+                // Route validation through the cluster coordinator so the queue's
+                // authoritative range owner checks privileges, queue existence,
+                // and consumer group existence with zero message claim (`COUNT 0`).
+                runtime.execute_prepared_query_clustered(&sql, expr)?;
+                if let Some(g) = group {
+                    return Ok(g.to_string());
+                }
+                let store = runtime.inner.db.snapshot().store();
+                let config = load_queue_config(store.as_ref(), &self.queue);
+                return Ok(match config.mode {
+                    QueueMode::Work => WORK_DEFAULT_GROUP.to_string(),
+                    QueueMode::Fanout => format!("{FANOUT_GROUP_PREFIX}{}", self.consumer),
+                });
+            }
+
             let expr =
                 reddb_rql::ast::QueryExpr::QueueCommand(reddb_rql::ast::QueueCommand::GroupRead {
                     queue: self.queue.clone(),
@@ -132,6 +172,55 @@ impl RedwireWaitProbe {
         Vec<crate::runtime::queue_lifecycle::DeliveredMessage>,
         Option<u64>,
     )> {
+        #[cfg(not(target_family = "wasm"))]
+        let is_clustered = runtime.cluster_coordinator().is_some();
+        #[cfg(target_family = "wasm")]
+        let is_clustered = false;
+        if is_clustered {
+            return self.with_context(|| {
+                let sql = format!(
+                    "QUEUE READ {} GROUP {} CONSUMER {} COUNT {}",
+                    self.queue, group, self.consumer, self.count
+                );
+                let expr = reddb_rql::ast::QueryExpr::QueueCommand(
+                    reddb_rql::ast::QueueCommand::GroupRead {
+                        queue: self.queue.clone(),
+                        group: Some(group.to_string()),
+                        consumer: self.consumer.clone(),
+                        count: self.count,
+                        wait_ms: None,
+                    },
+                );
+                let qr = runtime.execute_prepared_query_clustered(&sql, expr)?;
+                let mut delivered = Vec::with_capacity(qr.result.records.len());
+                for rec in qr.result.records {
+                    let msg_id = match rec.get("message_id") {
+                        Some(Value::Text(s)) => parse_message_id(s)?.raw(),
+                        Some(Value::UnsignedInteger(u)) => *u,
+                        Some(Value::Integer(i)) if *i >= 0 => *i as u64,
+                        _ => continue,
+                    };
+                    let delivery_id = match rec.get("delivery_id") {
+                        Some(Value::Text(s)) => s.to_string(),
+                        _ => String::new(),
+                    };
+                    let payload = rec.get("payload").cloned().unwrap_or(Value::Null);
+                    let delivery_count = match rec.get("delivery_count") {
+                        Some(Value::UnsignedInteger(u)) => *u as u32,
+                        Some(Value::Integer(i)) if *i >= 0 => *i as u32,
+                        _ => 1,
+                    };
+                    delivered.push(crate::runtime::queue_lifecycle::DeliveredMessage {
+                        delivery_id,
+                        message_id: msg_id,
+                        payload,
+                        consumer: self.consumer.clone(),
+                        delivery_count,
+                    });
+                }
+                Ok((delivered, None))
+            });
+        }
         #[cfg(test)]
         redwire_wait_probe_test_stall(&self.queue);
         self.with_context(|| {
@@ -182,6 +271,20 @@ fn redwire_wait_probe_test_stall(queue: &str) {
 /// threaded through later without touching every call site.
 pub(super) fn queue_wait_scope() -> String {
     crate::runtime::impl_core::current_tenant().unwrap_or_default()
+}
+
+/// Adaptive remote-wake poll interval for clustered live queue waits and
+/// credit-based `QueueSubscribe` streams. Because another cluster node may
+/// push to the queue's range owner without firing this node's local
+/// [`QueueWaitRegistry`], an empty claim backs off smoothly from 2 ms during
+/// active traffic to 50 ms when idle instead of stalling for 5 seconds.
+pub(crate) fn clustered_wait_poll_interval(consecutive_empty: u32) -> std::time::Duration {
+    match consecutive_empty {
+        0..=4 => std::time::Duration::from_millis(2),
+        5..=19 => std::time::Duration::from_millis(5),
+        20..=59 => std::time::Duration::from_millis(15),
+        _ => std::time::Duration::from_millis(50),
+    }
 }
 
 fn with_redwire_wait_context<T>(
@@ -340,6 +443,26 @@ impl QueueMessageView {
 }
 
 impl RedDBRuntime {
+    /// Execute a prepared `QueryExpr` with full Sharded Cluster coordinator
+    /// interception (owner routing + quorum hot-mirror replication), falling
+    /// back directly to [`Self::execute_prepared_query`] on Standalone and
+    /// Primary-Replica runtimes.
+    pub(crate) fn execute_prepared_query_clustered(
+        &self,
+        sql: &str,
+        expr: reddb_rql::ast::QueryExpr,
+    ) -> RedDBResult<RuntimeQueryResult> {
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(cluster) = self.cluster_coordinator() {
+            if let Some(cluster_result) =
+                cluster.intercept_query_with_expr(sql, &[], Some(&expr), None, 0, false)?
+            {
+                return Ok(cluster_result);
+            }
+        }
+        self.execute_prepared_query(sql, expr)
+    }
+
     /// One delivery probe through the normal `group_read` path, shared by
     /// the synchronous `QUEUE READ` and the RedWire live wait so both get the
     /// same arbitration: the batched fast path, then the #1371 per-queue read
@@ -354,6 +477,9 @@ impl RedDBRuntime {
         count: usize,
         live: bool,
     ) -> RedDBResult<Vec<crate::runtime::queue_lifecycle::DeliveredMessage>> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
         let runtime = self;
         super::vcs_queue::with_operation(runtime, &[queue], true, || {
             // WAIT is an autocommit live subscription: each retry must see
@@ -615,6 +741,11 @@ impl RedDBRuntime {
                 "redwire queue wait resolved"
             );
         };
+        #[cfg(not(target_family = "wasm"))]
+        let is_clustered = self.cluster_coordinator().is_some();
+        #[cfg(target_family = "wasm")]
+        let is_clustered = false;
+        let mut consecutive_empty: u32 = 0;
         loop {
             // Register the async waiter (snapshot the generation) BEFORE
             // the re-probe so a notify landing between probe and park is
@@ -641,26 +772,36 @@ impl RedDBRuntime {
                 observe(crate::runtime::queue_telemetry::WaitOutcomeLabel::Timeout);
                 return Ok(RedwireWaitOutcome::TimedOut);
             }
+            let max_park_deadline = if is_clustered {
+                let tick = clustered_wait_poll_interval(consecutive_empty);
+                consecutive_empty = consecutive_empty.saturating_add(1);
+                deadline.min(std::time::Instant::now() + tick)
+            } else {
+                deadline
+            };
             let park_deadline = match next_available_at_ns {
                 Some(at_ns) => {
                     let now_ns = now_ns();
                     if at_ns <= now_ns {
-                        deadline.min(std::time::Instant::now())
+                        max_park_deadline.min(std::time::Instant::now())
                     } else {
                         let wait_ns = at_ns - now_ns;
                         let due_instant =
                             std::time::Instant::now() + std::time::Duration::from_nanos(wait_ns);
-                        deadline.min(due_instant)
+                        max_park_deadline.min(due_instant)
                     }
                 }
-                None => deadline,
+                None => max_park_deadline,
             };
             // The async waiter (and its `Arc<Slot>` clone) is a local
             // dropped on every return below, so an expired or cancelled
             // wait releases its registry slot reference and frees the
             // tokio worker the moment this future resolves (AC #4).
             match registry.wait_until_async(&waiter, park_deadline).await {
-                crate::runtime::queue_wait_registry::WaitOutcome::Woken => continue,
+                crate::runtime::queue_wait_registry::WaitOutcome::Woken => {
+                    consecutive_empty = 0;
+                    continue;
+                }
                 crate::runtime::queue_wait_registry::WaitOutcome::Timeout => {
                     if std::time::Instant::now() >= deadline {
                         observe(crate::runtime::queue_telemetry::WaitOutcomeLabel::Timeout);
@@ -825,58 +966,7 @@ impl RedDBRuntime {
         let group_owned = group.to_string();
         let deadline = std::time::Instant::now() + self.execution_queue_timeout();
         let probed = self
-            .redwire_wait_blocking(deadline, move |runtime| {
-                #[cfg(not(target_family = "wasm"))]
-                let is_clustered = runtime.cluster_coordinator().is_some();
-                #[cfg(target_family = "wasm")]
-                let is_clustered = false;
-                if !is_clustered {
-                    return probe.read(runtime, &group_owned);
-                }
-                probe.with_context(|| {
-                    let sql = format!(
-                        "QUEUE READ {} GROUP {} CONSUMER {} COUNT {}",
-                        probe.queue, group_owned, probe.consumer, probe.count
-                    );
-                    let expr = reddb_rql::ast::QueryExpr::QueueCommand(
-                        reddb_rql::ast::QueueCommand::GroupRead {
-                            queue: probe.queue.clone(),
-                            group: Some(group_owned.clone()),
-                            consumer: probe.consumer.clone(),
-                            count: probe.count,
-                            wait_ms: None,
-                        },
-                    );
-                    let qr = runtime.execute_prepared_query(&sql, expr)?;
-                    let mut delivered = Vec::with_capacity(qr.result.records.len());
-                    for rec in qr.result.records {
-                        let msg_id = match rec.get("message_id") {
-                            Some(Value::Text(s)) => parse_message_id(s)?.raw(),
-                            Some(Value::UnsignedInteger(u)) => *u,
-                            Some(Value::Integer(i)) if *i >= 0 => *i as u64,
-                            _ => continue,
-                        };
-                        let delivery_id = match rec.get("delivery_id") {
-                            Some(Value::Text(s)) => s.to_string(),
-                            _ => String::new(),
-                        };
-                        let payload = rec.get("payload").cloned().unwrap_or(Value::Null);
-                        let delivery_count = match rec.get("delivery_count") {
-                            Some(Value::UnsignedInteger(u)) => *u as u32,
-                            Some(Value::Integer(i)) if *i >= 0 => *i as u32,
-                            _ => 1,
-                        };
-                        delivered.push(crate::runtime::queue_lifecycle::DeliveredMessage {
-                            delivery_id,
-                            message_id: msg_id,
-                            payload,
-                            consumer: probe.consumer.clone(),
-                            delivery_count,
-                        });
-                    }
-                    Ok((delivered, None))
-                })
-            })
+            .redwire_wait_blocking(deadline, move |runtime| probe.read(runtime, &group_owned))
             .await?;
         let Some(res) = probed else {
             return Ok((Vec::new(), None));
