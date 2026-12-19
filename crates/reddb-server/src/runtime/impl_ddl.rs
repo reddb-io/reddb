@@ -570,6 +570,7 @@ impl RedDBRuntime {
             "graph" => CollectionModel::Graph,
             "document" => CollectionModel::Document,
             "metrics" => CollectionModel::Metrics,
+            "stream" => CollectionModel::Stream,
             "vector.turbo" => {
                 let dimension = query.vector_dimension.ok_or_else(|| {
                     RedDBError::Query(
@@ -585,11 +586,20 @@ impl RedDBRuntime {
                     if_not_exists: query.if_not_exists,
                 };
                 let result = self.execute_create_vector(raw_query, &create)?;
-                if let Some(description) = &query.description {
-                    if let Some(mut contract) =
-                        self.inner.db.snapshot().collection_contract(&query.name)
+                if let Some(mut contract) =
+                    self.inner.db.snapshot().collection_contract(&query.name)
+                {
+                    let mut changed = false;
+                    if contract.vector_index_strategy != crate::catalog::VectorIndexStrategy::Turbo
                     {
+                        contract.vector_index_strategy = crate::catalog::VectorIndexStrategy::Turbo;
+                        changed = true;
+                    }
+                    if let Some(description) = &query.description {
                         contract.description = Some(description.clone());
+                        changed = true;
+                    }
+                    if changed {
                         self.inner
                             .db
                             .snapshot()
@@ -598,37 +608,26 @@ impl RedDBRuntime {
                         self.schema_vocabulary_sync_descriptions(&query.name);
                     }
                 }
-                // Issue #693 — durable kind marker that distinguishes
-                // this collection from the legacy `vector` path on
-                // every restart. Runtime state (TurboQuantIndex +
-                // TurboExtent) is lazily materialised by
-                // `RedDB::turbo_state` on first INSERT/SEARCH so the
-                // marker is the only thing that needs to survive.
-                let store = self.inner.db.snapshot().store();
-                crate::runtime::vector_turbo_kind::mark_as_turbo(&store, &query.name);
                 self.inner
                     .db
                     .snapshot()
                     .persist_metadata()
                     .map_err(|err| RedDBError::Internal(err.to_string()))?;
-                // Eagerly construct the state so the TurboExtent (if
-                // any) is reserved at creation time rather than on
-                // first INSERT. Errors are swallowed: the lazy path in
-                // `turbo_state` will retry on the next access.
                 let _ = self.inner.db.snapshot().turbo_state(&query.name);
                 return Ok(result);
             }
-            // KIND blockchain — issue #523 foundation: stored on top of a
-            // Table-shaped collection. The `chain` marker + reserved-column
-            // discipline make the difference. Schema validation, conflict
-            // retries, and `verify_chain` come in later iterations.
-            "blockchain" => CollectionModel::Table,
+            // KIND blockchain / ledger — ADR 0087: stored on top of a
+            // Table-shaped collection with `TableProfile::Ledger` persisted
+            // directly on `CollectionContract` (retiring hidden `red.config`
+            // kind markers).
+            "blockchain" | "ledger" => CollectionModel::Table,
             other => {
                 return Err(RedDBError::Query(format!(
                     "NOT_YET_SUPPORTED: CREATE COLLECTION KIND {other} is not implemented"
                 )));
             }
         };
+        let is_ledger = matches!(query.kind.as_str(), "blockchain" | "ledger");
         let create = CreateTableQuery {
             temporary: false,
             as_select: None,
@@ -646,14 +645,28 @@ impl RedDBRuntime {
             timestamps: false,
             partition_by: None,
             tenant_by: None,
-            append_only: false,
+            append_only: is_ledger || model == CollectionModel::Stream,
             subscriptions: Vec::new(),
             analytics_config: Vec::new(),
             vault_own_master_key: false,
             ai_policy: None,
         };
         let result = self.execute_create_table(raw_query, &create)?;
-        if query.kind == "blockchain" {
+        if is_ledger {
+            if let Some(mut contract) = self.inner.db.snapshot().collection_contract(&query.name) {
+                contract.table_profile = crate::catalog::TableProfile::Ledger;
+                contract.append_only = true;
+                self.inner
+                    .db
+                    .snapshot()
+                    .save_collection_contract(contract)
+                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                self.inner
+                    .db
+                    .snapshot()
+                    .persist_metadata()
+                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            }
             self.install_blockchain_kind(&query.name)?;
         }
         // Issue #522 — wire `SIGNED_BY (...)` into the runtime. The parser
@@ -682,8 +695,6 @@ impl RedDBRuntime {
         use std::sync::Arc;
 
         let store = self.inner.db.snapshot().store();
-        blockchain_kind::try_mark_as_chain(&store, name)?;
-
         let existing_tip = blockchain_kind::try_chain_tip(&store, name)?;
         if existing_tip.height.is_some() {
             return Ok(());
@@ -756,15 +767,11 @@ impl RedDBRuntime {
                 &crate::serde_json::Value::String(tenant_id),
             );
         }
-        // Slice G (#675) — register `vector.turbo` as the built-in
-        // baseline for every newly-created vector collection. The
-        // marker is the durable signal `RedDB::turbo_state` reads to
-        // materialise the TurboQuantIndex + TurboExtent on first
-        // INSERT/SEARCH. Pre-existing vector collections were created
-        // without the marker and stay on the brute-force fallback path
-        // until they are explicitly migrated — there is no implicit
-        // backfill in this slice.
-        crate::runtime::vector_turbo_kind::mark_as_turbo(&store, &query.name);
+        // ADR 0087 — `vector_collection_contract` sets
+        // `VectorIndexStrategy::Turbo` directly on `CollectionContract`
+        // (no hidden `red.config` kind marker). Pre-existing vector
+        // collections without the contract strategy or legacy marker stay on
+        // the brute-force fallback path.
         self.inner
             .db
             .snapshot()
@@ -1122,6 +1129,13 @@ impl RedDBRuntime {
                 query.if_exists,
                 CollectionModel::Metrics,
                 "metrics",
+            ),
+            CollectionModel::Stream => self.execute_drop_typed_collection(
+                raw_query,
+                &query.name,
+                query.if_exists,
+                CollectionModel::Stream,
+                "stream",
             ),
         }
     }
@@ -2849,6 +2863,7 @@ fn default_collection_contract_for_existing_table(
         description: None,
         description_generated: false,
         declared_model: crate::catalog::CollectionModel::Table,
+        table_profile: crate::catalog::TableProfile::Standard,
         schema_mode: crate::catalog::SchemaMode::SemiStructured,
         origin: crate::physical::ContractOrigin::Explicit,
         version: 0,
@@ -2857,6 +2872,7 @@ fn default_collection_contract_for_existing_table(
         default_ttl_ms: None,
         vector_dimension: None,
         vector_metric: None,
+        vector_index_strategy: crate::catalog::VectorIndexStrategy::Standard,
         context_index_fields: Vec::new(),
         declared_columns: Vec::new(),
         table_def: Some(reddb_types::TableDef::new(name.to_string())),
@@ -2892,6 +2908,7 @@ fn keyed_collection_contract(
         description: None,
         description_generated: false,
         declared_model: model,
+        table_profile: crate::catalog::TableProfile::Standard,
         schema_mode: crate::catalog::SchemaMode::Dynamic,
         origin: crate::physical::ContractOrigin::Explicit,
         version: 1,
@@ -2900,6 +2917,7 @@ fn keyed_collection_contract(
         default_ttl_ms: None,
         vector_dimension: None,
         vector_metric: None,
+        vector_index_strategy: crate::catalog::VectorIndexStrategy::Standard,
         context_index_fields: Vec::new(),
         declared_columns: Vec::new(),
         table_def: None,
@@ -2910,7 +2928,7 @@ fn keyed_collection_contract(
         metrics_rollup_policies: Vec::new(),
         metrics_tenant_identity: None,
         metrics_namespace: None,
-        append_only: false,
+        append_only: model == crate::catalog::CollectionModel::Stream,
         subscriptions: Vec::new(),
         analytics_config,
         session_key: None,
@@ -2931,6 +2949,7 @@ fn metrics_collection_contract(query: &CreateTableQuery) -> crate::physical::Col
         description: None,
         description_generated: false,
         declared_model: crate::catalog::CollectionModel::Metrics,
+        table_profile: crate::catalog::TableProfile::Standard,
         schema_mode: crate::catalog::SchemaMode::SemiStructured,
         origin: crate::physical::ContractOrigin::Explicit,
         version: 1,
@@ -2939,6 +2958,7 @@ fn metrics_collection_contract(query: &CreateTableQuery) -> crate::physical::Col
         default_ttl_ms: query.default_ttl_ms,
         vector_dimension: None,
         vector_metric: None,
+        vector_index_strategy: crate::catalog::VectorIndexStrategy::Standard,
         context_index_fields: Vec::new(),
         declared_columns: Vec::new(),
         table_def: None,
@@ -2975,6 +2995,7 @@ fn vector_collection_contract(query: &CreateVectorQuery) -> crate::physical::Col
         description: None,
         description_generated: false,
         declared_model: crate::catalog::CollectionModel::Vector,
+        table_profile: crate::catalog::TableProfile::Standard,
         schema_mode: crate::catalog::SchemaMode::Dynamic,
         origin: crate::physical::ContractOrigin::Explicit,
         version: 1,
@@ -2983,6 +3004,7 @@ fn vector_collection_contract(query: &CreateVectorQuery) -> crate::physical::Col
         default_ttl_ms: None,
         vector_dimension: Some(query.dimension),
         vector_metric: Some(query.metric),
+        vector_index_strategy: crate::catalog::VectorIndexStrategy::Turbo,
         context_index_fields: Vec::new(),
         declared_columns: Vec::new(),
         table_def: None,
@@ -3663,6 +3685,7 @@ fn event_queue_collection_contract(queue: &str) -> crate::physical::CollectionCo
         description: None,
         description_generated: false,
         declared_model: crate::catalog::CollectionModel::Queue,
+        table_profile: crate::catalog::TableProfile::Standard,
         schema_mode: crate::catalog::SchemaMode::Dynamic,
         origin: crate::physical::ContractOrigin::Implicit,
         version: 1,
@@ -3671,6 +3694,7 @@ fn event_queue_collection_contract(queue: &str) -> crate::physical::CollectionCo
         default_ttl_ms: None,
         vector_dimension: None,
         vector_metric: None,
+        vector_index_strategy: crate::catalog::VectorIndexStrategy::Standard,
         context_index_fields: Vec::new(),
         declared_columns: Vec::new(),
         table_def: None,
@@ -4413,13 +4437,17 @@ mod tests {
     fn create_vector_marks_collection_as_turbo_baseline() {
         let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
         rt.execute_query("CREATE VECTOR embeddings DIM 4").unwrap();
-        let store = rt.db().store();
+        let db = rt.db();
         assert!(
-            crate::runtime::vector_turbo_kind::is_turbo(&store, "embeddings"),
-            "new vector collections must be turbo-marked baseline"
+            crate::runtime::vector_turbo_kind::is_turbo_for_db(&db, "embeddings"),
+            "new vector collections must declare VectorIndexStrategy::Turbo on contract"
         );
         assert!(
-            rt.db().turbo_state("embeddings").is_some(),
+            !crate::runtime::vector_turbo_kind::is_turbo(&db.store(), "embeddings"),
+            "ADR 0087: new vector collections must not write hidden red.config kind markers"
+        );
+        assert!(
+            db.turbo_state("embeddings").is_some(),
             "turbo_state must materialise after CREATE VECTOR"
         );
     }
@@ -4431,26 +4459,85 @@ mod tests {
     fn create_table_does_not_mark_turbo() {
         let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
         rt.execute_query("CREATE TABLE plain (id INT)").unwrap();
-        let store = rt.db().store();
+        let db = rt.db();
         assert!(
-            !crate::runtime::vector_turbo_kind::is_turbo(&store, "plain"),
-            "non-vector collections must not gain the turbo marker"
+            !crate::runtime::vector_turbo_kind::is_turbo_for_db(&db, "plain"),
+            "non-vector collections must not gain the turbo strategy"
         );
-        assert!(rt.db().turbo_state("plain").is_none());
+        assert!(db.turbo_state("plain").is_none());
     }
 
-    /// `CREATE COLLECTION KIND vector.turbo` continues to mark the
-    /// collection (idempotent with the new always-baseline path).
+    /// `CREATE COLLECTION KIND vector.turbo` records `VectorIndexStrategy::Turbo`
+    /// on `CollectionContract` without writing hidden `red.config` markers.
     #[test]
     fn create_collection_kind_vector_turbo_still_marked() {
         let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
         rt.execute_query("CREATE COLLECTION turbo_v KIND vector.turbo DIM 4")
             .unwrap();
-        let store = rt.db().store();
-        assert!(crate::runtime::vector_turbo_kind::is_turbo(
-            &store, "turbo_v"
+        let db = rt.db();
+        assert!(crate::runtime::vector_turbo_kind::is_turbo_for_db(
+            &db, "turbo_v"
         ));
-        assert!(rt.db().turbo_state("turbo_v").is_some());
+        assert!(!crate::runtime::vector_turbo_kind::is_turbo(
+            &db.store(),
+            "turbo_v"
+        ));
+        assert!(db.turbo_state("turbo_v").is_some());
+    }
+
+    /// ADR 0087: `KIND blockchain` / `KIND ledger` records `TableProfile::Ledger`
+    /// on `CollectionContract` (zero `red.config` kind marker), surfaces
+    /// `profile = 'ledger'` in `red.collections`, and `KIND stream` creates
+    /// `CollectionModel::Stream`.
+    #[test]
+    fn create_collection_kind_ledger_and_stream_persist_on_contract() {
+        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+        rt.execute_query("CREATE COLLECTION audit_chain KIND blockchain")
+            .unwrap();
+        rt.execute_query("CREATE COLLECTION event_log KIND stream")
+            .unwrap();
+        let db = rt.db();
+        let ledger_contract = db.collection_contract("audit_chain").unwrap();
+        assert!(ledger_contract.is_ledger());
+        assert!(ledger_contract.append_only);
+        assert!(crate::runtime::blockchain_kind::is_chain_for_db(
+            &db,
+            "audit_chain"
+        ));
+        assert!(
+            !crate::runtime::blockchain_kind::is_chain(&db.store(), "audit_chain"),
+            "ADR 0087: ledger collections must not write hidden red.config kind markers"
+        );
+        let stream_contract = db.collection_contract("event_log").unwrap();
+        assert_eq!(
+            stream_contract.declared_model,
+            crate::catalog::CollectionModel::Stream
+        );
+        assert!(stream_contract.append_only);
+
+        let res = rt
+            .execute_query(
+                "SELECT name, model, profile, traits FROM red.collections \
+                 WHERE name IN ('audit_chain', 'event_log') ORDER BY name",
+            )
+            .unwrap();
+        assert_eq!(res.result.records.len(), 2);
+        assert_eq!(
+            res.result.records[0].get("model"),
+            Some(&reddb_types::Value::text("table"))
+        );
+        assert_eq!(
+            res.result.records[0].get("profile"),
+            Some(&reddb_types::Value::text("ledger"))
+        );
+        assert_eq!(
+            res.result.records[1].get("model"),
+            Some(&reddb_types::Value::text("stream"))
+        );
+        assert_eq!(
+            res.result.records[1].get("profile"),
+            Some(&reddb_types::Value::text("standard"))
+        );
     }
 
     /// Issue #1271: a declared AI policy is persisted in the catalog and

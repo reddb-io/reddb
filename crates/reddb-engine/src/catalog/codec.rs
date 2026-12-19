@@ -28,6 +28,10 @@ pub fn collection_contract_to_persisted(
         description: contract.description.clone(),
         description_generated: contract.description_generated,
         declared_model: collection_model_as_str(contract.declared_model).to_string(),
+        declared_profile: match contract.table_profile {
+            reddb_types::catalog::TableProfile::Standard => None,
+            reddb_types::catalog::TableProfile::Ledger => Some("ledger".to_string()),
+        },
         schema_mode: schema_mode_as_str(contract.schema_mode).to_string(),
         origin: contract.origin.as_str().to_string(),
         version: contract.version,
@@ -39,6 +43,10 @@ pub fn collection_contract_to_persisted(
             .vector_metric
             .map(distance_metric_as_str)
             .map(str::to_string),
+        vector_index_strategy: match contract.vector_index_strategy {
+            reddb_types::catalog::VectorIndexStrategy::Standard => None,
+            reddb_types::catalog::VectorIndexStrategy::Turbo => Some("turbo".to_string()),
+        },
         context_index_fields: contract.context_index_fields.clone(),
         declared_columns: contract
             .declared_columns
@@ -100,11 +108,27 @@ pub fn collection_contract_from_persisted(
         None => None,
     };
 
+    let table_profile = match contract.declared_profile.as_deref() {
+        None => reddb_types::catalog::TableProfile::Standard,
+        Some(raw) => reddb_types::catalog::TableProfile::from_str(raw).ok_or_else(|| {
+            invalid_data(format!("unsupported collection contract profile: {raw}"))
+        })?,
+    };
+    let vector_index_strategy = match contract.vector_index_strategy.as_deref() {
+        None => reddb_types::catalog::VectorIndexStrategy::Standard,
+        Some(raw) => reddb_types::catalog::VectorIndexStrategy::from_str(raw).ok_or_else(|| {
+            invalid_data(format!(
+                "unsupported vector index strategy in collection contract: {raw}"
+            ))
+        })?,
+    };
+
     let decoded = CollectionContract {
         name: contract.name,
         description: contract.description,
         description_generated: contract.description_generated,
         declared_model: collection_model_from_str(&contract.declared_model)?,
+        table_profile,
         schema_mode: schema_mode_from_str(&contract.schema_mode)?,
         origin: contract_origin_from_str(&contract.origin)?,
         version: contract.version,
@@ -117,6 +141,7 @@ pub fn collection_contract_from_persisted(
             .as_deref()
             .map(distance_metric_from_str)
             .transpose()?,
+        vector_index_strategy,
         context_index_fields: contract.context_index_fields,
         declared_columns: contract
             .declared_columns
@@ -548,6 +573,7 @@ pub fn collection_model_as_str(model: crate::catalog::CollectionModel) -> &'stat
         crate::catalog::CollectionModel::Vault => "vault",
         crate::catalog::CollectionModel::TimeSeries => "timeseries",
         crate::catalog::CollectionModel::Queue => "queue",
+        crate::catalog::CollectionModel::Stream => "stream",
         crate::catalog::CollectionModel::Metrics => "metrics",
     }
 }
@@ -569,6 +595,7 @@ pub fn collection_model_from_str(value: &str) -> io::Result<crate::catalog::Coll
         )),
         "timeseries" => Ok(crate::catalog::CollectionModel::TimeSeries),
         "queue" => Ok(crate::catalog::CollectionModel::Queue),
+        "stream" => Ok(crate::catalog::CollectionModel::Stream),
         "metrics" => Ok(crate::catalog::CollectionModel::Metrics),
         other => Err(invalid_data(format!(
             "unsupported collection contract model: {other}"

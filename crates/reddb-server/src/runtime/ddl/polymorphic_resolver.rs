@@ -24,6 +24,7 @@ pub(crate) fn model_name(model: CollectionModel) -> &'static str {
         CollectionModel::Vault => "vault",
         CollectionModel::TimeSeries => "timeseries",
         CollectionModel::Queue => "queue",
+        CollectionModel::Stream => "stream",
         CollectionModel::Metrics => "metrics",
     }
 }

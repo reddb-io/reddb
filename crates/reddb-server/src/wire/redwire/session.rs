@@ -663,7 +663,9 @@ where
                                     &task_runtime,
                                     &frame.payload,
                                 ) {
-                                    Ok(legacy) => QueryResponse::Legacy(legacy, frame.correlation_id),
+                                    Ok(legacy) => {
+                                        QueryResponse::Legacy(legacy, frame.correlation_id)
+                                    }
                                     Err(moved) => QueryResponse::Frame(
                                         reddb_wire::build_moved_redirect_frame(
                                             frame.correlation_id,
@@ -678,7 +680,9 @@ where
                                     &frame.payload,
                                     &statements,
                                 ) {
-                                    Ok(legacy) => QueryResponse::Legacy(legacy, frame.correlation_id),
+                                    Ok(legacy) => {
+                                        QueryResponse::Legacy(legacy, frame.correlation_id)
+                                    }
                                     Err(moved) => QueryResponse::Frame(
                                         reddb_wire::build_moved_redirect_frame(
                                             frame.correlation_id,
@@ -2034,7 +2038,9 @@ fn param_to_request_value(value: RedWireParamValue) -> Result<ParamValue, String
         RedWireParamValue::Text(value) => ParamValue::Text(value),
         RedWireParamValue::Bytes(value) => ParamValue::Bytes(value),
         RedWireParamValue::Vector(value) => ParamValue::Vector(value),
-        RedWireParamValue::Json(value) => ParamValue::Json(crate::json::canonicalize_v1_owned(value)?),
+        RedWireParamValue::Json(value) => {
+            ParamValue::Json(crate::json::canonicalize_v1_owned(value)?)
+        }
         RedWireParamValue::Timestamp(value) => ParamValue::Timestamp(value),
         RedWireParamValue::Uuid(value) => ParamValue::Uuid(value),
     })
@@ -2781,6 +2787,7 @@ mod tests {
             description: None,
             description_generated: false,
             declared_model: crate::catalog::CollectionModel::Graph,
+            table_profile: crate::catalog::TableProfile::Standard,
             schema_mode: crate::catalog::SchemaMode::Dynamic,
             origin: crate::physical::ContractOrigin::Explicit,
             version: 1,
@@ -2789,6 +2796,7 @@ mod tests {
             default_ttl_ms: None,
             vector_dimension: None,
             vector_metric: None,
+            vector_index_strategy: crate::catalog::VectorIndexStrategy::Standard,
             context_index_fields: Vec::new(),
             declared_columns: Vec::new(),
             table_def: None,

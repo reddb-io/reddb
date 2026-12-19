@@ -1021,13 +1021,15 @@ impl RedDBRuntime {
         }
         let now = current_unix_ms();
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .save_collection_contract(CollectionContract {
                 graph_contract: None,
                 name: collection.to_string(),
                 description: None,
                 description_generated: false,
                 declared_model: CollectionModel::Config,
+                table_profile: crate::catalog::TableProfile::Standard,
                 schema_mode: SchemaMode::Dynamic,
                 origin: ContractOrigin::Explicit,
                 version: 1,
@@ -1036,6 +1038,7 @@ impl RedDBRuntime {
                 default_ttl_ms: None,
                 vector_dimension: None,
                 vector_metric: None,
+                vector_index_strategy: crate::catalog::VectorIndexStrategy::Standard,
                 context_index_fields: Vec::new(),
                 declared_columns: Vec::new(),
                 table_def: None,

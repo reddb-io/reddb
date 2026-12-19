@@ -86,10 +86,17 @@ fn contract_round_trip() {
         "filter",
         "timeseries",
         "queue",
+        "stream",
         "metrics",
     ] {
         let mut expected = persisted();
         expected.declared_model = model.into();
+        if model == "table" {
+            expected.declared_profile = Some("ledger".into());
+        }
+        if model == "vector" {
+            expected.vector_index_strategy = Some("turbo".into());
+        }
         expected.vector_dimension = Some(384);
         expected.vector_metric = Some("cosine".into());
         expected.analytical_storage = Some(reddb_file::PhysicalAnalyticalStorageConfig {

@@ -273,6 +273,7 @@ pub fn collection_model_name(model: crate::catalog::CollectionModel) -> &'static
         crate::catalog::CollectionModel::Vault => "vault",
         crate::catalog::CollectionModel::TimeSeries => "timeseries",
         crate::catalog::CollectionModel::Queue => "queue",
+        crate::catalog::CollectionModel::Stream => "stream",
         crate::catalog::CollectionModel::Metrics => "metrics",
     }
 }

@@ -24,15 +24,17 @@ pub use reddb_engine::catalog::{
 // `reddb-server` edge. This shim keeps `crate::catalog::{...}` valid for
 // existing call-sites.
 pub use reddb_types::catalog::{
-    AiPolicy, AnalyticsOutput, AnalyticsViewDescriptor, CollectionModel, EmbedPolicy,
-    ModerateDegradedMode, ModeratePolicy, ModerateRejectAction, SubscriptionDescriptor,
-    SubscriptionOperation, VisionPolicy,
+    AiPolicy, AnalyticsOutput, AnalyticsViewDescriptor, CollectionModel, EmbedPolicy, GraphProfile,
+    KvProfile, ModerateDegradedMode, ModeratePolicy, ModerateRejectAction, SubscriptionDescriptor,
+    SubscriptionOperation, TableProfile, TimeSeriesProfile, VectorIndexStrategy, VisionPolicy,
 };
 
 #[derive(Debug, Clone)]
 pub struct CollectionDescriptor {
     pub name: String,
     pub model: CollectionModel,
+    pub profile: String,
+    pub traits: Vec<String>,
     pub schema_mode: SchemaMode,
     pub contract_present: bool,
     pub contract_origin: Option<crate::physical::ContractOrigin>,
@@ -444,9 +446,25 @@ fn snapshot_store_observations<E>(
             + analytics_jobs_requiring_rerun_count.saturating_mul(2)
             + usize::from(!resources_in_sync);
 
+        let profile = contract
+            .map(|contract| contract.profile_name())
+            .unwrap_or_else(|| model.profile_name())
+            .to_string();
+        let traits = contract
+            .map(|contract| {
+                contract
+                    .active_traits()
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+
         collections.push(CollectionDescriptor {
             name: collection_name.clone(),
             model,
+            profile,
+            traits,
             schema_mode: contract
                 .map(|contract| contract.schema_mode)
                 .unwrap_or(inferred_schema_mode),
@@ -752,7 +770,7 @@ fn infer_schema_mode(model: CollectionModel) -> SchemaMode {
         | CollectionModel::Config
         | CollectionModel::Vault => SchemaMode::Dynamic,
         CollectionModel::TimeSeries | CollectionModel::Metrics => SchemaMode::SemiStructured,
-        CollectionModel::Queue => SchemaMode::Dynamic,
+        CollectionModel::Queue | CollectionModel::Stream => SchemaMode::Dynamic,
     }
 }
 

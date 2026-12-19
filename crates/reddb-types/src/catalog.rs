@@ -9,13 +9,146 @@
 //! The server's `crate::catalog` module keeps a re-export shim so existing
 //! call-sites stay untouched (byte-faithful move, same pattern as #1061/#1062).
 
+/// Profile specializing a `Table` collection (ADR 0087).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TableProfile {
+    #[default]
+    Standard,
+    Ledger,
+}
+
+impl TableProfile {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Ledger => "ledger",
+        }
+    }
+
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "standard" => Some(Self::Standard),
+            "ledger" | "blockchain" | "chain" => Some(Self::Ledger),
+            _ => None,
+        }
+    }
+}
+
+/// Profile specializing a `Kv` collection (ADR 0087).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum KvProfile {
+    #[default]
+    Standard,
+    Config,
+    Vault,
+}
+
+impl KvProfile {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Config => "config",
+            Self::Vault => "vault",
+        }
+    }
+
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "standard" => Some(Self::Standard),
+            "config" => Some(Self::Config),
+            "vault" => Some(Self::Vault),
+            _ => None,
+        }
+    }
+}
+
+/// Profile specializing a `Graph` collection (ADR 0087).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum GraphProfile {
+    #[default]
+    Standard,
+    Tree,
+}
+
+impl GraphProfile {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Tree => "tree",
+        }
+    }
+
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "standard" => Some(Self::Standard),
+            "tree" => Some(Self::Tree),
+            _ => None,
+        }
+    }
+}
+
+/// Profile specializing a `TimeSeries` collection (ADR 0087).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TimeSeriesProfile {
+    #[default]
+    Standard,
+    Metrics,
+}
+
+impl TimeSeriesProfile {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Metrics => "metrics",
+        }
+    }
+
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "standard" => Some(Self::Standard),
+            "metrics" => Some(Self::Metrics),
+            _ => None,
+        }
+    }
+}
+
+/// Index/storage strategy for a `Vector` collection (ADR 0087).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum VectorIndexStrategy {
+    #[default]
+    Standard,
+    Turbo,
+}
+
+impl VectorIndexStrategy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Turbo => "turbo",
+        }
+    }
+
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "standard" => Some(Self::Standard),
+            "turbo" | "vector.turbo" => Some(Self::Turbo),
+            _ => None,
+        }
+    }
+}
+
 /// The logical multi-structure model a collection presents (table, graph,
-/// vector, queue, …). Referenced as a field type by the canonical SQL AST
+/// vector, queue, stream, …). Referenced as a field type by the canonical SQL AST
 /// (`CreateCollectionQuery`/`CreateTableQuery` and their builders), so it
 /// is re-homed here (ADR 0053, RQL Phase 2) to keep the AST free of a
 /// `reddb-server` leaf edge. The server's `crate::catalog` re-export shim
 /// keeps existing call-sites untouched.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CollectionModel {
     Table,
     Document,
@@ -29,7 +162,47 @@ pub enum CollectionModel {
     Vault,
     TimeSeries,
     Queue,
+    Stream,
     Metrics,
+}
+
+impl CollectionModel {
+    /// Canonical core model name under ADR 0087.
+    pub const fn core_name(self) -> &'static str {
+        match self {
+            Self::Table => "table",
+            Self::Document => "document",
+            Self::Graph => "graph",
+            Self::Vector => "vector",
+            Self::Kv | Self::Config | Self::Vault => "kv",
+            Self::TimeSeries | Self::Metrics => "timeseries",
+            Self::Queue => "queue",
+            Self::Stream => "stream",
+            Self::Hll => "hll",
+            Self::Sketch => "sketch",
+            Self::Filter => "filter",
+        }
+    }
+
+    /// Model-scoped profile name under ADR 0087.
+    pub const fn profile_name(self) -> &'static str {
+        match self {
+            Self::Config => "config",
+            Self::Vault => "vault",
+            Self::Metrics => "metrics",
+            Self::Table
+            | Self::Document
+            | Self::Graph
+            | Self::Vector
+            | Self::Kv
+            | Self::TimeSeries
+            | Self::Queue
+            | Self::Stream
+            | Self::Hll
+            | Self::Sketch
+            | Self::Filter => "standard",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

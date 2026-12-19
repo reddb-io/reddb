@@ -237,7 +237,12 @@ impl RedDBRuntime {
                     .hash_lookup(collection, &pocket, &key_bytes)
                 {
                     for candidate_id in candidates {
-                        let Some(entity) = self.inner.db.snapshot().store().get(collection, candidate_id)
+                        let Some(entity) = self
+                            .inner
+                            .db
+                            .snapshot()
+                            .store()
+                            .get(collection, candidate_id)
                         else {
                             continue;
                         };
@@ -986,7 +991,10 @@ impl RedDBRuntime {
             // concurrent submitters can't both bind to the same prev_hash —
             // the loser observes the advanced tip and gets 409 with the new
             // tip so it can retry.
-            let chain_mode = crate::runtime::blockchain_kind::try_is_chain(&store, &query.table)?;
+            let chain_mode = crate::runtime::blockchain_kind::try_is_chain_for_db(
+                &self.inner.db.snapshot(),
+                &query.table,
+            )?;
             let signed_mode =
                 crate::runtime::signed_writes_kind::try_is_signed(&store, &query.table)?;
             let _chain_lock_arc: Option<Arc<super::RmwRowLock>> = if chain_mode {
@@ -1488,7 +1496,9 @@ impl RedDBRuntime {
             #[cfg(not(target_family = "wasm"))]
             if capture_ids {
                 if let Some(outputs) = &outputs {
-                    crate::cluster::live_coordinator::record_insert_ids(outputs.iter().map(|o| o.id));
+                    crate::cluster::live_coordinator::record_insert_ids(
+                        outputs.iter().map(|o| o.id),
+                    );
                 }
             }
             if query.auto_embed.is_some() {
@@ -1523,10 +1533,20 @@ impl RedDBRuntime {
                     for row in &effective_rows {
                         if let Some(Value::Integer(n) | Value::BigInt(n)) = row.get(idx) {
                             if *n >= 0 {
-                                let _ = self.inner.db.snapshot().hypertables().route(&query.table, *n as u64);
+                                let _ = self
+                                    .inner
+                                    .db
+                                    .snapshot()
+                                    .hypertables()
+                                    .route(&query.table, *n as u64);
                             }
                         } else if let Some(Value::UnsignedInteger(n)) = row.get(idx) {
-                            let _ = self.inner.db.snapshot().hypertables().route(&query.table, *n);
+                            let _ = self
+                                .inner
+                                .db
+                                .snapshot()
+                                .hypertables()
+                                .route(&query.table, *n);
                         }
                     }
                 }
@@ -2589,7 +2609,12 @@ impl RedDBRuntime {
             )?;
         }
 
-        let _ = self.inner.db.snapshot().hypertables().route(collection, timestamp_ns);
+        let _ = self
+            .inner
+            .db
+            .snapshot()
+            .hypertables()
+            .route(collection, timestamp_ns);
 
         self.cdc_emit(
             crate::replication::cdc::ChangeOperation::Insert,
@@ -2625,8 +2650,8 @@ impl RedDBRuntime {
         // Issue #523 — blockchain collections are immutable. Reject before
         // RLS / RETURNING work so the operator sees a clean 409-mapped
         // error instead of a partially-applied mutation surface.
-        if crate::runtime::blockchain_kind::try_is_chain(
-            self.inner.db.snapshot().store().as_ref(),
+        if crate::runtime::blockchain_kind::try_is_chain_for_db(
+            &self.inner.db.snapshot(),
             &query.table,
         )? {
             return Err(RedDBError::InvalidOperation(format!(
@@ -3272,7 +3297,13 @@ impl RedDBRuntime {
         let mut admitted = Vec::with_capacity(ids.len());
         for id in ids {
             super::query_budget::charge(1)?;
-            if let Some(entity) = self.inner.db.snapshot().store().try_get(table, id, usize::MAX)? {
+            if let Some(entity) = self
+                .inner
+                .db
+                .snapshot()
+                .store()
+                .try_get(table, id, usize::MAX)?
+            {
                 let key = (table.to_string(), entity.logical_id());
                 if locks.get(&key).is_none_or(|owner| *owner == conn_id) {
                     admitted.push(id);
@@ -3822,8 +3853,8 @@ impl RedDBRuntime {
         let _constraint_guard = constraint_lock.as_ref().map(|lock| lock.lock());
         // Issue #523 — blockchain collections are immutable; see
         // execute_update for the same gate.
-        if crate::runtime::blockchain_kind::try_is_chain(
-            self.inner.db.snapshot().store().as_ref(),
+        if crate::runtime::blockchain_kind::try_is_chain_for_db(
+            &self.inner.db.snapshot(),
             &query.table,
         )? {
             return Err(RedDBError::InvalidOperation(format!(

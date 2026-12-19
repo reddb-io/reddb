@@ -59,6 +59,7 @@ fn probabilistic_collection_contract(
         description: None,
         description_generated: false,
         declared_model: model,
+        table_profile: crate::catalog::TableProfile::Standard,
         schema_mode: crate::catalog::SchemaMode::Dynamic,
         origin: crate::physical::ContractOrigin::Explicit,
         version: 1,
@@ -67,6 +68,7 @@ fn probabilistic_collection_contract(
         default_ttl_ms: None,
         vector_dimension: None,
         vector_metric: None,
+        vector_index_strategy: crate::catalog::VectorIndexStrategy::Standard,
         context_index_fields: Vec::new(),
         declared_columns: Vec::new(),
         table_def: None,
@@ -128,9 +130,9 @@ impl RedDBRuntime {
             let mut hlls =
                 probabilistic_write(&self.inner.probabilistic.hlls, "probabilistic HLL store");
             for entry in entries {
-                let Some(hll) = crate::storage::primitives::hyperloglog::HyperLogLog::from_bytes(
-                    entry.bytes,
-                ) else {
+                let Some(hll) =
+                    crate::storage::primitives::hyperloglog::HyperLogLog::from_bytes(entry.bytes)
+                else {
                     return Err(RedDBError::Internal(format!(
                         "invalid persisted HLL state for '{}'",
                         entry.name
@@ -392,7 +394,8 @@ impl RedDBRuntime {
             let _ = self.ensure_config_collection(collection);
             return;
         }
-        if entity_kind == "queue_meta" || collection == super::queue_storage_index::META_COLLECTION {
+        if entity_kind == "queue_meta" || collection == super::queue_storage_index::META_COLLECTION
+        {
             self.sync_replicated_queue_meta(entity_id);
             return;
         }
@@ -431,7 +434,9 @@ impl RedDBRuntime {
                 return;
             };
             match row.get_field("value") {
-                Some(Value::Blob(bytes)) => self.install_probabilistic_state(kind, &name, Some(bytes)),
+                Some(Value::Blob(bytes)) => {
+                    self.install_probabilistic_state(kind, &name, Some(bytes))
+                }
                 Some(Value::Null) => self.install_probabilistic_state(kind, &name, None),
                 _ => {}
             }
@@ -459,7 +464,13 @@ impl RedDBRuntime {
         kind: &str,
         reject_legacy_hex: bool,
     ) -> RedDBResult<Vec<ProbabilisticStateEntry>> {
-        let Some(manager) = self.inner.db.snapshot().store().get_collection("red.config") else {
+        let Some(manager) = self
+            .inner
+            .db
+            .snapshot()
+            .store()
+            .get_collection("red.config")
+        else {
             return Ok(Vec::new());
         };
         let mut latest: std::collections::HashMap<String, (u64, Option<Value>)> =
@@ -523,7 +534,13 @@ impl RedDBRuntime {
     }
 
     fn probabilistic_raw_encoding_marker(&self) -> RedDBResult<bool> {
-        let Some(manager) = self.inner.db.snapshot().store().get_collection("red.config") else {
+        let Some(manager) = self
+            .inner
+            .db
+            .snapshot()
+            .store()
+            .get_collection("red.config")
+        else {
             return Ok(false);
         };
         let mut latest: Option<(u64, bool)> = None;
@@ -793,14 +810,20 @@ impl RedDBRuntime {
             return Ok(());
         }
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .store()
             .append_probabilistic_delta_record(kind, operation, name, operands)
             .map_err(|err| RedDBError::Internal(format!("append probabilistic WAL delta: {err}")))
     }
 
     fn apply_replayed_probabilistic_deltas(&self) -> RedDBResult<()> {
-        let deltas = self.inner.db.snapshot().store().take_replayed_probabilistic_deltas();
+        let deltas = self
+            .inner
+            .db
+            .snapshot()
+            .store()
+            .take_replayed_probabilistic_deltas();
         // A later snapshot or drop replaces all prior state for that object.
         // Ignore earlier deltas: its persisted base may already reflect the
         // later operation, and sketch increments are not idempotent.
@@ -1078,7 +1101,8 @@ impl RedDBRuntime {
             .create_collection(name)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .save_collection_contract(probabilistic_collection_contract(name, model))
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         if let Some(tenant_id) = crate::runtime::impl_core::current_tenant() {
@@ -1088,7 +1112,8 @@ impl RedDBRuntime {
             );
         }
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .persist_metadata()
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         self.invalidate_result_cache();
@@ -1103,11 +1128,13 @@ impl RedDBRuntime {
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .remove_collection_contract(name)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .persist_metadata()
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         self.invalidate_result_cache();
@@ -1130,7 +1157,8 @@ impl RedDBRuntime {
 
         let Some(actual_model) = self
             .inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .collection_contract(&query.table)
             .map(|contract| contract.declared_model)
         else {
@@ -1294,8 +1322,7 @@ impl RedDBRuntime {
                             .map(|element| element.as_bytes().to_vec())
                             .collect(),
                     )?;
-                    if self.primary_replication().is_some() || self.has_cluster_coordinator()
-                    {
+                    if self.primary_replication().is_some() || self.has_cluster_coordinator() {
                         self.persist_probabilistic_blob(
                             PROB_HLL_STATE_PREFIX,
                             name,
@@ -1571,8 +1598,7 @@ impl RedDBRuntime {
                         name,
                         vec![element.as_bytes().to_vec(), count.to_le_bytes().to_vec()],
                     )?;
-                    if self.primary_replication().is_some() || self.has_cluster_coordinator()
-                    {
+                    if self.primary_replication().is_some() || self.has_cluster_coordinator() {
                         self.persist_probabilistic_blob(
                             PROB_SKETCH_STATE_PREFIX,
                             name,
@@ -1784,8 +1810,7 @@ impl RedDBRuntime {
                         name,
                         vec![element.as_bytes().to_vec()],
                     )?;
-                    if self.primary_replication().is_some() || self.has_cluster_coordinator()
-                    {
+                    if self.primary_replication().is_some() || self.has_cluster_coordinator() {
                         self.persist_probabilistic_blob(
                             PROB_FILTER_STATE_PREFIX,
                             name,
@@ -1833,8 +1858,7 @@ impl RedDBRuntime {
                         name,
                         vec![element.as_bytes().to_vec()],
                     )?;
-                    if self.primary_replication().is_some() || self.has_cluster_coordinator()
-                    {
+                    if self.primary_replication().is_some() || self.has_cluster_coordinator() {
                         self.persist_probabilistic_blob(
                             PROB_FILTER_STATE_PREFIX,
                             name,
@@ -2461,19 +2485,13 @@ mod recovery_tests {
 
         // Persist a versioned replicated row (`prob_version >= 2`) alongside a
         // stale unversioned row with a much higher raw EntityId (`3 << 48 | 999_999`).
-        let mut live_filter =
-            crate::storage::primitives::cuckoo_filter::CuckooFilter::new(1000);
+        let mut live_filter = crate::storage::primitives::cuckoo_filter::CuckooFilter::new(1000);
         assert!(live_filter.insert(b"evt-seed"));
         assert!(live_filter.insert(b"evt-sigkill"));
         runtime
-            .persist_probabilistic_collection_state(
-                "filter",
-                "ddl_filter",
-                &live_filter.as_bytes(),
-            )
+            .persist_probabilistic_collection_state("filter", "ddl_filter", &live_filter.as_bytes())
             .expect("persist versioned filter");
-        let empty_filter =
-            crate::storage::primitives::cuckoo_filter::CuckooFilter::new(1000);
+        let empty_filter = crate::storage::primitives::cuckoo_filter::CuckooFilter::new(1000);
         let stale_high_id = super::EntityId::new((3u64 << 48) | 999_999);
         let stale_entity = super::UnifiedEntity::new(
             stale_high_id,

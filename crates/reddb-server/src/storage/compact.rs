@@ -305,13 +305,21 @@ fn recover_paged_wal_inner(
             )?;
             store.remember_startup_xid_high_water_mark(high);
         }
+        let recovered_contracts =
+            crate::physical::PhysicalMetadataFile::load_for_data_path(&staged_source)
+                .map(|meta| meta.collection_contracts)
+                .unwrap_or_default();
         // Turbo WAL is an index projection, while the persisted entity owns
         // its content and metadata. Do not discard a vector that cannot be
         // rebuilt exactly from the recovered entities.
         for (collection, records) in store.replayed_turbo_inserts.lock().iter() {
             has_vector_cache = true;
             ensure(
-                crate::runtime::vector_turbo_kind::is_turbo(&store, collection),
+                crate::runtime::vector_turbo_kind::is_turbo_with_contracts(
+                    &recovered_contracts,
+                    &store,
+                    collection,
+                ),
                 "WAL vector collection is not a turbo collection",
             )?;
             for (id, vector) in records {
@@ -336,7 +344,7 @@ fn recover_paged_wal_inner(
                 )?;
             }
         }
-        has_vector_cache |= verify_turbo_snapshots(&staged_source, &store)?;
+        has_vector_cache |= verify_turbo_snapshots(&staged_source, &recovered_contracts, &store)?;
         probabilistic_deltas = store.take_replayed_probabilistic_deltas();
         store.persist()?;
     }
@@ -409,6 +417,7 @@ fn verify_wal_recovery_records(wal: &Path) -> Result<bool> {
 
 fn verify_turbo_snapshots(
     path: &Path,
+    contracts: &[crate::physical::CollectionContract],
     store: &crate::storage::unified::UnifiedStore,
 ) -> Result<bool> {
     let snapshots = f::support_dir_for(path).join("snapshots");
@@ -428,7 +437,7 @@ fn verify_turbo_snapshots(
             .and_then(|name| name.to_str())
             .ok_or("invalid turbo snapshot name")?;
         ensure(
-            crate::runtime::vector_turbo_kind::is_turbo(store, name),
+            crate::runtime::vector_turbo_kind::is_turbo_with_contracts(contracts, store, name),
             "snapshot has no turbo collection",
         )?;
         let length = entry.metadata()?.len();

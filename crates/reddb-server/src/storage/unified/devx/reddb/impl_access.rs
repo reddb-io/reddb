@@ -1523,7 +1523,7 @@ impl RedDB {
         &self,
         collection: &str,
     ) -> Option<Arc<crate::runtime::vector_turbo_kind::TurboCollectionState>> {
-        if !crate::runtime::vector_turbo_kind::is_turbo(&self.store, collection) {
+        if !crate::runtime::vector_turbo_kind::is_turbo_for_db(self, collection) {
             return None;
         }
         let map = self.turbo_collections();
@@ -1562,7 +1562,11 @@ impl RedDB {
         // synchronous lazy populate.
         #[cfg(target_family = "wasm")]
         if inserted_now {
-            crate::runtime::vector_turbo_kind::rebuild_and_publish(&self.store, collection, &handle);
+            crate::runtime::vector_turbo_kind::rebuild_and_publish(
+                &self.store,
+                collection,
+                &handle,
+            );
         }
         #[cfg(not(target_family = "wasm"))]
         if inserted_now {

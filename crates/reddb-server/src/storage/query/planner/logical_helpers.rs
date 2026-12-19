@@ -472,7 +472,7 @@ pub(crate) fn vector_access_path_hint(
 
     // Planning must not materialize TurboQuant state or start a rebuild worker.
     // Match the durable routing prerequisites checked by `turbo_state`.
-    let turbo_available = crate::runtime::vector_turbo_kind::is_turbo(&db.store(), collection)
+    let turbo_available = crate::runtime::vector_turbo_kind::is_turbo_for_db(db, collection)
         && db
             .collection_contract(collection)
             .is_some_and(|contract| contract.vector_dimension.is_some());

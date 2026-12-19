@@ -278,7 +278,8 @@ impl RedDBRuntime {
             QueryExpr::Table(t) => is_universal_query_source(&t.table),
             _ => false,
         };
-        let mut logical_plan = CanonicalPlanner::new(&self.inner.db.snapshot()).build(&plan.optimized);
+        let mut logical_plan =
+            CanonicalPlanner::new(&self.inner.db.snapshot()).build(&plan.optimized);
         self.apply_runtime_index_explain_hint(&plan.optimized, &mut logical_plan.root);
 
         Ok(RuntimeQueryExplain {
@@ -323,7 +324,12 @@ impl RedDBRuntime {
         table: &TableQuery,
     ) -> Option<(usize, usize)> {
         let spec = self.inner.db.snapshot().hypertables().get(&table.table)?;
-        let chunks = self.inner.db.snapshot().hypertables().show_chunks(&table.table);
+        let chunks = self
+            .inner
+            .db
+            .snapshot()
+            .hypertables()
+            .show_chunks(&table.table);
         if chunks.is_empty() {
             return None;
         }
@@ -857,14 +863,18 @@ impl RedDBRuntime {
         let snapshot = super::execution_context::capture_current_snapshot();
         let mut rls_cache = HashMap::new();
         let mut result = builder
-            .execute_filtered(&self.inner.db.snapshot().store(), snapshot.as_ref(), |entity| {
-                self.search_entity_allowed(
-                    entity.kind.collection(),
-                    entity,
-                    snapshot.as_ref(),
-                    &mut rls_cache,
-                )
-            })
+            .execute_filtered(
+                &self.inner.db.snapshot().store(),
+                snapshot.as_ref(),
+                |entity| {
+                    self.search_entity_allowed(
+                        entity.kind.collection(),
+                        entity,
+                        snapshot.as_ref(),
+                        &mut rls_cache,
+                    )
+                },
+            )
             .map_err(|err| RedDBError::Query(err.to_string()))?;
         for item in &mut result.matches {
             item.components.text_relevance = Some(item.score);
@@ -944,7 +954,8 @@ impl RedDBRuntime {
             };
             let metadata = self
                 .inner
-                .db.snapshot()
+                .db
+                .snapshot()
                 .store()
                 .get_metadata(collection, entity.id)
                 .unwrap_or_default();
@@ -3807,16 +3818,19 @@ impl RedDBRuntime {
         let _ = store.get_or_create_collection(ASK_AUDIT_COLLECTION);
         if self
             .inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .collection_contract(ASK_AUDIT_COLLECTION)
             .is_none()
         {
             self.inner
-                .db.snapshot()
+                .db
+                .snapshot()
                 .save_collection_contract(ask_audit_collection_contract())
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
             self.inner
-                .db.snapshot()
+                .db
+                .snapshot()
                 .persist_metadata()
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
@@ -3871,7 +3885,8 @@ impl RedDBRuntime {
             );
         }
         self.inner
-            .db.snapshot()
+            .db
+            .snapshot()
             .store()
             .insert_auto(
                 ASK_AUDIT_COLLECTION,
@@ -3944,7 +3959,13 @@ impl RedDBRuntime {
             .saturating_mul(86_400)
             .saturating_mul(1_000_000_000);
         let cutoff = (now_nanos as i128).saturating_sub(retention_nanos);
-        let Some(manager) = self.inner.db.snapshot().store().get_collection(ASK_AUDIT_COLLECTION) else {
+        let Some(manager) = self
+            .inner
+            .db
+            .snapshot()
+            .store()
+            .get_collection(ASK_AUDIT_COLLECTION)
+        else {
             return Ok(());
         };
         let expired = manager.query_all(|entity| {
@@ -3957,7 +3978,8 @@ impl RedDBRuntime {
         });
         for entity in expired {
             self.inner
-                .db.snapshot()
+                .db
+                .snapshot()
                 .store()
                 .delete(ASK_AUDIT_COLLECTION, entity.id)
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
@@ -4547,6 +4569,7 @@ fn ask_audit_collection_contract() -> crate::physical::CollectionContract {
         description: None,
         description_generated: false,
         declared_model: crate::catalog::CollectionModel::Table,
+        table_profile: crate::catalog::TableProfile::Standard,
         schema_mode: crate::catalog::SchemaMode::Dynamic,
         origin: crate::physical::ContractOrigin::Implicit,
         version: 1,
@@ -4555,6 +4578,7 @@ fn ask_audit_collection_contract() -> crate::physical::CollectionContract {
         default_ttl_ms: None,
         vector_dimension: None,
         vector_metric: None,
+        vector_index_strategy: crate::catalog::VectorIndexStrategy::Standard,
         context_index_fields: Vec::new(),
         declared_columns: Vec::new(),
         table_def: None,
