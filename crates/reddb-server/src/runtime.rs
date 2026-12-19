@@ -1447,6 +1447,8 @@ struct RuntimeInner {
     pending_commit_policies: parking_lot::Mutex<HashMap<u64, crate::replication::CommitPolicy>>,
     logical_publication: parking_lot::ReentrantMutex<()>,
     logical_allocated_lsn: std::sync::atomic::AtomicU64,
+    pending_outbox_lsns: parking_lot::Mutex<std::collections::BTreeSet<u64>>,
+    pending_outbox_cv: parking_lot::Condvar,
     /// Transaction-scoped table UPDATE CLAIM ownership.
     ///
     /// Keyed by `(collection, logical_row_id)` and valued by connection id.

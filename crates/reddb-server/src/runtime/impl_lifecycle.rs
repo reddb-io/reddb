@@ -626,6 +626,8 @@ impl RedDBRuntime {
                 pending_commit_policies: parking_lot::Mutex::new(HashMap::new()),
                 logical_publication: parking_lot::ReentrantMutex::new(()),
                 logical_allocated_lsn: std::sync::atomic::AtomicU64::new(0),
+                pending_outbox_lsns: parking_lot::Mutex::new(std::collections::BTreeSet::new()),
+                pending_outbox_cv: parking_lot::Condvar::new(),
                 pending_claim_locks: parking_lot::RwLock::new(HashMap::new()),
                 queue_wait_registry: std::sync::Arc::new(
                     crate::runtime::queue_wait_registry::QueueWaitRegistry::new(),
