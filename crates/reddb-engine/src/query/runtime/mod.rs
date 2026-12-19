@@ -15,6 +15,7 @@ pub(in crate::query) mod sql_json;
 pub mod table_plan;
 pub mod temporal;
 pub mod text;
+pub mod uuid_gen;
 pub mod value_functions;
 pub mod values;
 

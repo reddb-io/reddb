@@ -256,6 +256,10 @@ pub fn evaluate_value_function_with_host<H: ValueFunctionHost>(
         "NOW" | "CURRENT_TIMESTAMP" => Some(Value::TimestampMs(host.current_unix_ms())),
         "CURRENT_DATE" => Some(Value::Date((host.current_unix_ms() / 86_400_000) as i32)),
         "CURRENT_TIME" => Some(Value::Time(time_ms_since_midnight(host.current_unix_ms()))),
+        "UUIDV7" | "UUID_V7" => Some(Value::Uuid(super::uuid_gen::generate_uuid_v7(
+            host.current_unix_ms().max(0) as u64,
+        ))),
+        "GEN_RANDOM_UUID" => Some(Value::Uuid(super::uuid_gen::generate_uuid_v4())),
         "TIME_BUCKET" => {
             let bucket_ns = time_bucket_duration(args.first()?)?;
             let timestamp_ns = args.get(1).and_then(value_to_bucket_timestamp_ns)?;

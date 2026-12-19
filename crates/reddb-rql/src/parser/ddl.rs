@@ -1475,13 +1475,22 @@ impl<'a> Parser<'a> {
                         self.position(),
                     ));
                 }
-                def.generated = Some(self.parse_schema_expression()?);
-                if !self.consume_ident_ci("STORED")? {
-                    return Err(ParseError::new(
-                        "generated columns currently require STORED",
-                        self.position(),
-                    ));
+                let source = self.parse_schema_expression_source()?;
+                let is_virtual = if self.consume_ident_ci("STORED")? {
+                    false
+                } else if self.consume_ident_ci("VIRTUAL")? {
+                    true
+                } else {
+                    // PostgreSQL 18 default: VIRTUAL when storage kind is omitted.
+                    true
+                };
+                let expr = if is_virtual {
+                    crate::schema_expression::SchemaExpression::parse_virtual(source)
+                } else {
+                    crate::schema_expression::SchemaExpression::parse(source)
                 }
+                .map_err(|error| ParseError::new(error, self.position()))?;
+                def.generated = Some(expr);
             } else if self.consume_ident_ci("CHECK")? {
                 if def.check.is_some() {
                     return Err(ParseError::new(
@@ -1544,6 +1553,12 @@ impl<'a> Parser<'a> {
     fn parse_schema_expression(
         &mut self,
     ) -> Result<crate::schema_expression::SchemaExpression, ParseError> {
+        let source = self.parse_schema_expression_source()?;
+        crate::schema_expression::SchemaExpression::parse(source)
+            .map_err(|error| ParseError::new(error, self.position()))
+    }
+
+    fn parse_schema_expression_source(&mut self) -> Result<String, ParseError> {
         self.expect(Token::LParen)?;
         let start = self.current.start.offset as usize;
         let mut depth = 1usize;
@@ -1576,10 +1591,7 @@ impl<'a> Parser<'a> {
         }
         let end = self.current.start.offset as usize;
         self.expect(Token::RParen)?;
-        crate::schema_expression::SchemaExpression::parse(
-            self.lexer.source()[start..end].to_string(),
-        )
-        .map_err(|error| ParseError::new(error, self.position()))
+        Ok(self.lexer.source()[start..end].to_string())
     }
 
     /// Parse a SQL scalar/multi-word type without trailing PostgreSQL `[]`
@@ -1690,6 +1702,16 @@ impl<'a> Parser<'a> {
             self.expect(Token::LParen)?;
             self.expect(Token::RParen)?;
             return Ok(("CURRENT_TIMESTAMP".to_string(), true));
+        }
+        if self.consume_ident_ci("UUIDV7")? || self.consume_ident_ci("UUID_V7")? {
+            self.expect(Token::LParen)?;
+            self.expect(Token::RParen)?;
+            return Ok(("UUIDV7()".to_string(), false));
+        }
+        if self.consume_ident_ci("GEN_RANDOM_UUID")? {
+            self.expect(Token::LParen)?;
+            self.expect(Token::RParen)?;
+            return Ok(("GEN_RANDOM_UUID()".to_string(), false));
         }
         Ok((self.parse_literal_string_for_ddl()?, false))
     }

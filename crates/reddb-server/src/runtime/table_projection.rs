@@ -125,10 +125,10 @@ pub(super) fn eligible(rt: &RedDBRuntime, c: &CollectionContract, rows: usize) -
         && !super::is_system_schema_name(&c.name)
         && !c.timestamps_enabled
         && c.default_ttl_ms.is_none()
-        && !c
-            .declared_columns
-            .iter()
-            .any(|col| col.data_type.eq_ignore_ascii_case("secret"))
+        && !c.declared_columns.iter().any(|col| {
+            col.data_type.eq_ignore_ascii_case("secret")
+                || col.generated.as_ref().is_some_and(|expr| expr.is_virtual())
+        })
         && !db.collection_has_timed_visibility(&c.name)
         && !rt.is_rls_enabled(&c.name)
         && rt.tenant_column(&c.name).is_none()

@@ -1945,6 +1945,7 @@ mod impl_ddl;
 pub(crate) mod impl_login_protection;
 mod impl_sql_set_operations;
 mod row_reservation;
+pub(crate) mod virtual_columns;
 pub(crate) use impl_ddl::is_system_schema_name;
 mod impl_dml;
 mod impl_dml_batch;

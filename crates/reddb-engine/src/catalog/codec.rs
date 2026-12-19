@@ -437,7 +437,7 @@ pub fn declared_column_contract_to_persisted(
         generated: column
             .generated
             .as_ref()
-            .map(|expression| expression.source().to_string()),
+            .map(reddb_rql::schema_expression::SchemaExpression::to_persisted),
         check: column
             .check
             .as_ref()
@@ -468,7 +468,7 @@ pub fn declared_column_contract_from_persisted(
         default: column.default,
         generated: column
             .generated
-            .map(reddb_rql::schema_expression::SchemaExpression::parse)
+            .map(reddb_rql::schema_expression::SchemaExpression::parse_persisted)
             .transpose()
             .map_err(invalid_data)?,
         check: column

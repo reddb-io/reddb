@@ -1136,6 +1136,43 @@ fn dispatch_function(name: &str, args: &[Value]) -> Result<Value, EvalError> {
         }),
         "DEGREES" => unary_math(name, args, |x| Ok(x.to_degrees())),
         "RADIANS" => unary_math(name, args, |x| Ok(x.to_radians())),
+        "ROUND" => unary_math(name, args, |x| Ok(x.round())),
+        "FLOOR" => unary_math(name, args, |x| Ok(x.floor())),
+        "CEIL" => unary_math(name, args, |x| Ok(x.ceil())),
+        "GEO_DISTANCE" | "HAVERSINE" => {
+            let coords = match args {
+                [Value::GeoPoint(lat1, lon1), Value::GeoPoint(lat2, lon2)] => Some((
+                    crate::geo::micro_to_deg(*lat1),
+                    crate::geo::micro_to_deg(*lon1),
+                    crate::geo::micro_to_deg(*lat2),
+                    crate::geo::micro_to_deg(*lon2),
+                )),
+                [a, b, c, d] => {
+                    let f = |v: &Value| match v {
+                        Value::Float(x) => Some(*x),
+                        Value::Integer(x) | Value::BigInt(x) => Some(*x as f64),
+                        Value::UnsignedInteger(x) => Some(*x as f64),
+                        _ => None,
+                    };
+                    match (f(a), f(b), f(c), f(d)) {
+                        (Some(lat1), Some(lon1), Some(lat2), Some(lon2)) => {
+                            Some((lat1, lon1, lat2, lon2))
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            match coords {
+                Some((lat1, lon1, lat2, lon2)) => Ok(Value::Float(crate::geo::haversine_km(
+                    lat1, lon1, lat2, lon2,
+                ))),
+                None => Err(EvalError::UnknownFunction {
+                    name: name.to_string(),
+                    args: args.iter().map(Value::data_type).collect(),
+                }),
+            }
+        }
         "PI" => checked_math_result(name, std::f64::consts::PI),
         // Functions whose runtime body the slice doesn't yet cover
         // surface as UnknownFunction with the resolved arg types so

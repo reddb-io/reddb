@@ -303,6 +303,10 @@ pub const FUNCTION_CATALOG: &[FunctionEntry] = &[
     volatile("NOW", ARGS_NONE, DataType::TimestampMs),
     volatile("CURRENT_TIMESTAMP", ARGS_NONE, DataType::TimestampMs),
     volatile("CURRENT_DATE", ARGS_NONE, DataType::Date),
+    // RFC 9562 time-ordered UUIDv7 (monotonic sub-ms counter) + random UUIDv4.
+    volatile("UUIDV7", ARGS_NONE, DataType::Uuid),
+    volatile("UUID_V7", ARGS_NONE, DataType::Uuid),
+    volatile("GEN_RANDOM_UUID", ARGS_NONE, DataType::Uuid),
     // Phase 2.5.3 multi-tenancy + PG session identity scalars. Marked
     // Volatile so the planner cannot constant-fold them across rows
     // — the thread-local value is hot-swappable per statement.

@@ -1627,7 +1627,19 @@ impl RedDBRuntime {
                 if let (Some(items), Some(snaps), Some(outputs)) =
                     (returning, returning_snapshots.take(), outputs.as_ref())
                 {
-                    let snaps = row_insert_returning_snapshots(outputs, snaps);
+                    let mut snaps = row_insert_returning_snapshots(outputs, snaps);
+                    if let Some(contract) = contract.as_ref() {
+                        if super::virtual_columns::contract_has_virtual_generated_columns(contract)
+                        {
+                            for snap in &mut snaps {
+                                let virtuals = reddb_engine::catalog::enforcement::evaluate_virtual_generated_columns(
+                                    contract, snap,
+                                )
+                                .map_err(|err| RedDBError::Query(err.to_string()))?;
+                                snap.extend(virtuals);
+                            }
+                        }
+                    }
                     let mut result = build_returning_result(items, &snaps, Some(outputs));
                     result
                         .records

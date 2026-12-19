@@ -7,6 +7,7 @@ use reddb_types::{DataType, Value};
 use std::collections::HashMap;
 
 mod expressions;
+pub use expressions::evaluate_virtual_generated_columns;
 
 #[derive(Debug)]
 pub enum ContractError {
@@ -1100,6 +1101,28 @@ fn column_default_value(
     let Some(default) = &column.default else {
         return Ok(None);
     };
+    if (default == "UUIDV7()" || default == "GEN_RANDOM_UUID()")
+        && matches!(column.data_type, DataType::Uuid | DataType::Text)
+        && contract
+            .table_def
+            .as_ref()
+            .and_then(|table| table.get_column(&column.name))
+            .and_then(|definition| definition.metadata.get("default_expression"))
+            .is_some_and(|expression| expression == "UUIDV7" || expression == "GEN_RANDOM_UUID")
+    {
+        let bytes = if default == "UUIDV7()" {
+            crate::query::runtime::uuid_gen::generate_uuid_v7(default_time_ms.max(0) as u64)
+        } else {
+            crate::query::runtime::uuid_gen::generate_uuid_v4()
+        };
+        return Ok(Some(if column.data_type == DataType::Uuid {
+            Value::Uuid(bytes)
+        } else {
+            Value::Text(std::sync::Arc::from(
+                crate::query::runtime::uuid_gen::format_uuid_bytes(&bytes),
+            ))
+        }));
+    }
     if default == "CURRENT_TIMESTAMP"
         && contract
             .table_def
