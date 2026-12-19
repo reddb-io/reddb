@@ -402,11 +402,72 @@ async fn redwire_execution_permit(
     use crate::transport::execution_admission::ExecutionAdmissionError;
 
     let admission = runtime.execution_admission();
+    if let Some(permit) = admission.try_acquire_classified(false) {
+        return Ok(permit);
+    }
     match tokio::time::timeout(runtime.execution_queue_timeout(), admission.acquire()).await {
         Ok(Ok(permit)) => Ok(permit),
         Ok(Err(ExecutionAdmissionError::QueueFull)) => Err(RedWireExecutionError::QueueFull),
         Ok(Err(ExecutionAdmissionError::Closed)) => Err(RedWireExecutionError::Closed),
         Err(_) => Err(RedWireExecutionError::QueueTimeout),
+    }
+}
+
+fn contains_ascii_ci(haystack: &[u8], needle_upper: &[u8]) -> bool {
+    if needle_upper.is_empty() || haystack.len() < needle_upper.len() {
+        return false;
+    }
+    haystack.windows(needle_upper.len()).any(|w| {
+        w.iter()
+            .zip(needle_upper)
+            .all(|(a, b)| a.to_ascii_uppercase() == *b)
+    })
+}
+
+/// Returns true for commands that may intentionally park or run for long spans
+/// (e.g. `QUEUE READ ... WAIT`, `VACUUM`, `BACKUP`, `RESTORE`, `ASK`), which
+/// should stay on `spawn_blocking` with a dedicated `ExecutionTicket`.
+fn redwire_query_may_park(frame: &Frame) -> bool {
+    let bytes = match frame.kind {
+        MessageKind::Query => frame.payload.as_slice(),
+        MessageKind::QueryWithParams => {
+            if frame.payload.len() < 4 {
+                return false;
+            }
+            let sql_len = u32::from_le_bytes([
+                frame.payload[0],
+                frame.payload[1],
+                frame.payload[2],
+                frame.payload[3],
+            ]) as usize;
+            frame
+                .payload
+                .get(4..4usize.saturating_add(sql_len))
+                .unwrap_or(&frame.payload)
+        }
+        _ => return false,
+    };
+    contains_ascii_ci(bytes, b"WAIT")
+        || contains_ascii_ci(bytes, b"VACUUM")
+        || contains_ascii_ci(bytes, b"BACKUP")
+        || contains_ascii_ci(bytes, b"RESTORE")
+        || contains_ascii_ci(bytes, b"ASK ")
+        || contains_ascii_ci(bytes, b"ASK\t")
+}
+
+fn can_run_redwire_inline() -> bool {
+    #[cfg(test)]
+    {
+        false
+    }
+    #[cfg(not(test))]
+    {
+        tokio::runtime::Handle::try_current().is_ok_and(|h| {
+            matches!(
+                h.runtime_flavor(),
+                tokio::runtime::RuntimeFlavor::MultiThread
+            )
+        })
     }
 }
 
@@ -496,6 +557,7 @@ where
     // module's execution scope for this connection's queries.
     let mut stream_session: Option<crate::wire::listener::BulkStreamSession> = None;
     let mut prepared_stmts = crate::wire::listener::PreparedStatements::default();
+    let fast_watchdog = runtime.execution_watchdog().register_fast_slot("RedWire");
 
     // After handshake, split the socket so reads and writes are
     // independent: this is what makes RedWire multiplex (PRD #759
@@ -503,7 +565,8 @@ where
     // their chunks back to the client without contending on the
     // reader side. All outbound bytes are routed through an
     // bounded, byte-admitted mpsc; one drain task writes complete frames.
-    let (mut reader, writer) = tokio::io::split(stream);
+    let (reader, writer) = tokio::io::split(stream);
+    let mut reader = tokio::io::BufReader::with_capacity(8192, reader);
     let (out_tx, out_rx) = mpsc::channel::<bytes::Bytes>(OUTBOUND_QUEUE_FRAMES);
     let out_tx = super::output_stream::FrameTx::new(out_tx, Arc::clone(&runtime));
     let _writer_task = out_tx.spawn_writer(out_rx, writer);
@@ -614,9 +677,6 @@ where
                 | MessageKind::QueryBinary
                 | MessageKind::ExecutePrepared
         ) {
-            // The synchronous engine can park on QUEUE READ WAIT. Keep
-            // it off Tokio's I/O workers, and install its thread-local
-            // security/transaction context on the blocking worker itself.
             let permit = match redwire_execution_permit(runtime.as_ref()).await {
                 Ok(permit) => permit,
                 Err(error) => {
@@ -624,10 +684,6 @@ where
                     continue;
                 }
             };
-            let task_runtime = Arc::clone(&runtime);
-            let connection = Arc::clone(&connection);
-            let statements = std::mem::take(&mut prepared_stmts);
-            let browser_login = session.browser_login.clone();
             let role = session.role;
             let correlation_id = frame.correlation_id;
             let cancellation = matches!(
@@ -635,6 +691,81 @@ where
                 MessageKind::Query | MessageKind::QueryWithParams
             )
             .then(|| session_cancellation.clone());
+
+            // Fast inline path on multi-threaded Tokio runtimes: avoids the
+            // per-query `spawn_blocking` thread hop, `tokio::spawn(enforce_deadline)`
+            // timer registration, and `Arc`/`PreparedStatements` moves while keeping
+            // admission permits, cancellation, and `/health/ready` watchdog safety.
+            if session.browser_login.is_none()
+                && !redwire_query_may_park(&frame)
+                && can_run_redwire_inline()
+            {
+                let response = tokio::task::block_in_place(|| {
+                    let _permit = permit;
+                    let _watchdog = fast_watchdog.arm(runtime.execution_queue_timeout());
+                    let _cancellation_scope =
+                        cancellation.map(|cancellation| cancellation.install());
+                    execute_with_redwire_context(&operation_context, role, || match frame.kind {
+                        MessageKind::Query => QueryResponse::Frame(run_query(
+                            runtime.as_ref(),
+                            prepared_stmts.registry(),
+                            &frame,
+                        )),
+                        MessageKind::QueryWithParams => {
+                            QueryResponse::Frame(run_query_with_params(
+                                runtime.as_ref(),
+                                prepared_stmts.registry(),
+                                &frame,
+                            ))
+                        }
+                        MessageKind::QueryBinary => {
+                            match crate::wire::listener::handle_query_binary_or_moved(
+                                runtime.as_ref(),
+                                &frame.payload,
+                            ) {
+                                Ok(legacy) => QueryResponse::Legacy(legacy, frame.correlation_id),
+                                Err(moved) => {
+                                    QueryResponse::Frame(reddb_wire::build_moved_redirect_frame(
+                                        frame.correlation_id,
+                                        &moved,
+                                    ))
+                                }
+                            }
+                        }
+                        MessageKind::ExecutePrepared => {
+                            match crate::wire::listener::handle_execute_prepared_or_moved(
+                                runtime.as_ref(),
+                                &frame.payload,
+                                &prepared_stmts,
+                            ) {
+                                Ok(legacy) => QueryResponse::Legacy(legacy, frame.correlation_id),
+                                Err(moved) => {
+                                    QueryResponse::Frame(reddb_wire::build_moved_redirect_frame(
+                                        frame.correlation_id,
+                                        &moved,
+                                    ))
+                                }
+                            }
+                        }
+                        _ => unreachable!("only query frames enter the dispatcher"),
+                    })
+                });
+                match response {
+                    QueryResponse::Frame(reply) => queue_send(&out_tx, reply).await?,
+                    QueryResponse::Legacy(legacy, corr) => {
+                        out_tx.send_legacy_response(legacy, corr).await?;
+                    }
+                }
+                continue;
+            }
+
+            // The synchronous engine can park on QUEUE READ WAIT. Keep
+            // it off Tokio's I/O workers, and install its thread-local
+            // security/transaction context on the blocking worker itself.
+            let task_runtime = Arc::clone(&runtime);
+            let connection = Arc::clone(&connection);
+            let statements = std::mem::take(&mut prepared_stmts);
+            let browser_login = session.browser_login.clone();
             let result = redwire_spawn_blocking_with_ticket(
                 runtime.as_ref(),
                 permit,
@@ -824,18 +955,36 @@ where
                 }
             }
             MessageKind::TypedInsert => {
-                let task_runtime = Arc::clone(&runtime);
                 let role = session.role;
                 let correlation_id = frame.correlation_id;
-                let result = redwire_spawn_blocking(runtime.as_ref(), move || {
-                    execute_with_redwire_context(&operation_context, role, || {
-                        run_typed_insert(&task_runtime, &frame)
+                if can_run_redwire_inline() {
+                    let permit = match redwire_execution_permit(runtime.as_ref()).await {
+                        Ok(permit) => permit,
+                        Err(error) => {
+                            send_execution_error(&out_tx, correlation_id, error).await?;
+                            continue;
+                        }
+                    };
+                    let response = tokio::task::block_in_place(|| {
+                        let _permit = permit;
+                        let _watchdog = fast_watchdog.arm(runtime.execution_queue_timeout());
+                        execute_with_redwire_context(&operation_context, role, || {
+                            run_typed_insert(runtime.as_ref(), &frame)
+                        })
+                    });
+                    queue_send(&out_tx, response).await?;
+                } else {
+                    let task_runtime = Arc::clone(&runtime);
+                    let result = redwire_spawn_blocking(runtime.as_ref(), move || {
+                        execute_with_redwire_context(&operation_context, role, || {
+                            run_typed_insert(&task_runtime, &frame)
+                        })
                     })
-                })
-                .await;
-                match result {
-                    Ok(response) => queue_send(&out_tx, response).await?,
-                    Err(error) => send_execution_error(&out_tx, correlation_id, error).await?,
+                    .await;
+                    match result {
+                        Ok(response) => queue_send(&out_tx, response).await?,
+                        Err(error) => send_execution_error(&out_tx, correlation_id, error).await?,
+                    }
                 }
             }
             MessageKind::BulkInsertBinary => {
@@ -2092,8 +2241,7 @@ fn run_typed_insert(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
         }
     }
 
-    let id = format!("\"{}\"", output.id.raw());
-    let payload = encode_bulk_ok_payload_from_json_id_literals(1, [id]);
+    let payload = format!("{{\"affected\":1,\"ids\":[\"{}\"]}}", output.id.raw()).into_bytes();
     build_dispatch_reply_frame(frame.correlation_id, MessageKind::BulkOk, payload)
 }
 

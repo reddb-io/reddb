@@ -397,8 +397,23 @@ impl FrameTx {
                 biased;
                 _ = failed.wait_for(|value| *value) => {},
                 _ = async {
-                    while let Some(bytes) = receiver.recv().await {
-                        if writer.write_all(&bytes).await.is_err() {
+                    let mut batch = Vec::new();
+                    while let Some(first) = receiver.recv().await {
+                        if let Ok(second) = receiver.try_recv() {
+                            batch.clear();
+                            batch.extend_from_slice(&first);
+                            batch.extend_from_slice(&second);
+                            while batch.len() < 64 * 1024 {
+                                match receiver.try_recv() {
+                                    Ok(next) => batch.extend_from_slice(&next),
+                                    Err(_) => break,
+                                }
+                            }
+                            if writer.write_all(&batch).await.is_err() {
+                                failure.send_replace(true);
+                                break;
+                            }
+                        } else if writer.write_all(&first).await.is_err() {
                             failure.send_replace(true);
                             break;
                         }
