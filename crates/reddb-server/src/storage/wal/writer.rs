@@ -236,6 +236,8 @@ pub struct WalWriter<V: Vfs = StdVfs> {
     /// True if `FS_NOCOW_FL` was successfully applied on a fresh Btrfs WAL file
     /// (or not needed because the filesystem is non-CoW).
     fua_effective: bool,
+    /// Optional hardware-tuned V4 preallocation growth cap (`AutoTuningPlan::wal_prealloc_bytes`).
+    prealloc_target_bytes: Option<u64>,
     #[cfg(test)]
     last_sync_method: Option<WalSyncMethod>,
 }
@@ -252,6 +254,15 @@ impl WalWriter<StdVfs> {
     pub fn open_preallocated<P: AsRef<Path>>(path: P) -> io::Result<Self> {
         Self::open_preallocated_with_vfs(StdVfs, path)
     }
+
+    /// Open a V4 preallocated WAL with an explicit hardware-tuned growth cap
+    /// (e.g. from `AutoTuningPlan::wal_prealloc_bytes`).
+    pub fn open_preallocated_with_target<P: AsRef<Path>>(
+        path: P,
+        prealloc_target_bytes: Option<u64>,
+    ) -> io::Result<Self> {
+        Self::open_impl(StdVfs, path.as_ref(), true, prealloc_target_bytes)
+    }
 }
 
 impl<V: Vfs> WalWriter<V> {
@@ -262,13 +273,13 @@ impl<V: Vfs> WalWriter<V> {
 
     /// Open a WAL file through `vfs`. Creates it if it doesn't exist.
     pub fn open_with_vfs<P: AsRef<Path>>(vfs: V, path: P) -> io::Result<Self> {
-        Self::open_impl(vfs, path.as_ref(), false)
+        Self::open_impl(vfs, path.as_ref(), false, None)
     }
 
     /// Open a WAL file through `vfs` using V4 preallocated fixed-VDL mode for
     /// new files (or existing V4 files).
     pub fn open_preallocated_with_vfs<P: AsRef<Path>>(vfs: V, path: P) -> io::Result<Self> {
-        Self::open_impl(vfs, path.as_ref(), true)
+        Self::open_impl(vfs, path.as_ref(), true, None)
     }
 
     fn zero_fill_range(raw: &mut V::File, start: u64, end: u64) -> io::Result<()> {
@@ -348,7 +359,12 @@ impl<V: Vfs> WalWriter<V> {
         Ok(position)
     }
 
-    fn open_impl(vfs: V, path: &Path, prefer_v4: bool) -> io::Result<Self> {
+    fn open_impl(
+        vfs: V,
+        path: &Path,
+        prefer_v4: bool,
+        prealloc_target_bytes: Option<u64>,
+    ) -> io::Result<Self> {
         let fs_profile = vfs.fs_profile(path);
         // On CoW filesystems (ZFS/APFS/ReFS), network mounts (NFS/SMB),
         // FAT32/exFAT, and overlayfs, do not blindly open with O_DSYNC /
@@ -416,7 +432,12 @@ impl<V: Vfs> WalWriter<V> {
                 // free space. Sync a short extent before relying on write-through
                 // overwrites and defer growth until an append actually needs it.
                 if !fs_profile.is_volatile
-                    && existing_len < Self::capped_prealloc_size(&fs_profile, logical_end)
+                    && existing_len
+                        < Self::capped_prealloc_size(
+                            &fs_profile,
+                            logical_end,
+                            prealloc_target_bytes,
+                        )
                 {
                     raw.sync_all()?;
                 }
@@ -453,6 +474,7 @@ impl<V: Vfs> WalWriter<V> {
             vfs,
             path: path.to_path_buf(),
             fua_effective,
+            prealloc_target_bytes,
             #[cfg(test)]
             last_sync_method: None,
         };
@@ -485,8 +507,12 @@ impl<V: Vfs> WalWriter<V> {
         )
     }
 
-    fn capped_prealloc_size(fs_profile: &reddb_file::FsProfile, needed_end: u64) -> u64 {
-        let base = reddb_file::next_prealloc_wal_size(needed_end);
+    fn capped_prealloc_size(
+        fs_profile: &reddb_file::FsProfile,
+        needed_end: u64,
+        prealloc_target_bytes: Option<u64>,
+    ) -> u64 {
+        let base = reddb_file::next_prealloc_wal_size_with_cap(needed_end, prealloc_target_bytes);
         let Some(cap) = fs_profile.recommended_wal_prealloc_cap else {
             return base;
         };
@@ -510,7 +536,8 @@ impl<V: Vfs> WalWriter<V> {
             return Ok(());
         }
         self.file.flush()?;
-        let target = Self::capped_prealloc_size(&self.fs_profile, needed_end);
+        let target =
+            Self::capped_prealloc_size(&self.fs_profile, needed_end, self.prealloc_target_bytes);
         // A partial zero fill can leave the cursor beyond the append frontier.
         let result = self.extend_v4(self.synced_vdl_len, target, self.current_lsn);
         self.file.record_write_result(result)
@@ -633,7 +660,11 @@ impl<V: Vfs> WalWriter<V> {
             && self.file.get_ref().is_write_through()
         {
             self.file.flush()?;
-            let target = Self::capped_prealloc_size(&self.fs_profile, needed_end);
+            let target = Self::capped_prealloc_size(
+                &self.fs_profile,
+                needed_end,
+                self.prealloc_target_bytes,
+            );
             if let Ok(mut buffered) = self.open_buffered() {
                 let result = (|| -> io::Result<()> {
                     buffered.seek(SeekFrom::Start(record_lsn))?;

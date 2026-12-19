@@ -10,6 +10,9 @@ use serde::{Deserialize, Serialize};
 
 pub const SUPPORT_DIR_SUFFIX: &str = "red";
 pub const UNIFIED_WAL_EXTENSION: &str = "rdb-uwal";
+/// Maximum number of parallel striped main-WAL lanes (`lane 0` through
+/// `lane MAX_WAL_LANES - 1`). Matches `AutoTuningPlan::wal_lanes` upper bound.
+pub const MAX_WAL_LANES: usize = 4;
 pub const LOGICAL_WAL_SUFFIX: &str = "logical.wal";
 pub const TEMP_EXTENSION: &str = "rdb-tmp";
 pub const ATOMIC_TEMP_EXTENSION: &str = "tmp";
@@ -406,6 +409,34 @@ pub fn unified_wal_path_in(support_dir: &Path, data_path: &Path) -> PathBuf {
     support_dir
         .join("wal")
         .join(sidecar_file_name(data_path, UNIFIED_WAL_EXTENSION))
+}
+
+/// Derive the on-disk path for striped main-WAL lane `lane` from the primary
+/// lane-0 WAL path (`*.rdb-uwal` or explicit path).
+///
+/// Lane `0` always resolves to `primary_wal_path` unchanged so single-lane
+/// databases remain 100% byte- and path-compatible with existing tooling.
+/// Secondary lanes (`1..MAX_WAL_LANES`) sit alongside lane 0 with a
+/// deterministic `.lane{n}` suffix (e.g. `main.rdb-uwal.lane1`).
+pub fn unified_wal_lane_path(primary_wal_path: &Path, lane: usize) -> PathBuf {
+    if lane == 0 {
+        return primary_wal_path.to_path_buf();
+    }
+    let mut os = primary_wal_path.as_os_str().to_os_string();
+    os.push(format!(".lane{lane}"));
+    PathBuf::from(os)
+}
+
+/// Derive the atomic temporary rewrite path used when checkpoint retention
+/// compacts a WAL lane file in place.
+pub fn unified_wal_retain_temp_path(
+    wal_path: &Path,
+    instance_id: impl std::fmt::Display,
+    seq: u64,
+) -> Option<PathBuf> {
+    let mut name = wal_path.file_name()?.to_os_string();
+    name.push(format!(".{instance_id}.{seq}.runtime.tmp"));
+    Some(wal_path.with_file_name(name))
 }
 
 pub fn store_commit_coord_temp_wal_path(
@@ -922,6 +953,16 @@ mod tests {
         assert_eq!(
             unified_wal_path(path),
             PathBuf::from("/var/lib/reddb/main.rdb-uwal")
+        );
+        let primary_wal = unified_wal_path(path);
+        assert_eq!(unified_wal_lane_path(&primary_wal, 0), primary_wal);
+        assert_eq!(
+            unified_wal_lane_path(&primary_wal, 1),
+            PathBuf::from("/var/lib/reddb/main.rdb-uwal.lane1")
+        );
+        assert_eq!(
+            unified_wal_lane_path(&primary_wal, 3),
+            PathBuf::from("/var/lib/reddb/main.rdb-uwal.lane3")
         );
         assert_eq!(
             store_commit_coord_temp_wal_path(Path::new("/tmp"), "burst", 7, 99),

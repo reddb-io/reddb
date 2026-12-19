@@ -145,6 +145,10 @@ pub struct UnifiedStoreConfig {
     pub resident_memory_bytes_max: Option<u64>,
     /// Pending until the native pager has locked and validated the header.
     pub automatic_resident_bytes: Option<u64>,
+    /// Number of striped parallel main-WAL lanes (`1..=4`). `None` defaults to 1.
+    pub wal_lanes: Option<usize>,
+    /// Target preallocated V4 WAL growth cap in bytes.
+    pub wal_prealloc_bytes: Option<u64>,
 }
 
 impl Default for UnifiedStoreConfig {
@@ -164,6 +168,8 @@ impl Default for UnifiedStoreConfig {
             page_cache_slots: None,
             resident_memory_bytes_max: None,
             automatic_resident_bytes: None,
+            wal_lanes: None,
+            wal_prealloc_bytes: None,
         }
     }
 }
@@ -205,6 +211,18 @@ impl UnifiedStoreConfig {
     /// Set max cross-references
     pub fn with_max_refs(mut self, max: usize) -> Self {
         self.max_cross_refs = max;
+        self
+    }
+
+    /// Configure striped parallel main-WAL lane count (`1..=MAX_WAL_LANES`).
+    pub fn with_wal_lanes(mut self, lanes: usize) -> Self {
+        self.wal_lanes = Some(lanes.clamp(1, reddb_file::MAX_WAL_LANES));
+        self
+    }
+
+    /// Configure hardware-tuned V4 WAL preallocation target cap in bytes.
+    pub fn with_wal_prealloc_bytes(mut self, bytes: u64) -> Self {
+        self.wal_prealloc_bytes = Some(bytes);
         self
     }
 }

@@ -52,11 +52,15 @@ struct QueueState {
     recent_writers: Option<(usize, std::time::Instant)>,
 }
 
+#[repr(align(64))]
+#[derive(Default)]
+struct CachePaddedAtomicU64(std::sync::atomic::AtomicU64);
+
 #[derive(Default)]
 pub(super) struct RowPublicationQueue {
     state: parking_lot::Mutex<QueueState>,
     changed: parking_lot::Condvar,
-    counter_generations: [std::sync::atomic::AtomicU64; 32],
+    counter_generations: [CachePaddedAtomicU64; 32],
 }
 
 impl UnifiedStore {
@@ -65,7 +69,7 @@ impl UnifiedStore {
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         (Self::canonical_collection(collection), key).hash(&mut hash);
         let stripes = &self.row_publications.counter_generations;
-        &stripes[hash.finish() as usize % stripes.len()]
+        &stripes[hash.finish() as usize % stripes.len()].0
     }
 
     /// A resident point lookup normally needs no publication lock. Retry if

@@ -128,7 +128,13 @@ fn recover_paged_wal_inner(
     salvage::verify_wal_recovery_sidecars(&source)?;
     let wal = f::unified_wal_path(&source);
     let engine_wal = f::engine_wal_path(&source);
-    let pending_unified = wal_has_records(&wal)?;
+    let mut pending_unified = wal_has_records(&wal)?;
+    for lane in 1..f::MAX_WAL_LANES {
+        let lane_wal = f::unified_wal_lane_path(&wal, lane);
+        if lane_wal.exists() && wal_has_records(&lane_wal)? {
+            pending_unified = true;
+        }
+    }
     let pending_engine = wal_has_records(&engine_wal)?;
     ensure(
         reconcile_legacy_catalogs
@@ -1300,11 +1306,10 @@ fn verify_tree(
 fn copy_sidecars(source: &Path, destination: &Path, recovery: bool) -> Result<()> {
     // These files contain logical records, not physical page addresses. Empty
     // checkpointed WALs also preserve their version exactly.
+    let src_wal = f::unified_wal_path(source);
+    let dst_wal = f::unified_wal_path(destination);
     for (old, new) in [
-        (
-            f::unified_wal_path(source),
-            f::unified_wal_path(destination),
-        ),
+        (src_wal.clone(), dst_wal.clone()),
         (f::engine_wal_path(source), f::engine_wal_path(destination)),
         (
             f::logical_wal_path(source),
@@ -1315,6 +1320,15 @@ fn copy_sidecars(source: &Path, destination: &Path, recovery: bool) -> Result<()
             f::legacy_logical_slots_path(destination),
         ),
     ] {
+        match File::open(&old) {
+            Ok(_) => copy_file_verified(&old, &new)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    for lane in 1..f::MAX_WAL_LANES {
+        let old = f::unified_wal_lane_path(&src_wal, lane);
+        let new = f::unified_wal_lane_path(&dst_wal, lane);
         match File::open(&old) {
             Ok(_) => copy_file_verified(&old, &new)?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

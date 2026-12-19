@@ -278,6 +278,13 @@ pub struct RedDBOptions {
     /// 16,384 for `Embedded`/`Serverless` profiles and 100,000 for
     /// `PrimaryReplica`/`Cluster`.
     pub cdc_buffer_capacity: Option<usize>,
+    /// Striped parallel main-WAL lanes for paged storage (`1..=4`). `None`
+    /// defers to `AutoTuningPlan::wal_lanes` (`1` on single-queue/SD/serverless,
+    /// `2..=4` on multi-queue NVMe with `>= 4` effective vCPUs).
+    pub wal_lanes: Option<usize>,
+    /// Target preallocated WAL growth cap in bytes. `None` defers to
+    /// `AutoTuningPlan::wal_prealloc_bytes`.
+    pub wal_prealloc_bytes: Option<u64>,
 }
 
 impl fmt::Debug for RedDBOptions {
@@ -322,6 +329,8 @@ impl fmt::Debug for RedDBOptions {
             .field("automatic_disk_residency", &self.automatic_disk_residency)
             .field("scratch_dir", &self.scratch_dir)
             .field("cdc_buffer_capacity", &self.cdc_buffer_capacity)
+            .field("wal_lanes", &self.wal_lanes)
+            .field("wal_prealloc_bytes", &self.wal_prealloc_bytes)
             .finish()
     }
 }
@@ -365,6 +374,8 @@ impl Clone for RedDBOptions {
             automatic_disk_residency: self.automatic_disk_residency,
             scratch_dir: self.scratch_dir.clone(),
             cdc_buffer_capacity: self.cdc_buffer_capacity,
+            wal_lanes: self.wal_lanes,
+            wal_prealloc_bytes: self.wal_prealloc_bytes,
         }
     }
 }
@@ -416,6 +427,8 @@ impl Default for RedDBOptions {
             automatic_disk_residency: true,
             scratch_dir: None,
             cdc_buffer_capacity: None,
+            wal_lanes: None,
+            wal_prealloc_bytes: None,
         }
     }
 }
