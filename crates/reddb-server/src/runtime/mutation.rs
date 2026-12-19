@@ -232,7 +232,10 @@ impl<'rt> MutationEngine<'rt> {
         schema: Arc<Vec<String>>,
         rows: Vec<Vec<Value>>,
     ) -> RedDBResult<MutationResult> {
-        self.apply_columnar_inner(collection, schema, rows, false)
+        let (result, pending) =
+            self.apply_columnar_inner(collection, schema, rows, false, false)?;
+        debug_assert!(pending.is_none());
+        Ok(result)
     }
 
     /// Variant of [`Self::apply_columnar`] for callers that have already
@@ -245,7 +248,26 @@ impl<'rt> MutationEngine<'rt> {
         schema: Arc<Vec<String>>,
         rows: Vec<Vec<Value>>,
     ) -> RedDBResult<MutationResult> {
-        self.apply_columnar_inner(collection, schema, rows, true)
+        let (result, pending) = self.apply_columnar_inner(collection, schema, rows, true, false)?;
+        debug_assert!(pending.is_none());
+        Ok(result)
+    }
+
+    /// Deferred-WAL variant of [`Self::apply_columnar_after_contract_unique`].
+    ///
+    /// When `rows.len() == 1` and `defer_wal_wait` is true (and no FK fence is
+    /// required), enqueues the row into `WalDurableGrouped` via
+    /// `insert_auto_enqueued`, releases `vault_publication_lock`, populates
+    /// secondary indexes, and returns [`PendingSingleRowCommit`] so the caller
+    /// can drop `row_constraint_lock` before awaiting the coalesced `fsync`.
+    pub(crate) fn apply_columnar_after_contract_unique_deferred(
+        &self,
+        collection: String,
+        schema: Arc<Vec<String>>,
+        rows: Vec<Vec<Value>>,
+        defer_wal_wait: bool,
+    ) -> RedDBResult<(MutationResult, Option<PendingSingleRowCommit>)> {
+        self.apply_columnar_inner(collection, schema, rows, true, defer_wal_wait)
     }
 
     fn apply_columnar_inner(
@@ -254,10 +276,11 @@ impl<'rt> MutationEngine<'rt> {
         schema: Arc<Vec<String>>,
         rows: Vec<Vec<Value>>,
         skip_contract_unique: bool,
-    ) -> RedDBResult<MutationResult> {
+        defer_wal_wait: bool,
+    ) -> RedDBResult<(MutationResult, Option<PendingSingleRowCommit>)> {
         let n = rows.len();
         if n == 0 {
-            return Ok(MutationResult { ids: Vec::new() });
+            return Ok((MutationResult { ids: Vec::new() }, None));
         }
         let has_fk = self.runtime.participates_in_foreign_key(&collection);
         self.runtime
@@ -303,6 +326,7 @@ impl<'rt> MutationEngine<'rt> {
                 has_fk,
                 topology_guard,
                 skip_contract_unique,
+                defer_wal_wait && !has_fk,
             );
         }
     }
@@ -315,7 +339,8 @@ impl<'rt> MutationEngine<'rt> {
         has_fk: bool,
         topology_guard: RowIndexTopologyGuard<'_>,
         skip_contract_unique: bool,
-    ) -> RedDBResult<MutationResult> {
+        defer_wal_wait: bool,
+    ) -> RedDBResult<(MutationResult, Option<PendingSingleRowCommit>)> {
         let n = rows.len();
         // Canonical lock order: constraint_lock -> topology_lock -> vault_publication_lock.
         let _branch_publication = has_fk.then(|| self.store.vault_publication_lock.lock());
@@ -492,6 +517,75 @@ impl<'rt> MutationEngine<'rt> {
             .runtime
             .index_store_ref()
             .begin_insert_publication(&collection, current_xid);
+        if n == 1 && defer_wal_wait {
+            // Single-row fast path under `WalDurableGrouped`: enqueue the WAL
+            // batch and drop `vault_publication_lock` immediately so concurrent
+            // writers coalesce into a single fsync after releasing collection locks.
+            let entity = entities.remove(0);
+            let (id, deferred_wal) = self
+                .store
+                .insert_auto_enqueued(&collection, entity)
+                .map_err(|e| RedDBError::Internal(format!("{e:?}")))?;
+            if !hypertable_timestamps.is_empty() {
+                let db_snap = self.runtime.db();
+                let registry = db_snap.hypertables();
+                for ts_ns in hypertable_timestamps {
+                    let _ = registry.route(&collection, ts_ns);
+                }
+            }
+            drop(_branch_publication);
+            if has_secondary_indexes {
+                self.runtime
+                    .index_store_ref()
+                    .index_entity_insert_columnar_batch(
+                        &collection,
+                        &[id],
+                        &indexed_schema,
+                        &indexed_rows,
+                    )
+                    .map_err(RedDBError::Internal)?;
+            }
+            drop(publication);
+            drop(topology_guard);
+
+            if let Some((wal_pending, wal_actions, _unversioned_before)) = deferred_wal {
+                // Only indexed columns are needed for secondary-index rollback
+                // if group-commit completion fails, avoiding wide payload clones.
+                let rollback_fields: Vec<(String, Value)> = if has_secondary_indexes {
+                    indexed_schema
+                        .into_iter()
+                        .zip(indexed_rows.pop().unwrap_or_default())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                return Ok((
+                    MutationResult { ids: vec![id] },
+                    Some(PendingSingleRowCommit {
+                        collection,
+                        id,
+                        fields: rollback_fields,
+                        cdc_item_kind,
+                        suppress_events: self.suppress_events,
+                        wal_pending,
+                        wal_actions,
+                    }),
+                ));
+            }
+            let lsn = self.runtime.cdc_emit_with_replaced_id(
+                crate::replication::cdc::ChangeOperation::Insert,
+                &collection,
+                id.raw(),
+                cdc_item_kind,
+                None,
+            )?;
+            if !self.suppress_events {
+                self.runtime
+                    .emit_insert_events_for_collection(&collection, &[id], &[lsn])?;
+            }
+            return Ok((MutationResult { ids: vec![id] }, None));
+        }
+
         let ids = self
             .store
             .bulk_insert(&collection, entities)
@@ -548,7 +642,7 @@ impl<'rt> MutationEngine<'rt> {
                 .emit_insert_events_for_collection(&collection, &ids, &lsns)?;
         }
 
-        Ok(MutationResult { ids })
+        Ok((MutationResult { ids }, None))
     }
 
     fn enforce_tenant_scope(&self, collection: &str, rows: &mut [MutationRow]) -> RedDBResult<()> {
