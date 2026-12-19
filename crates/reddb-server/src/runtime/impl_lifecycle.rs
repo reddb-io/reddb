@@ -798,10 +798,9 @@ impl RedDBRuntime {
                 replica_link_metrics: std::sync::Arc::new(
                     crate::replication::reconnect::ReplicaLinkMetrics::default(),
                 ),
-                replica_watermark_signal: std::sync::Arc::new((
-                    parking_lot::Mutex::new(None),
-                    parking_lot::Condvar::new(),
-                )),
+                replica_watermark_signal: std::sync::Arc::new(
+                    crate::replication::lsn_wait::LsnWaitRegistry::new(),
+                ),
                 replication_state,
                 quota_bucket: crate::runtime::quota_bucket::QuotaBucket::from_env(),
                 schema_vocabulary: parking_lot::RwLock::new(

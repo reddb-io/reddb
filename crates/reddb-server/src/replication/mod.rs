@@ -34,6 +34,7 @@ pub mod fence;
 pub mod flow_control;
 pub mod lease;
 pub mod logical;
+pub mod lsn_wait;
 pub(crate) mod metadata;
 pub mod primary;
 pub mod quorum;
@@ -76,6 +77,7 @@ pub use fence::{
 };
 pub use flow_control::{Admission, FlowController};
 pub use lease::{LeaseError, LeaseStore, WriterLease};
+pub use lsn_wait::{LsnWaitRegistry, LsnWatermark, WaitParkOutcome};
 pub use quorum::{QuorumConfig, QuorumCoordinator, QuorumError};
 pub use rollback::{
     DivergentTail, RollbackCoordinator, RollbackError, RollbackEvent, RollbackOutcome,

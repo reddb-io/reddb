@@ -1547,13 +1547,11 @@ struct RuntimeInner {
     /// drops and restores. Surfaced as `reddb_replication_reconnects_total`
     /// and in the red-ui replica status read model.
     replica_link_metrics: Arc<crate::replication::reconnect::ReplicaLinkMetrics>,
-    /// Event-driven causal replay watermark signal: updated and notified right
-    /// after every durable replica cursor commit so `wait_for_causal_replay`
-    /// wakes in microseconds without 5ms polling or `vault_publication_lock`.
-    replica_watermark_signal: Arc<(
-        parking_lot::Mutex<Option<impl_replica_loop::ReplicaReplayWatermark>>,
-        parking_lot::Condvar,
-    )>,
+    /// Targeted event-driven causal replay watermark & LSN waiter registry
+    /// (PostgreSQL 19 `WAIT FOR LSN` design): uses a lock-free `min_waited_lsn`
+    /// fast path on publish and a binary min-heap for O(log W) targeted wakeups
+    /// without thundering-herd `notify_all` or 5ms polling.
+    replica_watermark_signal: Arc<crate::replication::lsn_wait::LsnWaitRegistry>,
     replication_state: impl_failover::RuntimeReplicationState,
     /// PLAN.md Phase 4.4 — per-caller QPS quotas. Disabled (no-op)
     /// when `RED_MAX_QPS_PER_CALLER` is unset.

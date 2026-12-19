@@ -668,6 +668,21 @@ impl RedDBRuntime {
             .map_err(|error| RedDBError::InvalidOperation(error.to_string()))
     }
 
+    /// Wait until this node has durably applied or committed at least `target_lsn`
+    /// on the current replication term (PostgreSQL 19 `WAIT FOR LSN` semantics).
+    ///
+    /// Uses [`crate::replication::lsn_wait::LsnWaitRegistry`] for lock-free hot
+    /// path skips and O(log W) targeted wakeup without thundering-herd broadcasts.
+    pub fn wait_for_lsn(
+        &self,
+        target_lsn: u64,
+        timeout: std::time::Duration,
+    ) -> RedDBResult<Result<(), crate::replication::logical::BookmarkWaitError>> {
+        let bookmark =
+            crate::replication::CausalBookmark::new(self.current_replication_term(), target_lsn);
+        self.wait_for_causal_replay(&bookmark, timeout)
+    }
+
     pub(crate) fn wait_for_causal_replay(
         &self,
         bookmark: &crate::replication::CausalBookmark,
@@ -675,12 +690,19 @@ impl RedDBRuntime {
     ) -> RedDBResult<Result<(), crate::replication::logical::BookmarkWaitError>> {
         use super::impl_replica_loop::ReplicaReplayWatermark;
         use crate::replication::logical::BookmarkWaitError;
+        use crate::replication::lsn_wait::{LsnWatermark, WaitParkOutcome};
 
         if self.is_rebootstrapping() {
             return Err(RedDBError::InvalidOperation(
                 crate::replication::swap_db::RebootstrapInProgress.to_string(),
             ));
         }
+
+        let from_lsn_wm = |wm: LsnWatermark| ReplicaReplayWatermark {
+            term: wm.term,
+            first_lsn: wm.first_lsn,
+            last_lsn: wm.last_lsn,
+        };
 
         let eval_watermark = |applied: Option<ReplicaReplayWatermark>,
                               is_replica: bool|
@@ -708,9 +730,10 @@ impl RedDBRuntime {
         };
 
         let deadline = std::time::Instant::now() + timeout;
-        let (signal_lock, signal_cvar) = &*self.inner.replica_watermark_signal;
-        // Fast-path + condvar wait: avoids 5ms polling jitter, avoids acquiring
-        // `vault_publication_lock`, and reacts dynamically to hot promotion /
+        let registry = &self.inner.replica_watermark_signal;
+        // Targeted min-heap LSN wait: avoids 5ms polling jitter, avoids
+        // acquiring `vault_publication_lock`, skips waking higher-LSN waiters
+        // (zero thundering herd), and reacts immediately to hot promotion /
         // demotion and online SwapDb rebootstrap.
         loop {
             if self.is_rebootstrapping() {
@@ -741,7 +764,7 @@ impl RedDBRuntime {
             }
 
             let store = self.db().store();
-            let cached = *signal_lock.lock();
+            let cached = registry.current().map(from_lsn_wm);
             let applied = match cached {
                 Some(wm) => Some(wm),
                 None => {
@@ -766,9 +789,11 @@ impl RedDBRuntime {
                 }));
             }
             let remaining = deadline.saturating_duration_since(now);
-            let mut guard = signal_lock.lock();
-            // Re-check under the signal lock before parking so a concurrent
-            // `publish_replica_watermark` notification cannot be missed.
+
+            // Register in the min-heap (`SeqCst` update to `min_waited_lsn`)
+            // BEFORE re-checking `registry.current()` so a concurrent
+            // `publish_replica_watermark` notification can never be lost.
+            let registration = registry.register(bookmark.commit_lsn());
             if self.is_rebootstrapping() {
                 return Err(RedDBError::InvalidOperation(
                     crate::replication::swap_db::RebootstrapInProgress.to_string(),
@@ -777,7 +802,7 @@ impl RedDBRuntime {
             if !self.is_replica() {
                 continue;
             }
-            if let Some(outcome) = eval_watermark(*guard, true) {
+            if let Some(outcome) = eval_watermark(registry.current().map(from_lsn_wm), true) {
                 return Ok(outcome);
             }
             // Cap each wait slice at 50ms so even synthetic tests that mutate
@@ -788,18 +813,20 @@ impl RedDBRuntime {
             let parking = impl_replica_loop::REPLAY_PARKING.take();
             #[cfg(test)]
             let slice = if let Some(ready) = &parking {
-                // The publisher needs this same lock, so it cannot notify before
-                // wait_for parks. Disable the polling fallback for this one wait.
+                // Registration is already visible in the min-heap (`SeqCst`),
+                // so a publication firing immediately after `ready.send(())`
+                // marks this waiter slot woken before `wait_for` parks.
                 ready.send(()).expect("publisher listening");
                 remaining
             } else {
                 slice
             };
-            let _wake = signal_cvar.wait_for(&mut guard, slice);
+            let _wake = registration.wait_for(slice);
             #[cfg(test)]
             if parking.is_some() {
-                assert!(
-                    !_wake.timed_out(),
+                assert_ne!(
+                    _wake,
+                    WaitParkOutcome::TimedOut,
                     "replica publication did not notify the reader"
                 );
             }

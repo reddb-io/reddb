@@ -1457,10 +1457,15 @@ impl RedDBRuntime {
     }
 
     pub(super) fn publish_replica_watermark(&self, watermark: Option<ReplicaReplayWatermark>) {
-        let (lock, cvar) = &*self.inner.replica_watermark_signal;
-        let mut guard = lock.lock();
-        *guard = watermark;
-        cvar.notify_all();
+        self.inner
+            .replica_watermark_signal
+            .publish(
+                watermark.map(|wm| crate::replication::lsn_wait::LsnWatermark {
+                    term: wm.term,
+                    first_lsn: wm.first_lsn,
+                    last_lsn: wm.last_lsn,
+                }),
+            );
     }
 
     pub(crate) fn mark_replica_rejoin_rewind_confirmed(
