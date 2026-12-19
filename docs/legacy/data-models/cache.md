@@ -1,13 +1,12 @@
 # Cache
 
-RedDB can support cache workloads in two different ways:
+RedDB separates durable key-value storage from ephemeral caching (ADR 0087):
 
-- **Key-Value** stores queryable JSON-compatible values as collection records.
-- **Blob Cache** is the native cache module for arbitrary bytes, rich
-  TTL, fast existence checks, and explicit invalidation.
+- **Key-Value (`CollectionModel::Kv`)** is a first-class, durable, RF=3 replicated collection model for queryable records, config (`Kv(Config)`), and secrets (`Kv(Vault)`).
+- **Blob Cache** is a Layer 4 **Auxiliary Engine Service** (NOT a `CollectionModel`) providing node-local L1 RAM + L2 `red.cache.blob_l2` caching with zero MVCC/Raft overhead for both internal SQL result reuse (`runtime.result_cache`) and application HTTP/SDK caching (`/cache/ns/*`, `db.cache`).
 
 Use Blob Cache when the value is primarily a cached artifact, not a record you
-want to query with SQL.
+want to query with SQL or replicate via Raft.
 
 ## When To Use Blob Cache
 

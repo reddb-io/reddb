@@ -290,8 +290,9 @@ pub fn rql_reference_markdown() -> String {
     out.push_str("# RedDB RQL Reference\n\n");
     out.push_str(
         "RQL (RedDB Query Language) is RedDB's SQL-family query surface across its \
-multi-model store (documents, key-value, queues, graph, vault, config, and \
-RQL-tabular collections).\n\n",
+8 core collection models (table, document, kv [standard/config/vault], graph \
+[standard/tree], vector, time_series [standard/metrics], queue, and stream), \
+plus auxiliary `red.sketches` synopses and Tier B approximate SQL analytics.\n\n",
     );
     out.push_str(
         "This reference is generated from the `reddb-io-rql` lexer (keyword authority) \

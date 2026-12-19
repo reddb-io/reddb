@@ -1,14 +1,40 @@
-# Probabilistic Data Structures
+# Probabilistic & Statistical Analytics
 
-RedDB includes three built-in probabilistic data structures for real-time analytics at scale. These are first-class SQL commands -- no extensions or plugins required.
+RedDB exposes probabilistic sketches in two complementary tiers (ADR 0087):
 
-In the Analytics v0 ontology, probabilistic structures are approximate
-execution sidecars. They can help implement metrics such as unique users,
-frequency estimates, or membership checks, but they are not source-of-truth
-metric storage and they do not replace the metric catalog.
-They are execution primitives and sidecars, not the Analytics product API.
+1. **Tier B — Inline SQL Statistical Analytics (over any `Table` / `TimeSeries` / `Stream`):**
+   - Direct bounded-memory approximate aggregates: `APPROX_COUNT_DISTINCT(col)`, `APPROX_PERCENTILE(col, q)`, `APPROX_TOP_K(col, k)`.
+   - Composable mergeable rollup functions for Continuous Aggregates: `HLL_STATE(col)` / `HLL_MERGE(blob)` / `HLL_COUNT(blob)` and `TDIGEST_STATE(col)` / `TDIGEST_MERGE(blob)` / `TDIGEST_QUANTILE(blob, q)`.
+2. **Tier A — Standalone Live Sketches in `red.sketches`:**
+   - Named `HLL`, `Count-Min Sketch`, and `Cuckoo Filter` synopses created with `CREATE HLL / SKETCH / FILTER`, persisted in the single range-sharded replicated `red.sketches.state` system collection, and inspected via `SELECT * FROM red.sketches` (not `red.collections`).
 
-## Overview
+## Tier B: Inline SQL Approximate Aggregates & Mergeable Rollups
+
+Run approximate analytics directly over ordinary collections without creating separate sidecar objects:
+
+```sql
+-- Single-pass bounded-memory approximate analytics
+SELECT
+  APPROX_COUNT_DISTINCT(user_id) AS unique_users,
+  APPROX_PERCENTILE(latency_ms, 0.99) AS p99_ms,
+  APPROX_TOP_K(country, 5) AS top_countries
+FROM request_logs;
+
+-- Hourly -> Daily rollup without rescanning raw rows
+INSERT INTO hourly_rollup (day, hour, users_hll, latency_td)
+SELECT day, hour, HLL_STATE(user_id), TDIGEST_STATE(latency_ms)
+FROM request_logs
+GROUP BY day, hour;
+
+SELECT
+  day,
+  HLL_COUNT(HLL_MERGE(users_hll)) AS daily_unique_users,
+  TDIGEST_QUANTILE(TDIGEST_MERGE(latency_td), 0.99) AS daily_p99_ms
+FROM hourly_rollup
+GROUP BY day;
+```
+
+## Tier A: Standalone Sketches (`red.sketches`)
 
 | Structure | Purpose | Memory | Error | Deletion? |
 |:----------|:--------|:-------|:------|:----------|
@@ -16,19 +42,24 @@ They are execution primitives and sidecars, not the Analytics product API.
 | **Count-Min Sketch** | Estimate frequency | ~40 KB | Overestimates | No |
 | **Cuckoo Filter** | Membership testing | ~100 KB per 100K items | < 3% FP | Yes |
 
-## Feeding probabilistic structures
+Inspect all live standalone sketches via the read-only `red.sketches` catalog view:
 
-Probabilistic structures are **not tables**. They are fed from the query
-surface with their own command verbs -- `HLL ADD`, `SKETCH ADD`,
-`FILTER ADD` -- never with `INSERT INTO`. A collection declared as `hll`,
-`sketch`, or `filter` rejects table writes:
+```sql
+SELECT name, kind, estimate, memory_bytes, parameters
+FROM red.sketches
+ORDER BY name;
+```
+
+## Feeding standalone sketches
+
+Standalone sketches live in `red.sketches` and are **not collections or tables**. They are fed with their dedicated command verbs -- `HLL ADD`, `SKETCH ADD`, `FILTER ADD` -- never with `INSERT INTO`. Attempting table DML against a sketch name fails with `INVALID_OPERATION`:
 
 ```sql
 CREATE HLL vocab_hll
 
--- Table-write syntax is rejected for probabilistic structures:
--- INVALID_OPERATION: collection 'vocab_hll' is declared as 'hll'
--- and does not allow 'table' writes
+-- Table-write syntax is rejected for standalone sketches:
+-- INVALID_OPERATION: 'vocab_hll' is a 'hll' sketch in red.sketches
+-- and does not allow 'INSERT' writes
 
 -- Correct: feed elements with the ADD verb (one or many per call)
 HLL ADD vocab_hll 'frodo' 'ring' 'frodo'
@@ -194,9 +225,12 @@ With 1-byte fingerprints and bucket size of 4:
 | "Is X in the set?" (with deletion) | **Cuckoo Filter** |
 | "Is X in the set?" (no deletion needed) | Bloom Filter (internal) |
 
-## Persistence
+## Persistence & Cluster Replication
 
-Probabilistic structures are persisted during checkpoint/flush cycles and restored on database restart. They live in memory for fast access and are serialized to disk for durability.
+Standalone sketches are stored in the single range-sharded internal system
+collection `red.sketches.state` (keyed by sketch name with monotonic
+`prob_version` and raw binary blobs). In cluster mode every sketch gets RF=3
+failover without creating a Raft range per sketch or writing into `red.config`.
 
 ## See Also
 
