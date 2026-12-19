@@ -1274,7 +1274,11 @@ impl PrimaryReplication {
         records: &mut [(u64, Vec<u8>)],
         sync_immediately: bool,
     ) -> io::Result<()> {
-        const PRIMARY_PROJECTION_SYNC_BATCH: u64 = 32;
+        // Every record is already `fdatasync`-durable in `red.replication.outbox`
+        // inside the primary `.rdb` WAL; amortize projection `sync_data` barriers
+        // across 256 records (~64 KiB) instead of 32 and avoid double-syncing on
+        // the sync turn.
+        const PRIMARY_PROJECTION_SYNC_BATCH: u64 = 256;
 
         let Some(&(last_lsn, _)) = records.last() else {
             return Ok(());
@@ -1316,22 +1320,14 @@ impl PrimaryReplication {
                 .saturating_add(record_count)
                 >= PRIMARY_PROJECTION_SYNC_BATCH;
 
-        // Write both durable projections inline (no per-batch OS thread spawn).
+        // Write both durable projections buffered (zero per-call OS thread spawn
+        // and zero redundant double-fsync when `should_sync` fires below).
         if let Some(plan) = plan_with_cache {
-            if should_sync {
-                plan.append_wal_records(&entries)
-                    .map_err(io::Error::other)?;
-            } else {
-                plan.append_wal_records_buffered(&entries)
-                    .map_err(io::Error::other)?;
-            }
+            plan.append_wal_records_buffered(&entries)
+                .map_err(io::Error::other)?;
         }
         if let Some((spool, to_spool)) = spool_entries {
-            if should_sync {
-                spool.append_batch(&to_spool)?;
-            } else {
-                spool.append_batch_buffered(&to_spool)?;
-            }
+            spool.append_batch_buffered(&to_spool)?;
         }
         self.projection_records_total
             .fetch_add(record_count, std::sync::atomic::Ordering::Relaxed);
@@ -1825,6 +1821,12 @@ impl PrimaryReplication {
         self.last_pruned_wal_segment
             .store(current_segment, std::sync::atomic::Ordering::Release);
         true
+    }
+
+    pub(crate) fn wal_segment_bytes(&self) -> Option<u64> {
+        self.primary_replica_file_plan
+            .as_ref()
+            .map(|plan| plan.segment_bytes)
     }
 
     pub(crate) fn spool_prune_candidate(&self) -> bool {

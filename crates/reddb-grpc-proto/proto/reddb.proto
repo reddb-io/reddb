@@ -148,6 +148,10 @@ service RedDb {
   // available during rolling upgrades; new replicas fall back only when an
   // older primary reports UNIMPLEMENTED.
   rpc StreamWalRecords(WalStreamRequest) returns (stream WalStreamChunk);
+  // Bidirectional binary WAL stream carrying inline binary replica ACKs on
+  // the same HTTP/2 stream (eliminating per-batch unary JSON AckReplicaLsn RPCs).
+  // Replicas fall back transparently to StreamWalRecords + AckReplicaLsn on UNIMPLEMENTED.
+  rpc StreamWalBidi(stream WalStreamBidiRequest) returns (stream WalStreamChunk);
   rpc PullWalRecords(JsonPayloadRequest) returns (PayloadReply);
   rpc ReplicationSnapshot(Empty) returns (PayloadReply);
   // Replica-to-primary ASK side effects. Initial commands:
@@ -315,6 +319,18 @@ message WalStreamChunk {
   optional string invalidation_reason = 8;
   optional WalCatchup catchup = 9;
   map<string, string> primary_endpoints = 10;
+}
+
+message WalStreamBidiAck {
+  uint64 applied_lsn = 1;
+  uint64 durable_lsn = 2;
+  uint64 apply_errors_total = 3;
+  uint64 divergence_total = 4;
+}
+
+message WalStreamBidiRequest {
+  optional WalStreamRequest open = 1;
+  optional WalStreamBidiAck ack = 2;
 }
 
 message JsonCreateRequest {
