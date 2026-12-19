@@ -982,6 +982,57 @@ impl TimeseriesBatchInterner {
     }
 }
 
+/// Live in-memory `red.timeseries.series` dictionary cache stored on
+/// [`crate::storage::unified::UnifiedStore`] (B-23).
+///
+/// Self-validated by `stamp` (`ConfigStamp` of `red.timeseries.series`) so any
+/// external mutation, drop, delete, rollback, checkpoint, or WAL replay
+/// automatically invalidates it. Existing-series lookups hit the read lock in
+/// O(1) without touching `vault_publication_lock` or scanning the collection.
+pub(crate) struct TimeseriesSeriesCache {
+    stamp: crate::storage::unified::store::ConfigStamp,
+    collections: HashMap<String, CachedSeriesCollection>,
+}
+
+#[derive(Default)]
+struct CachedSeriesCollection {
+    by_metric: HashMap<String, HashMap<String, u64>>,
+    next_id: u64,
+    count: usize,
+}
+
+fn rebuild_timeseries_series_cache(
+    manager: &std::sync::Arc<crate::storage::unified::SegmentManager>,
+    stamp: crate::storage::unified::store::ConfigStamp,
+) -> RedDBResult<TimeseriesSeriesCache> {
+    let mut collections: HashMap<String, CachedSeriesCollection> = HashMap::new();
+    manager
+        .try_for_each_entity(usize::MAX, |entity| {
+            if let Some(row) = entity.data.as_row() {
+                if let Some(col) = row_text(row, "collection") {
+                    let entry = collections.entry(col.to_string()).or_default();
+                    entry.count += 1;
+                    if let Some(existing_id) = row_u64(row, "series_id") {
+                        entry.next_id = entry.next_id.max(existing_id.saturating_add(1));
+                        if let (Some(m), Some(ct)) =
+                            (row_text(row, "metric"), row_text(row, "canonical_tags"))
+                        {
+                            entry
+                                .by_metric
+                                .entry(m.to_string())
+                                .or_default()
+                                .entry(ct.to_string())
+                                .or_insert(existing_id);
+                        }
+                    }
+                }
+            }
+            true
+        })
+        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+    Ok(TimeseriesSeriesCache { stamp, collections })
+}
+
 pub(crate) fn intern_timeseries_series(
     store: &crate::storage::unified::UnifiedStore,
     collection: &str,
@@ -989,6 +1040,25 @@ pub(crate) fn intern_timeseries_series(
     tags: &HashMap<String, String>,
 ) -> RedDBResult<u64> {
     let canonical_tags = canonical_timeseries_tags(tags);
+
+    // Fast path (B-23): existing series lookup under read lock only — zero
+    // `vault_publication_lock` contention and zero `red.timeseries.series` scans.
+    if let Some(manager) = store.get_collection(TIMESERIES_SERIES_COLLECTION) {
+        let stamp = crate::storage::unified::UnifiedStore::collection_stamp(&manager);
+        if let Some(cache) = store.timeseries_series_cache.read().as_ref() {
+            if cache.stamp == stamp {
+                if let Some(&existing_id) = cache
+                    .collections
+                    .get(collection)
+                    .and_then(|c| c.by_metric.get(metric))
+                    .and_then(|by_tags| by_tags.get(&canonical_tags))
+                {
+                    return Ok(existing_id);
+                }
+            }
+        }
+    }
+
     let _ = store.get_or_create_collection(TIMESERIES_SERIES_COLLECTION);
     let manager = store
         .get_collection(TIMESERIES_SERIES_COLLECTION)
@@ -997,32 +1067,34 @@ pub(crate) fn intern_timeseries_series(
     // Replay already holds this reentrant lock. A separate dictionary lock
     // would invert the order when a local insert publishes the new series.
     let _publication = store.vault_publication_lock.lock();
-    let rows = series_catalog_rows(&manager, |entity| {
-        entity
-            .data
-            .as_row()
-            .is_some_and(|row| row_text(row, "collection").is_some_and(|value| value == collection))
-    })?;
+    let stamp = crate::storage::unified::UnifiedStore::collection_stamp(&manager);
 
-    let mut next_id = 0u64;
-    for entity in &rows {
-        let Some(row) = entity.data.as_row() else {
-            continue;
-        };
-        if let Some(existing_id) = row_u64(row, "series_id") {
-            next_id = next_id.max(existing_id.saturating_add(1));
+    // Ensure the cache matches the current `red.timeseries.series` stamp.
+    let (next_id, current_count) = {
+        let mut cache_guard = store.timeseries_series_cache.write();
+        let needs_rebuild = cache_guard
+            .as_ref()
+            .is_none_or(|cache| cache.stamp != stamp);
+        if needs_rebuild {
+            *cache_guard = Some(rebuild_timeseries_series_cache(&manager, stamp)?);
         }
-        if row_text(row, "metric") == Some(metric)
-            && row_text(row, "canonical_tags") == Some(canonical_tags.as_str())
-        {
-            if let Some(existing_id) = row_u64(row, "series_id") {
+        let cache = cache_guard.as_ref().expect("populated series cache");
+        if let Some(col_cache) = cache.collections.get(collection) {
+            if let Some(&existing_id) = col_cache
+                .by_metric
+                .get(metric)
+                .and_then(|by_tags| by_tags.get(&canonical_tags))
+            {
                 return Ok(existing_id);
             }
+            (col_cache.next_id, col_cache.count)
+        } else {
+            (0, 0)
         }
-    }
+    };
 
     let ceiling = timeseries_max_series_per_collection(store, collection);
-    if rows.len() >= ceiling {
+    if current_count >= ceiling {
         return Err(RedDBError::Query(format!(
             "timeseries collection '{collection}' has reached its distinct series ceiling of {ceiling}"
         )));
@@ -1061,6 +1133,22 @@ pub(crate) fn intern_timeseries_series(
         .map_err(|err| RedDBError::Internal(err.to_string()))?;
 
     maintain_timeseries_tag_index(store, collection, series_id, tags)?;
+
+    // Update cache in-place and advance its stamp to match the post-insert
+    // state so the very next point hits the O(1) read-lock fast path.
+    let post_stamp = crate::storage::unified::UnifiedStore::collection_stamp(&manager);
+    let mut cache_guard = store.timeseries_series_cache.write();
+    if let Some(cache) = cache_guard.as_mut() {
+        let entry = cache.collections.entry(collection.to_string()).or_default();
+        entry.next_id = entry.next_id.max(series_id.saturating_add(1));
+        entry.count += 1;
+        entry
+            .by_metric
+            .entry(metric.to_string())
+            .or_default()
+            .insert(canonical_tags, series_id);
+        cache.stamp = post_stamp;
+    }
 
     Ok(series_id)
 }
@@ -1825,6 +1913,7 @@ fn remove_timeseries_series_dictionary(
     for row in rows {
         let _ = store.delete(TIMESERIES_SERIES_COLLECTION, row.id);
     }
+    *store.timeseries_series_cache.write() = None;
 }
 
 fn remove_timeseries_tag_index(store: &crate::storage::unified::UnifiedStore, collection: &str) {
@@ -2208,5 +2297,76 @@ mod hydration_tests {
             panic!("point")
         };
         assert!(original.tags.is_empty());
+    }
+
+    #[test]
+    fn live_series_cache_hits_and_auto_invalidates_on_stamp_change() {
+        let store = crate::storage::UnifiedStore::new();
+        let tags_a = HashMap::from([("host".to_string(), "srv1".to_string())]);
+        let tags_b = HashMap::from([("host".to_string(), "srv2".to_string())]);
+
+        let id_a = intern_timeseries_series(&store, "cpu", "usage", &tags_a).unwrap();
+        assert_eq!(id_a, 0);
+        // Second call must hit the live cache and return the same ID.
+        assert_eq!(
+            intern_timeseries_series(&store, "cpu", "usage", &tags_a).unwrap(),
+            0
+        );
+        assert!(store.timeseries_series_cache.read().is_some());
+
+        // External write bypassing `intern_timeseries_series` (e.g. batch replay)
+        // must move `ConfigStamp` and force cache rebuild automatically.
+        let mut batch = TimeseriesBatchInterner::default();
+        let id_b = batch.intern(&store, "cpu", "usage", &tags_b).unwrap();
+        assert_eq!(id_b, 1);
+        assert_eq!(
+            intern_timeseries_series(&store, "cpu", "usage", &tags_b).unwrap(),
+            1
+        );
+
+        // Removing the dictionary invalidates the cache so IDs start fresh at 0.
+        remove_timeseries_series_dictionary(&store, "cpu");
+        assert!(store.timeseries_series_cache.read().is_none());
+        let id_after_drop = intern_timeseries_series(&store, "cpu", "usage", &tags_b).unwrap();
+        assert_eq!(id_after_drop, 0);
+    }
+
+    #[test]
+    fn multi_row_timeseries_insert_batches_wal_and_survives_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ts-batch.rdb");
+        {
+            let rt = RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).unwrap();
+            rt.execute_query("CREATE TIMESERIES metrics RETENTION 7 d")
+                .unwrap();
+            let values = (0..50)
+                .map(|i| {
+                    format!(
+                        "('cpu.usage', {:.1}, {{host: 'srv{}'}}, {})",
+                        10.0 + i as f64,
+                        i % 10,
+                        1_700_000_000_000_000_000u64 + i as u64 * 1_000_000
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            rt.execute_query(&format!(
+                "INSERT INTO metrics (metric, value, tags, timestamp) VALUES {values}"
+            ))
+            .unwrap();
+            let count = rt
+                .execute_query("SELECT COUNT(*) AS n FROM metrics")
+                .unwrap();
+            assert_eq!(count.result.records[0].get("n"), Some(&Value::Integer(50)));
+        }
+        let reopened = RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).unwrap();
+        let count = reopened
+            .execute_query("SELECT COUNT(*) AS n FROM metrics")
+            .unwrap();
+        assert_eq!(count.result.records[0].get("n"), Some(&Value::Integer(50)));
+        let filtered = reopened
+            .execute_query("SELECT value FROM metrics WHERE tags.host = 'srv3'")
+            .unwrap();
+        assert_eq!(filtered.result.records.len(), 5);
     }
 }

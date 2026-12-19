@@ -431,7 +431,22 @@ impl RedDBRuntime {
         {
             self.with_versioned_graph_insert(f)
         } else {
-            self.with_deferred_store_wal_for_dml(self.insert_may_emit_events(query), f)
+            // Batch multi-row autocommit INSERTs for TimeSeries and Document
+            // models into a single atomic WAL commit instead of issuing one
+            // fsync per row (table rows already use `bulk_insert`).
+            let batch_multi_row_wal = (query.values.len() > 1 || query.value_exprs.len() > 1)
+                && (matches!(query.entity_type, InsertEntityType::Document)
+                    || (matches!(query.entity_type, InsertEntityType::Row)
+                        && self
+                            .inner
+                            .db
+                            .snapshot()
+                            .collection_contract_arc(&query.table)
+                            .is_some_and(|c| c.declared_model.is_timeseries())));
+            self.with_deferred_store_wal_for_dml(
+                self.insert_may_emit_events(query) || batch_multi_row_wal,
+                f,
+            )
         }
     }
 
