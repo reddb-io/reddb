@@ -4,7 +4,6 @@
 
 use std::sync::Arc;
 
-use futures_util::FutureExt;
 use reddb_grpc_proto::supervisor::red_db_supervisor_server::{
     RedDbSupervisor, RedDbSupervisorServer,
 };
@@ -300,17 +299,20 @@ impl RedDbSupervisor for GrpcSupervisorService {
                 let mut stream_err: Option<Status> = None;
                 let mut stream_eof = false;
                 while frames.len() < MAX_DRAIN_FRAMES {
-                    match inbound.message().now_or_never() {
-                        Some(Ok(Some(frame))) => frames.push(frame),
-                        Some(Ok(None)) => {
-                            stream_eof = true;
-                            break;
-                        }
-                        Some(Err(status)) => {
-                            stream_err = Some(status);
-                            break;
-                        }
-                        None => break,
+                    tokio::select! {
+                        biased;
+                        res = inbound.message() => match res {
+                            Ok(Some(frame)) => frames.push(frame),
+                            Ok(None) => {
+                                stream_eof = true;
+                                break;
+                            }
+                            Err(status) => {
+                                stream_err = Some(status);
+                                break;
+                            }
+                        },
+                        _ = std::future::ready(()) => break,
                     }
                 }
                 let coord_clone = Arc::clone(&coord);

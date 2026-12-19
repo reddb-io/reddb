@@ -471,12 +471,90 @@ impl UnifiedStore {
         range_id: u64,
         cursor: Option<RangeCursor>,
     ) -> Result<(), StoreError> {
-        self.try_set_key_value_tree(
+        let key = RangeCursor::key(collection, range_id);
+        let value =
+            reddb_types::Value::Blob(cursor.map(RangeCursor::encode_binary).unwrap_or_default());
+        if Self::deferred_store_wal_capture_active() {
+            let cached_id = self.range_cursor_ids.read().get(&key).copied();
+            if let Some(existing_id) = cached_id {
+                let _publication = self.vault_publication_lock.lock();
+                if let Some(manager) =
+                    self.get_collection(super::range_cursor::RANGE_CURSOR_COLLECTION)
+                {
+                    if let Some(existing) = manager.get(existing_id) {
+                        if let EntityData::Row(row) = &existing.data {
+                            if matches!(
+                                row.get_field("key"),
+                                Some(reddb_types::Value::Text(k)) if k.as_ref() == key.as_str()
+                            ) {
+                                if row.get_field("value") == Some(&value) {
+                                    return Ok(());
+                                }
+                                let replacement = UnifiedEntity::new(
+                                    existing_id,
+                                    EntityKind::TableRow {
+                                        table: Arc::from(
+                                            super::range_cursor::RANGE_CURSOR_COLLECTION,
+                                        ),
+                                        row_id: 0,
+                                    },
+                                    EntityData::Row(RowData {
+                                        columns: Vec::new(),
+                                        named: Some(Box::new(
+                                            [
+                                                ("key".to_string(), reddb_types::Value::text(key)),
+                                                ("value".to_string(), value),
+                                            ]
+                                            .into_iter()
+                                            .collect(),
+                                        )),
+                                        schema: None,
+                                    }),
+                                );
+                                self.resident.entity_cache.remove(existing_id.raw());
+                                manager.update_with_metadata(replacement.clone(), None)?;
+                                self.persist_entities_to_pager_wal_only(
+                                    super::range_cursor::RANGE_CURSOR_COLLECTION,
+                                    &[replacement],
+                                )?;
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+                self.range_cursor_ids.write().remove(&key);
+            }
+        }
+        self.try_set_key_value_pairs(
             super::range_cursor::RANGE_CURSOR_COLLECTION,
-            &RangeCursor::key(collection, range_id),
-            &crate::serde_json::Value::String(cursor.map(RangeCursor::encode).unwrap_or_default()),
+            &key,
+            vec![(key.clone(), value)],
             None,
         )?;
+        // Populate O(1) cursor EntityId cache for subsequent in-place updates.
+        if let Some(manager) = self.get_collection(super::range_cursor::RANGE_CURSOR_COLLECTION) {
+            let mut newest: Option<EntityId> = None;
+            let mut record = |entity: &UnifiedEntity| {
+                if let EntityData::Row(row) = &entity.data {
+                    if matches!(
+                        row.get_field("key"),
+                        Some(reddb_types::Value::Text(k)) if k.as_ref() == key.as_str()
+                    ) && newest.is_none_or(|prev| entity.id.raw() > prev.raw())
+                    {
+                        newest = Some(entity.id);
+                    }
+                }
+                true
+            };
+            let _ = if manager.has_backing() {
+                manager.try_for_each_key_entity(&key, &mut record)
+            } else {
+                manager.try_for_each_entity(usize::MAX, &mut record)
+            };
+            if let Some(id) = newest {
+                self.range_cursor_ids.write().insert(key, id);
+            }
+        }
         Ok(())
     }
 
@@ -485,11 +563,43 @@ impl UnifiedStore {
         collection: &str,
         range_id: u64,
     ) -> Result<Option<RangeCursor>, StoreError> {
-        let value = self.try_get_key_value(
-            super::range_cursor::RANGE_CURSOR_COLLECTION,
-            &RangeCursor::key(collection, range_id),
-        )?;
+        let key = RangeCursor::key(collection, range_id);
+        let cached_id = self.range_cursor_ids.read().get(&key).copied();
+        let value = if let Some(id) = cached_id {
+            if let Some(manager) = self.get_collection(super::range_cursor::RANGE_CURSOR_COLLECTION)
+            {
+                match manager.get(id) {
+                    Some(entity) => match &entity.data {
+                        EntityData::Row(row)
+                            if matches!(
+                                row.get_field("key"),
+                                Some(reddb_types::Value::Text(k)) if k.as_ref() == key.as_str()
+                            ) =>
+                        {
+                            row.get_field("value").cloned()
+                        }
+                        _ => {
+                            self.range_cursor_ids.write().remove(&key);
+                            self.try_get_key_value(
+                                super::range_cursor::RANGE_CURSOR_COLLECTION,
+                                &key,
+                            )?
+                        }
+                    },
+                    None => {
+                        self.range_cursor_ids.write().remove(&key);
+                        self.try_get_key_value(super::range_cursor::RANGE_CURSOR_COLLECTION, &key)?
+                    }
+                }
+            } else {
+                self.range_cursor_ids.write().remove(&key);
+                None
+            }
+        } else {
+            self.try_get_key_value(super::range_cursor::RANGE_CURSOR_COLLECTION, &key)?
+        };
         Ok(match value {
+            Some(reddb_types::Value::Blob(bytes)) => RangeCursor::decode_binary(&bytes),
             Some(reddb_types::Value::Text(text)) => RangeCursor::decode(&text),
             _ => None,
         })
@@ -563,7 +673,7 @@ impl UnifiedStore {
         self.try_set_key_value_pairs(collection, prefix, pairs, publication)
     }
 
-    fn try_set_key_value_pairs(
+    pub(super) fn try_set_key_value_pairs(
         &self,
         collection: &str,
         prefix: &str,

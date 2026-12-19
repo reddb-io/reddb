@@ -458,6 +458,9 @@ pub struct UnifiedStore {
     /// collection. Statements consult configuration on every execution and
     /// must not queue behind the publication fence to do it.
     config_reads: parking_lot::RwLock<ConfigReads>,
+    /// O(1) EntityId index for `red.cluster.range_cursor` keys so hot-mirror
+    /// cursor updates overwrite in place without scanning the cursor collection.
+    range_cursor_ids: parking_lot::RwLock<HashMap<String, EntityId>>,
     /// The collections under version control, valid for one state of the VCS
     /// settings collection. Every statement asks; see `config_reads`.
     versioned_reads: parking_lot::RwLock<Option<(ConfigStamp, Arc<Vec<String>>)>>,

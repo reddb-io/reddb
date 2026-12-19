@@ -18,8 +18,59 @@ pub(crate) struct RangeCursor {
 }
 
 impl RangeCursor {
+    const BINARY_MAGIC: [u8; 2] = *b"RC";
+    const BINARY_FLAG_NO_TAIL: u8 = 0;
+    const BINARY_FLAG_WITH_TAIL: u8 = 1;
+    const BINARY_HEADER_LEN: usize = 2 + 1 + 8 + 8 + 8;
+
     pub(super) fn key(collection: &str, range_id: u64) -> String {
         format!("{range_id}/{collection}")
+    }
+
+    /// Compact binary encoding (`27` bytes without tail, `59` bytes with 32-byte
+    /// blake3 tail) — eliminates per-batch ASCII formatting & 64-char hex bloat
+    /// in hot-mirror WAL records (`M-08` Part 3B).
+    pub(super) fn encode_binary(self) -> Vec<u8> {
+        let len = Self::BINARY_HEADER_LEN + if self.tail.is_some() { 32 } else { 0 };
+        let mut out = Vec::with_capacity(len);
+        out.extend_from_slice(&Self::BINARY_MAGIC);
+        out.push(if self.tail.is_some() {
+            Self::BINARY_FLAG_WITH_TAIL
+        } else {
+            Self::BINARY_FLAG_NO_TAIL
+        });
+        out.extend_from_slice(&self.epoch.to_le_bytes());
+        out.extend_from_slice(&self.term.to_le_bytes());
+        out.extend_from_slice(&self.lsn.to_le_bytes());
+        if let Some(tail) = self.tail {
+            out.extend_from_slice(&tail);
+        }
+        out
+    }
+
+    pub(super) fn decode_binary(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < Self::BINARY_HEADER_LEN || bytes[..2] != Self::BINARY_MAGIC {
+            return None;
+        }
+        let flags = bytes[2];
+        let tail = match flags {
+            Self::BINARY_FLAG_NO_TAIL if bytes.len() == Self::BINARY_HEADER_LEN => None,
+            Self::BINARY_FLAG_WITH_TAIL if bytes.len() == Self::BINARY_HEADER_LEN + 32 => {
+                let mut hash = [0u8; 32];
+                hash.copy_from_slice(&bytes[Self::BINARY_HEADER_LEN..]);
+                Some(hash)
+            }
+            _ => return None,
+        };
+        let epoch = u64::from_le_bytes(bytes[3..11].try_into().ok()?);
+        let term = u64::from_le_bytes(bytes[11..19].try_into().ok()?);
+        let lsn = u64::from_le_bytes(bytes[19..27].try_into().ok()?);
+        Some(Self {
+            epoch,
+            term,
+            lsn,
+            tail,
+        })
     }
 
     pub(super) fn encode(self) -> String {
@@ -98,5 +149,41 @@ mod tests {
             .expect("cursor collection")
             .count();
         assert_eq!(rows, 2, "an update must not leave the stale row behind");
+    }
+
+    #[test]
+    fn binary_cursor_roundtrips_and_decodes_legacy_text() {
+        for lsn in [41, 42] {
+            let expected = cursor(lsn);
+            let encoded = expected.encode_binary();
+            assert_eq!(encoded.len(), if expected.tail.is_some() { 59 } else { 27 });
+            assert_eq!(RangeCursor::decode_binary(&encoded), Some(expected));
+        }
+        assert_eq!(RangeCursor::decode_binary(&[]), None);
+        assert_eq!(RangeCursor::decode_binary(b"XX\x00"), None);
+        let mut bad_flag = cursor(41).encode_binary();
+        bad_flag[2] = 9;
+        assert_eq!(RangeCursor::decode_binary(&bad_flag), None);
+        let truncated = cursor(42).encode_binary();
+        assert_eq!(
+            RangeCursor::decode_binary(&truncated[..truncated.len() - 1]),
+            None
+        );
+
+        // Legacy Value::Text rows persisted by earlier releases still decode cleanly.
+        let store = UnifiedStore::new();
+        let legacy = cursor(77);
+        store
+            .try_set_key_value_pairs(
+                RANGE_CURSOR_COLLECTION,
+                &RangeCursor::key("legacy_items", 3),
+                vec![(
+                    RangeCursor::key("legacy_items", 3),
+                    reddb_types::Value::text(legacy.encode()),
+                )],
+                None,
+            )
+            .unwrap();
+        assert_eq!(store.range_cursor("legacy_items", 3).unwrap(), Some(legacy));
     }
 }
