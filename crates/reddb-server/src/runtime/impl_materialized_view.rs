@@ -77,6 +77,45 @@ impl RedDBRuntime {
         self.sweep_retention_tick_at(batch_size, now_ms);
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    fn owns_collection_range_for_sweep(&self, collection: &str) -> bool {
+        self.cluster_coordinator()
+            .as_ref()
+            .is_none_or(|c| c.local_node_owns_collection_range(collection, None))
+    }
+
+    #[cfg(target_family = "wasm")]
+    fn owns_collection_range_for_sweep(&self, _collection: &str) -> bool {
+        true
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn retain_owned_sweep_candidates(
+        &self,
+        store: &crate::storage::unified::UnifiedStore,
+        collection: &str,
+        candidates: &mut Vec<crate::storage::EntityId>,
+    ) {
+        if let Some(coord) = self.cluster_coordinator() {
+            candidates.retain(|id| {
+                store
+                    .try_get(collection, *id, usize::MAX)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|entity| coord.local_node_owns_entity(collection, &entity))
+            });
+        }
+    }
+
+    #[cfg(target_family = "wasm")]
+    fn retain_owned_sweep_candidates(
+        &self,
+        _store: &crate::storage::unified::UnifiedStore,
+        _collection: &str,
+        _candidates: &mut Vec<crate::storage::EntityId>,
+    ) {
+    }
+
     pub(crate) fn sweep_retention_tick_at(&self, batch_size: usize, now_ms: u64) {
         if batch_size == 0 || self.inner.db.snapshot().is_replica_role() {
             return;
@@ -84,7 +123,6 @@ impl RedDBRuntime {
 
         let db = self.inner.db.snapshot();
         let store = db.store();
-        let cluster = self.cluster_coordinator();
         let mut collections = store.list_collections();
         collections.sort();
         if let Some(next) = self.inner.retention_sweeper.read().next_collection() {
@@ -107,9 +145,7 @@ impl RedDBRuntime {
                 // with `HYPERTABLE_SET_TTL` expire sealed chunks in O(1) on
                 // the range owner (never on hot mirrors).
                 if db.hypertables().get(name).is_some()
-                    && cluster
-                        .as_ref()
-                        .is_none_or(|c| c.local_node_owns_collection_range(name, None))
+                    && self.owns_collection_range_for_sweep(name)
                 {
                     let now_ns = now_ms.saturating_mul(1_000_000);
                     let dropped = db.hypertables().sweep_expired(name, now_ns).len() as u64;
@@ -136,10 +172,7 @@ impl RedDBRuntime {
             // chunks in O(1) instead of issuing row-by-row WAL deletes. In
             // cluster mode, only the range owner executes chunk drops.
             if db.hypertables().get(name).is_some() {
-                if cluster
-                    .as_ref()
-                    .is_none_or(|c| c.local_node_owns_collection_range(name, None))
-                {
+                if self.owns_collection_range_for_sweep(name) {
                     let cutoff_ns = u64::try_from(cutoff.max(0))
                         .unwrap_or(0)
                         .saturating_mul(1_000_000);
@@ -212,15 +245,7 @@ impl RedDBRuntime {
             // ADR 0087 Cluster Invariant #2: in cluster mode, only the current
             // range owner sweeps expired rows; hot mirrors wait for replicated
             // deletes so clock skew never causes mirror_digest divergence.
-            if let Some(coord) = cluster.as_ref() {
-                candidates.retain(|id| {
-                    store
-                        .try_get(name, *id, usize::MAX)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|entity| coord.local_node_owns_entity(name, &entity))
-                });
-            }
+            self.retain_owned_sweep_candidates(&store, name, &mut candidates);
             remaining -= scanned;
             if remaining == 0 && !collections.is_empty() {
                 self.inner
@@ -342,7 +367,6 @@ impl RedDBRuntime {
 
         let db = self.inner.db.snapshot();
         let store = db.store();
-        let cluster = self.cluster_coordinator();
         let batch_size = if store.config().resident_memory_bytes_max.is_some() {
             batch_size.min(super::retention_sweeper::DISK_RESIDENT_SWEEPER_BATCH)
         } else {
@@ -404,15 +428,7 @@ impl RedDBRuntime {
             // ADR 0087 Cluster Invariant #2: only the current range owner
             // sweeps expired entities in cluster mode; hot mirrors wait for
             // replicated deletes.
-            if let Some(coord) = cluster.as_ref() {
-                candidates.retain(|id| {
-                    store
-                        .try_get(collection, *id, usize::MAX)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|entity| coord.local_node_owns_entity(collection, &entity))
-                });
-            }
+            self.retain_owned_sweep_candidates(&store, collection, &mut candidates);
             if candidates.is_empty() {
                 continue;
             }

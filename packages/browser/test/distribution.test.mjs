@@ -223,13 +223,15 @@ test('installed package matches the native embedded SDK across collection models
   assert.deepEqual(expected.before, expected.reopened, 'each model must survive native close and reopen')
   const catalogSource = await readFile(resolve(root, 'crates/reddb-types/src/catalog.rs'), 'utf8')
   const variants = catalogSource.match(/pub enum CollectionModel \{([\s\S]*?)\n\}/)[1]
-  const models = [...variants.matchAll(/^\s*([A-Z]\w*),/gm)].map(match => match[1].toLowerCase())
-  assert.deepEqual(Object.keys(expected.before).sort(), models.sort(), 'every Rust collection model needs a case')
+  const coreModels = [...variants.matchAll(/^\s*([A-Z]\w*)(?:\([^)]*\))?,/gm)].map(match => match[1].toLowerCase())
+  for (const model of coreModels) {
+    assert.ok(Object.hasOwn(expected.before, model), `missing embedded parity case for Rust CollectionModel::${model}`)
+  }
   assert.deepEqual(expected.before, {
     table: [[2], [3], [4], [6]], document: ['GIG-LHR'], graph: [['start', 'Galeao']],
     vector: [['GIG', 0]], hll: [[2]], sketch: [{ estimate: 5 }], filter: [{ exists: true }],
     kv: 'booked', config: [['region', 'West', 2]], vault: [['ticket', 1, 'sealed_unavailable', '***']],
-    mixed: [['node', 'origin', null], ['vector', null, 'destination']],
+    stream: [['departed']],
     timeseries: [['GIG-LHR', 218.5, 1704067200000000123n]], queue: 1,
     metrics: [['requests_total', 7.5, 1704067200000000000n]],
   })
