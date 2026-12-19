@@ -1237,6 +1237,10 @@ struct RuntimeInner {
     /// The one memory budget this process runs under (ADR 0073 §1),
     /// resolved once at boot and immutable for the process lifetime.
     pub(crate) memory_budget: crate::storage::memory_budget::MemoryBudget,
+    /// Boot-resolved host/container CPU, RAM, and storage envelope.
+    pub(crate) hardware_envelope: crate::utils::HardwareEnvelope,
+    /// Hardware-derived concurrency, WAL, replication, and maintenance plan.
+    pub(crate) auto_tuning_plan: crate::utils::AutoTuningPlan,
     /// The one shared accounting pool (ADR 0073 §2): each big consumer's share
     /// of the budget above, and the live usage they report into it.
     pub(crate) memory_accounting: Arc<crate::storage::memory_pools::MemoryAccounting>,

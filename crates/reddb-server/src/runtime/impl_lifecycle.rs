@@ -255,6 +255,16 @@ impl RedDBRuntime {
         self.inner.memory_budget
     }
 
+    /// Boot-resolved host/container CPU, RAM, and storage envelope.
+    pub fn hardware_envelope(&self) -> &crate::utils::HardwareEnvelope {
+        &self.inner.hardware_envelope
+    }
+
+    /// Hardware-derived concurrency, WAL, replication, and maintenance plan.
+    pub fn auto_tuning_plan(&self) -> crate::utils::AutoTuningPlan {
+        self.inner.auto_tuning_plan
+    }
+
     /// The one shared accounting pool (ADR 0073 §2). Per-pool shares are fixed
     /// at boot; live usage is refreshed by
     /// [`RedDBRuntime::refresh_memory_accounting`].
@@ -335,6 +345,14 @@ impl RedDBRuntime {
             options.storage_profile.deploy_profile,
         );
         memory_shares.log_once();
+        let hardware_envelope = crate::utils::HardwareEnvelope::detect(
+            memory_budget,
+            options.data_path.as_deref(),
+            options.mode.is_persistent() && !options.read_only,
+        );
+        let auto_tuning_plan =
+            hardware_envelope.derive_tuning_plan(options.storage_profile.deploy_profile);
+        hardware_envelope.log_once(&auto_tuning_plan);
         let embedded_single_file = options.storage_profile.deploy_profile
             == crate::storage::DeployProfile::Embedded
             && options.storage_profile.packaging == crate::storage::StoragePackaging::SingleFile;
@@ -491,6 +509,8 @@ impl RedDBRuntime {
                 layout: PhysicalLayout::from_options(&options),
                 embedded_single_file,
                 memory_budget,
+                hardware_envelope,
+                auto_tuning_plan,
                 memory_accounting: Arc::new(
                     crate::storage::memory_pools::MemoryAccounting::from_shares(
                         memory_budget,
@@ -510,7 +530,9 @@ impl RedDBRuntime {
                 pool_config,
                 pool: Mutex::new(PoolState::default()),
                 execution_admission: parking_lot::RwLock::new(
-                    crate::transport::execution_admission::ExecutionAdmission::for_host(),
+                    crate::transport::execution_admission::ExecutionAdmission::from_tuning_plan(
+                        &auto_tuning_plan,
+                    ),
                 ),
                 execution_watchdog: Default::default(),
                 execution_queue_timeout_ms: AtomicU64::new(30_000),

@@ -28,11 +28,11 @@ fn suggested_worker_count(cpus: usize) -> usize {
     }
 }
 
-/// Detect available CPU cores and suggest worker thread count.
+/// Detect available CPU cores (honoring Linux cgroup v2/v1 CPU quotas) and
+/// suggest worker thread count.
 pub fn detect_runtime_config() -> RuntimeConfig {
-    let cpus = thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
+    let (effective_vcpus, _, _) = crate::utils::cgroup_cpu::resolve_effective_vcpus();
+    let cpus = (effective_vcpus.ceil().max(1.0) as usize).max(1);
 
     // Two-core instances need both workers to avoid a single blocked query
     // serialising all engine work. Larger hosts still reserve one core.
@@ -901,6 +901,9 @@ fn spawn_backup_tasks_if_configured(
         thread::Builder::new()
             .name("red-checkpointer".into())
             .spawn(move || {
+                if runtime.auto_tuning_plan().bg_maintenance_low_priority {
+                    let _ = crate::utils::apply_background_thread_priority();
+                }
                 periodic_loop(stop, interval, move || {
                     if let Err(err) = runtime.checkpoint() {
                         tracing::warn!(error = %err, "periodic checkpoint failed");
@@ -918,6 +921,9 @@ fn spawn_backup_tasks_if_configured(
         thread::Builder::new()
             .name("red-wal-archiver".into())
             .spawn(move || {
+                if runtime.auto_tuning_plan().bg_maintenance_low_priority {
+                    let _ = crate::utils::apply_background_thread_priority();
+                }
                 periodic_loop(stop, interval, move || match runtime.trigger_backup() {
                     Ok(_) if lag_enabled => {
                         let now_ms = std::time::SystemTime::now()
