@@ -5085,8 +5085,12 @@ fn resolve_operational_bootstrap(
     forced_role: Option<&str>,
 ) -> Result<reddb::operational_bootstrap::OperationalBootstrapPlan, String> {
     let mut input = operational_bootstrap_input(flags, forced_role);
-    input.topology = env_string("REDDB_TOPOLOGY");
-    input.node_role = env_string("REDDB_NODE_ROLE");
+    input.topology = flag_string(flags, "topology")
+        .filter(|value| !value.is_empty())
+        .or_else(|| env_string("REDDB_TOPOLOGY"));
+    input.node_role = flag_string(flags, "node-role")
+        .filter(|value| !value.is_empty())
+        .or_else(|| env_string("REDDB_NODE_ROLE"));
     input.config_file_path = env_string("REDDB_CONFIG_FILE");
     reddb::operational_bootstrap::resolve_operational_bootstrap(input)
 }

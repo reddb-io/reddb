@@ -249,6 +249,70 @@ impl RedDBRuntime {
             })
     }
 
+    /// Hydrate a `.redpack` hydration plan from a remote object-storage backend
+    /// using HTTP `Range:` GET (`RemoteBackend::download_range`), validating
+    /// every fetched extent checksum/content-hash and caching it in
+    /// `ServerlessLocalCache` so subsequent reads hit local NVMe with zero
+    /// remote round-trips and zero cache-hit write amplification.
+    pub fn hydrate_remote_plan_cached(
+        backend: &dyn crate::storage::backend::RemoteBackend,
+        remote_generation_prefix: &str,
+        plan: &reddb_file::ServerlessHydrationPlan,
+        cache: &reddb_file::ServerlessLocalCache,
+    ) -> RedDBResult<Vec<reddb_file::ServerlessHydratedRange>> {
+        if plan.generation != cache.generation {
+            return Err(RedDBError::InvalidOperation(format!(
+                "hydration plan generation {} does not match cache generation {}",
+                plan.generation, cache.generation
+            )));
+        }
+        let prefix = remote_generation_prefix.trim_end_matches('/');
+        let mut hydrated = Vec::with_capacity(plan.requests.len());
+        for request in &plan.requests {
+            if let Ok(hit) = cache.read_hydrated_range(request) {
+                hydrated.push(hit);
+                continue;
+            }
+            let rel = request.relative_path.to_string_lossy().replace('\\', "/");
+            let rel = rel.trim_start_matches('/');
+            let remote_key = if prefix.is_empty() {
+                rel.to_string()
+            } else {
+                format!("{prefix}/{rel}")
+            };
+            let length = usize::try_from(request.bytes).map_err(|_| {
+                RedDBError::InvalidOperation(format!(
+                    "serverless hydration extent too large: {} bytes",
+                    request.bytes
+                ))
+            })?;
+            let payload = backend
+                .download_range(&remote_key, request.offset, length)
+                .map_err(|err| {
+                    RedDBError::InvalidOperation(format!("serverless remote hydrate failed: {err}"))
+                })?
+                .ok_or_else(|| {
+                    RedDBError::InvalidOperation(format!(
+                        "serverless remote extent missing: {remote_key}"
+                    ))
+                })?;
+            request.validate_payload(&payload).map_err(|err| {
+                RedDBError::InvalidOperation(format!(
+                    "serverless remote extent validation failed: {err}"
+                ))
+            })?;
+            let range = reddb_file::ServerlessHydratedRange {
+                request: request.clone(),
+                payload,
+            };
+            cache.write_hydrated_range(&range).map_err(|err| {
+                RedDBError::InvalidOperation(format!("serverless cache write failed: {err}"))
+            })?;
+            hydrated.push(range);
+        }
+        Ok(hydrated)
+    }
+
     pub fn prefetch_current_serverless_hot_extents_cached(
         &self,
     ) -> RedDBResult<Option<Vec<reddb_file::ServerlessHydratedRange>>> {

@@ -123,6 +123,34 @@ impl RemoteBackend for LocalBackend {
             .map_err(|e| BackendError::Transport(format!("local download failed: {e}")))
     }
 
+    fn download_range(
+        &self,
+        remote_key: &str,
+        offset: u64,
+        length: usize,
+    ) -> Result<Option<Vec<u8>>, BackendError> {
+        use std::io::{Read, Seek, SeekFrom};
+        let path = confined_path(remote_key)?;
+        let mut file = match fs::File::open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(BackendError::Transport(format!(
+                    "local range open failed: {e}"
+                )))
+            }
+        };
+        if length == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|e| BackendError::Transport(format!("local range seek failed: {e}")))?;
+        let mut buf = vec![0u8; length];
+        file.read_exact(&mut buf)
+            .map_err(|e| BackendError::Transport(format!("local range read failed: {e}")))?;
+        Ok(Some(buf))
+    }
+
     fn upload(&self, local_path: &Path, remote_key: &str) -> Result<(), BackendError> {
         let unique = LOCAL_UPLOAD_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         reddb_file::local_backend_atomic_upload(
@@ -323,6 +351,239 @@ impl AtomicRemoteBackend for LocalBackend {
     }
 }
 
+/// Shared network filesystem backend for serverless and multi-node deployments
+/// over NFSv3/v4, AWS EFS, GCP Filestore, Azure Files, or CephFS.
+///
+/// Unlike [`LocalBackend`], which relies on advisory `flock(2)` locks (often
+/// node-local or unsupported on `nolock` NFS mounts), `NfsBackend` coordinates
+/// compare-and-swap mutations (`upload_conditional` / `delete_conditional`)
+/// with POSIX `O_CREAT | O_EXCL` (`OpenOptions::create_new(true)`) lockfiles —
+/// atomic across NFS clients per RFC 1813/7530 — plus bounded stale-lock
+/// reaping and globally unique per-process upload temp suffixes so PID-1
+/// containers sharing one NFS mount never collide.
+pub struct NfsBackend;
+
+static NFS_UPLOAD_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+static NFS_NODE_IDENTITY: std::sync::OnceLock<(u32, u64)> = std::sync::OnceLock::new();
+
+const NFS_LOCK_ACQUIRE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const NFS_STALE_LOCK_AGE: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn nfs_node_identity() -> (u32, u64) {
+    *NFS_NODE_IDENTITY.get_or_init(|| {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        std::process::id().hash(&mut hasher);
+        crate::utils::now_unix_nanos().hash(&mut hasher);
+        if let Ok(host) = std::env::var("HOSTNAME").or_else(|_| std::env::var("COMPUTERNAME")) {
+            host.hash(&mut hasher);
+        }
+        let h1 = hasher.finish();
+        let stack_addr = (&h1 as *const u64) as usize;
+        stack_addr.hash(&mut hasher);
+        let h2 = hasher.finish();
+        let node_tag = ((h1 as u32) ^ std::process::id()).max(1);
+        (node_tag, h2)
+    })
+}
+
+fn nfs_lock_path_for(dest: &Path) -> PathBuf {
+    let mut name = dest.file_name().unwrap_or_default().to_os_string();
+    name.push(".nfs.cas.lock");
+    dest.with_file_name(name)
+}
+
+struct NfsExclusiveLockGuard {
+    lock_path: PathBuf,
+}
+
+impl NfsExclusiveLockGuard {
+    fn acquire(dest: &Path) -> Result<Self, BackendError> {
+        let lock_path = nfs_lock_path_for(dest);
+        let (node_tag, salt) = nfs_node_identity();
+        let deadline = std::time::Instant::now() + NFS_LOCK_ACQUIRE_TIMEOUT;
+        let mut backoff = std::time::Duration::from_millis(5);
+
+        loop {
+            match OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&lock_path)
+            {
+                Ok(mut file) => {
+                    use std::io::Write;
+                    let _ = writeln!(
+                        file,
+                        "node={node_tag:08x} salt={salt:016x} pid={} ts_ns={}",
+                        std::process::id(),
+                        crate::utils::now_unix_nanos()
+                    );
+                    let _ = file.sync_all();
+                    return Ok(Self { lock_path });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if let Ok(meta) = fs::metadata(&lock_path) {
+                        if let Ok(modified) = meta.modified() {
+                            if modified
+                                .elapsed()
+                                .map(|age| age >= NFS_STALE_LOCK_AGE)
+                                .unwrap_or(false)
+                            {
+                                let _ = fs::remove_file(&lock_path);
+                                continue;
+                            }
+                        }
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Err(BackendError::Transport(format!(
+                            "timed out acquiring NFS exclusive CAS lock '{}'",
+                            lock_path.display()
+                        )));
+                    }
+                    std::thread::sleep(backoff);
+                    backoff = (backoff * 2).min(std::time::Duration::from_millis(50));
+                }
+                Err(err) => {
+                    return Err(BackendError::Transport(format!(
+                        "create NFS exclusive CAS lock '{}' failed: {err}",
+                        lock_path.display()
+                    )));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for NfsExclusiveLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.lock_path);
+    }
+}
+
+impl RemoteBackend for NfsBackend {
+    fn name(&self) -> &str {
+        "nfs"
+    }
+
+    fn download(&self, remote_key: &str, local_path: &Path) -> Result<bool, BackendError> {
+        LocalBackend.download(remote_key, local_path)
+    }
+
+    fn download_range(
+        &self,
+        remote_key: &str,
+        offset: u64,
+        length: usize,
+    ) -> Result<Option<Vec<u8>>, BackendError> {
+        // Fresh File::open triggers NFS close-to-open cache revalidation before
+        // seeking directly to the requested hydration window.
+        LocalBackend.download_range(remote_key, offset, length)
+    }
+
+    fn upload(&self, local_path: &Path, remote_key: &str) -> Result<(), BackendError> {
+        let (node_tag, salt) = nfs_node_identity();
+        let seq = NFS_UPLOAD_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let unique = salt.wrapping_add(seq);
+        reddb_file::local_backend_atomic_upload(
+            local_path,
+            &confined_key(remote_key)?,
+            node_tag,
+            unique,
+        )
+        .map_err(|e| BackendError::Transport(format!("nfs upload failed: {e}")))
+    }
+
+    fn exists(&self, remote_key: &str) -> Result<bool, BackendError> {
+        LocalBackend.exists(remote_key)
+    }
+
+    fn delete(&self, remote_key: &str) -> Result<(), BackendError> {
+        LocalBackend.delete(remote_key)
+    }
+
+    fn list(&self, prefix: &str) -> Result<Vec<String>, BackendError> {
+        LocalBackend.list(prefix)
+    }
+}
+
+impl AtomicRemoteBackend for NfsBackend {
+    fn read_control_record(&self, key: &str) -> Result<Option<Vec<u8>>, BackendError> {
+        LocalBackend.read_control_record(key)
+    }
+
+    fn object_version(
+        &self,
+        remote_key: &str,
+    ) -> Result<Option<BackendObjectVersion>, BackendError> {
+        LocalBackend.object_version(remote_key)
+    }
+
+    fn upload_conditional(
+        &self,
+        local_path: &Path,
+        remote_key: &str,
+        condition: ConditionalPut,
+    ) -> Result<BackendObjectVersion, BackendError> {
+        let dest_buf = confined_path(remote_key)?;
+        let dest = dest_buf.as_path();
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| BackendError::Transport(format!("nfs mkdir failed: {e}")))?;
+        }
+        let _guard = NfsExclusiveLockGuard::acquire(dest)?;
+
+        let observed = local_version_for(dest)?;
+        let allowed = match (&condition, &observed) {
+            (ConditionalPut::IfAbsent, None) => true,
+            (ConditionalPut::IfAbsent, Some(_)) => false,
+            (ConditionalPut::IfVersion(expected), Some(actual)) => expected == actual,
+            (ConditionalPut::IfVersion(_), None) => false,
+        };
+        if !allowed {
+            return Err(BackendError::PreconditionFailed(format!(
+                "nfs object '{}' changed before conditional upload",
+                remote_key
+            )));
+        }
+
+        self.upload(local_path, remote_key)?;
+        local_version_for(dest)?.ok_or_else(|| {
+            BackendError::Internal(format!(
+                "nfs object '{}' missing after conditional upload",
+                remote_key
+            ))
+        })
+    }
+
+    fn delete_conditional(
+        &self,
+        remote_key: &str,
+        condition: ConditionalDelete,
+    ) -> Result<(), BackendError> {
+        let dest_buf = confined_path(remote_key)?;
+        let dest = dest_buf.as_path();
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| BackendError::Transport(format!("nfs mkdir failed: {e}")))?;
+        }
+        let _guard = NfsExclusiveLockGuard::acquire(dest)?;
+
+        let observed = local_version_for(dest)?;
+        let allowed = match (&condition, &observed) {
+            (ConditionalDelete::IfVersion(expected), Some(actual)) => expected == actual,
+            (ConditionalDelete::IfVersion(_), None) => false,
+        };
+        if !allowed {
+            return Err(BackendError::PreconditionFailed(format!(
+                "nfs object '{}' changed before conditional delete",
+                remote_key
+            )));
+        }
+
+        self.delete(remote_key)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -432,6 +693,59 @@ mod tests {
             )
             .unwrap();
         assert!(!remote.exists());
+
+        let _ = fs::remove_file(src);
+    }
+
+    #[test]
+    fn nfs_backend_exclusive_cas_and_range_hydration() {
+        let backend = NfsBackend;
+        assert_eq!(backend.name(), "nfs");
+        let src = temp_file("nfs-src");
+        let remote = temp_file("nfs-remote");
+        let payload = b"0123456789abcdefghijklmnopqrstuvwxyz";
+        fs::write(&src, payload).unwrap();
+
+        let v1 = backend
+            .upload_conditional(&src, remote.to_str().unwrap(), ConditionalPut::IfAbsent)
+            .unwrap();
+        assert!(v1.token.contains("sha256:"));
+        // Lockfile must be cleaned up immediately on release.
+        assert!(!nfs_lock_path_for(&remote).exists());
+
+        // Range read returns exact slice without rewriting or downloading whole object.
+        let slice = backend
+            .download_range(remote.to_str().unwrap(), 10, 6)
+            .unwrap()
+            .expect("slice present");
+        assert_eq!(slice, b"abcdef");
+
+        // Second IfAbsent fails cleanly with PreconditionFailed.
+        let err = backend
+            .upload_conditional(&src, remote.to_str().unwrap(), ConditionalPut::IfAbsent)
+            .unwrap_err();
+        assert!(matches!(err, BackendError::PreconditionFailed(_)));
+        assert!(!nfs_lock_path_for(&remote).exists());
+
+        // Conditional replace with current version succeeds; stale delete fails.
+        fs::write(&src, b"updated-over-nfs").unwrap();
+        let v2 = backend
+            .upload_conditional(
+                &src,
+                remote.to_str().unwrap(),
+                ConditionalPut::IfVersion(v1.clone()),
+            )
+            .unwrap();
+        let del_err = backend
+            .delete_conditional(remote.to_str().unwrap(), ConditionalDelete::IfVersion(v1))
+            .unwrap_err();
+        assert!(matches!(del_err, BackendError::PreconditionFailed(_)));
+
+        backend
+            .delete_conditional(remote.to_str().unwrap(), ConditionalDelete::IfVersion(v2))
+            .unwrap();
+        assert!(!remote.exists());
+        assert!(!nfs_lock_path_for(&remote).exists());
 
         let _ = fs::remove_file(src);
     }

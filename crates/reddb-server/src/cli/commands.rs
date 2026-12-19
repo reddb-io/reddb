@@ -459,11 +459,25 @@ fn server_flags() -> Vec<FlagSchema> {
         FlagSchema::new("pg-bind").with_description(
             "PostgreSQL wire protocol bind address (enables psql / JDBC / DBeaver clients)",
         ),
+        FlagSchema::new("topology")
+            .with_description("Deployment topology (env REDDB_TOPOLOGY)")
+            .with_choices(&["standalone", "primary-replica", "cluster", "serverless"]),
+        FlagSchema::new("node-role")
+            .with_description("Operational node role (env REDDB_NODE_ROLE)")
+            .with_choices(&[
+                "standalone",
+                "serverless",
+                "primary",
+                "replica",
+                "witness",
+                "cluster-member",
+            ]),
         FlagSchema::new("role")
             .with_short('r')
             .with_description("Replication role")
             .with_choices(&[
                 "standalone",
+                "serverless",
                 "primary",
                 "replica",
                 "witness",
@@ -1094,7 +1108,13 @@ fn data_target_flags(path_short: Option<char>) -> Vec<FlagSchema> {
 fn storage_profile_flag() -> FlagSchema {
     FlagSchema::new("storage-profile")
         .with_description("Storage deploy profile")
-        .with_choices(&["embedded", "serverless", "primary-replica", "cluster"])
+        .with_choices(&[
+            "standalone",
+            "embedded",
+            "serverless",
+            "primary-replica",
+            "cluster",
+        ])
 }
 
 fn storage_packaging_flag() -> FlagSchema {

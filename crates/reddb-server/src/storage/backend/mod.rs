@@ -110,6 +110,39 @@ pub trait RemoteBackend: Send + Sync {
     /// Returns `Ok(true)` if downloaded, `Ok(false)` if remote object doesn't exist.
     fn download(&self, remote_key: &str, local_path: &Path) -> Result<bool, BackendError>;
 
+    /// Download a half-open byte range `[offset, offset + length)` directly into
+    /// memory without downloading the entire object.
+    ///
+    /// Returns `Ok(None)` when the remote object does not exist. Backends with
+    /// native byte-range support (S3/R2/MinIO/GCS via HTTP `Range:`, local FS
+    /// via `seek`) override this to fetch only the requested extent; other
+    /// backends inherit a full-download fallback.
+    fn download_range(
+        &self,
+        remote_key: &str,
+        offset: u64,
+        length: usize,
+    ) -> Result<Option<Vec<u8>>, BackendError> {
+        use std::io::{Read, Seek, SeekFrom};
+        let io_error = |e: std::io::Error| BackendError::Transport(e.to_string());
+        let tmp = tempfile::Builder::new()
+            .prefix("reddb-range-")
+            .tempdir_in(reddb_file::host::scratch_dir())
+            .map_err(io_error)?;
+        let path = tmp.path().join("object");
+        if !self.download(remote_key, &path)? {
+            return Ok(None);
+        }
+        if length == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        let mut file = std::fs::File::open(&path).map_err(io_error)?;
+        file.seek(SeekFrom::Start(offset)).map_err(io_error)?;
+        let mut buf = vec![0u8; length];
+        file.read_exact(&mut buf).map_err(io_error)?;
+        Ok(Some(buf))
+    }
+
     /// Upload a local file to remote storage.
     fn upload(&self, local_path: &Path, remote_key: &str) -> Result<(), BackendError>;
 
@@ -190,7 +223,7 @@ pub trait AtomicRemoteBackend: RemoteBackend {
 #[cfg(feature = "backend-d1")]
 pub use d1::{D1Backend, D1Config};
 pub use http::{AtomicHttpBackend, HttpBackend, HttpBackendConfig};
-pub use local::LocalBackend;
+pub use local::{LocalBackend, NfsBackend};
 #[cfg(feature = "backend-s3")]
 pub use s3::{S3Backend, S3Config};
 #[cfg(feature = "backend-turso")]
