@@ -9,6 +9,7 @@ struct OpenPrimaryWalSegment {
     next_sequence: u64,
     previous_frame_crc: u32,
     file_len: u64,
+    dirty: bool,
     file: File,
 }
 
@@ -25,7 +26,24 @@ impl PrimaryWalAppendCache {
         Self { active: None }
     }
 
+    /// Flush any buffered (outbox-backed) bytes on the active v2 segment handle.
+    pub fn sync_active(&mut self) -> RdbFileResult<()> {
+        if let Some(open) = self.active.as_mut() {
+            if open.dirty {
+                open.file.sync_data()?;
+                open.dirty = false;
+            }
+        }
+        Ok(())
+    }
+
     pub fn clear(&mut self) {
+        if let Some(open) = self.active.as_mut() {
+            if open.dirty {
+                let _ = open.file.sync_data();
+                open.dirty = false;
+            }
+        }
         self.active = None;
     }
 }
@@ -204,17 +222,34 @@ impl PrimaryReplicaFilePlan {
     /// Publish in input order using O(batch) append-only v2 segments.
     /// Already durable prefixes are verified on retry.
     pub fn append_wal_records(&self, records: &[(u64, &[u8])]) -> RdbFileResult<()> {
+        self.append_wal_records_with_sync(records, true)
+    }
+
+    /// Publish in input order into the OS page cache without issuing a per-call
+    /// `sync_data()` barrier on hot appends. Callers MUST already hold a durable
+    /// outbox copy (e.g. `red.replication.outbox` in `.rdb` WAL) and MUST call
+    /// [`PrimaryWalAppendCache::sync_active`] before retiring that outbox.
+    /// Segment creation/rollover still syncs the completed segment before switching.
+    pub fn append_wal_records_buffered(&self, records: &[(u64, &[u8])]) -> RdbFileResult<()> {
+        self.append_wal_records_with_sync(records, false)
+    }
+
+    fn append_wal_records_with_sync(
+        &self,
+        records: &[(u64, &[u8])],
+        sync: bool,
+    ) -> RdbFileResult<()> {
         for chunk in records.chunks(Self::WAL_APPEND_BATCH_LIMIT) {
             for group in
                 chunk.chunk_by(|a, b| self.wal_segment_index(a.0) == self.wal_segment_index(b.0))
             {
-                self.append_segment_records(group)?;
+                self.append_segment_records(group, sync)?;
             }
         }
         Ok(())
     }
 
-    fn append_segment_records(&self, group: &[(u64, &[u8])]) -> RdbFileResult<()> {
+    fn append_segment_records(&self, group: &[(u64, &[u8])], sync: bool) -> RdbFileResult<()> {
         let first = group[0].0;
         let segment_index = self.wal_segment_index(first);
         let segment_end = self.wal_segment_end_lsn(segment_index);
@@ -273,7 +308,12 @@ impl PrimaryReplicaFilePlan {
                     }
                     open.file.seek(SeekFrom::Start(open.file_len))?;
                     open.file.write_all(&encoded)?;
-                    open.file.sync_data()?;
+                    if sync {
+                        open.file.sync_data()?;
+                        open.dirty = false;
+                    } else {
+                        open.dirty = true;
+                    }
                     open.file_len = open.file_len.saturating_add(encoded.len() as u64);
                     open.next_sequence = seq;
                     open.previous_frame_crc = prev_crc;
@@ -281,7 +321,13 @@ impl PrimaryReplicaFilePlan {
                     return Ok(());
                 }
             }
-            // Drop any stale handle before opening/creating below.
+            // Flush any buffered bytes before dropping a rolled-over or stale handle.
+            if let Some(open) = guard.active.as_mut() {
+                if open.dirty {
+                    open.file.sync_data()?;
+                    open.dirty = false;
+                }
+            }
             guard.active = None;
         }
 
@@ -332,6 +378,7 @@ impl PrimaryReplicaFilePlan {
                             next_sequence: seq,
                             previous_frame_crc: prev_crc,
                             file_len: out.len() as u64,
+                            dirty: false,
                             file,
                         });
                     }
@@ -409,6 +456,7 @@ impl PrimaryReplicaFilePlan {
                             next_sequence: seq,
                             previous_frame_crc: prev_crc,
                             file_len: new_len,
+                            dirty: false,
                             file,
                         });
                     }

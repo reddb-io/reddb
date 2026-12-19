@@ -179,6 +179,8 @@ impl RedDBRuntime {
 
     pub fn flush(&self) -> RedDBResult<()> {
         if let Some(repl) = self.primary_replication() {
+            repl.sync_durable_projections()
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
             repl.flush_dirty_slots();
         }
         let store = self.inner.db.snapshot().store();

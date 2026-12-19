@@ -288,6 +288,9 @@ struct LogicalWalSpoolState {
     /// open/close calls. Cleared before `prune_through` rewrites the file so
     /// Windows renames never encounter an open-handle sharing violation.
     writer: Option<File>,
+    /// True when buffered (outbox-backed) bytes have been written to `writer`
+    /// without a subsequent `sync_data()` barrier.
+    dirty: bool,
 }
 
 impl LogicalWalSpoolState {
@@ -361,6 +364,7 @@ impl LogicalWalSpool {
                 write_offset,
                 record_count,
                 writer: None,
+                dirty: false,
             }),
         })
     }
@@ -379,10 +383,28 @@ impl LogicalWalSpool {
             .expect("invariant: spool writer initialized above"))
     }
 
+    /// Flush any buffered (outbox-backed) bytes to disk via `sync_data()`.
+    pub fn sync_data(&self) -> io::Result<()> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.dirty {
+            if let Some(file) = state.writer.as_mut() {
+                file.sync_data()?;
+            }
+            state.dirty = false;
+        }
+        Ok(())
+    }
+
     /// Release the cached append handle (e.g. during primary demotion or before
     /// file renames on Windows).
     pub fn close_writer(&self) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.dirty {
+            if let Some(file) = state.writer.as_mut() {
+                let _ = file.sync_data();
+            }
+            state.dirty = false;
+        }
         state.writer = None;
     }
 
@@ -395,8 +417,19 @@ impl LogicalWalSpool {
     }
 
     /// Append a batch of logical WAL records with a single `write_all` and a
-    /// single `sync_all` barrier, skipping any LSN already present in the spool.
+    /// single `sync_data` barrier, skipping any LSN already present in the spool.
     pub fn append_batch(&self, records: &[(u64, &[u8])]) -> io::Result<()> {
+        self.append_batch_with_sync(records, true)
+    }
+
+    /// Append a batch of logical WAL records into the OS page cache without a
+    /// per-call `sync_data()` barrier. Callers MUST retain a durable outbox copy
+    /// until [`Self::sync_data`] succeeds.
+    pub fn append_batch_buffered(&self, records: &[(u64, &[u8])]) -> io::Result<()> {
+        self.append_batch_with_sync(records, false)
+    }
+
+    fn append_batch_with_sync(&self, records: &[(u64, &[u8])], sync: bool) -> io::Result<()> {
         if records.is_empty() {
             return Ok(());
         }
@@ -437,12 +470,18 @@ impl LogicalWalSpool {
         if let Some((lsn, frame)) = single_frame {
             let write_result = {
                 let file = Self::ensure_writer(&self.path, &mut state)?;
-                file.write_all(&frame).and_then(|()| file.sync_data())
+                if sync {
+                    file.write_all(&frame).and_then(|()| file.sync_data())
+                } else {
+                    file.write_all(&frame)
+                }
             };
             if let Err(err) = write_result {
                 state.writer = None;
+                state.dirty = false;
                 return Err(err);
             }
+            state.dirty = !sync;
             state.current_lsn = state.current_lsn.max(lsn);
             let record_start = state.write_offset;
             let ordinal = state.record_count;
@@ -458,12 +497,18 @@ impl LogicalWalSpool {
 
         let write_result = {
             let file = Self::ensure_writer(&self.path, &mut state)?;
-            file.write_all(&joined).and_then(|()| file.sync_data())
+            if sync {
+                file.write_all(&joined).and_then(|()| file.sync_data())
+            } else {
+                file.write_all(&joined)
+            }
         };
         if let Err(err) = write_result {
             state.writer = None;
+            state.dirty = false;
             return Err(err);
         }
+        state.dirty = !sync;
 
         for (lsn, frame_len) in pending {
             state.current_lsn = state.current_lsn.max(lsn);
@@ -614,6 +659,12 @@ impl LogicalWalSpool {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         // Drop any cached append handle before renaming over `self.path`
         // (required on Windows to avoid sharing violations).
+        if state.dirty {
+            if let Some(file) = state.writer.as_mut() {
+                file.sync_data()?;
+            }
+            state.dirty = false;
+        }
         state.writer = None;
         let previous_lsn = state.current_lsn;
         let mut retained: Vec<_> = reddb_file::read_and_repair_logical_wal_entries(&self.path)?
@@ -777,6 +828,22 @@ pub struct PrimaryReplication {
     /// rarely, so any sustained rise means slots are being invalidated
     /// faster than replicas can keep up.
     full_resync_count: std::sync::atomic::AtomicU64,
+    /// Highest LSN guaranteed `sync_data()`-durable in both the primary WAL
+    /// segments and `LogicalWalSpool`. Outbox rows in `red.replication.outbox`
+    /// are NEVER retired past this frontier, guaranteeing power-loss durability
+    /// while amortizing projection barriers across outbox-backed commits.
+    durable_projection_lsn: std::sync::atomic::AtomicU64,
+    /// Number of outbox-backed projection records written since the last
+    /// `sync_durable_projections()` barrier.
+    unsynced_projection_records: std::sync::atomic::AtomicU64,
+    /// Set `true` on open so the first boot-time `recover_transactional_replication`
+    /// idempotently reconciles any unretired outbox rows into both `wal/<seg>` and
+    /// `logical.wal` (covering asymmetric power-loss flush splits).
+    boot_projection_reconcile_needed: std::sync::atomic::AtomicBool,
+    /// Total `sync_data()` barrier passes executed on primary WAL projections.
+    projection_syncs_total: std::sync::atomic::AtomicU64,
+    /// Total logical replication records projected to primary WAL files.
+    projection_records_total: std::sync::atomic::AtomicU64,
 }
 
 /// How a replica's pull should be served, decided from its slot state.
@@ -995,6 +1062,11 @@ impl PrimaryReplication {
             topology_epoch: std::sync::atomic::AtomicU64::new(0),
             partial_resync_count: std::sync::atomic::AtomicU64::new(0),
             full_resync_count: std::sync::atomic::AtomicU64::new(0),
+            durable_projection_lsn: std::sync::atomic::AtomicU64::new(current_lsn),
+            unsynced_projection_records: std::sync::atomic::AtomicU64::new(0),
+            boot_projection_reconcile_needed: std::sync::atomic::AtomicBool::new(true),
+            projection_syncs_total: std::sync::atomic::AtomicU64::new(0),
+            projection_records_total: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -1105,6 +1177,75 @@ impl PrimaryReplication {
         }
     }
 
+    /// Highest LSN guaranteed `sync_data()`-durable across both primary WAL
+    /// segments and `LogicalWalSpool`. Outbox rows must not be retired past this.
+    pub fn durable_projection_lsn(&self) -> u64 {
+        self.durable_projection_lsn
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Snapshot `(current_lsn, durable_projection_lsn, projection_syncs_total, projection_records_total)`
+    /// for `/metrics` observability.
+    pub fn projection_stats(&self) -> (u64, u64, u64, u64) {
+        (
+            self.current_logical_lsn(),
+            self.durable_projection_lsn(),
+            self.projection_syncs_total
+                .load(std::sync::atomic::Ordering::Relaxed),
+            self.projection_records_total
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    /// Returns `true` once on boot so recovery reconciles any unretired outbox
+    /// rows into both WAL segments and `LogicalWalSpool`.
+    pub(crate) fn needs_boot_projection_reconcile(&self) -> bool {
+        self.boot_projection_reconcile_needed
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn mark_boot_projection_reconciled(&self) {
+        self.boot_projection_reconcile_needed
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Issue `sync_data()` on both the active WAL segment and `LogicalWalSpool`,
+    /// advancing [`Self::durable_projection_lsn`] so older outbox rows may safely
+    /// be retired.
+    pub(crate) fn sync_durable_projections(&self) -> io::Result<()> {
+        let _guard = self
+            .primary_replica_wal_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        self.sync_durable_projections_locked()
+    }
+
+    fn sync_durable_projections_locked(&self) -> io::Result<()> {
+        let target = self.current_logical_lsn();
+        let prev_durable = self
+            .durable_projection_lsn
+            .load(std::sync::atomic::Ordering::Acquire);
+        let unsynced = self
+            .unsynced_projection_records
+            .load(std::sync::atomic::Ordering::Acquire);
+        if target <= prev_durable && unsynced == 0 {
+            return Ok(());
+        }
+        if let Ok(mut cache) = self.wal_append_cache.lock() {
+            cache.sync_active().map_err(io::Error::other)?;
+        }
+        if let Some(spool) = &self.logical_wal_spool {
+            spool.sync_data()?;
+        }
+        self.durable_projection_lsn
+            .fetch_max(target, std::sync::atomic::Ordering::AcqRel);
+        self.unsynced_projection_records
+            .store(0, std::sync::atomic::Ordering::Release);
+        self.projection_syncs_total
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
     /// Publish durable projections before making a record available to readers.
     /// Replaying a committed outbox is idempotent, including a crash between the
     /// segment append and the spool append.
@@ -1112,9 +1253,33 @@ impl PrimaryReplication {
         &self,
         records: &mut [(u64, Vec<u8>)],
     ) -> io::Result<()> {
+        self.try_append_logical_records_with_mode(records, true)
+    }
+
+    /// Publish logical records whose authoritative durable copy is already
+    /// `fdatasync`'d in `red.replication.outbox` inside the primary `.rdb` WAL.
+    /// Writes sequentially into the OS page cache without per-commit `sync_data`
+    /// or OS thread spawns, amortizing projection `sync_data` barriers every
+    /// `PRIMARY_PROJECTION_SYNC_BATCH` records and keeping `durable_projection_lsn`
+    /// strictly bounded so outbox retirement never outruns disk durability.
+    pub(crate) fn try_append_logical_records_outbox_backed(
+        &self,
+        records: &mut [(u64, Vec<u8>)],
+    ) -> io::Result<()> {
+        self.try_append_logical_records_with_mode(records, false)
+    }
+
+    fn try_append_logical_records_with_mode(
+        &self,
+        records: &mut [(u64, Vec<u8>)],
+        sync_immediately: bool,
+    ) -> io::Result<()> {
+        const PRIMARY_PROJECTION_SYNC_BATCH: u64 = 32;
+
         let Some(&(last_lsn, _)) = records.last() else {
             return Ok(());
         };
+        let record_count = records.len() as u64;
         let _guard = self
             .primary_replica_wal_lock
             .lock()
@@ -1144,30 +1309,48 @@ impl PrimaryReplication {
                     .collect();
                 (!to_spool.is_empty()).then_some((spool, to_spool))
             });
-        // Overlap the two independent durable projection flushes (WAL segments
-        // and `LogicalWalSpool`) concurrently so NVMe/OS barriers run in
-        // parallel without weakening either durability contract.
-        match (plan_with_cache, spool_entries) {
-            (Some(plan), Some((spool, to_spool))) => {
-                let (seg_res, spool_res) = std::thread::scope(|scope| {
-                    let spool_handle = scope.spawn(|| spool.append_batch(&to_spool));
-                    let seg_res = plan.append_wal_records(&entries).map_err(io::Error::other);
-                    let spool_res = spool_handle.join().unwrap_or_else(|_| {
-                        Err(io::Error::other("logical WAL spool thread panicked"))
-                    });
-                    (seg_res, spool_res)
-                });
-                seg_res?;
-                spool_res?;
-            }
-            (Some(plan), None) => {
+        let should_sync = sync_immediately
+            || self
+                .unsynced_projection_records
+                .load(std::sync::atomic::Ordering::Acquire)
+                .saturating_add(record_count)
+                >= PRIMARY_PROJECTION_SYNC_BATCH;
+
+        // Write both durable projections inline (no per-batch OS thread spawn).
+        if let Some(plan) = plan_with_cache {
+            if should_sync {
                 plan.append_wal_records(&entries)
                     .map_err(io::Error::other)?;
+            } else {
+                plan.append_wal_records_buffered(&entries)
+                    .map_err(io::Error::other)?;
             }
-            (None, Some((spool, to_spool))) => {
+        }
+        if let Some((spool, to_spool)) = spool_entries {
+            if should_sync {
                 spool.append_batch(&to_spool)?;
+            } else {
+                spool.append_batch_buffered(&to_spool)?;
             }
-            (None, None) => {}
+        }
+        self.projection_records_total
+            .fetch_add(record_count, std::sync::atomic::Ordering::Relaxed);
+        if should_sync {
+            if let Ok(mut cache) = self.wal_append_cache.lock() {
+                cache.sync_active().map_err(io::Error::other)?;
+            }
+            if let Some(spool) = &self.logical_wal_spool {
+                spool.sync_data()?;
+            }
+            self.durable_projection_lsn
+                .fetch_max(last_lsn, std::sync::atomic::Ordering::AcqRel);
+            self.unsynced_projection_records
+                .store(0, std::sync::atomic::Ordering::Release);
+            self.projection_syncs_total
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            self.unsynced_projection_records
+                .fetch_add(record_count, std::sync::atomic::Ordering::AcqRel);
         }
         let bounded = self.logical_wal_spool.is_some();
         for (lsn, encoded) in records {
@@ -1203,6 +1386,7 @@ impl PrimaryReplication {
     pub fn shutdown(&self) {
         self.demoted
             .store(true, std::sync::atomic::Ordering::Release);
+        let _ = self.sync_durable_projections();
         self.flush_dirty_slots();
         if let Ok(mut cache) = self.wal_append_cache.lock() {
             cache.clear();
@@ -1771,6 +1955,7 @@ impl PrimaryReplication {
     }
 
     pub fn prune_retained_wal_through(&self, archived_lsn: u64) -> io::Result<u64> {
+        self.sync_durable_projections()?;
         // A snapshot slot can claim an earlier retained position until pruning starts.
         let _publication = self
             .metadata_store

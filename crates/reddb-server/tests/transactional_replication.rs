@@ -2,6 +2,17 @@ use reddb_server::replication::ReplicationConfig;
 use reddb_server::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb_server::{RedDBOptions, RedDBRuntime};
 
+fn is_catalog_create_envelope(record: &reddb_server::replication::cdc::ChangeRecord) -> bool {
+    use reddb_server::replication::cdc::ChangeOperation;
+    record.operation == ChangeOperation::Transaction
+        && record
+            .metadata
+            .as_ref()
+            .and_then(|value| value.as_str())
+            .and_then(ChangeOperation::from_wire_str)
+            .is_some_and(ChangeOperation::is_catalog_create)
+}
+
 fn logical_records(runtime: &RedDBRuntime) -> Vec<reddb_server::replication::cdc::ChangeRecord> {
     let plan = runtime.primary_replica_file_plan().expect("file plan");
     let path = plan.wal_segment_path(1);
@@ -15,6 +26,7 @@ fn logical_records(runtime: &RedDBRuntime) -> Vec<reddb_server::replication::cdc
         .map(|record| {
             reddb_server::replication::cdc::ChangeRecord::decode(&record.payload).expect("record")
         })
+        .filter(|record| !is_catalog_create_envelope(record))
         .collect()
 }
 
@@ -86,7 +98,7 @@ fn commit_publishes_only_surviving_savepoint_changes_in_commit_order() {
     assert_eq!(records.len(), 2, "aborted savepoint must not be published");
     assert_eq!(
         records.iter().map(|record| record.lsn).collect::<Vec<_>>(),
-        vec![1, 2]
+        vec![2, 3]
     );
     let applier = reddb_server::replication::logical::LogicalChangeApplier::new(0);
     for record in &records {
@@ -219,6 +231,13 @@ fn projection_io_failure_retains_ordered_commits_without_reusing_lsns() {
         .execute_query("CREATE TABLE durable_rows (id INT)")
         .expect("schema");
     let spool = reddb_server::replication::primary::LogicalWalSpool::path_for(&path);
+    primary
+        .primary_replication()
+        .expect("primary replication")
+        .logical_wal_spool
+        .as_ref()
+        .expect("logical WAL spool")
+        .close_writer();
     let saved = directory.path().join("saved.spool");
     std::fs::rename(&spool, &saved).expect("retain original spool");
     std::fs::create_dir(&spool).expect("make spool append fail");
@@ -254,7 +273,7 @@ fn projection_io_failure_retains_ordered_commits_without_reusing_lsns() {
     let records = logical_records(&primary);
     assert_eq!(
         records.iter().map(|record| record.lsn).collect::<Vec<_>>(),
-        vec![1, 2, 3]
+        vec![2, 3, 4]
     );
     let replica = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("replica store");
     replica
@@ -435,9 +454,10 @@ fn autocommit_multi_row_insert_publishes_batched_outbox_and_retires_prior_fronti
 
     let records = logical_records(&primary);
     let lsns: Vec<u64> = records.iter().map(|r| r.lsn).collect();
-    assert_eq!(lsns, (1..=51u64).collect::<Vec<_>>());
+    assert_eq!(lsns, (2..=52u64).collect::<Vec<_>>());
 
-    // Reopen must preserve all 51 logical records and continue allocating cleanly at LSN 52.
+    // Reopen must preserve all 51 DML records (LSN 2..=52 after CREATE TABLE LSN 1)
+    // and continue allocating cleanly at LSN 53.
     drop(primary);
     let reopened = RedDBRuntime::with_options(options).expect("reopen primary");
     reopened
@@ -445,5 +465,61 @@ fn autocommit_multi_row_insert_publishes_batched_outbox_and_retires_prior_fronti
         .expect("post-reopen insert should succeed");
     let after_reopen = logical_records(&reopened);
     assert_eq!(after_reopen.len(), 52);
-    assert_eq!(after_reopen.last().map(|r| r.lsn), Some(52));
+    assert_eq!(after_reopen.last().map(|r| r.lsn), Some(53));
+}
+
+#[test]
+fn outbox_backed_projection_amortizes_syncs_and_recovers_cleanly() {
+    let directory = tempfile::tempdir().expect("temporary directory should be created");
+    let options = RedDBOptions::persistent(directory.path().join("primary_proj.rdb"))
+        .with_replication(ReplicationConfig::primary());
+    let primary = RedDBRuntime::with_options(options.clone()).expect("primary runtime should open");
+    primary
+        .execute_query("CREATE TABLE proj_items (id INT, note TEXT)")
+        .expect("table should be created");
+
+    for i in 1..=20 {
+        primary
+            .execute_query(&format!(
+                "INSERT INTO proj_items (id, note) VALUES ({i}, 'row-{i}')"
+            ))
+            .expect("single-row insert should succeed");
+    }
+
+    let repl = primary.primary_replication().expect("primary replication");
+    let (current_lsn, durable_lsn, syncs_total, records_total) = repl.projection_stats();
+    assert!(
+        current_lsn >= 20,
+        "expected at least 20 logical records, got {current_lsn}"
+    );
+    assert!(
+        records_total >= 20,
+        "expected projection_records_total >= 20, got {records_total}"
+    );
+    assert!(
+        syncs_total <= 2,
+        "expected amortized projection syncs <= 2 for 20 single-row commits, got {syncs_total}"
+    );
+    assert!(
+        durable_lsn <= current_lsn,
+        "durable_projection_lsn ({durable_lsn}) must never exceed current_lsn ({current_lsn})"
+    );
+
+    // Explicit flush must advance durable_projection_lsn to current_lsn.
+    primary.flush().expect("flush should sync projections");
+    let (after_cur, after_dur, _, _) = repl.projection_stats();
+    assert_eq!(after_dur, after_cur);
+
+    // Clean drop + reopen must preserve every record in both WAL segment and spool.
+    drop(primary);
+    let reopened = RedDBRuntime::with_options(options).expect("reopen primary");
+    assert_eq!(logical_records(&reopened).len(), 20);
+    let plan = reopened.primary_replica_file_plan().expect("file plan");
+    let seg = reddb_file::PrimaryReplicaWalSegment::read_from_path(plan.wal_segment_path(1))
+        .expect("segment should be readable after reopen");
+    assert!(
+        seg.records.len() >= 20,
+        "expected >= 20 WAL segment records after reopen, got {}",
+        seg.records.len()
+    );
 }
