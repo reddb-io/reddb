@@ -1464,6 +1464,7 @@ impl StoreCommitCoordinator {
         usize,
         u64,
         u64,
+        u64,
         super::checkpoint_wal::CheckpointWalBatch,
     )> {
         self.check_write_error()?;
@@ -1486,7 +1487,7 @@ impl StoreCommitCoordinator {
                     .enqueue_commit_actions(&encoded, retain, generation, lane_id as u8)?;
             (end, wal_bytes, references)
         };
-        Ok((epoch, lane_id, end, wal_bytes, references))
+        Ok((epoch, lane_id, generation, end, wal_bytes, references))
     }
 
     fn append_actions_impl(
@@ -3829,6 +3830,7 @@ struct PendingPagedAppend {
     commit: Arc<StoreCommitCoordinator>,
     _epoch: parking_lot::ArcRwLockReadGuard<parking_lot::RawRwLock, ()>,
     lane_id: usize,
+    wal_generation: u64,
     target_lsn: u64,
     wal_bytes: u64,
     references: super::checkpoint_wal::CheckpointWalBatch,
@@ -3837,13 +3839,98 @@ struct PendingPagedAppend {
 }
 
 enum PendingGroupedBackend {
-    Embedded(crate::storage::embedded::PendingEmbeddedAppend),
+    Embedded(Option<crate::storage::embedded::PendingEmbeddedAppend>),
     Paged(Option<PendingPagedAppend>),
 }
 
 pub(crate) struct PendingResultCacheAppend {
     backend: PendingGroupedBackend,
     epoch_guard: Option<super::result_cache_epoch::ResultCacheEpochGuard>,
+}
+
+enum DeferredGroupedFsyncBackend {
+    Embedded {
+        pending: crate::storage::embedded::PendingEmbeddedAppend,
+        actions: Vec<StoreWalAction>,
+        resident_covers_actions: bool,
+    },
+    Paged {
+        commit: Arc<StoreCommitCoordinator>,
+        lane_id: usize,
+        wal_generation: u64,
+        target_lsn: u64,
+        wal_bytes: u64,
+        references: super::checkpoint_wal::CheckpointWalBatch,
+        actions: Vec<StoreWalAction>,
+        track: bool,
+    },
+}
+
+struct DeferredGroupedFsync {
+    backend: DeferredGroupedFsyncBackend,
+    epoch_guard: Option<super::result_cache_epoch::ResultCacheEpochGuard>,
+}
+
+/// Enqueued grouped-WAL commits deferred past a short-lived serialization lock
+/// (such as a cluster range write lock) so local `fdatasync` overlaps in
+/// parallel with outbound mirror replication RPCs.
+#[derive(Default)]
+pub(crate) struct PendingDeferredFsyncs {
+    items: Vec<DeferredGroupedFsync>,
+}
+
+impl PendingDeferredFsyncs {
+    pub(crate) fn len(&self) -> usize {
+        self.items.len()
+    }
+}
+
+thread_local! {
+    static DEFERRED_GROUPED_FSYNCS: RefCell<Option<Vec<DeferredGroupedFsync>>> =
+        const { RefCell::new(None) };
+}
+
+/// Thread-local guard that stashes `WalDurableGrouped` `fdatasync` waits until
+/// `finish()` + [`UnifiedStore::complete_deferred_fsyncs`].
+///
+/// Crucially, stashed paged commits drop their `queue.epoch` read guard
+/// immediately and record `wal_generation`, preventing any lock-order inversion
+/// with `vault_publication_lock`. If dropped early (error or panic), `Drop`
+/// drains the thread-local slot and synchronously completes every stashed
+/// `fdatasync` so no state leaks across requests and no write escapes un-fsynced.
+pub(crate) struct DeferredFsyncScope<'a> {
+    store: &'a UnifiedStore,
+    owned: bool,
+}
+
+impl<'a> DeferredFsyncScope<'a> {
+    pub(crate) fn finish(mut self) -> PendingDeferredFsyncs {
+        if !self.owned {
+            return PendingDeferredFsyncs::default();
+        }
+        self.owned = false;
+        let items = DEFERRED_GROUPED_FSYNCS
+            .with(|cell| cell.borrow_mut().take())
+            .unwrap_or_default();
+        PendingDeferredFsyncs { items }
+    }
+}
+
+impl Drop for DeferredFsyncScope<'_> {
+    fn drop(&mut self) {
+        if !self.owned {
+            return;
+        }
+        self.owned = false;
+        let items = DEFERRED_GROUPED_FSYNCS
+            .with(|cell| cell.borrow_mut().take())
+            .unwrap_or_default();
+        if !items.is_empty() {
+            let _ = self
+                .store
+                .complete_deferred_fsyncs(PendingDeferredFsyncs { items });
+        }
+    }
 }
 
 impl UnifiedStore {
@@ -3952,7 +4039,7 @@ impl UnifiedStore {
                 let _publication = self.vault_publication_lock.lock();
                 let mut actions_vec = actions.actions;
                 let epoch_guard = self.append_result_cache_epoch_action(&mut actions_vec)?;
-                let (epoch, lane_id, target_lsn, wal_bytes, references) = commit
+                let (epoch, lane_id, wal_generation, target_lsn, wal_bytes, references) = commit
                     .enqueue_paged_actions(&actions_vec, true)
                     .map_err(StoreError::Io)?;
                 return Ok(Some((
@@ -3961,6 +4048,7 @@ impl UnifiedStore {
                             commit: Arc::clone(commit),
                             _epoch: epoch,
                             lane_id,
+                            wal_generation,
                             target_lsn,
                             wal_bytes,
                             references,
@@ -4370,7 +4458,7 @@ impl UnifiedStore {
                 )
                 .map(|pending| {
                     Some(PendingResultCacheAppend {
-                        backend: PendingGroupedBackend::Embedded(pending),
+                        backend: PendingGroupedBackend::Embedded(Some(pending)),
                         epoch_guard,
                     })
                 })
@@ -4384,7 +4472,7 @@ impl UnifiedStore {
         let _publication = self.vault_publication_lock.lock();
         let mut actions_vec = actions.to_vec();
         let epoch_guard = self.append_result_cache_epoch_action(&mut actions_vec)?;
-        let (epoch, lane_id, target_lsn, wal_bytes, references) = commit
+        let (epoch, lane_id, wal_generation, target_lsn, wal_bytes, references) = commit
             .enqueue_paged_actions(&actions_vec, track)
             .map_err(StoreError::Io)?;
         Ok(Some(PendingResultCacheAppend {
@@ -4392,6 +4480,7 @@ impl UnifiedStore {
                 commit: Arc::clone(commit),
                 _epoch: epoch,
                 lane_id,
+                wal_generation,
                 target_lsn,
                 wal_bytes,
                 references,
@@ -4400,6 +4489,97 @@ impl UnifiedStore {
             })),
             epoch_guard,
         }))
+    }
+
+    pub(crate) fn begin_deferred_fsync_scope(&self) -> DeferredFsyncScope<'_> {
+        let owned = DEFERRED_GROUPED_FSYNCS.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(Vec::new());
+                true
+            } else {
+                false
+            }
+        });
+        DeferredFsyncScope { store: self, owned }
+    }
+
+    pub(crate) fn complete_deferred_fsyncs(
+        &self,
+        pending: PendingDeferredFsyncs,
+    ) -> Result<(), StoreError> {
+        let mut first_error: Option<StoreError> = None;
+        for item in pending.items {
+            let res = match item.backend {
+                DeferredGroupedFsyncBackend::Embedded {
+                    pending,
+                    actions,
+                    resident_covers_actions,
+                } => match pending.wait() {
+                    Ok(_) => Ok(()),
+                    Err(crate::RedDBError::InvalidOperation(message))
+                        if message.contains("embedded wal region full") =>
+                    {
+                        self.append_embedded_store_wal_actions_with_resident(
+                            &actions,
+                            resident_covers_actions,
+                        )
+                    }
+                    Err(error) => Err(StoreError::Io(io::Error::other(error.to_string()))),
+                },
+                DeferredGroupedFsyncBackend::Paged {
+                    commit,
+                    lane_id,
+                    wal_generation,
+                    target_lsn,
+                    wal_bytes,
+                    references,
+                    actions,
+                    track,
+                } => {
+                    let lane = &commit.lanes[lane_id];
+                    let _epoch = lane.queue.epoch.read();
+                    if commit.wal_generation.load(Ordering::Acquire) != wal_generation {
+                        // A full checkpoint already synced and retired this WAL
+                        // generation into the main database file.
+                        drop(_epoch);
+                        Ok(())
+                    } else {
+                        let wait_res = commit
+                            .wait_until_durable_on_lane(lane_id, target_lsn, wal_bytes, false);
+                        match wait_res {
+                            Ok(()) => {
+                                if track {
+                                    self.remember_checkpoint_rows(actions, references);
+                                }
+                                drop(_epoch);
+                                Ok(())
+                            }
+                            Err(error) => {
+                                drop(_epoch);
+                                Err(StoreError::Io(error))
+                            }
+                        }
+                    }
+                }
+            };
+            match res {
+                Ok(()) => {
+                    if let Some(guard) = item.epoch_guard {
+                        guard.commit();
+                    }
+                }
+                Err(err) => {
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_error {
+            return Err(err);
+        }
+        Ok(())
     }
 
     pub(crate) fn complete_grouped_actions(
@@ -4416,19 +4596,81 @@ impl UnifiedStore {
         actions: &[StoreWalAction],
         resident_covers_actions: bool,
     ) -> Result<(), StoreError> {
-        let result = match &mut pending.backend {
-            PendingGroupedBackend::Embedded(embedded) => match embedded.wait() {
-                Ok(_) => Ok(()),
-                Err(crate::RedDBError::InvalidOperation(message))
-                    if message.contains("embedded wal region full") =>
-                {
-                    self.append_embedded_store_wal_actions_with_resident(
-                        actions,
+        let deferred = DEFERRED_GROUPED_FSYNCS.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let Some(vec) = slot.as_mut() else {
+                return false;
+            };
+            let backend = match &mut pending.backend {
+                PendingGroupedBackend::Embedded(slot) => {
+                    let Some(embedded) = slot.take() else {
+                        return true;
+                    };
+                    DeferredGroupedFsyncBackend::Embedded {
+                        pending: embedded,
+                        actions: actions.to_vec(),
                         resident_covers_actions,
-                    )
+                    }
                 }
-                Err(error) => Err(StoreError::Io(io::Error::other(error.to_string()))),
-            },
+                PendingGroupedBackend::Paged(slot) => {
+                    let Some(paged) = slot.take() else {
+                        return true;
+                    };
+                    let PendingPagedAppend {
+                        commit,
+                        _epoch,
+                        lane_id,
+                        wal_generation,
+                        target_lsn,
+                        wal_bytes,
+                        references,
+                        actions,
+                        track,
+                    } = paged;
+                    // Release `_epoch` immediately so subsequent code inside
+                    // the caller's critical section can never invert
+                    // `vault_publication_lock -> queue.epoch`.
+                    drop(_epoch);
+                    DeferredGroupedFsyncBackend::Paged {
+                        commit,
+                        lane_id,
+                        wal_generation,
+                        target_lsn,
+                        wal_bytes,
+                        references,
+                        actions,
+                        track,
+                    }
+                }
+            };
+            vec.push(DeferredGroupedFsync {
+                backend,
+                epoch_guard: pending.epoch_guard.take(),
+            });
+            true
+        });
+        if deferred {
+            return Ok(());
+        }
+
+        let result = match &mut pending.backend {
+            PendingGroupedBackend::Embedded(slot) => {
+                let Some(embedded) = slot.take() else {
+                    return Ok(());
+                };
+                match embedded.wait() {
+                    Ok(_) => Ok(()),
+                    Err(crate::RedDBError::InvalidOperation(message))
+                        if message.contains("embedded wal region full") =>
+                    {
+                        self.append_embedded_store_wal_actions_with_resident(
+                            actions,
+                            resident_covers_actions,
+                        )
+                    }
+                    Err(error) => Err(StoreError::Io(io::Error::other(error.to_string()))),
+                }
+            }
             PendingGroupedBackend::Paged(slot) => {
                 // Take ownership so `paged._epoch` is ALWAYS released before
                 // returning (including on error), preserving strict canonical
@@ -4441,6 +4683,7 @@ impl UnifiedStore {
                     commit,
                     _epoch,
                     lane_id,
+                    wal_generation: _,
                     target_lsn,
                     wal_bytes,
                     references,
@@ -7985,5 +8228,149 @@ mod bounded_wal_replay_tests {
             scrub.trees.findings
         );
         assert_eq!(scrub.unclassified_pages, 0);
+    }
+
+    #[test]
+    fn deferred_fsync_scope_completes_outside_lock_and_flushes_on_early_drop() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("deferred_fsync.rdb");
+        let config = UnifiedStoreConfig {
+            durability_mode: DurabilityMode::WalDurableGrouped,
+            group_commit: crate::api::GroupCommitOptions {
+                window_ms: 0,
+                max_statements: 64,
+                max_wal_bytes: 2 * 1024 * 1024,
+            },
+            ..UnifiedStoreConfig::default()
+        };
+        {
+            let store = UnifiedStore::open_with_config(&path, config.clone()).expect("open");
+            store.create_collection("items").expect("create");
+
+            // Explicit finish + complete_deferred_fsyncs persists row 1.
+            let scope = store.begin_deferred_fsync_scope();
+            let row1 = UnifiedEntity::new(
+                EntityId::new(1),
+                EntityKind::TableRow {
+                    table: Arc::from("items"),
+                    row_id: 1,
+                },
+                EntityData::Row(RowData::new(vec![Value::Integer(101)])),
+            );
+            store.insert("items", row1).expect("insert row 1");
+            let pending = scope.finish();
+            assert_eq!(pending.len(), 1);
+            store
+                .complete_deferred_fsyncs(pending)
+                .expect("complete deferred fsync");
+
+            // Early drop (simulating error/panic exit) must automatically flush
+            // row 2 and clear the thread-local slot cleanly.
+            {
+                let _early_drop_scope = store.begin_deferred_fsync_scope();
+                let row2 = UnifiedEntity::new(
+                    EntityId::new(2),
+                    EntityKind::TableRow {
+                        table: Arc::from("items"),
+                        row_id: 2,
+                    },
+                    EntityData::Row(RowData::new(vec![Value::Integer(202)])),
+                );
+                store.insert("items", row2).expect("insert row 2");
+            }
+            assert!(DEFERRED_GROUPED_FSYNCS.with(|cell| cell.borrow().is_none()));
+        }
+
+        // Reopen and verify BOTH rows survived durably in the WAL.
+        let reopened = UnifiedStore::open_with_config(&path, config).expect("reopen");
+        assert_eq!(reopened.get_collection("items").expect("items").count(), 2);
+        assert!(reopened.get("items", EntityId::new(1)).is_some());
+        assert!(reopened.get("items", EntityId::new(2)).is_some());
+    }
+
+    #[test]
+    fn stage_range_cursor_reuses_entity_id_in_place_inside_wal_capture() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("inplace_cursor.rdb");
+        let config = UnifiedStoreConfig {
+            durability_mode: DurabilityMode::WalDurableGrouped,
+            ..UnifiedStoreConfig::default()
+        };
+        {
+            let store = UnifiedStore::open_with_config(&path, config.clone()).expect("open");
+            // Seed initial cursor (inserts first row for users/0).
+            {
+                let _pub_lock = store.vault_publication_lock.lock();
+                let capture = StoreWalCaptureGuard::begin(None);
+                store
+                    .stage_range_cursor(
+                        "users",
+                        0,
+                        Some(super::range_cursor::RangeCursor {
+                            epoch: 1,
+                            term: 1,
+                            lsn: 1,
+                            tail: None,
+                        }),
+                    )
+                    .expect("seed cursor");
+                let actions = capture.finish();
+                store
+                    .append_deferred_store_wal_actions(actions)
+                    .expect("flush seed");
+            }
+            let next_id_after_seed = store.next_entity_id_snapshot();
+
+            // Subsequent cursor updates inside WAL capture must update in place
+            // (1 WAL upsert, 0 EntityId churn, 0 delete tombstones).
+            for lsn in 2..=10u64 {
+                let _pub_lock = store.vault_publication_lock.lock();
+                let capture = StoreWalCaptureGuard::begin(None);
+                store
+                    .stage_range_cursor(
+                        "users",
+                        0,
+                        Some(super::range_cursor::RangeCursor {
+                            epoch: 1,
+                            term: 1,
+                            lsn,
+                            tail: None,
+                        }),
+                    )
+                    .expect("update cursor");
+                let actions = capture.finish();
+                assert_eq!(
+                    actions.actions.len(),
+                    1,
+                    "in-place cursor update should emit exactly 1 WAL action (no delete)"
+                );
+                store
+                    .append_deferred_store_wal_actions(actions)
+                    .expect("flush cursor");
+            }
+            assert_eq!(
+                store.next_entity_id_snapshot(),
+                next_id_after_seed,
+                "in-place cursor updates must not allocate new EntityIds"
+            );
+            assert_eq!(
+                store
+                    .range_cursor("users", 0)
+                    .expect("read cursor")
+                    .unwrap()
+                    .lsn,
+                10
+            );
+        }
+
+        let reopened = UnifiedStore::open_with_config(&path, config).expect("reopen");
+        assert_eq!(
+            reopened
+                .range_cursor("users", 0)
+                .expect("read reopened cursor")
+                .unwrap()
+                .lsn,
+            10
+        );
     }
 }
