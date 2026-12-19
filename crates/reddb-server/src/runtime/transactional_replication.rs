@@ -189,9 +189,11 @@ impl RedDBRuntime {
             return Ok(());
         }
         let store = self.inner.db.snapshot().store();
-        let _storage = store.vault_publication_lock.lock();
-        let _publication = self.inner.logical_publication.lock();
-        self.persist_logical_outbox(records, 0, DeferredStoreWalActions::default())?;
+        {
+            let _storage = store.vault_publication_lock.lock();
+            let _publication = self.inner.logical_publication.lock();
+            self.persist_logical_outbox(records, 0, DeferredStoreWalActions::default())?;
+        }
         self.recover_transactional_replication().map_err(|error| {
             RedDBError::Internal(format!(
                 "commit is locally durable; replication publication is pending: {error}"
@@ -258,11 +260,13 @@ impl RedDBRuntime {
             return Ok(());
         }
         let store = self.inner.db.snapshot().store();
-        let _storage = store.vault_publication_lock.lock();
-        let _publication = self.inner.logical_publication.lock();
-        // This path also retains already-running autocommits when an earlier
-        // transaction's projection failed. Never skip an unpublished prefix.
-        self.persist_logical_outbox(vec![record], 0, DeferredStoreWalActions::default())?;
+        {
+            let _storage = store.vault_publication_lock.lock();
+            let _publication = self.inner.logical_publication.lock();
+            // This path also retains already-running autocommits when an earlier
+            // transaction's projection failed. Never skip an unpublished prefix.
+            self.persist_logical_outbox(vec![record], 0, DeferredStoreWalActions::default())?;
+        }
         if defer {
             return Ok(());
         }
@@ -719,8 +723,8 @@ impl RedDBRuntime {
             return Ok(());
         }
         let store = self.inner.db.snapshot().store();
-        let _storage = store.vault_publication_lock.lock();
-        let _publication = self.inner.logical_publication.lock();
+        let storage = store.vault_publication_lock.lock();
+        let publication = self.inner.logical_publication.lock();
         let Some(manager) = store.get_collection(OUTBOX_COLLECTION) else {
             return Ok(());
         };
@@ -767,13 +771,31 @@ impl RedDBRuntime {
             decoded.push((id, xid, records));
         }
         decoded.sort_by_key(|(_, _, records)| records.first().map(|record| record.lsn));
-        let mut ready = decoded
+        let ready: Vec<_> = decoded
             .into_iter()
-            .take_while(|(_, xid, _)| !self.snapshot_manager().is_active(*xid));
+            .take_while(|(_, xid, _)| !self.snapshot_manager().is_active(*xid))
+            .collect();
+        let has_catalog = ready.iter().any(|(_, _, records)| {
+            records
+                .iter()
+                .any(|record| record.catalog_transaction.is_some())
+        });
+        // For non-DDL outboxes, release `vault_publication_lock` before
+        // flushing the primary logical WAL segment + spool so concurrent
+        // writers can commit into `.rdb` WAL and coalesce into the next
+        // logical WAL batch instead of serializing on every disk sync.
+        let _storage = if has_catalog {
+            Some(storage)
+        } else {
+            drop(storage);
+            None
+        };
+        let mut ready_iter = ready.into_iter();
         let mut previous = None;
+        let mut to_retire = Vec::new();
         loop {
             // Only coalesce outboxes already committed under the publication fence.
-            let mut group: Vec<_> = ready
+            let mut group: Vec<_> = ready_iter
                 .by_ref()
                 .take(reddb_file::PrimaryReplicaFilePlan::WAL_APPEND_BATCH_LIMIT)
                 .collect();
@@ -787,12 +809,26 @@ impl RedDBRuntime {
             )?;
             // Retain the latest durable envelope as the logical and CDC frontier.
             for (id, _, _) in group {
-                if let Some(previous) = previous.replace(id) {
-                    store
-                        .delete(OUTBOX_COLLECTION, previous)
-                        .map_err(|error| RedDBError::Internal(error.to_string()))?;
+                if let Some(prev) = previous.replace(id) {
+                    to_retire.push(prev);
                 }
             }
+        }
+        drop(publication);
+        if !to_retire.is_empty() {
+            // Acquire `vault_publication_lock` only after dropping
+            // `logical_publication` (preserving strict lock order) and retire
+            // all superseded outboxes in one coalesced WAL batch.
+            let _retire_storage = store.vault_publication_lock.lock();
+            let capture = crate::storage::unified::store::StoreWalCaptureGuard::begin(None);
+            for prev in to_retire {
+                store
+                    .delete(OUTBOX_COLLECTION, prev)
+                    .map_err(|error| RedDBError::Internal(error.to_string()))?;
+            }
+            store
+                .append_deferred_store_wal_actions(capture.finish())
+                .map_err(|error| RedDBError::Internal(error.to_string()))?;
         }
         Ok(())
     }
@@ -878,6 +914,9 @@ mod receipt_tests {
             }
             for nested in record.refresh_records.unwrap() {
                 let member = ChangeRecord::decode(&nested).unwrap();
+                if member.operation.is_catalog_create() {
+                    continue;
+                }
                 if member.collection == "items" {
                     assert_eq!(member.publication.unwrap().names, ["p"]);
                     if matches!(

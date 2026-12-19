@@ -108,6 +108,11 @@ fn replica_loop_crash_matches(point: &str, applied_lsn: u64) -> bool {
     target_matches && std::env::var(REPLICA_LOOP_CRASH_ENV).ok().as_deref() == Some(point)
 }
 
+pub(super) fn replica_loop_has_relay_crash_injection() -> bool {
+    std::env::var(REPLICA_LOOP_CRASH_ENV).ok().as_deref()
+        == Some(REPLICA_LOOP_AFTER_ACK_BEFORE_RELAY)
+}
+
 pub(super) fn maybe_crash_replica_loop(point: &str, applied_lsn: u64) {
     if replica_loop_crash_matches(point, applied_lsn) {
         std::process::exit(177);
@@ -1568,6 +1573,7 @@ impl RedDBRuntime {
             let mut pending_ack_lsn = (since_lsn > 0).then_some(since_lsn);
             let mut prefetched = None;
             let mut relay_files = tokio::task::JoinSet::new();
+            let mut has_buffered_relay = false;
             let health_writer = ReplicaHealthWriter::start(self.clone());
             let persist_health_with_catchup =
                 |state: &str, message: &str, primary_lsn, oldest_lsn, catchup| {
@@ -1993,7 +1999,8 @@ impl RedDBRuntime {
                             let mut batch_applied_lsn = None;
                             let mut applied_relay_records: Vec<(u64, &[u8])> = Vec::new();
                             let mut progress_publication = None;
-                            let mut deferred_relay = false;
+                            let mut relay_deferral =
+                                super::impl_primary_replica_file::RelayDeferral::Synced;
                             let mut batch_fast_applied = false;
                             if chunk.records.len() > 1 {
                                 let decoded: Option<Vec<ChangeRecord>> = chunk
@@ -2015,11 +2022,63 @@ impl RedDBRuntime {
                                             .inner
                                             .write_gate
                                             .primary_replica_range_authority();
+                                        let mut final_watermark = replayed_wal;
+                                        let mut last_change_lsn = since_lsn;
+                                        let mut chunk_relay_records: Vec<(u64, &[u8])> =
+                                            Vec::with_capacity(chunk.records.len());
+                                        for (record, change) in
+                                            chunk.records.iter().zip(changes.iter())
+                                        {
+                                            final_watermark = Some(
+                                                ReplicaReplayWatermark::including(
+                                                    final_watermark,
+                                                    change,
+                                                ),
+                                            );
+                                            last_change_lsn = last_change_lsn.max(change.lsn);
+                                            chunk_relay_records
+                                                .push((change.lsn, record.data.as_slice()));
+                                        }
+                                        let combine_publications = last_change_lsn > since_lsn
+                                            && self
+                                                .inner
+                                                .db
+                                                .snapshot()
+                                                .store()
+                                                .config()
+                                                .embedded_wal_path
+                                                .is_some();
+                                        let mut publish_progress =
+                                            |actions: DeferredStoreWalActions| {
+                                                let result = Self::replica_cursor_config(
+                                                    last_change_lsn,
+                                                    final_watermark,
+                                                    primary_lsn,
+                                                    oldest_available_lsn,
+                                                )
+                                                .and_then(|cursor| {
+                                                    self.record_replica_relay_batch_with_cursor(
+                                                        &replica_id,
+                                                        &chunk_relay_records,
+                                                        last_change_lsn,
+                                                        Some(&cursor),
+                                                        actions,
+                                                        true,
+                                                    )
+                                                });
+                                                progress_publication = Some(result.is_ok());
+                                                result.map(|deferral| relay_deferral = deferral)
+                                            };
+                                        let publisher = combine_publications.then_some(
+                                            &mut publish_progress
+                                                as &mut ReplicaProgressPublisher<'_>,
+                                        );
                                         if applier
-                                            .apply_replica_batch(
+                                            .apply_replica_batch_with_progress(
                                                 self.inner.db.snapshot().as_ref(),
                                                 &changes,
                                                 range_authority.as_ref(),
+                                                publisher,
                                             )
                                             .is_ok()
                                         {
@@ -2044,6 +2103,9 @@ impl RedDBRuntime {
                                                     .push((change.lsn, &record.data));
                                             }
                                             batch_fast_applied = true;
+                                        } else {
+                                            progress_publication = None;
+                                            relay_deferral = super::impl_primary_replica_file::RelayDeferral::Synced;
                                         }
                                     }
                                 }
@@ -2086,7 +2148,7 @@ impl RedDBRuntime {
                                         )
                                     });
                                     progress_publication = Some(result.is_ok());
-                                    result.map(|pending| deferred_relay = pending)
+                                    result.map(|deferral| relay_deferral = deferral)
                                 };
                                 let publisher = combine_publications.then_some(
                                     &mut publish_progress as &mut ReplicaProgressPublisher<'_>,
@@ -2293,6 +2355,18 @@ impl RedDBRuntime {
                                         // healthy on this ACK would erase the apply error.
                                         continue 'replay;
                                     }
+                                    let deferred_relay = matches!(
+                                        relay_deferral,
+                                        super::impl_primary_replica_file::RelayDeferral::SealReady
+                                    );
+                                    if matches!(
+                                        relay_deferral,
+                                        super::impl_primary_replica_file::RelayDeferral::Buffered
+                                    ) {
+                                        has_buffered_relay = true;
+                                    } else {
+                                        has_buffered_relay = false;
+                                    }
                                     let hold_relay_for_crash = deferred_relay
                                         && replica_loop_crash_matches(
                                             REPLICA_LOOP_AFTER_ACK_BEFORE_RELAY,
@@ -2399,6 +2473,17 @@ impl RedDBRuntime {
                                 continue;
                             }
                         }
+                        if has_buffered_relay && relay_files.is_empty() {
+                            has_buffered_relay = false;
+                            let runtime = self.clone();
+                            let id = replica_id.clone();
+                            relay_files.spawn(async move {
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    runtime.materialize_pending_replica_relay(&id)
+                                })
+                                .await;
+                            });
+                        }
                         persist_health("healthy", "", current_lsn, oldest_available_lsn);
                     }
                     Err(_) => {
@@ -2413,6 +2498,17 @@ impl RedDBRuntime {
                         }
                     }
                 }
+            }
+            while let Some(result) = relay_files.join_next().await {
+                let _ = result;
+            }
+            if has_buffered_relay {
+                let runtime = self.clone();
+                let id = replica_id.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    runtime.materialize_pending_replica_relay(&id)
+                })
+                .await;
             }
             health_writer.shutdown().await;
         });
