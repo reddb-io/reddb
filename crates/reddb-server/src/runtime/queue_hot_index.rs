@@ -292,7 +292,6 @@ impl QueueHotIndex {
     }
 
     /// Drop all cached queues (e.g. snapshot restore / drop).
-    #[allow(dead_code)]
     pub(crate) fn invalidate_all(&self) {
         let slots: Vec<_> = self.queues.read().values().cloned().collect();
         for slot in slots {
