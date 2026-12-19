@@ -188,12 +188,19 @@ impl QueueTelemetryCounters {
     }
 
     pub(crate) fn record_acked(&self, queue: &str, group: &str, mode: &str) {
+        self.record_acked_many(queue, group, mode, 1);
+    }
+
+    pub(crate) fn record_acked_many(&self, queue: &str, group: &str, mode: &str, n: u64) {
+        if n == 0 {
+            return;
+        }
         let key = (queue.to_string(), group.to_string(), mode.to_string());
         let mut map = self.acked.lock().unwrap_or_else(|p| p.into_inner());
         map.entry(key)
             .or_default()
             .value
-            .fetch_add(1, Ordering::Relaxed);
+            .fetch_add(n, Ordering::Relaxed);
     }
 
     pub(crate) fn record_nacked(

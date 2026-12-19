@@ -763,6 +763,89 @@ impl PrimaryQueueStore {
         (rows, deliveries)
     }
 
+    /// Durable ACK for a batch of messages holding live volatile work leases:
+    /// validates leases across striped RAM partitions, durably deletes ONLY the
+    /// message entities in one WAL group commit (zero `red.queue.meta` writes or
+    /// deletes), then retires the volatile leases on durability confirmation.
+    pub(crate) fn ack_volatile_batch(
+        &self,
+        queue: &str,
+        group: &str,
+        message_ids: &[MessageId],
+    ) -> Result<()> {
+        let store = self.store();
+        let volatile = self.runtime.queue_hot_index().volatile();
+        let now_ns = now_unix_ns();
+        volatile.validate_ack_by_keys(queue, group, message_ids, now_ns)?;
+        let mut deletes = Vec::with_capacity(message_ids.len());
+        for &mid in message_ids {
+            if store.get(queue, EntityId::new(mid)).is_none() {
+                return Err(QueueStoreError::UnknownDelivery(format!(
+                    "no pending delivery for message '{mid}'"
+                )));
+            }
+            deletes.push((queue.to_string(), EntityId::new(mid)));
+        }
+        store
+            .publish_rows(crate::storage::unified::store::RowPublication {
+                versioned_update: None,
+                replacements: Vec::new(),
+                inserts: Vec::new(),
+                deletes,
+            })
+            .map_err(|error| QueueStoreError::UnknownQueue(error.to_string()))?;
+        volatile.commit_ack_by_keys(queue, message_ids);
+        for &mid in message_ids {
+            let _ = self.runtime.cdc_emit(
+                crate::replication::cdc::ChangeOperation::Delete,
+                queue,
+                mid,
+                "queue_message",
+            );
+            super::impl_queue::forget_queue_message_lock(&self.runtime, queue, EntityId::new(mid));
+        }
+        Ok(())
+    }
+
+    /// Durable single-message ACK for a live volatile delivery lease.
+    pub(crate) fn ack_volatile_delivery(
+        &self,
+        queue: &str,
+        delivery_id: &str,
+    ) -> Result<Option<super::queue_striped_volatile::VolatileLeaseSnapshot>> {
+        let store = self.store();
+        let volatile = self.runtime.queue_hot_index().volatile();
+        let now_ns = now_unix_ns();
+        let Some(lease) = volatile.resolve_delivery(queue, delivery_id, now_ns) else {
+            return Ok(None);
+        };
+        if store.get(queue, EntityId::new(lease.message_id)).is_none() {
+            volatile.commit_ack_by_keys(queue, &[lease.message_id]);
+            return Err(QueueStoreError::UnknownDelivery(delivery_id.to_string()));
+        }
+        store
+            .publish_rows(crate::storage::unified::store::RowPublication {
+                versioned_update: None,
+                replacements: Vec::new(),
+                inserts: Vec::new(),
+                deletes: vec![(queue.to_string(), EntityId::new(lease.message_id))],
+            })
+            .map_err(|error| QueueStoreError::UnknownQueue(error.to_string()))?;
+        volatile.commit_ack_by_keys(queue, &[lease.message_id]);
+        let _ = self.runtime.cdc_emit(
+            crate::replication::cdc::ChangeOperation::Delete,
+            queue,
+            lease.message_id,
+            "queue_message",
+        );
+        super::impl_queue::forget_queue_message_lock(
+            &self.runtime,
+            queue,
+            EntityId::new(lease.message_id),
+        );
+        Ok(Some(lease))
+    }
+
     /// Batch ordinary autocommit READs before taking the publication fence.
     /// Expiry, ordered keys, exhausted attempts and explicit transactions keep
     /// their existing lifecycle path. No provisional reservation escapes RAM.
@@ -777,6 +860,21 @@ impl PrimaryQueueStore {
             return Ok(None);
         }
         let store = self.store();
+        let cfg = self
+            .runtime
+            .queue_hot_index()
+            .get_or_load_config(queue, || {
+                super::impl_queue::load_queue_config(store.as_ref(), queue)
+            });
+        if cfg.mode == crate::storage::queue::QueueMode::Work
+            && cfg.lease_durability == reddb_rql::ast::QueueLeaseDurability::Volatile
+        {
+            if let Some(delivered) =
+                self.try_group_read_volatile(queue, group, consumer, count, &cfg)?
+            {
+                return Ok(Some(delivered));
+            }
+        }
         let adapter = Self::new(self.runtime.clone());
         let snapshot = super::execution_context::snapshot_bundle();
         let queue_owned = queue.to_string();
@@ -816,6 +914,170 @@ impl PrimaryQueueStore {
             return Ok(Some(messages));
         }
         Ok(None)
+    }
+
+    fn ensure_volatile_seeded(&self, queue: &str) {
+        let store = self.store();
+        let volatile = self.runtime.queue_hot_index().volatile();
+        if volatile.is_seeded(store.as_ref(), queue) {
+            return;
+        }
+        let durable_pending: std::collections::HashSet<MessageId> =
+            self.pending_message_ids(queue, None).into_iter().collect();
+        let ordered: Vec<(MessageId, u64)> = self
+            .list_queue_messages(queue)
+            .into_iter()
+            .filter(|m| !durable_pending.contains(&m.id.raw()))
+            .map(|m| (m.id.raw(), m.position))
+            .collect();
+        let non_empty = !ordered.is_empty();
+        volatile.seed_queue(queue, ordered, non_empty, non_empty);
+    }
+
+    /// Zero-fsync, lock-striped work-stealing `QUEUE READ` for Work queues with
+    /// `LEASE_DURABILITY VOLATILE`. Never acquires `vault_publication_lock` or
+    /// writes `red.queue.meta`; keeps `PUSH` and `ACK` 100% durable.
+    fn try_group_read_volatile(
+        &self,
+        queue: &str,
+        group: &str,
+        consumer: &str,
+        count: usize,
+        config: &super::impl_queue::QueueRuntimeConfig,
+    ) -> Result<Option<Vec<super::queue_lifecycle::DeliveredMessage>>> {
+        let store = self.store();
+        let volatile = self.runtime.queue_hot_index().volatile();
+        self.ensure_volatile_seeded(queue);
+
+        let wall_now_ns = now_unix_ns();
+        let lock_deadline_ns =
+            wall_now_ns.saturating_add(config.lock_deadline_ms.saturating_mul(1_000_000));
+        let mut batch = match volatile.claim_batch(
+            queue,
+            group,
+            consumer,
+            count,
+            wall_now_ns,
+            lock_deadline_ns,
+        ) {
+            Some(batch) => batch,
+            None => return Ok(None),
+        };
+        if batch.claims.is_empty() && batch.truncated {
+            volatile.invalidate_queue(queue);
+            self.ensure_volatile_seeded(queue);
+            batch = match volatile.claim_batch(
+                queue,
+                group,
+                consumer,
+                count,
+                wall_now_ns,
+                lock_deadline_ns,
+            ) {
+                Some(batch) => batch,
+                None => return Ok(None),
+            };
+        }
+
+        let snap = super::execution_context::capture_current_snapshot();
+        let mut delivered = Vec::with_capacity(batch.claims.len());
+        let mut delayed_requeue = Vec::new();
+
+        for (idx, claim) in batch.claims.iter().enumerate() {
+            let entity_id = EntityId::new(claim.message_id);
+            let entity = match store.try_get(queue, entity_id, usize::MAX) {
+                Ok(Some(entity)) => entity,
+                Ok(None) => {
+                    volatile.release_unconsumed_claim(queue, claim, false);
+                    continue;
+                }
+                Err(error) => {
+                    super::vcs_queue::record_error(error);
+                    for remaining in &batch.claims[idx..] {
+                        volatile.release_unconsumed_claim(queue, remaining, true);
+                    }
+                    for d in &delayed_requeue {
+                        volatile.release_unconsumed_claim(queue, d, true);
+                    }
+                    return Ok(None);
+                }
+            };
+            if !super::execution_context::entity_visible_with_context(snap.as_ref(), &entity) {
+                volatile.release_unconsumed_claim(queue, claim, true);
+                continue;
+            }
+            let (payload, max_attempts) = match entity.data {
+                EntityData::QueueMessage(data) if !data.acked => (data.payload, data.max_attempts),
+                _ => {
+                    volatile.release_unconsumed_claim(queue, claim, false);
+                    continue;
+                }
+            };
+            if batch.has_delayed || batch.has_ordering_keys {
+                if let Some(md) = store.get_metadata(queue, entity_id) {
+                    if batch.has_delayed {
+                        let available_at = match md.get("_available_at_ns") {
+                            Some(crate::storage::unified::MetadataValue::Timestamp(t)) => Some(*t),
+                            Some(crate::storage::unified::MetadataValue::Int(i)) if *i >= 0 => {
+                                Some(*i as u64)
+                            }
+                            _ => None,
+                        };
+                        if available_at.is_some_and(|at| at > wall_now_ns) {
+                            delayed_requeue.push(claim.clone());
+                            continue;
+                        }
+                    }
+                    if batch.has_ordering_keys && md.get("_ordering_key").is_some() {
+                        for remaining in &batch.claims[idx..] {
+                            volatile.release_unconsumed_claim(queue, remaining, true);
+                        }
+                        for d in &delayed_requeue {
+                            volatile.release_unconsumed_claim(queue, d, true);
+                        }
+                        if delivered.is_empty() {
+                            return Ok(None);
+                        }
+                        break;
+                    }
+                }
+            }
+            if claim.attempts > max_attempts {
+                // Exhausted attempts: release remaining and let durable DLQ
+                // path handle terminal retirement cleanly.
+                for remaining in &batch.claims[idx..] {
+                    volatile.release_unconsumed_claim(queue, remaining, true);
+                }
+                for d in &delayed_requeue {
+                    volatile.release_unconsumed_claim(queue, d, true);
+                }
+                if delivered.is_empty() {
+                    return Ok(None);
+                }
+                break;
+            }
+            delivered.push(super::queue_lifecycle::DeliveredMessage {
+                delivery_id: claim.delivery_id.clone(),
+                message_id: claim.message_id,
+                payload,
+                consumer: consumer.to_string(),
+                delivery_count: claim.attempts,
+            });
+        }
+
+        for d in &delayed_requeue {
+            volatile.release_unconsumed_claim(queue, d, true);
+        }
+
+        if !delivered.is_empty() {
+            self.runtime.queue_telemetry().record_delivered(
+                queue,
+                group,
+                config.mode.as_str(),
+                delivered.len() as u64,
+            );
+        }
+        Ok(Some(delivered))
     }
 
     fn prepare_group_read(
@@ -2232,7 +2494,13 @@ impl QueueStore for PrimaryQueueStore {
             let Some(_guard) = message_lock.try_lock() else {
                 continue;
             };
-            if self.pending_message_ids(queue, None).contains(&message_id) {
+            if self.pending_message_ids(queue, None).contains(&message_id)
+                || self.runtime.queue_hot_index().volatile().is_leased(
+                    queue,
+                    message_id,
+                    now_unix_ns(),
+                )
+            {
                 continue;
             }
             let Some(payload) = self.read_message(queue, message_id) else {
@@ -3937,6 +4205,248 @@ mod tests {
         );
         assert_eq!(seen.lock().unwrap().len(), total);
         let len = rt.execute_query("QUEUE LEN qconc").expect("len");
+        assert_eq!(
+            len.result.records[0].get("len"),
+            Some(&Value::UnsignedInteger(0))
+        );
+    }
+
+    #[test]
+    fn volatile_lease_queue_writes_zero_pending_meta_and_survives_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("queue_volatile_crash.rdb");
+        let options = RedDBOptions::persistent(path);
+        let rt = RedDBRuntime::with_options(options.clone()).expect("open");
+        rt.execute_query("CREATE QUEUE qvol LEASE_DURABILITY VOLATILE")
+            .expect("create");
+        rt.execute_query("QUEUE GROUP CREATE qvol workers")
+            .expect("group");
+
+        let vals = (0..50)
+            .map(|i| format!("'vmsg-{i:02}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        rt.execute_query(&format!("QUEUE PUSH qvol BATCH ({vals})"))
+            .expect("push 50");
+
+        let r1 = rt
+            .execute_query("QUEUE READ qvol GROUP workers CONSUMER c0 COUNT 25")
+            .expect("read 25");
+        assert_eq!(r1.result.records.len(), 25);
+
+        // Zero pending/attempts rows written to red.queue.meta!
+        let ps = PrimaryQueueStore::new(rt.clone());
+        assert!(ps
+            .subject_rows(KIND_PENDING_LC, "qvol", None, None)
+            .is_empty());
+        assert!(ps
+            .subject_rows(KIND_ATTEMPTS_LC, "qvol", None, None)
+            .is_empty());
+
+        let ids = r1
+            .result
+            .records
+            .iter()
+            .map(|r| match r.get("message_id") {
+                Some(Value::Text(s)) => format!("'{s}'"),
+                other => panic!("unexpected id: {other:?}"),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        rt.execute_query(&format!("QUEUE ACK qvol BATCH GROUP workers ({ids})"))
+            .expect("ack 25");
+
+        // Read 10 more without ACKing (in-flight at simulated crash time).
+        let r2 = rt
+            .execute_query("QUEUE READ qvol GROUP workers CONSUMER c0 COUNT 10")
+            .expect("read 10 in-flight");
+        assert_eq!(r2.result.records.len(), 10);
+        let pending_view = rt
+            .execute_query("QUEUE PENDING qvol GROUP workers")
+            .expect("pending");
+        assert_eq!(pending_view.result.records.len(), 10);
+
+        rt.flush().expect("flush");
+        drop(ps);
+        drop(rt);
+
+        // Cold reopen: the 25 ACKed messages stay gone; all 25 un-ACKed messages
+        // (including the 10 that were in-flight at crash time) recover immediately.
+        let rt2 = RedDBRuntime::with_options(options).expect("reopen");
+        let recovered = rt2
+            .execute_query("QUEUE READ qvol GROUP workers CONSUMER c1 COUNT 50")
+            .expect("recover");
+        assert_eq!(recovered.result.records.len(), 25);
+        let mut got: Vec<String> = recovered
+            .result
+            .records
+            .iter()
+            .filter_map(|r| match r.get("payload") {
+                Some(Value::Text(s)) => Some(s.to_string()),
+                _ => None,
+            })
+            .collect();
+        got.sort();
+        let expected: Vec<String> = (25..50).map(|i| format!("vmsg-{i:02}")).collect();
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn volatile_lease_extend_expiry_and_nack_to_dlq() {
+        let rt = boot();
+        rt.execute_query(
+            "CREATE QUEUE qvol_dlq LEASE_DURABILITY VOLATILE MAX_ATTEMPTS 3 LOCK_DEADLINE_MS 60 WITH DLQ qvol_failed",
+        )
+        .expect("create");
+        rt.execute_query("QUEUE GROUP CREATE qvol_dlq workers")
+            .expect("group");
+        rt.execute_query("QUEUE PUSH qvol_dlq 'fragile'")
+            .expect("push");
+
+        let r1 = rt
+            .execute_query("QUEUE READ qvol_dlq GROUP workers CONSUMER c0 COUNT 1")
+            .expect("read 1");
+        assert_eq!(
+            r1.result.records[0].get("delivery_count"),
+            Some(&Value::UnsignedInteger(1))
+        );
+        let did1 = match r1.result.records[0].get("delivery_id") {
+            Some(Value::Text(s)) => s.to_string(),
+            other => panic!("expected delivery_id: {other:?}"),
+        };
+        rt.execute_query(&format!(
+            "QUEUE EXTEND qvol_dlq WITH delivery_id = '{did1}'"
+        ))
+        .expect("extend volatile lease");
+
+        // Wait past extended deadline -> reclaims cleanly and bumps attempt to 2.
+        std::thread::sleep(Duration::from_millis(85));
+        let r2 = rt
+            .execute_query("QUEUE READ qvol_dlq GROUP workers CONSUMER c1 COUNT 1")
+            .expect("read 2");
+        assert_eq!(r2.result.records.len(), 1);
+        assert_eq!(
+            r2.result.records[0].get("delivery_count"),
+            Some(&Value::UnsignedInteger(2))
+        );
+        let did2 = match r2.result.records[0].get("delivery_id") {
+            Some(Value::Text(s)) => s.to_string(),
+            other => panic!("expected delivery_id: {other:?}"),
+        };
+
+        // NACK bumps 2 -> 3 >= max_attempts(3) -> durably promotes to DLQ!
+        rt.execute_query(&format!("QUEUE NACK qvol_dlq WITH delivery_id = '{did2}'"))
+            .expect("nack to dlq");
+        let dlq = rt
+            .execute_query("QUEUE POP qvol_failed COUNT 5")
+            .expect("pop dlq");
+        assert_eq!(dlq.result.records.len(), 1);
+        assert_eq!(
+            dlq.result.records[0].get("payload"),
+            Some(&Value::text("fragile"))
+        );
+    }
+
+    #[test]
+    fn volatile_lease_concurrent_striped_work_stealing_zero_loss_zero_dups() {
+        use std::collections::HashSet;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Mutex;
+
+        let rt = boot();
+        rt.execute_query("CREATE QUEUE qvol_conc LEASE_DURABILITY VOLATILE")
+            .expect("create");
+        rt.execute_query("QUEUE GROUP CREATE qvol_conc workers")
+            .expect("group");
+
+        let n_prod = 4usize;
+        let batches_per_prod = 20usize;
+        let batch_size = 16usize;
+        let total = n_prod * batches_per_prod * batch_size;
+
+        let prod_done = Arc::new(AtomicBool::new(false));
+        let seen = Arc::new(Mutex::new(HashSet::<String>::with_capacity(total)));
+        let dups = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let mut p_handles = Vec::new();
+        for p in 0..n_prod {
+            let rt_p = rt.clone();
+            p_handles.push(std::thread::spawn(move || {
+                for b in 0..batches_per_prod {
+                    let vals = (0..batch_size)
+                        .map(|i| format!("'vp{p}-b{b}-i{i}'"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    rt_p.execute_query(&format!("QUEUE PUSH qvol_conc BATCH ({vals})"))
+                        .expect("push batch");
+                }
+            }));
+        }
+
+        let mut c_handles = Vec::new();
+        for c in 0..8usize {
+            let rt_c = rt.clone();
+            let done_c = Arc::clone(&prod_done);
+            let seen_c = Arc::clone(&seen);
+            let dups_c = Arc::clone(&dups);
+            c_handles.push(std::thread::spawn(move || {
+                let mut empty = 0u32;
+                loop {
+                    let read = rt_c
+                        .execute_query(&format!(
+                            "QUEUE READ qvol_conc GROUP workers CONSUMER c{c} COUNT 16"
+                        ))
+                        .expect("volatile read");
+                    if read.result.records.is_empty() {
+                        if done_c.load(Ordering::Acquire) {
+                            empty += 1;
+                            if empty >= 5 {
+                                break;
+                            }
+                        }
+                        std::thread::yield_now();
+                        continue;
+                    }
+                    empty = 0;
+                    let ids = read
+                        .result
+                        .records
+                        .iter()
+                        .map(|r| match r.get("message_id") {
+                            Some(Value::Text(s)) => format!("'{s}'"),
+                            other => panic!("unexpected id: {other:?}"),
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    rt_c.execute_query(&format!("QUEUE ACK qvol_conc BATCH GROUP workers ({ids})"))
+                        .expect("volatile ack batch");
+                    let mut guard = seen_c.lock().unwrap();
+                    for r in &read.result.records {
+                        if let Some(Value::Text(p)) = r.get("payload") {
+                            if !guard.insert(p.to_string()) {
+                                dups_c.lock().unwrap().push(p.to_string());
+                            }
+                        }
+                    }
+                }
+            }));
+        }
+
+        for h in p_handles {
+            h.join().expect("prod joined");
+        }
+        prod_done.store(true, Ordering::Release);
+        for h in c_handles {
+            h.join().expect("cons joined");
+        }
+
+        assert!(dups.lock().unwrap().is_empty());
+        assert_eq!(seen.lock().unwrap().len(), total);
+        let ps = PrimaryQueueStore::new(rt.clone());
+        assert!(ps
+            .subject_rows(KIND_PENDING_LC, "qvol_conc", None, None)
+            .is_empty());
+        let len = rt.execute_query("QUEUE LEN qvol_conc").expect("len");
         assert_eq!(
             len.result.records[0].get("len"),
             Some(&Value::UnsignedInteger(0))

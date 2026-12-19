@@ -8166,6 +8166,33 @@ fn queue_push_batch_is_bounded_and_keeps_single_push_syntax() {
 }
 
 #[test]
+fn queue_lease_durability_ddl_parses_for_create_and_alter() {
+    use crate::ast::QueueLeaseDurability;
+    let def = parse("CREATE QUEUE q_default").expect("default");
+    assert!(matches!(
+        def,
+        QueryExpr::CreateQueue(cq) if cq.lease_durability == QueueLeaseDurability::Durable
+    ));
+    let vol = parse("CREATE QUEUE q_fast LEASE_DURABILITY VOLATILE MAX_ATTEMPTS 5")
+        .expect("volatile create");
+    assert!(matches!(
+        vol,
+        QueryExpr::CreateQueue(cq)
+        if cq.name == "q_fast"
+            && cq.lease_durability == QueueLeaseDurability::Volatile
+            && cq.max_attempts == 5
+    ));
+    let alt = parse("ALTER QUEUE q_fast SET LEASE_DURABILITY DURABLE").expect("alter durable");
+    assert!(matches!(
+        alt,
+        QueryExpr::AlterQueue(aq)
+        if aq.name == "q_fast" && aq.lease_durability == Some(QueueLeaseDurability::Durable)
+    ));
+    assert!(parse("CREATE QUEUE q_bad LEASE_DURABILITY MAGIC").is_err());
+    assert!(parse("ALTER QUEUE q_bad SET LEASE_DURABILITY MAGIC").is_err());
+}
+
+#[test]
 fn hash_is_a_column_in_dex_migrations_and_queries() {
     let QueryExpr::CreateTable(table) = parse(
         "CREATE TABLE password (email TEXT NOT NULL PRIMARY KEY, \

@@ -3188,9 +3188,41 @@ pub const DEFAULT_QUEUE_IN_FLIGHT_CAP_PER_GROUP: u32 = 10_000;
 /// Default push idempotency window for `QUEUE PUSH ... DEDUP` when omitted.
 pub const DEFAULT_QUEUE_DEDUP_WINDOW_MS: u64 = 300_000;
 
+/// Controls whether in-flight consumer delivery leases (`QUEUE READ` /
+/// `QUEUE EXTEND`) are persisted to WAL (`Durable`, default) or managed in
+/// cache-line-padded striped RAM (`Volatile`, zero-fsync delivery with
+/// immediate at-least-once redelivery after broker crash; `QUEUE PUSH` and
+/// `QUEUE ACK` remain 100% WAL/fsync-durable).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QueueLeaseDurability {
+    #[default]
+    Durable,
+    Volatile,
+}
+
+impl QueueLeaseDurability {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Durable => "durable",
+            Self::Volatile => "volatile",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        if raw.eq_ignore_ascii_case("durable") {
+            Some(Self::Durable)
+        } else if raw.eq_ignore_ascii_case("volatile") {
+            Some(Self::Volatile)
+        } else {
+            None
+        }
+    }
+}
+
 /// CREATE QUEUE name [MAX_SIZE n] [PRIORITY] [WITH TTL duration] [WITH DLQ name]
 /// [MAX_ATTEMPTS n] [LOCK_DEADLINE_MS n] [IN_FLIGHT_CAP_PER_GROUP n]
 /// [RETRY_DELAY duration] [DEDUP_WINDOW duration]
+/// [LEASE_DURABILITY DURABLE|VOLATILE]
 #[derive(Debug, Clone)]
 pub struct CreateQueueQuery {
     pub name: String,
@@ -3213,6 +3245,10 @@ pub struct CreateQueueQuery {
     /// Queue-scoped push idempotency window. `None` means the engine
     /// default applies at runtime.
     pub dedup_window_ms: Option<u64>,
+    /// Consumer delivery-lease durability (`Durable` by default; `Volatile`
+    /// keeps in-flight leases in lock-striped RAM for zero-fsync `QUEUE READ`
+    /// while keeping `QUEUE PUSH` and `QUEUE ACK` fully durable).
+    pub lease_durability: QueueLeaseDurability,
 }
 
 /// ALTER QUEUE name SET <clause>
@@ -3223,6 +3259,7 @@ pub struct CreateQueueQuery {
 ///   DLQ name
 ///   RETRY_DELAY duration
 ///   DEDUP_WINDOW duration
+///   LEASE_DURABILITY [DURABLE|VOLATILE]
 #[derive(Debug, Clone, Default)]
 pub struct AlterQueueQuery {
     pub name: String,
@@ -3236,6 +3273,8 @@ pub struct AlterQueueQuery {
     pub retry_delay_ms: Option<u64>,
     /// Update the queue-scoped push idempotency window.
     pub dedup_window_ms: Option<u64>,
+    /// Update consumer delivery-lease durability (`DURABLE` | `VOLATILE`).
+    pub lease_durability: Option<QueueLeaseDurability>,
 }
 
 /// DROP QUEUE [IF EXISTS] name

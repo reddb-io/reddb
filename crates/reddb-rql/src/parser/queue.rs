@@ -4,8 +4,8 @@ use super::error::ParseError;
 use super::Parser;
 use crate::ast::{
     AlterQueueQuery, CreateQueueQuery, DropQueueQuery, QueryExpr, QueueAvailability, QueueCommand,
-    QueueMode, QueueSide, DEFAULT_QUEUE_IN_FLIGHT_CAP_PER_GROUP, DEFAULT_QUEUE_LOCK_DEADLINE_MS,
-    DEFAULT_QUEUE_MAX_ATTEMPTS,
+    QueueLeaseDurability, QueueMode, QueueSide, DEFAULT_QUEUE_IN_FLIGHT_CAP_PER_GROUP,
+    DEFAULT_QUEUE_LOCK_DEADLINE_MS, DEFAULT_QUEUE_MAX_ATTEMPTS,
 };
 use crate::lexer::Token;
 
@@ -25,6 +25,7 @@ impl<'a> Parser<'a> {
         let mut in_flight_cap_per_group = DEFAULT_QUEUE_IN_FLIGHT_CAP_PER_GROUP;
         let mut retry_delay_ms: Option<u64> = None;
         let mut dedup_window_ms: Option<u64> = None;
+        let mut lease_durability = QueueLeaseDurability::Durable;
 
         // Parse optional clauses in any order
         loop {
@@ -50,6 +51,8 @@ impl<'a> Parser<'a> {
                 let value = self.parse_float()?;
                 let unit = self.parse_queue_duration_unit()?;
                 dedup_window_ms = Some((value * unit).max(0.0) as u64);
+            } else if self.consume_ident_ci("LEASE_DURABILITY")? {
+                lease_durability = self.parse_queue_lease_durability()?;
             } else if self.consume(&Token::With)? {
                 if self.consume_ident_ci("EVENTS")? {
                     return Err(ParseError::new(
@@ -81,6 +84,7 @@ impl<'a> Parser<'a> {
             if_not_exists,
             retry_delay_ms,
             dedup_window_ms,
+            lease_durability,
         }))
     }
 
@@ -125,6 +129,8 @@ impl<'a> Parser<'a> {
             let value = self.parse_float()?;
             let unit = self.parse_queue_duration_unit()?;
             alter.dedup_window_ms = Some((value * unit).max(0.0) as u64);
+        } else if self.consume_ident_ci("LEASE_DURABILITY")? {
+            alter.lease_durability = Some(self.parse_queue_lease_durability()?);
         } else {
             return Err(ParseError::expected(
                 vec![
@@ -135,6 +141,7 @@ impl<'a> Parser<'a> {
                     "DLQ",
                     "RETRY_DELAY",
                     "DEDUP_WINDOW",
+                    "LEASE_DURABILITY",
                 ],
                 self.peek(),
                 self.position(),
@@ -142,6 +149,20 @@ impl<'a> Parser<'a> {
         }
 
         Ok(QueryExpr::AlterQueue(alter))
+    }
+
+    fn parse_queue_lease_durability(&mut self) -> Result<QueueLeaseDurability, ParseError> {
+        if self.consume_ident_ci("VOLATILE")? {
+            Ok(QueueLeaseDurability::Volatile)
+        } else if self.consume_ident_ci("DURABLE")? {
+            Ok(QueueLeaseDurability::Durable)
+        } else {
+            Err(ParseError::expected(
+                vec!["DURABLE", "VOLATILE"],
+                self.peek(),
+                self.position(),
+            ))
+        }
     }
 
     /// Parse DROP QUEUE body (after DROP QUEUE consumed)

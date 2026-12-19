@@ -282,6 +282,8 @@ pub(super) struct QueueRuntimeConfig {
     /// Queue-scoped push idempotency window. `None` means use the engine
     /// default from the RQL AST crate.
     pub(super) dedup_window_ms: Option<u64>,
+    /// Consumer delivery-lease durability (`Durable` default, `Volatile` zero-fsync RAM leases).
+    pub(super) lease_durability: reddb_rql::ast::QueueLeaseDurability,
 }
 
 #[derive(Debug, Clone)]
@@ -979,6 +981,7 @@ impl RedDBRuntime {
             in_flight_cap_per_group: query.in_flight_cap_per_group,
             retry_delay_ms: query.retry_delay_ms,
             dedup_window_ms: query.dedup_window_ms,
+            lease_durability: query.lease_durability,
         };
         let meta_id = save_queue_config(store.as_ref(), &query.name, &created_config)?;
         self.queue_hot_index().invalidate_queue(&query.name);
@@ -1116,6 +1119,10 @@ impl RedDBRuntime {
         if let Some(dedup_window_ms) = query.dedup_window_ms {
             config.dedup_window_ms = Some(dedup_window_ms);
             summary.push(format!("dedup_window_ms={dedup_window_ms}"));
+        }
+        if let Some(lease_durability) = query.lease_durability {
+            config.lease_durability = lease_durability;
+            summary.push(format!("lease_durability={}", lease_durability.as_str()));
         }
 
         let meta_id = save_queue_config(store.as_ref(), &query.name, &config)?;
@@ -2048,8 +2055,25 @@ impl RedDBRuntime {
                 ensure_queue_exists(store.as_ref(), queue)?;
                 require_queue_group(store.as_ref(), queue, group)?;
                 let mut pending = load_pending_entries(store.as_ref(), queue, Some(group), None)?;
-                pending.sort_by_key(|entry| entry.delivered_at_ns);
                 let current_time_ns = now_ns();
+                for v in self.queue_hot_index().volatile().pending_entries(
+                    queue,
+                    Some(group),
+                    current_time_ns,
+                ) {
+                    let eid = EntityId::new(v.message_id);
+                    if !pending.iter().any(|p| p.message_id == eid) {
+                        pending.push(QueuePendingEntry {
+                            entity_id: EntityId::new(0),
+                            group: v.group,
+                            message_id: eid,
+                            consumer: v.consumer,
+                            delivered_at_ns: v.delivered_at_ns,
+                            delivery_count: v.attempts,
+                        });
+                    }
+                }
+                pending.sort_by_key(|entry| entry.delivered_at_ns);
 
                 let mut result = UnifiedResult::with_columns(vec![
                     "message_id".into(),
@@ -2156,6 +2180,55 @@ impl RedDBRuntime {
             } => {
                 let store = self.inner.db.snapshot().store();
                 ensure_queue_exists(store.as_ref(), queue)?;
+                if self.queue_hot_eligible(store.as_ref(), queue) {
+                    if let Some(did) = delivery_id.as_deref() {
+                        if super::queue_striped_volatile::QueueVolatileRegistry::parse_delivery_id(
+                            did,
+                        )
+                        .is_some()
+                        {
+                            let ps = PrimaryQueueStore::new(self.clone());
+                            if let Some(lease) =
+                                ps.ack_volatile_delivery(queue, did).map_err(map_qse)?
+                            {
+                                self.queue_telemetry().record_acked(
+                                    queue,
+                                    &lease.group,
+                                    QueueMode::Work.as_str(),
+                                );
+                                self.invalidate_queue_result_cache(queue);
+                                return Ok(RuntimeQueryResult::ok_message(
+                                    raw_query.to_string(),
+                                    "message acknowledged",
+                                    "update",
+                                ));
+                            }
+                        }
+                    } else if !group.is_empty() && !message_id.is_empty() {
+                        let config = self.cached_queue_config(store.as_ref(), queue);
+                        if config.mode == QueueMode::Work
+                            && config.lease_durability
+                                == reddb_rql::ast::QueueLeaseDurability::Volatile
+                        {
+                            self.cached_require_queue_group(store.as_ref(), queue, group)?;
+                            let parsed = parse_message_id(message_id)?;
+                            let ps = PrimaryQueueStore::new(self.clone());
+                            if ps.ack_volatile_batch(queue, group, &[parsed.raw()]).is_ok() {
+                                self.queue_telemetry().record_acked(
+                                    queue,
+                                    group,
+                                    QueueMode::Work.as_str(),
+                                );
+                                self.invalidate_queue_result_cache(queue);
+                                return Ok(RuntimeQueryResult::ok_message(
+                                    raw_query.to_string(),
+                                    "message acknowledged",
+                                    "update",
+                                ));
+                            }
+                        }
+                    }
+                }
                 let (group_owned, message_entity) = if let Some(did) = delivery_id.as_deref() {
                     if self.queue_hot_eligible(store.as_ref(), queue) {
                         if let Some(hit) = self
@@ -2232,6 +2305,25 @@ impl RedDBRuntime {
                 let config = self.cached_queue_config(store.as_ref(), queue);
                 let fanout = config.mode == crate::storage::queue::QueueMode::Fanout;
                 let ps = PrimaryQueueStore::new(self.clone());
+                if !fanout
+                    && config.lease_durability == reddb_rql::ast::QueueLeaseDurability::Volatile
+                    && self.queue_hot_eligible(store.as_ref(), queue)
+                {
+                    ps.ack_volatile_batch(queue, group, &parsed_ids)
+                        .map_err(map_qse)?;
+                    self.queue_telemetry().record_acked_many(
+                        queue,
+                        group,
+                        QueueMode::Work.as_str(),
+                        parsed_ids.len() as u64,
+                    );
+                    self.invalidate_queue_result_cache(queue);
+                    return Ok(RuntimeQueryResult::ok_message(
+                        raw_query.to_string(),
+                        "messages acknowledged",
+                        "update",
+                    ));
+                }
                 let txn = ps.new_txn();
                 ps.ack_batch_by_message_ids(&txn, queue, group, &parsed_ids, fanout)
                     .map_err(map_qse)?;
@@ -2245,7 +2337,32 @@ impl RedDBRuntime {
             QueueCommand::Extend { queue, delivery_id } => {
                 let store = self.inner.db.snapshot().store();
                 ensure_queue_exists(store.as_ref(), queue)?;
-                let config = load_queue_config(store.as_ref(), queue);
+                let config = self.cached_queue_config(store.as_ref(), queue);
+                if self.queue_hot_eligible(store.as_ref(), queue)
+                    && super::queue_striped_volatile::QueueVolatileRegistry::parse_delivery_id(
+                        delivery_id,
+                    )
+                    .is_some()
+                {
+                    let now_wall = now_ns();
+                    let new_deadline_ns =
+                        now_wall.saturating_add(config.lock_deadline_ms.saturating_mul(1_000_000));
+                    if self
+                        .queue_hot_index()
+                        .volatile()
+                        .extend_delivery(queue, delivery_id, new_deadline_ns, now_wall)
+                        .is_some()
+                    {
+                        return Ok(RuntimeQueryResult::ok_message(
+                            raw_query.to_string(),
+                            "delivery lease extended",
+                            "update",
+                        ));
+                    }
+                    return Err(RedDBError::NotFound(format!(
+                        "delivery_id '{delivery_id}' does not belong to queue '{queue}'"
+                    )));
+                }
                 let (lifecycle, pending_store, txn) = runtime_lifecycle(self, queue);
                 let pending = pending_store
                     .read_pending_attempt(delivery_id)
@@ -2288,6 +2405,166 @@ impl RedDBRuntime {
                             return Err(RedDBError::InvalidOperation(format!(
                                 "role '{role}' is not authorized to override NACK retry delay on queue '{queue}'"
                             )));
+                        }
+                    }
+                }
+                if self.queue_hot_eligible(store.as_ref(), queue) {
+                    if let Some(did) = delivery_id.as_deref() {
+                        if super::queue_striped_volatile::QueueVolatileRegistry::parse_delivery_id(
+                            did,
+                        )
+                        .is_some()
+                        {
+                            let now_wall = now_ns();
+                            let effective_delay_ms =
+                                delay_ms.or(config.retry_delay_ms).unwrap_or(0);
+                            if let Some(lease) = self
+                                .queue_hot_index()
+                                .volatile()
+                                .resolve_delivery(queue, did, now_wall)
+                            {
+                                let ps = PrimaryQueueStore::new(self.clone());
+                                let max_attempts = ps.read_max_attempts(queue, lease.message_id);
+                                if let Some(v_outcome) =
+                                    self.queue_hot_index().volatile().nack_delivery(
+                                        queue,
+                                        did,
+                                        max_attempts,
+                                        now_wall,
+                                        effective_delay_ms > 0,
+                                    )
+                                {
+                                    let (outcome, nack_attempts, group_name, msg_id) =
+                                        match v_outcome {
+                                            super::queue_striped_volatile::VolatileNackResult::Requeued {
+                                                message_id,
+                                                group,
+                                                attempts,
+                                            } => {
+                                                if effective_delay_ms > 0 {
+                                                    let retry_available_at_ns = Some(
+                                                        now_wall.saturating_add(
+                                                            effective_delay_ms
+                                                                .saturating_mul(1_000_000),
+                                                        ),
+                                                    );
+                                                    set_message_available_at_ns(
+                                                        store.as_ref(),
+                                                        queue,
+                                                        EntityId::new(message_id),
+                                                        retry_available_at_ns,
+                                                        config.ttl_ms,
+                                                    )?;
+                                                }
+                                                (
+                                                    RetirementOutcome::Requeued,
+                                                    attempts,
+                                                    group,
+                                                    message_id,
+                                                )
+                                            }
+                                            super::queue_striped_volatile::VolatileNackResult::Exhausted {
+                                                message_id,
+                                                group,
+                                                attempts,
+                                            } => {
+                                                let payload = ps.read_message(queue, message_id);
+                                                let ordering_key =
+                                                    ps.read_ordering_key(queue, message_id);
+                                                let txn = ps.new_txn();
+                                                store
+                                                    .publish_rows(
+                                                        crate::storage::unified::store::RowPublication {
+                                                            versioned_update: None,
+                                                            replacements: Vec::new(),
+                                                            inserts: Vec::new(),
+                                                            deletes: vec![(
+                                                                queue.clone(),
+                                                                EntityId::new(message_id),
+                                                            )],
+                                                        },
+                                                    )
+                                                    .map_err(|e| RedDBError::Internal(e.to_string()))?;
+                                                let _ = self.cdc_emit(
+                                                    crate::replication::cdc::ChangeOperation::Delete,
+                                                    queue,
+                                                    message_id,
+                                                    "queue_message",
+                                                );
+                                                forget_queue_message_lock(
+                                                    self,
+                                                    queue,
+                                                    EntityId::new(message_id),
+                                                );
+                                                let outcome = match (&config.dlq, payload) {
+                                                    (Some(dlq), Some(val)) => {
+                                                        ps.enqueue_dlq(
+                                                            &txn,
+                                                            dlq,
+                                                            val,
+                                                            ordering_key.as_deref(),
+                                                        )
+                                                        .map_err(map_qse)?;
+                                                        RetirementOutcome::MovedToDlq(dlq.clone())
+                                                    }
+                                                    _ => RetirementOutcome::Dropped,
+                                                };
+                                                (outcome, attempts, group, message_id)
+                                            }
+                                        };
+                                    self.maybe_emit_nack_audit(
+                                        queue,
+                                        &group_name,
+                                        did,
+                                        *delay_ms,
+                                        config.retry_delay_ms,
+                                        &outcome,
+                                    );
+                                    let outcome_label = match &outcome {
+                                        RetirementOutcome::Requeued => NackOutcomeLabel::Retry,
+                                        RetirementOutcome::MovedToDlq(_) => NackOutcomeLabel::Dlq,
+                                        RetirementOutcome::Dropped => NackOutcomeLabel::Drop,
+                                    };
+                                    self.queue_telemetry().record_nacked(
+                                        queue,
+                                        &group_name,
+                                        config.mode.as_str(),
+                                        outcome_label,
+                                    );
+                                    if let RetirementOutcome::MovedToDlq(dlq) = &outcome {
+                                        OperatorEvent::QueueDlqPromoted {
+                                            queue: queue.to_string(),
+                                            group: group_name.clone(),
+                                            dlq: dlq.clone(),
+                                            message_id: msg_id,
+                                            attempts: nack_attempts,
+                                            reason: format!("lifecycle_nack:{did}"),
+                                        }
+                                        .emit(self.audit_log());
+                                    }
+                                    let message = match outcome {
+                                        RetirementOutcome::Requeued => {
+                                            if effective_delay_ms > 0 {
+                                                format!("message requeued (delay={effective_delay_ms}ms)")
+                                            } else {
+                                                "message requeued".to_string()
+                                            }
+                                        }
+                                        RetirementOutcome::MovedToDlq(dlq) => {
+                                            format!("message moved to dead-letter queue '{}'", dlq)
+                                        }
+                                        RetirementOutcome::Dropped => {
+                                            "message dropped after max attempts".to_string()
+                                        }
+                                    };
+                                    self.invalidate_queue_result_cache(queue);
+                                    return Ok(RuntimeQueryResult::ok_message(
+                                        raw_query.to_string(),
+                                        &message,
+                                        "update",
+                                    ));
+                                }
+                            }
                         }
                     }
                 }
@@ -2794,6 +3071,7 @@ pub(super) fn load_queue_config(store: &UnifiedStore, queue: &str) -> QueueRunti
         in_flight_cap_per_group: reddb_rql::ast::DEFAULT_QUEUE_IN_FLIGHT_CAP_PER_GROUP,
         retry_delay_ms: None,
         dedup_window_ms: None,
+        lease_durability: reddb_rql::ast::QueueLeaseDurability::Durable,
     };
 
     let Some(manager) = store.get_collection(QUEUE_META_COLLECTION) else {
@@ -2842,6 +3120,10 @@ pub(super) fn load_queue_config(store: &UnifiedStore, queue: &str) -> QueueRunti
                 .unwrap_or(reddb_rql::ast::DEFAULT_QUEUE_IN_FLIGHT_CAP_PER_GROUP),
             retry_delay_ms: row_u64(&row, "retry_delay_ms").filter(|v| *v > 0),
             dedup_window_ms: row_u64(&row, "dedup_window_ms"),
+            lease_durability: row_text(&row, "lease_durability")
+                .as_deref()
+                .and_then(reddb_rql::ast::QueueLeaseDurability::parse)
+                .unwrap_or_default(),
         })
         .unwrap_or(default)
 }
@@ -2920,6 +3202,10 @@ fn save_queue_config(
             .map(Value::UnsignedInteger)
             .unwrap_or(Value::Null),
     );
+    fields.insert(
+        "lease_durability".to_string(),
+        Value::text(config.lease_durability.as_str().to_string()),
+    );
     insert_meta_row(store, fields)
 }
 
@@ -2938,6 +3224,7 @@ impl RedDBRuntime {
         let Some(queue) = row_text(row, "queue") else {
             return;
         };
+        self.queue_hot_index().invalidate_queue(&queue);
         let priority = row_bool(row, "priority").unwrap_or(false);
         let ttl_ms = row_u64(row, "ttl_ms");
         let _ = store.get_or_create_collection(&queue);
