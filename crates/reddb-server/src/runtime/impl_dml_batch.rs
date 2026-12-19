@@ -478,10 +478,12 @@ impl RedDBRuntime {
         filter: Option<super::having_exists::DeletePredicate<'_>>,
     ) -> RedDBResult<bool> {
         if let Some(now_ms) = super::retention_sweeper::ttl_expiry_now_ms() {
-            if !self
-                .db()
-                .try_entity_expired_at(collection, entity, now_ms)
-                .map_err(|error| RedDBError::Internal(error.to_string()))?
+            let cascaded = super::retention_sweeper::is_ttl_cascade_entity(collection, entity.id);
+            if !cascaded
+                && !self
+                    .db()
+                    .try_entity_expired_at(collection, entity, now_ms)
+                    .map_err(|error| RedDBError::Internal(error.to_string()))?
             {
                 return Ok(false);
             }

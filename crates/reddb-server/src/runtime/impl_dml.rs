@@ -751,6 +751,19 @@ impl RedDBRuntime {
             &query.table,
             crate::runtime::collection_contract::MutationKind::Insert,
         )?;
+        // ADR 0087: per-row TTL / EXPIRES AT is forbidden on Ledger tables
+        // because deleting a middle block breaks the cryptographic hash chain.
+        if (query.ttl_ms.is_some() || query.expires_at_ms.is_some())
+            && self
+                .db()
+                .collection_contract_arc(&query.table)
+                .is_some_and(|contract| contract.is_ledger())
+        {
+            return Err(RedDBError::InvalidOperation(format!(
+                "ledger collection '{}' does not allow per-row TTL or EXPIRES AT because deleting a block breaks the hash chain",
+                query.table
+            )));
+        }
         // ADR 0067 (#1710): catalog model inference for the unmarked
         // bare-VALUES INSERT. `INSERT INTO c VALUES ({…})` carries no
         // column list and no model marker (parsed as a Row insert with an
@@ -1424,6 +1437,17 @@ impl RedDBRuntime {
                     query.expires_at_ms,
                     &query.with_metadata,
                 );
+                if has_internal_ttl_metadata(&metadata)
+                    && self
+                        .db()
+                        .collection_contract_arc(&query.table)
+                        .is_some_and(|contract| contract.is_ledger())
+                {
+                    return Err(RedDBError::InvalidOperation(format!(
+                        "ledger collection '{}' does not allow per-row TTL metadata because deleting a block breaks the hash chain",
+                        query.table
+                    )));
+                }
                 if let Some(snaps) = returning_snapshots.as_mut() {
                     snaps.push(fields.clone());
                 }

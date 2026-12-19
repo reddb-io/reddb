@@ -174,7 +174,13 @@ impl RedDBRuntime {
                 "temporary tables require a PostgreSQL session".to_string(),
             ));
         }
-        if query.collection_model != CollectionModel::TABLE {
+        if query.collection_model.is_ledger() && query.default_ttl_ms.is_some() {
+            return Err(RedDBError::InvalidOperation(format!(
+                "ledger collection '{}' does not allow TTL because deleting a block breaks the hash chain",
+                query.name
+            )));
+        }
+        if !query.collection_model.is_table() {
             self.validate_create_keyed_collection_prechecks(query)?;
             return self.execute_create_keyed_collection(raw_query, query);
         }
@@ -642,7 +648,7 @@ impl RedDBRuntime {
             metrics_rollup_policies: Vec::new(),
             context_index_fields: Vec::new(),
             context_index_enabled: false,
-            timestamps: false,
+            timestamps: model == CollectionModel::Stream,
             partition_by: None,
             tenant_by: None,
             append_only: is_ledger || model == CollectionModel::Stream,
@@ -1636,12 +1642,18 @@ impl RedDBRuntime {
                     duration_ms,
                     column,
                 } => {
+                    let existing = self.inner.db.snapshot().collection_contract(&query.name);
+                    if existing.as_ref().is_some_and(|c| c.is_ledger()) {
+                        return Err(RedDBError::InvalidOperation(format!(
+                            "ledger collection '{}' does not allow retention policies because deleting a block breaks the hash chain",
+                            query.name
+                        )));
+                    }
                     // Issue #580 — validate that the collection has a
                     // timestamp column the lazy-on-scan filter can key
                     // off. Without one there is no anchor for "older
                     // than now - duration"; reject at ALTER time so the
                     // policy can never silently hide all rows.
-                    let existing = self.inner.db.snapshot().collection_contract(&query.name);
                     let has_ts_column = existing
                         .as_ref()
                         .map(retention_timestamp_column_exists)
@@ -2932,7 +2944,7 @@ fn keyed_collection_contract(
         context_index_fields: Vec::new(),
         declared_columns: Vec::new(),
         table_def: None,
-        timestamps_enabled: false,
+        timestamps_enabled: model == crate::catalog::CollectionModel::Stream,
         context_index_enabled: false,
         metrics_raw_retention_ms: None,
         pg_publications: Vec::new(),
