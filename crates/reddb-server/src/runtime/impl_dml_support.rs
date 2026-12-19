@@ -26,7 +26,7 @@ pub(super) fn split_insert_metadata(
     columns: &[String],
     values: &[Value],
 ) -> RedDBResult<(Vec<(String, Value)>, Vec<(String, MetadataValue)>)> {
-    let mut fields = Vec::new();
+    let mut fields = Vec::with_capacity(columns.len());
     let mut metadata = Vec::new();
     assert_eq!(columns.len(), secret_columns.len());
 

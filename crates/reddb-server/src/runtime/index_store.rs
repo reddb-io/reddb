@@ -4067,6 +4067,215 @@ impl IndexStore {
         Ok(())
     }
 
+    /// Atomically transition an MVCC row version (`old_id` → `new_id`) across
+    /// every secondary index on `collection` in a single `registry.read()` pass.
+    ///
+    /// For resident hash indexes (and B-tree hash pockets) where the indexed key
+    /// is unchanged (the common case for `UPDATE ... SET non_indexed = ... WHERE pk = $1`),
+    /// swaps `old_id → new_id` in place under a single per-index write lock,
+    /// eliminating the missing-key gap between `delete` and `insert` and
+    /// preserving the compact `Fixed8Unique` layout.
+    pub fn index_entity_replace_version(
+        &self,
+        collection: &str,
+        old_id: EntityId,
+        new_id: EntityId,
+        old_fields: &[(String, Value)],
+        new_fields: &[(String, Value)],
+    ) -> Result<(), String> {
+        let old_fields = self.bound_fields(collection, old_fields);
+        let old_fields = old_fields.as_ref();
+        let new_fields = self.bound_fields(collection, new_fields);
+        let new_fields = new_fields.as_ref();
+
+        if !old_fields.is_empty() {
+            self.paged_btree_overlay_delete(collection, old_id, old_fields)?;
+            self.hash
+                .paged_overlay_delete(collection, old_id, old_fields);
+            self.hash.note_paged_retired(collection, old_id);
+        }
+        if !new_fields.is_empty() {
+            self.paged_btree_overlay_insert(collection, new_id, new_fields)?;
+            self.hash
+                .paged_overlay_insert(collection, new_id, new_fields);
+        }
+
+        let registry = self.registry.read();
+        for idx in registry.values() {
+            if idx.collection != collection || self.index_is_paged(idx) {
+                continue;
+            }
+
+            let composite_btree =
+                matches!(idx.method, IndexMethodKind::BTree) && idx.columns.len() > 1;
+            if composite_btree {
+                self.sorted.composite_entity_update(
+                    collection,
+                    &idx.columns,
+                    old_id,
+                    old_fields,
+                    &[],
+                );
+                self.sorted
+                    .composite_insert_one(collection, &idx.columns, new_id, new_fields);
+            }
+
+            if let Some(pocket) = idx.composite_key_pocket() {
+                let old_key = hash_index_key(&idx.columns, old_fields);
+                let new_key = hash_index_key(&idx.columns, new_fields);
+                match (old_key, new_key) {
+                    (Some(ok), Some(nk)) if ok == nk => {
+                        if !self
+                            .hash
+                            .replace_entity_id(collection, &pocket, &ok, old_id, new_id)
+                            .unwrap_or(false)
+                        {
+                            self.hash
+                                .insert(collection, &pocket, nk, new_id)
+                                .map_err(|err| err.to_string())?;
+                        }
+                    }
+                    (old_k, new_k) => {
+                        if let Some(ok) = old_k {
+                            let _ = self.hash.remove(collection, &pocket, &ok, old_id);
+                        }
+                        if let Some(nk) = new_k {
+                            self.hash
+                                .insert(collection, &pocket, nk, new_id)
+                                .map_err(|err| err.to_string())?;
+                        }
+                    }
+                }
+                continue;
+            }
+            if composite_btree {
+                continue;
+            }
+
+            let col = idx.columns.first().map(|s| s.as_str()).unwrap_or("");
+            let old_val = index_field_value(old_fields, col);
+            let new_val = index_field_value(new_fields, col);
+            let mut old_stack = [0u8; 16];
+            let mut new_stack = [0u8; 16];
+            match idx.method {
+                IndexMethodKind::Cron => {
+                    if let Some(v) = old_val {
+                        self.update_cron_postings(idx, old_id, v.as_ref(), false)?;
+                    }
+                    if let Some(v) = new_val {
+                        self.update_cron_postings(idx, new_id, v.as_ref(), true)?;
+                    }
+                }
+                IndexMethodKind::Hash => {
+                    let old_key = old_val
+                        .as_ref()
+                        .filter(|v| !(idx.unique && matches!(v.as_ref(), Value::Null)))
+                        .map(|v| value_to_bytes_cow(v.as_ref(), &mut old_stack));
+                    let new_key = new_val
+                        .as_ref()
+                        .filter(|v| !(idx.unique && matches!(v.as_ref(), Value::Null)))
+                        .map(|v| value_to_bytes_cow(v.as_ref(), &mut new_stack));
+                    match (old_key, new_key) {
+                        (Some(ok), Some(nk)) if ok.as_ref() == nk.as_ref() => {
+                            if !self
+                                .hash
+                                .replace_entity_id(collection, &idx.name, &ok, old_id, new_id)
+                                .unwrap_or(false)
+                            {
+                                self.hash
+                                    .insert_slice(collection, &idx.name, &nk, new_id)
+                                    .map_err(|err| err.to_string())?;
+                            }
+                        }
+                        (ok, nk) => {
+                            if let Some(ok) = ok {
+                                let _ = self.hash.remove(collection, &idx.name, &ok, old_id);
+                            }
+                            if let Some(nk) = nk {
+                                self.hash
+                                    .insert_slice(collection, &idx.name, &nk, new_id)
+                                    .map_err(|err| err.to_string())?;
+                            }
+                        }
+                    }
+                }
+                IndexMethodKind::Bitmap => {
+                    if old_val.is_some() {
+                        let _ = self.bitmap.remove(collection, col, old_id);
+                    }
+                    if let Some(v) = new_val {
+                        let key = value_to_bytes_cow(v.as_ref(), &mut new_stack);
+                        self.bitmap
+                            .insert(collection, col, new_id, &key)
+                            .map_err(|err| err.to_string())?;
+                    }
+                }
+                IndexMethodKind::BTree => {
+                    if let Some(v) = old_val.as_ref() {
+                        self.sorted.delete_one(collection, col, v.as_ref(), old_id);
+                    }
+                    if let Some(v) = new_val.as_ref() {
+                        if !self.sorted.has_index(collection, col) {
+                            return Err(format!(
+                                "sorted index for collection '{collection}' column '{col}' was not found"
+                            ));
+                        }
+                        self.sorted.insert_one(collection, col, v.as_ref(), new_id);
+                    }
+                    let mut name_buf = [0u8; 128];
+                    let pocket = hash_pocket_name_cow(&idx.name, &mut name_buf);
+                    let old_key = old_val
+                        .as_ref()
+                        .map(|v| value_to_bytes_cow(v.as_ref(), &mut old_stack));
+                    let new_key = new_val
+                        .as_ref()
+                        .map(|v| value_to_bytes_cow(v.as_ref(), &mut new_stack));
+                    match (old_key, new_key) {
+                        (Some(ok), Some(nk)) if ok.as_ref() == nk.as_ref() => {
+                            if !self
+                                .hash
+                                .replace_entity_id(collection, &pocket, &ok, old_id, new_id)
+                                .unwrap_or(false)
+                            {
+                                self.hash
+                                    .insert_slice(collection, &pocket, &nk, new_id)
+                                    .map_err(|err| err.to_string())?;
+                            }
+                        }
+                        (ok, nk) => {
+                            if let Some(ok) = ok {
+                                let _ = self.hash.remove(collection, &pocket, &ok, old_id);
+                            }
+                            if let Some(nk) = nk {
+                                self.hash
+                                    .insert_slice(collection, &pocket, &nk, new_id)
+                                    .map_err(|err| err.to_string())?;
+                            }
+                        }
+                    }
+                }
+                IndexMethodKind::H3 { resolution } => {
+                    if let Some(v) = old_val {
+                        if let Some(cell) = h3_cell_value(v.as_ref(), resolution) {
+                            self.sorted.delete_one(collection, col, &cell, old_id);
+                        }
+                    }
+                    if let Some(v) = new_val {
+                        if !self.sorted.has_index(collection, col) {
+                            return Err(format!(
+                                "sorted index for collection '{collection}' column '{col}' was not found"
+                            ));
+                        }
+                        if let Some(cell) = h3_cell_value(v.as_ref(), resolution) {
+                            self.sorted.insert_one(collection, col, &cell, new_id);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Apply an update to every secondary index registered on the
     /// collection. For each indexed column, if the value changed, deletes
     /// the entry under the old key and inserts under the new key. Columns
