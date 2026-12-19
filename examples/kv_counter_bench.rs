@@ -41,7 +41,7 @@ fn measure(workers: usize, keys: usize, refresh_ttl: bool, step: i64) {
                         let begin = Instant::now();
                         let value = ops
                             .incr(
-                                CollectionModel::Kv,
+                                CollectionModel::KV,
                                 COLLECTION,
                                 key,
                                 step,

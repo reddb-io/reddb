@@ -2,7 +2,6 @@
 #[path = "../tests/support/prometheus.rs"]
 pub mod prometheus;
 
-use reddb::catalog::CollectionModel;
 use reddb::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
 
 fn main() {
@@ -22,17 +21,8 @@ fn create_fixture() {
         .expect("single-file storage profile");
     let runtime = RedDBRuntime::with_options(options).expect("open fixture");
     runtime
-        .execute_query("CREATE TABLE parity_mixed (name TEXT)")
-        .expect("create collection");
-    let mut contract = runtime
-        .db()
-        .collection_contract("parity_mixed")
-        .expect("contract");
-    contract.declared_model = CollectionModel::Mixed;
-    runtime
-        .db()
-        .save_collection_contract(contract)
-        .expect("mixed model");
+        .execute_query("CREATE COLLECTION parity_stream KIND stream")
+        .expect("create stream collection");
 
     runtime
         .execute_query("CREATE METRICS parity_metrics")
