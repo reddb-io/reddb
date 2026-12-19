@@ -19,7 +19,12 @@ use crate::mcp::capability::McpCapability;
 use crate::mcp::{protocol, tools};
 use crate::presentation::entity_json::created_entity_output_json;
 use crate::presentation::entity_json::storage_value_to_json;
-use crate::presentation::query_result_json::{runtime_query_json, runtime_stats_json};
+use crate::presentation::query_result_json::{
+    runtime_query_json, runtime_stats_json, write_runtime_query_json,
+};
+use crate::presentation::query_result_toon::{
+    write_runtime_query_toon, write_runtime_query_toonl, QueryResponseFormat,
+};
 use crate::runtime::agent_tools::{self, RedToolExecutor, ToolExecutionProfile, ToolParseMode};
 use crate::runtime::{
     RedDBRuntime, RuntimeGraphCentralityAlgorithm, RuntimeGraphCommunityAlgorithm,
@@ -41,6 +46,11 @@ pub struct McpServer {
     /// see [`crate::mcp::capability`] for why the tool list, not the
     /// transport, is the boundary that matters here.
     capability: McpCapability,
+    /// Session-default wire encoding for query/discovery tool results
+    /// (`json` by default; `toon` / `toonl` when negotiated via MCP
+    /// `initialize` `capabilities.experimental.toon` or HTTP `Accept` /
+    /// `X-RedDB-Format`).
+    default_format: QueryResponseFormat,
 }
 
 impl McpServer {
@@ -57,6 +67,7 @@ impl McpServer {
             auth_store,
             initialized: false,
             capability: McpCapability::default(),
+            default_format: QueryResponseFormat::Json,
         }
     }
 
@@ -73,7 +84,19 @@ impl McpServer {
             auth_store,
             initialized: false,
             capability,
+            default_format: QueryResponseFormat::Json,
         }
+    }
+
+    /// Override the session's default output format (`json`, `toon`, `toonl`).
+    pub fn with_default_format(mut self, format: QueryResponseFormat) -> Self {
+        self.default_format = format;
+        self
+    }
+
+    /// Current session default output format.
+    pub fn default_format(&self) -> QueryResponseFormat {
+        self.default_format
     }
 
     /// Dispatch one decoded JSON-RPC 2.0 request object and return the compact
@@ -199,6 +222,36 @@ impl McpServer {
             _ => "2024-11-05",
         };
 
+        // Optional TOON-RPC session negotiation (`capabilities.experimental.toon`):
+        // accepts `true`, `"toon"` / `"toonl"`, or `{"format": "toon" | "toonl"}`.
+        if let Some(toon_cap) = params
+            .and_then(|p| p.get("capabilities"))
+            .and_then(|c| c.get("experimental"))
+            .and_then(|e| e.get("toon"))
+        {
+            match toon_cap {
+                JsonValue::Bool(true) => self.default_format = QueryResponseFormat::Toon,
+                JsonValue::Bool(false) => self.default_format = QueryResponseFormat::Json,
+                JsonValue::String(s) => {
+                    if let Some(fmt) = QueryResponseFormat::from_name(s) {
+                        self.default_format = fmt;
+                    }
+                }
+                JsonValue::Object(obj) => {
+                    if let Some(fmt) = obj
+                        .get("format")
+                        .and_then(JsonValue::as_str)
+                        .and_then(QueryResponseFormat::from_name)
+                    {
+                        self.default_format = fmt;
+                    } else if obj.get("enabled").and_then(JsonValue::as_bool) == Some(true) {
+                        self.default_format = QueryResponseFormat::Toon;
+                    }
+                }
+                _ => {}
+            }
+        }
+
         let mut capabilities = Map::new();
         {
             let mut tools_cap = Map::new();
@@ -212,6 +265,23 @@ impl McpServer {
             resources_cap.insert("subscribe".to_string(), JsonValue::Bool(false));
             resources_cap.insert("listChanged".to_string(), JsonValue::Bool(false));
             capabilities.insert("resources".to_string(), JsonValue::Object(resources_cap));
+        }
+        {
+            let mut toon_cap = Map::new();
+            toon_cap.insert(
+                "formats".to_string(),
+                JsonValue::Array(vec![
+                    JsonValue::String("toon".to_string()),
+                    JsonValue::String("toonl".to_string()),
+                ]),
+            );
+            toon_cap.insert(
+                "default".to_string(),
+                JsonValue::String(self.default_format.as_str().to_string()),
+            );
+            let mut experimental = Map::new();
+            experimental.insert("toon".to_string(), JsonValue::Object(toon_cap));
+            capabilities.insert("experimental".to_string(), JsonValue::Object(experimental));
         }
 
         let mut server_info = Map::new();
@@ -521,14 +591,42 @@ impl McpServer {
     }
 
     fn execute_common_tool(&self, name: &str, args: &JsonValue) -> Result<String, String> {
+        let format = match args.get("format") {
+            None | Some(JsonValue::Null) => self.default_format,
+            Some(JsonValue::String(raw)) => {
+                QueryResponseFormat::from_name(raw).ok_or_else(|| {
+                    format!("invalid tool format `{raw}` (expected `json`, `toon`, or `toonl`)")
+                })?
+            }
+            Some(_) => {
+                return Err(
+                    "tool argument `format` must be a string (`json`, `toon`, or `toonl`)"
+                        .to_string(),
+                )
+            }
+        };
         let call = agent_tools::parse_call(name, args, ToolParseMode::Direct)
             .map_err(|error| error.to_string())?;
         let scope = self.runtime.ai_scope();
         let result = RedToolExecutor::new(&self.runtime, &scope, ToolExecutionProfile::Direct)
             .execute(&call)
             .map_err(|error| error.to_string())?;
-        let json = runtime_query_json(&result, &None, &None);
-        json_to_string(&json).map_err(|error| format!("serialization error: {error}"))
+        let mut out = String::with_capacity(256);
+        match format {
+            QueryResponseFormat::Json => {
+                write_runtime_query_json(&result, &None, &None, &mut out)
+                    .map_err(|error| format!("serialization error: {error}"))?;
+            }
+            QueryResponseFormat::Toon => {
+                write_runtime_query_toon(&result, &None, &None, &mut out)
+                    .map_err(|error| format!("serialization error: {error}"))?;
+            }
+            QueryResponseFormat::Toonl => {
+                write_runtime_query_toonl(&result, &None, &None, &mut out)
+                    .map_err(|error| format!("serialization error: {error}"))?;
+            }
+        }
+        Ok(out)
     }
 
     fn tool_insert_row(&self, args: &JsonValue) -> Result<String, String> {
@@ -3262,5 +3360,82 @@ mod tests {
         fn addr(&self) -> SocketAddr {
             self.addr
         }
+    }
+
+    #[test]
+    fn mcp_toon_rpc_supports_per_call_format_and_initialize_negotiation() {
+        let mut srv = make_server();
+        srv.runtime
+            .execute_query("CREATE TABLE agents (id BIGINT PRIMARY KEY, name TEXT, score BIGINT)")
+            .expect("create table");
+        srv.runtime
+            .execute_query(
+                "INSERT INTO agents (id, name, score) VALUES (1, 'Ada', 99), (2, 'Linus', 100)",
+            )
+            .expect("seed");
+
+        // 1. Per-call `format: "toon"` returns compact columnar TOON without affecting default JSON.
+        let toon_resp = srv.handle_tools_call(
+            Some(&JsonValue::Number(1.0)),
+            Some(&parse_json(
+                r#"{"name":"reddb_query","arguments":{"sql":"SELECT id, name, score FROM agents ORDER BY id","format":"toon"}}"#,
+            )),
+        );
+        let toon_text = tool_result_text(&parse_json(&toon_resp));
+        assert_eq!(
+            toon_text,
+            "[2]{id,name,score}:\n  1,Ada,99\n  2,Linus,100\n"
+        );
+
+        // 2. Per-call `format: "toonl"` emits streaming unbounded header `[]{...}:\n`.
+        let toonl_resp = srv.handle_tools_call(
+            Some(&JsonValue::Number(2.0)),
+            Some(&parse_json(
+                r#"{"name":"reddb_query","arguments":{"sql":"SELECT id, name FROM agents ORDER BY id","format":"toonl"}}"#,
+            )),
+        );
+        let toonl_text = tool_result_text(&parse_json(&toonl_resp));
+        assert_eq!(toonl_text, "[]{id,name}:\n  1,Ada\n  2,Linus\n");
+
+        // 3. Invalid format returns clean tool error.
+        let bad_resp = srv.handle_tools_call(
+            Some(&JsonValue::Number(3.0)),
+            Some(&parse_json(
+                r#"{"name":"reddb_query","arguments":{"sql":"SELECT 1","format":"xml"}}"#,
+            )),
+        );
+        assert_eq!(
+            parse_json(&bad_resp)
+                .get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(JsonValue::as_bool),
+            Some(true)
+        );
+
+        // 4. `initialize` with `capabilities.experimental.toon` switches session default to TOON.
+        let init = srv.handle_initialize(
+            Some(&JsonValue::Number(4.0)),
+            Some(&parse_json(
+                r#"{"protocolVersion":"2025-03-26","capabilities":{"experimental":{"toon":{"format":"toon"}}}}"#,
+            )),
+        );
+        let init_json = parse_json(&init);
+        assert_eq!(
+            init_json["result"]["capabilities"]["experimental"]["toon"]["default"].as_str(),
+            Some("toon")
+        );
+        assert_eq!(srv.default_format(), QueryResponseFormat::Toon);
+
+        // Subsequent calls without explicit `format` now emit TOON automatically.
+        let auto_resp = srv.handle_tools_call(
+            Some(&JsonValue::Number(5.0)),
+            Some(&parse_json(
+                r#"{"name":"reddb_query","arguments":{"sql":"SELECT id, name FROM agents ORDER BY id"}}"#,
+            )),
+        );
+        assert_eq!(
+            tool_result_text(&parse_json(&auto_resp)),
+            "[2]{id,name}:\n  1,Ada\n  2,Linus\n"
+        );
     }
 }

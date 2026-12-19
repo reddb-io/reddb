@@ -13,5 +13,6 @@ pub(crate) mod query_json;
 pub(crate) mod query_plan_json;
 pub(crate) mod query_result;
 pub(crate) mod query_result_json;
+pub(crate) mod query_result_toon;
 pub(crate) mod query_view;
 pub(crate) mod serverless_json;

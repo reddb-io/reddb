@@ -197,6 +197,17 @@ fn is_http_prepared_cache_eligible(
 
 impl RedDBServer {
     pub(crate) fn handle_query(&self, body: Vec<u8>) -> HttpResponse {
+        self.handle_query_with_format(
+            body,
+            crate::presentation::query_result_toon::QueryResponseFormat::Json,
+        )
+    }
+
+    pub(crate) fn handle_query_with_format(
+        &self,
+        body: Vec<u8>,
+        format: crate::presentation::query_result_toon::QueryResponseFormat,
+    ) -> HttpResponse {
         let request = match extract_query_request(&body) {
             Ok(request) => request,
             Err(response) => return response,
@@ -298,20 +309,40 @@ impl RedDBServer {
                     return response;
                 }
                 if result.statement_type == "select" {
+                    use crate::presentation::query_result_toon::{
+                        write_runtime_query_toon, write_runtime_query_toonl, QueryResponseFormat,
+                    };
                     use crate::runtime::memory_buffers::QueryBufferError;
-                    return match self.runtime.serialize_query_json_with(|out| {
-                        crate::presentation::query_result_json::write_runtime_query_json(
-                            &result,
-                            &entity_types,
-                            &capabilities,
-                            out,
+                    let extra_headers = if format != QueryResponseFormat::Json {
+                        crate::server::header_escape_guard::HeaderEscapeGuard::header_value(
+                            "Accept",
                         )
+                        .map(|v| vec![("Vary", v)])
+                        .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    return match self.runtime.serialize_query_json_with(|out| match format {
+                        QueryResponseFormat::Json => {
+                            crate::presentation::query_result_json::write_runtime_query_json(
+                                &result,
+                                &entity_types,
+                                &capabilities,
+                                out,
+                            )
+                        }
+                        QueryResponseFormat::Toon => {
+                            write_runtime_query_toon(&result, &entity_types, &capabilities, out)
+                        }
+                        QueryResponseFormat::Toonl => {
+                            write_runtime_query_toonl(&result, &entity_types, &capabilities, out)
+                        }
                     }) {
                         Ok(body) => HttpResponse {
                             status: 200,
                             body,
-                            content_type: "application/json",
-                            extra_headers: Vec::new(),
+                            content_type: format.content_type(),
+                            extra_headers,
                         },
                         Err(QueryBufferError::ResultLimit) => {
                             json_error(413, "query result exceeds max_result_bytes")
@@ -328,19 +359,42 @@ impl RedDBServer {
                 }
                 // Acknowledgements follow committed DML/DDL. Do not turn a
                 // successful write into a late memory-admission failure.
-                let mut body = String::with_capacity(384);
-                crate::presentation::query_result_json::write_runtime_query_json(
-                    &result,
-                    &entity_types,
-                    &capabilities,
-                    &mut body,
-                )
-                .expect("writing JSON to String cannot fail");
+                use crate::presentation::query_result_toon::{
+                    write_runtime_query_toon, write_runtime_query_toonl, QueryResponseFormat,
+                };
+                let mut body = String::with_capacity(match format {
+                    QueryResponseFormat::Json => 384,
+                    QueryResponseFormat::Toon | QueryResponseFormat::Toonl => 128,
+                });
+                match format {
+                    QueryResponseFormat::Json => {
+                        crate::presentation::query_result_json::write_runtime_query_json(
+                            &result,
+                            &entity_types,
+                            &capabilities,
+                            &mut body,
+                        )
+                    }
+                    QueryResponseFormat::Toon => {
+                        write_runtime_query_toon(&result, &entity_types, &capabilities, &mut body)
+                    }
+                    QueryResponseFormat::Toonl => {
+                        write_runtime_query_toonl(&result, &entity_types, &capabilities, &mut body)
+                    }
+                }
+                .expect("writing query response to String cannot fail");
+                let extra_headers = if format != QueryResponseFormat::Json {
+                    crate::server::header_escape_guard::HeaderEscapeGuard::header_value("Accept")
+                        .map(|v| vec![("Vary", v)])
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
                 HttpResponse {
                     status: 200,
                     body: body.into_bytes().into(),
-                    content_type: "application/json",
-                    extra_headers: Vec::new(),
+                    content_type: format.content_type(),
+                    extra_headers,
                 }
             }
             Err(err) => {
@@ -4898,5 +4952,79 @@ mod tests {
             assert!(cache.len() <= 4, "cache exceeded capacity: {}", cache.len());
         }
         assert_eq!(cache.len(), 4);
+    }
+
+    #[test]
+    fn http_query_content_negotiation_serves_direct_toon_and_toonl() {
+        let server = make_server();
+        assert_eq!(
+            server
+                .handle_query(
+                    br#"{"query": "CREATE TABLE users (id BIGINT PRIMARY KEY, name TEXT, note TEXT)"}"#
+                        .to_vec()
+                )
+                .status,
+            200
+        );
+        assert_eq!(
+            server
+                .handle_query(
+                    br#"{"query": "INSERT INTO users (id, name, note) VALUES (1, 'Ada', 'hello, world'), (2, 'Linus', 'fast')"}"#
+                        .to_vec()
+                )
+                .status,
+            200
+        );
+
+        let select_body = br#"{"query": "SELECT id, name, note FROM users ORDER BY id"}"#.to_vec();
+
+        // 1. `Accept: text/toon` returns direct tabular TOON with `Vary: Accept`.
+        let mut toon_headers = std::collections::BTreeMap::new();
+        toon_headers.insert("content-type".to_string(), "application/json".to_string());
+        toon_headers.insert(
+            "accept".to_string(),
+            "text/toon, application/json;q=0.8".to_string(),
+        );
+        let toon_resp = server.route(HttpRequest {
+            method: "POST".to_string(),
+            path: "/v1/query".to_string(),
+            query: std::collections::BTreeMap::new(),
+            headers: toon_headers,
+            body: select_body.clone(),
+        });
+        assert_eq!(toon_resp.status, 200);
+        assert_eq!(toon_resp.content_type, "text/toon; charset=utf-8");
+        assert!(toon_resp
+            .extra_headers
+            .iter()
+            .any(|(k, v)| *k == "Vary" && v.to_str().ok() == Some("Accept")));
+        assert_eq!(
+            body_str(&toon_resp),
+            "[2]{id,name,note}:\n  1,Ada,\"hello, world\"\n  2,Linus,fast\n"
+        );
+
+        // 2. `Accept: application/toonl` returns line-oriented streaming TOONL.
+        let mut toonl_headers = std::collections::BTreeMap::new();
+        toonl_headers.insert("content-type".to_string(), "application/json".to_string());
+        toonl_headers.insert("accept".to_string(), "application/toonl".to_string());
+        let toonl_resp = server.route(HttpRequest {
+            method: "POST".to_string(),
+            path: "/query".to_string(),
+            query: std::collections::BTreeMap::new(),
+            headers: toonl_headers,
+            body: select_body.clone(),
+        });
+        assert_eq!(toonl_resp.status, 200);
+        assert_eq!(toonl_resp.content_type, "application/toonl; charset=utf-8");
+        assert_eq!(
+            body_str(&toonl_resp),
+            "[]{id,name,note}:\n  1,Ada,\"hello, world\"\n  2,Linus,fast\n"
+        );
+
+        // 3. Default / `Accept: application/json` stays 100% JSON envelope.
+        let json_resp = server.handle_query(select_body);
+        assert_eq!(json_resp.status, 200);
+        assert_eq!(json_resp.content_type, "application/json");
+        assert!(body_str(&json_resp).starts_with('{'));
     }
 }

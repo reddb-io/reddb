@@ -205,6 +205,27 @@ fn object_schema(properties: Vec<(&str, JsonValue)>, required: &[&str]) -> JsonV
     JsonValue::Object(schema)
 }
 
+fn format_schema() -> JsonValue {
+    let mut schema = Map::new();
+    schema.insert("type".to_string(), JsonValue::String("string".to_string()));
+    schema.insert(
+        "enum".to_string(),
+        JsonValue::Array(vec![
+            JsonValue::String("json".to_string()),
+            JsonValue::String("toon".to_string()),
+            JsonValue::String("toonl".to_string()),
+        ]),
+    );
+    schema.insert(
+        "description".to_string(),
+        JsonValue::String(
+            "Output format (`json` default, `toon` compact tabular TOON, or `toonl` line-oriented streaming TOON)."
+                .to_string(),
+        ),
+    );
+    JsonValue::Object(schema)
+}
+
 fn query_schema(require_agent_fields: bool) -> JsonValue {
     let sql_description = if require_agent_fields {
         "Read-only SQL or RQL with $N placeholders for every data value"
@@ -220,6 +241,8 @@ fn query_schema(require_agent_fields: bool) -> JsonValue {
             "purpose",
             string_schema("One short auditable sentence explaining this query"),
         ));
+    } else {
+        properties.push(("format", format_schema()));
     }
     if require_agent_fields {
         object_schema(properties, &["sql", "params", "purpose"])
