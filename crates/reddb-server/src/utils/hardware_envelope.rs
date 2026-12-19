@@ -155,21 +155,14 @@ impl HardwareEnvelope {
 
         let http_max_handlers = (io_execution_workers.saturating_mul(4)).clamp(64, 512);
 
-        // Striped even/odd parallel WAL lanes only help when the backing device
-        // exposes multiple hardware queues and the node has >= 4 effective vCPUs.
-        // Single-channel microSD/HDD/network mounts stay on 1 lane + group commit.
-        let wal_lanes = if is_serverless {
-            1
-        } else if matches!(self.storage_tier, StorageTier::Nvme | StorageTier::Tmpfs)
-            && self.effective_vcpus >= 4.0
-            && self.hw_queues >= 2
-        {
-            ((self.effective_vcpus / 2.0).floor() as usize)
-                .clamp(2, 4)
-                .min(self.hw_queues)
-        } else {
-            1
-        };
+        // Single-device mounts (NVMe/SSD/SD/network) default to 1 WAL lane so
+        // concurrent commits coalesce into fewer 4 KiB FUA writes instead of
+        // splitting batching across multiple O_DSYNC files (empirical Lab A
+        // NVMe io.stat proof: K=1 delivers +32% throughput and -31% disk wIO
+        // vs K=2..4 on a single NVMe mount). Operators on multi-device RAID or
+        // extreme fan-in topologies can opt into K=2..4 striped WAL lanes via
+        // `REDDB_WAL_LANES` or `RedDBOptions::with_wal_lanes`.
+        let wal_lanes = 1;
 
         let tight_disk = self.available_disk_bytes > 0 && self.available_disk_bytes < 512 * MIB;
         let wal_prealloc_bytes = if is_serverless {
@@ -371,7 +364,7 @@ mod tests {
     }
 
     #[test]
-    fn multi_core_nvme_server_enables_striped_wal_lanes_and_zero_sleep_leader_election() {
+    fn multi_core_nvme_server_uses_single_wal_lane_by_default_and_zero_sleep_leader_election() {
         let storage = StorageHardwareProbe {
             fs: FsProfile::from_linux_magic(0xEF53, 4096),
             tier: StorageTier::Nvme,
@@ -385,7 +378,7 @@ mod tests {
 
         assert_eq!(plan.tokio_workers, 8);
         assert_eq!(plan.io_execution_workers, 64);
-        assert_eq!(plan.wal_lanes, 4);
+        assert_eq!(plan.wal_lanes, 1);
         assert_eq!(plan.wal_prealloc_bytes, 16 * MIB);
         assert_eq!(plan.group_commit_window_us, 0);
         assert_eq!(plan.checkpoint_wal_trigger_bytes, 256 * MIB);

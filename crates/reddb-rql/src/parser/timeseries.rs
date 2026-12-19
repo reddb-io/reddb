@@ -159,6 +159,7 @@ impl<'a> Parser<'a> {
             analytics_config: Vec::new(),
             vault_own_master_key: false,
             ai_policy: None,
+            durability: None,
         }))
     }
 

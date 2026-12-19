@@ -36,6 +36,13 @@ pub const REDDB_FORMAT_VERSION: u32 = 2;
 pub const DEFAULT_GROUP_COMMIT_WINDOW_MS: u64 = 0;
 pub const DEFAULT_GROUP_COMMIT_MAX_STATEMENTS: usize = 128;
 pub const DEFAULT_GROUP_COMMIT_MAX_WAL_BYTES: u64 = 1024 * 1024;
+/// Default upper bound on buffered WAL bytes in the opt-in delayed-durability
+/// (`Async` / `ASYNC_WINDOW(ms)`) accumulation ring before writers experience
+/// explicit backpressure. Keeps memory strictly bounded even under sustained
+/// burst writes or slow disks.
+pub const DEFAULT_ASYNC_RING_MAX_BYTES: u64 = 16 * 1024 * 1024;
+/// Upper bound on an opt-in `ASYNC_WINDOW(ms)` flush interval (60 seconds).
+pub const MAX_ASYNC_WINDOW_MS: u64 = 60_000;
 pub(crate) const EPHEMERAL_RUNTIME_METADATA_KEY: &str = "__reddb_ephemeral_runtime";
 
 pub type RedDBResult<T> = Result<T, RedDBError>;
@@ -79,11 +86,21 @@ impl DurabilityMode {
         }
     }
 
-    pub fn from_str(value: &str) -> Option<Self> {
+    /// Parse a durability specification string into `(DurabilityMode, Option<window_ms>)`.
+    ///
+    /// Recognized forms (case-insensitive):
+    /// - `"strict"` — per-commit fsync.
+    /// - `"sync"` / `"grouped"` / `"wal_durable_grouped"` — strict ACID group commit (default).
+    /// - `"async"` / `"fire_and_forget"` — opt-in delayed durability using configured window.
+    /// - `"everysec"` — Redis `appendfsync everysec` parity (`Async`, `1000 ms` window).
+    /// - `"async_window(250)"`, `"async_window(250ms)"`, `"async_window(1s)"`,
+    ///   `"async_window:250"` — opt-in bounded delayed-durability ring with explicit window
+    ///   (`1..=60_000 ms`).
+    pub fn parse_spec(value: &str) -> Option<(Self, Option<u64>)> {
         let normalized = value.trim().to_ascii_lowercase();
         match normalized.as_str() {
             // Legacy / opt-out form. Every commit pays its own fsync.
-            "strict" => Some(Self::Strict),
+            "strict" => Some((Self::Strict, None)),
             // Group-commit sync path — the perf-parity default. Matches
             // PostgreSQL's `synchronous_commit=on` behaviour: the
             // writer waits for durability, but fsyncs are batched
@@ -94,13 +111,40 @@ impl DurabilityMode {
             | "wal-durable-grouped"
             | "grouped"
             | "wal_grouped"
-            | "wal-grouped" => Some(Self::WalDurableGrouped),
+            | "wal-grouped" => Some((Self::WalDurableGrouped, None)),
             // Fire-and-forget async: writers return as soon as the
             // WAL buffer accepts the record; background flusher runs
             // on its configured cadence.
-            "async" | "fire_and_forget" | "fire-and-forget" => Some(Self::Async),
-            _ => None,
+            "async" | "fire_and_forget" | "fire-and-forget" => Some((Self::Async, None)),
+            // Redis `appendfsync everysec` parity: 1-second bounded ring window.
+            "everysec" | "every_sec" | "every-sec" => Some((Self::Async, Some(1_000))),
+            other => {
+                let raw_arg = other
+                    .strip_prefix("async_window(")
+                    .or_else(|| other.strip_prefix("async-window("))
+                    .and_then(|rest| rest.strip_suffix(')'))
+                    .or_else(|| other.strip_prefix("async_window:"))
+                    .or_else(|| other.strip_prefix("async-window:"))?;
+                let arg = raw_arg.trim();
+                let (digits, multiplier) = if let Some(ms) = arg.strip_suffix("ms") {
+                    (ms.trim(), 1u64)
+                } else if let Some(secs) = arg.strip_suffix('s') {
+                    (secs.trim(), 1_000u64)
+                } else {
+                    (arg, 1u64)
+                };
+                let parsed = digits.parse::<u64>().ok()?;
+                let window_ms = parsed.checked_mul(multiplier)?;
+                if window_ms == 0 || window_ms > MAX_ASYNC_WINDOW_MS {
+                    return None;
+                }
+                Some((Self::Async, Some(window_ms)))
+            }
         }
+    }
+
+    pub fn from_str(value: &str) -> Option<Self> {
+        Self::parse_spec(value).map(|(mode, _)| mode)
     }
 }
 
@@ -109,6 +153,10 @@ pub struct GroupCommitOptions {
     pub window_ms: u64,
     pub max_statements: usize,
     pub max_wal_bytes: u64,
+    /// Upper bound on queued WAL bytes in the opt-in delayed-durability ring
+    /// (`DurabilityMode::Async` / `ASYNC_WINDOW(ms)`) before writers block on
+    /// backpressure until the background flusher drains.
+    pub async_ring_max_bytes: u64,
 }
 
 impl Default for GroupCommitOptions {
@@ -117,6 +165,7 @@ impl Default for GroupCommitOptions {
             window_ms: DEFAULT_GROUP_COMMIT_WINDOW_MS,
             max_statements: DEFAULT_GROUP_COMMIT_MAX_STATEMENTS,
             max_wal_bytes: DEFAULT_GROUP_COMMIT_MAX_WAL_BYTES,
+            async_ring_max_bytes: DEFAULT_ASYNC_RING_MAX_BYTES,
         }
     }
 }
@@ -603,6 +652,24 @@ impl RedDBOptions {
 
     pub fn with_group_commit_max_wal_bytes(mut self, max_wal_bytes: u64) -> Self {
         self.group_commit.max_wal_bytes = max_wal_bytes.max(1);
+        self
+    }
+
+    /// Opt into Redis-style bounded delayed durability (`ASYNC_WINDOW(ms)`).
+    /// Writers acknowledge immediately after staging into the bounded RAM ring
+    /// and a background flusher fsyncs on the requested `window_ms` cadence
+    /// (clamped to `1..=60_000 ms`) or when the ring hits its flush watermark.
+    /// Strict ACID (`WalDurableGrouped`) remains the default when not called.
+    pub fn with_async_window_ms(mut self, window_ms: u64) -> Self {
+        self.durability_mode = DurabilityMode::Async;
+        self.group_commit.window_ms = window_ms.clamp(1, MAX_ASYNC_WINDOW_MS);
+        self
+    }
+
+    /// Configure the upper byte bound on the opt-in delayed-durability write
+    /// ring before writers block on backpressure.
+    pub fn with_async_ring_max_bytes(mut self, bytes: u64) -> Self {
+        self.group_commit.async_ring_max_bytes = bytes.max(64 * 1024);
         self
     }
 

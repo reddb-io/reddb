@@ -325,6 +325,11 @@ struct CommitState {
     first_pending_at: Option<Instant>,
     next_pending_at: Option<Instant>,
     flushing: bool,
+    /// True while a caller-thread leader is inside its bounded EWMA
+    /// micro-linger waiting for returning peers to fill `linger_target_*`.
+    lingering: bool,
+    linger_target_stmts: usize,
+    linger_target_bytes: u64,
     /// Lowest `tx_id` currently in flight inside the active flush wave on this
     /// lane (`0` when idle). Combined with `queue.min_pending_tx_id` to compute
     /// a 100% gap-free global `durable_commit_seq` across `K` striped lanes.
@@ -344,6 +349,9 @@ impl CommitState {
             first_pending_at: None,
             next_pending_at: None,
             flushing: false,
+            lingering: false,
+            linger_target_stmts: 1,
+            linger_target_bytes: 1,
             flushing_min_tx_id: 0,
             waiters: 0,
             shutdown: false,
@@ -589,6 +597,22 @@ impl WalAppendQueue {
     }
 }
 
+const fn encode_durability_mode(mode: DurabilityMode) -> u8 {
+    match mode {
+        DurabilityMode::Strict => 0,
+        DurabilityMode::WalDurableGrouped => 1,
+        DurabilityMode::Async => 2,
+    }
+}
+
+const fn decode_durability_mode(code: u8) -> DurabilityMode {
+    match code {
+        0 => DurabilityMode::Strict,
+        2 => DurabilityMode::Async,
+        _ => DurabilityMode::WalDurableGrouped,
+    }
+}
+
 /// One independent cache-line padded WAL stripe (`wal_0 .. wal_{K-1}`).
 ///
 /// Aligning each lane to 64 bytes prevents L1/L2 cache-line bouncing between
@@ -600,9 +624,22 @@ struct WalLane {
     wal: Arc<WalMutex>,
     queue: Arc<WalAppendQueue>,
     state: Arc<(CommitStateMutex, CommitStateCondvar)>,
+    /// Dedicated condvar for waking only the lingering caller-thread leader
+    /// once `linger_target_*` is reached, avoiding thundering-herd wakeups on
+    /// sleeping durability waiters.
+    linger_cond: Arc<CommitStateCondvar>,
+    /// Lock-free, cache-padded EWMA burst predictor driving adaptive sub-ms
+    /// coalescing (`0 µs` for lone writers; bounded sector/width target for bursts).
+    predictor: Arc<reddb_file::BurstLingerPredictor>,
     fsync_count: Arc<CachePaddedAtomicU64>,
     /// Highest `tx_id` (`commit_seq`) confirmed durable on this lane.
     durable_commit_seq: Arc<CachePaddedAtomicU64>,
+    /// True once this lane's background flusher thread has been spawned.
+    background_flusher_started: std::sync::atomic::AtomicBool,
+    /// True while store-wide `DurabilityMode::Async` is active.
+    async_mode_flag: Arc<std::sync::atomic::AtomicBool>,
+    /// Active `ASYNC_WINDOW(ms)` flush interval (`0` = fall back to base `window`).
+    async_window_ms: Arc<AtomicU64>,
 }
 
 /// Ordered durable `TxCommitBatch` record returned by
@@ -633,10 +670,16 @@ impl CheckpointWalBoundary {
 }
 
 pub(crate) struct StoreCommitCoordinator {
-    mode: DurabilityMode,
+    mode: AtomicU8,
     config: crate::api::GroupCommitOptions,
     window: Duration,
-    has_background_flusher: bool,
+    has_background_flusher: std::sync::atomic::AtomicBool,
+    /// Fast-path guard: `false` when no collection has opted into per-collection
+    /// `ASYNC_WINDOW(ms)`, keeping the strict-ACID write path at 1 relaxed atomic load.
+    has_collection_async_overrides: std::sync::atomic::AtomicBool,
+    /// Per-collection `ASYNC_WINDOW(ms)` overrides installed by
+    /// `CREATE TABLE ... WITH (durability = 'async_window(ms)')`.
+    collection_async_windows: parking_lot::RwLock<std::collections::HashMap<String, u64>>,
     prealloc_target_bytes: Option<u64>,
     /// Lane-0 primary WAL path, retained for checkpoint undo and archive tap
     /// compatibility.
@@ -861,8 +904,19 @@ impl StoreCommitCoordinator {
             CommitStateMutex::new(CommitState::new(initial_durable_lsn)),
             CommitStateCondvar::new(),
         ));
+        let linger_cond = Arc::new(CommitStateCondvar::new());
+        let predictor = Arc::new(reddb_file::BurstLingerPredictor::new());
         let fsync_count = Arc::new(CachePaddedAtomicU64::new(0));
         let durable_commit_seq = Arc::new(CachePaddedAtomicU64::new(0));
+        let async_mode_flag = Arc::new(std::sync::atomic::AtomicBool::new(matches!(
+            mode,
+            DurabilityMode::Async
+        )));
+        let async_window_ms = Arc::new(AtomicU64::new(if matches!(mode, DurabilityMode::Async) {
+            config.window_ms
+        } else {
+            0
+        }));
 
         let mut effective_config = config;
         if effective_config.window_ms == 0 {
@@ -872,50 +926,201 @@ impl StoreCommitCoordinator {
         }
         let window = Self::resolve_window(&effective_config);
         // Sub-ms `WalDurableGrouped` uses PostgreSQL-style caller-thread
-        // `XLogFlush` leader election directly inside `wait_until_durable_on_lane`:
-        // zero background thread hops for lone writers and automatic self-pacing
-        // coalescing while concurrent writers queue behind the active `wal.sync()`.
-        // Spawn the timer-driven background flusher only for `Async` mode or
-        // explicit millisecond group-commit windows (e.g. NFS/slow-storage).
+        // `XLogFlush` leader election directly inside `wait_until_durable_on_lane`
+        // guided by `BurstLingerPredictor`: zero background thread hops for lone
+        // writers and adaptive sub-ms coalescing during bursts. Spawn the
+        // timer-driven background flusher immediately only for `Async` mode or
+        // explicit millisecond group-commit windows (e.g. microSD/NFS).
         let has_background_flusher = matches!(mode, DurabilityMode::Async)
             || (matches!(mode, DurabilityMode::WalDurableGrouped)
                 && window >= Duration::from_millis(1));
 
+        let lane = WalLane {
+            lane_id,
+            wal_path,
+            wal,
+            queue,
+            state,
+            linger_cond,
+            predictor,
+            fsync_count,
+            durable_commit_seq,
+            background_flusher_started: std::sync::atomic::AtomicBool::new(false),
+            async_mode_flag,
+            async_window_ms,
+        };
         if has_background_flusher {
-            let wal_bg = Arc::clone(&wal);
-            let queue_bg = Arc::clone(&queue);
-            let state_bg = Arc::clone(&state);
-            let fsync_bg = Arc::clone(&fsync_count);
-            let durable_seq_bg = Arc::clone(&durable_commit_seq);
-            let max_statements = config.max_statements.max(1);
-            let max_wal_bytes = config.max_wal_bytes.max(1);
-            std::thread::spawn(move || {
-                Self::run_group_commit_loop(
-                    wal_bg,
-                    queue_bg,
-                    state_bg,
-                    fsync_bg,
-                    durable_seq_bg,
-                    window,
-                    max_statements,
-                    max_wal_bytes,
-                );
-            });
+            Self::spawn_lane_flusher(&lane, window, config);
         }
 
-        Ok((
-            WalLane {
-                lane_id,
-                wal_path,
-                wal,
-                queue,
-                state,
-                fsync_count,
-                durable_commit_seq,
-            },
-            window,
-            has_background_flusher,
-        ))
+        Ok((lane, window, has_background_flusher))
+    }
+
+    fn spawn_lane_flusher(
+        lane: &WalLane,
+        window: Duration,
+        config: crate::api::GroupCommitOptions,
+    ) {
+        if lane.background_flusher_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let wal_bg = Arc::clone(&lane.wal);
+        let queue_bg = Arc::clone(&lane.queue);
+        let state_bg = Arc::clone(&lane.state);
+        let predictor_bg = Arc::clone(&lane.predictor);
+        let fsync_bg = Arc::clone(&lane.fsync_count);
+        let durable_seq_bg = Arc::clone(&lane.durable_commit_seq);
+        let async_mode_bg = Arc::clone(&lane.async_mode_flag);
+        let async_window_bg = Arc::clone(&lane.async_window_ms);
+        let max_statements = config.max_statements.max(1);
+        let max_wal_bytes = config.max_wal_bytes.max(1);
+        let async_ring_max_bytes = config.async_ring_max_bytes.max(max_wal_bytes);
+        std::thread::spawn(move || {
+            Self::run_group_commit_loop(
+                wal_bg,
+                queue_bg,
+                state_bg,
+                predictor_bg,
+                fsync_bg,
+                durable_seq_bg,
+                async_mode_bg,
+                async_window_bg,
+                window,
+                max_statements,
+                max_wal_bytes,
+                async_ring_max_bytes,
+            );
+        });
+    }
+
+    fn ensure_background_flusher(&self, lane_id: usize) {
+        let lane = &self.lanes[lane_id];
+        if !lane.background_flusher_started.load(Ordering::Acquire) {
+            Self::spawn_lane_flusher(lane, self.window, self.config);
+            self.has_background_flusher.store(true, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn effective_mode(&self) -> DurabilityMode {
+        decode_durability_mode(self.mode.load(Ordering::Acquire))
+    }
+
+    /// Update the live store durability mode (e.g. via `SET CONFIG durability.mode`).
+    ///
+    /// Switching from `Async` to a stricter mode (`WalDurableGrouped` / `Strict`)
+    /// first flushes every buffered async record durably so no prior write can
+    /// escape un-synced after the mode tightens.
+    pub(crate) fn set_live_durability(
+        &self,
+        mode: DurabilityMode,
+        window_ms: Option<u64>,
+    ) -> io::Result<()> {
+        let prev = self.effective_mode();
+        if matches!(prev, DurabilityMode::Async) && !matches!(mode, DurabilityMode::Async) {
+            self.sync_pending()?;
+        } else if matches!(prev, DurabilityMode::WalDurableGrouped)
+            && matches!(mode, DurabilityMode::Strict)
+        {
+            self.sync_pending()?;
+        }
+        let is_async = matches!(mode, DurabilityMode::Async);
+        let resolved_async_ms = if is_async {
+            window_ms
+                .unwrap_or(self.config.window_ms)
+                .min(crate::api::MAX_ASYNC_WINDOW_MS)
+        } else {
+            self.min_collection_async_window_ms()
+        };
+        for (lane_id, lane) in self.lanes.iter().enumerate() {
+            lane.async_mode_flag.store(is_async, Ordering::Release);
+            lane.async_window_ms
+                .store(resolved_async_ms, Ordering::Release);
+            if is_async || resolved_async_ms > 0 {
+                self.ensure_background_flusher(lane_id);
+            }
+            lane.state.1.notify_all();
+        }
+        self.mode
+            .store(encode_durability_mode(mode), Ordering::Release);
+        Ok(())
+    }
+
+    fn min_collection_async_window_ms(&self) -> u64 {
+        self.collection_async_windows
+            .read()
+            .values()
+            .copied()
+            .min()
+            .unwrap_or(0)
+    }
+
+    /// Register or clear a per-collection opt-in `ASYNC_WINDOW(ms)` override.
+    pub(crate) fn set_collection_async_window_ms(&self, collection: &str, window_ms: Option<u64>) {
+        let canonical = UnifiedStore::canonical_collection(collection).to_string();
+        let (has_any, min_ms) = {
+            let mut map = self.collection_async_windows.write();
+            match window_ms {
+                Some(ms) => {
+                    map.insert(canonical, ms.clamp(1, crate::api::MAX_ASYNC_WINDOW_MS));
+                }
+                None => {
+                    map.remove(&canonical);
+                }
+            }
+            let min = map.values().copied().min().unwrap_or(0);
+            (!map.is_empty(), min)
+        };
+        self.has_collection_async_overrides
+            .store(has_any, Ordering::Release);
+        if !matches!(self.effective_mode(), DurabilityMode::Async) {
+            for (lane_id, lane) in self.lanes.iter().enumerate() {
+                lane.async_window_ms.store(min_ms, Ordering::Release);
+                if has_any {
+                    self.ensure_background_flusher(lane_id);
+                }
+                lane.state.1.notify_all();
+            }
+        }
+    }
+
+    pub(crate) fn collection_async_window_ms(&self, collection: &str) -> Option<u64> {
+        if !self.has_collection_async_overrides.load(Ordering::Acquire) {
+            return None;
+        }
+        let canonical = UnifiedStore::canonical_collection(collection);
+        self.collection_async_windows.read().get(canonical).copied()
+    }
+
+    /// Resolve per-collection `ASYNC_WINDOW(ms)` when EVERY action in `actions`
+    /// is a pure data mutation targeting a collection that explicitly opted in.
+    /// System (`red.*`) writes and DDL always stay strictly durable.
+    fn collection_async_window_for_actions(&self, actions: &[StoreWalAction]) -> Option<u64> {
+        if !self.has_collection_async_overrides.load(Ordering::Relaxed) || actions.is_empty() {
+            return None;
+        }
+        let overrides = self.collection_async_windows.read();
+        if overrides.is_empty() {
+            return None;
+        }
+        let mut min_ms: Option<u64> = None;
+        for action in actions {
+            let collection = match action {
+                StoreWalAction::UpsertEntityRecord { collection, .. }
+                | StoreWalAction::DeleteEntityRecord { collection, .. }
+                | StoreWalAction::BulkUpsertEntityRecords { collection, .. }
+                | StoreWalAction::BulkStampXmax { collection, .. }
+                | StoreWalAction::BulkDeleteEntityRecords { collection, .. }
+                    if !collection.starts_with("red.") =>
+                {
+                    UnifiedStore::canonical_collection(collection)
+                }
+                _ => return None,
+            };
+            let window_ms = *overrides.get(collection)?;
+            min_ms = Some(min_ms.map_or(window_ms, |prev| prev.min(window_ms)));
+        }
+        min_ms
     }
 
     pub(crate) fn open(
@@ -953,10 +1158,12 @@ impl StoreCommitCoordinator {
         }
 
         Ok(Self {
-            mode,
+            mode: AtomicU8::new(encode_durability_mode(mode)),
             config,
             window,
-            has_background_flusher,
+            has_background_flusher: std::sync::atomic::AtomicBool::new(has_background_flusher),
+            has_collection_async_overrides: std::sync::atomic::AtomicBool::new(false),
+            collection_async_windows: parking_lot::RwLock::new(std::collections::HashMap::new()),
             prealloc_target_bytes,
             wal_path,
             lanes,
@@ -1065,7 +1272,7 @@ impl StoreCommitCoordinator {
     fn select_lane_for_actions(&self, actions: &[StoreWalAction]) -> usize {
         let lane_count = self.lanes.len();
         if lane_count <= 1
-            || matches!(self.mode, DurabilityMode::Strict)
+            || matches!(self.effective_mode(), DurabilityMode::Strict)
             || self.archive_tap.lock().is_some()
             || actions.is_empty()
         {
@@ -1465,10 +1672,12 @@ impl StoreCommitCoordinator {
         u64,
         u64,
         u64,
+        Option<u64>,
         super::checkpoint_wal::CheckpointWalBatch,
     )> {
         self.check_write_error()?;
-        debug_assert!(matches!(self.mode, DurabilityMode::WalDurableGrouped));
+        debug_assert!(!matches!(self.effective_mode(), DurabilityMode::Strict));
+        let async_override_ms = self.collection_async_window_for_actions(actions);
         let lane_id = self.select_lane_for_actions(actions);
         let lane = &self.lanes[lane_id];
         let epoch = Arc::clone(&lane.queue.epoch).read_arc();
@@ -1487,7 +1696,15 @@ impl StoreCommitCoordinator {
                     .enqueue_commit_actions(&encoded, retain, generation, lane_id as u8)?;
             (end, wal_bytes, references)
         };
-        Ok((epoch, lane_id, generation, end, wal_bytes, references))
+        Ok((
+            epoch,
+            lane_id,
+            generation,
+            end,
+            wal_bytes,
+            async_override_ms,
+            references,
+        ))
     }
 
     fn append_actions_impl(
@@ -1501,10 +1718,16 @@ impl StoreCommitCoordinator {
         if actions.is_empty() {
             return Ok(CheckpointWalBatch::default());
         }
+        let mode = self.effective_mode();
+        let async_override_ms = if matches!(mode, DurabilityMode::WalDurableGrouped) {
+            self.collection_async_window_for_actions(actions)
+        } else {
+            None
+        };
         let lane_id = self.select_lane_for_actions(actions);
         let lane = &self.lanes[lane_id];
         let _epoch = lane.queue.epoch.read();
-        if matches!(self.mode, DurabilityMode::Strict) {
+        if matches!(mode, DurabilityMode::Strict) {
             let tx_id = NEXT_STORE_TX_ID.fetch_add(1, Ordering::AcqRel);
             let (blob, _wal_bytes, mut references) =
                 self.encode_commit_actions(tx_id, actions, retain)?;
@@ -1528,11 +1751,11 @@ impl StoreCommitCoordinator {
                     .enqueue_commit_actions(&encoded, retain, generation, lane_id as u8)?;
             (end, wal_bytes, references)
         };
-        self.wait_until_durable_on_lane(lane_id, end, wal_bytes, ready)?;
+        self.wait_until_durable_on_lane(lane_id, end, wal_bytes, ready, async_override_ms)?;
         // In multi-lane Async mode, fence DDL on lane 0 so secondary lanes can
         // never survive a crash ahead of collection creation or drop.
         if self.lanes.len() > 1
-            && matches!(self.mode, DurabilityMode::Async)
+            && matches!(mode, DurabilityMode::Async)
             && Self::actions_include_ddl(actions)
         {
             self.flush_lane_queue_inline(lane, end, generation)?;
@@ -1650,13 +1873,13 @@ impl StoreCommitCoordinator {
         }
         let blob = record.encode();
         let wal_bytes = blob.len() as u64;
-        if matches!(self.mode, DurabilityMode::Strict) {
+        if matches!(self.effective_mode(), DurabilityMode::Strict) {
             let start = lane.wal.lock().append_bytes(&blob)?;
             self.sync_wal_lane(lane, Some(start + wal_bytes), 0)?;
             return Ok(());
         }
         let commit_lsn = lane.queue.enqueue_bytes(&blob, 0);
-        self.wait_until_durable_on_lane(0, commit_lsn, wal_bytes, false)?;
+        self.wait_until_durable_on_lane(0, commit_lsn, wal_bytes, false, None)?;
         Ok(())
     }
 
@@ -1721,7 +1944,7 @@ impl StoreCommitCoordinator {
         let _epoch = lane.queue.epoch.read();
         self.ownership_wal_state.store(2, Ordering::Release);
         let length = bytes.len() as u64;
-        let target = if matches!(self.mode, DurabilityMode::Strict) {
+        let target = if matches!(self.effective_mode(), DurabilityMode::Strict) {
             lane.wal.lock().append_bytes(&bytes)? + length
         } else {
             let target = lane.queue.enqueue_bytes(&bytes, 0);
@@ -1811,7 +2034,7 @@ impl StoreCommitCoordinator {
                             .or_else(|| Some(Instant::now()));
                     }
                     guard.last_error = None;
-                    if guard.waiters > 0 || self.has_background_flusher {
+                    if guard.waiters > 0 || self.has_background_flusher.load(Ordering::Relaxed) {
                         cond.notify_all();
                     }
                     if guard.durable_lsn >= target {
@@ -1837,7 +2060,7 @@ impl StoreCommitCoordinator {
         };
         if generation == self.wal_generation.load(Ordering::Acquire) {
             let lane = self.primary();
-            if matches!(self.mode, DurabilityMode::Strict) {
+            if matches!(self.effective_mode(), DurabilityMode::Strict) {
                 self.sync_wal_lane(lane, Some(target), 0)?;
             } else {
                 self.check_write_error()?;
@@ -1861,7 +2084,7 @@ impl StoreCommitCoordinator {
         let prev_ownership_state = self.ownership_wal_state.swap(2, Ordering::AcqRel);
         let length = bytes.len() as u64;
         let generation = self.wal_generation.load(Ordering::Acquire);
-        if matches!(self.mode, DurabilityMode::Strict) {
+        if matches!(self.effective_mode(), DurabilityMode::Strict) {
             let start = lane.wal.lock().append_bytes(&bytes)?;
             if prev_ownership_state == 1 {
                 let mut validated = self.ownership_validated.lock();
@@ -1998,7 +2221,7 @@ impl StoreCommitCoordinator {
     /// Observe each lane's queue end under its epoch lease: syncing only
     /// WalWriter would miss records that have been accepted but not drained yet.
     pub(super) fn sync_pending(&self) -> io::Result<()> {
-        if matches!(self.mode, DurabilityMode::Strict) {
+        if matches!(self.effective_mode(), DurabilityMode::Strict) {
             return self.force_sync();
         }
         self.check_write_error()?;
@@ -2019,7 +2242,7 @@ impl StoreCommitCoordinator {
         }
         let mut lane_ends = [0u64; reddb_file::MAX_WAL_LANES];
         for (idx, lane) in self.lanes.iter().enumerate() {
-            lane_ends[idx] = if matches!(self.mode, DurabilityMode::Strict) {
+            lane_ends[idx] = if matches!(self.effective_mode(), DurabilityMode::Strict) {
                 lane.wal.lock().current_lsn()
             } else {
                 lane.queue.pending.lock().next_lsn
@@ -3481,25 +3704,63 @@ impl StoreCommitCoordinator {
         target_lsn: u64,
         wal_bytes: u64,
         ready: bool,
+        async_override_ms: Option<u64>,
     ) -> io::Result<()> {
         let lane = &self.lanes[lane_id];
-        match self.mode {
+        let effective_mode = if async_override_ms.is_some() {
+            DurabilityMode::Async
+        } else {
+            self.effective_mode()
+        };
+        match effective_mode {
             DurabilityMode::Strict => self.sync_wal_lane(lane, None, 0),
-            // Async: record the pending target so the background
-            // flusher eventually covers it, but don't block the
-            // caller. Matches PG `synchronous_commit=off` semantics —
-            // crash inside the flush window loses unflushed commits.
+            // Opt-in delayed durability (`DurabilityMode::Async` / `ASYNC_WINDOW(ms)` /
+            // Redis `everysec` parity): ACK immediately after staging into the bounded
+            // RAM accumulation ring, wake the background flusher on idle->active
+            // transition or flush watermark, and apply explicit backpressure when
+            // queued bytes reach `async_ring_max_bytes`.
             DurabilityMode::Async => {
+                self.ensure_background_flusher(lane_id);
+                let ring_limit = self
+                    .config
+                    .async_ring_max_bytes
+                    .max(self.config.max_wal_bytes.max(64 * 1024));
+                let flush_watermark =
+                    (ring_limit / 2).max(self.config.max_wal_bytes.min(ring_limit));
                 let (state_lock, cond) = &*lane.state;
                 let mut state = state_lock.lock();
                 if let Some(error) = &state.last_error {
                     return Err(io::Error::other(error.clone()));
                 }
+                let was_idle = state.pending_statements == 0;
                 state.pending_target_lsn = state.pending_target_lsn.max(target_lsn);
                 state.pending_statements = state.pending_statements.saturating_add(1);
                 state.pending_wal_bytes = state.pending_wal_bytes.saturating_add(wal_bytes);
-                state.first_pending_at.get_or_insert_with(Instant::now);
-                cond.notify_all();
+                if state.flushing {
+                    state.next_pending_at.get_or_insert_with(Instant::now);
+                } else {
+                    state.first_pending_at.get_or_insert_with(Instant::now);
+                }
+                if was_idle
+                    || state.pending_wal_bytes >= flush_watermark
+                    || lane.queue.queued_bytes() >= ring_limit
+                {
+                    cond.notify_all();
+                }
+                // Explicit backpressure: keep ring RAM strictly bounded when
+                // writers outpace disk flush speed.
+                while lane.queue.queued_bytes() >= ring_limit
+                    && !state.shutdown
+                    && state.durable_lsn < target_lsn
+                {
+                    if let Some(error) = &state.last_error {
+                        return Err(io::Error::other(error.clone()));
+                    }
+                    cond.notify_all();
+                    state.waiters = state.waiters.saturating_add(1);
+                    cond.wait(&mut state);
+                    state.waiters = state.waiters.saturating_sub(1);
+                }
                 Ok(())
             }
             DurabilityMode::WalDurableGrouped => {
@@ -3526,6 +3787,14 @@ impl StoreCommitCoordinator {
                 state.pending_wal_bytes = state.pending_wal_bytes.saturating_add(wal_bytes);
                 if state.flushing {
                     state.next_pending_at.get_or_insert_with(Instant::now);
+                    // Wake ONLY the lingering leader via its dedicated condvar
+                    // as soon as predicted burst width or 4 KiB sector is full.
+                    if state.lingering
+                        && (state.pending_statements >= state.linger_target_stmts
+                            || state.pending_wal_bytes >= state.linger_target_bytes)
+                    {
+                        lane.linger_cond.notify_one();
+                    }
                 } else {
                     state.first_pending_at.get_or_insert_with(Instant::now);
                 }
@@ -3547,16 +3816,64 @@ impl StoreCommitCoordinator {
                     }
 
                     // PostgreSQL-style caller-thread `XLogFlush` leader election
-                    // per WAL lane: when no flush is active on this lane and we
-                    // are in sub-ms or `ready` mode, ping-pong swap the staging
-                    // arena and flush directly on the calling thread while
-                    // sibling lanes flush in parallel across NVMe queues.
+                    // per WAL lane guided by `BurstLingerPredictor`:
+                    // - Lone writers / idle lanes pay 0 µs linger.
+                    // - Active concurrent bursts linger at most ~ewma_fsync_us/3
+                    //   (60–250 µs on NVMe, capped by `self.window`) and wake
+                    //   immediately on `lane.linger_cond` once `target_statements`
+                    //   or 4 KiB (`target_bytes`) is staged.
                     if direct_leader_eligible && !state.flushing && !state.shutdown {
                         state.flushing = true;
+                        if !ready && !self.window.is_zero() {
+                            let linger_started = Instant::now();
+                            let decision = lane.predictor.decide(
+                                linger_started,
+                                state.pending_statements,
+                                state.pending_wal_bytes,
+                                self.config.max_statements,
+                                self.config.max_wal_bytes,
+                                self.window,
+                            );
+                            if !decision.max_linger.is_zero() {
+                                state.lingering = true;
+                                state.linger_target_stmts = decision.target_statements;
+                                state.linger_target_bytes = decision.target_bytes;
+                                let deadline = linger_started + decision.max_linger;
+                                loop {
+                                    let current = Instant::now();
+                                    if current >= deadline
+                                        || state.shutdown
+                                        || state.pending_statements >= decision.target_statements
+                                        || state.pending_wal_bytes >= decision.target_bytes
+                                    {
+                                        break;
+                                    }
+                                    let timeout = deadline.saturating_duration_since(current);
+                                    #[cfg(windows)]
+                                    if timeout <= Duration::from_millis(2) {
+                                        drop(state);
+                                        std::thread::yield_now();
+                                        state = state_lock.lock();
+                                        continue;
+                                    }
+                                    let _ = lane.linger_cond.wait_for(&mut state, timeout);
+                                }
+                                state.lingering = false;
+                                if state.shutdown {
+                                    state.flushing = false;
+                                    cond.notify_all();
+                                    return Err(io::Error::other(
+                                        "WAL coordinator shut down before commit became durable",
+                                    ));
+                                }
+                            }
+                        }
                         let drained_stmts = state.pending_statements;
                         let drained_bytes = state.pending_wal_bytes;
                         let _epoch = lane.queue.epoch.read_recursive();
+                        let flush_started = Instant::now();
                         let wave = lane.queue.drain_ping_pong();
+                        let drained_count = wave.len().max(drained_stmts).max(1);
                         state.flushing_min_tx_id = wave.min_tx_id;
                         drop(state);
 
@@ -3569,6 +3886,7 @@ impl StoreCommitCoordinator {
                             #[cfg(test)]
                             probe,
                         );
+                        let flush_elapsed = flush_started.elapsed();
                         let more_pending = lane.queue.has_pending();
 
                         state = state_lock.lock();
@@ -3577,11 +3895,14 @@ impl StoreCommitCoordinator {
                         match sync_result {
                             Ok(durable_lsn) => {
                                 state.durable_lsn = state.durable_lsn.max(durable_lsn);
-                                if !more_pending && state.pending_target_lsn <= state.durable_lsn {
+                                let remaining_pending = if !more_pending
+                                    && state.pending_target_lsn <= state.durable_lsn
+                                {
                                     state.pending_statements = 0;
                                     state.pending_wal_bytes = 0;
                                     state.first_pending_at = None;
                                     state.next_pending_at = None;
+                                    0
                                 } else {
                                     state.pending_statements =
                                         state.pending_statements.saturating_sub(drained_stmts);
@@ -3591,9 +3912,18 @@ impl StoreCommitCoordinator {
                                         .next_pending_at
                                         .take()
                                         .or_else(|| Some(Instant::now()));
-                                }
+                                    state.pending_statements.max(1)
+                                };
+                                lane.predictor.record_flush(
+                                    drained_count,
+                                    remaining_pending,
+                                    flush_elapsed,
+                                    Instant::now(),
+                                );
                                 state.last_error = None;
-                                if state.waiters > 0 || self.has_background_flusher {
+                                if state.waiters > 0
+                                    || self.has_background_flusher.load(Ordering::Relaxed)
+                                {
                                     cond.notify_all();
                                 }
                                 if state.durable_lsn >= target_lsn {
@@ -3602,6 +3932,7 @@ impl StoreCommitCoordinator {
                                 continue;
                             }
                             Err(err) => {
+                                lane.predictor.reset();
                                 state.last_error =
                                     Some(format!("WAL failed; reopen required: {err}"));
                                 cond.notify_all();
@@ -3632,24 +3963,26 @@ impl StoreCommitCoordinator {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_group_commit_loop(
         wal: Arc<WalMutex>,
         queue: Arc<WalAppendQueue>,
         state: Arc<(CommitStateMutex, CommitStateCondvar)>,
+        predictor: Arc<reddb_file::BurstLingerPredictor>,
         fsync_count: Arc<CachePaddedAtomicU64>,
         durable_commit_seq: Arc<CachePaddedAtomicU64>,
+        async_mode_flag: Arc<std::sync::atomic::AtomicBool>,
+        async_window_ms: Arc<AtomicU64>,
         window: Duration,
         max_statements: usize,
         max_wal_bytes: u64,
+        async_ring_max_bytes: u64,
     ) {
         let (state_lock, cond) = &*state;
-        // Observed concurrent writers from the previous drain cycle: lone
-        // writers flush immediately with zero timer stall, while concurrent
-        // bursts coalesce cleanly within `window`.
-        let mut recent_writers: Option<(usize, Instant)> = None;
-        let adaptive_sub_ms = window < Duration::from_millis(1);
+        let flush_watermark =
+            (async_ring_max_bytes / 2).max(max_wal_bytes.min(async_ring_max_bytes));
         loop {
-            let (target_lsn, started, drained_stmts, drained_bytes) = {
+            let (target_lsn, drained_stmts, drained_bytes) = {
                 let mut guard = state_lock.lock();
 
                 while !guard.shutdown
@@ -3663,55 +3996,93 @@ impl StoreCommitCoordinator {
                 }
 
                 let started = Instant::now();
-                let target_stmts = if adaptive_sub_ms {
-                    recent_writers
-                        .filter(|(_, until)| started <= *until)
-                        .map_or(1, |(writers, _)| writers.min(max_statements))
-                } else {
-                    max_statements
-                };
+                let configured_async_ms = async_window_ms.load(Ordering::Acquire);
+                let async_active =
+                    async_mode_flag.load(Ordering::Acquire) || configured_async_ms > 0;
 
-                let immediate = window.is_zero()
-                    || guard.pending_statements >= target_stmts
-                    || guard.pending_wal_bytes >= max_wal_bytes;
-
-                if !immediate {
-                    let deadline = guard.first_pending_at.unwrap_or(started) + window;
-                    loop {
-                        let now = Instant::now();
-                        if now >= deadline
-                            || guard.pending_statements >= target_stmts
-                            || guard.pending_wal_bytes >= max_wal_bytes
-                        {
-                            break;
-                        }
-                        let timeout = deadline.saturating_duration_since(now);
-                        #[cfg(windows)]
-                        if timeout <= Duration::from_millis(2) {
-                            // Windows `Condvar::wait_for` rounds sub-ms waits up to
-                            // the 15.625 ms kernel tick. Yield briefly instead so
-                            // microsecond group-commit windows never stall 78x longer.
-                            drop(guard);
-                            std::thread::yield_now();
-                            guard = state_lock.lock();
+                if async_active {
+                    let eff_window = if configured_async_ms > 0 {
+                        Duration::from_millis(configured_async_ms)
+                    } else {
+                        window
+                    };
+                    let immediate = eff_window.is_zero()
+                        || guard.pending_wal_bytes >= flush_watermark
+                        || guard.waiters > 0;
+                    if !immediate {
+                        let deadline = guard.first_pending_at.unwrap_or(started) + eff_window;
+                        loop {
+                            let now = Instant::now();
+                            if now >= deadline
+                                || guard.pending_wal_bytes >= flush_watermark
+                                || guard.waiters > 0
+                                || guard.flushing
+                                || guard.pending_target_lsn <= guard.durable_lsn
+                            {
+                                break;
+                            }
+                            let timeout = deadline.saturating_duration_since(now);
+                            #[cfg(windows)]
+                            if timeout <= Duration::from_millis(2) {
+                                drop(guard);
+                                std::thread::yield_now();
+                                guard = state_lock.lock();
+                                if guard.shutdown {
+                                    return;
+                                }
+                                continue;
+                            }
+                            let _ = cond.wait_for(&mut guard, timeout);
                             if guard.shutdown {
                                 return;
                             }
-                            if guard.pending_target_lsn <= guard.durable_lsn {
-                                break;
-                            }
+                        }
+                        if guard.flushing || guard.pending_target_lsn <= guard.durable_lsn {
                             continue;
                         }
-                        let _ = cond.wait_for(&mut guard, timeout);
-                        if guard.shutdown {
-                            return;
-                        }
-                        if guard.pending_target_lsn <= guard.durable_lsn {
-                            break;
-                        }
                     }
-                    if guard.flushing || guard.pending_target_lsn <= guard.durable_lsn {
-                        continue;
+                } else {
+                    let decision = predictor.decide(
+                        started,
+                        guard.pending_statements,
+                        guard.pending_wal_bytes,
+                        max_statements,
+                        max_wal_bytes,
+                        window,
+                    );
+                    if !decision.max_linger.is_zero() {
+                        let deadline =
+                            guard.first_pending_at.unwrap_or(started) + decision.max_linger;
+                        loop {
+                            let now = Instant::now();
+                            if now >= deadline
+                                || guard.pending_statements >= decision.target_statements
+                                || guard.pending_wal_bytes >= decision.target_bytes
+                                || guard.pending_wal_bytes >= max_wal_bytes
+                                || guard.flushing
+                                || guard.pending_target_lsn <= guard.durable_lsn
+                            {
+                                break;
+                            }
+                            let timeout = deadline.saturating_duration_since(now);
+                            #[cfg(windows)]
+                            if timeout <= Duration::from_millis(2) {
+                                drop(guard);
+                                std::thread::yield_now();
+                                guard = state_lock.lock();
+                                if guard.shutdown {
+                                    return;
+                                }
+                                continue;
+                            }
+                            let _ = cond.wait_for(&mut guard, timeout);
+                            if guard.shutdown {
+                                return;
+                            }
+                        }
+                        if guard.flushing || guard.pending_target_lsn <= guard.durable_lsn {
+                            continue;
+                        }
                     }
                 }
 
@@ -3721,12 +4092,7 @@ impl StoreCommitCoordinator {
                 guard.flushing = true;
                 let drained_stmts = guard.pending_statements;
                 let drained_bytes = guard.pending_wal_bytes;
-                (
-                    guard.pending_target_lsn,
-                    started,
-                    drained_stmts,
-                    drained_bytes,
-                )
+                (guard.pending_target_lsn, drained_stmts, drained_bytes)
             };
 
             // Drain the current epoch even when reset is waiting: outstanding
@@ -3738,8 +4104,9 @@ impl StoreCommitCoordinator {
             // Ping-pong O(1) swap of the contiguous staging buffer so incoming
             // writers immediately fill the partner buffer while this thread
             // writes and syncs the entire coalesced wave in one contiguous I/O.
+            let flush_started = Instant::now();
             let wave = queue.drain_ping_pong();
-            let drained_count = wave.len();
+            let drained_count = wave.len().max(drained_stmts).max(1);
             if wave.min_tx_id > 0 {
                 state_lock.lock().flushing_min_tx_id = wave.min_tx_id;
             }
@@ -3753,6 +4120,7 @@ impl StoreCommitCoordinator {
                 #[cfg(test)]
                 super::commit_bench::probe(),
             );
+            let flush_elapsed = flush_started.elapsed();
 
             // Late enqueuers that arrived after our drain stay in the
             // queue — don't clear the `pending_*` counters yet and
@@ -3765,43 +4133,35 @@ impl StoreCommitCoordinator {
             guard.flushing_min_tx_id = 0;
             match sync_result {
                 Ok(durable_lsn) => {
-                    guard.durable_lsn = durable_lsn;
+                    guard.durable_lsn = guard.durable_lsn.max(durable_lsn);
                     let now = Instant::now();
-                    let overlapping_writers = if more_pending {
+                    let remaining_pending = if more_pending {
                         guard.pending_statements =
                             guard.pending_statements.saturating_sub(drained_stmts);
                         guard.pending_wal_bytes =
                             guard.pending_wal_bytes.saturating_sub(drained_bytes);
                         guard.first_pending_at = guard.next_pending_at.take().or(Some(now));
-                        drained_count.saturating_add(guard.pending_statements.max(1))
+                        guard.pending_statements.max(1)
+                    } else if guard.pending_target_lsn <= guard.durable_lsn {
+                        guard.pending_statements = 0;
+                        guard.pending_wal_bytes = 0;
+                        guard.first_pending_at = None;
+                        guard.next_pending_at = None;
+                        0
                     } else {
-                        if guard.pending_target_lsn <= durable_lsn {
-                            guard.pending_statements = 0;
-                            guard.pending_wal_bytes = 0;
-                            guard.first_pending_at = None;
-                            guard.next_pending_at = None;
-                        } else {
-                            guard.pending_statements =
-                                guard.pending_statements.saturating_sub(drained_stmts);
-                            guard.pending_wal_bytes =
-                                guard.pending_wal_bytes.saturating_sub(drained_bytes);
-                            guard.first_pending_at = guard.next_pending_at.take().or(Some(now));
-                        }
-                        drained_count
+                        guard.pending_statements =
+                            guard.pending_statements.saturating_sub(drained_stmts);
+                        guard.pending_wal_bytes =
+                            guard.pending_wal_bytes.saturating_sub(drained_bytes);
+                        guard.first_pending_at = guard.next_pending_at.take().or(Some(now));
+                        guard.pending_statements.max(1)
                     };
-                    recent_writers = if overlapping_writers > 1 {
-                        let hold = now
-                            .saturating_duration_since(started)
-                            .max(Duration::from_millis(5));
-                        now.checked_add(hold)
-                            .map(|until| (overlapping_writers, until))
-                    } else {
-                        None
-                    };
+                    predictor.record_flush(drained_count, remaining_pending, flush_elapsed, now);
                     guard.last_error = None;
                     let _ = target_lsn;
                 }
                 Err(err) => {
+                    predictor.reset();
                     guard.last_error = Some(format!("WAL failed; reopen required: {err}"));
                     // A failed write may have left a partial batch. Do not
                     // retry it in a busy loop or later acknowledge its LSN.
@@ -3816,11 +4176,17 @@ impl StoreCommitCoordinator {
 
 impl Drop for StoreCommitCoordinator {
     fn drop(&mut self) {
+        // Flush any buffered async-window writes cleanly on graceful shutdown
+        // (zero cost when idle; SIGKILL still exercises WAL crash recovery).
+        if self.lanes.iter().any(|lane| lane.queue.has_pending()) {
+            let _ = self.sync_pending();
+        }
         for lane in &self.lanes {
             let (state_lock, cond) = &*lane.state;
             // parking_lot::Mutex::lock is infallible (no poisoning).
             let mut state = state_lock.lock();
             state.shutdown = true;
+            lane.linger_cond.notify_all();
             cond.notify_all();
         }
     }
@@ -3833,6 +4199,7 @@ struct PendingPagedAppend {
     wal_generation: u64,
     target_lsn: u64,
     wal_bytes: u64,
+    async_override_ms: Option<u64>,
     references: super::checkpoint_wal::CheckpointWalBatch,
     actions: Vec<StoreWalAction>,
     track: bool,
@@ -3860,6 +4227,7 @@ enum DeferredGroupedFsyncBackend {
         wal_generation: u64,
         target_lsn: u64,
         wal_bytes: u64,
+        async_override_ms: Option<u64>,
         references: super::checkpoint_wal::CheckpointWalBatch,
         actions: Vec<StoreWalAction>,
         track: bool,
@@ -3938,6 +4306,42 @@ impl UnifiedStore {
     /// running without an external paged WAL coordinator).
     pub fn wal_lane_count(&self) -> usize {
         self.commit.as_ref().map_or(0, |c| c.wal_lane_count())
+    }
+
+    /// Active durability mode for this store (reflects live `SET CONFIG durability.mode`
+    /// updates on paged stores, falling back to boot config for embedded/in-memory stores).
+    pub fn effective_durability_mode(&self) -> DurabilityMode {
+        self.commit
+            .as_ref()
+            .map_or(self.config.durability_mode, |c| c.effective_mode())
+    }
+
+    /// Update the live store durability mode without restarting the store.
+    pub fn set_live_durability(
+        &self,
+        mode: DurabilityMode,
+        window_ms: Option<u64>,
+    ) -> Result<(), StoreError> {
+        if let Some(commit) = &self.commit {
+            commit
+                .set_live_durability(mode, window_ms)
+                .map_err(StoreError::Io)?;
+        }
+        Ok(())
+    }
+
+    /// Register or clear an opt-in per-collection `ASYNC_WINDOW(ms)` override.
+    pub fn set_collection_async_window_ms(&self, collection: &str, window_ms: Option<u64>) {
+        if let Some(commit) = &self.commit {
+            commit.set_collection_async_window_ms(collection, window_ms);
+        }
+    }
+
+    /// Read a collection's active opt-in `ASYNC_WINDOW(ms)` override, if any.
+    pub fn collection_async_window_ms(&self, collection: &str) -> Option<u64> {
+        self.commit
+            .as_ref()
+            .and_then(|c| c.collection_async_window_ms(collection))
     }
 
     /// Highest global `tx_id` (`commit_seq`) confirmed durable and gap-free
@@ -4028,18 +4432,32 @@ impl UnifiedStore {
                 "injected deferred WAL append failure",
             )));
         }
-        if self.config.durability_mode == DurabilityMode::WalDurableGrouped {
+        let mode = self.effective_durability_mode();
+        if matches!(
+            mode,
+            DurabilityMode::WalDurableGrouped | DurabilityMode::Async
+        ) {
             if self.config.embedded_wal_path.is_some() {
-                if let Some(pending) =
-                    self.enqueue_grouped_actions_with_projection(&actions.actions, true)?
-                {
-                    return Ok(Some((pending, actions.actions)));
+                if matches!(mode, DurabilityMode::WalDurableGrouped) {
+                    if let Some(pending) =
+                        self.enqueue_grouped_actions_with_projection(&actions.actions, true)?
+                    {
+                        return Ok(Some((pending, actions.actions)));
+                    }
                 }
             } else if let Some(commit) = &self.commit {
                 let _publication = self.vault_publication_lock.lock();
                 let mut actions_vec = actions.actions;
                 let epoch_guard = self.append_result_cache_epoch_action(&mut actions_vec)?;
-                let (epoch, lane_id, wal_generation, target_lsn, wal_bytes, references) = commit
+                let (
+                    epoch,
+                    lane_id,
+                    wal_generation,
+                    target_lsn,
+                    wal_bytes,
+                    async_override_ms,
+                    references,
+                ) = commit
                     .enqueue_paged_actions(&actions_vec, true)
                     .map_err(StoreError::Io)?;
                 return Ok(Some((
@@ -4051,6 +4469,7 @@ impl UnifiedStore {
                             wal_generation,
                             target_lsn,
                             wal_bytes,
+                            async_override_ms,
                             references,
                             actions: actions_vec,
                             track: true,
@@ -4207,7 +4626,7 @@ impl UnifiedStore {
         let mut actions = actions;
         let epoch_guard = self.append_result_cache_epoch_action(&mut actions)?;
         let mut references = super::checkpoint_wal::CheckpointWalBatch::default();
-        let result = match self.config.durability_mode {
+        let result = match self.effective_durability_mode() {
             DurabilityMode::Strict => {
                 if let Some(commit) = &self.commit {
                     if track {
@@ -4423,7 +4842,10 @@ impl UnifiedStore {
         actions: &[StoreWalAction],
         track: bool,
     ) -> Result<Option<PendingResultCacheAppend>, StoreError> {
-        if self.config.durability_mode != DurabilityMode::WalDurableGrouped
+        let mode = self.effective_durability_mode();
+        if matches!(mode, DurabilityMode::Strict)
+            || (self.config.embedded_wal_path.is_some()
+                && !matches!(mode, DurabilityMode::WalDurableGrouped))
             || deferred_store_wal_capture_active()
             || self.is_read_only()
             || actions.is_empty()
@@ -4472,9 +4894,10 @@ impl UnifiedStore {
         let _publication = self.vault_publication_lock.lock();
         let mut actions_vec = actions.to_vec();
         let epoch_guard = self.append_result_cache_epoch_action(&mut actions_vec)?;
-        let (epoch, lane_id, wal_generation, target_lsn, wal_bytes, references) = commit
-            .enqueue_paged_actions(&actions_vec, track)
-            .map_err(StoreError::Io)?;
+        let (epoch, lane_id, wal_generation, target_lsn, wal_bytes, async_override_ms, references) =
+            commit
+                .enqueue_paged_actions(&actions_vec, track)
+                .map_err(StoreError::Io)?;
         Ok(Some(PendingResultCacheAppend {
             backend: PendingGroupedBackend::Paged(Some(PendingPagedAppend {
                 commit: Arc::clone(commit),
@@ -4483,6 +4906,7 @@ impl UnifiedStore {
                 wal_generation,
                 target_lsn,
                 wal_bytes,
+                async_override_ms,
                 references,
                 actions: if track { actions_vec } else { Vec::new() },
                 track,
@@ -4533,6 +4957,7 @@ impl UnifiedStore {
                     wal_generation,
                     target_lsn,
                     wal_bytes,
+                    async_override_ms,
                     references,
                     actions,
                     track,
@@ -4545,8 +4970,13 @@ impl UnifiedStore {
                         drop(_epoch);
                         Ok(())
                     } else {
-                        let wait_res = commit
-                            .wait_until_durable_on_lane(lane_id, target_lsn, wal_bytes, false);
+                        let wait_res = commit.wait_until_durable_on_lane(
+                            lane_id,
+                            target_lsn,
+                            wal_bytes,
+                            false,
+                            async_override_ms,
+                        );
                         match wait_res {
                             Ok(()) => {
                                 if track {
@@ -4623,6 +5053,7 @@ impl UnifiedStore {
                         wal_generation,
                         target_lsn,
                         wal_bytes,
+                        async_override_ms,
                         references,
                         actions,
                         track,
@@ -4637,6 +5068,7 @@ impl UnifiedStore {
                         wal_generation,
                         target_lsn,
                         wal_bytes,
+                        async_override_ms,
                         references,
                         actions,
                         track,
@@ -4686,12 +5118,18 @@ impl UnifiedStore {
                     wal_generation: _,
                     target_lsn,
                     wal_bytes,
+                    async_override_ms,
                     references,
                     actions,
                     track,
                 } = paged;
-                let wait_res =
-                    commit.wait_until_durable_on_lane(lane_id, target_lsn, wal_bytes, false);
+                let wait_res = commit.wait_until_durable_on_lane(
+                    lane_id,
+                    target_lsn,
+                    wal_bytes,
+                    false,
+                    async_override_ms,
+                );
                 match wait_res {
                     Ok(()) => {
                         if track {
@@ -7305,8 +7743,8 @@ mod tests {
             let target_lsn = writer_coordinator.primary().queue.enqueue_bytes(&blob, 1);
             enqueued_tx.send(()).unwrap();
             resume_rx.recv().unwrap();
-            let result =
-                writer_coordinator.wait_until_durable_on_lane(0, target_lsn, wal_bytes, false);
+            let result = writer_coordinator
+                .wait_until_durable_on_lane(0, target_lsn, wal_bytes, false, None);
             written_tx.send(result).unwrap();
         });
         enqueued_rx.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -8240,6 +8678,7 @@ mod bounded_wal_replay_tests {
                 window_ms: 0,
                 max_statements: 64,
                 max_wal_bytes: 2 * 1024 * 1024,
+                ..crate::api::GroupCommitOptions::default()
             },
             ..UnifiedStoreConfig::default()
         };
@@ -8371,6 +8810,299 @@ mod bounded_wal_replay_tests {
                 .unwrap()
                 .lsn,
             10
+        );
+    }
+
+    #[test]
+    fn durability_spec_parsing_supports_async_window_and_everysec() {
+        assert_eq!(
+            DurabilityMode::parse_spec("strict"),
+            Some((DurabilityMode::Strict, None))
+        );
+        assert_eq!(
+            DurabilityMode::parse_spec("SYNC"),
+            Some((DurabilityMode::WalDurableGrouped, None))
+        );
+        assert_eq!(
+            DurabilityMode::parse_spec("wal_durable_grouped"),
+            Some((DurabilityMode::WalDurableGrouped, None))
+        );
+        assert_eq!(
+            DurabilityMode::parse_spec("async"),
+            Some((DurabilityMode::Async, None))
+        );
+        assert_eq!(
+            DurabilityMode::parse_spec("everysec"),
+            Some((DurabilityMode::Async, Some(1_000)))
+        );
+        assert_eq!(
+            DurabilityMode::parse_spec("ASYNC_WINDOW(250)"),
+            Some((DurabilityMode::Async, Some(250)))
+        );
+        assert_eq!(
+            DurabilityMode::parse_spec("async_window(250ms)"),
+            Some((DurabilityMode::Async, Some(250)))
+        );
+        assert_eq!(
+            DurabilityMode::parse_spec("async-window(2s)"),
+            Some((DurabilityMode::Async, Some(2_000)))
+        );
+        assert_eq!(
+            DurabilityMode::parse_spec("async_window:75"),
+            Some((DurabilityMode::Async, Some(75)))
+        );
+        // Reject zero, out-of-range, and unknown modes.
+        assert_eq!(DurabilityMode::parse_spec("async_window(0)"), None);
+        assert_eq!(DurabilityMode::parse_spec("async_window(61s)"), None);
+        assert_eq!(DurabilityMode::parse_spec("nonsense"), None);
+    }
+
+    #[test]
+    fn async_window_bounded_ring_acks_immediately_applies_backpressure_and_flushes_durably() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("async_ring.rdb");
+        let mut group = GroupCommitOptions::default();
+        group.window_ms = 40;
+        group.max_wal_bytes = 32 * 1024;
+        group.async_ring_max_bytes = 64 * 1024;
+
+        let config = UnifiedStoreConfig {
+            durability_mode: DurabilityMode::Async,
+            group_commit: group,
+            ..UnifiedStoreConfig::default()
+        };
+
+        {
+            let store = UnifiedStore::open_with_config(&path, config.clone()).expect("open async");
+            store.create_collection("telemetry").expect("create");
+            // 1. Burst 200 small rows (~60 KiB) — should coalesce into far fewer
+            //    fsyncs than 200 writes while staying bounded by the 64 KiB ring.
+            for id in 1..=200u64 {
+                store
+                    .insert(
+                        "telemetry",
+                        make_named_row("telemetry", id, "fast", 256, id, 0),
+                    )
+                    .expect("insert small row");
+            }
+            let fsyncs_small = store.commit.as_ref().expect("commit").fsync_count();
+            assert!(
+                fsyncs_small < 50,
+                "async_window should coalesce 200 small writes into far fewer fsyncs, got {fsyncs_small}"
+            );
+
+            // 2. Push 40 × 8 KiB (~320 KiB >> 64 KiB ring_limit) to exercise
+            //    explicit backpressure + watermark flushes without unbounded RAM.
+            for id in 201..=240u64 {
+                store
+                    .insert(
+                        "telemetry",
+                        make_named_row("telemetry", id, "bulk", 8 * 1024, id, 0),
+                    )
+                    .expect("insert bulk row");
+                let queued = store
+                    .commit
+                    .as_ref()
+                    .expect("commit")
+                    .primary()
+                    .queue
+                    .queued_bytes();
+                assert!(
+                    queued <= 256 * 1024,
+                    "bounded async ring backpressure must cap queued bytes, saw {queued}"
+                );
+            }
+            // Drop cleanly (flushes any remaining buffered tail).
+        }
+
+        let reopened = UnifiedStore::open_with_config(&path, config).expect("reopen async");
+        assert_eq!(
+            reopened
+                .get_collection("telemetry")
+                .expect("telemetry")
+                .count(),
+            240,
+            "every acknowledged async_window row must recover after clean shutdown"
+        );
+    }
+
+    #[test]
+    fn per_collection_async_window_sql_and_live_set_config_durability() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("sql_async_window.rdb");
+        let options = crate::api::RedDBOptions::persistent(&path)
+            .with_durability_mode(DurabilityMode::WalDurableGrouped);
+
+        {
+            let rt = crate::runtime::RedDBRuntime::with_options(options.clone()).expect("open");
+            assert_eq!(
+                rt.db().store().effective_durability_mode(),
+                DurabilityMode::WalDurableGrouped
+            );
+
+            // Reject invalid durability policies cleanly.
+            assert!(rt
+                .execute_query(
+                    "CREATE TABLE bad_dur (id INT PRIMARY KEY) WITH (durability = 'async_window(0)')"
+                )
+                .is_err());
+            assert!(rt
+                .execute_query("SET CONFIG durability.mode = 'not_a_mode'")
+                .is_err());
+
+            // Create one opt-in ASYNC_WINDOW(50) collection and one default strict ACID table.
+            rt.execute_query(
+                "CREATE TABLE fast_events (id INT PRIMARY KEY, body TEXT) WITH (durability = 'async_window(50)')",
+            )
+            .expect("create async_window table");
+            rt.execute_query("CREATE TABLE strict_orders (id INT PRIMARY KEY, body TEXT)")
+                .expect("create strict table");
+            assert_eq!(
+                rt.db().store().collection_async_window_ms("fast_events"),
+                Some(50)
+            );
+            assert_eq!(
+                rt.db().store().collection_async_window_ms("strict_orders"),
+                None
+            );
+
+            // Insert 40 rows into fast_events: per-collection async ring coalesces fsyncs.
+            let commit = rt
+                .db()
+                .store()
+                .commit
+                .as_ref()
+                .expect("paged commit")
+                .clone();
+            let before_fast = commit.fsync_count();
+            for i in 1..=40 {
+                rt.execute_query(&format!(
+                    "INSERT INTO fast_events (id, body) VALUES ({i}, 'ev-{i}')"
+                ))
+                .expect("insert fast event");
+            }
+            let fast_fsyncs = commit.fsync_count().saturating_sub(before_fast);
+            assert!(
+                fast_fsyncs < 20,
+                "per-collection async_window(50) should batch 40 inserts into far fewer fsyncs, got {fast_fsyncs}"
+            );
+
+            // Strict table commits still pay synchronous durability immediately.
+            let before_strict = commit.fsync_count();
+            for i in 1..=3 {
+                rt.execute_query(&format!(
+                    "INSERT INTO strict_orders (id, body) VALUES ({i}, 'ord-{i}')"
+                ))
+                .expect("insert strict order");
+            }
+            let strict_fsyncs = commit.fsync_count().saturating_sub(before_strict);
+            assert!(
+                strict_fsyncs >= 3,
+                "strict ACID table must remain synchronously durable alongside async_window table, got {strict_fsyncs}"
+            );
+
+            // Live SET CONFIG durability.mode switches cleanly and tightens with flush.
+            rt.execute_query("SET CONFIG durability.mode = 'async_window(100)'")
+                .expect("switch to live async_window");
+            assert_eq!(
+                rt.db().store().effective_durability_mode(),
+                DurabilityMode::Async
+            );
+            rt.execute_query("INSERT INTO strict_orders (id, body) VALUES (4, 'ord-4')")
+                .expect("insert under live async");
+            rt.execute_query("SET CONFIG durability.mode = 'sync'")
+                .expect("switch back to sync");
+            assert_eq!(
+                rt.db().store().effective_durability_mode(),
+                DurabilityMode::WalDurableGrouped
+            );
+        }
+
+        // Reopen: per-collection async_window override must rehydrate and all rows must survive.
+        {
+            let rt = crate::runtime::RedDBRuntime::with_options(options).expect("reopen");
+            assert_eq!(
+                rt.db().store().collection_async_window_ms("fast_events"),
+                Some(50),
+                "per-collection durability override must persist across restart"
+            );
+            assert_eq!(
+                rt.db().store().collection_async_window_ms("strict_orders"),
+                None
+            );
+            let fast_cnt = rt
+                .execute_query("SELECT COUNT(*) FROM fast_events")
+                .expect("count fast_events");
+            let strict_cnt = rt
+                .execute_query("SELECT COUNT(*) FROM strict_orders")
+                .expect("count strict_orders");
+            assert!(format!("{fast_cnt:?}").contains("40"), "{fast_cnt:?}");
+            assert!(format!("{strict_cnt:?}").contains('4'), "{strict_cnt:?}");
+
+            rt.execute_query("DROP TABLE fast_events")
+                .expect("drop fast_events");
+            assert_eq!(
+                rt.db().store().collection_async_window_ms("fast_events"),
+                None,
+                "DROP TABLE must clear per-collection durability override"
+            );
+        }
+    }
+
+    #[test]
+    fn burst_linger_predictor_keeps_lone_writer_immediate_and_coalesces_concurrent_burst() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("burst_predictor_lane.wal");
+        let coord = Arc::new(
+            StoreCommitCoordinator::open(
+                path,
+                DurabilityMode::WalDurableGrouped,
+                GroupCommitOptions::default(),
+            )
+            .expect("open commit coordinator"),
+        );
+
+        // 1. Solitary sequential writes keep predicted_writers == 1 (0 µs linger).
+        for i in 0..4 {
+            let action = StoreWalAction::CreateCollection {
+                name: format!("solo_{i}"),
+            };
+            coord
+                .append_actions(std::slice::from_ref(&action))
+                .expect("solo append");
+        }
+        assert_eq!(coord.primary().predictor.predicted_writers(), 1);
+        assert!(coord.primary().predictor.ewma_fsync_us() > 0);
+
+        // 2. Concurrent 8-thread burst engages BurstLingerPredictor and coalesces fsyncs.
+        let before_burst = coord.fsync_count();
+        const WRITERS: usize = 8;
+        const ROUNDS: usize = 16;
+        let barrier = Arc::new(std::sync::Barrier::new(WRITERS));
+        let mut handles = Vec::with_capacity(WRITERS);
+        for w in 0..WRITERS {
+            let coord_c = Arc::clone(&coord);
+            let barrier_c = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier_c.wait();
+                for r in 0..ROUNDS {
+                    let action = StoreWalAction::CreateCollection {
+                        name: format!("burst_{w}_{r}"),
+                    };
+                    coord_c
+                        .append_actions(std::slice::from_ref(&action))
+                        .expect("burst append");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("worker");
+        }
+        let burst_fsyncs = coord.fsync_count().saturating_sub(before_burst);
+        let total_commits = (WRITERS * ROUNDS) as u64;
+        assert!(
+            burst_fsyncs < total_commits / 2,
+            "expected BurstLingerPredictor to coalesce >=2x on 8-thread burst ({burst_fsyncs} vs {total_commits})"
         );
     }
 }

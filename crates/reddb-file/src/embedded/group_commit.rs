@@ -6,6 +6,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use super::{EmbeddedRdbArtifact, EmbeddedRdbOpen, RdbFileError, RdbFileResult};
+use crate::burst_linger::{BurstLingerPredictor, LingerDecision};
 
 #[derive(Clone, Copy)]
 pub struct EmbeddedGroupCommitOptions {
@@ -29,8 +30,6 @@ struct GroupState {
     pending: VecDeque<PendingAppend>,
     pending_bytes: u64,
     flushing: bool,
-    // Observed concurrent writers and when that observation expires.
-    recent_writers: Option<(usize, Instant)>,
     failure: Option<RdbFileError>,
 }
 
@@ -38,6 +37,7 @@ struct GroupState {
 struct GroupCommit {
     state: Mutex<GroupState>,
     changed: Condvar,
+    predictor: BurstLingerPredictor,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -109,16 +109,19 @@ impl FlushBatch<'_> {
                 Err(error) => Err(copy_error(error)),
             });
         }
-        // Writers already queued behind this publication overlap its members.
-        // Keep the estimate for one publication time so an idle session forgets it.
-        let writers = self.requests.len().saturating_add(state.pending.len());
+        // Feed observed concurrent writers (`flushed + queued behind`) and
+        // publication latency into the lock-free EWMA burst predictor.
         let now = Instant::now();
-        state.recent_writers = if result.is_ok() && writers > 1 {
-            now.checked_add(now - self.started)
-                .map(|until| (writers, until))
+        if result.is_ok() {
+            self.group.predictor.record_flush(
+                self.requests.len(),
+                state.pending.len(),
+                now.saturating_duration_since(self.started),
+                now,
+            );
         } else {
-            None
-        };
+            self.group.predictor.reset();
+        }
         state.flushing = false;
         self.completed = true;
         self.group.changed.notify_all();
@@ -235,14 +238,22 @@ impl GroupCommit {
                 .expect("unfinished caller must be queued");
             let options = first.options;
             let started = Instant::now();
-            let target = state
-                .recent_writers
-                .filter(|(_, until)| started <= *until && !first.payloads.is_empty())
-                .map_or(1, |(writers, _)| writers.min(options.max_statements.max(1)));
+            let decision = if first.payloads.is_empty() {
+                LingerDecision::immediate()
+            } else {
+                self.predictor.decide(
+                    started,
+                    state.pending.len(),
+                    state.pending_bytes,
+                    options.max_statements,
+                    options.max_wal_bytes,
+                    options.window,
+                )
+            };
             // Time spent waiting for the previous publication cannot gather its
             // members again: they can submit their next write only after it returns.
             let deadline = started
-                .checked_add(options.window)
+                .checked_add(decision.max_linger)
                 .unwrap_or(first.deadline);
             let mut batch = FlushBatch {
                 group: self,
@@ -250,7 +261,10 @@ impl GroupCommit {
                 completed: false,
                 started,
             };
-            while state.pending.len() < target && state.pending_bytes < options.max_wal_bytes.max(1)
+            while !decision.max_linger.is_zero()
+                && state.pending.len() < decision.target_statements
+                && state.pending_bytes < decision.target_bytes
+                && state.pending_bytes < options.max_wal_bytes.max(1)
             {
                 let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                     break;
@@ -529,7 +543,9 @@ mod tests {
         EmbeddedRdbArtifact::create(&path).expect("artifact");
         let group = GroupCommit::default();
         // Even a previously busy but now idle session must flush immediately.
-        lock(&group.state).recent_writers = Some((2, Instant::now() - Duration::from_millis(1)));
+        group
+            .predictor
+            .set_burst_state_for_test(2, Instant::now() - Duration::from_millis(1));
         let limits = EmbeddedGroupCommitOptions {
             window: Duration::from_secs(60),
             max_statements: 2,
@@ -582,12 +598,13 @@ mod tests {
             .expect("first publication");
         let second = second.expect("queued during publication");
         {
-            let mut state = lock(&group.state);
-            let (writers, until) = state.recent_writers.as_mut().expect("observed overlap");
-            assert_eq!(*writers, 2);
+            assert_eq!(group.predictor.predicted_writers(), 2);
             // Model a long preceding flush with a still-recent publication.
             // Control both clocks explicitly so scheduling cannot age out the setup.
-            *until = Instant::now() + Duration::from_secs(10);
+            group
+                .predictor
+                .set_burst_state_for_test(2, Instant::now() + Duration::from_secs(10));
+            let mut state = lock(&group.state);
             state.pending.front_mut().unwrap().deadline = Instant::now();
         }
         let (published_tx, published_rx) = std::sync::mpsc::channel();

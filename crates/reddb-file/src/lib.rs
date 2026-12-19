@@ -42,6 +42,7 @@ pub mod backup_temp;
 pub mod blob_cache;
 pub mod bloom_segment;
 pub mod btree_value_layout;
+pub mod burst_linger;
 #[cfg(feature = "full")]
 pub mod clock;
 pub mod column_block;
@@ -156,6 +157,7 @@ pub use btree_value_layout::{
     encode_btree_pointer, BTreeValueCell, BTreeValueCellError, BTREE_VALUE_COMPRESSION_THRESHOLD,
     BTREE_VALUE_MAX_SIZE, BTREE_VALUE_OVERFLOW_THRESHOLD, BTREE_VALUE_POINTER_CELL_LEN,
 };
+pub use burst_linger::{BurstLingerPredictor, LingerDecision, DEFAULT_SECTOR_TARGET_BYTES};
 #[cfg(feature = "full")]
 pub use clock::{Clock, SimClock, SystemClock};
 pub use column_block::{
