@@ -609,8 +609,7 @@ struct WalLane {
 /// [`StoreCommitCoordinator::read_committed_batches_after`] for single-copy
 /// Primary replication (`M-07`) and K-lane log tail consumers.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // Consumed by M-07 single-copy Primary replication and tests.
-pub(crate) struct DurableWalCommitBatch {
+pub struct DurableWalCommitBatch {
     pub tx_id: u64,
     pub lane: u8,
     pub lsn: u64,
@@ -984,7 +983,6 @@ impl StoreCommitCoordinator {
     }
 
     #[inline]
-    #[allow(dead_code)] // Exposed for telemetry, M-07 replication, and multi-lane tests.
     pub(crate) fn wal_lane_count(&self) -> usize {
         self.lanes.len()
     }
@@ -1097,7 +1095,6 @@ impl StoreCommitCoordinator {
     /// across all `K` WAL lanes is durable on stable storage. Gap-free even
     /// when faster lanes commit ahead of slower lanes — ready for `M-07`
     /// single-copy Primary replication.
-    #[allow(dead_code)] // Consumed by M-07 single-copy Primary replication and tests.
     pub(crate) fn durable_commit_seq(&self) -> u64 {
         let mut max_durable = 0u64;
         let mut min_inflight = 0u64;
@@ -1121,7 +1118,6 @@ impl StoreCommitCoordinator {
     /// Stream durable `TxCommitBatch` frames across all `K` WAL lanes strictly
     /// after `after_tx_id`, K-way merged in exact global `tx_id` order up to
     /// the gap-free [`Self::durable_commit_seq`] watermark.
-    #[allow(dead_code)] // Consumed by M-07 single-copy Primary replication and tests.
     pub(crate) fn read_committed_batches_after(
         &self,
         after_tx_id: u64,
@@ -3851,6 +3847,31 @@ pub(crate) struct PendingResultCacheAppend {
 }
 
 impl UnifiedStore {
+    /// Active striped main-WAL lane count (`1..=MAX_WAL_LANES`, `0` when
+    /// running without an external paged WAL coordinator).
+    pub fn wal_lane_count(&self) -> usize {
+        self.commit.as_ref().map_or(0, |c| c.wal_lane_count())
+    }
+
+    /// Highest global `tx_id` (`commit_seq`) confirmed durable and gap-free
+    /// across all active WAL lanes (`0` when no paged WAL commits exist yet).
+    pub fn durable_commit_seq(&self) -> u64 {
+        self.commit.as_ref().map_or(0, |c| c.durable_commit_seq())
+    }
+
+    /// Stream durable `TxCommitBatch` records across all active WAL lanes in
+    /// strictly increasing global `tx_id` order after `after_tx_id`.
+    pub fn read_committed_batches_after(
+        &self,
+        after_tx_id: u64,
+        max_batches: usize,
+    ) -> io::Result<Vec<DurableWalCommitBatch>> {
+        match &self.commit {
+            Some(commit) => commit.read_committed_batches_after(after_tx_id, max_batches),
+            None => Ok(Vec::new()),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn wal_fsync_count(&self) -> u64 {
         self.commit.as_ref().map_or(0, |c| c.fsync_count())

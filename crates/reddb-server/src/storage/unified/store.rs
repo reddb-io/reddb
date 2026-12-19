@@ -563,6 +563,7 @@ pub(crate) use checkpoint_delta::{
 pub(crate) use checkpoint_delta::{
     DELTA_CHECKPOINT_ROWS, MAINTENANCE_PACED_FROM_ROWS, MAINTENANCE_ROWS_PER_CHECKPOINT,
 };
+pub use commit::DurableWalCommitBatch;
 pub(crate) use commit::{PendingResultCacheAppend, StoreWalAction};
 pub(crate) use impl_pages::paced_primary::PreparedPrimary;
 #[cfg(test)]
