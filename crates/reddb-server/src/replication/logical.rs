@@ -941,7 +941,7 @@ impl LogicalChangeApplier {
         let enveloped = records.iter().any(|rec| {
             rec.operation == ChangeOperation::Transaction || rec.operation.is_catalog_create()
         });
-        if enveloped || (records.len() == 1 && position.is_none()) {
+        if enveloped || (records.len() == 1 && position.is_none() && publish_progress.is_none()) {
             if let Some(range_id) = position {
                 // Each record below commits alone. Forget the position first,
                 // so a crash between two of them cannot leave it stale.

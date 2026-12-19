@@ -2002,7 +2002,7 @@ impl RedDBRuntime {
                             let mut relay_deferral =
                                 super::impl_primary_replica_file::RelayDeferral::Synced;
                             let mut batch_fast_applied = false;
-                            if chunk.records.len() > 1 {
+                            if !chunk.records.is_empty() {
                                 let decoded: Option<Vec<ChangeRecord>> = chunk
                                     .records
                                     .iter()
@@ -2040,14 +2040,11 @@ impl RedDBRuntime {
                                                 .push((change.lsn, record.data.as_slice()));
                                         }
                                         let combine_publications = last_change_lsn > since_lsn
-                                            && self
-                                                .inner
-                                                .db
-                                                .snapshot()
-                                                .store()
-                                                .config()
-                                                .embedded_wal_path
-                                                .is_some();
+                                            && {
+                                                let store = self.inner.db.snapshot().store();
+                                                store.config().embedded_wal_path.is_some()
+                                                    || store.wal_lane_count() > 0
+                                            };
                                         let mut publish_progress =
                                             |actions: DeferredStoreWalActions| {
                                                 let result = Self::replica_cursor_config(
@@ -2130,7 +2127,11 @@ impl RedDBRuntime {
                                 let combine_publications = chunk.records.len() == 1
                                     && change.operation == ChangeOperation::Insert
                                     && change.lsn > since_lsn
-                                    && self.inner.db.snapshot().store().config().embedded_wal_path.is_some();
+                                    && {
+                                        let store = self.inner.db.snapshot().store();
+                                        store.config().embedded_wal_path.is_some()
+                                            || store.wal_lane_count() > 0
+                                    };
                                 let mut publish_progress = |actions: DeferredStoreWalActions| {
                                     let result = Self::replica_cursor_config(
                                         change.lsn,
