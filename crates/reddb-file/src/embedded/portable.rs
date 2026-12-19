@@ -138,7 +138,7 @@ fn validate_snapshot(snapshot: &[u8]) -> RdbFileResult<()> {
 }
 
 fn validate_wal(open: &EmbeddedRdbOpen, scan: &WalScan) -> RdbFileResult<()> {
-    if scan.valid_bytes != open.manifest.wal_live_bytes {
+    if scan.valid_bytes != open.manifest.wal_live_bytes || scan.corrupt_tail_detected {
         return Err(RdbFileError::ZoneUnrecoverable {
             zone: "wal",
             path: open.path.clone(),

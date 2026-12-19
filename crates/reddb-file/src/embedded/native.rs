@@ -11,15 +11,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(windows)]
 mod windows;
 
-/// Borrow a `FILE_FLAG_WRITE_THROUGH` Windows handle for strictly non-extending
-/// overwrites into the preallocated embedded WAL ring and superblock slots.
-/// Each `write_all` reaches non-volatile media via NVMe/SCSI FUA before
-/// returning, preserving strict Barrier-1 (WAL) -> Barrier-2 (superblock) order
-/// without a volume-wide `FlushFileBuffers` stall.
-#[cfg(windows)]
+/// Borrow a write-through handle (`FILE_FLAG_WRITE_THROUGH` on Windows,
+/// `O_DSYNC` on Linux ext4/XFS where FUA write-through is safe) for strictly
+/// non-extending overwrites into the preallocated embedded WAL ring. Each
+/// `write_all` reaches non-volatile media via NVMe/SCSI FUA in ONE syscall
+/// without an extra `fdatasync` / `FlushFileBuffers` barrier.
+#[cfg(any(windows, target_os = "linux"))]
 struct WriteThroughNativeFile<'a>(&'a mut File);
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 impl crate::vfs::VfsFile for WriteThroughNativeFile<'_> {
     fn try_clone(&self) -> std::io::Result<Self> {
         Err(std::io::ErrorKind::Unsupported.into())
@@ -89,6 +89,7 @@ mod unix_cache {
 
     pub(super) struct CachedUnixState {
         pub(super) file: File,
+        pub(super) write_through: bool,
         pub(super) stamp: FileMutationStamp,
         pub(super) open: EmbeddedRdbOpen,
         pub(super) next_sequence: u64,
@@ -98,16 +99,40 @@ mod unix_cache {
 
     pub(super) struct Writer {
         identity: (u64, u64),
+        use_write_through: bool,
         validated: Mutex<Option<CachedUnixState>>,
     }
 
     impl Writer {
-        pub(super) fn new(fence: &File) -> Option<Arc<Self>> {
+        pub(super) fn new(fence: &File, path: &Path) -> Option<Arc<Self>> {
             let meta = fence.metadata().ok()?;
+            #[cfg(target_os = "linux")]
+            let use_write_through = crate::fs_probe::probe_path(path).fua_write_through_safe;
+            #[cfg(not(target_os = "linux"))]
+            let use_write_through = {
+                let _ = path;
+                false
+            };
             Some(Arc::new(Self {
                 identity: (meta.dev(), meta.ino()),
+                use_write_through,
                 validated: Mutex::new(None),
             }))
+        }
+
+        pub(super) fn open_fresh(&self, path: &Path) -> std::io::Result<(File, bool)> {
+            #[cfg(target_os = "linux")]
+            if self.use_write_through {
+                use std::os::unix::fs::OpenOptionsExt;
+                let file = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(libc::O_DSYNC)
+                    .open(path)?;
+                return Ok((file, true));
+            }
+            let file = OpenOptions::new().read(true).write(true).open(path)?;
+            Ok((file, false))
         }
 
         pub(super) fn invalidate(&self) {
@@ -297,7 +322,7 @@ impl EmbeddedRdbWriterLock {
                     guard.windows_writer = Some(writer);
                 }
                 #[cfg(unix)]
-                if let Some(writer) = unix_cache::Writer::new(&data_file) {
+                if let Some(writer) = unix_cache::Writer::new(&data_file, data_path) {
                     embedded_path_lock(data_path)
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
@@ -489,11 +514,13 @@ impl EmbeddedRdbArtifact {
         // rewriting the manifest zone, so a stale manifest wal_live_bytes
         // would make the scan see an empty region and drop live records.
         manifest.wal_live_bytes = selected_superblock.wal_live_bytes;
-        Ok(EmbeddedRdbOpen {
+        let mut open = EmbeddedRdbOpen {
             path: path.to_path_buf(),
             selected_superblock,
             manifest,
-        })
+        };
+        sync_open_with_v3_wal(&mut NativeFile(&mut file), &mut open)?;
+        Ok(open)
     }
 
     pub fn read_snapshot(open: &EmbeddedRdbOpen) -> RdbFileResult<Option<Vec<u8>>> {
@@ -593,6 +620,7 @@ impl EmbeddedRdbArtifact {
                 previous_frame_crc: state.previous_frame_crc,
                 valid_bytes: state.valid_bytes,
                 payloads: Vec::new(),
+                corrupt_tail_detected: false,
             };
             let open_clone = state.open.clone();
             let append_res = append_file(
@@ -666,8 +694,32 @@ impl EmbeddedRdbArtifact {
                         previous_frame_crc: state.previous_frame_crc,
                         valid_bytes: state.valid_bytes,
                         payloads: Vec::new(),
+                        corrupt_tail_detected: false,
                     };
                     let open_clone = state.open.clone();
+                    #[cfg(target_os = "linux")]
+                    let append_res = if state.write_through {
+                        append_file(
+                            &mut WriteThroughNativeFile(&mut state.file),
+                            path,
+                            payloads,
+                            state.open,
+                            wal_scan,
+                            true,
+                            true,
+                        )
+                    } else {
+                        append_file(
+                            &mut NativeFile(&mut state.file),
+                            path,
+                            payloads,
+                            state.open,
+                            wal_scan,
+                            true,
+                            true,
+                        )
+                    };
+                    #[cfg(not(target_os = "linux"))]
                     let append_res = append_file(
                         &mut NativeFile(&mut state.file),
                         path,
@@ -685,6 +737,7 @@ impl EmbeddedRdbArtifact {
                             let _ = native_lock::unlock(&state.file);
                             writer.remember(unix_cache::CachedUnixState {
                                 file: state.file,
+                                write_through: state.write_through,
                                 stamp: state.stamp,
                                 open: open_clone,
                                 next_sequence: state.next_sequence,
@@ -713,6 +766,7 @@ impl EmbeddedRdbArtifact {
                         });
                         writer.remember(unix_cache::CachedUnixState {
                             file: state.file,
+                            write_through: state.write_through,
                             stamp,
                             open: published.open,
                             next_sequence: published.next_sequence,
@@ -725,6 +779,14 @@ impl EmbeddedRdbArtifact {
                 let _ = native_lock::unlock(&state.file);
             }
         }
+        #[cfg(unix)]
+        let (cached_file, unix_write_through) = match &unix_writer {
+            Some(writer) => {
+                let (f, wt) = writer.open_fresh(path)?;
+                (Some(f), wt)
+            }
+            None => (cached_file, false),
+        };
         let mut file = match cached_file {
             Some(file) => file,
             None => OpenOptions::new().read(true).write(true).open(path)?,
@@ -742,7 +804,9 @@ impl EmbeddedRdbArtifact {
         let open = Self::open_inner_with_file(&mut NativeFile(&mut file), path, false)?;
         let stamp = file_mutation_stamp(&file)?;
         let cached_tail = cached_tail.filter(|tail| {
-            stamp.as_ref() == Some(&tail.stamp) && tail.superblock == open.selected_superblock
+            stamp.as_ref() == Some(&tail.stamp)
+                && tail.superblock == open.selected_superblock
+                && tail.valid_bytes == open.manifest.wal_live_bytes
         });
         #[cfg(not(windows))]
         let snapshot_validated = cached_tail.is_some();
@@ -766,6 +830,7 @@ impl EmbeddedRdbArtifact {
                 previous_frame_crc: tail.previous_frame_crc,
                 valid_bytes: tail.valid_bytes,
                 payloads: Vec::new(),
+                corrupt_tail_detected: false,
             },
             None => match wal_region_start_checked(&open)? {
                 Some(wal_start) => {
@@ -799,7 +864,29 @@ impl EmbeddedRdbArtifact {
                 false,
             )?
         };
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        let published = if unix_write_through {
+            append_file(
+                &mut WriteThroughNativeFile(&mut file),
+                path,
+                payloads,
+                open,
+                wal_scan,
+                snapshot_validated,
+                false,
+            )?
+        } else {
+            append_file(
+                &mut NativeFile(&mut file),
+                path,
+                payloads,
+                open,
+                wal_scan,
+                snapshot_validated,
+                false,
+            )?
+        };
+        #[cfg(not(any(windows, target_os = "linux")))]
         let published = append_file(
             &mut NativeFile(&mut file),
             path,
@@ -827,6 +914,7 @@ impl EmbeddedRdbArtifact {
             if let Some(writer) = &unix_writer {
                 writer.remember(unix_cache::CachedUnixState {
                     file,
+                    write_through: unix_write_through,
                     stamp: cache_stamp,
                     open: published.open.clone(),
                     next_sequence: published.next_sequence,
@@ -910,7 +998,7 @@ fn scan_wal(open: &EmbeddedRdbOpen) -> RdbFileResult<WalScan> {
             open.manifest.wal_live_bytes
         )));
     }
-    if open.manifest.wal_live_bytes == 0 {
+    if open.manifest.wal_region_bytes == 0 {
         return Ok(WalScan {
             next_sequence: 1,
             ..WalScan::default()

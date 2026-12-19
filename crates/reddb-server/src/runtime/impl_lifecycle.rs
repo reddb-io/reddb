@@ -316,7 +316,7 @@ impl RedDBRuntime {
     }
 
     fn open_runtime(
-        options: RedDBOptions,
+        mut options: RedDBOptions,
         pool_config: ConnectionPoolConfig,
         resource_limits: super::resource_limits::ResourceLimits,
     ) -> RedDBResult<Self> {
@@ -360,6 +360,14 @@ impl RedDBRuntime {
         let auto_tuning_plan =
             hardware_envelope.derive_tuning_plan(options.storage_profile.deploy_profile);
         hardware_envelope.log_once(&auto_tuning_plan);
+        // Apply hardware-derived group-commit coalescing window on slow media
+        // (e.g. Raspberry Pi microSD / network mounts where `baseline_fsync_us`
+        // yields `group_commit_window_us >= 1000`) when the caller left
+        // `window_ms` at the auto default (`0`). Fast NVMe/SSD (`< 1000 µs`)
+        // keeps sub-ms caller-thread `XLogFlush` leader election.
+        if options.group_commit.window_ms == 0 && auto_tuning_plan.group_commit_window_us >= 1_000 {
+            options.group_commit.window_ms = auto_tuning_plan.group_commit_window_us / 1_000;
+        }
         let embedded_single_file = options.storage_profile.deploy_profile
             == crate::storage::DeployProfile::Embedded
             && options.storage_profile.packaging == crate::storage::StoragePackaging::SingleFile;

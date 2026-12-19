@@ -177,7 +177,7 @@ fn append_failure_at_each_write_or_barrier_preserves_acknowledged_data() {
     file.append_wal_payloads(&[b"pending A".to_vec(), b"pending B".to_vec()])
         .expect("append");
     let operations = successful.borrow().operations;
-    assert!(operations >= 4);
+    assert!(operations >= 2);
 
     for failure in 1..=operations {
         let (image, mut file) = seeded_file();

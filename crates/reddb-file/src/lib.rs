@@ -265,7 +265,9 @@ pub use layout::{
     witness_watermark_path, LayoutOverrides, LayoutToggles, LogDestination, LogRoutingOverrides,
     StorageLayout, TieredLayoutPaths, DEFAULT_DATABASE_FILE_NAME, DEFAULT_SERVICE_DATABASE_PATH,
 };
-pub use local_backend::{local_backend_atomic_upload, local_backend_download};
+pub use local_backend::{
+    local_backend_atomic_upload, local_backend_create_exclusive_lock_file, local_backend_download,
+};
 pub use logical_wal::{
     build_logical_wal_seek_index, encode_logical_wal_v2_for_compat, encode_logical_wal_v3,
     read_and_repair_logical_wal_entries, read_logical_wal_entries_from,

@@ -3309,8 +3309,8 @@ impl UnifiedStore {
             }
             let options = self.config.group_commit;
             return session
-                .enqueue(
-                    &payloads,
+                .enqueue_owned(
+                    payloads,
                     reddb_file::embedded::EmbeddedGroupCommitOptions {
                         window: StoreCommitCoordinator::resolve_window(&options),
                         max_statements: options.max_statements,
@@ -4963,9 +4963,12 @@ mod tests {
                 .expect("revalidate after acquiring publication");
             let after = crate::storage::EmbeddedRdbArtifact::open(&path).expect("after");
             assert_eq!(
-                after.selected_superblock.generation,
-                before.selected_superblock.generation + 1,
-                "only the retry is published, without an unnecessary checkpoint"
+                after.selected_superblock.generation, before.selected_superblock.generation,
+                "only the V3 single-barrier retry is published, without an unnecessary checkpoint"
+            );
+            assert_eq!(
+                after.manifest.wal_live_bytes,
+                before.manifest.wal_live_bytes + length
             );
             assert_eq!(
                 crate::storage::EmbeddedRdbArtifact::read_wal_payloads(&after)
