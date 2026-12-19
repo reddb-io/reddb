@@ -1,5 +1,12 @@
 # @reddb-io/browser-example
 
+## 0.0.32
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @reddb-io/browser@1.62.2
+
 ## 0.0.31
 
 ### Patch Changes
