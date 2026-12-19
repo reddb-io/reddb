@@ -125,132 +125,116 @@ fn kv_rmw_and_tag_invalidation_preserve_branch_history() {
 }
 
 #[test]
-fn timeseries_and_mixed_branch_merges_preserve_history_after_recovery() {
+fn timeseries_branch_merges_preserve_history_after_recovery() {
     use reddb::application::{MergeInput, MergeOpts};
-    for timeseries in [false, true] {
-        for paged in [false, true] {
-            let directory = tempfile::tempdir().expect("directory");
-            let path = directory.path().join("branches.rdb");
-            let options = || {
-                let options = RedDBOptions::persistent(&path);
-                if paged {
-                    options
-                        .with_storage_profile(reddb::StorageDeployPreset::Serverless.selection())
-                        .expect("profile")
-                } else {
-                    options
-                }
-            };
-            let author = || Author {
-                name: "test".into(),
-                email: "test@reddb.io".into(),
-            };
-            let commit = |rt: &RedDBRuntime| {
-                rt.vcs_commit(CreateCommitInput {
-                    connection_id: 9003,
-                    message: "snapshot".into(),
-                    author: author(),
-                    committer: None,
-                    amend: false,
-                    allow_empty: true,
-                })
-                .expect("commit")
-                .hash
-            };
-            let checkout = |rt: &RedDBRuntime, branch: &str| {
-                rt.vcs_checkout(CheckoutInput {
-                    connection_id: 9003,
-                    target: CheckoutTarget::Branch(branch.into()),
-                    force: false,
-                })
-                .expect("checkout")
-            };
-            let count = |rt: &RedDBRuntime| {
-                rt.scan_collection("items", None, 20)
-                    .expect("native scan")
-                    .total
-            };
-            set_current_connection_id(9003);
-            let (base, source, target, merged);
-            {
-                let rt = RedDBRuntime::with_options(options()).expect("runtime");
-                rt.execute_query(if timeseries {
-                    "CREATE TIMESERIES items"
-                } else {
-                    "CREATE TABLE items (name TEXT)"
-                })
-                .expect("create");
-                if !timeseries {
-                    let mut contract = rt.db().collection_contract("items").expect("contract");
-                    contract.declared_model = reddb::catalog::CollectionModel::Mixed;
-                    rt.db()
-                        .save_collection_contract(contract)
-                        .expect("mixed model");
-                }
-                rt.vcs_set_versioned("items", true).expect("versioned");
-                rt.execute_query(if timeseries { "INSERT INTO items (metric,value,timestamp) VALUES ('requests',1.0,1704067200000000000)" } else { "INSERT INTO items (name) VALUES ('base')" }).expect("base insert");
-                let base_id = rt.scan_collection("items", None, 20).unwrap().items[0].id;
-                base = commit(&rt);
-                rt.vcs_branch_create(CreateBranchInput {
-                    connection_id: 9003,
-                    name: "source".into(),
-                    from: None,
-                })
-                .expect("fork");
-                checkout(&rt, "source");
-                rt.execute_query(if timeseries { "INSERT INTO items (metric,value,timestamp) VALUES ('requests',2.0,1704067200000000001)" } else { "INSERT INTO items NODE (label,node_type) VALUES ('agent','Person')" }).expect("source insert");
-                let deletion =
-                    rt.execute_query(&format!("DELETE FROM items WHERE rid = {}", base_id.raw()));
-                if timeseries {
-                    assert!(deletion.unwrap_err().to_string().contains("APPEND ONLY"));
-                } else {
-                    deletion.expect("branch delete");
-                }
-                source = commit(&rt);
-                assert_eq!(count(&rt), if timeseries { 2 } else { 1 });
-                checkout(&rt, "main");
-                assert_eq!(count(&rt), 1);
-                rt.execute_query(if timeseries { "INSERT INTO items (metric,value,timestamp) VALUES ('requests',3.0,1704067200000000002)" } else { "INSERT INTO items VECTOR (dense,content) VALUES ([1.0,0.0],'main')" }).expect("target insert");
-                target = commit(&rt);
-                assert_eq!(count(&rt), 2);
-                merged = rt
-                    .vcs_merge(MergeInput {
-                        connection_id: 9003,
-                        from: "source".into(),
-                        opts: MergeOpts::default(),
-                        author: author(),
-                    })
-                    .expect("merge actual data")
-                    .merge_commit
-                    .expect("merge commit")
-                    .hash;
-                assert_eq!(count(&rt), if timeseries { 3 } else { 2 });
-                assert_eq!(
-                    rt.get_collection_entity("items", base_id)
-                        .expect("base visibility")
-                        .is_some(),
-                    timeseries
-                );
-                rt.checkpoint().expect("checkpoint");
+    for paged in [false, true] {
+        let directory = tempfile::tempdir().expect("directory");
+        let path = directory.path().join("branches.rdb");
+        let options = || {
+            let options = RedDBOptions::persistent(&path);
+            if paged {
+                options
+                    .with_storage_profile(reddb::StorageDeployPreset::Serverless.selection())
+                    .expect("profile")
+            } else {
+                options
             }
-            let rt = RedDBRuntime::with_options(options()).expect("reopen");
+        };
+        let author = || Author {
+            name: "test".into(),
+            email: "test@reddb.io".into(),
+        };
+        let commit = |rt: &RedDBRuntime| {
+            rt.vcs_commit(CreateCommitInput {
+                connection_id: 9003,
+                message: "snapshot".into(),
+                author: author(),
+                committer: None,
+                amend: false,
+                allow_empty: true,
+            })
+            .expect("commit")
+            .hash
+        };
+        let checkout = |rt: &RedDBRuntime, branch: &str| {
+            rt.vcs_checkout(CheckoutInput {
+                connection_id: 9003,
+                target: CheckoutTarget::Branch(branch.into()),
+                force: false,
+            })
+            .expect("checkout")
+        };
+        let count = |rt: &RedDBRuntime| {
+            rt.scan_collection("items", None, 20)
+                .expect("native scan")
+                .total
+        };
+        set_current_connection_id(9003);
+        let (base, source, target, merged);
+        {
+            let rt = RedDBRuntime::with_options(options()).expect("runtime");
+            rt.execute_query("CREATE TIMESERIES items").expect("create");
+            rt.vcs_set_versioned("items", true).expect("versioned");
+            rt.execute_query(
+                "INSERT INTO items (metric,value,timestamp) VALUES ('requests',1.0,1704067200000000000)",
+            )
+            .expect("base insert");
+            let base_id = rt.scan_collection("items", None, 20).unwrap().items[0].id;
+            base = commit(&rt);
+            rt.vcs_branch_create(CreateBranchInput {
+                connection_id: 9003,
+                name: "source".into(),
+                from: None,
+            })
+            .expect("fork");
             checkout(&rt, "source");
-            assert_eq!(count(&rt), if timeseries { 2 } else { 1 });
+            rt.execute_query(
+                "INSERT INTO items (metric,value,timestamp) VALUES ('requests',2.0,1704067200000000001)",
+            )
+            .expect("source insert");
+            let deletion =
+                rt.execute_query(&format!("DELETE FROM items WHERE rid = {}", base_id.raw()));
+            assert!(deletion.unwrap_err().to_string().contains("APPEND ONLY"));
+            source = commit(&rt);
+            assert_eq!(count(&rt), 2);
             checkout(&rt, "main");
-            assert_eq!(count(&rt), if timeseries { 3 } else { 2 });
-            for (hash, expected) in [
-                (base, 1),
-                (source, if timeseries { 2 } else { 1 }),
-                (target, 2),
-                (merged, if timeseries { 3 } else { 2 }),
-            ] {
-                let result = rt
-                    .execute_query(&format!("SELECT rid FROM items AS OF COMMIT '{hash}'"))
-                    .expect("history");
-                assert_eq!(result.result.records.len(), expected);
-            }
-            clear_current_connection_id();
+            assert_eq!(count(&rt), 1);
+            rt.execute_query(
+                "INSERT INTO items (metric,value,timestamp) VALUES ('requests',3.0,1704067200000000002)",
+            )
+            .expect("target insert");
+            target = commit(&rt);
+            assert_eq!(count(&rt), 2);
+            merged = rt
+                .vcs_merge(MergeInput {
+                    connection_id: 9003,
+                    from: "source".into(),
+                    opts: MergeOpts::default(),
+                    author: author(),
+                })
+                .expect("merge actual data")
+                .merge_commit
+                .expect("merge commit")
+                .hash;
+            assert_eq!(count(&rt), 3);
+            assert!(rt
+                .get_collection_entity("items", base_id)
+                .expect("base visibility")
+                .is_some());
+            rt.checkpoint().expect("checkpoint");
         }
+        let rt = RedDBRuntime::with_options(options()).expect("reopen");
+        checkout(&rt, "source");
+        assert_eq!(count(&rt), 2);
+        checkout(&rt, "main");
+        assert_eq!(count(&rt), 3);
+        for (hash, expected) in [(base, 1), (source, 2), (target, 2), (merged, 3)] {
+            let result = rt
+                .execute_query(&format!("SELECT rid FROM items AS OF COMMIT '{hash}'"))
+                .expect("history");
+            assert_eq!(result.result.records.len(), expected);
+        }
+        clear_current_connection_id();
     }
 }
 

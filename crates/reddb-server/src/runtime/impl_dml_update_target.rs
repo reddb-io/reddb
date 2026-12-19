@@ -146,7 +146,7 @@ pub(super) fn update_target_allows_model(
     declared_model: crate::catalog::CollectionModel,
     requested_model: crate::catalog::CollectionModel,
 ) -> bool {
-    declared_model == requested_model || declared_model == crate::catalog::CollectionModel::Mixed
+    declared_model == requested_model
 }
 
 pub(super) fn update_model_name(model: crate::catalog::CollectionModel) -> &'static str {
@@ -161,7 +161,6 @@ pub(super) fn update_model_name(model: crate::catalog::CollectionModel) -> &'sta
         crate::catalog::CollectionModel::Kv => "kv",
         crate::catalog::CollectionModel::Config => "config",
         crate::catalog::CollectionModel::Vault => "vault",
-        crate::catalog::CollectionModel::Mixed => "mixed",
         crate::catalog::CollectionModel::TimeSeries => "timeseries",
         crate::catalog::CollectionModel::Queue => "queue",
         crate::catalog::CollectionModel::Metrics => "metrics",
@@ -182,10 +181,7 @@ pub(super) fn ensure_graph_insert_contract(
             )
         );
         if advisory_implicit_dynamic
-            || matches!(
-                contract.declared_model,
-                crate::catalog::CollectionModel::Graph | crate::catalog::CollectionModel::Mixed
-            )
+            || contract.declared_model == crate::catalog::CollectionModel::Graph
         {
             return Ok(());
         }

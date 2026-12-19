@@ -546,7 +546,6 @@ pub fn collection_model_as_str(model: crate::catalog::CollectionModel) -> &'stat
         crate::catalog::CollectionModel::Kv => "kv",
         crate::catalog::CollectionModel::Config => "config",
         crate::catalog::CollectionModel::Vault => "vault",
-        crate::catalog::CollectionModel::Mixed => "mixed",
         crate::catalog::CollectionModel::TimeSeries => "timeseries",
         crate::catalog::CollectionModel::Queue => "queue",
         crate::catalog::CollectionModel::Metrics => "metrics",
@@ -565,7 +564,9 @@ pub fn collection_model_from_str(value: &str) -> io::Result<crate::catalog::Coll
         "kv" => Ok(crate::catalog::CollectionModel::Kv),
         "config" => Ok(crate::catalog::CollectionModel::Config),
         "vault" => Ok(crate::catalog::CollectionModel::Vault),
-        "mixed" => Ok(crate::catalog::CollectionModel::Mixed),
+        "mixed" => Err(invalid_data(
+            "legacy 'mixed' collection model is retired (ADR 0087); migrate collection to a typed model",
+        )),
         "timeseries" => Ok(crate::catalog::CollectionModel::TimeSeries),
         "queue" => Ok(crate::catalog::CollectionModel::Queue),
         "metrics" => Ok(crate::catalog::CollectionModel::Metrics),

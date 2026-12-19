@@ -54,7 +54,6 @@ pub(super) fn collection_model_name(model: CollectionModel) -> &'static str {
         CollectionModel::Kv => "kv",
         CollectionModel::Config => "config",
         CollectionModel::Vault => "vault",
-        CollectionModel::Mixed => "mixed",
         CollectionModel::TimeSeries => "time_series",
         CollectionModel::Queue => "queue",
         CollectionModel::Metrics => "metrics",

@@ -762,7 +762,6 @@ pub(super) fn ensure_entity_history_supported(runtime: &RedDBRuntime) -> RedDBRe
                         | crate::catalog::CollectionModel::Graph
                         | crate::catalog::CollectionModel::Vector
                         | crate::catalog::CollectionModel::Kv
-                        | crate::catalog::CollectionModel::Mixed
                         | crate::catalog::CollectionModel::TimeSeries
                         | crate::catalog::CollectionModel::Config
                         | crate::catalog::CollectionModel::Hll

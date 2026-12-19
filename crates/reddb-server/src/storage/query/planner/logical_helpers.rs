@@ -410,22 +410,14 @@ pub(crate) fn is_document_like_collection(db: &RedDB, collection: &str) -> bool 
         .any(|name| name == collection)
     {
         if let Some(contract) = db.collection_contract_arc(collection) {
-            return matches!(
-                contract.declared_model,
-                crate::catalog::CollectionModel::Document | crate::catalog::CollectionModel::Mixed
-            );
+            return contract.declared_model == crate::catalog::CollectionModel::Document;
         }
     }
     db.catalog_model_snapshot()
         .collections
         .into_iter()
         .find(|descriptor| descriptor.name == collection)
-        .map(|descriptor| {
-            matches!(
-                descriptor.model,
-                crate::catalog::CollectionModel::Document | crate::catalog::CollectionModel::Mixed
-            )
-        })
+        .map(|descriptor| descriptor.model == crate::catalog::CollectionModel::Document)
         .unwrap_or(false)
 }
 
@@ -879,12 +871,7 @@ mod tests {
                 .collections
                 .iter()
                 .find(|descriptor| descriptor.name == name)
-                .is_some_and(|descriptor| {
-                    matches!(
-                        descriptor.model,
-                        CollectionModel::Document | CollectionModel::Mixed
-                    )
-                });
+                .is_some_and(|descriptor| descriptor.model == CollectionModel::Document);
             assert_eq!(
                 super::is_document_like_collection(&db, name),
                 expected,

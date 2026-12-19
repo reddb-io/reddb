@@ -27,7 +27,6 @@ pub enum CollectionModel {
     Kv,
     Config,
     Vault,
-    Mixed,
     TimeSeries,
     Queue,
     Metrics,

@@ -350,10 +350,7 @@ mod write_adapter {
                 }
             }
 
-            if !matches!(
-                contract.declared_model,
-                crate::catalog::CollectionModel::Table | crate::catalog::CollectionModel::Mixed
-            ) {
+            if contract.declared_model != crate::catalog::CollectionModel::Table {
                 return Ok(());
             }
             let rules = resolved_uniqueness_rules(&contract);
@@ -547,10 +544,7 @@ mod write_adapter {
                     return Ok(false);
                 }
             }
-            if !matches!(
-                contract.declared_model,
-                crate::catalog::CollectionModel::Table | crate::catalog::CollectionModel::Mixed
-            ) {
+            if contract.declared_model != crate::catalog::CollectionModel::Table {
                 return Ok(true);
             }
             let rules = resolved_uniqueness_rules(&contract);
@@ -998,10 +992,8 @@ pub(crate) fn row_constraint_lock(
     let constrained = db
         .collection_contract_arc(collection)
         .is_some_and(|contract| {
-            matches!(
-                contract.declared_model,
-                crate::catalog::CollectionModel::Table | crate::catalog::CollectionModel::Mixed
-            ) && !resolved_uniqueness_rules(&contract).is_empty()
+            contract.declared_model == crate::catalog::CollectionModel::Table
+                && !resolved_uniqueness_rules(&contract).is_empty()
         });
     if !constrained && !runtime.index_store_ref().has_unique_index(collection) {
         return None;
@@ -1040,10 +1032,8 @@ fn find_row_uniqueness_conflict(
     let Some(contract) = db.collection_contract_arc(collection) else {
         return Ok(None);
     };
-    if !matches!(
-        contract.declared_model,
-        crate::catalog::CollectionModel::Table | crate::catalog::CollectionModel::Mixed
-    ) || resolved_uniqueness_rules(&contract).is_empty()
+    if contract.declared_model != crate::catalog::CollectionModel::Table
+        || resolved_uniqueness_rules(&contract).is_empty()
     {
         return Ok(None);
     }
@@ -1183,9 +1173,7 @@ fn row_update_requires_uniqueness_check(
     let Some(contract) = db.collection_contract(collection) else {
         return false;
     };
-    if contract.declared_model != crate::catalog::CollectionModel::Table
-        && contract.declared_model != crate::catalog::CollectionModel::Mixed
-    {
+    if contract.declared_model != crate::catalog::CollectionModel::Table {
         return false;
     }
 

@@ -332,7 +332,7 @@ pub fn try_snapshot_store_inventory_with_declarations(
             }
             if !observe_legacy_payloads {
                 let stats = manager.stats();
-                return Ok((CollectionModel::Mixed, stats.total_entities, 0));
+                return Ok((CollectionModel::Table, stats.total_entities, 0));
             }
             let mut observations = CollectionObservations::default();
             manager.try_for_each_entity_unordered(read_bytes_max, |entity| {
@@ -371,7 +371,7 @@ fn snapshot_store_observations<E>(
             .as_ref()
             .map(|manager| observe(manager))
             .transpose()?
-            .unwrap_or((CollectionModel::Mixed, 0, 0));
+            .unwrap_or((CollectionModel::Table, 0, 0));
         let inferred_schema_mode = infer_schema_mode(inferred_model);
         let contract = collection_contract(&collection_name, contracts);
         let model = contract
@@ -682,6 +682,8 @@ struct CollectionObservations {
     has_table: bool,
     has_graph: bool,
     has_vector: bool,
+    has_timeseries: bool,
+    has_queue: bool,
     entities: usize,
     cross_refs: usize,
 }
@@ -694,16 +696,24 @@ impl CollectionObservations {
             EntityKind::TableRow { .. } => self.has_table = true,
             EntityKind::GraphNode(_) | EntityKind::GraphEdge(_) => self.has_graph = true,
             EntityKind::Vector { .. } => self.has_vector = true,
-            EntityKind::TimeSeriesPoint(_) | EntityKind::QueueMessage { .. } => {}
+            EntityKind::TimeSeriesPoint(_) => self.has_timeseries = true,
+            EntityKind::QueueMessage { .. } => self.has_queue = true,
         }
     }
 
     fn finish(self) -> (CollectionModel, usize, usize) {
-        let model = match (self.has_table, self.has_graph, self.has_vector) {
-            (true, false, false) => CollectionModel::Table,
-            (false, true, false) => CollectionModel::Graph,
-            (false, false, true) => CollectionModel::Vector,
-            _ => CollectionModel::Mixed,
+        let model = match (
+            self.has_table,
+            self.has_graph,
+            self.has_vector,
+            self.has_timeseries,
+            self.has_queue,
+        ) {
+            (false, true, false, false, false) => CollectionModel::Graph,
+            (false, false, true, false, false) => CollectionModel::Vector,
+            (false, false, false, true, false) => CollectionModel::TimeSeries,
+            (false, false, false, false, true) => CollectionModel::Queue,
+            _ => CollectionModel::Table,
         };
         (model, self.entities, self.cross_refs)
     }
@@ -740,8 +750,7 @@ fn infer_schema_mode(model: CollectionModel) -> SchemaMode {
         | CollectionModel::Filter
         | CollectionModel::Kv
         | CollectionModel::Config
-        | CollectionModel::Vault
-        | CollectionModel::Mixed => SchemaMode::Dynamic,
+        | CollectionModel::Vault => SchemaMode::Dynamic,
         CollectionModel::TimeSeries | CollectionModel::Metrics => SchemaMode::SemiStructured,
         CollectionModel::Queue => SchemaMode::Dynamic,
     }
@@ -776,7 +785,6 @@ fn infer_indices(
                 | (CollectionModel::Kv, IndexKind::Hash)
                 | (CollectionModel::Config, IndexKind::Hash)
                 | (CollectionModel::Vault, IndexKind::Hash)
-                | (CollectionModel::Mixed, _)
         );
 
         if relevant && metric.enabled {
@@ -1611,8 +1619,8 @@ mod observation_tests {
             ("rows", CollectionModel::Table, 1, 1),
             ("graph", CollectionModel::Graph, 1, 0),
             ("vectors", CollectionModel::Vector, 1, 0),
-            ("mixed", CollectionModel::Mixed, 2, 0),
-            ("empty", CollectionModel::Mixed, 0, 0),
+            ("mixed", CollectionModel::Table, 2, 0),
+            ("empty", CollectionModel::Table, 0, 0),
         ] {
             let descriptor = snapshot
                 .collections

@@ -1372,7 +1372,7 @@ pub(crate) fn should_bulk_insert_graph(
             .iter()
             .find(|descriptor| descriptor.name == collection)
             .map(|descriptor| descriptor.declared_model.unwrap_or(descriptor.model)),
-        Some(crate::catalog::CollectionModel::Graph | crate::catalog::CollectionModel::Mixed)
+        Some(crate::catalog::CollectionModel::Graph)
     )
 }
 
