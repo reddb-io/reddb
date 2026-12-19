@@ -109,6 +109,11 @@ impl CuckooFilter {
         self.count
     }
 
+    /// Maximum fingerprint slots across all buckets
+    pub fn capacity(&self) -> usize {
+        self.num_buckets * BUCKET_SIZE
+    }
+
     /// Whether the filter is empty
     pub fn is_empty(&self) -> bool {
         self.count == 0

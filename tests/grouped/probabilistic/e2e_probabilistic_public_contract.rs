@@ -69,6 +69,56 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
+fn sketch_state_values(rt: &RedDBRuntime, name: &str) -> Vec<Value> {
+    let Some(manager) = rt.db().store().get_collection("red.sketches.state") else {
+        return Vec::new();
+    };
+    manager
+        .query_all(|_| true)
+        .into_iter()
+        .filter_map(|entity| {
+            let EntityData::Row(row) = entity.data else {
+                return None;
+            };
+            let named = row.named?;
+            let Some(Value::Text(candidate)) = named.get("key") else {
+                return None;
+            };
+            if candidate.as_ref() == name {
+                named.get("value").cloned()
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn delete_sketch_state_key(rt: &RedDBRuntime, name: &str) {
+    let store = rt.db().store();
+    let Some(manager) = store.get_collection("red.sketches.state") else {
+        return;
+    };
+    let ids: Vec<EntityId> = manager
+        .query_all(|_| true)
+        .into_iter()
+        .filter_map(|entity| {
+            let EntityData::Row(row) = &entity.data else {
+                return None;
+            };
+            let named = row.named.as_ref()?;
+            let Some(Value::Text(candidate)) = named.get("key") else {
+                return None;
+            };
+            (candidate.as_ref() == name).then_some(entity.id)
+        })
+        .collect();
+    for id in ids {
+        store
+            .delete("red.sketches.state", id)
+            .expect("delete sketch state row");
+    }
+}
+
 fn config_values(rt: &RedDBRuntime, key: &str) -> Vec<Value> {
     let Some(manager) = rt.db().store().get_collection("red.config") else {
         return Vec::new();
@@ -325,22 +375,86 @@ fn probabilistic_state_writes_raw_blobs_and_compacts_superseded_rows() {
         exec(&rt, &format!("FILTER ADD sessions 'sess-{i}'"));
     }
 
-    for key in [
-        state_key(PROB_HLL_STATE_PREFIX, "visitors"),
-        state_key(PROB_SKETCH_STATE_PREFIX, "clicks"),
-        state_key(PROB_FILTER_STATE_PREFIX, "sessions"),
+    for (name, legacy_key) in [
+        ("visitors", state_key(PROB_HLL_STATE_PREFIX, "visitors")),
+        ("clicks", state_key(PROB_SKETCH_STATE_PREFIX, "clicks")),
+        ("sessions", state_key(PROB_FILTER_STATE_PREFIX, "sessions")),
     ] {
-        let values = config_values(&rt, &key);
+        let values = sketch_state_values(&rt, name);
         assert_eq!(
             values.len(),
             1,
-            "expected compacted single state row for {key}"
+            "expected compacted single state row in red.sketches.state for {name}"
         );
         assert!(
             matches!(values.first(), Some(Value::Blob(_))),
-            "expected raw Blob state for {key}, got {values:?}"
+            "expected raw Blob state in red.sketches.state for {name}, got {values:?}"
+        );
+        assert!(
+            config_values(&rt, &legacy_key).is_empty(),
+            "new sketches must not pollute red.config ({legacy_key})"
         );
     }
+
+    // ADR 0087: standalone sketches surface in `red.sketches` and stay out of
+    // user `red.collections`.
+    let sketches = exec(
+        &rt,
+        "SELECT name, kind, estimate, memory_bytes, parameters FROM red.sketches ORDER BY name",
+    );
+    assert_eq!(sketches.result.records.len(), 3);
+    assert_eq!(
+        sketches.result.records[0].get("name"),
+        Some(&Value::text("clicks"))
+    );
+    assert_eq!(
+        sketches.result.records[0].get("kind"),
+        Some(&Value::text("sketch"))
+    );
+    assert_eq!(
+        sketches.result.records[1].get("name"),
+        Some(&Value::text("sessions"))
+    );
+    assert_eq!(
+        sketches.result.records[1].get("kind"),
+        Some(&Value::text("filter"))
+    );
+    assert_eq!(
+        sketches.result.records[2].get("name"),
+        Some(&Value::text("visitors"))
+    );
+    assert_eq!(
+        sketches.result.records[2].get("kind"),
+        Some(&Value::text("hll"))
+    );
+
+    let user_collections = exec(
+        &rt,
+        "SELECT name FROM red.collections WHERE internal = false",
+    );
+    let collection_names: Vec<String> = user_collections
+        .result
+        .records
+        .iter()
+        .filter_map(|row| match row.get("name") {
+            Some(Value::Text(name)) => Some(name.to_string()),
+            _ => None,
+        })
+        .collect();
+    for sketch_name in ["visitors", "clicks", "sessions"] {
+        assert!(
+            !collection_names.contains(&sketch_name.to_string()),
+            "sketch {sketch_name} must not appear in user red.collections: {collection_names:?}"
+        );
+    }
+
+    let insert_err = rt
+        .execute_query("INSERT INTO visitors (id) VALUES (1)")
+        .expect_err("table INSERT into a standalone sketch must fail");
+    assert!(
+        format!("{insert_err:?}").contains("red.sketches"),
+        "unexpected error: {insert_err:?}"
+    );
 }
 
 #[test]
@@ -385,10 +499,11 @@ fn probabilistic_legacy_hex_state_migrates_once_to_raw_blob() {
     exec(&rt, "HLL ADD visitors 'alice' 'bob'");
     rt.checkpoint().expect("checkpoint full HLL snapshot");
     let key = state_key(PROB_HLL_STATE_PREFIX, "visitors");
-    let raw = match config_values(&rt, &key).pop() {
+    let raw = match sketch_state_values(&rt, "visitors").pop() {
         Some(Value::Blob(bytes)) => bytes,
         other => panic!("expected raw HLL state before legacy seed, got {other:?}"),
     };
+    delete_sketch_state_key(&rt, "visitors");
     delete_config_key(&rt, PROB_ENCODING_MARKER_KEY);
     delete_config_key(&rt, &key);
     insert_config_value(&rt, &key, Value::text(hex_encode(&raw)));
@@ -398,22 +513,19 @@ fn probabilistic_legacy_hex_state_migrates_once_to_raw_blob() {
     let hll_command = exec(&reopened, "HLL COUNT visitors");
     assert_eq!(uint_value(only_record(&hll_command), "count"), 2);
 
-    let values = config_values(&reopened, &key);
+    // Subsequent mutation + checkpoint persists into `red.sketches.state` as a
+    // raw blob and never writes probabilistic state back to `red.config`.
+    exec(&reopened, "HLL ADD visitors 'carol'");
+    reopened.checkpoint().expect("checkpoint migrated sketch");
+    let values = sketch_state_values(&reopened, "visitors");
     assert_eq!(
         values.len(),
         1,
-        "legacy row should be compacted during migration"
+        "migrated sketch should have a single compacted row in red.sketches.state"
     );
     assert!(
-        matches!(values.first(), Some(Value::Blob(bytes)) if bytes == &raw),
-        "expected migrated raw HLL state, got {values:?}"
-    );
-    assert!(
-        matches!(
-            config_values(&reopened, PROB_ENCODING_MARKER_KEY).last(),
-            Some(Value::Text(value)) if value.as_ref() == "raw-v1"
-        ),
-        "migration should stamp the raw encoding marker"
+        matches!(values.first(), Some(Value::Blob(_))),
+        "expected raw Blob state in red.sketches.state, got {values:?}"
     );
 }
 
@@ -430,10 +542,11 @@ fn probabilistic_legacy_hex_state_is_rejected_after_raw_marker() {
     exec(&rt, "HLL ADD visitors 'alice'");
     rt.checkpoint().expect("checkpoint full HLL snapshot");
     let key = state_key(PROB_HLL_STATE_PREFIX, "visitors");
-    let raw = match config_values(&rt, &key).pop() {
+    let raw = match sketch_state_values(&rt, "visitors").pop() {
         Some(Value::Blob(bytes)) => bytes,
         other => panic!("expected raw HLL state before legacy append, got {other:?}"),
     };
+    insert_config_value(&rt, PROB_ENCODING_MARKER_KEY, Value::text("raw-v1"));
     insert_config_value(&rt, &key, Value::text(hex_encode(&raw)));
     drop(rt);
 

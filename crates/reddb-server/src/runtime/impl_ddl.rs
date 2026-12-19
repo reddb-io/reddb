@@ -854,6 +854,15 @@ impl RedDBRuntime {
 
         let exists = store.get_collection(&query.name).is_some();
         if !exists {
+            if let Some(kind) = self.sketch_kind_for(&query.name) {
+                return Err(RedDBError::InvalidOperation(format!(
+                    "'{}' is a '{}' sketch in red.sketches; use DROP {} {}",
+                    query.name,
+                    kind,
+                    kind.to_ascii_uppercase(),
+                    query.name
+                )));
+            }
             if query.if_exists {
                 return Ok(RuntimeQueryResult::ok_message(
                     raw_query.to_string(),
@@ -1009,6 +1018,25 @@ impl RedDBRuntime {
         if is_system_schema_name(&query.name) {
             return Err(RedDBError::Query("system schema is read-only".to_string()));
         }
+        if query.model.is_none() {
+            if let Some(kind) = self.sketch_kind_for(&query.name) {
+                let cmd = match kind {
+                    "hll" => ProbabilisticCommand::DropHll {
+                        name: query.name.clone(),
+                        if_exists: query.if_exists,
+                    },
+                    "sketch" => ProbabilisticCommand::DropSketch {
+                        name: query.name.clone(),
+                        if_exists: query.if_exists,
+                    },
+                    _ => ProbabilisticCommand::DropFilter {
+                        name: query.name.clone(),
+                        if_exists: query.if_exists,
+                    },
+                };
+                return self.execute_probabilistic_command(raw_query, &cmd);
+            }
+        }
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         self.vcs_reject_destructive_ddl(&query.name)?;
@@ -1100,27 +1128,6 @@ impl RedDBRuntime {
                     name: query.name.clone(),
                     if_exists: query.if_exists,
                     model: CollectionModel::Vault,
-                },
-            ),
-            CollectionModel::Hll => self.execute_probabilistic_command(
-                raw_query,
-                &ProbabilisticCommand::DropHll {
-                    name: query.name.clone(),
-                    if_exists: query.if_exists,
-                },
-            ),
-            CollectionModel::Sketch => self.execute_probabilistic_command(
-                raw_query,
-                &ProbabilisticCommand::DropSketch {
-                    name: query.name.clone(),
-                    if_exists: query.if_exists,
-                },
-            ),
-            CollectionModel::Filter => self.execute_probabilistic_command(
-                raw_query,
-                &ProbabilisticCommand::DropFilter {
-                    name: query.name.clone(),
-                    if_exists: query.if_exists,
                 },
             ),
             CollectionModel::Metrics => self.execute_drop_typed_collection(
@@ -2623,6 +2630,12 @@ impl RedDBRuntime {
             .model
             .map(polymorphic_resolver::model_name)
             .unwrap_or("collection");
+        if let Some(kind) = self.sketch_kind_for(&query.name) {
+            return Err(RedDBError::InvalidOperation(format!(
+                "'{}' is a '{}' sketch in red.sketches and does not support TRUNCATE",
+                query.name, kind
+            )));
+        }
         let store = self.inner.db.snapshot().store();
         if store.get_collection(&query.name).is_none() {
             if query.if_exists {

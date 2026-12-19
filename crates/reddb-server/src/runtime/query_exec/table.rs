@@ -3691,11 +3691,7 @@ fn universal_contract_may_have_dynamic_fields(
 ) -> bool {
     matches!(
         contract.declared_model,
-        crate::catalog::CollectionModel::Document
-            | crate::catalog::CollectionModel::Graph
-            | crate::catalog::CollectionModel::Hll
-            | crate::catalog::CollectionModel::Sketch
-            | crate::catalog::CollectionModel::Filter
+        crate::catalog::CollectionModel::Document | crate::catalog::CollectionModel::Graph
     ) || matches!(
         contract.declared_model,
         crate::catalog::CollectionModel::Table

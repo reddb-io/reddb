@@ -764,9 +764,6 @@ pub(super) fn ensure_entity_history_supported(runtime: &RedDBRuntime) -> RedDBRe
                         | crate::catalog::CollectionModel::Kv
                         | crate::catalog::CollectionModel::TimeSeries
                         | crate::catalog::CollectionModel::Config
-                        | crate::catalog::CollectionModel::Hll
-                        | crate::catalog::CollectionModel::Sketch
-                        | crate::catalog::CollectionModel::Filter
                         | crate::catalog::CollectionModel::Metrics
                         | crate::catalog::CollectionModel::Vault
                         | crate::catalog::CollectionModel::Queue

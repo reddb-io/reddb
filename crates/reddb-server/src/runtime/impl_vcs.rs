@@ -1793,23 +1793,6 @@ impl RedDBRuntime {
                 "finish active transactions before changing version history".into(),
             ));
         }
-        if !enabled
-            && self
-                .db()
-                .collection_contract(collection)
-                .is_some_and(|contract| {
-                    matches!(
-                        contract.declared_model,
-                        crate::catalog::CollectionModel::Hll
-                            | crate::catalog::CollectionModel::Sketch
-                            | crate::catalog::CollectionModel::Filter
-                    )
-                })
-        {
-            return Err(RedDBError::InvalidOperation(
-                "export probabilistic state before discarding its version history".into(),
-            ));
-        }
         if !enabled && list_refs_by_prefix(store, Some(vc::BRANCH_REF_PREFIX))?.len() > 1 {
             return Err(RedDBError::InvalidOperation(
                 "cannot disable history while branches share versions".into(),

@@ -565,9 +565,6 @@ pub fn collection_model_as_str(model: crate::catalog::CollectionModel) -> &'stat
         crate::catalog::CollectionModel::Document => "document",
         crate::catalog::CollectionModel::Graph => "graph",
         crate::catalog::CollectionModel::Vector => "vector",
-        crate::catalog::CollectionModel::Hll => "hll",
-        crate::catalog::CollectionModel::Sketch => "sketch",
-        crate::catalog::CollectionModel::Filter => "filter",
         crate::catalog::CollectionModel::Kv => "kv",
         crate::catalog::CollectionModel::Config => "config",
         crate::catalog::CollectionModel::Vault => "vault",
@@ -584,9 +581,9 @@ pub fn collection_model_from_str(value: &str) -> io::Result<crate::catalog::Coll
         "document" => Ok(crate::catalog::CollectionModel::Document),
         "graph" => Ok(crate::catalog::CollectionModel::Graph),
         "vector" => Ok(crate::catalog::CollectionModel::Vector),
-        "hll" => Ok(crate::catalog::CollectionModel::Hll),
-        "sketch" => Ok(crate::catalog::CollectionModel::Sketch),
-        "filter" => Ok(crate::catalog::CollectionModel::Filter),
+        "hll" | "sketch" | "filter" => Err(invalid_data(format!(
+            "probabilistic model '{value}' moved to red.sketches (ADR 0087)"
+        ))),
         "kv" => Ok(crate::catalog::CollectionModel::Kv),
         "config" => Ok(crate::catalog::CollectionModel::Config),
         "vault" => Ok(crate::catalog::CollectionModel::Vault),

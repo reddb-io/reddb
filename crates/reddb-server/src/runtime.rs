@@ -1971,17 +1971,18 @@ mod impl_native;
 mod impl_physical;
 mod impl_primary_replica_file;
 mod impl_probabilistic;
+pub(crate) use impl_probabilistic::SKETCHES_STATE_COLLECTION;
 pub mod impl_queue;
 mod impl_ranking;
 mod impl_replica_loop;
 mod impl_replication_commit;
 mod impl_routing_topology;
-#[cfg(not(target_family = "wasm"))]
-mod impl_volume_topology;
 mod impl_runtime_index_registry;
 mod impl_sql_joined_dml;
 mod impl_telemetry_accessors;
 mod impl_tenant_registry;
+#[cfg(not(target_family = "wasm"))]
+mod impl_volume_topology;
 mod store_forks;
 pub(crate) mod temporary_tables;
 mod transactional_replication;

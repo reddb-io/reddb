@@ -14,20 +14,27 @@ const PROB_ENCODING_MARKER_KEY: &str = "probabilistic.state_encoding";
 const PROB_STATE_KIND_FIELD: &str = "prob_kind";
 const PROB_STATE_VERSION_FIELD: &str = "prob_version";
 
-fn prob_model_for_kind_tag(kind_tag: &str) -> Option<crate::catalog::CollectionModel> {
-    match kind_tag {
-        "hll" => Some(crate::catalog::CollectionModel::Hll),
-        "sketch" => Some(crate::catalog::CollectionModel::Sketch),
-        "filter" => Some(crate::catalog::CollectionModel::Filter),
-        _ => None,
-    }
-}
+/// Single internal range-sharded system collection storing all standalone
+/// probabilistic sketch state (`HLL`, `CountMinSketch`, `CuckooFilter`) per
+/// ADR 0087. Keyed by `"key" = sketch_name` with monotonic `prob_version` and
+/// raw binary `"value"` blobs so every sketch gets RF=3 cluster failover
+/// without polluting `red.collections` or `red.config`.
+pub(crate) const SKETCHES_STATE_COLLECTION: &str = "red.sketches.state";
 
 fn prob_kind_tag_for_prefix(prefix: &str) -> Option<&'static str> {
     match prefix {
         PROB_HLL_STATE_PREFIX => Some("hll"),
         PROB_SKETCH_STATE_PREFIX => Some("sketch"),
         PROB_FILTER_STATE_PREFIX => Some("filter"),
+        _ => None,
+    }
+}
+
+fn prob_kind_tag_for_wal_kind(kind: u8) -> Option<&'static str> {
+    match kind {
+        PROB_WAL_KIND_HLL => Some("hll"),
+        PROB_WAL_KIND_SKETCH => Some("sketch"),
+        PROB_WAL_KIND_FILTER => Some("filter"),
         _ => None,
     }
 }
@@ -48,17 +55,14 @@ fn probabilistic_write<'a, T>(lock: &'a RwLock<T>, _name: &str) -> RwLockWriteGu
     lock.write()
 }
 
-fn probabilistic_collection_contract(
-    name: &str,
-    model: crate::catalog::CollectionModel,
-) -> crate::physical::CollectionContract {
+fn sketches_state_collection_contract() -> crate::physical::CollectionContract {
     let now = crate::utils::now_unix_millis() as u128;
     crate::physical::CollectionContract {
         graph_contract: None,
-        name: name.to_string(),
-        description: None,
+        name: SKETCHES_STATE_COLLECTION.to_string(),
+        description: Some("Internal replicated state backing red.sketches (ADR 0087)".to_string()),
         description_generated: false,
-        declared_model: model,
+        declared_model: crate::catalog::CollectionModel::Kv,
         table_profile: crate::catalog::TableProfile::Standard,
         schema_mode: crate::catalog::SchemaMode::Dynamic,
         origin: crate::physical::ContractOrigin::Explicit,
@@ -205,41 +209,66 @@ impl RedDBRuntime {
     fn load_probabilistic_collection_states(&self) -> RedDBResult<()> {
         let db = self.inner.db.snapshot();
         let store = db.store();
-        let snapshot = db.catalog_model_snapshot();
-        let mut candidates = std::collections::BTreeSet::new();
-        {
-            let hlls =
-                probabilistic_read(&self.inner.probabilistic.hlls, "probabilistic HLL store");
-            candidates.extend(hlls.keys().cloned());
-        }
-        {
-            let sketches = probabilistic_read(
-                &self.inner.probabilistic.sketches,
-                "probabilistic sketch store",
-            );
-            candidates.extend(sketches.keys().cloned());
-        }
-        {
-            let filters = probabilistic_read(
-                &self.inner.probabilistic.filters,
-                "probabilistic filter store",
-            );
-            candidates.extend(filters.keys().cloned());
-        }
-        for coll in snapshot.collections {
-            let model = coll.declared_model.unwrap_or(coll.model);
-            if matches!(
-                model,
-                crate::catalog::CollectionModel::Hll
-                    | crate::catalog::CollectionModel::Sketch
-                    | crate::catalog::CollectionModel::Filter
-            ) || (coll.declared_model.is_none() && coll.entities <= 16)
-            {
-                candidates.insert(coll.name);
+
+        // 1. Canonical ADR 0087 single system collection `red.sketches.state`.
+        if let Some(manager) = store.get_collection(SKETCHES_STATE_COLLECTION) {
+            let mut latest_by_name: std::collections::BTreeMap<
+                String,
+                ((u64, u64, u64), String, Option<Vec<u8>>),
+            > = std::collections::BTreeMap::new();
+            manager.try_for_each_entity(usize::MAX, |entity| {
+                if !crate::storage::SegmentManager::scan_entity_visible(None, entity) {
+                    return true;
+                }
+                let EntityData::Row(row) = &entity.data else {
+                    return true;
+                };
+                let Some(Value::Text(name)) = row.get_field("key") else {
+                    return true;
+                };
+                let Some(Value::Text(kind)) = row.get_field(PROB_STATE_KIND_FIELD) else {
+                    return true;
+                };
+                let payload = match row.get_field("value") {
+                    Some(Value::Blob(bytes)) => Some(bytes.clone()),
+                    Some(Value::Null) => None,
+                    _ => return true,
+                };
+                let version = match row.get_field(PROB_STATE_VERSION_FIELD) {
+                    Some(Value::UnsignedInteger(v)) => *v,
+                    Some(Value::Integer(v)) if *v > 0 => *v as u64,
+                    _ => 0,
+                };
+                let id = entity.id.raw();
+                let order_key = (version, id & ((1u64 << 48) - 1), id);
+                let entry = latest_by_name.entry(name.to_string());
+                match entry {
+                    std::collections::btree_map::Entry::Vacant(slot) => {
+                        slot.insert((order_key, kind.to_string(), payload));
+                    }
+                    std::collections::btree_map::Entry::Occupied(mut slot) => {
+                        if order_key > slot.get().0 {
+                            slot.insert((order_key, kind.to_string(), payload));
+                        }
+                    }
+                }
+                true
+            })?;
+            for (name, (_, kind, payload)) in latest_by_name {
+                self.install_probabilistic_state(&kind, &name, payload.as_deref());
             }
         }
-        for coll_name in candidates {
-            let Some(manager) = store.get_collection(&coll_name) else {
+
+        // 2. Read-only legacy fallback for pre-ADR-0087 per-sketch collections.
+        let snapshot = db.catalog_model_snapshot();
+        for coll in snapshot.collections {
+            if coll.name == SKETCHES_STATE_COLLECTION || coll.declared_model.is_some() {
+                continue;
+            }
+            if coll.entities > 16 {
+                continue;
+            }
+            let Some(manager) = store.get_collection(&coll.name) else {
                 continue;
             };
             let mut latest: Option<((u64, u64, u64), String, Vec<u8>)> = None;
@@ -262,8 +291,6 @@ impl RedDBRuntime {
                     _ => 0,
                 };
                 let id = entity.id.raw();
-                // Prefer monotonic logical state version first, then monotonic
-                // cluster entity sequence (`id & ((1 << 48) - 1)`), then raw id.
                 let order_key = (version, id & ((1u64 << 48) - 1), id);
                 if latest.as_ref().is_none_or(|(prev, _, _)| order_key > *prev) {
                     latest = Some((order_key, kind.to_string(), bytes.clone()));
@@ -271,7 +298,9 @@ impl RedDBRuntime {
                 true
             })?;
             if let Some((_, kind, bytes)) = latest {
-                self.install_probabilistic_state(&kind, &coll_name, Some(&bytes));
+                if self.sketch_kind_for(&coll.name).is_none() {
+                    self.install_probabilistic_state(&kind, &coll.name, Some(&bytes));
+                }
             }
         }
         Ok(())
@@ -288,26 +317,12 @@ impl RedDBRuntime {
                         "probabilistic HLL store",
                     );
                     hlls.insert(name.to_string(), hll);
-                    if !matches!(
-                        self.inner
-                            .db
-                            .snapshot()
-                            .collection_contract(name)
-                            .map(|c| c.declared_model),
-                        Some(crate::catalog::CollectionModel::Hll)
-                    ) {
-                        let _ = self.create_probabilistic_catalog_entry(
-                            name,
-                            crate::catalog::CollectionModel::Hll,
-                        );
-                    }
                 }
             }
             ("hll", None) => {
                 let mut hlls =
                     probabilistic_write(&self.inner.probabilistic.hlls, "probabilistic HLL store");
                 hlls.remove(name);
-                let _ = self.drop_probabilistic_catalog_entry(name);
             }
             ("sketch", Some(raw)) => {
                 if let Some(sketch) =
@@ -318,19 +333,6 @@ impl RedDBRuntime {
                         "probabilistic sketch store",
                     );
                     sketches.insert(name.to_string(), sketch);
-                    if !matches!(
-                        self.inner
-                            .db
-                            .snapshot()
-                            .collection_contract(name)
-                            .map(|c| c.declared_model),
-                        Some(crate::catalog::CollectionModel::Sketch)
-                    ) {
-                        let _ = self.create_probabilistic_catalog_entry(
-                            name,
-                            crate::catalog::CollectionModel::Sketch,
-                        );
-                    }
                 }
             }
             ("sketch", None) => {
@@ -339,7 +341,6 @@ impl RedDBRuntime {
                     "probabilistic sketch store",
                 );
                 sketches.remove(name);
-                let _ = self.drop_probabilistic_catalog_entry(name);
             }
             ("filter", Some(raw)) => {
                 if let Some(filter) =
@@ -350,19 +351,6 @@ impl RedDBRuntime {
                         "probabilistic filter store",
                     );
                     filters.insert(name.to_string(), filter);
-                    if !matches!(
-                        self.inner
-                            .db
-                            .snapshot()
-                            .collection_contract(name)
-                            .map(|c| c.declared_model),
-                        Some(crate::catalog::CollectionModel::Filter)
-                    ) {
-                        let _ = self.create_probabilistic_catalog_entry(
-                            name,
-                            crate::catalog::CollectionModel::Filter,
-                        );
-                    }
                 }
             }
             ("filter", None) => {
@@ -371,10 +359,86 @@ impl RedDBRuntime {
                     "probabilistic filter store",
                 );
                 filters.remove(name);
-                let _ = self.drop_probabilistic_catalog_entry(name);
             }
             _ => {}
         }
+    }
+
+    /// Return the sketch kind (`"hll"`, `"sketch"`, `"filter"`) if a live
+    /// standalone sketch with `name` exists in `red.sketches`.
+    pub(crate) fn sketch_kind_for(&self, name: &str) -> Option<&'static str> {
+        if probabilistic_read(&self.inner.probabilistic.hlls, "probabilistic HLL store")
+            .contains_key(name)
+        {
+            return Some("hll");
+        }
+        if probabilistic_read(
+            &self.inner.probabilistic.sketches,
+            "probabilistic sketch store",
+        )
+        .contains_key(name)
+        {
+            return Some("sketch");
+        }
+        if probabilistic_read(
+            &self.inner.probabilistic.filters,
+            "probabilistic filter store",
+        )
+        .contains_key(name)
+        {
+            return Some("filter");
+        }
+        None
+    }
+
+    /// Snapshot all live standalone sketches for the `red.sketches` virtual view.
+    pub(crate) fn list_sketch_entries(&self) -> Vec<(String, &'static str, u64, u64, String)> {
+        let mut out = Vec::new();
+        {
+            let hlls =
+                probabilistic_read(&self.inner.probabilistic.hlls, "probabilistic HLL store");
+            for (name, hll) in hlls.iter() {
+                out.push((
+                    name.clone(),
+                    "hll",
+                    hll.count(),
+                    hll.memory_bytes() as u64,
+                    format!("precision={}", hll.precision()),
+                ));
+            }
+        }
+        {
+            let sketches = probabilistic_read(
+                &self.inner.probabilistic.sketches,
+                "probabilistic sketch store",
+            );
+            for (name, sketch) in sketches.iter() {
+                out.push((
+                    name.clone(),
+                    "sketch",
+                    sketch.total(),
+                    sketch.memory_bytes() as u64,
+                    format!("width={},depth={}", sketch.width(), sketch.depth()),
+                ));
+            }
+        }
+        {
+            let filters = probabilistic_read(
+                &self.inner.probabilistic.filters,
+                "probabilistic filter store",
+            );
+            for (name, filter) in filters.iter() {
+                out.push((
+                    name.clone(),
+                    "filter",
+                    filter.count() as u64,
+                    filter.memory_bytes() as u64,
+                    format!("capacity={}", filter.capacity()),
+                ));
+            }
+        }
+        out.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(right.1)));
+        out
     }
 
     /// Synchronize replica / hot-mirror in-memory auxiliary state and collection
@@ -442,10 +506,20 @@ impl RedDBRuntime {
             }
             return;
         }
-        if let (Some(Value::Text(kind)), Some(Value::Blob(bytes))) =
-            (row.get_field(PROB_STATE_KIND_FIELD), row.get_field("value"))
-        {
-            self.install_probabilistic_state(kind, collection, Some(bytes));
+        if let Some(Value::Text(kind)) = row.get_field(PROB_STATE_KIND_FIELD) {
+            let sketch_name = match row.get_field("key") {
+                Some(Value::Text(key)) => key.as_ref(),
+                _ => collection,
+            };
+            match row.get_field("value") {
+                Some(Value::Blob(bytes)) => {
+                    self.install_probabilistic_state(kind, sketch_name, Some(bytes));
+                }
+                Some(Value::Null) => {
+                    self.install_probabilistic_state(kind, sketch_name, None);
+                }
+                _ => {}
+            }
             return;
         }
         if row.get_field("key").is_some()
@@ -580,31 +654,55 @@ impl RedDBRuntime {
         Ok(())
     }
 
+    fn ensure_sketches_state_collection(&self) -> RedDBResult<()> {
+        let db = self.inner.db.snapshot();
+        let store = db.store();
+        if store.get_collection(SKETCHES_STATE_COLLECTION).is_none() {
+            store
+                .create_collection(SKETCHES_STATE_COLLECTION)
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        }
+        if db.collection_contract(SKETCHES_STATE_COLLECTION).is_none() {
+            db.save_collection_contract(sketches_state_collection_contract())
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            db.persist_metadata()
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        }
+        Ok(())
+    }
+
     fn persist_probabilistic_collection_state(
         &self,
         kind_tag: &str,
         name: &str,
         bytes: &[u8],
     ) -> RedDBResult<()> {
+        self.write_sketch_state_row(kind_tag, name, Some(bytes))
+    }
+
+    fn drop_probabilistic_collection_state(&self, kind_tag: &str, name: &str) -> RedDBResult<()> {
+        if self.has_cluster_coordinator() || self.primary_replication().is_some() {
+            // Write a monotonic tombstone row so RF=3 mirrors / replicas drop
+            // the sketch from memory cleanly via `sync_replicated_aux_state`.
+            self.write_sketch_state_row(kind_tag, name, None)
+        } else {
+            self.delete_sketch_state_rows(name)?;
+            Ok(())
+        }
+    }
+
+    fn delete_sketch_state_rows(&self, name: &str) -> RedDBResult<u64> {
         let store = self.inner.db.snapshot().store();
-        let manager = match store.get_collection(name) {
-            Some(manager) => manager,
-            None => {
-                let Some(model) = prob_model_for_kind_tag(kind_tag) else {
-                    return Ok(());
-                };
-                self.create_probabilistic_catalog_entry(name, model)?;
-                let Some(manager) = self.inner.db.snapshot().store().get_collection(name) else {
-                    return Ok(());
-                };
-                manager
-            }
+        let Some(manager) = store.get_collection(SKETCHES_STATE_COLLECTION) else {
+            return Ok(0);
         };
         let mut old_ids = Vec::new();
         let mut max_version = 0u64;
         manager.try_for_each_entity(usize::MAX, |entity| {
             if let EntityData::Row(row) = &entity.data {
-                if row.get_field(PROB_STATE_KIND_FIELD).is_some() {
+                if row.get_field(PROB_STATE_KIND_FIELD).is_some()
+                    && matches!(row.get_field("key"), Some(Value::Text(k)) if k.as_ref() == name)
+                {
                     let version = match row.get_field(PROB_STATE_VERSION_FIELD) {
                         Some(Value::UnsignedInteger(v)) => *v,
                         Some(Value::Integer(v)) if *v > 0 => *v as u64,
@@ -617,19 +715,35 @@ impl RedDBRuntime {
             true
         })?;
         for id in old_ids {
-            store.delete(name, id)?;
+            store.delete(SKETCHES_STATE_COLLECTION, id)?;
             self.cdc_emit(
                 crate::replication::cdc::ChangeOperation::Delete,
-                name,
+                SKETCHES_STATE_COLLECTION,
                 id.raw(),
                 "probabilistic_state",
             )?;
         }
+        Ok(max_version)
+    }
+
+    fn write_sketch_state_row(
+        &self,
+        kind_tag: &str,
+        name: &str,
+        bytes: Option<&[u8]>,
+    ) -> RedDBResult<()> {
+        self.ensure_sketches_state_collection()?;
+        let max_version = self.delete_sketch_state_rows(name)?;
         let next_version = max_version.saturating_add(1);
+        let store = self.inner.db.snapshot().store();
+        let value_field = match bytes {
+            Some(raw) => Value::Blob(raw.to_vec()),
+            None => Value::Null,
+        };
         let entity = UnifiedEntity::new(
             EntityId::new(0),
             EntityKind::TableRow {
-                table: std::sync::Arc::from(name),
+                table: std::sync::Arc::from(SKETCHES_STATE_COLLECTION),
                 row_id: 0,
             },
             EntityData::Row(crate::storage::RowData {
@@ -645,7 +759,7 @@ impl RedDBRuntime {
                             PROB_STATE_VERSION_FIELD.to_string(),
                             Value::UnsignedInteger(next_version),
                         ),
-                        ("value".to_string(), Value::Blob(bytes.to_vec())),
+                        ("value".to_string(), value_field),
                     ]
                     .into_iter()
                     .collect(),
@@ -654,11 +768,11 @@ impl RedDBRuntime {
             }),
         );
         let id = store
-            .insert_auto(name, entity)
+            .insert_auto(SKETCHES_STATE_COLLECTION, entity)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
         self.cdc_emit(
             crate::replication::cdc::ChangeOperation::Insert,
-            name,
+            SKETCHES_STATE_COLLECTION,
             id.raw(),
             "probabilistic_state",
         )?;
@@ -704,7 +818,9 @@ impl RedDBRuntime {
             };
             if !present {
                 self.append_probabilistic_drop_delta(kind, &name)?;
-                let _ = self.drop_probabilistic_catalog_entry(&name);
+                if let Some(kind_tag) = prob_kind_tag_for_wal_kind(kind) {
+                    let _ = self.drop_probabilistic_collection_state(kind_tag, &name);
+                }
                 self.cleanup_legacy_probabilistic_config_key(prefix, &name)?;
             }
         }
@@ -943,7 +1059,9 @@ impl RedDBRuntime {
                 self.cleanup_legacy_probabilistic_config_key(prefix, &name)?;
             } else {
                 self.append_probabilistic_drop_delta(kind, &name)?;
-                let _ = self.drop_probabilistic_catalog_entry(&name);
+                if let Some(kind_tag) = prob_kind_tag_for_wal_kind(kind) {
+                    let _ = self.drop_probabilistic_collection_state(kind_tag, &name);
+                }
                 self.cleanup_legacy_probabilistic_config_key(prefix, &name)?;
             }
         }
@@ -1091,56 +1209,6 @@ impl RedDBRuntime {
         Ok(())
     }
 
-    fn create_probabilistic_catalog_entry(
-        &self,
-        name: &str,
-        model: crate::catalog::CollectionModel,
-    ) -> RedDBResult<()> {
-        let store = self.inner.db.snapshot().store();
-        store
-            .create_collection(name)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        self.inner
-            .db
-            .snapshot()
-            .save_collection_contract(probabilistic_collection_contract(name, model))
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        if let Some(tenant_id) = crate::runtime::impl_core::current_tenant() {
-            store.set_config_tree(
-                &format!("collection_tenants.{name}"),
-                &crate::serde_json::Value::String(tenant_id),
-            );
-        }
-        self.inner
-            .db
-            .snapshot()
-            .persist_metadata()
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        self.invalidate_result_cache();
-        Ok(())
-    }
-
-    fn drop_probabilistic_catalog_entry(&self, name: &str) -> RedDBResult<()> {
-        let store = self.inner.db.snapshot().store();
-        if store.get_collection(name).is_some() {
-            store
-                .drop_collection(name)
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        }
-        self.inner
-            .db
-            .snapshot()
-            .remove_collection_contract(name)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        self.inner
-            .db
-            .snapshot()
-            .persist_metadata()
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        self.invalidate_result_cache();
-        Ok(())
-    }
-
     pub(crate) fn execute_probabilistic_select(
         &self,
         query: &TableQuery,
@@ -1155,15 +1223,25 @@ impl RedDBRuntime {
             }
         }
 
-        let Some(actual_model) = self
-            .inner
-            .db
-            .snapshot()
-            .collection_contract(&query.table)
-            .map(|contract| contract.declared_model)
-        else {
+        let Some(actual_kind) = self.sketch_kind_for(&query.table) else {
             return if read_projections.is_empty() {
                 Ok(None)
+            } else if let Some(contract) =
+                self.inner.db.snapshot().collection_contract(&query.table)
+            {
+                let projection = &read_projections[0];
+                let expected = match projection {
+                    ProbabilisticReadProjection::Cardinality { .. } => "hll",
+                    ProbabilisticReadProjection::Freq { .. } => "sketch",
+                    ProbabilisticReadProjection::Contains { .. } => "filter",
+                };
+                Err(RedDBError::Query(format!(
+                    "{} is only supported for {} collections; '{}' is {}",
+                    probabilistic_projection_form(projection),
+                    expected,
+                    query.table,
+                    crate::runtime::ddl::polymorphic_resolver::model_name(contract.declared_model)
+                )))
             } else {
                 Err(RedDBError::NotFound(format!(
                     "probabilistic collection '{}' not found",
@@ -1172,24 +1250,14 @@ impl RedDBRuntime {
             };
         };
 
-        let is_probabilistic_model = matches!(
-            actual_model,
-            crate::catalog::CollectionModel::Hll
-                | crate::catalog::CollectionModel::Sketch
-                | crate::catalog::CollectionModel::Filter
-        );
         if read_projections.is_empty() {
-            return if is_probabilistic_model {
-                Err(RedDBError::Query(format!(
-                    "probabilistic collection '{}' supports SELECT CARDINALITY, FREQ(...), or CONTAINS(...) read forms",
-                    query.table
-                )))
-            } else {
-                Ok(None)
-            };
+            return Err(RedDBError::Query(format!(
+                "probabilistic collection '{}' supports SELECT CARDINALITY, FREQ(...), or CONTAINS(...) read forms",
+                query.table
+            )));
         }
 
-        validate_probabilistic_read_model(&query.table, actual_model, &read_projections)?;
+        validate_probabilistic_read_kind(&query.table, actual_kind, &read_projections)?;
         let (columns, record) =
             self.materialize_probabilistic_select_row(&query.table, &read_projections)?;
         let mut result = UnifiedResult::with_columns(columns);
@@ -1276,11 +1344,18 @@ impl RedDBRuntime {
                         "HLL precision must be between 4 and 18, got {precision}"
                     ))
                 })?;
-                if persist_legacy {
-                    self.create_probabilistic_catalog_entry(
-                        name,
-                        crate::catalog::CollectionModel::Hll,
-                    )?;
+                if self
+                    .inner
+                    .db
+                    .snapshot()
+                    .store()
+                    .get_collection(name)
+                    .is_some()
+                {
+                    return Err(RedDBError::InvalidOperation(format!(
+                        "collection '{}' already exists",
+                        name
+                    )));
                 }
                 if persist_legacy {
                     self.append_probabilistic_snapshot_delta(
@@ -1288,15 +1363,8 @@ impl RedDBRuntime {
                         name,
                         hll.as_bytes().to_vec(),
                     )?;
-                }
-                if persist_legacy && !self.has_cluster_coordinator() {
-                    // Cluster DDL runs independently on every node; never insert
-                    // an unreplicated local empty row into the replicated range
-                    // collection during CREATE (mirrors would accumulate orphan
-                    // empty rows with divergent local EntityIds). In standalone
-                    // and primary-replica modes, store the initial empty state
-                    // directly in the HLL's own collection (never `red.config`).
                     self.persist_probabilistic_collection_state("hll", name, hll.as_bytes())?;
+                    self.invalidate_result_cache();
                 }
                 hlls.insert(name.clone(), hll);
                 Ok(RuntimeQueryResult::ok_message(
@@ -1511,13 +1579,10 @@ impl RedDBRuntime {
                     .lock()
                     .insert((PROB_WAL_KIND_HLL, name.clone()));
                 if persist_legacy {
-                    self.drop_probabilistic_catalog_entry(name)?;
-                }
-                if persist_legacy {
+                    self.drop_probabilistic_collection_state("hll", name)?;
                     self.append_probabilistic_drop_delta(PROB_WAL_KIND_HLL, name)?;
-                }
-                if persist_legacy {
                     self.cleanup_legacy_probabilistic_config_key(PROB_HLL_STATE_PREFIX, name)?;
+                    self.invalidate_result_cache();
                 }
                 Ok(RuntimeQueryResult::ok_message(
                     raw_query.to_string(),
@@ -1548,11 +1613,18 @@ impl RedDBRuntime {
                         name
                     )));
                 }
-                if persist_legacy {
-                    self.create_probabilistic_catalog_entry(
-                        name,
-                        crate::catalog::CollectionModel::Sketch,
-                    )?;
+                if self
+                    .inner
+                    .db
+                    .snapshot()
+                    .store()
+                    .get_collection(name)
+                    .is_some()
+                {
+                    return Err(RedDBError::InvalidOperation(format!(
+                        "collection '{}' already exists",
+                        name
+                    )));
                 }
                 let sketch = crate::storage::primitives::count_min_sketch::CountMinSketch::new(
                     *width, *depth,
@@ -1563,13 +1635,12 @@ impl RedDBRuntime {
                         name,
                         sketch.as_bytes(),
                     )?;
-                }
-                if persist_legacy && !self.has_cluster_coordinator() {
                     self.persist_probabilistic_collection_state(
                         "sketch",
                         name,
                         &sketch.as_bytes(),
                     )?;
+                    self.invalidate_result_cache();
                 }
                 sketches.insert(name.clone(), sketch);
                 Ok(RuntimeQueryResult::ok_message(
@@ -1732,13 +1803,10 @@ impl RedDBRuntime {
                     .lock()
                     .insert((PROB_WAL_KIND_SKETCH, name.clone()));
                 if persist_legacy {
-                    self.drop_probabilistic_catalog_entry(name)?;
-                }
-                if persist_legacy {
+                    self.drop_probabilistic_collection_state("sketch", name)?;
                     self.append_probabilistic_drop_delta(PROB_WAL_KIND_SKETCH, name)?;
-                }
-                if persist_legacy {
                     self.cleanup_legacy_probabilistic_config_key(PROB_SKETCH_STATE_PREFIX, name)?;
+                    self.invalidate_result_cache();
                 }
                 Ok(RuntimeQueryResult::ok_message(
                     raw_query.to_string(),
@@ -1767,11 +1835,18 @@ impl RedDBRuntime {
                         name
                     )));
                 }
-                if persist_legacy {
-                    self.create_probabilistic_catalog_entry(
-                        name,
-                        crate::catalog::CollectionModel::Filter,
-                    )?;
+                if self
+                    .inner
+                    .db
+                    .snapshot()
+                    .store()
+                    .get_collection(name)
+                    .is_some()
+                {
+                    return Err(RedDBError::InvalidOperation(format!(
+                        "collection '{}' already exists",
+                        name
+                    )));
                 }
                 let filter =
                     crate::storage::primitives::cuckoo_filter::CuckooFilter::new(*capacity);
@@ -1781,13 +1856,12 @@ impl RedDBRuntime {
                         name,
                         filter.as_bytes(),
                     )?;
-                }
-                if persist_legacy && !self.has_cluster_coordinator() {
                     self.persist_probabilistic_collection_state(
                         "filter",
                         name,
                         &filter.as_bytes(),
                     )?;
+                    self.invalidate_result_cache();
                 }
                 filters.insert(name.clone(), filter);
                 Ok(RuntimeQueryResult::ok_message(
@@ -1946,13 +2020,10 @@ impl RedDBRuntime {
                     .lock()
                     .insert((PROB_WAL_KIND_FILTER, name.clone()));
                 if persist_legacy {
-                    self.drop_probabilistic_catalog_entry(name)?;
-                }
-                if persist_legacy {
+                    self.drop_probabilistic_collection_state("filter", name)?;
                     self.append_probabilistic_drop_delta(PROB_WAL_KIND_FILTER, name)?;
-                }
-                if persist_legacy {
                     self.cleanup_legacy_probabilistic_config_key(PROB_FILTER_STATE_PREFIX, name)?;
+                    self.invalidate_result_cache();
                 }
                 Ok(RuntimeQueryResult::ok_message(
                     raw_query.to_string(),
@@ -2024,24 +2095,24 @@ fn sketch_add_operands(mut operands: Vec<Vec<u8>>) -> RedDBResult<(Vec<u8>, u64)
     Ok((operands.remove(0), u64::from_le_bytes(count_array)))
 }
 
-fn validate_probabilistic_read_model(
+fn validate_probabilistic_read_kind(
     collection: &str,
-    actual_model: crate::catalog::CollectionModel,
+    actual_kind: &str,
     projections: &[ProbabilisticReadProjection],
 ) -> RedDBResult<()> {
     for projection in projections {
-        let expected_model = match projection {
-            ProbabilisticReadProjection::Cardinality { .. } => crate::catalog::CollectionModel::Hll,
-            ProbabilisticReadProjection::Freq { .. } => crate::catalog::CollectionModel::Sketch,
-            ProbabilisticReadProjection::Contains { .. } => crate::catalog::CollectionModel::Filter,
+        let expected_kind = match projection {
+            ProbabilisticReadProjection::Cardinality { .. } => "hll",
+            ProbabilisticReadProjection::Freq { .. } => "sketch",
+            ProbabilisticReadProjection::Contains { .. } => "filter",
         };
-        if actual_model != expected_model {
+        if actual_kind != expected_kind {
             return Err(RedDBError::Query(format!(
                 "{} is only supported for {} collections; '{}' is {}",
                 probabilistic_projection_form(projection),
-                crate::runtime::ddl::polymorphic_resolver::model_name(expected_model),
+                expected_kind,
                 collection,
-                crate::runtime::ddl::polymorphic_resolver::model_name(actual_model)
+                actual_kind
             )));
         }
     }
