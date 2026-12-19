@@ -1455,6 +1455,7 @@ struct RuntimeInner {
     logical_allocated_lsn: std::sync::atomic::AtomicU64,
     pending_outbox_lsns: parking_lot::Mutex<std::collections::BTreeSet<u64>>,
     pending_outbox_cv: parking_lot::Condvar,
+    outbox_tracker: parking_lot::Mutex<transactional_replication::PrimaryOutboxTracker>,
     /// Transaction-scoped table UPDATE CLAIM ownership.
     ///
     /// Keyed by `(collection, logical_row_id)` and valued by connection id.
