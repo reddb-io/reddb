@@ -51,6 +51,19 @@ pub(crate) struct SinglePkStripePlan {
     pub(crate) pk_hash_pocket: String,
 }
 
+pub(crate) enum ClusterFastKey {
+    TableValue {
+        table: String,
+        value: Value,
+        is_write: bool,
+    },
+    KvKey {
+        collection: String,
+        key: String,
+        is_write: bool,
+    },
+}
+
 pub(crate) struct FastParamInsertPlan {
     pub(crate) table: String,
     pub(crate) table_arc: Arc<str>,
@@ -770,6 +783,121 @@ impl RedDBRuntime {
                 }
             }
         }
+        None
+    }
+
+    /// Zero-parse shard-key extraction for cluster routing (`M-08` Part 3B).
+    ///
+    /// Reuses the compiled DDL-epoch-validated [`FastParamInsertPlan`] and
+    /// [`FastPointLookupPlan`] caches (plus simple `KV GET`/`KV PUT` target
+    /// parsing) so cluster routers and owners skip full `parse_multi` +
+    /// `user_params::bind` + AST cloning on hot single-key SQL/KV operations
+    /// and execute straight on `try_fast_param_insert` / `try_fast_param_indexed_lookup`.
+    pub(crate) fn try_classify_cluster_fast_key<F>(
+        &self,
+        sql: &str,
+        params: &[Value],
+        shard_col_lookup: &F,
+    ) -> Option<ClusterFastKey>
+    where
+        F: Fn(&str) -> String,
+    {
+        let trimmed = sql.trim_start();
+        let bytes = trimmed.as_bytes();
+        if !params.is_empty() && bytes.len() >= 12 && bytes[..6].eq_ignore_ascii_case(b"INSERT") {
+            let plan = self.resolve_fast_param_insert_plan(sql)?;
+            if params.len() != plan.expected_param_count {
+                return None;
+            }
+            let shard_col = shard_col_lookup(&plan.table);
+            if shard_col == "__doc_id" {
+                return None;
+            }
+            let col_idx = plan
+                .column_names
+                .iter()
+                .position(|c| c.eq_ignore_ascii_case(&shard_col))
+                .unwrap_or(0);
+            let value = match plan.cells.get(col_idx)? {
+                FastInsertCell::Param(idx) => params.get(*idx)?.clone(),
+                FastInsertCell::Literal(val) => val.clone(),
+            };
+            return Some(ClusterFastKey::TableValue {
+                table: plan.table.clone(),
+                value,
+                is_write: true,
+            });
+        }
+
+        if bytes.len() >= 16 && bytes[..6].eq_ignore_ascii_case(b"SELECT") {
+            if params.len() == 1 {
+                let plan = self.resolve_fast_point_lookup_plan(sql)?;
+                let shard_col = shard_col_lookup(&plan.table);
+                if plan
+                    .expected_row_schema
+                    .get(plan.filter_col_idx)
+                    .is_some_and(|c| c.eq_ignore_ascii_case(&shard_col))
+                {
+                    return Some(ClusterFastKey::TableValue {
+                        table: plan.table.clone(),
+                        value: params[0].clone(),
+                        is_write: false,
+                    });
+                }
+                return None;
+            }
+            if params.is_empty() {
+                let (template, literal_val) = split_trailing_int_eq_literal(sql)?;
+                let plan = self.resolve_fast_point_lookup_plan(&template)?;
+                let shard_col = shard_col_lookup(&plan.table);
+                if plan
+                    .expected_row_schema
+                    .get(plan.filter_col_idx)
+                    .is_some_and(|c| c.eq_ignore_ascii_case(&shard_col))
+                {
+                    return Some(ClusterFastKey::TableValue {
+                        table: plan.table.clone(),
+                        value: literal_val,
+                        is_write: false,
+                    });
+                }
+                return None;
+            }
+        }
+
+        if params.is_empty() && bytes.len() >= 9 && bytes[..3].eq_ignore_ascii_case(b"KV ") {
+            let clean = trimmed.trim().trim_end_matches(';').trim_end();
+            if clean.contains(';') {
+                return None;
+            }
+            let rest = clean[3..].trim_start();
+            let rest_bytes = rest.as_bytes();
+            if rest_bytes.len() > 4 && rest_bytes[..4].eq_ignore_ascii_case(b"GET ") {
+                let (collection, key) = parse_simple_kv_target(rest[4..].trim())?;
+                return Some(ClusterFastKey::KvKey {
+                    collection: collection.to_string(),
+                    key: key.to_string(),
+                    is_write: false,
+                });
+            }
+            if rest_bytes.len() > 4 && rest_bytes[..4].eq_ignore_ascii_case(b"PUT ") {
+                let body = rest[4..].trim();
+                let eq_pos = body.find('=')?;
+                let (collection, key) = parse_simple_kv_target(body[..eq_pos].trim())?;
+                let val_part = body[eq_pos + 1..].trim();
+                if val_part.len() >= 2 && val_part.starts_with('\'') && val_part.ends_with('\'') {
+                    let inner = &val_part[1..val_part.len() - 1];
+                    if !inner.contains('\'') && !inner.contains('\\') {
+                        return Some(ClusterFastKey::KvKey {
+                            collection: collection.to_string(),
+                            key: key.to_string(),
+                            is_write: true,
+                        });
+                    }
+                }
+            }
+        }
+
         None
     }
 
@@ -2595,7 +2723,9 @@ impl RedDBRuntime {
             return None;
         }
         #[cfg(not(target_family = "wasm"))]
-        if self.cluster_coordinator().is_some() {
+        if self.cluster_coordinator().is_some()
+            && !crate::cluster::live_coordinator::in_cluster_local_exec()
+        {
             return None;
         }
         if crate::runtime::query_budget::request_cancelled() {
@@ -2672,7 +2802,9 @@ impl RedDBRuntime {
             return None;
         }
         #[cfg(not(target_family = "wasm"))]
-        if self.cluster_coordinator().is_some() {
+        if self.cluster_coordinator().is_some()
+            && !crate::cluster::live_coordinator::in_cluster_local_exec()
+        {
             return None;
         }
         if crate::runtime::query_budget::request_cancelled() {

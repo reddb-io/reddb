@@ -6337,9 +6337,8 @@ impl LiveClusterCoordinator {
                     && !local_only
                     && incoming_hops == 0
                     && policy.forwarding_enabled();
-                let read_until = (can_retry_transition
-                    && !is_write
-                    && matches!(
+                let is_coalesceable_read_kind = parsed_expr.is_none()
+                    || matches!(
                         parsed_expr,
                         Some(
                             QueryExpr::Table(_)
@@ -6349,21 +6348,12 @@ impl LiveClusterCoordinator {
                                 | QueryExpr::QueueSelect(_)
                                 | QueryExpr::ProbabilisticCommand(_)
                         )
-                    ))
-                .then(|| self.read_reassignment_deadline());
+                    );
+                let read_until = (can_retry_transition && !is_write && is_coalesceable_read_kind)
+                    .then(|| self.read_reassignment_deadline());
                 let coalesce_params_json = if !is_write
                     && !in_transaction
-                    && matches!(
-                        parsed_expr,
-                        Some(
-                            QueryExpr::Table(_)
-                                | QueryExpr::KvCommand(_)
-                                | QueryExpr::ConfigCommand(_)
-                                | QueryExpr::QueueCommand(_)
-                                | QueryExpr::QueueSelect(_)
-                                | QueryExpr::ProbabilisticCommand(_)
-                        )
-                    )
+                    && is_coalesceable_read_kind
                     && read_coalescer::is_sql_coalesceable(sql)
                 {
                     encode_values_json(params).ok()
@@ -11016,6 +11006,44 @@ where
     F: Fn(&str) -> String,
     B: Fn(&str) -> Option<u64>,
 {
+    if preparsed_expr.is_none() {
+        if let Some(fast) = runtime.try_classify_cluster_fast_key(sql, params, &shard_col_lookup) {
+            match fast {
+                crate::runtime::ClusterFastKey::TableValue {
+                    table,
+                    value,
+                    is_write,
+                } if !is_system_collection(&table) => {
+                    let shard_key =
+                        value_to_shard_key_bytes_bucketed(&value, time_bucket_lookup(&table));
+                    return (
+                        ClusterStatement::SingleKeyOp {
+                            collection: table,
+                            shard_key,
+                            is_write,
+                        },
+                        None,
+                    );
+                }
+                crate::runtime::ClusterFastKey::KvKey {
+                    collection,
+                    key,
+                    is_write,
+                } if !is_system_collection(&collection) => {
+                    return (
+                        ClusterStatement::SingleKeyOp {
+                            collection,
+                            shard_key: key.into_bytes(),
+                            is_write,
+                        },
+                        None,
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
     let bound_expr = if let Some(expr) = preparsed_expr {
         expr.clone()
     } else {
@@ -17117,5 +17145,155 @@ mod tests {
         assert_eq!(coord.local_range_applied_lsn("m_b", 2), 2);
         drop(tx);
         srv.abort();
+    }
+
+    #[test]
+    fn cluster_zero_parse_fast_path_executes_param_insert_and_point_lookup_with_cdc() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let opts = crate::api::RedDBOptions::persistent(dir.path().join("fast_cluster.rdb"))
+            .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
+        let rt = RedDBRuntime::with_options(opts).expect("runtime");
+        rt.execute_query("CREATE TABLE fp_cluster (id BIGINT PRIMARY KEY, val TEXT NOT NULL)")
+            .expect("create table");
+
+        // Verify zero-parse classifier produces `parsed_expr == None` for
+        // parameterized INSERT, parameterized SELECT, and literal SELECT.
+        let insert_sql = "INSERT INTO fp_cluster (id, val) VALUES ($1, $2)";
+        let (stmt, expr) = classify_cluster_query_with_expr(
+            &rt,
+            insert_sql,
+            &[Value::BigInt(42), Value::text("hello")],
+            None,
+            |_| "id".to_string(),
+            |_| None,
+        );
+        assert!(
+            expr.is_none(),
+            "parameterized INSERT should use zero-parse fast classifier"
+        );
+        assert!(matches!(
+            stmt,
+            ClusterStatement::SingleKeyOp {
+                ref collection,
+                ref shard_key,
+                is_write: true,
+            } if collection == "fp_cluster" && shard_key == b"42"
+        ));
+
+        let select_param_sql = "SELECT id, val FROM fp_cluster WHERE id = $1";
+        let (stmt, expr) = classify_cluster_query_with_expr(
+            &rt,
+            select_param_sql,
+            &[Value::BigInt(42)],
+            None,
+            |_| "id".to_string(),
+            |_| None,
+        );
+        assert!(
+            expr.is_none(),
+            "parameterized SELECT should use zero-parse fast classifier"
+        );
+        assert!(matches!(
+            stmt,
+            ClusterStatement::SingleKeyOp {
+                ref collection,
+                ref shard_key,
+                is_write: false,
+            } if collection == "fp_cluster" && shard_key == b"42"
+        ));
+
+        let select_lit_sql = "SELECT id, val FROM fp_cluster WHERE id = 42";
+        let (stmt, expr) = classify_cluster_query_with_expr(
+            &rt,
+            select_lit_sql,
+            &[],
+            None,
+            |_| "id".to_string(),
+            |_| None,
+        );
+        assert!(
+            expr.is_none(),
+            "literal integer point SELECT should use zero-parse fast classifier"
+        );
+        assert!(matches!(
+            stmt,
+            ClusterStatement::SingleKeyOp {
+                ref collection,
+                ref shard_key,
+                is_write: false,
+            } if collection == "fp_cluster" && shard_key == b"42"
+        ));
+
+        // Attach a live single-node cluster coordinator and confirm that
+        // executing inside `LocalExecGuard` routes through `runtime-dml-fast`
+        // AND emits CDC events for mirror replication!
+        let handle = tokio::runtime::Runtime::new().expect("tokio rt");
+        let sup_cfg = crate::replication::supervisor::SupervisorConfig::from_failover_profile(
+            "n1",
+            "http://127.0.0.1:19991",
+            vec![crate::replication::supervisor::SupervisorPeer::data(
+                "n1",
+                "http://127.0.0.1:19991",
+            )],
+            crate::replication::FailoverProfile::AGGRESSIVE,
+        )
+        .with_mode(crate::replication::supervisor::SupervisorMode::ShardedCluster);
+        let sup = crate::replication::supervisor::SupervisorNode::new_data(rt.clone(), sup_cfg);
+        let coord = LiveClusterCoordinator::new(
+            ClusterConfig::new("test", "n1", "127.0.0.1:19991", "", "", vec![]),
+            Arc::clone(&sup),
+        );
+        coord
+            .attach_runtime(rt.clone(), handle.handle().clone())
+            .expect("attach runtime");
+        rt.attach_cluster_coordinator(Arc::clone(&coord));
+        handle
+            .block_on(coord.ensure_collection_placed("fp_cluster", "id"))
+            .expect("place collection");
+
+        let cdc_before = rt.cdc_current_lsn();
+        let ins_res = coord
+            .intercept_query_with_expr(
+                insert_sql,
+                &[Value::BigInt(42), Value::text("hello")],
+                None,
+                None,
+                0,
+                false,
+            )
+            .expect("cluster fast param insert")
+            .expect("intercepted by cluster coordinator");
+        assert_eq!(ins_res.affected_rows, 1);
+        assert_eq!(
+            ins_res.engine, "runtime-dml-fast",
+            "cluster local single-key insert must execute via try_fast_param_insert"
+        );
+        let cdc_events = rt.cdc_poll(cdc_before, 16);
+        assert!(
+            cdc_events
+                .iter()
+                .any(|e| e.collection == "fp_cluster" && e.operation == ChangeOperation::Insert),
+            "fast-path cluster insert must still emit CDC for mirror replication"
+        );
+
+        let sel_param = coord
+            .intercept_query_with_expr(select_param_sql, &[Value::BigInt(42)], None, None, 0, false)
+            .expect("cluster fast param select")
+            .expect("intercepted by cluster coordinator");
+        assert_eq!(sel_param.result.records.len(), 1);
+        assert_eq!(
+            sel_param.result.records[0].get("val"),
+            Some(&Value::text("hello"))
+        );
+
+        let sel_lit = coord
+            .intercept_query_with_expr(select_lit_sql, &[], None, None, 0, false)
+            .expect("cluster fast literal select")
+            .expect("intercepted by cluster coordinator");
+        assert_eq!(sel_lit.result.records.len(), 1);
+        assert_eq!(
+            sel_lit.result.records[0].get("val"),
+            Some(&Value::text("hello"))
+        );
     }
 }
