@@ -469,12 +469,18 @@ pub fn fold_insert_template_value(expr: Expr) -> Result<Value, String> {
 
 pub fn effective_insert_rows(query: &InsertQuery) -> Result<Vec<Vec<Value>>, String> {
     if !query.value_exprs.is_empty() {
-        return query
-            .value_exprs
-            .iter()
-            .cloned()
-            .map(|row| row.into_iter().map(fold_expr_to_value).collect())
-            .collect();
+        let mut rows = Vec::with_capacity(query.value_exprs.len());
+        for row in &query.value_exprs {
+            let mut vals = Vec::with_capacity(row.len());
+            for expr in row {
+                match expr {
+                    Expr::Literal { value, .. } => vals.push(value.clone()),
+                    other => vals.push(fold_expr_to_value(other.clone())?),
+                }
+            }
+            rows.push(vals);
+        }
+        return Ok(rows);
     }
     Ok(query.values.clone())
 }

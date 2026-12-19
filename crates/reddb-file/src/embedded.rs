@@ -1479,7 +1479,11 @@ fn append_file(
     };
     let sb_checksum = write_superblock_copy_checked(file, &next_superblock)?;
     crash_inject("wal_after_superblock_write");
-    file.sync_all()?;
+    // File length never changes during circular WAL append (both superblock
+    // copies and the WAL ring are preallocated on create/checkpoint), so
+    // `sync_data` guarantees full superblock durability without an extra
+    // filesystem inode metadata barrier.
+    file.sync_data()?;
     crash_inject("wal_after_superblock_sync");
     let next_open = if skip_readback && snapshot_validated {
         next_superblock.checksum = sb_checksum;

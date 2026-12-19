@@ -25,7 +25,8 @@ use crate::runtime::query_request::{
 use crate::runtime::RedDBRuntime;
 use crate::serde_json::{self, Value as JsonValue};
 use reddb_wire::query_with_params::{
-    decode_query_with_params_request, ParamValue as RedWireParamValue, FEATURE_PARAMS,
+    decode_query_with_params_request, ParamValue as RedWireParamValue, FEATURE_BINARY_RESULTS,
+    FEATURE_PARAMS,
 };
 use reddb_wire::redwire::operations::{
     decode_delete_payload, decode_get_payload, decode_insert_dispatch_payload,
@@ -711,13 +712,11 @@ where
                             prepared_stmts.registry(),
                             &frame,
                         )),
-                        MessageKind::QueryWithParams => {
-                            QueryResponse::Frame(run_query_with_params(
-                                runtime.as_ref(),
-                                prepared_stmts.registry(),
-                                &frame,
-                            ))
-                        }
+                        MessageKind::QueryWithParams => run_query_with_params_response(
+                            runtime.as_ref(),
+                            prepared_stmts.registry(),
+                            &frame,
+                        ),
                         MessageKind::QueryBinary => {
                             match crate::wire::listener::handle_query_binary_or_moved(
                                 runtime.as_ref(),
@@ -786,8 +785,10 @@ where
                                 statements.registry(),
                                 &frame,
                             )),
-                            MessageKind::QueryWithParams => QueryResponse::Frame(
-                                run_query_with_params(&task_runtime, statements.registry(), &frame),
+                            MessageKind::QueryWithParams => run_query_with_params_response(
+                                &task_runtime,
+                                statements.registry(),
+                                &frame,
                             ),
                             MessageKind::QueryBinary => {
                                 match crate::wire::listener::handle_query_binary_or_moved(
@@ -1697,8 +1698,10 @@ where
     // the correct payload for the bootstrap path. Authenticated
     // principals get the full replica list via the gRPC `Topology`
     // RPC after the connection is established.
-    let server_features =
-        FEATURE_PARAMS | reddb_wire::routing::FEATURE_TOPOLOGY | FEATURE_TYPED_MUTATIONS;
+    let server_features = FEATURE_PARAMS
+        | reddb_wire::routing::FEATURE_TOPOLOGY
+        | FEATURE_TYPED_MUTATIONS
+        | FEATURE_BINARY_RESULTS;
     let topology = build_topology_for_hello_ack(runtime);
     let ack_frame = build_hello_ack_frame(
         hello.correlation_id,
@@ -2122,19 +2125,26 @@ fn run_query(runtime: &RedDBRuntime, prepared: &PreparedRegistry, frame: &Frame)
     )
 }
 
-fn run_query_with_params(
+fn run_query_with_params_response(
     runtime: &RedDBRuntime,
     prepared: &PreparedRegistry,
     frame: &Frame,
-) -> Frame {
+) -> QueryResponse {
     let request = match decode_query_with_params_request(&frame.payload) {
         Ok(decoded) => decoded,
-        Err(err) => return build_error_frame_lossy(frame.correlation_id, &err.to_string()),
+        Err(err) => {
+            return QueryResponse::Frame(build_error_frame_lossy(
+                frame.correlation_id,
+                &err.to_string(),
+            ))
+        }
     };
     let commit_policy = match parse_redwire_commit_policy(request.options.commit_policy.as_deref())
     {
         Ok(policy) => policy,
-        Err(err) => return build_error_frame_lossy(frame.correlation_id, &err),
+        Err(err) => {
+            return QueryResponse::Frame(build_error_frame_lossy(frame.correlation_id, &err))
+        }
     };
     let params = match request
         .params
@@ -2144,27 +2154,63 @@ fn run_query_with_params(
     {
         Ok(params) => params,
         Err(error) => {
-            return build_error_frame_lossy(
+            return QueryResponse::Frame(build_error_frame_lossy(
                 frame.correlation_id,
                 &format!("invalid JSON parameter: {error}"),
-            )
+            ))
         }
     };
+    let binary_result = request.options.binary_result;
     let mut query = QueryRequest::sql(request.sql, params);
     if let Some(policy) = commit_policy {
         query = query.with_commit_policy(policy);
     }
     let result = QueryRequestExecutor::new(runtime, prepared).execute(query);
     if let Err(crate::api::RedDBError::MovedRedirect(moved)) = &result {
-        return reddb_wire::build_moved_redirect_frame(frame.correlation_id, moved);
+        return QueryResponse::Frame(reddb_wire::build_moved_redirect_frame(
+            frame.correlation_id,
+            moved,
+        ));
     }
-    crate::presentation::query_result::envelope_frame(
+    if binary_result {
+        return match result {
+            Ok(ref qr) => QueryResponse::Legacy(
+                crate::wire::listener::encode_result(runtime, qr),
+                frame.correlation_id,
+            ),
+            Err(ref err) => QueryResponse::Frame(build_error_frame_lossy(
+                frame.correlation_id,
+                &crate::api::client_facing_message(err),
+            )),
+        };
+    }
+    QueryResponse::Frame(crate::presentation::query_result::envelope_frame(
         frame.correlation_id,
         result
             .as_ref()
             .map(|result| &**result)
             .map_err(crate::api::client_facing_message),
-    )
+    ))
+}
+
+#[cfg(test)]
+fn run_query_with_params(
+    runtime: &RedDBRuntime,
+    prepared: &PreparedRegistry,
+    frame: &Frame,
+) -> Frame {
+    match run_query_with_params_response(runtime, prepared, frame) {
+        QueryResponse::Frame(reply) => reply,
+        QueryResponse::Legacy(legacy, correlation_id) => {
+            let bytes: &[u8] = &legacy;
+            let kind = if bytes.get(4).copied() == Some(MessageKind::Error as u8) {
+                MessageKind::Error
+            } else {
+                MessageKind::Result
+            };
+            build_dispatch_reply_frame(correlation_id, kind, bytes[5..].to_vec())
+        }
+    }
 }
 
 fn parse_redwire_commit_policy(
@@ -3385,6 +3431,7 @@ mod tests {
             &[],
             &reddb_wire::query_with_params::QueryWithParamsOptions {
                 commit_policy: Some("ack_n=1".to_string()),
+                ..Default::default()
             },
         )
         .expect("encode query with request policy");
@@ -3423,6 +3470,7 @@ mod tests {
             &[],
             &reddb_wire::query_with_params::QueryWithParamsOptions {
                 commit_policy: Some("local".to_string()),
+                ..Default::default()
             },
         )
         .expect("encode query with request policy");
@@ -3477,6 +3525,7 @@ mod tests {
             &[],
             &reddb_wire::query_with_params::QueryWithParamsOptions {
                 commit_policy: Some("local".to_string()),
+                ..Default::default()
             },
         )
         .expect("encode query with request policy");
@@ -3489,6 +3538,37 @@ mod tests {
             MessageKind::Result,
             "body={}",
             String::from_utf8_lossy(&reply.payload)
+        );
+    }
+
+    #[test]
+    fn redwire_query_with_params_rqp2_returns_zero_json_binary_result() {
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let prepared = PreparedRegistry::new();
+        runtime
+            .execute_query("CREATE TABLE rqp2_items (id BIGINT PRIMARY KEY, amount BIGINT)")
+            .expect("create table");
+        runtime
+            .execute_query("INSERT INTO rqp2_items (id, amount) VALUES (7, 999)")
+            .expect("seed row");
+
+        let payload = reddb_wire::query_with_params::encode_query_with_params_request(
+            "SELECT id, amount FROM rqp2_items WHERE id = $1",
+            &[RedWireParamValue::Int(7)],
+            &reddb_wire::query_with_params::QueryWithParamsOptions::default()
+                .with_binary_result(true),
+        )
+        .expect("encode rqp2");
+        let frame = reddb_wire::redwire::build_query_with_params_frame(200, payload)
+            .expect("query-with-params frame");
+        let reply = run_query_with_params(&runtime, &prepared, &frame);
+        assert_eq!(reply.kind, MessageKind::Result);
+        // Binary result begins with u16 num_cols (2), NOT a JSON '{' envelope.
+        assert_ne!(reply.payload.first().copied(), Some(b'{'));
+        assert_eq!(
+            u16::from_le_bytes([reply.payload[0], reply.payload[1]]),
+            2,
+            "expected 2 binary result columns"
         );
     }
 

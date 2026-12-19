@@ -232,6 +232,29 @@ impl<'rt> MutationEngine<'rt> {
         schema: Arc<Vec<String>>,
         rows: Vec<Vec<Value>>,
     ) -> RedDBResult<MutationResult> {
+        self.apply_columnar_inner(collection, schema, rows, false)
+    }
+
+    /// Variant of [`Self::apply_columnar`] for callers that have already
+    /// validated table-contract PK/UNIQUE rules under `constraint_lock` via
+    /// `normalize_and_check_columnar_batch`, avoiding a duplicate hash-index
+    /// probe pass while still enforcing standalone `CREATE UNIQUE INDEX` rules.
+    pub(crate) fn apply_columnar_after_contract_unique(
+        &self,
+        collection: String,
+        schema: Arc<Vec<String>>,
+        rows: Vec<Vec<Value>>,
+    ) -> RedDBResult<MutationResult> {
+        self.apply_columnar_inner(collection, schema, rows, true)
+    }
+
+    fn apply_columnar_inner(
+        &self,
+        collection: String,
+        schema: Arc<Vec<String>>,
+        rows: Vec<Vec<Value>>,
+        skip_contract_unique: bool,
+    ) -> RedDBResult<MutationResult> {
         let n = rows.len();
         if n == 0 {
             return Ok(MutationResult { ids: Vec::new() });
@@ -279,6 +302,7 @@ impl<'rt> MutationEngine<'rt> {
                 rows,
                 has_fk,
                 topology_guard,
+                skip_contract_unique,
             );
         }
     }
@@ -290,13 +314,18 @@ impl<'rt> MutationEngine<'rt> {
         rows: Vec<Vec<Value>>,
         has_fk: bool,
         topology_guard: RowIndexTopologyGuard<'_>,
+        skip_contract_unique: bool,
     ) -> RedDBResult<MutationResult> {
         let n = rows.len();
         // Canonical lock order: constraint_lock -> topology_lock -> vault_publication_lock.
         let _branch_publication = has_fk.then(|| self.store.vault_publication_lock.lock());
 
-        self.runtime
-            .enforce_unique_columnar_rows(&collection, &schema, &rows)?;
+        self.runtime.enforce_unique_columnar_rows_with_options(
+            &collection,
+            &schema,
+            &rows,
+            skip_contract_unique,
+        )?;
 
         let growth_bytes =
             crate::runtime::memory_admission::estimate_columnar_rows_growth(&schema, &rows);

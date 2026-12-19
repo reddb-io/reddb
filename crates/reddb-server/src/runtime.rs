@@ -1274,6 +1274,8 @@ struct RuntimeInner {
         parking_lot::RwLock<HashMap<String, impl_fast_path::FastPointLookupCacheEntry>>,
     fast_range_limit_cache:
         parking_lot::RwLock<HashMap<String, impl_fast_path::FastRangeLimitCacheEntry>>,
+    fast_param_insert_cache:
+        parking_lot::RwLock<HashMap<String, impl_fast_path::FastParamInsertCacheEntry>>,
     result_blob_cache: crate::storage::cache::BlobCache,
     result_cache_format_lock: parking_lot::Mutex<()>,
     // Serializes L2 promotion with result publication and invalidation,

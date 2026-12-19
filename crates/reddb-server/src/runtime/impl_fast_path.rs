@@ -34,6 +34,25 @@ pub(super) struct FastRangeLimitCacheEntry {
     plan: Option<Arc<FastRangeLimitPlan>>,
 }
 
+#[derive(Clone)]
+pub(super) struct FastParamInsertCacheEntry {
+    epoch: u64,
+    plan: Option<Arc<FastParamInsertPlan>>,
+}
+
+enum FastInsertCell {
+    Param(usize),
+    Literal(Value),
+}
+
+pub(super) struct FastParamInsertPlan {
+    table: String,
+    column_names: Arc<Vec<String>>,
+    cells: Vec<FastInsertCell>,
+    expected_param_count: usize,
+    suppress_events: bool,
+}
+
 enum RangeAccessPlan {
     CompositeBTree {
         columns: [String; 2],
@@ -2224,6 +2243,243 @@ impl RedDBRuntime {
         self.inner.query_cache.write().clear();
         self.inner.fast_point_lookup_cache.write().clear();
         self.inner.fast_range_limit_cache.write().clear();
+        self.inner.fast_param_insert_cache.write().clear();
+    }
+
+    /// Compiled zero-parse fast path for parameterized single-row relational
+    /// `INSERT INTO <table> (<c1>, ..., <ck>) VALUES ($1, ..., $k)`.
+    ///
+    /// Validated once per `(sql, ddl_epoch)` by the real RQL parser and routed
+    /// directly onto `create_rows_batch_columnar_count`, preserving 100% of
+    /// write-gate, collection-contract, RBAC/privilege, uniqueness, secondary
+    /// index, CDC, and durable WAL invariants while skipping per-statement SQL
+    /// lexing, AST parsing, parameter-tree cloning, and named-row conversion.
+    pub(crate) fn try_fast_param_insert(
+        &self,
+        query: &str,
+        params: &[Value],
+    ) -> Option<RedDBResult<RuntimeQueryResult>> {
+        if params.is_empty() {
+            return None;
+        }
+        let trimmed = query.trim_start();
+        if trimmed.len() < 12 || !trimmed.as_bytes()[..6].eq_ignore_ascii_case(b"INSERT") {
+            return None;
+        }
+        if !self.fast_point_lookup_context_eligible()
+            || super::execution_context::VisitorInsert::active()
+        {
+            return None;
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if self.cluster_coordinator().is_some() {
+            return None;
+        }
+        if crate::runtime::query_budget::request_cancelled() {
+            return Some(Err(RedDBError::QuotaExceeded(
+                "duration:query_cancelled:request_deadline".to_string(),
+            )));
+        }
+        let plan = self.resolve_fast_param_insert_plan(query)?;
+        if params.len() != plan.expected_param_count {
+            // Fall back to standard binder so canonical INVALID_PARAMS error fires.
+            return None;
+        }
+        if let Err(err) = crate::runtime::collection_contract::CollectionContractGate::check(
+            self,
+            &plan.table,
+            crate::runtime::collection_contract::MutationKind::Insert,
+        ) {
+            return Some(Err(err));
+        }
+
+        let mut row = Vec::with_capacity(plan.cells.len());
+        for cell in &plan.cells {
+            match cell {
+                FastInsertCell::Param(idx) => {
+                    let Some(val) = params.get(*idx) else {
+                        return None;
+                    };
+                    row.push(val.clone());
+                }
+                FastInsertCell::Literal(val) => row.push(val.clone()),
+            }
+        }
+        match self.create_rows_batch_columnar_count(
+            plan.table.clone(),
+            Arc::clone(&plan.column_names),
+            vec![row],
+            plan.suppress_events,
+        ) {
+            Ok(inserted) => {
+                if inserted > 0 {
+                    self.note_table_write(&plan.table);
+                }
+                Some(Ok(RuntimeQueryResult::dml_result(
+                    query.to_string(),
+                    inserted as u64,
+                    "insert",
+                    "runtime-dml-fast",
+                )))
+            }
+            Err(err) => Some(Err(err)),
+        }
+    }
+
+    fn resolve_fast_param_insert_plan(&self, sql: &str) -> Option<Arc<FastParamInsertPlan>> {
+        let epoch = self.ddl_epoch();
+        {
+            let cache = self.inner.fast_param_insert_cache.read();
+            if let Some(entry) = cache.get(sql) {
+                if entry.epoch == epoch {
+                    return entry.plan.clone();
+                }
+            }
+        }
+        enum CompileOutcome {
+            Eligible(Arc<FastParamInsertPlan>),
+            Ineligible,
+            RetryLater,
+        }
+        let outcome = match self.compile_fast_param_insert_plan(sql) {
+            Some(Ok(plan)) => CompileOutcome::Eligible(plan),
+            Some(Err(())) => CompileOutcome::RetryLater,
+            None => CompileOutcome::Ineligible,
+        };
+        match outcome {
+            CompileOutcome::RetryLater => None,
+            CompileOutcome::Eligible(plan) => {
+                let mut cache = self.inner.fast_param_insert_cache.write();
+                if cache.len() >= FAST_POINT_LOOKUP_CACHE_MAX && !cache.contains_key(sql) {
+                    cache.clear();
+                }
+                cache.insert(
+                    sql.to_string(),
+                    FastParamInsertCacheEntry {
+                        epoch,
+                        plan: Some(Arc::clone(&plan)),
+                    },
+                );
+                Some(plan)
+            }
+            CompileOutcome::Ineligible => {
+                let mut cache = self.inner.fast_param_insert_cache.write();
+                if cache.len() >= FAST_POINT_LOOKUP_CACHE_MAX && !cache.contains_key(sql) {
+                    cache.clear();
+                }
+                cache.insert(
+                    sql.to_string(),
+                    FastParamInsertCacheEntry { epoch, plan: None },
+                );
+                None
+            }
+        }
+    }
+
+    fn compile_fast_param_insert_plan(
+        &self,
+        sql: &str,
+    ) -> Option<Result<Arc<FastParamInsertPlan>, ()>> {
+        let parsed = reddb_rql::modes::parse_multi(sql).ok()?;
+        let QueryExpr::Insert(insert) = parsed else {
+            return None;
+        };
+        if insert.entity_type != reddb_rql::ast::InsertEntityType::Row
+            || insert.source.is_some()
+            || insert.on_conflict.is_some()
+            || insert.returning.is_some()
+            || insert.auto_embed.is_some()
+            || insert.ttl_ms.is_some()
+            || insert.expires_at_ms.is_some()
+            || !insert.with_metadata.is_empty()
+            || insert.columns.is_empty()
+            || insert.value_exprs.len() != 1
+        {
+            return None;
+        }
+        let row_exprs = &insert.value_exprs[0];
+        if row_exprs.len() != insert.columns.len() {
+            return None;
+        }
+        if super::red_schema::is_virtual_table(&insert.table)
+            || super::is_system_schema_name(&insert.table)
+        {
+            return None;
+        }
+        if insert
+            .columns
+            .iter()
+            .any(|col| super::impl_dml::resolve_sql_ttl_metadata_key(col).is_some())
+        {
+            return None;
+        }
+
+        let mut cells = Vec::with_capacity(row_exprs.len());
+        let mut max_param_idx: Option<usize> = None;
+        for expr in row_exprs {
+            match expr {
+                Expr::Parameter { index, .. } => {
+                    max_param_idx = Some(max_param_idx.map_or(*index, |m| m.max(*index)));
+                    cells.push(FastInsertCell::Param(*index));
+                }
+                Expr::Literal { value, .. } => {
+                    cells.push(FastInsertCell::Literal(value.clone()));
+                }
+                _ => return None,
+            }
+        }
+        let expected_param_count = max_param_idx?.checked_add(1)?;
+
+        // Check target table contract — if table hasn't been created yet, wait (`RetryLater`).
+        let db = self.inner.db.snapshot();
+        let Some(contract) = db.collection_contract_arc(&insert.table) else {
+            return Some(Err(()));
+        };
+        if contract.declared_model != crate::catalog::CollectionModel::TABLE
+            || contract.is_ledger()
+            || contract.timestamps_enabled
+            || contract.default_ttl_ms.is_some()
+            || self.tenant_column(&insert.table).is_some()
+            || crate::runtime::rls_injection::rls_is_enabled(self, &insert.table)
+            || self
+                .collection_moderate_policy(&insert.table)
+                .is_some_and(|p| p.sync_gate)
+            || self.vcs_is_versioned(&insert.table).unwrap_or(true)
+            || crate::runtime::signed_writes_kind::try_is_signed(&db.store(), &insert.table)
+                .unwrap_or(true)
+        {
+            return None;
+        }
+        if contract.declared_columns.len() != insert.columns.len()
+            || !contract
+                .declared_columns
+                .iter()
+                .zip(&insert.columns)
+                .all(|(declared, col)| {
+                    declared.name == *col
+                        && declared.generated.is_none()
+                        && declared.check.is_none()
+                        && !declared.data_type.eq_ignore_ascii_case("secret")
+                })
+        {
+            return None;
+        }
+        if contract.table_def.as_ref().is_some_and(|table| {
+            table
+                .columns
+                .iter()
+                .any(|c| c.metadata.contains_key("identity_generation"))
+        }) {
+            return None;
+        }
+
+        Some(Ok(Arc::new(FastParamInsertPlan {
+            table: insert.table,
+            column_names: Arc::new(insert.columns),
+            cells,
+            expected_param_count,
+            suppress_events: insert.suppress_events,
+        })))
     }
 
     pub(crate) fn invalidate_plan_cache(&self) {
@@ -3231,5 +3487,79 @@ mod tests {
             .try_fast_kv_command("KV PUT cache_kv.user:42 = 'it\\'s'")
             .is_none());
         assert!(rt.try_fast_kv_command("KV GET a.b.c").is_none());
+    }
+
+    #[test]
+    fn wave_4a_fast_param_insert_and_fallback() {
+        let rt = RedDBRuntime::in_memory().expect("in_memory");
+        rt.execute_query(
+            "CREATE TABLE fast_orders (id BIGINT PRIMARY KEY, amount BIGINT, status TEXT)",
+        )
+        .expect("create table");
+
+        let sql = "INSERT INTO fast_orders (id, amount, status) VALUES ($1, $2, $3)";
+        let first = rt
+            .execute_query_with_params(
+                sql,
+                &[Value::Integer(1), Value::Integer(500), Value::text("paid")],
+            )
+            .expect("first fast param insert");
+        assert_eq!(first.affected_rows, 1);
+        assert_eq!(first.engine, "runtime-dml-fast");
+
+        // Second insert reuses the cached FastParamInsertPlan and enforces PK uniqueness.
+        let dup = rt.execute_query_with_params(
+            sql,
+            &[Value::Integer(1), Value::Integer(900), Value::text("paid")],
+        );
+        assert!(dup.is_err(), "duplicate primary key must be rejected");
+
+        let second = rt
+            .execute_query_with_params(
+                sql,
+                &[Value::Integer(2), Value::Integer(750), Value::text("open")],
+            )
+            .expect("second fast param insert");
+        assert_eq!(second.affected_rows, 1);
+        assert_eq!(second.engine, "runtime-dml-fast");
+
+        let read = rt
+            .execute_query("SELECT id, amount, status FROM fast_orders WHERE id = 2")
+            .expect("select inserted row");
+        assert_eq!(read.result.records.len(), 1);
+        assert_eq!(
+            read.result.records[0].get("amount"),
+            Some(&Value::BigInt(750))
+        );
+        assert_eq!(
+            read.result.records[0].get("status"),
+            Some(&Value::text("open"))
+        );
+
+        // Standalone UNIQUE index must still be enforced after contract-rule dedup.
+        rt.execute_query("CREATE UNIQUE INDEX idx_fast_orders_status ON fast_orders (status)")
+            .expect("create unique index");
+        let dup_unique = rt.execute_query_with_params(
+            sql,
+            &[Value::Integer(3), Value::Integer(100), Value::text("open")],
+        );
+        assert!(
+            dup_unique.is_err(),
+            "standalone unique index conflict must still be rejected"
+        );
+
+        // Parameter count mismatch falls back cleanly to standard validation error.
+        let bad_params = rt.execute_query_with_params(sql, &[Value::Integer(4)]);
+        assert!(bad_params.is_err());
+
+        // RETURNING falls back to full DML path.
+        let with_ret = rt
+            .execute_query_with_params(
+                "INSERT INTO fast_orders (id, amount, status) VALUES ($1, $2, $3) RETURNING id",
+                &[Value::Integer(4), Value::Integer(123), Value::text("new")],
+            )
+            .expect("returning insert");
+        assert_eq!(with_ret.engine, "runtime-dml");
+        assert_eq!(with_ret.result.records.len(), 1);
     }
 }
