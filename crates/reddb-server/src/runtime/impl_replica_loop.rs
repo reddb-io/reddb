@@ -120,12 +120,22 @@ pub(super) fn maybe_crash_replica_loop(point: &str, applied_lsn: u64) {
 }
 
 #[cfg(not(target_family = "wasm"))]
+struct ActiveBinaryWalStream {
+    inbound: tonic::Streaming<crate::grpc::proto::WalStreamChunk>,
+    /// Present when connected via bidirectional `StreamWalBidi`, letting the
+    /// replica send 16-byte binary ACK frames directly on the open HTTP/2
+    /// stream with zero JSON encoding and zero unary RPC round-trip wait.
+    bidi_ack_tx: Option<tokio::sync::mpsc::Sender<crate::grpc::proto::WalStreamBidiRequest>>,
+}
+
+#[cfg(not(target_family = "wasm"))]
 async fn acknowledge_replica_cursor(
     client: &mut crate::grpc::proto::red_db_client::RedDbClient<tonic::transport::Channel>,
     request_auth: &crate::replication::request_auth::ReplicaRequestAuth,
     runtime: &RedDBRuntime,
     replica_id: &str,
     applied_lsn: u64,
+    bidi_ack_tx: Option<&tokio::sync::mpsc::Sender<crate::grpc::proto::WalStreamBidiRequest>>,
 ) -> Result<(), tonic::Status> {
     let apply_errors = runtime.replica_apply_error_counts();
     let apply_errors_total = apply_errors.iter().map(|(_, count)| *count).sum::<u64>();
@@ -139,6 +149,20 @@ async fn acknowledge_replica_cursor(
         })
         .map(|(_, count)| *count)
         .unwrap_or(0);
+    if let Some(ack_tx) = bidi_ack_tx {
+        let frame = crate::grpc::proto::WalStreamBidiRequest {
+            open: None,
+            ack: Some(crate::grpc::proto::WalStreamBidiAck {
+                applied_lsn,
+                durable_lsn: applied_lsn,
+                apply_errors_total,
+                divergence_total,
+            }),
+        };
+        if ack_tx.send(frame).await.is_ok() {
+            return Ok(());
+        }
+    }
     let ack_payload = reddb_wire::replication::WalStreamAck {
         replica_id: replica_id.to_string(),
         applied_lsn,
@@ -277,7 +301,7 @@ fn merge_wal_chunk_into(
 async fn coalesce_buffered_stream_chunks(
     chunk: &mut reddb_wire::replication::WalStreamChunk,
     endpoints: &mut Option<reddb_wire::routing::RoutingEndpoints>,
-    active_stream: &mut Option<tonic::Streaming<crate::grpc::proto::WalStreamChunk>>,
+    active_stream: &mut Option<ActiveBinaryWalStream>,
     prefetched: &mut Option<
         Result<
             (
@@ -299,7 +323,7 @@ async fn coalesce_buffered_stream_chunks(
         };
         let ready = tokio::select! {
             biased;
-            res = stream.message() => Some(res),
+            res = stream.inbound.message() => Some(res),
             _ = std::future::ready(()) => None,
         };
         let Some(res) = ready else {
@@ -344,7 +368,8 @@ async fn pull_wal_chunk(
     open: &reddb_wire::replication::WalStreamOpen,
     routing_endpoints: &reddb_wire::routing::RoutingEndpoints,
     binary_stream_supported: &mut Option<bool>,
-    active_stream: &mut Option<tonic::Streaming<crate::grpc::proto::WalStreamChunk>>,
+    bidi_stream_supported: &mut Option<bool>,
+    active_stream: &mut Option<ActiveBinaryWalStream>,
 ) -> Result<
     (
         reddb_wire::replication::WalStreamChunk,
@@ -357,7 +382,7 @@ async fn pull_wal_chunk(
     }
     if *binary_stream_supported != Some(false) {
         if let Some(stream) = active_stream.as_mut() {
-            match stream.message().await {
+            match stream.inbound.message().await {
                 Ok(Some(chunk)) => {
                     let decoded = decode_grpc_wal_chunk(chunk)?;
                     if decoded.0.needs_rebootstrap || decoded.0.records.is_empty() {
@@ -392,6 +417,45 @@ async fn pull_wal_chunk(
             max_chunk_bytes: 1024 * 1024,
             installed_snapshot_token: open.installed_snapshot_token.clone(),
         };
+
+        if open.await_data && *bidi_stream_supported != Some(false) {
+            let (ack_tx, ack_rx) =
+                tokio::sync::mpsc::channel::<crate::grpc::proto::WalStreamBidiRequest>(64);
+            let _ = ack_tx
+                .send(crate::grpc::proto::WalStreamBidiRequest {
+                    open: Some(request.clone()),
+                    ack: None,
+                })
+                .await;
+            match client
+                .stream_wal_bidi(
+                    request_auth.request(tokio_stream::wrappers::ReceiverStream::new(ack_rx)),
+                )
+                .await
+            {
+                Ok(response) => {
+                    *binary_stream_supported = Some(true);
+                    *bidi_stream_supported = Some(true);
+                    let mut stream = response.into_inner();
+                    let chunk = stream.message().await?.ok_or_else(|| {
+                        tonic::Status::data_loss("primary returned an empty bidi WAL stream")
+                    })?;
+                    let decoded = decode_grpc_wal_chunk(chunk)?;
+                    if !decoded.0.needs_rebootstrap && !decoded.0.records.is_empty() {
+                        *active_stream = Some(ActiveBinaryWalStream {
+                            inbound: stream,
+                            bidi_ack_tx: Some(ack_tx),
+                        });
+                    }
+                    return Ok(decoded);
+                }
+                Err(status) if should_fallback_to_legacy_wal(&status) => {
+                    *bidi_stream_supported = Some(false);
+                }
+                Err(status) => return Err(status),
+            }
+        }
+
         match client
             .stream_wal_records(request_auth.request(request))
             .await
@@ -405,7 +469,10 @@ async fn pull_wal_chunk(
                 let decoded = decode_grpc_wal_chunk(chunk)?;
                 if open.await_data && !decoded.0.needs_rebootstrap && !decoded.0.records.is_empty()
                 {
-                    *active_stream = Some(stream);
+                    *active_stream = Some(ActiveBinaryWalStream {
+                        inbound: stream,
+                        bidi_ack_tx: None,
+                    });
                 }
                 return Ok(decoded);
             }
@@ -574,6 +641,121 @@ mod tests {
             assert_eq!(primary.primary_replica_snapshots()[0].last_acked_lsn, 1);
             assert_eq!(metrics.gap_total.load(AtomicOrdering::Relaxed), 0);
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stream_wal_bidi_delivers_chunks_and_acknowledges_inline_without_unary_ack() {
+        use crate::auth::{AuthConfig, AuthStore};
+        use crate::grpc::proto::red_db_client::RedDbClient;
+        use crate::replication::ReplicationConfig;
+        use crate::{GrpcServerOptions, RedDBGrpcServer};
+        use std::time::Duration;
+
+        let primary = RedDBRuntime::with_options(
+            RedDBOptions::temporary().with_replication(ReplicationConfig::primary()),
+        )
+        .expect("primary");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        let endpoint = format!("http://{address}");
+
+        let server = RedDBGrpcServer::with_options(
+            primary.clone(),
+            GrpcServerOptions {
+                bind_addr: address.to_string(),
+                tls: None,
+            },
+            Arc::new(AuthStore::new(AuthConfig {
+                enabled: false,
+                require_auth: false,
+                ..AuthConfig::default()
+            })),
+        );
+        let task = tokio::spawn(async move {
+            server.serve_on(listener).await.expect("gRPC server");
+        });
+
+        primary
+            .execute_query("CREATE TABLE bidi_t (id INTEGER PRIMARY KEY, v TEXT)")
+            .expect("create table");
+        primary
+            .execute_query("INSERT INTO bidi_t (id, v) VALUES (1, 'a')")
+            .expect("insert 1");
+        let head = primary.primary_logical_head_lsn();
+        assert!(head >= 2);
+
+        let channel = tonic::transport::Endpoint::from_shared(endpoint)
+            .expect("endpoint")
+            .connect()
+            .await
+            .expect("connect");
+        let mut client = RedDbClient::new(channel);
+        let (tx, rx) = tokio::sync::mpsc::channel::<crate::grpc::proto::WalStreamBidiRequest>(16);
+        tx.send(crate::grpc::proto::WalStreamBidiRequest {
+            open: Some(crate::grpc::proto::WalStreamRequest {
+                version: 1,
+                since_lsn: 0,
+                max_count: 64,
+                replica_id: Some("bidi-rep-1".into()),
+                term: primary.current_replication_term(),
+                await_data: true,
+                await_timeout_ms: 5_000,
+                routing_endpoints: std::collections::HashMap::new(),
+                max_chunk_bytes: 1024 * 1024,
+                installed_snapshot_token: None,
+            }),
+            ack: None,
+        })
+        .await
+        .expect("send open");
+
+        let mut inbound = client
+            .stream_wal_bidi(tokio_stream::wrappers::ReceiverStream::new(rx))
+            .await
+            .expect("open StreamWalBidi")
+            .into_inner();
+        let mut seen_lsn = 0u64;
+        while seen_lsn < head {
+            let chunk = tokio::time::timeout(Duration::from_secs(5), inbound.message())
+                .await
+                .expect("chunk timeout")
+                .expect("chunk status")
+                .expect("chunk");
+            if let Some(last) = chunk.records.last() {
+                seen_lsn = seen_lsn.max(last.lsn);
+            }
+        }
+
+        // Send inline binary ACK directly on the bidi stream (NO unary AckReplicaLsn call).
+        tx.send(crate::grpc::proto::WalStreamBidiRequest {
+            open: None,
+            ack: Some(crate::grpc::proto::WalStreamBidiAck {
+                applied_lsn: seen_lsn,
+                durable_lsn: seen_lsn,
+                apply_errors_total: 0,
+                divergence_total: 0,
+            }),
+        })
+        .await
+        .expect("send inline ack");
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let snaps = primary.primary_replica_snapshots();
+                if snaps
+                    .iter()
+                    .any(|s| s.id == "bidi-rep-1" && s.last_acked_lsn >= seen_lsn)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("primary must observe inline bidi ACK");
+
+        drop(tx);
+        task.abort();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1457,6 +1639,8 @@ impl RedDBRuntime {
                     res = async {
                         let ep = tonic::transport::Endpoint::from_shared(endpoint.clone())
                             .map_err(|e| format!("{e}"))?
+                            .initial_connection_window_size(Some(16 * 1024 * 1024))
+                            .initial_stream_window_size(Some(4 * 1024 * 1024))
                             .tcp_nodelay(true);
                         let channel = ep.connect().await.map_err(|e| format!("{e}"))?;
                         Ok::<_, String>(RedDbClient::new(channel))
@@ -1564,9 +1748,8 @@ impl RedDBRuntime {
                 endpoint.clone(),
             ));
             let mut binary_stream_supported = None;
-            let mut active_stream: Option<
-                tonic::Streaming<crate::grpc::proto::WalStreamChunk>,
-            > = None;
+            let mut bidi_stream_supported = None;
+            let mut active_stream: Option<ActiveBinaryWalStream> = None;
             // A crash or transport failure can leave the local durable cursor
             // ahead of the primary slot. Reconcile it before awaiting or
             // applying more WAL, and retain it until the primary accepts the ACK.
@@ -1615,6 +1798,7 @@ impl RedDBRuntime {
                                 &open,
                                 &routing_endpoints,
                                 &mut binary_stream_supported,
+                                &mut bidi_stream_supported,
                                 &mut active_stream,
                             ) => res,
                         }
@@ -1964,6 +2148,7 @@ impl RedDBRuntime {
                                 self,
                                 &replica_id,
                                 applied_lsn,
+                                None,
                             )
                             .await
                             .is_err()
@@ -2399,6 +2584,11 @@ impl RedDBRuntime {
                                         await_data: true,
                                         ..open
                                     };
+                                    let bidi_ack_tx = (!hold_relay_for_crash).then(|| {
+                                        active_stream
+                                            .as_ref()
+                                            .and_then(|s| s.bidi_ack_tx.clone())
+                                    }).flatten();
                                     let mut receive_client = client.clone();
                                     let receive = async {
                                         // Hand a pull error back to the outer loop after publishing
@@ -2409,6 +2599,7 @@ impl RedDBRuntime {
                                             &next_open,
                                             &routing_endpoints,
                                             &mut binary_stream_supported,
+                                            &mut bidi_stream_supported,
                                             &mut active_stream,
                                         )
                                         .await)
@@ -2420,6 +2611,7 @@ impl RedDBRuntime {
                                             self,
                                             &replica_id,
                                             applied_lsn,
+                                            bidi_ack_tx.as_ref(),
                                         )
                                         .await?;
                                         if hold_relay_for_crash {

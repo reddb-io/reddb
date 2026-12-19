@@ -502,6 +502,11 @@ const GRPC_COMMAND_BINDINGS: &[GrpcCommandBinding] = &[
         GrpcAuthClass::Replication(REPLICATION_STREAM_ACTION)
     ),
     binding!(
+        "StreamWalBidi",
+        "ops.replication.snapshot",
+        GrpcAuthClass::Replication(REPLICATION_STREAM_ACTION)
+    ),
+    binding!(
         "PullWalRecords",
         "ops.replication.snapshot",
         GrpcAuthClass::Replication(REPLICATION_STREAM_ACTION)
@@ -737,6 +742,23 @@ fn authorize_binding(
     Ok(GrpcDispatchContext {
         identity: resolved.identity,
     })
+}
+
+pub(super) fn principal_can_ack_replication(
+    auth_store: &AuthStore,
+    principal: &crate::auth::UserId,
+) -> bool {
+    let resource = ResourceRef::new("cluster", "replication");
+    let outcome = auth_store.simulate(
+        principal,
+        REPLICATION_ACK_ACTION,
+        &resource,
+        crate::auth::store::SimCtx::default(),
+    );
+    matches!(
+        outcome.decision,
+        policies::Decision::Allow { .. } | policies::Decision::AdminBypass
+    )
 }
 
 /// Issue #820: replication capabilities are policy-only. A `DefaultDeny`
@@ -1035,6 +1057,7 @@ mod tests {
         guard!("ExchangeReplicaVolumes", ReplicationStream),
         guard!("ReplicationStatus", Read),
         guard!("StreamWalRecords", ReplicationStream),
+        guard!("StreamWalBidi", ReplicationStream),
         guard!("PullWalRecords", ReplicationStream),
         guard!("ReplicationSnapshot", ReplicationStream),
         guard!("SubmitAskSideEffects", Read),
@@ -1354,6 +1377,7 @@ mod tests {
         for rpc in [
             "ExchangeReplicaVolumes",
             "StreamWalRecords",
+            "StreamWalBidi",
             "PullWalRecords",
             "ReplicationSnapshot",
         ] {
@@ -1396,6 +1420,7 @@ mod tests {
         for rpc in [
             "ExchangeReplicaVolumes",
             "StreamWalRecords",
+            "StreamWalBidi",
             "PullWalRecords",
             "ReplicationSnapshot",
             "AckReplicaLsn",
@@ -1421,6 +1446,7 @@ mod tests {
             vec![
                 "ExchangeReplicaVolumes",
                 "StreamWalRecords",
+                "StreamWalBidi",
                 "PullWalRecords",
                 "ReplicationSnapshot",
                 "AckReplicaLsn",

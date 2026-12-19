@@ -305,9 +305,10 @@ async fn prepare_wal_pull(
     open: reddb_wire::replication::WalStreamOpen,
     routing_endpoints: Option<reddb_wire::routing::RoutingEndpoints>,
 ) -> Result<PreparedWalPull, Status> {
-    let primary = grpc.runtime.primary_replication().ok_or_else(|| {
-        Status::failed_precondition("this instance is not a replication primary")
-    })?;
+    let primary = grpc
+        .runtime
+        .primary_replication()
+        .ok_or_else(|| Status::failed_precondition("this instance is not a replication primary"))?;
     let handshake = crate::replication::StreamHandshake::new(
         open.replica_id.as_deref().unwrap_or("<anonymous>"),
         open.term,
@@ -315,10 +316,7 @@ async fn prepare_wal_pull(
     match grpc
         .runtime
         .term_fence()
-        .classify(
-            crate::replication::FenceBoundary::Handshake,
-            handshake.term,
-        )
+        .classify(crate::replication::FenceBoundary::Handshake, handshake.term)
         .map_err(|err| crate::grpc::control_support::internal_status(&err))?
     {
         crate::replication::FenceVerdict::Fenced(err) => {
@@ -568,6 +566,252 @@ where
         .collect()
 }
 
+#[allow(clippy::type_complexity)]
+async fn start_wal_stream_sender(
+    grpc: &GrpcRuntime,
+    request: GrpcWalStreamRequest,
+) -> Result<
+    (
+        tokio::sync::mpsc::Receiver<Result<GrpcWalStreamChunk, Status>>,
+        Arc<crate::replication::primary::PrimaryReplication>,
+        Option<String>,
+    ),
+    Status,
+> {
+    if request.version != WAL_STREAM_VERSION {
+        return Err(Status::failed_precondition(format!(
+            "unsupported WAL stream version {}; expected {WAL_STREAM_VERSION}",
+            request.version
+        )));
+    }
+    if request.max_count == 0 {
+        return Err(Status::invalid_argument("max_count must be positive"));
+    }
+    let server_budget =
+        crate::transport::grpc_max_message_bytes().saturating_sub(WAL_STREAM_ENVELOPE_RESERVE);
+    let requested_chunk_bytes = usize::try_from(request.max_chunk_bytes)
+        .map_err(|_| Status::invalid_argument("max_chunk_bytes is too large"))?;
+    let max_chunk_bytes = if requested_chunk_bytes == 0 {
+        DEFAULT_WAL_STREAM_CHUNK_BYTES.min(server_budget)
+    } else {
+        requested_chunk_bytes.min(server_budget)
+    };
+    if max_chunk_bytes == 0 {
+        return Err(Status::failed_precondition(
+            "gRPC message limit leaves no WAL stream payload budget",
+        ));
+    }
+
+    let max_count = usize::try_from(request.max_count)
+        .map_err(|_| Status::invalid_argument("max_count is too large"))?;
+    let await_data = request.await_data;
+    let await_timeout = std::time::Duration::from_millis(request.await_timeout_ms.clamp(1, 30_000));
+    let open_term = request.term;
+    let open = reddb_wire::replication::WalStreamOpen {
+        since_lsn: request.since_lsn,
+        max_count,
+        replica_id: request.replica_id.filter(|id| !id.is_empty()),
+        installed_snapshot_token: request
+            .installed_snapshot_token
+            .filter(|token| !token.is_empty()),
+        term: open_term,
+        await_data,
+        await_timeout_ms: request.await_timeout_ms,
+    };
+    let routing_endpoints = validated_routing_endpoints(request.routing_endpoints);
+    let routing_endpoints = (!routing_endpoints.is_empty()).then_some(routing_endpoints);
+    let prepared = prepare_wal_pull(grpc, open, routing_endpoints).await?;
+    let primary_endpoints: std::collections::HashMap<String, String> =
+        grpc.runtime.routing_endpoints().into_iter().collect();
+    let catchup = grpc_wal_catchup(prepared.catchup.as_ref());
+    let mut metadata_probe = GrpcWalStreamChunk {
+        version: WAL_STREAM_VERSION,
+        records: Vec::new(),
+        current_lsn: prepared.current_lsn,
+        oldest_available_lsn: prepared.oldest_available_lsn,
+        partial_resync: prepared.partial_resync,
+        partial_resync_count: prepared.partial_resync_count,
+        needs_rebootstrap: prepared.needs_rebootstrap,
+        invalidation_reason: prepared.invalidation_reason.clone(),
+        catchup: catchup.clone(),
+        primary_endpoints: primary_endpoints.clone(),
+    };
+    let metadata_bytes = metadata_probe.encoded_len();
+    if metadata_bytes > max_chunk_bytes {
+        return Err(Status::resource_exhausted(
+            "WAL stream metadata exceeds requested chunk limit",
+        ));
+    }
+    let primary = prepared.primary;
+    let primary_for_caller = Arc::clone(&primary);
+    let replica_id = prepared.replica_id;
+    let replica_id_for_caller = replica_id.clone();
+    let mut since_lsn = prepared.since_lsn;
+    let batch_max_count = prepared.max_count;
+    let mut remaining_count = batch_max_count;
+    let max_payload_bytes = max_chunk_bytes.saturating_sub(metadata_bytes);
+    let first_records = if metadata_probe.needs_rebootstrap {
+        Vec::new()
+    } else {
+        read_wal_records_fast_or_blocking(
+            &grpc.runtime,
+            &primary,
+            since_lsn,
+            remaining_count,
+            max_payload_bytes,
+        )
+        .await?
+    };
+    let mut pending = std::collections::VecDeque::from(first_records);
+    let first_chunk = take_wal_stream_chunk(&metadata_probe, &mut pending, max_chunk_bytes)?;
+    let runtime = grpc.runtime.clone();
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    tokio::spawn(async move {
+        let mut next_chunk = first_chunk;
+        loop {
+            let sent_count = next_chunk.records.len();
+            let max_sent_lsn = next_chunk.records.last().map(|record| record.lsn);
+            let is_rebootstrap = next_chunk.needs_rebootstrap;
+            let Ok(permit) = tx.reserve().await else {
+                return;
+            };
+            permit.send(Ok(next_chunk));
+            if let (Some(replica_id), Some(lsn)) = (&replica_id, max_sent_lsn) {
+                primary.note_replica_pull(replica_id, lsn);
+            }
+            if sent_count == 0 || is_rebootstrap {
+                return;
+            }
+            since_lsn = max_sent_lsn.unwrap_or(since_lsn);
+            remaining_count = remaining_count.saturating_sub(sent_count);
+            if remaining_count == 0 {
+                if !await_data {
+                    return;
+                }
+                remaining_count = batch_max_count;
+            }
+            if pending.is_empty() {
+                let fetched = match read_wal_records_fast_or_blocking(
+                    &runtime,
+                    &primary,
+                    since_lsn,
+                    remaining_count,
+                    max_payload_bytes,
+                )
+                .await
+                {
+                    Ok(records) => records,
+                    Err(error) => {
+                        let _ = tx.send(Err(error)).await;
+                        return;
+                    }
+                };
+                pending = std::collections::VecDeque::from(fetched);
+                if pending.is_empty() {
+                    if !await_data {
+                        return;
+                    }
+                    tokio::select! {
+                        _ = tx.closed() => return,
+                        _ = primary.await_logical_lsn_after(since_lsn, await_timeout) => {}
+                    }
+                    if tx.is_closed() {
+                        return;
+                    }
+                    if primary.is_demoted() {
+                        let _ = tx
+                            .send(Err(Status::failed_precondition(
+                                "replication primary demoted",
+                            )))
+                            .await;
+                        return;
+                    }
+                    if runtime.current_replication_term() != open_term {
+                        let _ = tx
+                            .send(Err(Status::failed_precondition(format!(
+                                "replication stream term {open_term} no longer matches primary term {}",
+                                runtime.current_replication_term()
+                            ))))
+                            .await;
+                        return;
+                    }
+                    let current_lsn = primary.current_logical_lsn();
+                    let oldest_available_lsn = primary
+                        .logical_wal_spool
+                        .as_ref()
+                        .and_then(|spool| spool.oldest_lsn().ok().flatten())
+                        .or_else(|| primary.wal_buffer.oldest_lsn());
+                    metadata_probe.current_lsn = current_lsn;
+                    metadata_probe.oldest_available_lsn = oldest_available_lsn;
+                    metadata_probe.partial_resync_count = primary.partial_resync_count();
+                    if let Some(id) = &replica_id {
+                        if let Some(cause) =
+                            primary.slot_rebootstrap_reason(id, since_lsn, oldest_available_lsn)
+                        {
+                            primary.set_replica_rebootstrapping(id, true);
+                            let available_from_lsn = oldest_available_lsn.unwrap_or(current_lsn);
+                            let catchup = runtime
+                                .primary_replica_catchup_mode(available_from_lsn, since_lsn)
+                                .ok()
+                                .flatten()
+                                .map(|mode| reddb_wire::replication::CatchupModeReply {
+                                    mode: file_catchup_mode_to_wire(mode),
+                                    available_from_lsn: Some(available_from_lsn),
+                                    replica_lsn: Some(since_lsn),
+                                    reason: Some(cause.as_str().to_string()),
+                                });
+                            metadata_probe.needs_rebootstrap = true;
+                            metadata_probe.invalidation_reason = Some(cause.as_str().to_string());
+                            metadata_probe.catchup = grpc_wal_catchup(catchup.as_ref());
+                            next_chunk = metadata_probe.clone();
+                            continue;
+                        }
+                    }
+                    if current_lsn <= since_lsn {
+                        return;
+                    }
+                    let fetched = match read_wal_records_fast_or_blocking(
+                        &runtime,
+                        &primary,
+                        since_lsn,
+                        remaining_count,
+                        max_payload_bytes,
+                    )
+                    .await
+                    {
+                        Ok(records) => records,
+                        Err(error) => {
+                            let _ = tx.send(Err(error)).await;
+                            return;
+                        }
+                    };
+                    pending = std::collections::VecDeque::from(fetched);
+                    if pending.is_empty() {
+                        return;
+                    }
+                } else {
+                    metadata_probe.current_lsn = primary.current_logical_lsn();
+                    metadata_probe.oldest_available_lsn = primary
+                        .logical_wal_spool
+                        .as_ref()
+                        .and_then(|spool| spool.oldest_lsn().ok().flatten())
+                        .or_else(|| primary.wal_buffer.oldest_lsn());
+                }
+            }
+            next_chunk = match take_wal_stream_chunk(&metadata_probe, &mut pending, max_chunk_bytes)
+            {
+                Ok(chunk) => chunk,
+                Err(error) => {
+                    let _ = tx.send(Err(error)).await;
+                    return;
+                }
+            };
+        }
+    });
+
+    Ok((rx, primary_for_caller, replica_id_for_caller))
+}
+
 #[tonic::async_trait]
 impl RedDb for GrpcRuntime {
     type KvWatchStream =
@@ -575,6 +819,9 @@ impl RedDb for GrpcRuntime {
     type AskStreamStream =
         Pin<Box<dyn tokio_stream::Stream<Item = Result<AskStreamEvent, Status>> + Send + 'static>>;
     type StreamWalRecordsStream = Pin<
+        Box<dyn tokio_stream::Stream<Item = Result<GrpcWalStreamChunk, Status>> + Send + 'static>,
+    >;
+    type StreamWalBidiStream = Pin<
         Box<dyn tokio_stream::Stream<Item = Result<GrpcWalStreamChunk, Status>> + Send + 'static>,
     >;
 
@@ -3366,239 +3613,95 @@ impl RedDb for GrpcRuntime {
         &self,
         request: Request<GrpcWalStreamRequest>,
     ) -> Result<Response<Self::StreamWalRecordsStream>, Status> {
-        let request = request.into_inner();
-        if request.version != WAL_STREAM_VERSION {
-            return Err(Status::failed_precondition(format!(
-                "unsupported WAL stream version {}; expected {WAL_STREAM_VERSION}",
-                request.version
-            )));
-        }
-        if request.max_count == 0 {
-            return Err(Status::invalid_argument("max_count must be positive"));
-        }
-        let server_budget =
-            crate::transport::grpc_max_message_bytes().saturating_sub(WAL_STREAM_ENVELOPE_RESERVE);
-        let requested_chunk_bytes = usize::try_from(request.max_chunk_bytes)
-            .map_err(|_| Status::invalid_argument("max_chunk_bytes is too large"))?;
-        let max_chunk_bytes = if requested_chunk_bytes == 0 {
-            DEFAULT_WAL_STREAM_CHUNK_BYTES.min(server_budget)
-        } else {
-            requested_chunk_bytes.min(server_budget)
-        };
-        if max_chunk_bytes == 0 {
-            return Err(Status::failed_precondition(
-                "gRPC message limit leaves no WAL stream payload budget",
-            ));
-        }
+        let (rx, _, _) = start_wal_stream_sender(self, request.into_inner()).await?;
+        Ok(Response::new(Box::pin(
+            tokio_stream::wrappers::ReceiverStream::new(rx),
+        )))
+    }
 
-        let max_count = usize::try_from(request.max_count)
-            .map_err(|_| Status::invalid_argument("max_count is too large"))?;
-        let await_data = request.await_data;
-        let await_timeout =
-            std::time::Duration::from_millis(request.await_timeout_ms.clamp(1, 30_000));
-        let open_term = request.term;
-        let open = reddb_wire::replication::WalStreamOpen {
-            since_lsn: request.since_lsn,
-            max_count,
-            replica_id: request.replica_id.filter(|id| !id.is_empty()),
-            installed_snapshot_token: request
-                .installed_snapshot_token
-                .filter(|token| !token.is_empty()),
-            term: open_term,
-            await_data,
-            await_timeout_ms: request.await_timeout_ms,
-        };
-        let routing_endpoints = validated_routing_endpoints(request.routing_endpoints);
-        let routing_endpoints = (!routing_endpoints.is_empty()).then_some(routing_endpoints);
-        let prepared = prepare_wal_pull(self, open, routing_endpoints).await?;
-        let primary_endpoints: std::collections::HashMap<String, String> =
-            self.runtime.routing_endpoints().into_iter().collect();
-        let catchup = grpc_wal_catchup(prepared.catchup.as_ref());
-        let mut metadata_probe = GrpcWalStreamChunk {
-            version: WAL_STREAM_VERSION,
-            records: Vec::new(),
-            current_lsn: prepared.current_lsn,
-            oldest_available_lsn: prepared.oldest_available_lsn,
-            partial_resync: prepared.partial_resync,
-            partial_resync_count: prepared.partial_resync_count,
-            needs_rebootstrap: prepared.needs_rebootstrap,
-            invalidation_reason: prepared.invalidation_reason.clone(),
-            catchup: catchup.clone(),
-            primary_endpoints: primary_endpoints.clone(),
-        };
-        let metadata_bytes = metadata_probe.encoded_len();
-        if metadata_bytes > max_chunk_bytes {
-            return Err(Status::resource_exhausted(
-                "WAL stream metadata exceeds requested chunk limit",
-            ));
-        }
-        let primary = prepared.primary;
-        let replica_id = prepared.replica_id;
-        let mut since_lsn = prepared.since_lsn;
-        let batch_max_count = prepared.max_count;
-        let mut remaining_count = batch_max_count;
-        let max_payload_bytes = max_chunk_bytes.saturating_sub(metadata_bytes);
-        let first_records = if metadata_probe.needs_rebootstrap {
-            Vec::new()
+    async fn stream_wal_bidi(
+        &self,
+        request: Request<tonic::Streaming<crate::grpc::proto::WalStreamBidiRequest>>,
+    ) -> Result<Response<Self::StreamWalBidiStream>, Status> {
+        let (authenticated_replica_id, inline_ack_allowed) = if self.auth_store.is_enabled() {
+            let principal = authorized_principal(&request)?;
+            let can_ack =
+                catalog_dispatch::principal_can_ack_replication(&self.auth_store, principal);
+            (Some(principal.to_string()), can_ack)
         } else {
-            read_wal_records_fast_or_blocking(
-                &self.runtime,
-                &primary,
-                since_lsn,
-                remaining_count,
-                max_payload_bytes,
-            )
-            .await?
+            (None, true)
         };
-        let mut pending = std::collections::VecDeque::from(first_records);
-        let first_chunk = take_wal_stream_chunk(&metadata_probe, &mut pending, max_chunk_bytes)?;
+        let mut inbound = request.into_inner();
+        let first = inbound.message().await?.ok_or_else(|| {
+            Status::invalid_argument("StreamWalBidi requires an initial open frame")
+        })?;
+        let mut open_req = first.open.ok_or_else(|| {
+            Status::invalid_argument("StreamWalBidi first frame must include open")
+        })?;
+        if let Some(auth_id) = &authenticated_replica_id {
+            if let Some(req_id) = open_req.replica_id.as_deref().filter(|id| !id.is_empty()) {
+                if req_id != auth_id {
+                    return Err(Status::permission_denied(
+                        "replica_id does not match authenticated identity",
+                    ));
+                }
+            }
+            open_req.replica_id = Some(auth_id.clone());
+        }
+        let (rx, primary, resolved_replica_id) = start_wal_stream_sender(self, open_req).await?;
+        let effective_replica_id = authenticated_replica_id.or(resolved_replica_id);
         let runtime = self.runtime.clone();
-        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        // Process inline binary replica ACKs directly on the same HTTP/2
+        // stream, waking `commit_waiter` in sub-microsecond time without JSON
+        // serialization, unary RPC overhead, or `spawn_blocking` thread hops
+        // on steady-state ACKs (offloading only rare segment/spool prunes).
         tokio::spawn(async move {
-            let mut next_chunk = first_chunk;
-            loop {
-                let sent_count = next_chunk.records.len();
-                let max_sent_lsn = next_chunk.records.last().map(|record| record.lsn);
-                let is_rebootstrap = next_chunk.needs_rebootstrap;
-                let Ok(permit) = tx.reserve().await else {
-                    return;
+            let Some(replica_id) = effective_replica_id else {
+                return;
+            };
+            while let Ok(Some(frame)) = inbound.message().await {
+                if primary.is_demoted() {
+                    break;
+                }
+                let Some(ack) = frame.ack else {
+                    continue;
                 };
-                permit.send(Ok(next_chunk));
-                if let (Some(replica_id), Some(lsn)) = (&replica_id, max_sent_lsn) {
-                    primary.note_replica_pull(replica_id, lsn);
+                if !inline_ack_allowed {
+                    continue;
                 }
-                if sent_count == 0 || is_rebootstrap {
-                    return;
+                primary.ack_replica_lsn_from_rpc(
+                    &replica_id,
+                    ack.applied_lsn,
+                    ack.durable_lsn,
+                    ack.apply_errors_total,
+                    ack.divergence_total,
+                );
+                runtime.refresh_replication_flow_control();
+                let current_lsn = runtime
+                    .primary_logical_head_lsn()
+                    .max(runtime.replication_commit_lsn())
+                    .max(ack.applied_lsn)
+                    .max(ack.durable_lsn);
+                let needs_wal_prune = primary.wal_segment_bytes().is_some_and(|segment_bytes| {
+                    primary.should_check_wal_segment_prune(current_lsn, segment_bytes)
+                });
+                let needs_spool_prune = primary.spool_prune_candidate();
+                if needs_wal_prune || needs_spool_prune {
+                    let rt_prune = runtime.clone();
+                    let rid_prune = replica_id.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = rt_prune.ack_primary_replica_lsn_from_rpc(
+                            &rid_prune,
+                            ack.applied_lsn,
+                            ack.durable_lsn,
+                            ack.apply_errors_total,
+                            ack.divergence_total,
+                        );
+                    })
+                    .await;
                 }
-                since_lsn = max_sent_lsn.unwrap_or(since_lsn);
-                remaining_count = remaining_count.saturating_sub(sent_count);
-                if remaining_count == 0 {
-                    if !await_data {
-                        return;
-                    }
-                    remaining_count = batch_max_count;
-                }
-                if pending.is_empty() {
-                    let fetched = match read_wal_records_fast_or_blocking(
-                        &runtime,
-                        &primary,
-                        since_lsn,
-                        remaining_count,
-                        max_payload_bytes,
-                    )
-                    .await
-                    {
-                        Ok(records) => records,
-                        Err(error) => {
-                            let _ = tx.send(Err(error)).await;
-                            return;
-                        }
-                    };
-                    pending = std::collections::VecDeque::from(fetched);
-                    if pending.is_empty() {
-                        if !await_data {
-                            return;
-                        }
-                        tokio::select! {
-                            _ = tx.closed() => return,
-                            _ = primary.await_logical_lsn_after(since_lsn, await_timeout) => {}
-                        }
-                        if tx.is_closed() {
-                            return;
-                        }
-                        if primary.is_demoted() {
-                            let _ = tx
-                                .send(Err(Status::failed_precondition(
-                                    "replication primary demoted",
-                                )))
-                                .await;
-                            return;
-                        }
-                        if runtime.current_replication_term() != open_term {
-                            let _ = tx
-                                .send(Err(Status::failed_precondition(format!(
-                                    "replication stream term {open_term} no longer matches primary term {}",
-                                    runtime.current_replication_term()
-                                ))))
-                                .await;
-                            return;
-                        }
-                        let current_lsn = primary.current_logical_lsn();
-                        let oldest_available_lsn = primary
-                            .logical_wal_spool
-                            .as_ref()
-                            .and_then(|spool| spool.oldest_lsn().ok().flatten())
-                            .or_else(|| primary.wal_buffer.oldest_lsn());
-                        metadata_probe.current_lsn = current_lsn;
-                        metadata_probe.oldest_available_lsn = oldest_available_lsn;
-                        metadata_probe.partial_resync_count = primary.partial_resync_count();
-                        if let Some(id) = &replica_id {
-                            if let Some(cause) =
-                                primary.slot_rebootstrap_reason(id, since_lsn, oldest_available_lsn)
-                            {
-                                primary.set_replica_rebootstrapping(id, true);
-                                let available_from_lsn =
-                                    oldest_available_lsn.unwrap_or(current_lsn);
-                                let catchup = runtime
-                                    .primary_replica_catchup_mode(available_from_lsn, since_lsn)
-                                    .ok()
-                                    .flatten()
-                                    .map(|mode| reddb_wire::replication::CatchupModeReply {
-                                        mode: file_catchup_mode_to_wire(mode),
-                                        available_from_lsn: Some(available_from_lsn),
-                                        replica_lsn: Some(since_lsn),
-                                        reason: Some(cause.as_str().to_string()),
-                                    });
-                                metadata_probe.needs_rebootstrap = true;
-                                metadata_probe.invalidation_reason =
-                                    Some(cause.as_str().to_string());
-                                metadata_probe.catchup = grpc_wal_catchup(catchup.as_ref());
-                                next_chunk = metadata_probe.clone();
-                                continue;
-                            }
-                        }
-                        if current_lsn <= since_lsn {
-                            return;
-                        }
-                        let fetched = match read_wal_records_fast_or_blocking(
-                            &runtime,
-                            &primary,
-                            since_lsn,
-                            remaining_count,
-                            max_payload_bytes,
-                        )
-                        .await
-                        {
-                            Ok(records) => records,
-                            Err(error) => {
-                                let _ = tx.send(Err(error)).await;
-                                return;
-                            }
-                        };
-                        pending = std::collections::VecDeque::from(fetched);
-                        if pending.is_empty() {
-                            return;
-                        }
-                    } else {
-                        metadata_probe.current_lsn = primary.current_logical_lsn();
-                        metadata_probe.oldest_available_lsn = primary
-                            .logical_wal_spool
-                            .as_ref()
-                            .and_then(|spool| spool.oldest_lsn().ok().flatten())
-                            .or_else(|| primary.wal_buffer.oldest_lsn());
-                    }
-                }
-                next_chunk =
-                    match take_wal_stream_chunk(&metadata_probe, &mut pending, max_chunk_bytes) {
-                        Ok(chunk) => chunk,
-                        Err(error) => {
-                            let _ = tx.send(Err(error)).await;
-                            return;
-                        }
-                    };
             }
         });
-
         Ok(Response::new(Box::pin(
             tokio_stream::wrappers::ReceiverStream::new(rx),
         )))
@@ -3623,10 +3726,7 @@ impl RedDb for GrpcRuntime {
         match self
             .runtime
             .term_fence()
-            .classify(
-                crate::replication::FenceBoundary::Handshake,
-                handshake.term,
-            )
+            .classify(crate::replication::FenceBoundary::Handshake, handshake.term)
             .map_err(|err| crate::grpc::control_support::internal_status(&err))?
         {
             crate::replication::FenceVerdict::Fenced(err) => {
@@ -4679,9 +4779,7 @@ mod tests {
                 .with_replication(crate::replication::ReplicationConfig::primary()),
         )
         .expect("primary runtime");
-        let primary = runtime
-            .primary_replication()
-            .expect("primary replication");
+        let primary = runtime.primary_replication().expect("primary replication");
         for (lsn, data) in records {
             primary.append_logical_record(*lsn, data.clone());
         }
@@ -4807,9 +4905,7 @@ mod tests {
             crate::replication::ReplicationConfig::primary().with_slot_retention_max_lag_lsn(1),
         ))
         .expect("primary runtime");
-        let primary = runtime
-            .primary_replication()
-            .expect("primary replication");
+        let primary = runtime.primary_replication().expect("primary replication");
         primary.ensure_replica_registered("binary-stream-test", 0);
         for lsn in 1..=3 {
             primary.append_logical_record(
