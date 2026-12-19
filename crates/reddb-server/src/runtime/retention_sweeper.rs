@@ -30,6 +30,7 @@ use std::collections::HashMap;
 thread_local! {
     static DELETE_LIMIT: Cell<Option<usize>> = const { Cell::new(None) };
     static TTL_EXPIRY_NOW_MS: Cell<Option<u64>> = const { Cell::new(None) };
+    static TTL_CASCADE_IDS: RefCell<Option<std::collections::HashSet<crate::storage::EntityId>>> = const { RefCell::new(None) };
     static EXPLICIT_RETENTION_NOW_MS: Cell<Option<u64>> = const { Cell::new(None) };
     static TIMESTAMP_CONTEXT: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
     static DELETE_CANDIDATES: RefCell<Option<Vec<crate::storage::EntityId>>> = const { RefCell::new(None) };
@@ -41,15 +42,47 @@ pub(crate) fn with_ttl_delete_candidates<T>(
     now_ms: u64,
     f: impl FnOnce() -> T,
 ) -> T {
-    struct Restore(Option<u64>);
+    with_ttl_delete_candidates_and_cascades(
+        candidates,
+        std::collections::HashSet::new(),
+        collection,
+        now_ms,
+        f,
+    )
+}
+
+pub(crate) fn with_ttl_delete_candidates_and_cascades<T>(
+    candidates: Vec<crate::storage::EntityId>,
+    cascade_ids: std::collections::HashSet<crate::storage::EntityId>,
+    collection: &str,
+    now_ms: u64,
+    f: impl FnOnce() -> T,
+) -> T {
+    struct Restore(
+        Option<u64>,
+        Option<std::collections::HashSet<crate::storage::EntityId>>,
+    );
     impl Drop for Restore {
         fn drop(&mut self) {
             TTL_EXPIRY_NOW_MS.with(|slot| slot.set(self.0));
+            TTL_CASCADE_IDS.with(|slot| *slot.borrow_mut() = self.1.take());
         }
     }
     let previous = TTL_EXPIRY_NOW_MS.with(|slot| slot.replace(Some(now_ms)));
-    let _restore = Restore(previous);
+    let previous_cascades =
+        TTL_CASCADE_IDS.with(|slot| slot.replace((!cascade_ids.is_empty()).then_some(cascade_ids)));
+    let _restore = Restore(previous, previous_cascades);
     with_delete_candidates(candidates, collection, "rid", f)
+}
+
+pub(crate) fn is_ttl_cascade_entity(collection: &str, id: crate::storage::EntityId) -> bool {
+    let same_collection = TIMESTAMP_CONTEXT.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|(name, _)| name == collection)
+    });
+    same_collection
+        && TTL_CASCADE_IDS.with(|slot| slot.borrow().as_ref().is_some_and(|set| set.contains(&id)))
 }
 
 pub(crate) fn ttl_expiry_now_ms() -> Option<u64> {
@@ -544,7 +577,6 @@ impl RetentionSweeperState {
         entry.ttl_last_sweep_duration_ms = duration_ms;
     }
 
-    #[cfg(test)]
     pub(crate) fn record_segments_retired(
         &mut self,
         collection: &str,

@@ -258,7 +258,8 @@ pub fn collection_model_allows(
 ) -> bool {
     use crate::catalog::CollectionModel;
     declared_model == requested_model
-        || (declared_model.is_table() && requested_model == CollectionModel::TABLE)
+        || ((declared_model.is_table() || declared_model == CollectionModel::Stream)
+            && requested_model == CollectionModel::TABLE)
         || (declared_model.is_graph() && requested_model == CollectionModel::GRAPH)
 }
 

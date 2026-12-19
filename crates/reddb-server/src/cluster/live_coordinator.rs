@@ -1453,8 +1453,8 @@ impl LiveClusterCoordinator {
                 .and_then(|rt| rt.db().collection_contract_arc(collection))
             {
                 match contract.declared_model {
-                    CollectionModel::KV | CollectionModel::CONFIG => return "key".into(),
-                    CollectionModel::GRAPH => return "label".into(),
+                    CollectionModel::Kv(_) => return "key".into(),
+                    CollectionModel::Graph(_) => return "label".into(),
                     CollectionModel::Document => return DOCUMENT_SHARD_COLUMN.into(),
                     _ => {}
                 }
@@ -1465,6 +1465,59 @@ impl LiveClusterCoordinator {
 
     pub fn time_bucket_ns_for(&self, collection: &str) -> Option<u64> {
         self.hypertable_time_buckets.read().get(collection).copied()
+    }
+
+    /// Return `true` if `collection` is not range-sharded in cluster mode or
+    /// the local node is the current range owner for `entity`'s shard key.
+    /// Hot mirrors always return `false` so independent TTL/retention sweeps
+    /// never cause clock-skew `mirror_digest` divergence (ADR 0087).
+    pub fn local_node_owns_entity(
+        &self,
+        collection: &str,
+        entity: &crate::storage::UnifiedEntity,
+    ) -> bool {
+        let Ok(coll_id) = CollectionId::new(collection) else {
+            return true;
+        };
+        let shard_col = self.shard_column_for(collection);
+        let bucket_ns = self.time_bucket_ns_for(collection);
+        let catalog = self.catalog.read();
+        if catalog.ranges_for(&coll_id).next().is_none() {
+            return true;
+        }
+        let Some(shard_key) =
+            extract_entity_shard_key_for_collection(entity, &shard_col, bucket_ns)
+        else {
+            return false;
+        };
+        catalog
+            .route_shard_key(&coll_id, &shard_key)
+            .is_some_and(|range| range.owner() == &self.local_identity)
+    }
+
+    /// Return `true` if `collection` is not placed in cluster mode or the
+    /// local node owns the range covering `shard_key` (or at least one range
+    /// when `shard_key` is `None`). Guards O(1) hypertable chunk drops so hot
+    /// mirrors never drop chunks independently of the range owner (ADR 0087).
+    pub fn local_node_owns_collection_range(
+        &self,
+        collection: &str,
+        shard_key: Option<&[u8]>,
+    ) -> bool {
+        let Ok(coll_id) = CollectionId::new(collection) else {
+            return true;
+        };
+        let catalog = self.catalog.read();
+        let mut ranges = catalog.ranges_for(&coll_id).peekable();
+        if ranges.peek().is_none() {
+            return true;
+        }
+        match shard_key {
+            Some(key) => catalog
+                .route_shard_key(&coll_id, key)
+                .is_some_and(|range| range.owner() == &self.local_identity),
+            None => ranges.any(|range| range.owner() == &self.local_identity),
+        }
     }
 
     pub fn peer_info(&self, node_id: &str) -> Option<ClusterPeerInfo> {
