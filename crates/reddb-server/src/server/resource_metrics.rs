@@ -439,6 +439,263 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         plan.cluster_shipper_concurrency
     );
 
+    let _ = writeln!(
+        body,
+        "# HELP reddb_resource_autotune_page_cache_budget_bytes Hardware-derived Big-RAM page-cache budget target in bytes."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_resource_autotune_page_cache_budget_bytes gauge"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_resource_autotune_page_cache_budget_bytes {}",
+        plan.page_cache_budget_bytes
+    );
+
+    let _ = writeln!(
+        body,
+        "# HELP reddb_resource_autotune_readahead_distance_pages Hardware-derived PG 19 cold-scan readahead ceiling in pages."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_resource_autotune_readahead_distance_pages gauge"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_resource_autotune_readahead_distance_pages {}",
+        plan.readahead_distance
+    );
+
+    let _ = writeln!(
+        body,
+        "# HELP reddb_resource_autotune_combine_distance_pages Hardware-derived cold-scan contiguous combine distance in pages."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_resource_autotune_combine_distance_pages gauge"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_resource_autotune_combine_distance_pages {}",
+        plan.combine_distance
+    );
+
+    if let Some(pager) = runtime.db().store().pager() {
+        let _ = writeln!(
+            body,
+            "# HELP reddb_page_cache_capacity_pages Live constructed PageCache slot capacity in pages."
+        );
+        let _ = writeln!(body, "# TYPE reddb_page_cache_capacity_pages gauge");
+        let _ = writeln!(
+            body,
+            "reddb_page_cache_capacity_pages {}",
+            pager.cache_capacity()
+        );
+
+        let rs = pager.read_stream_snapshot();
+        let backend_label = rs.backend.map(|b| b.as_str()).unwrap_or("none");
+        let _ = writeln!(
+            body,
+            "# HELP reddb_read_stream_backend_info Active OS I/O backend powering cold-scan read streams."
+        );
+        let _ = writeln!(body, "# TYPE reddb_read_stream_backend_info gauge");
+        let _ = writeln!(
+            body,
+            "reddb_read_stream_backend_info{{backend=\"{backend_label}\"}} 1"
+        );
+
+        let _ = writeln!(
+            body,
+            "# HELP reddb_read_stream_current_distance_pages Current live adaptive cold-scan readahead distance in pages."
+        );
+        let _ = writeln!(
+            body,
+            "# TYPE reddb_read_stream_current_distance_pages gauge"
+        );
+        let _ = writeln!(
+            body,
+            "reddb_read_stream_current_distance_pages {}",
+            rs.current_distance
+        );
+
+        let _ = writeln!(
+            body,
+            "# HELP reddb_read_stream_max_readahead_distance_pages Active lookahead ceiling configured on the pager read stream in pages."
+        );
+        let _ = writeln!(
+            body,
+            "# TYPE reddb_read_stream_max_readahead_distance_pages gauge"
+        );
+        let _ = writeln!(
+            body,
+            "reddb_read_stream_max_readahead_distance_pages {}",
+            rs.max_readahead_distance
+        );
+
+        let _ = writeln!(
+            body,
+            "# HELP reddb_read_stream_combine_distance_pages Effective contiguous I/O coalescing cap in pages (<= 128 KiB)."
+        );
+        let _ = writeln!(
+            body,
+            "# TYPE reddb_read_stream_combine_distance_pages gauge"
+        );
+        let _ = writeln!(
+            body,
+            "reddb_read_stream_combine_distance_pages {}",
+            rs.effective_combine_pages
+        );
+
+        let _ = writeln!(
+            body,
+            "# HELP reddb_read_stream_runs_submitted_total Total contiguous page runs submitted for prefetch or batched read."
+        );
+        let _ = writeln!(
+            body,
+            "# TYPE reddb_read_stream_runs_submitted_total counter"
+        );
+        let _ = writeln!(
+            body,
+            "reddb_read_stream_runs_submitted_total {}",
+            rs.runs_submitted
+        );
+
+        let _ = writeln!(
+            body,
+            "# HELP reddb_read_stream_pages_prefetched_total Total pages prefetched via async read-stream hints."
+        );
+        let _ = writeln!(
+            body,
+            "# TYPE reddb_read_stream_pages_prefetched_total counter"
+        );
+        let _ = writeln!(
+            body,
+            "reddb_read_stream_pages_prefetched_total {}",
+            rs.pages_prefetched
+        );
+
+        let _ = writeln!(
+            body,
+            "# HELP reddb_read_stream_pages_read_batched_total Total pages loaded via coalesced read-stream reads."
+        );
+        let _ = writeln!(
+            body,
+            "# TYPE reddb_read_stream_pages_read_batched_total counter"
+        );
+        let _ = writeln!(
+            body,
+            "reddb_read_stream_pages_read_batched_total {}",
+            rs.pages_read_batched
+        );
+
+        let _ = writeln!(
+            body,
+            "# HELP reddb_read_stream_pages_coalesced_total Total pages merged into multi-page runs saving separate syscalls."
+        );
+        let _ = writeln!(
+            body,
+            "# TYPE reddb_read_stream_pages_coalesced_total counter"
+        );
+        let _ = writeln!(
+            body,
+            "reddb_read_stream_pages_coalesced_total {}",
+            rs.pages_coalesced
+        );
+
+        let _ = writeln!(
+            body,
+            "# HELP reddb_read_stream_io_uring_submissions_total Total SQEs submitted via Linux io_uring read stream."
+        );
+        let _ = writeln!(
+            body,
+            "# TYPE reddb_read_stream_io_uring_submissions_total counter"
+        );
+        let _ = writeln!(
+            body,
+            "reddb_read_stream_io_uring_submissions_total {}",
+            rs.io_uring_submissions
+        );
+
+        let _ = writeln!(
+            body,
+            "# HELP reddb_read_stream_io_uring_completions_total Total CQEs completed via Linux io_uring read stream."
+        );
+        let _ = writeln!(
+            body,
+            "# TYPE reddb_read_stream_io_uring_completions_total counter"
+        );
+        let _ = writeln!(
+            body,
+            "reddb_read_stream_io_uring_completions_total {}",
+            rs.io_uring_completions
+        );
+
+        let _ = writeln!(
+            body,
+            "# HELP reddb_read_stream_io_uring_fallbacks_total Total read-stream batches executed via preadv/fadvise/portable fallback."
+        );
+        let _ = writeln!(
+            body,
+            "# TYPE reddb_read_stream_io_uring_fallbacks_total counter"
+        );
+        let _ = writeln!(
+            body,
+            "reddb_read_stream_io_uring_fallbacks_total {}",
+            rs.io_uring_fallbacks
+        );
+
+        let _ = writeln!(
+            body,
+            "# HELP reddb_read_stream_preadv_hits_total Total coalesced read runs executed via POSIX preadv (or portable fallback)."
+        );
+        let _ = writeln!(body, "# TYPE reddb_read_stream_preadv_hits_total counter");
+        let _ = writeln!(
+            body,
+            "reddb_read_stream_preadv_hits_total {}",
+            rs.preadv_hits
+        );
+
+        let _ = writeln!(
+            body,
+            "# HELP reddb_read_stream_fadvise_hits_total Total coalesced prefetch hint runs executed via posix_fadvise/F_RDADVISE/portable."
+        );
+        let _ = writeln!(body, "# TYPE reddb_read_stream_fadvise_hits_total counter");
+        let _ = writeln!(
+            body,
+            "reddb_read_stream_fadvise_hits_total {}",
+            rs.fadvise_hits
+        );
+
+        let _ = writeln!(
+            body,
+            "# HELP reddb_read_stream_cold_ramps_total Total sequential cold-miss readahead ramp-up events."
+        );
+        let _ = writeln!(body, "# TYPE reddb_read_stream_cold_ramps_total counter");
+        let _ = writeln!(body, "reddb_read_stream_cold_ramps_total {}", rs.cold_ramps);
+
+        let _ = writeln!(
+            body,
+            "# HELP reddb_read_stream_decays_total Total readahead decay events (buffer-pool hits and random jumps)."
+        );
+        let _ = writeln!(body, "# TYPE reddb_read_stream_decays_total counter");
+        let _ = writeln!(body, "reddb_read_stream_decays_total {}", rs.decays);
+
+        let _ = writeln!(
+            body,
+            "# HELP reddb_read_stream_cache_hit_decays_total Total readahead decays triggered specifically by buffer-pool cache hits."
+        );
+        let _ = writeln!(
+            body,
+            "# TYPE reddb_read_stream_cache_hit_decays_total counter"
+        );
+        let _ = writeln!(
+            body,
+            "reddb_read_stream_cache_hit_decays_total {}",
+            rs.cache_hit_decays
+        );
+    }
+
     let gov = runtime.hardware_governor().snapshot();
     let _ = writeln!(
         body,
@@ -1003,5 +1260,140 @@ mod tests {
         assert!(out.contains("reddb_governor_bottleneck_info{mode=\"balanced\",hint=\"none\"} 1"));
         assert!(out.contains("reddb_governor_elastic_reserve_bp 2000"));
         assert!(out.contains("reddb_governor_background_shed 0"));
+        assert!(out.contains("reddb_resource_autotune_page_cache_budget_bytes "));
+        assert!(out.contains("reddb_resource_autotune_readahead_distance_pages "));
+        assert!(out.contains("reddb_resource_autotune_combine_distance_pages "));
+    }
+
+    fn parse_prometheus_u64(body: &str, metric: &str) -> u64 {
+        let prefix = format!("{metric} ");
+        body.lines()
+            .find_map(|line| line.strip_prefix(&prefix))
+            .unwrap_or_else(|| panic!("missing metric `{metric}` in:\n{body}"))
+            .trim()
+            .parse::<u64>()
+            .unwrap_or_else(|err| panic!("invalid u64 for `{metric}`: {err}"))
+    }
+
+    #[test]
+    fn runtime_wires_page_cache_override_read_stream_and_live_metrics() {
+        use crate::utils::hardware_governor::HardwareGreedMode;
+
+        // 1. Explicit user `with_cache_pages` override is preserved verbatim at PageCache construction.
+        let dir_override = tempfile::tempdir().expect("override dir");
+        let override_opts = RedDBOptions::persistent(dir_override.path().join("override.rdb"))
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_cache_pages(384)
+            .with_bounded_disk_residency(true);
+        let rt_override = RedDBRuntime::with_options(override_opts).expect("override runtime");
+        let store_override = rt_override.db().store();
+        let pager_override = store_override.pager().expect("native pager");
+        assert_eq!(
+            pager_override.cache_capacity(),
+            384,
+            "explicit RedDBOptions::with_cache_pages must be honored at PageCache construction"
+        );
+        drop(rt_override);
+
+        // 2. Default runtime wires HardwareEnvelope PageCache construction capacity +
+        //    read_stream config + live hit-decay + nonzero `/metrics` counters.
+        let dir = tempfile::tempdir().expect("paged runtime dir");
+        let db_path = dir.path().join("wired.rdb");
+        let opts = RedDBOptions::persistent(&db_path)
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_bounded_disk_residency(true);
+
+        {
+            let seed = RedDBRuntime::with_options(opts.clone()).expect("seed runtime");
+            seed.execute_query("CREATE TABLE items (id INTEGER, payload TEXT)")
+                .expect("create table");
+            let pad = "x".repeat(1024);
+            for i in 0..400i64 {
+                seed.execute_query_with_params(
+                    "INSERT INTO items (id, payload) VALUES ($1, $2)",
+                    &[
+                        reddb_types::Value::Integer(i),
+                        reddb_types::Value::text(format!("{i:04}-{pad}")),
+                    ],
+                )
+                .expect("insert");
+            }
+            seed.flush().expect("flush pages to disk");
+        }
+
+        let runtime = RedDBRuntime::with_options(opts).expect("cold reopen");
+        let store = runtime.db().store();
+        let pager = store.pager().expect("native pager");
+        let plan = runtime.auto_tuning_plan();
+
+        assert_eq!(
+            pager.cache_capacity(),
+            plan.page_cache_capacity_pages(HardwareGreedMode::Greedy),
+            "PageCache construction capacity must match HardwareEnvelope Greedy ceiling"
+        );
+        let snap_boot = pager.read_stream_snapshot();
+        assert_eq!(
+            snap_boot.max_readahead_distance,
+            plan.effective_readahead_distance(runtime.hardware_governor().mode()),
+            "Pager read_stream ceiling must be wired from HardwareEnvelope at runtime boot"
+        );
+        assert_eq!(
+            snap_boot.effective_combine_pages,
+            plan.read_stream_config(
+                crate::storage::engine::PAGE_SIZE,
+                runtime.hardware_governor().mode(),
+            )
+            .effective_combine_pages(),
+            "Pager combine_distance must be wired from HardwareEnvelope at runtime boot"
+        );
+
+        // Cold full table scan over multi-leaf paged B-tree exercises live BTreeCursor ->
+        // Pager::prefetch_hint -> ReadStreamPlanner/Executor! (Use a predicate so we
+        // walk the paged B-tree leaves rather than taking the O(1) metadata count path.)
+        let count1 = runtime
+            .execute_query("SELECT COUNT(*) FROM items WHERE id >= 0")
+            .expect("cold scan");
+        assert_eq!(count1.result.records.len(), 1);
+
+        // Second warm scan hits resident PageCache pages, triggering live hit-decay callback!
+        let count2 = runtime
+            .execute_query("SELECT COUNT(*) FROM items WHERE id >= 0")
+            .expect("warm scan");
+        assert_eq!(count2.result.records.len(), 1);
+
+        let mut metrics = String::new();
+        render_resource_metrics(&mut metrics, &runtime);
+        assert_eq!(
+            parse_prometheus_u64(&metrics, "reddb_page_cache_capacity_pages"),
+            pager.cache_capacity() as u64
+        );
+        assert_eq!(
+            parse_prometheus_u64(&metrics, "reddb_read_stream_max_readahead_distance_pages"),
+            snap_boot.max_readahead_distance as u64
+        );
+        assert!(metrics.contains("reddb_read_stream_backend_info{backend=\""));
+        assert!(
+            parse_prometheus_u64(&metrics, "reddb_read_stream_runs_submitted_total") > 0,
+            "expected nonzero read_stream runs submitted during multi-leaf paged scan:\n{metrics}"
+        );
+        assert!(
+            parse_prometheus_u64(&metrics, "reddb_read_stream_pages_prefetched_total") > 0,
+            "expected nonzero read_stream pages prefetched during multi-leaf paged scan:\n{metrics}"
+        );
+        let io_uring_sub =
+            parse_prometheus_u64(&metrics, "reddb_read_stream_io_uring_submissions_total");
+        let fadvise_hits = parse_prometheus_u64(&metrics, "reddb_read_stream_fadvise_hits_total");
+        assert!(
+            io_uring_sub + fadvise_hits > 0,
+            "expected nonzero io_uring submissions or fadvise hits on /metrics"
+        );
+        assert!(
+            parse_prometheus_u64(&metrics, "reddb_read_stream_cache_hit_decays_total") > 0,
+            "expected nonzero cache_hit_decays on /metrics after warm second scan:\n{metrics}"
+        );
+        assert!(metrics.contains("reddb_read_stream_current_distance_pages "));
+        assert!(metrics.contains("reddb_read_stream_io_uring_completions_total "));
+        assert!(metrics.contains("reddb_read_stream_io_uring_fallbacks_total "));
+        assert!(metrics.contains("reddb_read_stream_preadv_hits_total "));
     }
 }

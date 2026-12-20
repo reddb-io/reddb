@@ -452,6 +452,12 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
     /// [`Self::read_page`] that never waits: `None` only while a dirty image
     /// another thread's ownership epoch evicted is on its way to the file.
     pub fn try_read_page(&self, page_id: u32) -> Result<Option<Page>, PagerError> {
+        Ok(self.try_read_page_observed(page_id)?.map(|(page, _)| page))
+    }
+
+    /// Like [`Self::try_read_page`], additionally reporting whether the page
+    /// was served from in-RAM cache (`true`) or loaded from storage (`false`).
+    pub fn try_read_page_observed(&self, page_id: u32) -> Result<Option<(Page, bool)>, PagerError> {
         super::scan_metrics::record(|m| m.logical_page_reads += 1);
         self.read_page_now(page_id, true, None)
     }
@@ -479,7 +485,7 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         &self,
         page_id: u32,
         read: impl FnOnce() -> Result<Page, PagerError>,
-    ) -> Result<Option<Page>, PagerError> {
+    ) -> Result<Option<(Page, bool)>, PagerError> {
         use std::sync::atomic::Ordering;
         let evicted = self.cache.dirty_evictions();
         // After a failed writeback the evicted image is lost and the file is
@@ -491,13 +497,13 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         }
         if let Some(page) = self.cache.get(page_id) {
             super::scan_metrics::record(|m| m.page_cache_hits += 1);
-            return Ok(Some(page));
+            return Ok(Some((page, true)));
         }
         let page = read();
         if self.cache.dirty_evictions() != evicted {
             return Ok(None);
         }
-        page.map(Some)
+        page.map(|page| Some((page, false)))
     }
 
     /// An interrupted publication must be recovered before any more writes.
@@ -1146,10 +1152,17 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
 
     /// Read a page (cache-aware)
     pub fn read_page(&self, page_id: u32) -> Result<Page, PagerError> {
+        Ok(self.read_page_observed(page_id)?.0)
+    }
+
+    /// Read a page (cache-aware), returning `(page, was_cache_hit)` so callers
+    /// such as the adaptive cold-scan `ReadStreamPlanner` can decay lookahead on
+    /// hot buffer-pool hits without touching shared cache stats locks.
+    pub fn read_page_observed(&self, page_id: u32) -> Result<(Page, bool), PagerError> {
         super::scan_metrics::record(|m| m.logical_page_reads += 1);
         loop {
-            if let Some(page) = self.read_page_now(page_id, true, None)? {
-                return Ok(page);
+            if let Some(found) = self.read_page_now(page_id, true, None)? {
+                return Ok(found);
             }
             self.wait_to_retry_read();
         }
@@ -1165,7 +1178,7 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
     ) -> Result<Page, PagerError> {
         super::scan_metrics::record(|m| m.logical_page_reads += 1);
         loop {
-            if let Some(page) = self.read_page_now(page_id, true, Some(strategy))? {
+            if let Some((page, _)) = self.read_page_now(page_id, true, Some(strategy))? {
                 return Ok(page);
             }
             self.wait_to_retry_read();
@@ -1177,7 +1190,7 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         page_id: u32,
         verify: bool,
         mut strategy: Option<&mut RingBufferContext>,
-    ) -> Result<Option<Page>, PagerError> {
+    ) -> Result<Option<(Page, bool)>, PagerError> {
         if self.config.read_only {
             if let Some(page) = self
                 .read_only_recovery
@@ -1188,7 +1201,7 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
                 if verify && self.config.verify_checksums {
                     page.verify_checksum()?;
                 }
-                return Ok(Some(page.clone()));
+                return Ok(Some((page.clone(), true)));
             }
         }
         // Check cache first
@@ -1198,7 +1211,7 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         };
         if let Some(page) = cached {
             super::scan_metrics::record(|m| m.page_cache_hits += 1);
-            return Ok(Some(page));
+            return Ok(Some((page, true)));
         }
         let read = || {
             super::scan_metrics::record(|m| m.file_page_reads += 1);
@@ -1222,7 +1235,7 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         };
         if let Some(page) = cached_after_lock {
             super::scan_metrics::record(|m| m.page_cache_hits += 1);
-            return Ok(Some(page));
+            return Ok(Some((page, true)));
         }
 
         // Cache miss - read from disk
@@ -1240,7 +1253,7 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             self.write_evicted_dirty_page(dirty_page, None)?;
         }
 
-        Ok(Some(page))
+        Ok(Some((page, false)))
     }
 
     /// Read a page without verifying checksum (for encrypted pages)
@@ -1248,10 +1261,16 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
     /// Use this when the page content has its own integrity protection
     /// (e.g., AES-GCM authentication tag for encrypted pages).
     pub fn read_page_no_checksum(&self, page_id: u32) -> Result<Page, PagerError> {
+        Ok(self.read_page_no_checksum_observed(page_id)?.0)
+    }
+
+    /// Like [`Self::read_page_no_checksum`], additionally reporting whether the
+    /// page was served from cache (`true`) or loaded from storage (`false`).
+    pub fn read_page_no_checksum_observed(&self, page_id: u32) -> Result<(Page, bool), PagerError> {
         super::scan_metrics::record(|m| m.logical_page_reads += 1);
         loop {
-            if let Some(page) = self.read_page_now(page_id, false, None)? {
-                return Ok(page);
+            if let Some(found) = self.read_page_now(page_id, false, None)? {
+                return Ok(found);
             }
             self.wait_to_retry_read();
         }

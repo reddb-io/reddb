@@ -38,12 +38,26 @@ fn store_config_from_options(
     let profile = options.storage_profile.deploy_profile;
     let budget =
         crate::storage::memory_budget::resolve_for_boot(profile, options.memory_budget_bytes)?;
-    let shares = crate::storage::memory_pools::BudgetShares::resolve(budget, profile);
+    let disable_autotune = crate::utils::hardware_envelope::autotuned_page_cache_budget_disabled();
+    let shares = crate::utils::hardware_envelope::resolve_boot_memory_shares_with_flag(
+        budget,
+        profile,
+        disable_autotune,
+    );
+    let envelope = crate::utils::HardwareEnvelope::detect(budget, None, false);
+    let plan = envelope.derive_tuning_plan(profile);
+    let page_cache_slots = crate::utils::hardware_envelope::resolve_page_cache_construction_slots(
+        budget,
+        profile,
+        &plan,
+        options.explicit_cache_pages(),
+        disable_autotune,
+    );
 
     let mut config = UnifiedStoreConfig::default()
         .with_durability_mode(options.durability_mode)
         .with_group_commit(options.group_commit)
-        .with_page_cache_slots(shares.page_cache_slots());
+        .with_page_cache_slots(page_cache_slots);
     config.auto_index_id = options.auto_index_id;
     config.wal_lanes = options
         .wal_lanes
@@ -963,6 +977,20 @@ impl RedDB {
         let remote_key = options.remote_key.clone();
 
         let store = Arc::new(store);
+        if let Some(pager) = store.pager() {
+            let profile = options.storage_profile.deploy_profile;
+            if let Ok(budget) = crate::storage::memory_budget::resolve_for_boot(
+                profile,
+                options.memory_budget_bytes,
+            ) {
+                let envelope = crate::utils::HardwareEnvelope::detect(budget, None, false);
+                let plan = envelope.derive_tuning_plan(profile);
+                pager.configure_read_stream(plan.read_stream_config(
+                    crate::storage::engine::PAGE_SIZE,
+                    crate::utils::HardwareGreedMode::Balanced,
+                ));
+            }
+        }
         // Embedded WAL replay may have advanced the result-cache epoch after
         // loading the snapshot; publish that recovered value before boot writes.
         store.load_result_cache_epoch()?;

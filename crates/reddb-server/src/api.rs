@@ -252,6 +252,10 @@ pub struct RedDBOptions {
     /// columnar projection is materialized.
     pub columnar_projection_size_floor_rows: usize,
     pub cache_pages: usize,
+    /// Tracks whether the caller explicitly configured `cache_pages` (via
+    /// [`Self::with_cache_pages`]) so `HardwareEnvelope` Big-RAM auto-tuning
+    /// never overwrites an intentional operator cap.
+    pub(crate) cache_pages_explicit: bool,
     pub snapshot_retention: usize,
     pub export_retention: usize,
     pub feature_gates: CapabilitySet,
@@ -405,6 +409,7 @@ impl Clone for RedDBOptions {
                 .checkpoint_columnar_emission_budget_chunks,
             columnar_projection_size_floor_rows: self.columnar_projection_size_floor_rows,
             cache_pages: self.cache_pages,
+            cache_pages_explicit: self.cache_pages_explicit,
             snapshot_retention: self.snapshot_retention,
             export_retention: self.export_retention,
             feature_gates: self.feature_gates.clone(),
@@ -454,6 +459,7 @@ impl Default for RedDBOptions {
             checkpoint_columnar_emission_budget_chunks: usize::MAX,
             columnar_projection_size_floor_rows: 4,
             cache_pages: 10_000,
+            cache_pages_explicit: false,
             snapshot_retention: DEFAULT_SNAPSHOT_RETENTION,
             export_retention: DEFAULT_EXPORT_RETENTION,
             feature_gates: CapabilitySet::new()
@@ -681,7 +687,25 @@ impl RedDBOptions {
 
     pub fn with_cache_pages(mut self, pages: usize) -> Self {
         self.cache_pages = pages.max(2);
+        self.cache_pages_explicit = true;
         self
+    }
+
+    /// Return an explicit caller-provided page-cache slot override, if any.
+    ///
+    /// Recognizes both [`Self::with_cache_pages`] and direct struct field edits
+    /// away from the built-in `Default` (`10_000`) / `temporary()` (`2_000`)
+    /// placeholders.
+    pub(crate) fn explicit_cache_pages(&self) -> Option<usize> {
+        if self.cache_pages_explicit {
+            return Some(self.cache_pages.max(2));
+        }
+        let is_temporary = self
+            .metadata
+            .get(EPHEMERAL_RUNTIME_METADATA_KEY)
+            .is_some_and(|v| v == "true");
+        let sentinel = if is_temporary { 2_000 } else { 10_000 };
+        (self.cache_pages != sentinel).then_some(self.cache_pages.max(2))
     }
 
     pub fn with_snapshot_retention(mut self, limit: usize) -> Self {

@@ -37,6 +37,108 @@ pub const HTAP_MAX_MORSEL_ROWS: usize = 4_096;
 /// Upper bound on concurrent morsel HTAP workers per analytical query.
 pub const HTAP_MAX_PARALLEL_WORKERS: usize = 32;
 
+/// Independent env rollback switch (`REDDB_DISABLE_AUTOTUNED_PAGE_CACHE_BUDGET=1`)
+/// reverting boot-time `PageCache` construction sizing from Big-RAM adaptive
+/// `HardwareEnvelope` budgets (`45%` / `65%`) back to the legacy fixed
+/// `BudgetShares::resolve` share (`20%` default / `2.5%` serverless).
+pub const DISABLE_AUTOTUNED_PAGE_CACHE_BUDGET_ENV: &str =
+    "REDDB_DISABLE_AUTOTUNED_PAGE_CACHE_BUDGET";
+
+/// Parse an env toggle string into `true` (`1 | true | yes | on`).
+#[inline]
+pub(crate) fn parse_env_truthy(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+/// Returns `true` when [`DISABLE_AUTOTUNED_PAGE_CACHE_BUDGET_ENV`] is set truthy.
+pub fn autotuned_page_cache_budget_disabled() -> bool {
+    std::env::var(DISABLE_AUTOTUNED_PAGE_CACHE_BUDGET_ENV)
+        .ok()
+        .is_some_and(|v| parse_env_truthy(&v))
+}
+
+/// Resolve the boot-time [`crate::storage::memory_pools::BudgetShares`] honoring
+/// [`DISABLE_AUTOTUNED_PAGE_CACHE_BUDGET_ENV`].
+///
+/// - Normal mode: calls `BudgetShares::resolve_adaptive` (identical to `resolve`
+///   on Serverless and `< 4 GiB`, scaling `PageCache` to `45%` on `4–16 GiB` and
+///   `65%` on `>= 16 GiB`).
+/// - Rollback mode (`REDDB_DISABLE_AUTOTUNED_PAGE_CACHE_BUDGET=1`): calls
+///   `BudgetShares::resolve` (`20%` default / `2.5%` serverless).
+pub fn resolve_boot_memory_shares(
+    budget: MemoryBudget,
+    profile: DeployProfile,
+) -> crate::storage::memory_pools::BudgetShares {
+    resolve_boot_memory_shares_with_flag(budget, profile, autotuned_page_cache_budget_disabled())
+}
+
+pub(crate) fn resolve_boot_memory_shares_with_flag(
+    budget: MemoryBudget,
+    profile: DeployProfile,
+    disable_autotune: bool,
+) -> crate::storage::memory_pools::BudgetShares {
+    if disable_autotune {
+        crate::storage::memory_pools::BudgetShares::resolve(budget, profile)
+    } else {
+        crate::storage::memory_pools::BudgetShares::resolve_adaptive(budget, profile)
+    }
+}
+
+/// Resolve the exact `PageCache` slot capacity passed at **`PageCache::new`
+/// construction time** (NOT merely `retarget`, which cannot grow above initial
+/// `shard.capacity`!).
+///
+/// Precedence & safety caps:
+/// 1. If the caller supplied an explicit `cache_pages` override (`Some(pages)`),
+///    preserve it while enforcing the system/profile memory ceiling
+///    (`SERVERLESS_POLICY` cap on Serverless; `95%` of resolved process budget
+///    on dedicated profiles so ADR 0073 §1 boundedness can never be bypassed).
+/// 2. If `disable_autotune` is `true` (`REDDB_DISABLE_AUTOTUNED_PAGE_CACHE_BUDGET=1`),
+///    fall back to the legacy fixed `BudgetShares::resolve(budget, profile).page_cache_slots()`.
+/// 3. Otherwise, size `PageCache` at the `HardwareEnvelope` `AutoTuningPlan`
+///    `Greedy` ceiling (`plan.page_cache_capacity_pages(HardwareGreedMode::Greedy)`),
+///    allowing live `HardwareGovernor` / `AllocatorPressure` retargeting to scale
+///    smoothly across `100% (Greedy) <-> 85% (Balanced) <-> 50% (Yielding)`
+///    without ever hitting a stunted construction-time `shard.capacity`.
+pub fn resolve_page_cache_construction_slots(
+    budget: MemoryBudget,
+    profile: DeployProfile,
+    plan: &AutoTuningPlan,
+    explicit_cache_pages: Option<usize>,
+    disable_autotune: bool,
+) -> usize {
+    use crate::storage::memory_pools::{
+        BudgetShares, BASIS_POINTS_PER_WHOLE, PAGE_CACHE_PAGE_SIZE_BYTES,
+    };
+    use crate::utils::hardware_governor::HardwareGreedMode;
+    use reddb_engine::storage::page_cache::MIN_CACHE_CAPACITY;
+
+    let legacy_shares = BudgetShares::resolve(budget, profile);
+    let system_cap_slots = match profile {
+        DeployProfile::Serverless => legacy_shares.page_cache_slots(),
+        DeployProfile::Embedded | DeployProfile::PrimaryReplica | DeployProfile::Cluster => {
+            // Preserve at least 5% unnamed reserve (matching ADR 0073 policies).
+            let max_bytes =
+                (budget.resolved_bytes / u64::from(BASIS_POINTS_PER_WHOLE)).saturating_mul(9_500);
+            usize::try_from(max_bytes / PAGE_CACHE_PAGE_SIZE_BYTES)
+                .unwrap_or(usize::MAX)
+                .max(MIN_CACHE_CAPACITY)
+        }
+    };
+
+    if let Some(explicit) = explicit_cache_pages {
+        return explicit.clamp(MIN_CACHE_CAPACITY, system_cap_slots);
+    }
+    if disable_autotune {
+        return legacy_shares.page_cache_slots();
+    }
+    plan.page_cache_capacity_pages(HardwareGreedMode::Greedy)
+        .clamp(MIN_CACHE_CAPACITY, system_cap_slots)
+}
+
 /// Resolved per-query morsel-driven HTAP execution plan coupled to
 /// [`HardwareEnvelope`] and live [`crate::utils::hardware_governor::HardwareGreedMode`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -896,5 +998,149 @@ mod tests {
     fn background_thread_priority_helper_never_panics() {
         let handle = std::thread::spawn(apply_background_thread_priority);
         let _ = handle.join().expect("thread joined cleanly");
+    }
+
+    #[test]
+    fn page_cache_construction_slots_scales_for_big_ram_preserves_overrides_and_rollback() {
+        use crate::storage::memory_pools::BudgetShares;
+        use crate::utils::hardware_governor::HardwareGreedMode;
+
+        let storage = StorageHardwareProbe {
+            fs: FsProfile::from_linux_magic(0xEF53, 4096),
+            tier: StorageTier::Nvme,
+            baseline_fsync_us: 150,
+            hw_queues: 16,
+            available_disk_bytes: 512 * GIB,
+        };
+
+        // 1. Serverless (256 MiB): strictly bounded even with oversized explicit override.
+        let b_sv = budget(256 * MIB);
+        let env_sv =
+            HardwareEnvelope::from_parts(2.0, CpuQuotaSource::CgroupV2, 8, b_sv, storage.clone());
+        let plan_sv = env_sv.derive_tuning_plan(DeployProfile::Serverless);
+        let legacy_sv = BudgetShares::resolve(b_sv, DeployProfile::Serverless).page_cache_slots();
+        assert_eq!(
+            resolve_page_cache_construction_slots(
+                b_sv,
+                DeployProfile::Serverless,
+                &plan_sv,
+                None,
+                false,
+            ),
+            legacy_sv
+        );
+        assert_eq!(
+            resolve_page_cache_construction_slots(
+                b_sv,
+                DeployProfile::Serverless,
+                &plan_sv,
+                Some(128),
+                false,
+            ),
+            128
+        );
+        assert_eq!(
+            resolve_page_cache_construction_slots(
+                b_sv,
+                DeployProfile::Serverless,
+                &plan_sv,
+                Some(500_000),
+                false,
+            ),
+            legacy_sv,
+            "serverless cap must never be exceeded by explicit override"
+        );
+
+        // 2. Small node (< 4 GiB, e.g. 3 GiB Pi 4): matches legacy 20% identically.
+        let b_pi = budget(3 * GIB);
+        let env_pi =
+            HardwareEnvelope::from_parts(4.0, CpuQuotaSource::Host, 4, b_pi, storage.clone());
+        let plan_pi = env_pi.derive_tuning_plan(DeployProfile::Cluster);
+        let legacy_pi = BudgetShares::resolve(b_pi, DeployProfile::Cluster).page_cache_slots();
+        assert_eq!(
+            resolve_page_cache_construction_slots(
+                b_pi,
+                DeployProfile::Cluster,
+                &plan_pi,
+                None,
+                false,
+            ),
+            legacy_pi
+        );
+
+        // 3. Big-RAM mid tier (8 GiB): scales to 45% (2.25x legacy), rollback switch reverts to 20%.
+        let b8 = budget(8 * GIB);
+        let env8 =
+            HardwareEnvelope::from_parts(8.0, CpuQuotaSource::CgroupV2, 16, b8, storage.clone());
+        let plan8 = env8.derive_tuning_plan(DeployProfile::Embedded);
+        let legacy8 = BudgetShares::resolve(b8, DeployProfile::Embedded).page_cache_slots();
+        let auto8 =
+            resolve_page_cache_construction_slots(b8, DeployProfile::Embedded, &plan8, None, false);
+        assert_eq!(
+            auto8,
+            plan8.page_cache_capacity_pages(HardwareGreedMode::Greedy)
+        );
+        assert!(
+            auto8 > legacy8 * 2,
+            "8 GiB construction slots {auto8} must exceed 2x legacy {legacy8}"
+        );
+        assert_eq!(
+            resolve_page_cache_construction_slots(b8, DeployProfile::Embedded, &plan8, None, true,),
+            legacy8,
+            "REDDB_DISABLE_AUTOTUNED_PAGE_CACHE_BUDGET rollback must restore legacy 20% slots"
+        );
+
+        // 4. Big-RAM large tier (32 GiB): scales to 65% (3.25x legacy), explicit override honored,
+        //    huge override strictly capped at 95% process budget.
+        let b32 = budget(32 * GIB);
+        let env32 = HardwareEnvelope::from_parts(16.0, CpuQuotaSource::CgroupV2, 32, b32, storage);
+        let plan32 = env32.derive_tuning_plan(DeployProfile::Cluster);
+        let legacy32 = BudgetShares::resolve(b32, DeployProfile::Cluster).page_cache_slots();
+        let auto32 = resolve_page_cache_construction_slots(
+            b32,
+            DeployProfile::Cluster,
+            &plan32,
+            None,
+            false,
+        );
+        assert_eq!(
+            auto32,
+            plan32.page_cache_capacity_pages(HardwareGreedMode::Greedy)
+        );
+        assert!(
+            auto32 > legacy32 * 3,
+            "32 GiB construction slots {auto32} must exceed 3x legacy {legacy32}"
+        );
+        assert_eq!(
+            resolve_page_cache_construction_slots(
+                b32,
+                DeployProfile::Cluster,
+                &plan32,
+                Some(512),
+                false,
+            ),
+            512,
+            "explicit user cache_pages override must be preserved verbatim"
+        );
+        let b64m = budget(64 * MIB);
+        let capped = resolve_page_cache_construction_slots(
+            b64m,
+            DeployProfile::Embedded,
+            &plan32,
+            Some(10_000_000),
+            false,
+        );
+        assert!(
+            (capped as u64) * crate::storage::memory_pools::PAGE_CACHE_PAGE_SIZE_BYTES <= 64 * MIB,
+            "oversized explicit override must stay strictly inside process memory budget"
+        );
+
+        // 5. Adaptive boot shares switch cleanly with rollback flag.
+        let shares_auto = resolve_boot_memory_shares_with_flag(b32, DeployProfile::Cluster, false);
+        let shares_legacy = resolve_boot_memory_shares_with_flag(b32, DeployProfile::Cluster, true);
+        assert!(
+            shares_auto.page_cache_slots() > shares_legacy.page_cache_slots() * 3,
+            "boot shares must align 1:1 with Big-RAM PageCache construction capacity"
+        );
     }
 }

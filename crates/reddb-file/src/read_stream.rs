@@ -208,10 +208,22 @@ pub struct ReadStreamSnapshot {
     pub io_uring_batches: u64,
     /// Batches executed via `preadv` / `posix_fadvise` / portable fallback.
     pub fallback_batches: u64,
+    /// Total SQEs submitted to Linux `io_uring` (`IORING_OP_READ` + `IORING_OP_FADVISE`).
+    pub io_uring_submissions: u64,
+    /// Total CQEs completed by Linux `io_uring`.
+    pub io_uring_completions: u64,
+    /// Total times `io_uring` was unavailable or fell back to `preadv`/`fadvise`/portable.
+    pub io_uring_fallbacks: u64,
+    /// Total coalesced read runs executed via POSIX `preadv` (or portable positional read).
+    pub preadv_hits: u64,
+    /// Total coalesced prefetch hint runs executed via `posix_fadvise`/`F_RDADVISE`/portable.
+    pub fadvise_hits: u64,
     /// Number of cold-miss ramp-up events.
     pub cold_ramps: u64,
     /// Number of hit or random-jump decay events.
     pub decays: u64,
+    /// Number of decays triggered specifically by hot buffer-pool cache hits.
+    pub cache_hit_decays: u64,
 }
 
 /// Lock-free atomic counters updated by [`ReadStreamExecutor`].
@@ -223,6 +235,11 @@ pub struct ReadStreamCounters {
     pages_coalesced: AtomicU64,
     io_uring_batches: AtomicU64,
     fallback_batches: AtomicU64,
+    io_uring_submissions: AtomicU64,
+    io_uring_completions: AtomicU64,
+    io_uring_fallbacks: AtomicU64,
+    preadv_hits: AtomicU64,
+    fadvise_hits: AtomicU64,
 }
 
 impl ReadStreamCounters {
@@ -243,8 +260,18 @@ impl ReadStreamCounters {
         }
         if used_io_uring {
             self.io_uring_batches.fetch_add(1, Ordering::Relaxed);
+            self.io_uring_submissions
+                .fetch_add(run_count, Ordering::Relaxed);
+            self.io_uring_completions
+                .fetch_add(run_count, Ordering::Relaxed);
         } else {
             self.fallback_batches.fetch_add(1, Ordering::Relaxed);
+            self.io_uring_fallbacks.fetch_add(1, Ordering::Relaxed);
+            if is_read {
+                self.preadv_hits.fetch_add(run_count, Ordering::Relaxed);
+            } else {
+                self.fadvise_hits.fetch_add(run_count, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -258,6 +285,7 @@ pub struct ReadStreamPlanner {
     last_page: Option<u64>,
     cold_ramps: u64,
     decays: u64,
+    cache_hit_decays: u64,
 }
 
 impl ReadStreamPlanner {
@@ -269,6 +297,7 @@ impl ReadStreamPlanner {
             last_page: None,
             cold_ramps: 0,
             decays: 0,
+            cache_hit_decays: 0,
         }
     }
 
@@ -347,6 +376,7 @@ impl ReadStreamPlanner {
         if self.current_distance > 1 {
             self.current_distance = (self.current_distance / 2).max(1);
             self.decays = self.decays.saturating_add(1);
+            self.cache_hit_decays = self.cache_hit_decays.saturating_add(1);
         }
         self.current_distance
     }
@@ -393,6 +423,11 @@ impl ReadStreamPlanner {
             pages_coalesced,
             io_uring_batches,
             fallback_batches,
+            io_uring_submissions,
+            io_uring_completions,
+            io_uring_fallbacks,
+            preadv_hits,
+            fadvise_hits,
         ) = match executor {
             Some(exec) => (
                 Some(exec.backend_kind()),
@@ -402,8 +437,13 @@ impl ReadStreamPlanner {
                 exec.counters.pages_coalesced.load(Ordering::Relaxed),
                 exec.counters.io_uring_batches.load(Ordering::Relaxed),
                 exec.counters.fallback_batches.load(Ordering::Relaxed),
+                exec.counters.io_uring_submissions.load(Ordering::Relaxed),
+                exec.counters.io_uring_completions.load(Ordering::Relaxed),
+                exec.counters.io_uring_fallbacks.load(Ordering::Relaxed),
+                exec.counters.preadv_hits.load(Ordering::Relaxed),
+                exec.counters.fadvise_hits.load(Ordering::Relaxed),
             ),
-            None => (None, 0, 0, 0, 0, 0, 0),
+            None => (None, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
         };
         ReadStreamSnapshot {
             backend,
@@ -416,8 +456,14 @@ impl ReadStreamPlanner {
             pages_coalesced,
             io_uring_batches,
             fallback_batches,
+            io_uring_submissions,
+            io_uring_completions,
+            io_uring_fallbacks,
+            preadv_hits,
+            fadvise_hits,
             cold_ramps: self.cold_ramps,
             decays: self.decays,
+            cache_hit_decays: self.cache_hit_decays,
         }
     }
 }
@@ -1284,5 +1330,26 @@ mod tests {
         assert_eq!(snap.pages_coalesced, 8); // (7 - 3) * 2
         assert_eq!(snap.runs_submitted, 6);
         assert!(snap.io_uring_batches + snap.fallback_batches >= 2);
+        match snap.backend {
+            Some(ReadStreamBackendKind::IoUring) => {
+                assert_eq!(snap.io_uring_submissions, 6);
+                assert_eq!(snap.io_uring_completions, 6);
+            }
+            Some(ReadStreamBackendKind::PosixPreadvFadvise | ReadStreamBackendKind::Portable) => {
+                assert_eq!(snap.io_uring_fallbacks, 2);
+                assert_eq!(snap.fadvise_hits, 3);
+                assert_eq!(snap.preadv_hits, 3);
+            }
+            None => panic!("expected active backend kind"),
+        }
+
+        // Verify hot buffer-pool hit decay counter increments independently.
+        let before_hit = planner.current_distance();
+        assert!(before_hit > 1);
+        planner.record_hit();
+        let snap_after = planner.snapshot(Some(&exec));
+        assert_eq!(snap_after.cache_hit_decays, 1);
+        assert!(snap_after.decays >= 1);
+        assert_eq!(snap_after.current_distance, (before_hit / 2).max(1));
     }
 }
