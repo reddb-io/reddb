@@ -312,7 +312,7 @@ impl SnapshotManager {
             .store(state.aborted.len() as u64, Ordering::SeqCst);
         self.min_active_xid.store(min_active, Ordering::SeqCst);
         self.active_count
-            .store(state.active.len() as u64, Ordering::Release);
+            .store(state.active.len() as u64, Ordering::SeqCst);
     }
 
     #[inline]
@@ -908,12 +908,22 @@ impl SnapshotManager {
         let affects_count = |xid: &Xid| (min..=max).contains(xid);
         max <= snapshot.xid
             && !snapshot.in_progress.iter().any(affects_count)
-            && !self.state.read().aborted.iter().any(affects_count)
+            && (self.aborted_count.load(Ordering::Acquire) == 0
+                || !self.state.read().aborted.iter().any(affects_count))
     }
 
     /// Is this xid known to have rolled back? Called by the read path to
     /// skip tuples whose creator never committed.
+    ///
+    /// Lock-free when `aborted_count == 0` (`M-14`): `rollback()` publishes
+    /// `aborted_count > 0` with `SeqCst` under `state.write()` before releasing
+    /// the lock or advancing `min_active_xid`, so a reader observing `0` is
+    /// guaranteed no aborted xids exist without touching `self.state.read()`.
+    #[inline]
     pub fn is_aborted(&self, xid: Xid) -> bool {
+        if self.aborted_count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
         self.state.read().aborted.contains(&xid)
     }
 
@@ -936,7 +946,11 @@ impl SnapshotManager {
     }
 
     /// Is this xid still active?
+    #[inline]
     pub fn is_active(&self, xid: Xid) -> bool {
+        if self.active_count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
         self.state.read().active.contains(&xid)
     }
 
@@ -1013,6 +1027,15 @@ impl SnapshotManager {
     /// reader's snapshot. An invisible active/newly committed writer still
     /// reserves its key; an aborted creator or completed replacement does not.
     pub fn row_reserves_unique_key(&self, xmin: Xid, xmax: Xid, own_xids: &HashSet<Xid>) -> bool {
+        // Lock-free Dekker pair with `sync_fast_visibility_atomics` (`aborted_count`
+        // stored `SeqCst` before `active_count` drops to `0`): if `active_count == 0`
+        // and `aborted_count == 0`, every existing tuple is committed live iff
+        // `xmax == 0` and committed deleted iff `xmax != 0`.
+        if self.active_count.load(Ordering::SeqCst) == 0
+            && self.aborted_count.load(Ordering::SeqCst) == 0
+        {
+            return xmax == 0;
+        }
         let state = self.state.read();
         if state.aborted.contains(&xmin) {
             return false;
@@ -1029,12 +1052,18 @@ impl SnapshotManager {
     /// Snapshot of every still-active xid (for VACUUM oldest-active-xid
     /// calculation — any row with `xmax < min(active)` is reclaimable).
     pub fn oldest_active_xid(&self) -> Option<Xid> {
+        if self.active_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         self.state.read().active.iter().copied().min()
     }
 
     /// Whether an active writer lacks the durable result-cache epoch fence.
     #[doc(hidden)]
     pub fn has_cache_unsafe_active_xids(&self) -> bool {
+        if self.active_count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
         let state = self.state.read();
         state.active.len() != state.cache_coherent_updates.len()
     }
@@ -1727,5 +1756,51 @@ mod tests {
         mgr.prune_aborted(aborted + 1);
         assert_eq!(mgr.aborted_count.load(Ordering::Acquire), 0);
         assert_eq!(mgr.try_autocommit_point_visible(c1, XID_NONE), Some(true));
+    }
+
+    #[test]
+    fn m14_lock_free_is_aborted_is_active_and_unique_key_reservation_transitions() {
+        let mgr = SnapshotManager::new();
+        let empty_own: HashSet<Xid> = HashSet::new();
+        let c1 = mgr.allocate_committed_xid();
+
+        // Clean idle state: zero locks taken via atomic count fast paths.
+        assert!(!mgr.is_aborted(c1));
+        assert!(!mgr.is_active(c1));
+        assert_eq!(mgr.oldest_active_xid(), None);
+        assert!(!mgr.has_cache_unsafe_active_xids());
+        assert!(mgr.row_reserves_unique_key(c1, XID_NONE, &empty_own));
+        assert!(!mgr.row_reserves_unique_key(c1, c1 + 1, &empty_own));
+
+        let snap = mgr.fresh_read_snapshot();
+        assert!(mgr.snapshot_covers_count(&snap, 1, c1));
+
+        // Active writer transitions `active_count > 0` and falls back cleanly.
+        let active = mgr.begin();
+        assert!(mgr.is_active(active));
+        assert!(!mgr.is_aborted(active));
+        assert_eq!(mgr.oldest_active_xid(), Some(active));
+        assert!(mgr.has_cache_unsafe_active_xids());
+        assert!(mgr.row_reserves_unique_key(active, XID_NONE, &empty_own));
+        assert!(mgr.row_reserves_unique_key(c1, active, &empty_own));
+        let mut own = HashSet::new();
+        own.insert(active);
+        assert!(!mgr.row_reserves_unique_key(c1, active, &own));
+
+        // Rollback publishes `aborted_count > 0` before `active_count` drops to 0.
+        mgr.rollback(active);
+        assert!(!mgr.is_active(active));
+        assert!(mgr.is_aborted(active));
+        assert_eq!(mgr.oldest_active_xid(), None);
+        assert!(!mgr.has_cache_unsafe_active_xids());
+        assert!(!mgr.row_reserves_unique_key(active, XID_NONE, &empty_own));
+        assert!(mgr.row_reserves_unique_key(c1, active, &empty_own));
+        let snap_after_abort = mgr.fresh_read_snapshot();
+        assert!(!mgr.snapshot_covers_count(&snap_after_abort, active, active));
+
+        // Pruning restores `aborted_count == 0` lock-free fast path.
+        mgr.prune_aborted(active + 1);
+        assert!(!mgr.is_aborted(active));
+        assert!(mgr.row_reserves_unique_key(c1, XID_NONE, &empty_own));
     }
 }

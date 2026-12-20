@@ -183,6 +183,22 @@ pub(crate) trait PagedHashIndex: Send + Sync {
     fn try_lookup_fast_with(&self, _key: &[u8], _visit: &mut dyn FnMut(&[EntityId])) -> bool {
         false
     }
+    /// Single-pass paged point lookup delivering verified matching
+    /// [`super::UnifiedEntity`] references directly to `visit` in ascending
+    /// `EntityId` order (`M-14`), eliminating duplicate primary B-tree fetches
+    /// and decodes on published collections.
+    ///
+    /// Returns `Ok(Some(()))` when handled directly (including zero matches) or
+    /// `Ok(None)` when the caller should fall back to `lookup` + `try_get`.
+    fn try_lookup_entities_with(
+        &self,
+        _runtime: &crate::RedDBRuntime,
+        _manager: &super::SegmentManager,
+        _key: &[u8],
+        _visit: &mut dyn FnMut(&super::UnifiedEntity) -> bool,
+    ) -> Result<Option<()>, HashIndexError> {
+        Ok(None)
+    }
     /// Fast sharded overlay existence probe for single-PK uniqueness admission.
     /// Returns `None` when the index cannot answer from the overlay alone.
     fn try_contains_key(&self, _key: &[u8]) -> Option<bool> {
@@ -1495,6 +1511,23 @@ impl ShardedHashIndex {
         }
         let shard = self.shard_for(key).read();
         Ok(shard.get(key).to_vec().into())
+    }
+
+    /// Single-pass paged entity lookup directly on a cached
+    /// `Arc<ShardedHashIndex>` (`M-14`). Returns `Ok(Some(()))` when answered
+    /// directly by a paged provider without a second primary B-tree lookup, or
+    /// `Ok(None)` when no paged provider is attached or fallback is needed.
+    pub(crate) fn try_lookup_paged_entities_direct(
+        &self,
+        runtime: &crate::RedDBRuntime,
+        manager: &super::SegmentManager,
+        key: &[u8],
+        mut visit: impl FnMut(&super::UnifiedEntity) -> bool,
+    ) -> Result<Option<()>, HashIndexError> {
+        let Some(provider) = &self.paged else {
+            return Ok(None);
+        };
+        provider.try_lookup_entities_with(runtime, manager, key, &mut visit)
     }
 
     /// Off-lock Phase-1 published-base precheck for parallel batch inserts (`B-35a`).
