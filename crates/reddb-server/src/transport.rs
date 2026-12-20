@@ -11,8 +11,9 @@ pub(crate) mod overload;
 pub mod schema_l2_cache;
 
 pub use execution_admission::{
-    AdmissionShieldSnapshot, ExecutionAdmissionError, PreAuthAdmission, PreAuthAdmissionSnapshot,
-    PreAuthPermit, TransactionAdmissionGate, TransactionAdmissionSnapshot, TransactionPermit,
+    execution_admission_gate_disabled, AdmissionShieldSnapshot, ExecutionAdmissionError,
+    PreAuthAdmission, PreAuthAdmissionSnapshot, PreAuthPermit, TransactionAdmissionGate,
+    TransactionAdmissionSnapshot, TransactionPermit, DISABLE_EXECUTION_ADMISSION_GATE_ENV,
 };
 pub use overload::{render_pre_auth_overload_problem, render_transaction_overload_problem};
 pub use schema_l2_cache::{SchemaL2CacheStats, SharedSchemaL2Cache, DEFAULT_SCHEMA_L2_MAX_ENTRIES};

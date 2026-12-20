@@ -136,6 +136,62 @@ fn pg_frame_requires_execution(frame: &FrontendMessage) -> bool {
     )
 }
 
+async fn acquire_pg_pre_auth(
+    runtime: &RedDBRuntime,
+) -> Result<Option<crate::transport::execution_admission::PreAuthPermit>, &'static str> {
+    use crate::transport::execution_admission::ExecutionAdmissionError;
+
+    let admission = runtime.execution_admission();
+    let gate = admission.pre_auth();
+    if !gate.is_enabled() {
+        return Ok(None);
+    }
+    if let Some(permit) = gate.try_acquire() {
+        return Ok(Some(permit));
+    }
+    match tokio::time::timeout(runtime.execution_queue_timeout(), gate.acquire()).await {
+        Ok(Ok(permit)) => Ok(Some(permit)),
+        Ok(Err(ExecutionAdmissionError::QueueFull)) => Err(
+            "pre_auth_storm_shed: too many concurrent authentication handshakes; retryable=true",
+        ),
+        Ok(Err(ExecutionAdmissionError::Closed)) => {
+            Err("execution_admission_closed: pre-auth admission is unavailable")
+        }
+        Err(_) => {
+            gate.record_timeout_shed();
+            Err("pre_auth_storm_shed: deadline expired waiting for authentication handshake slot; retryable=true")
+        }
+    }
+}
+
+async fn acquire_pg_transaction(
+    runtime: &RedDBRuntime,
+) -> Result<Option<crate::transport::execution_admission::TransactionPermit>, &'static str> {
+    use crate::transport::execution_admission::ExecutionAdmissionError;
+
+    let admission = runtime.execution_admission();
+    let gate = admission.transaction_gate();
+    if !gate.is_enabled() {
+        return Ok(None);
+    }
+    if let Some(permit) = gate.try_acquire() {
+        return Ok(Some(permit));
+    }
+    match tokio::time::timeout(runtime.execution_queue_timeout(), gate.acquire()).await {
+        Ok(Ok(permit)) => Ok(Some(permit)),
+        Ok(Err(ExecutionAdmissionError::QueueFull)) => {
+            Err("transaction_queue_full: transaction admission queue is full; retryable=true")
+        }
+        Ok(Err(ExecutionAdmissionError::Closed)) => {
+            Err("execution_admission_closed: transaction admission is unavailable")
+        }
+        Err(_) => {
+            gate.record_timeout_rejection();
+            Err("transaction_queue_full: deadline expired waiting for transaction admission; retryable=true")
+        }
+    }
+}
+
 async fn acquire_pg_execution(
     runtime: &RedDBRuntime,
     latency_sensitive: bool,
@@ -602,6 +658,21 @@ where
         )
         .await?;
     }
+    let pre_auth_permit = match acquire_pg_pre_auth(&runtime).await {
+        Ok(permit) => permit,
+        Err(message) => {
+            write_frame(
+                &mut stream,
+                &BackendMessage::ErrorResponse {
+                    severity: "FATAL".into(),
+                    code: "53300".into(),
+                    message: message.into(),
+                },
+            )
+            .await?;
+            return Ok(());
+        }
+    };
     let auth_context =
         match authenticate_startup(&mut stream, &runtime, &config, tls, &params).await? {
             Some(context) => context,
@@ -609,6 +680,9 @@ where
             // the socket must close.
             None => return Ok(()),
         };
+    // Release the pre-auth handshake slot immediately after authentication;
+    // authenticated sessions must never pin handshake capacity.
+    drop(pre_auth_permit);
 
     let logical_db = match super::replication::database(&params, &runtime, auth_context.as_ref()) {
         Ok(db) => db,
@@ -670,6 +744,11 @@ where
     let mut discard_until_sync = false;
     let mut snapshot = super::replication::SyncSnapshot::default();
     let notification_signal = SESSION.with(Session::notification_signal);
+    // Held only while an explicit `BEGIN ... COMMIT/ROLLBACK` block is open;
+    // autocommit statements release their transaction permit immediately after
+    // completing so idle sessions never occupy transaction admission capacity.
+    let mut active_txn_permit: Option<crate::transport::execution_admission::TransactionPermit> =
+        None;
 
     // A TLS write may accept plaintext while its ciphertext is still buffered.
     // Finish pending replies before blocking on the client's next message, but
@@ -737,6 +816,32 @@ where
             continue;
         }
 
+        // Acquire transaction-grain admission *before* taking an execution slot
+        // so queued transactions wait on the cheap FIFO gate rather than pinning
+        // engine workers. Statements inside an already-open transaction reuse
+        // `active_txn_permit` so active transactions can always finish/COMMIT.
+        let mut stmt_txn_permit =
+            if pg_frame_requires_execution(&frame) && active_txn_permit.is_none() {
+                match acquire_pg_transaction(&runtime).await {
+                    Ok(permit) => permit,
+                    Err(message) => {
+                        send_error(&mut stream, "53000", message).await?;
+                        if matches!(frame, FrontendMessage::Query(_)) {
+                            write_frame(
+                                &mut stream,
+                                &BackendMessage::ReadyForQuery(transaction_status()),
+                            )
+                            .await?;
+                        } else {
+                            discard_until_sync = true;
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+
         // PG sessions are serial, but every session competes for the same
         // runtime-wide engine budget as HTTP, gRPC and RedWire. Admission is
         // taken before any parser/planner/storage work. The response writer
@@ -784,6 +889,8 @@ where
                         .is_some_and(|s| s.eq_ignore_ascii_case("START_REPLICATION"))
                 }) {
                     drop(execution_permit.take());
+                    drop(stmt_txn_permit.take());
+                    active_txn_permit = None;
                     if transaction_status() != TransactionStatus::Idle {
                         send_error(
                             &mut stream,
@@ -951,6 +1058,16 @@ where
                 )
                 .await?;
             }
+        }
+        // Keep the transaction permit across explicit multi-statement blocks
+        // (`InTransaction` / `Failed`) and release immediately when `Idle`.
+        if transaction_status() != TransactionStatus::Idle {
+            if active_txn_permit.is_none() {
+                active_txn_permit = stmt_txn_permit;
+            }
+        } else {
+            active_txn_permit = None;
+            drop(stmt_txn_permit);
         }
     }
 }
@@ -5588,6 +5705,117 @@ mod tests {
                 .any(|(tag, body)| *tag == b'C' && body == b"SELECT 500\0"),
             "CommandComplete must report SELECT 500"
         );
+        write_frontend_frame(&mut client, b'X', Vec::new()).await;
+        server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pgwire_wires_pre_auth_and_transaction_admission_gate_without_deadlock_or_idle_hold() {
+        let runtime = Arc::new(RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap());
+        runtime.set_execution_admission_gate_disabled(false);
+        runtime.configure_transaction_admission(1, 0, 2);
+
+        let (server_io, mut client) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(handle_connection(
+            server_io,
+            Arc::clone(&runtime),
+            Arc::new(PgWireConfig::default()),
+            None,
+            Default::default(),
+        ));
+        write_startup(&mut client).await;
+        read_until_ready(&mut client).await;
+
+        // 1. Startup handshake consumed and released a PreAuthAdmission slot.
+        let pre_snap = runtime.execution_admission().pre_auth().snapshot();
+        assert_eq!(pre_snap.admitted_total, 1);
+        assert_eq!(pre_snap.active, 0);
+
+        // 2. Autocommit SELECT acquires a TransactionPermit and releases it
+        //    immediately once Idle (never held across idle socket reads).
+        write_frontend_frame(&mut client, b'Q', b"SELECT 1\0".to_vec()).await;
+        let frames = read_until_ready(&mut client).await;
+        assert!(frames.iter().any(|(tag, _)| *tag == b'D'));
+        let txn_after_select = runtime.execution_admission().transaction_gate().snapshot();
+        assert_eq!(txn_after_select.admitted_total, 1);
+        assert_eq!(txn_after_select.active, 0);
+
+        // 3. Explicit multi-statement transaction (`BEGIN` -> `SELECT 2` -> `COMMIT`):
+        //    holds the single permit (active_max=1, queued_max=0) across statements
+        //    WITHOUT deadlocking on `SELECT 2` or `COMMIT`, and releases on `COMMIT`.
+        write_frontend_frame(&mut client, b'Q', b"BEGIN\0".to_vec()).await;
+        let _ = read_until_ready(&mut client).await;
+        assert_eq!(
+            runtime
+                .execution_admission()
+                .transaction_gate()
+                .snapshot()
+                .active,
+            1,
+            "open PGWire BEGIN transaction must hold its transaction-grain permit"
+        );
+
+        write_frontend_frame(&mut client, b'Q', b"SELECT 2\0".to_vec()).await;
+        let in_tx_frames = read_until_ready(&mut client).await;
+        assert!(
+            in_tx_frames.iter().any(|(tag, _)| *tag == b'D'),
+            "statement inside open transaction must reuse permit without deadlock"
+        );
+
+        write_frontend_frame(&mut client, b'Q', b"COMMIT\0".to_vec()).await;
+        let _ = read_until_ready(&mut client).await;
+        let txn_after_commit = runtime.execution_admission().transaction_gate().snapshot();
+        assert_eq!(
+            txn_after_commit.active, 0,
+            "COMMIT must immediately release the transaction permit"
+        );
+        assert_eq!(
+            txn_after_commit.admitted_total, 2,
+            "BEGIN..SELECT..COMMIT must consume exactly one transaction admission permit"
+        );
+
+        // 4. External saturation rejects a new idle query with SQLSTATE 53000 +
+        //    `transaction_queue_full` and increments rejected_total.
+        let held = runtime
+            .execution_admission()
+            .transaction_gate()
+            .acquire()
+            .await
+            .expect("saturate single slot");
+        write_frontend_frame(&mut client, b'Q', b"SELECT 3\0".to_vec()).await;
+        let sat_frames = read_until_ready(&mut client).await;
+        let err_body = sat_frames
+            .iter()
+            .find(|(tag, _)| *tag == b'E')
+            .map(|(_, body)| String::from_utf8_lossy(body).into_owned())
+            .expect("saturated PGWire query must emit ErrorResponse");
+        assert!(
+            err_body.contains("53000"),
+            "expected SQLSTATE 53000: {err_body}"
+        );
+        assert!(
+            err_body.contains("transaction_queue_full"),
+            "expected transaction_queue_full: {err_body}"
+        );
+        assert_eq!(
+            runtime
+                .execution_admission()
+                .transaction_gate()
+                .snapshot()
+                .rejected_total,
+            1
+        );
+
+        // 5. Rollback switch cleanly bypasses the saturated gate.
+        runtime.set_execution_admission_gate_disabled(true);
+        write_frontend_frame(&mut client, b'Q', b"SELECT 4\0".to_vec()).await;
+        let bypass_frames = read_until_ready(&mut client).await;
+        assert!(
+            bypass_frames.iter().any(|(tag, _)| *tag == b'D'),
+            "rollback switch must bypass saturated transaction gate on PGWire"
+        );
+
+        drop(held);
         write_frontend_frame(&mut client, b'X', Vec::new()).await;
         server.await.unwrap().unwrap();
     }
