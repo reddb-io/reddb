@@ -244,6 +244,107 @@ pub fn encode_main_wal_record_frame(frame: &MainWalRecordFrame, term: u64) -> io
     )
 }
 
+/// Immutable encoded WAL action payload paired with its precomputed
+/// `crc32fast::Hasher` state over `[action_len: u32 || action_bytes]`, ready
+/// for O(1) `Hasher::combine` framing into a WAL staging buffer under lock
+/// (`M-15` Slice 2).
+#[derive(Clone)]
+pub struct PreframedCommitAction {
+    bytes: Vec<u8>,
+    crc_with_len: crc32fast::Hasher,
+}
+
+impl PreframedCommitAction {
+    /// Validate length and compute the immutable `[len: u32 || bytes]` CRC32
+    /// state off-lock so the staging mutex never hashes bulk payload bytes.
+    pub fn new(bytes: Vec<u8>) -> io::Result<Self> {
+        let len = u32::try_from(bytes.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "main wal action length"))?;
+        let mut crc_with_len = crc32fast::Hasher::new();
+        crc_with_len.update(&len.to_le_bytes());
+        crc_with_len.update(&bytes);
+        Ok(Self {
+            bytes,
+            crc_with_len,
+        })
+    }
+
+    #[inline]
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    #[inline]
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+}
+
+/// Encode a `TxCommitBatch` WAL frame directly into `out` from a pre-hashed
+/// primary action and optional tiny trailing actions (`M-15` Slice 2).
+///
+/// Produces byte-for-byte identical output to
+/// [`encode_main_wal_record_frame_into`] while avoiding both an intermediate
+/// frame allocation and hashing `primary.bytes()` under the staging mutex via
+/// O(1) [`crc32fast::Hasher::combine`]. Returns the byte offset of
+/// `primary.bytes()[0]` relative to the start of the appended frame.
+pub fn encode_preframed_tx_commit_batch_into(
+    tx_id: u64,
+    primary: &PreframedCommitAction,
+    extra_actions: &[Vec<u8>],
+    term: u64,
+    out: &mut Vec<u8>,
+) -> io::Result<usize> {
+    let action_count = 1usize
+        .checked_add(extra_actions.len())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "main wal action count"))?;
+    let extra_bytes: usize = extra_actions
+        .iter()
+        .try_fold(0usize, |acc, a| acc.checked_add(4)?.checked_add(a.len()))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "main wal action length"))?;
+    // 17 (type+term+ownership_epoch) + 8 (tx_id) + 4 (count) + 4 (primary len) + primary + extra + 4 (crc)
+    let total_len = 37usize
+        .checked_add(primary.bytes.len())
+        .and_then(|n| n.checked_add(extra_bytes))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "main wal frame overflow"))?;
+    out.reserve(total_len);
+    let start = out.len();
+    let authority = MainWalRecordAuthority {
+        term,
+        ownership_epoch: None,
+    };
+    write_type_and_authority(out, MainWalRecordType::TxCommitBatch, authority);
+    out.extend_from_slice(&tx_id.to_le_bytes());
+    write_u32_len(out, action_count, "main wal action count")?;
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(&out[start..]);
+    write_u32_len(out, primary.bytes.len(), "main wal action length")?;
+    let primary_offset = out.len() - start;
+    out.extend_from_slice(&primary.bytes);
+    hasher.combine(&primary.crc_with_len);
+    for action in extra_actions {
+        let len_u32 = u32::try_from(action.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "main wal action length"))?;
+        let len_le = len_u32.to_le_bytes();
+        out.extend_from_slice(&len_le);
+        out.extend_from_slice(action);
+        hasher.update(&len_le);
+        hasher.update(action);
+    }
+    out.extend_from_slice(&hasher.finalize().to_le_bytes());
+    Ok(primary_offset)
+}
+
 /// Encode the ordinary commit frame and visit each action's offset in it.
 /// Framing widths and the trailing checksum stay owned by this module.
 pub fn encode_main_wal_commit_batch_with_visitor(
@@ -1001,5 +1102,75 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(decoded, frame);
+    }
+
+    #[test]
+    fn m15_preframed_tx_commit_batch_is_byte_for_byte_identical() {
+        let primary_payloads: Vec<Vec<u8>> = vec![
+            Vec::new(),
+            vec![0x5Au8],
+            (0..37u8).collect(),
+            (0..32_768usize).map(|i| (i * 31 + 7) as u8).collect(),
+        ];
+        let extra_sets: Vec<Vec<Vec<u8>>> = vec![
+            Vec::new(),
+            vec![b"epoch-update".to_vec()],
+            vec![b"extra-1".to_vec(), vec![0xCC; 129], b"extra-3".to_vec()],
+        ];
+        for (case_idx, primary_bytes) in primary_payloads.iter().enumerate() {
+            let preframed = PreframedCommitAction::new(primary_bytes.clone()).unwrap();
+            for (extra_idx, extras) in extra_sets.iter().enumerate() {
+                let tx_id = 1000 + (case_idx as u64) * 10 + extra_idx as u64;
+                let term = 7 + extra_idx as u64;
+                let mut all_actions = Vec::with_capacity(1 + extras.len());
+                all_actions.push(primary_bytes.clone());
+                all_actions.extend(extras.iter().cloned());
+
+                // Pre-populate both buffers with an existing prefix to verify staging reuse.
+                let prefix = b"prior-wal-wave-bytes";
+                let mut standard = prefix.to_vec();
+                encode_main_wal_record_frame_into(
+                    MainWalRecordFrameRef::TxCommitBatch {
+                        tx_id,
+                        actions: &all_actions,
+                    },
+                    term,
+                    &mut standard,
+                )
+                .unwrap();
+
+                let mut fast = prefix.to_vec();
+                let primary_offset = encode_preframed_tx_commit_batch_into(
+                    tx_id, &preframed, extras, term, &mut fast,
+                )
+                .unwrap();
+
+                assert_eq!(
+                    fast, standard,
+                    "byte mismatch for case={case_idx} extras={extra_idx}"
+                );
+                let frame_slice = &fast[prefix.len()..];
+                assert_eq!(
+                    &frame_slice[primary_offset..primary_offset + primary_bytes.len()],
+                    primary_bytes.as_slice(),
+                    "primary_offset does not locate primary action bytes"
+                );
+
+                // Round-trip through the real WAL frame decoder.
+                let mut cursor = Cursor::new(frame_slice);
+                let (decoded_term, decoded) =
+                    decode_main_wal_record_frame(&mut cursor, WAL_FILE_VERSION, 0)
+                        .unwrap()
+                        .unwrap();
+                assert_eq!(decoded_term, term);
+                assert_eq!(
+                    decoded,
+                    MainWalRecordFrame::TxCommitBatch {
+                        tx_id,
+                        actions: all_actions,
+                    }
+                );
+            }
+        }
     }
 }

@@ -143,6 +143,28 @@ pub fn encode_store_wal_action_frame(frame: &StoreWalActionFrame) -> io::Result<
     encode_store_wal_action_frame_ref(&borrowed)
 }
 
+/// Write the header of a `BulkUpsertEntityRecords` store WAL action
+/// (`[version, tag=5, col_len, col_bytes, record_count]`) directly into `out`,
+/// allowing callers to append length-prefixed native records inline without
+/// allocating an intermediate `Vec<Vec<u8>>` (`M-15` Slice 2).
+pub fn write_bulk_upsert_action_header(
+    out: &mut Vec<u8>,
+    collection: &str,
+    record_count: usize,
+) -> io::Result<()> {
+    out.push(STORE_WAL_ACTION_VERSION);
+    out.push(5);
+    write_string(out, collection)?;
+    let count = u32::try_from(record_count).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "store WAL bulk record count exceeds u32",
+        )
+    })?;
+    out.extend_from_slice(&count.to_le_bytes());
+    Ok(())
+}
+
 pub fn encode_store_wal_action_frame_ref(
     frame: &StoreWalActionFrameRef<'_>,
 ) -> io::Result<Vec<u8>> {

@@ -544,6 +544,7 @@ mod builder;
 mod checkpoint_cold_append;
 mod checkpoint_delta;
 mod checkpoint_wal;
+pub(crate) use checkpoint_wal::PreparedBulkWalAction;
 mod commit;
 #[cfg(test)]
 mod commit_bench;

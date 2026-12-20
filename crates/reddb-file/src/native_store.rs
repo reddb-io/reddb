@@ -15,7 +15,7 @@ use fields::{
     read_flagged_u64, read_native_string, read_native_string_list, read_u128, read_u32, read_u64,
 };
 mod reference_frame;
-pub use reference_frame::encode_native_record_with_names;
+pub use reference_frame::{encode_native_record_with_names, encode_native_record_with_names_into};
 mod snapshot_names;
 pub use snapshot_names::{SnapshotNamesReader, SnapshotNamesWriter};
 

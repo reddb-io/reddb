@@ -775,6 +775,48 @@ impl DurableRows {
         }
         self.bytes = bytes;
     }
+
+    /// Pre-parsed counterpart to [`Self::remember`] (`M-15` Slice 2) when the
+    /// caller already knows `id` from off-lock flat serialization, avoiding
+    /// per-row frame decoding and rejecting oversized records before cloning.
+    fn remember_preparsed(&mut self, collection: &str, id: EntityId, record: &[u8], limit: usize) {
+        let standalone_bytes = record.len().saturating_add(2 * (collection.len() + 128));
+        if standalone_bytes > limit {
+            return;
+        }
+        let key = (collection.to_owned(), id);
+        if !self.rows.contains_key(&key)
+            && self.collection_rows.get(collection).copied().unwrap_or(0) == 1024
+        {
+            self.forget_collection(collection);
+        }
+        let owned = record.to_vec();
+        let cap = owned.capacity();
+        let standalone_cap = cap.saturating_add(2 * (collection.len() + 128));
+        if standalone_cap > limit {
+            return;
+        }
+        let mut bytes = self.bytes_after_insert(&key, cap);
+        if bytes > limit {
+            self.forget_collection(collection);
+            bytes = self.bytes_after_insert(&key, cap);
+            if bytes > limit {
+                let references = std::mem::take(&mut self.references);
+                *self = Self {
+                    references,
+                    ..Self::default()
+                };
+                bytes = standalone_cap;
+            }
+        }
+        if self.rows.insert(key, owned).is_none() {
+            *self
+                .collection_rows
+                .entry(collection.to_owned())
+                .or_default() += 1;
+        }
+        self.bytes = bytes;
+    }
 }
 
 impl UnifiedStore {
@@ -966,6 +1008,35 @@ impl UnifiedStore {
             if let Some(manager) = self.get_collection(&removals[0].0) {
                 let ids: Vec<EntityId> = removals.iter().map(|(_, id)| *id).collect();
                 manager.confirm_logged_removals(&ids);
+            }
+        }
+    }
+
+    /// Record checkpoint WAL proofs for a preframed bulk-upsert batch without
+    /// cloning `StoreWalAction` or re-decoding native record headers (`M-15` Slice 2).
+    pub(super) fn remember_precomputed_checkpoint_rows(
+        &self,
+        collection: &str,
+        action_bytes: &[u8],
+        row_refs: &[super::checkpoint_wal::PrecomputedWalRowRef],
+        references: super::checkpoint_wal::CheckpointWalBatch,
+    ) {
+        if self.pager.is_none() || self.commit.is_none() {
+            return;
+        }
+        let limit = self.checkpoint_rows_budget() / 2;
+        let skip_row_retention =
+            row_refs.len() > crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX;
+        let mut retained = self.checkpoint_durable_rows.write();
+        retained
+            .references
+            .remember(references, self.row_references_limit());
+        if !skip_row_retention {
+            for row in row_refs {
+                let end = row.offset + row.length as usize;
+                if let Some(slice) = action_bytes.get(row.offset..end) {
+                    retained.remember_preparsed(collection, row.entity_id, slice, limit);
+                }
             }
         }
     }

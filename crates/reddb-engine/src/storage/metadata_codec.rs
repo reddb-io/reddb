@@ -83,6 +83,70 @@ pub fn serialize_paged_entity_record(
     serialize_paged_entity_record_with_compression(entity, metadata, version, None)
 }
 
+/// Relative span of one serialized native entity record inside a flat
+/// `BulkUpsertEntityRecords` WAL action buffer (`M-15` Slice 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlatSerializedEntityRecordRef {
+    pub entity_id: super::entity::EntityId,
+    pub offset: usize,
+    pub length: u32,
+    pub plain_record: bool,
+    pub is_table_row: bool,
+}
+
+/// Serialize `entities` directly into a single flat `BulkUpsertEntityRecords`
+/// store-WAL action buffer, eliminating `N` per-row `Vec<u8>` heap allocations
+/// and returning each record's relative byte offset and length (`M-15` Slice 2).
+pub fn append_paged_entity_records_bulk_action(
+    out: &mut Vec<u8>,
+    collection: &str,
+    entities: &[UnifiedEntity],
+    version: u32,
+) -> std::io::Result<Vec<FlatSerializedEntityRecordRef>> {
+    use reddb_file::native_value::StorageValueWriter;
+    let start_len = out.len();
+    reddb_file::write_bulk_upsert_action_header(out, collection, entities.len())?;
+    let mut refs = Vec::with_capacity(entities.len());
+    if entities.is_empty() {
+        return Ok(refs);
+    }
+    let mut writer = StorageValueWriter::default();
+    let mut overflow = false;
+    with_encode_scratch(|body| {
+        for entity in entities {
+            body.clear();
+            writer.reset();
+            super::entity_codec::write_entity_paged(body, entity, version, &mut writer);
+            let len_pos = out.len();
+            out.extend_from_slice(&0u32.to_le_bytes());
+            let rec_start = out.len();
+            let names = writer.names();
+            reddb_file::native_store::encode_native_record_with_names_into(out, body, None, names);
+            let rec_len = out.len() - rec_start;
+            let Ok(rec_len_u32) = u32::try_from(rec_len) else {
+                overflow = true;
+                break;
+            };
+            out[len_pos..len_pos + 4].copy_from_slice(&rec_len_u32.to_le_bytes());
+            refs.push(FlatSerializedEntityRecordRef {
+                entity_id: entity.id,
+                offset: rec_start - start_len,
+                length: rec_len_u32,
+                plain_record: names.is_empty(),
+                is_table_row: matches!(entity.kind, super::entity::EntityKind::TableRow { .. }),
+            });
+        }
+    });
+    if overflow {
+        out.truncate(start_len);
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "serialized entity record length exceeds u32",
+        ));
+    }
+    Ok(refs)
+}
+
 /// Batch counterpart to [`serialize_paged_entity_record`] that reuses a single
 /// [`reddb_file::native_value::StorageValueWriter`] and the thread-local encode
 /// scratch buffer across all entities in the slice (eliminating per-row
@@ -521,5 +585,95 @@ pub(super) fn decode_error(error: reddb_file::RdbFileError) -> super::error::Sto
             limit_bytes,
         },
         other => super::error::StoreError::Serialization(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod m15_flat_bulk_tests {
+    use super::*;
+    use crate::storage::entity::{EntityData, EntityId, EntityKind, RowData, UnifiedEntity};
+    use reddb_types::Value;
+    use std::sync::Arc;
+
+    #[test]
+    fn m15_flat_bulk_action_matches_per_row_store_wal_encoding() {
+        let schema = Arc::new(vec![
+            "id".to_string(),
+            "tenant".to_string(),
+            "balance".to_string(),
+            "active".to_string(),
+            "payload".to_string(),
+        ]);
+        let mut entities = Vec::new();
+        for i in 1u64..=64 {
+            let mut row = RowData::new(vec![
+                Value::Integer(i as i64),
+                Value::Text(format!("t-{:02}", i % 16).into()),
+                Value::Integer((i * 17) as i64),
+                if i % 5 == 0 {
+                    Value::Null
+                } else {
+                    Value::Boolean(i % 2 == 0)
+                },
+                Value::Text("x".repeat((i as usize) * 3).into()),
+            ]);
+            row.schema = Some(Arc::clone(&schema));
+            let mut entity = UnifiedEntity::new(
+                EntityId::new(1000 + i),
+                EntityKind::TableRow {
+                    table: Arc::from("accounts"),
+                    row_id: i,
+                },
+                EntityData::Row(row),
+            );
+            entity.set_xmin(42);
+            entities.push(entity);
+        }
+
+        let format_version = reddb_file::native_store::STORE_VERSION_CURRENT;
+        let per_row = serialize_paged_entity_records_batch(&entities, format_version);
+        let expected = reddb_file::encode_store_wal_action_frame_ref(
+            &reddb_file::StoreWalActionFrameRef::BulkUpsertEntityRecords {
+                collection: "accounts",
+                records: &per_row,
+            },
+        )
+        .expect("reference store wal encode");
+
+        let mut flat = Vec::new();
+        let refs = append_paged_entity_records_bulk_action(
+            &mut flat,
+            "accounts",
+            &entities,
+            format_version,
+        )
+        .expect("flat bulk encode");
+
+        assert_eq!(flat, expected, "flat bulk action bytes must match exactly");
+        assert_eq!(refs.len(), entities.len());
+
+        // Cross-check every offset, length, and plain-header flag against the file visitor.
+        let mut visited = Vec::new();
+        reddb_file::visit_store_wal_entity_records(&flat, |coll, offset, rec| {
+            visited.push((
+                coll.to_string(),
+                offset,
+                rec.len(),
+                reddb_file::NativeEntityRecordFrame::has_plain_header(rec),
+            ));
+            Ok(())
+        })
+        .expect("visit flat action");
+        assert_eq!(visited.len(), refs.len());
+        for ((r, entity), (coll, off, len, plain)) in
+            refs.iter().zip(entities.iter()).zip(visited.into_iter())
+        {
+            assert_eq!(coll, "accounts");
+            assert_eq!(r.entity_id, entity.id);
+            assert_eq!(r.offset, off);
+            assert_eq!(r.length as usize, len);
+            assert_eq!(r.plain_record, plain);
+            assert!(r.is_table_row);
+        }
     }
 }

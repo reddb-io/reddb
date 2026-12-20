@@ -593,6 +593,81 @@ impl UnifiedStore {
         }
         Ok(Some(guard))
     }
+
+    /// Single-collection counterpart to [`Self::append_result_cache_epoch_action_for`]
+    /// for preframed bulk-insert batches (`M-15` Slice 2), avoiding constructing
+    /// or cloning a `StoreWalAction::BulkUpsertEntityRecords`.
+    pub(super) fn append_result_cache_epoch_action_for_collection(
+        &self,
+        collection: &str,
+        out: &mut Vec<StoreWalAction>,
+    ) -> Result<Option<ResultCacheEpochGuard>, StoreError> {
+        let state = &self.result_cache_epoch;
+        let epoch = state.epoch.load(Ordering::SeqCst);
+        if NON_DATA_PUBLICATION.with(Cell::get) || epoch == 0 || collection == CACHE_COLLECTION {
+            return Ok(None);
+        }
+        let mut history = state.history.lock();
+        state.pending.fetch_add(1, Ordering::SeqCst);
+        let guard = ResultCacheEpochGuard {
+            state: Arc::clone(state),
+            committed: false,
+        };
+        let next = epoch
+            .checked_add(1)
+            .ok_or_else(|| StoreError::Io(std::io::Error::other("result-cache epoch exhausted")))?;
+        let id = EntityId::new(state.id.load(Ordering::SeqCst));
+        let Some(mut entity) = self.try_get(CACHE_COLLECTION, id, usize::MAX)? else {
+            return Err(StoreError::Io(std::io::Error::other(
+                "result-cache epoch marker disappeared",
+            )));
+        };
+        let fenced = matches!(
+            entity
+                .data
+                .as_row()
+                .and_then(|row| row.get_field("format_fenced")),
+            Some(Value::Boolean(true))
+        );
+        entity.data = Self::result_cache_epoch_data(next, fenced);
+        let action =
+            StoreWalAction::upsert_entity(CACHE_COLLECTION, &entity, None, self.format_version());
+        if self.pager.is_none() || self.immutable_paged_base().unwrap_or(false) {
+            if let Some(manager) = self.get_collection(CACHE_COLLECTION) {
+                manager.update(entity)?;
+            } else {
+                self.apply_replayed_action(&action, true)?;
+            }
+        } else {
+            self.apply_replayed_action(&action, true)?;
+        }
+        let canonical =
+            reddb_engine::storage::system_collection_names::canonical_or_self(collection);
+        let scoped = !canonical.starts_with("red.") && collection.len() <= 256;
+        let collections = scoped.then(|| {
+            let mut changed = HashSet::with_capacity(1);
+            changed.insert(collection.to_string());
+            changed
+        });
+        history.push_back(CachePublication {
+            epoch: next,
+            collections,
+            row_updates: None,
+        });
+        while history.len() > HISTORY_LIMIT {
+            history.pop_front();
+        }
+        state.epoch.store(next, Ordering::SeqCst);
+        out.push(action);
+        drop(history);
+        #[cfg(test)]
+        let hook = state.on_pending.lock().clone();
+        #[cfg(test)]
+        if let Some(hook) = hook {
+            hook();
+        }
+        Ok(Some(guard))
+    }
 }
 
 #[cfg(test)]

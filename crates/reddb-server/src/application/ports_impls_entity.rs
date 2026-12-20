@@ -3639,15 +3639,32 @@ impl RedDBRuntime {
             entities.push(entity);
         }
 
-        let pre_serialized = if store.is_paged() || store.config().embedded_wal_path.is_some() {
-            Some(
-                crate::storage::UnifiedStore::serialize_entity_records_batch(
-                    &entities,
-                    store.format_version(),
-                ),
+        let (pre_serialized, preframed_wal) = if is_primary {
+            let pre_ser = if store.is_paged() || store.config().embedded_wal_path.is_some() {
+                Some(
+                    crate::storage::UnifiedStore::serialize_entity_records_batch(
+                        &entities,
+                        store.format_version(),
+                    ),
+                )
+            } else {
+                None
+            };
+            (pre_ser, None)
+        } else if store.is_paged() || store.config().embedded_wal_path.is_some() {
+            // M-15 Slice 2: serialize the entire `BulkUpsertEntityRecords` action
+            // into one flat buffer and precompute both per-row checkpoint proofs
+            // and the outer WAL frame CRC32 state OFF-LOCK in parallel!
+            let canonical = crate::storage::UnifiedStore::canonical_collection(collection);
+            let prep = crate::storage::unified::store::PreparedBulkWalAction::build(
+                canonical,
+                &entities,
+                store.format_version(),
             )
+            .map_err(|e| crate::RedDBError::Internal(format!("preframe bulk WAL: {e}")))?;
+            (None, Some(prep))
         } else {
-            None
+            (None, None)
         };
         let primary_entity_bytes = is_primary.then(|| {
             let fv = store.format_version();
@@ -3736,12 +3753,7 @@ impl RedDBRuntime {
                 }
             } else {
                 let (ids, pending_wal) = store
-                    .bulk_insert_preserialized_enqueued(
-                        collection,
-                        &manager,
-                        entities,
-                        pre_serialized,
-                    )
+                    .bulk_insert_preframed_enqueued(collection, &manager, entities, preframed_wal)
                     .map_err(|e| crate::RedDBError::Internal(format!("{e:?}")))?;
                 (ids, pending_wal, None)
             };
@@ -3819,9 +3831,9 @@ impl RedDBRuntime {
             }
             return Ok(ParallelColumnarBatchResult::Inserted(ids.len()));
         }
-        if let Some((pending, actions)) = pending_wal {
+        if let Some((pending, embedded_fallback)) = pending_wal {
             if let Err(err) =
-                store.complete_preserialized_batch_commit(collection, &ids, pending, actions)
+                store.complete_preframed_batch_commit(collection, &ids, pending, embedded_fallback)
             {
                 if pk_only {
                     pk_hash_index.remove_packed_batch(&pk_buf, &pk_ranges, &ids);
