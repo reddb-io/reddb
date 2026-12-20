@@ -1224,3 +1224,329 @@ pub(super) fn project_table_row_for_group_agg<'a>(
         agg_values: agg_vals,
     }))
 }
+
+/// Borrowed V14 envelope of a canonical single-source `RDOC` document row
+/// decoded directly from a pinned B-tree leaf slice with zero heap allocations
+/// (`B-42`).
+#[cfg(feature = "full")]
+#[derive(Debug, Clone, Copy)]
+pub struct BorrowedDocumentEnvelope<'a> {
+    pub id: EntityId,
+    pub logical_id: EntityId,
+    pub row_id: u64,
+    pub created_at: u64,
+    pub updated_at: u64,
+    pub sequence_id: u64,
+    pub xmin: u64,
+    pub xmax: u64,
+    /// Borrowed `RDOC` container bytes (`MAGIC` already verified).
+    pub body: &'a [u8],
+}
+
+/// Result of attempting zero-allocation borrowed V14 document envelope
+/// projection on one backed record (`B-42`).
+#[cfg(feature = "full")]
+#[derive(Debug)]
+pub enum BorrowedDocumentOutcome<'a> {
+    Document(BorrowedDocumentEnvelope<'a>),
+    ModerationHidden,
+    NeedFullDecode,
+}
+
+/// Tiny stack-resident vocabulary cache for borrowed paged document scans
+/// (`B-42`). Resolves `"body"` and `"_moderation_status"` offsets once per
+/// distinct leaf vocabulary instead of re-parsing vocabulary strings per row.
+#[cfg(feature = "full")]
+pub struct DocLeafVocabCache {
+    cached_names: [u8; 160],
+    cached_len: usize,
+    cached_valid: bool,
+    body_offset: Option<u32>,
+    moderation_offset: Option<u32>,
+}
+
+#[cfg(feature = "full")]
+impl Default for DocLeafVocabCache {
+    fn default() -> Self {
+        Self {
+            cached_names: [0u8; 160],
+            cached_len: 0,
+            cached_valid: false,
+            body_offset: None,
+            moderation_offset: None,
+        }
+    }
+}
+
+#[cfg(feature = "full")]
+impl DocLeafVocabCache {
+    #[inline]
+    fn resolve(&mut self, names: &[u8]) {
+        if self.cached_valid
+            && self.cached_len == names.len()
+            && &self.cached_names[..self.cached_len] == names
+        {
+            return;
+        }
+        self.body_offset = None;
+        self.moderation_offset = None;
+        let mut pos = 0usize;
+        while pos < names.len() {
+            let offset = pos as u32;
+            let Ok(name) = NativeReader::new(names, &mut pos).str_slice() else {
+                break;
+            };
+            if name == "body" {
+                self.body_offset = Some(offset);
+            } else if name == super::visibility::MODERATION_STATUS_FIELD {
+                self.moderation_offset = Some(offset);
+            }
+        }
+        if names.len() <= self.cached_names.len() {
+            self.cached_names[..names.len()].copy_from_slice(names);
+            self.cached_len = names.len();
+            self.cached_valid = true;
+        } else {
+            self.cached_valid = false;
+        }
+    }
+}
+
+/// Borrow the canonical V14 envelope and `RDOC` `body` slice directly out of a
+/// pinned B-tree leaf payload without materializing `UnifiedEntity` or cloning
+/// `body` bytes (`B-42`).
+///
+/// Any row carrying extra non-body envelope fields (potential body/envelope
+/// collisions), plain UTF-8 JSON bodies, non-Row kinds, embeddings/cross-refs,
+/// or V14 branch provenance returns [`BorrowedDocumentOutcome::NeedFullDecode`]
+/// so the caller seamlessly falls back to full entity decoding with 100% parity.
+#[cfg(feature = "full")]
+pub(super) fn project_document_row_borrowed<'a>(
+    entity_bytes: &'a [u8],
+    reference_names: &'a [u8],
+    expected_id: EntityId,
+    format_version: u32,
+    vocab_cache: &mut DocLeafVocabCache,
+) -> Result<BorrowedDocumentOutcome<'a>, super::error::StoreError> {
+    use super::error::{StorageIntegrityError, StoreError};
+    use reddb_file::native_value::BorrowedGroupValue;
+
+    let mut pos = 0usize;
+    let mut reader =
+        NativeReader::new(entity_bytes, &mut pos).with_reference_names(reference_names);
+    let id = EntityId::new(
+        reader
+            .variable_u64()
+            .map_err(super::metadata_codec::decode_error)?,
+    );
+    if id != expected_id {
+        return Err(StoreError::StorageIntegrity(StorageIntegrityError::new(
+            "collection-record",
+            expected_id.raw().to_string(),
+            None,
+            "entity identity differs from its physical key",
+        )));
+    }
+    let row_id = match reader.byte().map_err(super::metadata_codec::decode_error)? {
+        0 => {
+            let _ = reader
+                .bytes()
+                .map_err(super::metadata_codec::decode_error)?;
+            reader
+                .variable_u64()
+                .map_err(super::metadata_codec::decode_error)?
+        }
+        6 => {
+            let _ = reader
+                .variable_u32()
+                .map_err(super::metadata_codec::decode_error)?;
+            reader
+                .variable_u64()
+                .map_err(super::metadata_codec::decode_error)?
+        }
+        _ => return Ok(BorrowedDocumentOutcome::NeedFullDecode),
+    };
+
+    let data_tag = reader.byte().map_err(super::metadata_codec::decode_error)?;
+    let mut body_slice: Option<&'a [u8]> = None;
+    let mut moderation_hidden = false;
+    match data_tag {
+        7 => {
+            vocab_cache.resolve(reference_names);
+            let count = reader
+                .count(2)
+                .map_err(super::metadata_codec::decode_error)?;
+            if count == 0 || count > 2 {
+                return Ok(BorrowedDocumentOutcome::NeedFullDecode);
+            }
+            let body_off = vocab_cache.body_offset;
+            let mod_off = vocab_cache.moderation_offset;
+            for _ in 0..count {
+                let off = reader
+                    .variable_u32()
+                    .map_err(super::metadata_codec::decode_error)?;
+                if body_off == Some(off) {
+                    if body_slice.is_some() {
+                        return Ok(BorrowedDocumentOutcome::NeedFullDecode);
+                    }
+                    if reader.byte().map_err(super::metadata_codec::decode_error)? != 12 {
+                        return Ok(BorrowedDocumentOutcome::NeedFullDecode);
+                    }
+                    let bytes = reader
+                        .bytes()
+                        .map_err(super::metadata_codec::decode_error)?;
+                    if !bytes.starts_with(reddb_types::document_body_codec::MAGIC) {
+                        return Ok(BorrowedDocumentOutcome::NeedFullDecode);
+                    }
+                    body_slice = Some(bytes);
+                } else if mod_off == Some(off) {
+                    match reader
+                        .read_borrowed_group_value()
+                        .map_err(super::metadata_codec::decode_error)?
+                    {
+                        BorrowedGroupValue::Text(s)
+                            if s == super::visibility::MODERATION_STATUS_PENDING
+                                || s == super::visibility::MODERATION_STATUS_REJECTED =>
+                        {
+                            moderation_hidden = true;
+                        }
+                        BorrowedGroupValue::Unsupported => {
+                            return Ok(BorrowedDocumentOutcome::NeedFullDecode);
+                        }
+                        _ => {}
+                    }
+                } else {
+                    // Any extra envelope column falls back to full entity decode so
+                    // body/envelope collisions stay 100% identical to full path.
+                    return Ok(BorrowedDocumentOutcome::NeedFullDecode);
+                }
+            }
+        }
+        6 => {
+            let count = reader
+                .count(2)
+                .map_err(super::metadata_codec::decode_error)?;
+            if count == 0 || count > 2 {
+                return Ok(BorrowedDocumentOutcome::NeedFullDecode);
+            }
+            for _ in 0..count {
+                let name = reader
+                    .str_slice()
+                    .map_err(super::metadata_codec::decode_error)?;
+                if name == "body" {
+                    if body_slice.is_some() {
+                        return Ok(BorrowedDocumentOutcome::NeedFullDecode);
+                    }
+                    if reader.byte().map_err(super::metadata_codec::decode_error)? != 12 {
+                        return Ok(BorrowedDocumentOutcome::NeedFullDecode);
+                    }
+                    let bytes = reader
+                        .bytes()
+                        .map_err(super::metadata_codec::decode_error)?;
+                    if !bytes.starts_with(reddb_types::document_body_codec::MAGIC) {
+                        return Ok(BorrowedDocumentOutcome::NeedFullDecode);
+                    }
+                    body_slice = Some(bytes);
+                } else if name == super::visibility::MODERATION_STATUS_FIELD {
+                    match reader
+                        .read_borrowed_group_value()
+                        .map_err(super::metadata_codec::decode_error)?
+                    {
+                        BorrowedGroupValue::Text(s)
+                            if s == super::visibility::MODERATION_STATUS_PENDING
+                                || s == super::visibility::MODERATION_STATUS_REJECTED =>
+                        {
+                            moderation_hidden = true;
+                        }
+                        BorrowedGroupValue::Unsupported => {
+                            return Ok(BorrowedDocumentOutcome::NeedFullDecode);
+                        }
+                        _ => {}
+                    }
+                } else {
+                    return Ok(BorrowedDocumentOutcome::NeedFullDecode);
+                }
+            }
+        }
+        _ => return Ok(BorrowedDocumentOutcome::NeedFullDecode),
+    }
+
+    let Some(body) = body_slice else {
+        return Ok(BorrowedDocumentOutcome::NeedFullDecode);
+    };
+
+    let created_at = reader
+        .variable_u64()
+        .map_err(super::metadata_codec::decode_error)?;
+    let updated_at = reader
+        .variable_u64()
+        .map_err(super::metadata_codec::decode_error)?;
+    if reader
+        .count(3)
+        .map_err(super::metadata_codec::decode_error)?
+        != 0
+    {
+        return Ok(BorrowedDocumentOutcome::NeedFullDecode);
+    }
+    if reader
+        .count(3)
+        .map_err(super::metadata_codec::decode_error)?
+        != 0
+    {
+        return Ok(BorrowedDocumentOutcome::NeedFullDecode);
+    }
+    let sequence_id = reader
+        .variable_u64()
+        .map_err(super::metadata_codec::decode_error)?;
+    let logical_id = if format_version >= STORE_VERSION_V8
+        && reader.remaining() != 0
+        && reader.byte().map_err(super::metadata_codec::decode_error)? != 0
+    {
+        EntityId::new(
+            reader
+                .variable_u64()
+                .map_err(super::metadata_codec::decode_error)?,
+        )
+    } else {
+        id
+    };
+    let (xmin, xmax) = if format_version >= STORE_VERSION_V9 && reader.remaining() != 0 {
+        (
+            reader
+                .variable_u64()
+                .map_err(super::metadata_codec::decode_error)?,
+            reader
+                .variable_u64()
+                .map_err(super::metadata_codec::decode_error)?,
+        )
+    } else {
+        (0, 0)
+    };
+    if format_version >= STORE_VERSION_V14
+        && reader.remaining() != 0
+        && reader.byte().map_err(super::metadata_codec::decode_error)? != 0
+    {
+        return Ok(BorrowedDocumentOutcome::NeedFullDecode);
+    }
+    if reader.remaining() != 0 {
+        return Ok(BorrowedDocumentOutcome::NeedFullDecode);
+    }
+
+    if moderation_hidden {
+        return Ok(BorrowedDocumentOutcome::ModerationHidden);
+    }
+
+    Ok(BorrowedDocumentOutcome::Document(
+        BorrowedDocumentEnvelope {
+            id,
+            logical_id,
+            row_id,
+            created_at,
+            updated_at,
+            sequence_id,
+            xmin,
+            xmax,
+            body,
+        },
+    ))
+}

@@ -3,7 +3,7 @@
 //! Hosts own publication: a base tree must remain immutable while a view uses it.
 //! No reader hydrates the complete collection or treats failed I/O as a missing row.
 
-use super::btree::{BTree, BTreeCursor, BTreeError, BorrowedLeafValue};
+use super::btree::{BTree, BTreeCursor, BTreeError, BorrowedLeafValue, BorrowedLeafVisitStats};
 use super::entity::{EntityId, UnifiedEntity};
 use super::error::{StorageIntegrityError, StoreError};
 use super::metadata::Metadata;
@@ -180,6 +180,22 @@ pub trait CollectionRead {
     ) -> Result<bool, StoreError> {
         Ok(false)
     }
+    /// Collect ordered leaf page IDs for an immutable paged base so callers
+    /// can partition leaf-batched zero-copy scans across morsel workers (`B-42`).
+    fn collect_borrowed_leaf_page_ids(&self) -> Result<Option<Vec<u32>>, StoreError> {
+        Ok(None)
+    }
+    /// Visit `all_leaf_ids[range]` via `with_read_page` without cloning 16 KiB
+    /// pages (`B-42`). Returns `Ok(None)` when unsupported by this source.
+    fn try_visit_borrowed_leaf_range(
+        &self,
+        _all_leaf_ids: &[u32],
+        _range: std::ops::Range<usize>,
+        _limit_bytes: usize,
+        _visit: &mut dyn FnMut(EntityId, BorrowedRecordPayload<'_>) -> Result<bool, StoreError>,
+    ) -> Result<Option<(bool, BorrowedLeafVisitStats)>, StoreError> {
+        Ok(None)
+    }
     /// Seek an immutable primary by physical ID without walking its prefix.
     fn cursor_from_id(&self, _id: u64) -> Option<Box<dyn CollectionCursor + '_>> {
         None
@@ -347,6 +363,64 @@ impl<P: PageStore + 'static> CollectionRead for PagedCollection<P> {
             return Err(err);
         }
         Ok(true)
+    }
+
+    fn collect_borrowed_leaf_page_ids(&self) -> Result<Option<Vec<u32>>, StoreError> {
+        self.tree
+            .collect_leaf_page_ids()
+            .map(Some)
+            .map_err(read_error)
+    }
+
+    fn try_visit_borrowed_leaf_range(
+        &self,
+        all_leaf_ids: &[u32],
+        range: std::ops::Range<usize>,
+        limit_bytes: usize,
+        visit: &mut dyn FnMut(EntityId, BorrowedRecordPayload<'_>) -> Result<bool, StoreError>,
+    ) -> Result<Option<(bool, BorrowedLeafVisitStats)>, StoreError> {
+        let mut visitor_err: Option<StoreError> = None;
+        let (keep_going, stats) = self
+            .tree
+            .visit_borrowed_leaf_pages(all_leaf_ids, range, limit_bytes, |key, value| {
+                let id = match physical_id(key) {
+                    Ok(id) => id,
+                    Err(err) => {
+                        visitor_err = Some(err);
+                        return Ok(false);
+                    }
+                };
+                let res = match value {
+                    BorrowedLeafValue::Raw(bytes) => {
+                        visit(id, BorrowedRecordPayload::Framed(bytes))
+                    }
+                    BorrowedLeafValue::SharedVocab {
+                        names_with_len,
+                        body,
+                    } => visit(
+                        id,
+                        BorrowedRecordPayload::SharedVocab {
+                            names_with_len,
+                            body,
+                        },
+                    ),
+                    BorrowedLeafValue::Owned(bytes) => {
+                        visit(id, BorrowedRecordPayload::Framed(&bytes))
+                    }
+                };
+                match res {
+                    Ok(keep) => Ok(keep),
+                    Err(err) => {
+                        visitor_err = Some(err);
+                        Ok(false)
+                    }
+                }
+            })
+            .map_err(read_error)?;
+        if let Some(err) = visitor_err {
+            return Err(err);
+        }
+        Ok(Some((keep_going, stats)))
     }
 
     fn cursor_from_id(&self, id: u64) -> Option<Box<dyn CollectionCursor + '_>> {

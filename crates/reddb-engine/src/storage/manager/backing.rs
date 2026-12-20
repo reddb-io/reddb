@@ -6,12 +6,14 @@ use crate::storage::collection_read::{
     MergedCollection,
 };
 use crate::storage::entity_codec::{
-    GroupAggProjectionSpec, LeafVocabCache, ProjectedGroupRow, ProjectedRowOutcome,
+    BorrowedDocumentEnvelope, BorrowedDocumentOutcome, DocLeafVocabCache, GroupAggProjectionSpec,
+    LeafVocabCache, ProjectedGroupRow, ProjectedRowOutcome,
 };
 use crate::storage::error::StoreError;
 use crate::storage::metadata_codec::{
-    project_borrowed_entity_record, sealed_record_outside_time_range,
-    serialize_paged_entity_record, SealedBlockCache, SealedTimeFilter,
+    project_borrowed_document_record, project_borrowed_entity_record,
+    sealed_record_outside_time_range, serialize_paged_entity_record, SealedBlockCache,
+    SealedTimeFilter,
 };
 use std::collections::HashSet;
 
@@ -31,6 +33,53 @@ const UNSHARED_BACKING_WAIT_MAX: std::time::Duration = std::time::Duration::from
 pub enum ProjectedGroupScanItem<'a> {
     Projected(ProjectedGroupRow<'a>),
     Entity(&'a UnifiedEntity),
+}
+
+/// Item yielded by [`SegmentManager::try_scan_borrowed_documents`] and
+/// [`SegmentManager::try_scan_borrowed_documents_parallel`] (`B-42`).
+///
+/// Hot backed `RDOC` documents are yielded as zero-allocation
+/// [`BorrowedDocumentEnvelope`] views directly out of pinned B-tree leaf pages;
+/// resident overlay rows and non-canonical fallback rows are yielded as
+/// `&UnifiedEntity`.
+pub enum BorrowedDocumentScanItem<'a> {
+    Borrowed(BorrowedDocumentEnvelope<'a>),
+    Entity(&'a UnifiedEntity),
+}
+
+/// Exact per-scan instrumentation separating leaf visits, overflow reads,
+/// resident overlay rows, shadowed base rows, full-entity fallbacks, owned hot
+/// `Page::clone` hits, and borrowed page hits / miss fallbacks (`B-42`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BorrowedDocumentScanMetrics {
+    pub leaf_visits: u64,
+    pub overflow_reads: u64,
+    pub base_rows_seen: u64,
+    pub borrowed_rows: u64,
+    pub moderation_hidden_rows: u64,
+    pub invisible_rows: u64,
+    pub fallback_entity_rows: u64,
+    pub overlay_rows: u64,
+    pub shadowed_base_rows: u64,
+    pub owned_hot_page_clones: u64,
+    pub borrowed_page_hits: u64,
+    pub borrowed_page_miss_fallbacks: u64,
+    pub workers_used: usize,
+}
+
+impl BorrowedDocumentScanMetrics {
+    #[inline]
+    pub fn merge_from(&mut self, other: Self) {
+        self.leaf_visits += other.leaf_visits;
+        self.overflow_reads += other.overflow_reads;
+        self.base_rows_seen += other.base_rows_seen;
+        self.borrowed_rows += other.borrowed_rows;
+        self.moderation_hidden_rows += other.moderation_hidden_rows;
+        self.invisible_rows += other.invisible_rows;
+        self.fallback_entity_rows += other.fallback_entity_rows;
+        self.overlay_rows += other.overlay_rows;
+        self.shadowed_base_rows += other.shadowed_base_rows;
+    }
 }
 
 /// A collection's base locked for writing by a host that will install a new
@@ -1576,6 +1625,601 @@ impl SegmentManager {
                 Ok(())
             }
         }
+    }
+
+    #[inline]
+    fn borrowed_doc_visible(
+        snapshot: Option<&SnapshotContext>,
+        table_name: &str,
+        doc: &BorrowedDocumentEnvelope<'_>,
+    ) -> bool {
+        match snapshot {
+            Some(ctx) => {
+                if doc.xmax != 0 && ctx.hides_contested_predecessor(doc.id) {
+                    false
+                } else if crate::transaction::read::visibility_check(ctx, doc.xmin, doc.xmax) {
+                    if let Some(reader) = ctx.serializable_reader {
+                        ctx.manager
+                            .record_serializable_read(reader, table_name, doc.logical_id);
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            None => doc.xmax == 0,
+        }
+    }
+
+    /// Streaming zero-copy borrowed scan over paged `RDOC` documents + resident
+    /// overlay (`B-42`).
+    ///
+    /// Uses leaf-batched `with_read_page` traversal (`0` resident 16 KiB
+    /// `Page::clone`s), keeping the V14 envelope and `RDOC` body borrowed
+    /// straight from each pinned leaf page while preserving exact overlay
+    /// shadowing, `backing.removed` tombstones, MVCC visibility, moderation
+    /// hiding, SSI tracking, and `ReadLimitExceeded` limits.
+    ///
+    /// Any non-canonical row (extra envelope columns, plain UTF-8 JSON body,
+    /// branch provenance, frame metadata, or sealed series) is deferred until
+    /// the leaf borrow releases and delivered as `BorrowedDocumentScanItem::Entity`.
+    pub fn try_scan_borrowed_documents(
+        &self,
+        snapshot: Option<&SnapshotContext>,
+        limit_bytes: usize,
+        mut visit: impl FnMut(BorrowedDocumentScanItem<'_>) -> bool,
+    ) -> Result<BorrowedDocumentScanMetrics, StoreError> {
+        let clones_before = crate::storage::page_cache::owned_page_clone_hits_total();
+        let borrowed_before = crate::storage::page_cache::borrowed_page_stats_snapshot();
+        let mut metrics = BorrowedDocumentScanMetrics {
+            workers_used: 1,
+            ..Default::default()
+        };
+
+        let backing_guard = self.backing.read();
+        let Some(backing) = backing_guard.as_ref() else {
+            self.scan_for_each(snapshot, |entity| {
+                metrics.overlay_rows += 1;
+                visit(BorrowedDocumentScanItem::Entity(entity))
+            });
+            let clones_after = crate::storage::page_cache::owned_page_clone_hits_total();
+            let borrowed_after = crate::storage::page_cache::borrowed_page_stats_snapshot();
+            metrics.owned_hot_page_clones = clones_after.saturating_sub(clones_before);
+            metrics.borrowed_page_hits = borrowed_after
+                .borrowed_hits_total
+                .saturating_sub(borrowed_before.borrowed_hits_total);
+            metrics.borrowed_page_miss_fallbacks = borrowed_after
+                .miss_fallbacks_total
+                .saturating_sub(borrowed_before.miss_fallbacks_total);
+            return Ok(metrics);
+        };
+
+        let limit_bytes = limit_bytes.min(backing.read_bytes_max);
+        let format_version = backing.format_version;
+        let table_name = self.collection.as_str();
+
+        let mut identities = Vec::new();
+        self.for_each_entity(|entity| {
+            identities.push(entity.id);
+            true
+        });
+        let overlay_set: HashSet<EntityId> = if identities.is_empty() {
+            HashSet::new()
+        } else {
+            identities.iter().copied().collect()
+        };
+
+        let mut vocab_cache = DocLeafVocabCache::default();
+        let mut sealed_cache = Some(SealedBlockCache::default());
+        let mut stopped = false;
+
+        let leaf_ids = backing.source.collect_borrowed_leaf_page_ids()?;
+        if let Some(ref leaf_ids) = leaf_ids {
+            let mut deferred_fallback: Vec<EncodedRecord> = Vec::new();
+            let mut leaf_cb = |rec_id: EntityId,
+                               payload: BorrowedRecordPayload<'_>|
+             -> Result<bool, StoreError> {
+                metrics.base_rows_seen += 1;
+                if (!overlay_set.is_empty() && overlay_set.contains(&rec_id))
+                    || (!backing.removed.is_empty() && backing.removed.contains(&rec_id))
+                {
+                    metrics.shadowed_base_rows += 1;
+                    return Ok(true);
+                }
+                match project_borrowed_document_record(
+                    &payload,
+                    rec_id,
+                    format_version,
+                    limit_bytes,
+                    &mut vocab_cache,
+                )? {
+                    BorrowedDocumentOutcome::ModerationHidden => {
+                        metrics.moderation_hidden_rows += 1;
+                        Ok(true)
+                    }
+                    BorrowedDocumentOutcome::Document(doc) => {
+                        if Self::borrowed_doc_visible(snapshot, table_name, &doc) {
+                            metrics.borrowed_rows += 1;
+                            if !visit(BorrowedDocumentScanItem::Borrowed(doc)) {
+                                stopped = true;
+                                return Ok(false);
+                            }
+                        } else {
+                            metrics.invisible_rows += 1;
+                        }
+                        Ok(true)
+                    }
+                    BorrowedDocumentOutcome::NeedFullDecode => {
+                        deferred_fallback.push(payload.to_owned_record(rec_id));
+                        Ok(true)
+                    }
+                }
+            };
+            if let Some((_, leaf_stats)) = backing.source.try_visit_borrowed_leaf_range(
+                leaf_ids,
+                0..leaf_ids.len(),
+                limit_bytes,
+                &mut leaf_cb,
+            )? {
+                metrics.leaf_visits += leaf_stats.leaf_visits;
+                metrics.overflow_reads += leaf_stats.overflow_reads;
+                if !stopped {
+                    for record in deferred_fallback {
+                        let (mut entity, _) = record.decode_with_sealed_cache(
+                            format_version,
+                            limit_bytes,
+                            sealed_cache.as_mut(),
+                        )?;
+                        self.restore_owned_row_schemas(std::iter::once(&mut entity));
+                        if Self::scan_entity_visible(snapshot, &entity) {
+                            metrics.fallback_entity_rows += 1;
+                            if !visit(BorrowedDocumentScanItem::Entity(&entity)) {
+                                stopped = true;
+                                break;
+                            }
+                        } else {
+                            metrics.invisible_rows += 1;
+                        }
+                    }
+                }
+                if !stopped && !identities.is_empty() {
+                    identities.sort_unstable();
+                    identities.dedup();
+                    for id in identities {
+                        let result = self.get_with(id, |entity| {
+                            if !Self::scan_entity_visible(snapshot, entity) {
+                                metrics.invisible_rows += 1;
+                                return Ok(true);
+                            }
+                            let required_bytes = if limit_bytes == usize::MAX {
+                                0
+                            } else {
+                                crate::storage::memory_size::entity_bytes(entity)
+                            };
+                            if required_bytes > limit_bytes {
+                                return Err(StoreError::ReadLimitExceeded {
+                                    required_bytes,
+                                    limit_bytes,
+                                });
+                            }
+                            metrics.overlay_rows += 1;
+                            Ok(visit(BorrowedDocumentScanItem::Entity(entity)))
+                        });
+                        if result.transpose()? == Some(false) {
+                            break;
+                        }
+                    }
+                }
+                let clones_after = crate::storage::page_cache::owned_page_clone_hits_total();
+                let borrowed_after = crate::storage::page_cache::borrowed_page_stats_snapshot();
+                metrics.owned_hot_page_clones = clones_after.saturating_sub(clones_before);
+                metrics.borrowed_page_hits = borrowed_after
+                    .borrowed_hits_total
+                    .saturating_sub(borrowed_before.borrowed_hits_total);
+                metrics.borrowed_page_miss_fallbacks = borrowed_after
+                    .miss_fallbacks_total
+                    .saturating_sub(borrowed_before.miss_fallbacks_total);
+                return Ok(metrics);
+            }
+        }
+
+        // Generic cursor fallback for non-paged CollectionRead implementations.
+        let mut deferred_fallback: Vec<EncodedRecord> = Vec::new();
+        let mut fallback_cb =
+            |rec_id: EntityId, payload: BorrowedRecordPayload<'_>| -> Result<bool, StoreError> {
+                metrics.base_rows_seen += 1;
+                if (!overlay_set.is_empty() && overlay_set.contains(&rec_id))
+                    || (!backing.removed.is_empty() && backing.removed.contains(&rec_id))
+                {
+                    metrics.shadowed_base_rows += 1;
+                    return Ok(true);
+                }
+                match project_borrowed_document_record(
+                    &payload,
+                    rec_id,
+                    format_version,
+                    limit_bytes,
+                    &mut vocab_cache,
+                )? {
+                    BorrowedDocumentOutcome::ModerationHidden => {
+                        metrics.moderation_hidden_rows += 1;
+                        Ok(true)
+                    }
+                    BorrowedDocumentOutcome::Document(doc) => {
+                        if Self::borrowed_doc_visible(snapshot, table_name, &doc) {
+                            metrics.borrowed_rows += 1;
+                            if !visit(BorrowedDocumentScanItem::Borrowed(doc)) {
+                                stopped = true;
+                                return Ok(false);
+                            }
+                        } else {
+                            metrics.invisible_rows += 1;
+                        }
+                        Ok(true)
+                    }
+                    BorrowedDocumentOutcome::NeedFullDecode => {
+                        deferred_fallback.push(payload.to_owned_record(rec_id));
+                        Ok(true)
+                    }
+                }
+            };
+        if backing
+            .source
+            .try_visit_all_borrowed_records(limit_bytes, &mut fallback_cb)?
+        {
+            if !stopped {
+                for record in deferred_fallback {
+                    let (mut entity, _) = record.decode_with_sealed_cache(
+                        format_version,
+                        limit_bytes,
+                        sealed_cache.as_mut(),
+                    )?;
+                    self.restore_owned_row_schemas(std::iter::once(&mut entity));
+                    if Self::scan_entity_visible(snapshot, &entity) {
+                        metrics.fallback_entity_rows += 1;
+                        if !visit(BorrowedDocumentScanItem::Entity(&entity)) {
+                            stopped = true;
+                            break;
+                        }
+                    } else {
+                        metrics.invisible_rows += 1;
+                    }
+                }
+            }
+            if !stopped && !identities.is_empty() {
+                identities.sort_unstable();
+                identities.dedup();
+                for id in identities {
+                    let result = self.get_with(id, |entity| {
+                        if !Self::scan_entity_visible(snapshot, entity) {
+                            metrics.invisible_rows += 1;
+                            return Ok(true);
+                        }
+                        let required_bytes = if limit_bytes == usize::MAX {
+                            0
+                        } else {
+                            crate::storage::memory_size::entity_bytes(entity)
+                        };
+                        if required_bytes > limit_bytes {
+                            return Err(StoreError::ReadLimitExceeded {
+                                required_bytes,
+                                limit_bytes,
+                            });
+                        }
+                        metrics.overlay_rows += 1;
+                        Ok(visit(BorrowedDocumentScanItem::Entity(entity)))
+                    });
+                    if result.transpose()? == Some(false) {
+                        break;
+                    }
+                }
+            }
+        } else {
+            self.try_for_each_backed_entity(backing, limit_bytes, 0, None, |entity| {
+                if Self::scan_entity_visible(snapshot, &entity) {
+                    metrics.fallback_entity_rows += 1;
+                    visit(BorrowedDocumentScanItem::Entity(&entity))
+                } else {
+                    metrics.invisible_rows += 1;
+                    true
+                }
+            })?;
+        }
+
+        let clones_after = crate::storage::page_cache::owned_page_clone_hits_total();
+        let borrowed_after = crate::storage::page_cache::borrowed_page_stats_snapshot();
+        metrics.owned_hot_page_clones = clones_after.saturating_sub(clones_before);
+        metrics.borrowed_page_hits = borrowed_after
+            .borrowed_hits_total
+            .saturating_sub(borrowed_before.borrowed_hits_total);
+        metrics.borrowed_page_miss_fallbacks = borrowed_after
+            .miss_fallbacks_total
+            .saturating_sub(borrowed_before.miss_fallbacks_total);
+        Ok(metrics)
+    }
+
+    /// Morsel-driven parallel leaf-batched zero-copy scan over paged `RDOC`
+    /// documents + resident overlay (`B-42`).
+    ///
+    /// Partitions the immutable B-tree's leaf directory into `morsel_leaves`-page
+    /// work units stolen dynamically across `workers` threads via `std::thread::scope`
+    /// (`with_read_page`, zero 16 KiB page clones, zero cross-thread contention).
+    /// Falls back transparently to single-threaded execution on WASM, tiny trees,
+    /// `workers <= 1`, or SSI (`serializable_reader.is_some()`).
+    ///
+    /// Each morsel chunk invokes `process_item(&mut acc, chunk_idx, item)` and
+    /// after all workers finish, caller receives `(worker_accs, overlay_acc, metrics)`
+    /// for deterministic merge.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn try_scan_borrowed_documents_parallel<A, Init, Visit>(
+        &self,
+        snapshot: Option<&SnapshotContext>,
+        limit_bytes: usize,
+        workers: usize,
+        morsel_leaves: usize,
+        init_acc: Init,
+        visit_item: Visit,
+    ) -> Result<(Vec<A>, BorrowedDocumentScanMetrics), StoreError>
+    where
+        A: Send,
+        Init: Fn() -> A + Sync,
+        Visit: Fn(&mut A, usize, BorrowedDocumentScanItem<'_>) -> bool + Sync,
+    {
+        let clones_before = crate::storage::page_cache::owned_page_clone_hits_total();
+        let borrowed_before = crate::storage::page_cache::borrowed_page_stats_snapshot();
+
+        let backing_guard = self.backing.read();
+        let ssi_active = snapshot.is_some_and(|ctx| ctx.serializable_reader.is_some());
+        let leaf_ids = if workers > 1 && !ssi_active {
+            if let Some(backing) = backing_guard.as_ref() {
+                backing.source.collect_borrowed_leaf_page_ids()?
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let morsel_size = morsel_leaves.max(1);
+        let can_parallel = leaf_ids
+            .as_ref()
+            .is_some_and(|ids| ids.len() >= morsel_size.saturating_mul(2));
+
+        if !can_parallel {
+            drop(backing_guard);
+            let mut acc = init_acc();
+            let metrics = self.try_scan_borrowed_documents(snapshot, limit_bytes, |item| {
+                visit_item(&mut acc, 0, item)
+            })?;
+            return Ok((vec![acc], metrics));
+        }
+
+        let backing = backing_guard.as_ref().expect("checked backing");
+        let leaf_ids = leaf_ids.expect("checked leaf_ids");
+        let total_chunks = leaf_ids.len().div_ceil(morsel_size);
+        let active_workers = workers.min(total_chunks).max(1);
+        let effective_limit = limit_bytes.min(backing.read_bytes_max);
+        let format_version = backing.format_version;
+        let table_name = self.collection.as_str();
+
+        let mut identities = Vec::new();
+        self.for_each_entity(|entity| {
+            identities.push(entity.id);
+            true
+        });
+        let overlay_set: HashSet<EntityId> = if identities.is_empty() {
+            HashSet::new()
+        } else {
+            identities.iter().copied().collect()
+        };
+
+        let next_chunk = AtomicUsize::new(0);
+        let stop_all = AtomicBool::new(false);
+        let first_err: parking_lot::Mutex<Option<StoreError>> = parking_lot::Mutex::new(None);
+
+        let worker_outputs: Vec<(A, BorrowedDocumentScanMetrics)> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(active_workers);
+            for _ in 0..active_workers {
+                let next_chunk_ref = &next_chunk;
+                let stop_all_ref = &stop_all;
+                let first_err_ref = &first_err;
+                let leaf_ids_ref = leaf_ids.as_slice();
+                let overlay_ref = &overlay_set;
+                let init_ref = &init_acc;
+                let visit_ref = &visit_item;
+                handles.push(scope.spawn(move || {
+                    let mut acc = init_ref();
+                    let mut local_metrics = BorrowedDocumentScanMetrics::default();
+                    let mut vocab_cache = DocLeafVocabCache::default();
+                    let mut sealed_cache = Some(SealedBlockCache::default());
+
+                    while !stop_all_ref.load(Ordering::Acquire) {
+                        let chunk_idx = next_chunk_ref.fetch_add(1, Ordering::Relaxed);
+                        if chunk_idx >= total_chunks {
+                            break;
+                        }
+                        let start = chunk_idx * morsel_size;
+                        let end = (start + morsel_size).min(leaf_ids_ref.len());
+                        let mut deferred_fallback: Vec<EncodedRecord> = Vec::new();
+                        let mut leaf_cb = |rec_id: EntityId,
+                                           payload: BorrowedRecordPayload<'_>|
+                         -> Result<bool, StoreError> {
+                            if stop_all_ref.load(Ordering::Acquire) {
+                                return Ok(false);
+                            }
+                            local_metrics.base_rows_seen += 1;
+                            if (!overlay_ref.is_empty() && overlay_ref.contains(&rec_id))
+                                || (!backing.removed.is_empty()
+                                    && backing.removed.contains(&rec_id))
+                            {
+                                local_metrics.shadowed_base_rows += 1;
+                                return Ok(true);
+                            }
+                            match project_borrowed_document_record(
+                                &payload,
+                                rec_id,
+                                format_version,
+                                effective_limit,
+                                &mut vocab_cache,
+                            )? {
+                                BorrowedDocumentOutcome::ModerationHidden => {
+                                    local_metrics.moderation_hidden_rows += 1;
+                                    Ok(true)
+                                }
+                                BorrowedDocumentOutcome::Document(doc) => {
+                                    if Self::borrowed_doc_visible(snapshot, table_name, &doc) {
+                                        local_metrics.borrowed_rows += 1;
+                                        if !visit_ref(
+                                            &mut acc,
+                                            chunk_idx,
+                                            BorrowedDocumentScanItem::Borrowed(doc),
+                                        ) {
+                                            stop_all_ref.store(true, Ordering::Release);
+                                            return Ok(false);
+                                        }
+                                    } else {
+                                        local_metrics.invisible_rows += 1;
+                                    }
+                                    Ok(true)
+                                }
+                                BorrowedDocumentOutcome::NeedFullDecode => {
+                                    deferred_fallback.push(payload.to_owned_record(rec_id));
+                                    Ok(true)
+                                }
+                            }
+                        };
+                        match backing.source.try_visit_borrowed_leaf_range(
+                            leaf_ids_ref,
+                            start..end,
+                            effective_limit,
+                            &mut leaf_cb,
+                        ) {
+                            Ok(Some((_, leaf_stats))) => {
+                                local_metrics.leaf_visits += leaf_stats.leaf_visits;
+                                local_metrics.overflow_reads += leaf_stats.overflow_reads;
+                            }
+                            Ok(None) => {
+                                stop_all_ref.store(true, Ordering::Release);
+                                break;
+                            }
+                            Err(err) => {
+                                let mut slot = first_err_ref.lock();
+                                if slot.is_none() {
+                                    *slot = Some(err);
+                                }
+                                stop_all_ref.store(true, Ordering::Release);
+                                break;
+                            }
+                        }
+                        if stop_all_ref.load(Ordering::Acquire) {
+                            break;
+                        }
+                        for record in deferred_fallback {
+                            match record.decode_with_sealed_cache(
+                                format_version,
+                                effective_limit,
+                                sealed_cache.as_mut(),
+                            ) {
+                                Ok((mut entity, _)) => {
+                                    self.restore_owned_row_schemas(std::iter::once(&mut entity));
+                                    if Self::scan_entity_visible(snapshot, &entity) {
+                                        local_metrics.fallback_entity_rows += 1;
+                                        if !visit_ref(
+                                            &mut acc,
+                                            chunk_idx,
+                                            BorrowedDocumentScanItem::Entity(&entity),
+                                        ) {
+                                            stop_all_ref.store(true, Ordering::Release);
+                                            break;
+                                        }
+                                    } else {
+                                        local_metrics.invisible_rows += 1;
+                                    }
+                                }
+                                Err(err) => {
+                                    let mut slot = first_err_ref.lock();
+                                    if slot.is_none() {
+                                        *slot = Some(err);
+                                    }
+                                    stop_all_ref.store(true, Ordering::Release);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    (acc, local_metrics)
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .expect("borrowed document morsel scan worker panicked")
+                })
+                .collect()
+        });
+
+        if let Some(err) = first_err.into_inner() {
+            return Err(err);
+        }
+
+        let mut accs = Vec::with_capacity(worker_outputs.len() + 1);
+        let mut metrics = BorrowedDocumentScanMetrics {
+            workers_used: active_workers,
+            ..Default::default()
+        };
+        for (acc, local) in worker_outputs {
+            accs.push(acc);
+            metrics.merge_from(local);
+        }
+
+        // Visit resident overlay rows cleanly after base leaf morsels complete.
+        if !stop_all.load(Ordering::Acquire) && !identities.is_empty() {
+            identities.sort_unstable();
+            identities.dedup();
+            let mut overlay_acc = init_acc();
+            let overlay_chunk = total_chunks;
+            for id in identities {
+                let result = self.get_with(id, |entity| {
+                    if !Self::scan_entity_visible(snapshot, entity) {
+                        metrics.invisible_rows += 1;
+                        return Ok(true);
+                    }
+                    let required_bytes = if effective_limit == usize::MAX {
+                        0
+                    } else {
+                        crate::storage::memory_size::entity_bytes(entity)
+                    };
+                    if required_bytes > effective_limit {
+                        return Err(StoreError::ReadLimitExceeded {
+                            required_bytes,
+                            limit_bytes: effective_limit,
+                        });
+                    }
+                    metrics.overlay_rows += 1;
+                    Ok(visit_item(
+                        &mut overlay_acc,
+                        overlay_chunk,
+                        BorrowedDocumentScanItem::Entity(entity),
+                    ))
+                });
+                if result.transpose()? == Some(false) {
+                    break;
+                }
+            }
+            accs.push(overlay_acc);
+        }
+
+        let clones_after = crate::storage::page_cache::owned_page_clone_hits_total();
+        let borrowed_after = crate::storage::page_cache::borrowed_page_stats_snapshot();
+        metrics.owned_hot_page_clones = clones_after.saturating_sub(clones_before);
+        metrics.borrowed_page_hits = borrowed_after
+            .borrowed_hits_total
+            .saturating_sub(borrowed_before.borrowed_hits_total);
+        metrics.borrowed_page_miss_fallbacks = borrowed_after
+            .miss_fallbacks_total
+            .saturating_sub(borrowed_before.miss_fallbacks_total);
+        Ok((accs, metrics))
     }
 
     /// Count the physical sources at the visitor boundary, after base/overlay reconciliation.

@@ -956,6 +956,259 @@ impl<P: PageStore> BTree<P> {
         }
         Ok(keep_going)
     }
+
+    /// Collect the ordered leaf page IDs of an immutable published B-tree by
+    /// traversing only its interior levels through `with_read_page` (`B-42`).
+    ///
+    /// Enables parallel morsel-driven leaf scans across `effective_vcpus` while
+    /// preserving full BLAKE3 page-proof verification on every interior and leaf
+    /// page.
+    pub fn collect_leaf_page_ids(&self) -> BTreeResult<Vec<u32>> {
+        const MAX_TREE_DEPTH: usize = 64;
+        let root_id = self.root_page_id();
+        if root_id == 0 {
+            return Ok(Vec::new());
+        }
+        let mut level = vec![root_id];
+        for _ in 0..MAX_TREE_DEPTH {
+            let first_type = self
+                .pager
+                .with_read_page(level[0], |page| page.page_type())??;
+            match first_type {
+                PageType::BTreeLeaf => return Ok(level),
+                PageType::BTreeInterior => {
+                    let mut next_level = Vec::with_capacity(level.len().saturating_mul(64));
+                    for node_id in level {
+                        let children = self.pager.with_read_page(node_id, |page| {
+                            if page.page_type()? != PageType::BTreeInterior {
+                                return Err(BTreeError::Corrupted(
+                                    "expected B-tree interior page while collecting leaves".into(),
+                                ));
+                            }
+                            let cell_count = usize::from(page.cell_count());
+                            let mut out = Vec::with_capacity(cell_count + 1);
+                            for idx in 0..cell_count {
+                                let (_, child) = read_interior_cell_borrowed(page, idx)?;
+                                if child == 0 {
+                                    return Err(BTreeError::Corrupted(
+                                        "interior page contains zero child pointer".into(),
+                                    ));
+                                }
+                                out.push(child);
+                            }
+                            let right = page.right_child();
+                            if cell_count == 0 {
+                                if right != 0 {
+                                    out.push(right);
+                                }
+                            } else {
+                                if right == 0 {
+                                    return Err(BTreeError::Corrupted(
+                                        "interior page missing right child pointer".into(),
+                                    ));
+                                }
+                                out.push(right);
+                            }
+                            Ok(out)
+                        })??;
+                        next_level.extend(children);
+                    }
+                    if next_level.is_empty() {
+                        return Ok(Vec::new());
+                    }
+                    level = next_level;
+                }
+                _ => {
+                    return Err(BTreeError::Corrupted(
+                        "unexpected page type in B-tree hierarchy".into(),
+                    ));
+                }
+            }
+        }
+        Err(BTreeError::Corrupted(
+            "B-tree depth exceeded safety limit while collecting leaves".into(),
+        ))
+    }
+
+    /// Visit the contiguous slice `all_leaf_ids[range]` directly through
+    /// [`PageStore::with_read_page`] with zero 16 KiB page clones (`B-42`).
+    ///
+    /// Verifies each leaf's `PageType::BTreeLeaf`, its `next_leaf` pointer
+    /// against `all_leaf_ids[idx + 1]`, and strictly ascending key order across
+    /// the slice. Overflow cells are resolved after each leaf borrow releases so
+    /// cache shard locks never nest.
+    pub fn visit_borrowed_leaf_pages(
+        &self,
+        all_leaf_ids: &[u32],
+        range: std::ops::Range<usize>,
+        limit_bytes: usize,
+        mut visit: impl FnMut(&[u8], BorrowedLeafValue<'_>) -> BTreeResult<bool>,
+    ) -> BTreeResult<(bool, BorrowedLeafVisitStats)> {
+        if range.end > all_leaf_ids.len() || range.start > range.end {
+            return Err(BTreeError::Corrupted(
+                "borrowed leaf slice range out of bounds".into(),
+            ));
+        }
+        let mut prev_high_key: Option<Vec<u8>> = None;
+        let mut keep_going = true;
+        let mut stats = BorrowedLeafVisitStats::default();
+        for idx in range.start..range.end {
+            if !keep_going {
+                break;
+            }
+            let leaf_id = all_leaf_ids[idx];
+            let expected_next = all_leaf_ids.get(idx + 1).copied().unwrap_or(0);
+            let prefetch_target = if idx + 1 < range.end {
+                all_leaf_ids.get(idx + 1).copied().unwrap_or(0)
+            } else {
+                0
+            };
+            let (leaf_high, overflow_keys) = self.pager.with_read_page(
+                leaf_id,
+                |page| -> BTreeResult<(Option<Vec<u8>>, Vec<Vec<u8>>)> {
+                    if page.page_type()? != PageType::BTreeLeaf {
+                        return Err(BTreeError::Corrupted(
+                            "borrowed leaf slice reached a non-leaf page".into(),
+                        ));
+                    }
+                    let next_leaf = read_next_leaf(page);
+                    if next_leaf != expected_next {
+                        return Err(BTreeError::Corrupted(
+                            "leaf sibling pointer disagrees with interior directory".into(),
+                        ));
+                    }
+                    if prefetch_target != 0 {
+                        self.pager.prefetch_hint(prefetch_target);
+                    }
+                    let cell_count = usize::from(page.cell_count());
+                    if cell_count == 0 {
+                        return Ok((None, Vec::new()));
+                    }
+                    let first_key = read_leaf_cell_borrowed(page, 0)?.0;
+                    if prev_high_key
+                        .as_ref()
+                        .is_some_and(|prev| first_key <= prev.as_slice())
+                    {
+                        return Err(BTreeError::Corrupted(
+                            "leaf slice does not advance its key range".into(),
+                        ));
+                    }
+                    let mut last_dict: Option<(u16, &[u8])> = None;
+                    let mut overflow_keys = Vec::new();
+                    for slot in 0..cell_count {
+                        let (key, stored) = read_leaf_cell_borrowed(page, slot)?;
+                        if reference_dictionary::shared(stored) {
+                            let offset = stored.get(1..3).ok_or_else(|| {
+                                BTreeError::Corrupted("invalid leaf reference vocabulary".into())
+                            })?;
+                            let at = u16::from_le_bytes([offset[0], offset[1]]);
+                            let names = match last_dict {
+                                Some((cached_at, cached_names)) if cached_at == at => cached_names,
+                                _ => {
+                                    let (n, _) = reference_dictionary::borrowed_parts(
+                                        page,
+                                        stored,
+                                        limit_bytes,
+                                    )?;
+                                    last_dict = Some((at, n));
+                                    n
+                                }
+                            };
+                            let size = 4 + names.len() + stored.len() - 3;
+                            if size > limit_bytes {
+                                return Err(value_layout::ValueLayoutError::ReadLimitExceeded {
+                                    required_bytes: size,
+                                    limit_bytes,
+                                }
+                                .into());
+                            }
+                            if !visit(
+                                key,
+                                BorrowedLeafValue::SharedVocab {
+                                    names_with_len: names,
+                                    body: &stored[3..],
+                                },
+                            )? {
+                                keep_going = false;
+                                break;
+                            }
+                        } else {
+                            match reddb_file::decode_btree_value_cell(stored)
+                                .map_err(value_layout::ValueLayoutError::from)?
+                            {
+                                reddb_file::BTreeValueCell::Inline {
+                                    is_compressed: false,
+                                    payload,
+                                } => {
+                                    if payload.len() > limit_bytes {
+                                        return Err(
+                                            value_layout::ValueLayoutError::ReadLimitExceeded {
+                                                required_bytes: payload.len(),
+                                                limit_bytes,
+                                            }
+                                            .into(),
+                                        );
+                                    }
+                                    if !visit(key, BorrowedLeafValue::Raw(payload))? {
+                                        keep_going = false;
+                                        break;
+                                    }
+                                }
+                                reddb_file::BTreeValueCell::Inline {
+                                    is_compressed: true,
+                                    ..
+                                } => {
+                                    let owned = value_layout::decode_with_budget(
+                                        self.pager.as_ref(),
+                                        stored,
+                                        limit_bytes,
+                                    )?;
+                                    if !visit(key, BorrowedLeafValue::Owned(owned))? {
+                                        keep_going = false;
+                                        break;
+                                    }
+                                }
+                                reddb_file::BTreeValueCell::Pointer { .. } => {
+                                    overflow_keys.push(key.to_vec());
+                                }
+                            }
+                        }
+                    }
+                    let leaf_high = if keep_going && idx + 1 < range.end {
+                        leaf_high_key(page)?
+                    } else {
+                        None
+                    };
+                    Ok((leaf_high, overflow_keys))
+                },
+            )??;
+            stats.leaf_visits += 1;
+            for key in overflow_keys {
+                if !keep_going {
+                    break;
+                }
+                stats.overflow_reads += 1;
+                if let Some(owned) = self.get_with_budget(&key, limit_bytes)? {
+                    if !visit(&key, BorrowedLeafValue::Owned(owned))? {
+                        keep_going = false;
+                        break;
+                    }
+                }
+            }
+            if let Some(high) = leaf_high {
+                prev_high_key = Some(high);
+            }
+        }
+        Ok((keep_going, stats))
+    }
+}
+
+/// Exact per-slice leaf & overflow counters emitted by
+/// [`BTree::visit_borrowed_leaf_pages`] (`B-42`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BorrowedLeafVisitStats {
+    pub leaf_visits: u64,
+    pub overflow_reads: u64,
 }
 
 #[path = "btree/impl.rs"]

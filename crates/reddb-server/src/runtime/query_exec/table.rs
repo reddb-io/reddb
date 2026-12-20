@@ -2155,6 +2155,31 @@ fn execute_runtime_canonical_table_query_inner(
         }
     }
 
+    // ── B-42: Paged RDOC nested dotted-path SELECT fast path ──
+    // Handles `WHERE meta.org = '...'` / `SELECT id, meta.org FROM docs ...`
+    // directly over borrowed V14 leaf payloads without materializing every row.
+    if effective_group_by.is_empty()
+        && effective_having.is_none()
+        && query.expand.is_none()
+        && query.sessionize.is_none()
+        && !requires_runtime_projection
+        && !is_universal_query_source(&query.table)
+        && (uses_document_projection
+            || effective_filter
+                .as_ref()
+                .is_some_and(|filter| runtime_filter_uses_document_path(filter, query)))
+    {
+        if let Some(records) = super::document_scan::try_execute_paged_document_path_select(
+            db,
+            query,
+            effective_filter.as_ref(),
+            &effective_projections,
+            uses_document_projection,
+        )? {
+            return Ok(records);
+        }
+    }
+
     // ── FAST PATH: Simple filtered scan — bypass planner for basic WHERE queries ──
     // Evaluates the filter directly on raw entity data to avoid materializing
     // UnifiedRecord for every entity in the collection.
@@ -2450,13 +2475,12 @@ fn execute_runtime_canonical_table_query_inner(
             record_segment_scan_stats(scan_stats);
             records = matching;
         } else {
-            let scan_stats = crate::runtime::function_budget::try_scan_result(
-                |mut visit| {
-                    if !filter_touches_masked
-                        && time_filter.is_none()
-                        && tag_series_candidates.is_none()
-                    {
-                        if let Some(doc_filter) = residual_filter.as_ref() {
+            let mut bitmap_handled = false;
+            let mut borrowed_doc_handled = false;
+            if !filter_touches_masked && time_filter.is_none() && tag_series_candidates.is_none() {
+                if let Some(doc_filter) = residual_filter.as_ref() {
+                    crate::runtime::function_budget::try_scan_result(
+                        |mut visit| {
                             if crate::storage::doc_bitmap_cache::try_scan_document_collection_with_bitmap(
                                 db,
                                 &manager,
@@ -2470,59 +2494,154 @@ fn execute_runtime_canonical_table_query_inner(
                                 &mut visit,
                             )? == crate::storage::doc_bitmap_cache::DocBitmapScanOutcome::Handled
                             {
-                                return Ok(SegmentScanStats {
-                                    segments_total: 1,
-                                    segments_scanned: 1,
-                                    segments_pruned: 0,
-                                });
+                                bitmap_handled = true;
                             }
+                            Ok(())
+                        },
+                        |entity| {
+                            if records.len() >= limit {
+                                return Ok(false);
+                            }
+                            if !db.entity_visible_at_read(&query.table, entity) {
+                                return Ok(true);
+                            }
+                            let hydrated =
+                                super::super::impl_timeseries::hydrate_timeseries_entity_ref(
+                                    hydrate_store.as_ref(),
+                                    entity,
+                                );
+                            let hydrated = crate::runtime::masking::mask_entity_cow(
+                                table_name,
+                                hydrated,
+                                schema_arc.as_deref().map(Vec::as_slice),
+                            );
+                            if optional_compiled_entity_filter_matches(
+                                db,
+                                compiled.as_ref(),
+                                &hydrated,
+                                residual_filter.as_ref(),
+                                table_name,
+                                table_alias,
+                            )? {
+                                let record = if !select_cols.is_empty() {
+                                    if let Some(ref idx_map) = schema_col_indices {
+                                        super::super::record_search::runtime_table_record_with_col_indices(
+                                            &hydrated,
+                                            &select_cols,
+                                            idx_map,
+                                        )
+                                        .or_else(|| {
+                                            super::super::record_search::runtime_table_record_from_entity_ref_projected(
+                                                &hydrated, &select_cols,
+                                            )
+                                        })
+                                        .or_else(|| {
+                                            runtime_table_record_from_entity_projected(hydrated.as_ref().clone(), &select_cols)
+                                        })
+                                    } else {
+                                        super::super::record_search::runtime_table_record_from_entity_ref_projected(
+                                            &hydrated,
+                                            &select_cols,
+                                        )
+                                        .or_else(|| {
+                                            runtime_table_record_from_entity_projected(hydrated.as_ref().clone(), &select_cols)
+                                        })
+                                    }
+                                } else if lean_select_star {
+                                    super::super::record_search::runtime_table_record_lean_in_collection(
+                                        hydrated.as_ref().clone(),
+                                        &query.table,
+                                    )
+                                } else {
+                                    runtime_table_record_from_entity(hydrated.as_ref().clone())
+                                };
+                                if let Some(record) = record {
+                                    records.push(record);
+                                }
+                            }
+                            Ok(true)
+                        },
+                    )?;
+                }
+            }
+            if bitmap_handled {
+                record_segment_scan_stats(SegmentScanStats {
+                    segments_total: 1,
+                    segments_scanned: 1,
+                    segments_pruned: 0,
+                });
+            } else if !filter_touches_masked
+                && time_filter.is_none()
+                && tag_series_candidates.is_none()
+            {
+                if let Some(doc_records) = super::document_scan::try_scan_paged_document_records(
+                    db,
+                    &manager,
+                    query,
+                    table_name,
+                    table_alias,
+                    residual_filter.as_ref(),
+                    &select_cols,
+                    limit,
+                    snapshot.as_ref(),
+                )? {
+                    records = doc_records;
+                    borrowed_doc_handled = true;
+                    record_segment_scan_stats(SegmentScanStats {
+                        segments_total: 1,
+                        segments_scanned: 1,
+                        segments_pruned: 0,
+                    });
+                }
+            }
+            if !bitmap_handled && !borrowed_doc_handled {
+                let scan_stats = crate::runtime::function_budget::try_scan_result(
+                    |visit| {
+                        manager.try_scan_for_each_zoned_with_stats(
+                            snapshot.as_ref(),
+                            &zone_preds,
+                            time_filter,
+                            usize::MAX,
+                            visit,
+                        )
+                    },
+                    |entity| {
+                        if records.len() >= limit {
+                            return Ok(false); // stop iteration
                         }
-                    }
-                    manager.try_scan_for_each_zoned_with_stats(
-                        snapshot.as_ref(),
-                        &zone_preds,
-                        time_filter,
-                        usize::MAX,
-                        visit,
-                    )
-                },
-                |entity| {
-                    if records.len() >= limit {
-                        return Ok(false); // stop iteration
-                    }
-                    if !db.entity_visible_at_read(&query.table, entity) {
-                        return Ok(true);
-                    }
-                    if let Some(candidates) = tag_series_candidates.as_ref() {
-                        let EntityData::TimeSeries(point) = &entity.data else {
-                            return Ok(true);
-                        };
-                        if !point.series_id.is_some_and(|id| candidates.contains(&id)) {
+                        if !db.entity_visible_at_read(&query.table, entity) {
                             return Ok(true);
                         }
-                        crate::runtime::observe_timeseries_tag_index_point();
-                    }
-                    let hydrated = super::super::impl_timeseries::hydrate_timeseries_entity_ref(
-                        hydrate_store.as_ref(),
-                        entity,
-                    );
-                    let hydrated = crate::runtime::masking::mask_entity_cow(
-                        table_name,
-                        hydrated,
-                        schema_arc.as_deref().map(Vec::as_slice),
-                    );
-                    if optional_compiled_entity_filter_matches(
-                        db,
-                        compiled.as_ref(),
-                        &hydrated,
-                        residual_filter.as_ref(),
-                        table_name,
-                        table_alias,
-                    )? {
-                        let record = if !select_cols.is_empty() {
-                            // Fast columnar path: use pre-computed schema indices when available.
-                            if let Some(ref idx_map) = schema_col_indices {
-                                super::super::record_search::runtime_table_record_with_col_indices(
+                        if let Some(candidates) = tag_series_candidates.as_ref() {
+                            let EntityData::TimeSeries(point) = &entity.data else {
+                                return Ok(true);
+                            };
+                            if !point.series_id.is_some_and(|id| candidates.contains(&id)) {
+                                return Ok(true);
+                            }
+                            crate::runtime::observe_timeseries_tag_index_point();
+                        }
+                        let hydrated = super::super::impl_timeseries::hydrate_timeseries_entity_ref(
+                            hydrate_store.as_ref(),
+                            entity,
+                        );
+                        let hydrated = crate::runtime::masking::mask_entity_cow(
+                            table_name,
+                            hydrated,
+                            schema_arc.as_deref().map(Vec::as_slice),
+                        );
+                        if optional_compiled_entity_filter_matches(
+                            db,
+                            compiled.as_ref(),
+                            &hydrated,
+                            residual_filter.as_ref(),
+                            table_name,
+                            table_alias,
+                        )? {
+                            let record = if !select_cols.is_empty() {
+                                // Fast columnar path: use pre-computed schema indices when available.
+                                if let Some(ref idx_map) = schema_col_indices {
+                                    super::super::record_search::runtime_table_record_with_col_indices(
                                 &hydrated,
                                 &select_cols,
                                 idx_map,
@@ -2535,31 +2654,32 @@ fn execute_runtime_canonical_table_query_inner(
                             .or_else(|| {
                                 runtime_table_record_from_entity_projected(hydrated.as_ref().clone(), &select_cols)
                             })
-                            } else {
-                                super::super::record_search::runtime_table_record_from_entity_ref_projected(
+                                } else {
+                                    super::super::record_search::runtime_table_record_from_entity_ref_projected(
                                 &hydrated,
                                 &select_cols,
                             )
                             .or_else(|| {
                                 runtime_table_record_from_entity_projected(hydrated.as_ref().clone(), &select_cols)
                             })
+                                }
+                            } else if lean_select_star {
+                                super::super::record_search::runtime_table_record_lean_in_collection(
+                                    hydrated.as_ref().clone(),
+                                    &query.table,
+                                )
+                            } else {
+                                runtime_table_record_from_entity(hydrated.as_ref().clone())
+                            };
+                            if let Some(record) = record {
+                                records.push(record);
                             }
-                        } else if lean_select_star {
-                            super::super::record_search::runtime_table_record_lean_in_collection(
-                                hydrated.as_ref().clone(),
-                                &query.table,
-                            )
-                        } else {
-                            runtime_table_record_from_entity(hydrated.as_ref().clone())
-                        };
-                        if let Some(record) = record {
-                            records.push(record);
                         }
-                    }
-                    Ok(true) // continue
-                },
-            )?;
-            record_segment_scan_stats(scan_stats);
+                        Ok(true) // continue
+                    },
+                )?;
+                record_segment_scan_stats(scan_stats);
+            }
         }
 
         // Apply ORDER BY — Schwartzian transform extracts keys once (O(n))
@@ -2616,20 +2736,44 @@ fn execute_runtime_canonical_table_query_inner(
         && !requires_runtime_projection
         && !uses_document_projection
     {
+        let table_name = query.table.as_str();
+        let table_alias = query.alias.as_deref().unwrap_or(table_name);
         // An unordered finite window can discard its prefix during the scan.
         // Ordered queries retain their full input for the downstream sort.
         let pushed_window = query.limit.filter(|_| query.order_by.is_empty());
-        let mut records = match pushed_window {
-            Some(limit) => scan_runtime_table_source_records_window(
-                db,
-                query.table.as_str(),
-                usize::try_from(query.offset.unwrap_or(0)).unwrap_or(usize::MAX),
-                usize::try_from(limit).unwrap_or(usize::MAX),
-            )?,
-            None => scan_runtime_table_source_records_limited(db, query.table.as_str(), None)?,
+        let mut borrowed_doc_records = None;
+        if pushed_window.is_none() && query.sessionize.is_none() {
+            if let Some(manager) = db.store().get_collection(table_name) {
+                if manager.has_backing() {
+                    let mut select_cols = extract_select_column_names(&effective_projections);
+                    let _ = append_order_by_columns(&mut select_cols, query);
+                    let snapshot = crate::runtime::impl_core::capture_current_snapshot();
+                    borrowed_doc_records = super::document_scan::try_scan_paged_document_records(
+                        db,
+                        &manager,
+                        query,
+                        table_name,
+                        table_alias,
+                        None,
+                        &select_cols,
+                        usize::MAX,
+                        snapshot.as_ref(),
+                    )?;
+                }
+            }
+        }
+        let mut records = match borrowed_doc_records {
+            Some(records) => records,
+            None => match pushed_window {
+                Some(limit) => scan_runtime_table_source_records_window(
+                    db,
+                    table_name,
+                    usize::try_from(query.offset.unwrap_or(0)).unwrap_or(usize::MAX),
+                    usize::try_from(limit).unwrap_or(usize::MAX),
+                )?,
+                None => scan_runtime_table_source_records_limited(db, table_name, None)?,
+            },
         };
-        let table_name = query.table.as_str();
-        let table_alias = query.alias.as_deref().unwrap_or(table_name);
 
         if !query.order_by.is_empty() {
             // Issue #769 — cap the materialized sort buffer.

@@ -630,6 +630,58 @@ pub(super) fn project_borrowed_entity_record<'a>(
     )
 }
 
+/// Zero-allocation borrowed V14 document envelope decode for streaming paged
+/// `DOCUMENT` scans, filters, and aggregates (`B-42`).
+#[cfg(feature = "full")]
+pub(super) fn project_borrowed_document_record<'a>(
+    payload: &'a super::collection_read::BorrowedRecordPayload<'a>,
+    expected_id: EntityId,
+    format_version: u32,
+    limit_bytes: usize,
+    vocab_cache: &mut super::entity_codec::DocLeafVocabCache,
+) -> Result<super::entity_codec::BorrowedDocumentOutcome<'a>, super::error::StoreError> {
+    let encoded_len = payload.encoded_len();
+    if encoded_len > limit_bytes {
+        return Err(super::error::StoreError::ReadLimitExceeded {
+            required_bytes: encoded_len,
+            limit_bytes,
+        });
+    }
+    let (entity_bytes, names) = match payload {
+        super::collection_read::BorrowedRecordPayload::Framed(data) => {
+            let frame =
+                reddb_file::decode_native_entity_record_frame(data).map_err(decode_error)?;
+            if let Some(frame) = frame {
+                if sealed_series::is_sealed(&frame) || !frame.metadata.is_empty() {
+                    return Ok(super::entity_codec::BorrowedDocumentOutcome::NeedFullDecode);
+                }
+                (frame.entity, frame.reference_names)
+            } else {
+                (*data, &[][..])
+            }
+        }
+        super::collection_read::BorrowedRecordPayload::SharedVocab {
+            names_with_len,
+            body,
+        } => {
+            let frame =
+                reddb_file::decode_native_entity_record_body_with_vocab(names_with_len, body)
+                    .map_err(decode_error)?;
+            if sealed_series::is_sealed(&frame) || !frame.metadata.is_empty() {
+                return Ok(super::entity_codec::BorrowedDocumentOutcome::NeedFullDecode);
+            }
+            (frame.entity, frame.reference_names)
+        }
+    };
+    super::entity_codec::project_document_row_borrowed(
+        entity_bytes,
+        names,
+        expected_id,
+        format_version,
+        vocab_cache,
+    )
+}
+
 pub(super) fn decode_error(error: reddb_file::RdbFileError) -> super::error::StoreError {
     match error {
         reddb_file::RdbFileError::ReadLimitExceeded {

@@ -26,7 +26,7 @@
 
 use crate::json::{Map, Value as JsonValue};
 use crate::key_dictionary::KeyDictionary;
-use crate::types::Value;
+use crate::types::{read_varint, DataType, Value, ValueError};
 use crate::value_codec;
 
 /// Decode a self-describing binary document body into its canonical JSON value.
@@ -310,6 +310,297 @@ pub fn decode_value_at_offset(data: &[u8], val_offset: u32) -> Result<Value, Doc
     }
     let (value, _) = value_codec::decode(&data[off..])?;
     Ok(value)
+}
+
+/// Zero-copy borrowed view of one encoded field value inside an `RDOC` container (`B-42`).
+///
+/// Primitive scalars (`Null`, `Bool`, `Integer`, `BigInt`, `UnsignedInteger`, `Float`,
+/// uncompressed `Text`, and nested `Json`) are loaded directly from the container slice
+/// without heap allocation. Compressed or rich semantic values return [`Self::Other`]
+/// carrying their byte offset so callers can lazily decode just that field via
+/// [`decode_value_at_offset`] without falling back to full entity decoding.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BorrowedDocValue<'a> {
+    Null,
+    Bool(bool),
+    Integer(i64),
+    BigInt(i64),
+    UnsignedInteger(u64),
+    Float(f64),
+    Text(&'a str),
+    Json(&'a [u8]),
+    Secret { offset: u32 },
+    Other { offset: u32 },
+}
+
+impl<'a> BorrowedDocValue<'a> {
+    /// Materialize this borrowed value into an owned [`Value`], lazily falling back
+    /// to [`decode_value_at_offset`] only for compressed or rich semantic variants.
+    #[inline]
+    pub fn to_owned_value(self, data: &[u8]) -> Result<Value, DocBodyError> {
+        match self {
+            Self::Null => Ok(Value::Null),
+            Self::Bool(b) => Ok(Value::Boolean(b)),
+            Self::Integer(n) => Ok(Value::Integer(n)),
+            Self::BigInt(n) => Ok(Value::BigInt(n)),
+            Self::UnsignedInteger(u) => Ok(Value::UnsignedInteger(u)),
+            Self::Float(f) => Ok(Value::Float(f)),
+            Self::Text(s) => Ok(Value::text_str(s)),
+            Self::Json(bytes) => Ok(Value::Json(bytes.to_vec())),
+            Self::Secret { offset } | Self::Other { offset } => {
+                decode_value_at_offset(data, offset)
+            }
+        }
+    }
+
+    /// Direct numeric conversion for aggregate accumulators (`SUM` / `AVG`), using
+    /// guarded primitive loads and falling back to single-field [`decode_value_at_offset`]
+    /// for `Decimal` / `DecimalText` without full entity decoding.
+    #[inline]
+    pub fn to_aggregate_f64(self, data: &[u8]) -> Result<Option<f64>, DocBodyError> {
+        match self {
+            Self::Integer(n) | Self::BigInt(n) => Ok(Some(n as f64)),
+            Self::UnsignedInteger(u) => Ok(Some(u as f64)),
+            Self::Float(f) => Ok(Some(f)),
+            Self::Bool(b) => Ok(Some(if b { 1.0 } else { 0.0 })),
+            Self::Null | Self::Text(_) | Self::Json(_) | Self::Secret { .. } => Ok(None),
+            Self::Other { offset } => match decode_value_at_offset(data, offset)? {
+                Value::Decimal(raw) => Ok(Some(crate::types::decimal_to_f64(raw))),
+                Value::DecimalText(s) => Ok(s.parse::<f64>().ok()),
+                Value::Integer(n) | Value::BigInt(n) => Ok(Some(n as f64)),
+                Value::UnsignedInteger(u) => Ok(Some(u as f64)),
+                Value::Float(f) => Ok(Some(f)),
+                Value::Boolean(b) => Ok(Some(if b { 1.0 } else { 0.0 })),
+                _ => Ok(None),
+            },
+        }
+    }
+}
+
+/// Decode a single field value at `val_offset` into a zero-copy [`BorrowedDocValue`].
+///
+/// Validates tag and bounds directly on `&data[val_offset..]`, returning
+/// `BorrowedDocValue::Other { offset }` for valid non-inline or compressed types
+/// so callers can invoke [`decode_value_at_offset`] lazily without falling back
+/// to full document or entity decoding.
+#[inline]
+pub fn decode_borrowed_value_at_offset<'a>(
+    data: &'a [u8],
+    val_offset: u32,
+) -> Result<BorrowedDocValue<'a>, DocBodyError> {
+    let off = val_offset as usize;
+    let Some(&tag) = data.get(off) else {
+        return Err(DocBodyError::OffsetOutOfBounds);
+    };
+    if tag == 0 {
+        return Ok(BorrowedDocValue::Null);
+    }
+    let Some(dt) = DataType::from_byte(tag) else {
+        return Err(DocBodyError::ValueCodecError(ValueError::InvalidType(tag)));
+    };
+    let rest = &data[off + 1..];
+    match dt {
+        DataType::Integer => {
+            let bytes: [u8; 8] = rest
+                .get(..8)
+                .ok_or(DocBodyError::ValueCodecError(ValueError::TruncatedData))?
+                .try_into()
+                .expect("checked 8 bytes");
+            Ok(BorrowedDocValue::Integer(i64::from_le_bytes(bytes)))
+        }
+        DataType::BigInt => {
+            let bytes: [u8; 8] = rest
+                .get(..8)
+                .ok_or(DocBodyError::ValueCodecError(ValueError::TruncatedData))?
+                .try_into()
+                .expect("checked 8 bytes");
+            Ok(BorrowedDocValue::BigInt(i64::from_le_bytes(bytes)))
+        }
+        DataType::UnsignedInteger => {
+            let bytes: [u8; 8] = rest
+                .get(..8)
+                .ok_or(DocBodyError::ValueCodecError(ValueError::TruncatedData))?
+                .try_into()
+                .expect("checked 8 bytes");
+            Ok(BorrowedDocValue::UnsignedInteger(u64::from_le_bytes(bytes)))
+        }
+        DataType::Float => {
+            let bytes: [u8; 8] = rest
+                .get(..8)
+                .ok_or(DocBodyError::ValueCodecError(ValueError::TruncatedData))?
+                .try_into()
+                .expect("checked 8 bytes");
+            Ok(BorrowedDocValue::Float(f64::from_le_bytes(bytes)))
+        }
+        DataType::Boolean => {
+            let b = *rest
+                .first()
+                .ok_or(DocBodyError::ValueCodecError(ValueError::TruncatedData))?;
+            Ok(BorrowedDocValue::Bool(b != 0))
+        }
+        DataType::Text => {
+            let (len, varint_len) = read_varint(rest)?;
+            let len = usize::try_from(len)
+                .map_err(|_| DocBodyError::ValueCodecError(ValueError::TruncatedData))?;
+            let slice = rest
+                .get(varint_len..varint_len.saturating_add(len))
+                .ok_or(DocBodyError::ValueCodecError(ValueError::TruncatedData))?;
+            let text = std::str::from_utf8(slice)
+                .map_err(|_| DocBodyError::ValueCodecError(ValueError::InvalidUtf8))?;
+            Ok(BorrowedDocValue::Text(text))
+        }
+        DataType::Json => {
+            let (len, varint_len) = read_varint(rest)?;
+            let len = usize::try_from(len)
+                .map_err(|_| DocBodyError::ValueCodecError(ValueError::TruncatedData))?;
+            let slice = rest
+                .get(varint_len..varint_len.saturating_add(len))
+                .ok_or(DocBodyError::ValueCodecError(ValueError::TruncatedData))?;
+            Ok(BorrowedDocValue::Json(slice))
+        }
+        DataType::Secret => Ok(BorrowedDocValue::Secret { offset: val_offset }),
+        _ => Ok(BorrowedDocValue::Other { offset: val_offset }),
+    }
+}
+
+/// Walk every `(field_name, val_offset)` pair of an `RDOC` container (`VERSION`
+/// `0x03` or dictionary-encoded `VERSION_DICT` `0x04`) in encode order without
+/// allocating an offset table or decoding any values (`B-42`).
+#[inline]
+pub fn visit_field_offsets_with_dict<'a>(
+    data: &'a [u8],
+    dict: Option<&'a KeyDictionary>,
+    mut visit: impl FnMut(&'a str, u32),
+) -> Result<(), DocBodyError> {
+    if data.len() < 7 {
+        return Err(DocBodyError::TruncatedData);
+    }
+    if &data[0..4] != MAGIC.as_slice() {
+        return Err(DocBodyError::BadMagic);
+    }
+    let version = data[4];
+    let n = u16::from_le_bytes([data[5], data[6]]) as usize;
+    match version {
+        VERSION => {
+            let table_end = 7 + n * ENTRY_SIZE;
+            if data.len() < table_end {
+                return Err(DocBodyError::TruncatedData);
+            }
+            let mut key_cursor = table_end;
+            for entry in data[7..table_end].chunks_exact(ENTRY_SIZE) {
+                let key_len = u16::from_le_bytes([entry[0], entry[1]]) as usize;
+                let val_offset = u32::from_le_bytes([entry[2], entry[3], entry[4], entry[5]]);
+                let key_end = key_cursor + key_len;
+                let key_bytes = data
+                    .get(key_cursor..key_end)
+                    .ok_or(DocBodyError::OffsetOutOfBounds)?;
+                key_cursor = key_end;
+                let key_name =
+                    std::str::from_utf8(key_bytes).map_err(|_| DocBodyError::InvalidFieldName)?;
+                visit(key_name, val_offset);
+            }
+            Ok(())
+        }
+        VERSION_DICT => {
+            let Some(dict) = dict else {
+                return Err(DocBodyError::UnsupportedVersion(VERSION_DICT));
+            };
+            let table_end = 7 + n * DICT_ENTRY_SIZE;
+            if data.len() < table_end {
+                return Err(DocBodyError::TruncatedData);
+            }
+            let mut key_cursor = table_end;
+            for entry in data[7..table_end].chunks_exact(DICT_ENTRY_SIZE) {
+                let kind = entry[0];
+                let key_ref = u32::from_le_bytes([entry[1], entry[2], entry[3], entry[4]]);
+                let val_offset = u32::from_le_bytes([entry[5], entry[6], entry[7], entry[8]]);
+                let key_name = match kind {
+                    KEY_KIND_DICT => dict
+                        .name_of(key_ref)
+                        .ok_or(DocBodyError::UnknownKeyId(key_ref))?,
+                    KEY_KIND_INLINE => {
+                        let key_end = key_cursor + key_ref as usize;
+                        let key_bytes = data
+                            .get(key_cursor..key_end)
+                            .ok_or(DocBodyError::OffsetOutOfBounds)?;
+                        key_cursor = key_end;
+                        std::str::from_utf8(key_bytes)
+                            .map_err(|_| DocBodyError::InvalidFieldName)?
+                    }
+                    other => return Err(DocBodyError::BadKeyKind(other)),
+                };
+                visit(key_name, val_offset);
+            }
+            Ok(())
+        }
+        other => Err(version_error(other)),
+    }
+}
+
+/// Resolve the winning value offset for every name in `requested` in a **single**
+/// zero-allocation pass over the `RDOC` directory (`VERSION` `0x03` or `VERSION_DICT`
+/// `0x04`), preserving exact **last-wins** duplicate-key precedence matching
+/// [`visit_selected_fields`] + `UnifiedRecord::set` (`B-42`).
+///
+/// `out_offsets` must have length `>= requested.len()`. Slots for absent fields are
+/// set to `None`.
+pub fn resolve_field_offsets_last_wins(
+    data: &[u8],
+    dict: Option<&KeyDictionary>,
+    requested: &[&str],
+    out_offsets: &mut [Option<u32>],
+) -> Result<(), DocBodyError> {
+    let slots = requested.len().min(out_offsets.len());
+    out_offsets[..slots].fill(None);
+    if slots == 0 {
+        return visit_field_offsets_with_dict(data, dict, |_, _| {});
+    }
+    visit_field_offsets_with_dict(data, dict, |name, val_offset| {
+        let name_bytes = name.as_bytes();
+        for (idx, req) in requested[..slots].iter().enumerate() {
+            if name_bytes.len() == req.len() && name_bytes == req.as_bytes() {
+                out_offsets[idx] = Some(val_offset);
+            }
+        }
+    })
+}
+
+/// Single-field last-wins lookup over `VERSION` (`0x03`) or `VERSION_DICT` (`0x04`).
+pub fn read_field_by_name_last_wins(
+    data: &[u8],
+    dict: Option<&KeyDictionary>,
+    name: &str,
+) -> Result<Option<Value>, DocBodyError> {
+    let mut offset = [None; 1];
+    resolve_field_offsets_last_wins(data, dict, &[name], &mut offset)?;
+    match offset[0] {
+        Some(off) => Ok(Some(decode_value_at_offset(data, off)?)),
+        None => Ok(None),
+    }
+}
+
+/// Visit selected top-level values in encode order for both `VERSION` (`0x03`)
+/// and dictionary-encoded `VERSION_DICT` (`0x04`) bodies, retaining duplicate names.
+pub fn visit_selected_fields_with_dict(
+    data: &[u8],
+    dict: Option<&KeyDictionary>,
+    includes: impl Fn(&str) -> bool,
+    mut visit: impl FnMut(&str, Value),
+) -> Result<(), DocBodyError> {
+    let mut decode_err: Option<DocBodyError> = None;
+    visit_field_offsets_with_dict(data, dict, |name, offset| {
+        if decode_err.is_some() || !includes(name) {
+            return;
+        }
+        match decode_value_at_offset(data, offset) {
+            Ok(value) => visit(name, value),
+            Err(err) => decode_err = Some(err),
+        }
+    })?;
+    if let Some(err) = decode_err {
+        return Err(err);
+    }
+    Ok(())
 }
 
 fn version_error(version: u8) -> DocBodyError {
@@ -1012,5 +1303,162 @@ mod tests {
             parse_dict_header(&v1),
             Err(DocBodyError::UnsupportedVersion(VERSION))
         );
+    }
+
+    #[test]
+    fn single_pass_last_wins_resolves_duplicate_keys_and_matches_visit_selected() {
+        let fields = [
+            ("score", Value::Integer(10)),
+            ("tenant", Value::text("alpha")),
+            ("payload", Value::text("ignored")),
+            ("score", Value::Integer(90)),
+            ("tenant", Value::text("beta")),
+            ("balance", Value::UnsignedInteger(750)),
+        ];
+        let refs: Vec<(&str, &Value)> = fields.iter().map(|(k, v)| (*k, v)).collect();
+        let mut buf = Vec::new();
+        encode(&refs, &mut buf).expect("encode");
+
+        // Verify legacy first-match vs last-wins divergence on duplicate keys.
+        assert_eq!(
+            read_field_by_name(&buf, "score"),
+            Ok(Some(Value::Integer(10)))
+        );
+        assert_eq!(
+            read_field_by_name_last_wins(&buf, None, "score"),
+            Ok(Some(Value::Integer(90)))
+        );
+
+        let requested = ["score", "tenant", "balance", "missing"];
+        let mut offsets = [None; 4];
+        resolve_field_offsets_last_wins(&buf, None, &requested, &mut offsets).expect("resolve");
+        assert!(offsets[3].is_none());
+
+        assert_eq!(
+            decode_borrowed_value_at_offset(&buf, offsets[0].unwrap()),
+            Ok(BorrowedDocValue::Integer(90))
+        );
+        assert_eq!(
+            decode_borrowed_value_at_offset(&buf, offsets[1].unwrap()),
+            Ok(BorrowedDocValue::Text("beta"))
+        );
+        assert_eq!(
+            decode_borrowed_value_at_offset(&buf, offsets[2].unwrap()),
+            Ok(BorrowedDocValue::UnsignedInteger(750))
+        );
+
+        // Compare against visit_selected_fields overwriting into a map (last wins).
+        let mut expected = std::collections::HashMap::new();
+        visit_selected_fields(
+            &buf,
+            |k| matches!(k, "score" | "tenant" | "balance"),
+            |k, v| {
+                expected.insert(k.to_string(), v);
+            },
+        )
+        .expect("visit");
+        assert_eq!(expected.get("score"), Some(&Value::Integer(90)));
+        assert_eq!(expected.get("tenant"), Some(&Value::text("beta")));
+        assert_eq!(expected.get("balance"), Some(&Value::UnsignedInteger(750)));
+    }
+
+    #[test]
+    fn single_pass_last_wins_supports_dictionary_encoded_bodies_and_inline_duplicates() {
+        let common = |k: &str| matches!(k, "score" | "tenant" | "meta");
+        let nested_json = br#"{"org":"acme","tier":3}"#.to_vec();
+        let fields = [
+            ("score", Value::Integer(10)),
+            ("rare_attr", Value::text("old")),
+            ("tenant", Value::text("eu")),
+            ("meta", Value::Json(nested_json.clone())),
+            ("score", Value::Integer(90)),
+            ("rare_attr", Value::text("new")),
+            ("amount", Value::DecimalText("12.50".to_string())),
+            ("secret_tok", Value::Secret(vec![1, 2, 3])),
+        ];
+        let refs: Vec<(&str, &Value)> = fields.iter().map(|(k, v)| (*k, v)).collect();
+        let mut dict = KeyDictionary::new();
+        let mut buf = Vec::new();
+        encode_with_dictionary(&refs, &mut dict, common, &mut buf).expect("encode dict");
+
+        // Without dictionary, VERSION_DICT must be rejected cleanly.
+        let mut offsets = [None; 6];
+        let req = [
+            "score",
+            "rare_attr",
+            "tenant",
+            "meta",
+            "amount",
+            "secret_tok",
+        ];
+        assert_eq!(
+            resolve_field_offsets_last_wins(&buf, None, &req, &mut offsets),
+            Err(DocBodyError::UnsupportedVersion(VERSION_DICT))
+        );
+
+        // With dictionary, single-pass resolves both dict & inline keys with last-wins.
+        resolve_field_offsets_last_wins(&buf, Some(&dict), &req, &mut offsets).expect("resolve");
+        assert_eq!(
+            decode_borrowed_value_at_offset(&buf, offsets[0].unwrap()),
+            Ok(BorrowedDocValue::Integer(90))
+        );
+        assert_eq!(
+            decode_borrowed_value_at_offset(&buf, offsets[1].unwrap()),
+            Ok(BorrowedDocValue::Text("new"))
+        );
+        assert_eq!(
+            decode_borrowed_value_at_offset(&buf, offsets[2].unwrap()),
+            Ok(BorrowedDocValue::Text("eu"))
+        );
+        assert_eq!(
+            decode_borrowed_value_at_offset(&buf, offsets[3].unwrap()),
+            Ok(BorrowedDocValue::Json(nested_json.as_slice()))
+        );
+        let amt = decode_borrowed_value_at_offset(&buf, offsets[4].unwrap()).expect("amount");
+        assert!(matches!(amt, BorrowedDocValue::Other { .. }));
+        assert_eq!(amt.to_aggregate_f64(&buf), Ok(Some(12.5)));
+        assert_eq!(
+            amt.to_owned_value(&buf),
+            Ok(Value::DecimalText("12.50".to_string()))
+        );
+        assert!(matches!(
+            decode_borrowed_value_at_offset(&buf, offsets[5].unwrap()),
+            Ok(BorrowedDocValue::Secret { .. })
+        ));
+    }
+
+    #[test]
+    fn borrowed_value_decode_covers_all_primitives_and_rejects_truncation() {
+        let long_text = "x".repeat(4096);
+        let fields = [
+            ("n", Value::Null),
+            ("b", Value::Boolean(true)),
+            ("i", Value::Integer(-42)),
+            ("bi", Value::BigInt(123_456_789_012)),
+            ("u", Value::UnsignedInteger(u64::MAX)),
+            ("f", Value::Float(3.25)),
+            ("s", Value::text("hello")),
+            ("big_s", Value::text(long_text.clone())),
+            (
+                "arr",
+                Value::Array(vec![Value::Integer(1), Value::Integer(2)]),
+            ),
+        ];
+        let refs: Vec<(&str, &Value)> = fields.iter().map(|(k, v)| (*k, v)).collect();
+        let mut buf = Vec::new();
+        encode(&refs, &mut buf).expect("encode");
+
+        let req = ["n", "b", "i", "bi", "u", "f", "s", "big_s", "arr"];
+        let mut offsets = [None; 9];
+        resolve_field_offsets_last_wins(&buf, None, &req, &mut offsets).expect("resolve");
+        for (idx, (_, expected)) in fields.iter().enumerate() {
+            let borrowed =
+                decode_borrowed_value_at_offset(&buf, offsets[idx].unwrap()).expect("borrowed");
+            assert_eq!(borrowed.to_owned_value(&buf).expect("owned"), *expected);
+        }
+
+        // Truncated integer value must fail cleanly.
+        let int_off = offsets[2].unwrap() as usize;
+        assert!(decode_borrowed_value_at_offset(&buf[..int_off + 4], int_off as u32).is_err());
     }
 }
