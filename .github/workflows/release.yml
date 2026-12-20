@@ -422,6 +422,9 @@ jobs:
 
             echo "=== PGO Pass 1: instrumented build (${{ matrix.target }}) ==="
             CARGO_TARGET_DIR="$PGO_GEN_TARGET" \
+              CARGO_PROFILE_RELEASE_LTO=false \
+              CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+              CARGO_PROFILE_RELEASE_OPT_LEVEL=2 \
               CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold -Cprofile-generate=${PGO_DIR}" \
               CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold -Cprofile-generate=${PGO_DIR}" \
               cargo build --locked --release --target ${{ matrix.target }} --bin red
@@ -628,6 +631,9 @@ jobs:
               set -euo pipefail
               cargo build --locked --release --target ${{ matrix.target }} --bin red_client -p reddb-io-client --no-default-features
               CARGO_TARGET_DIR=/pgo-gen-target \
+                CARGO_PROFILE_RELEASE_LTO=false \
+                CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+                CARGO_PROFILE_RELEASE_OPT_LEVEL=2 \
                 RUSTFLAGS="-C target-feature=+crt-static -Cprofile-generate=/pgo-data" \
                 cargo build --locked --release --target ${{ matrix.target }} --bin red
             '
