@@ -293,10 +293,12 @@ impl Pager {
             )),
             read_stream_distance: std::sync::atomic::AtomicUsize::new(1),
             read_executor: Mutex::new(reddb_file::read_stream::ReadStreamExecutor::new()),
+            last_warmup_save_secs: std::sync::atomic::AtomicU64::new(0),
         };
 
         if exists {
             pager.bind_encryption_for_existing()?;
+            let _ = pager.prewarm_from_manifest();
         } else {
             // Initialize new database
             pager.bind_encryption_for_new()?;
@@ -721,6 +723,178 @@ impl Pager {
         Ok(pages)
     }
 
+    /// Flush and fsync all dirty pages to disk, then refresh the cold-start
+    /// working-set warmup manifest (`<db>.warmup`) when due (debounced to
+    /// [`crate::storage::engine::pager_warmup::SYNC_MANIFEST_DEBOUNCE_SECS`]).
+    pub fn sync(&self) -> Result<(), PagerError> {
+        self.core.sync()?;
+        self.persist_warmup_manifest_if_due();
+        Ok(())
+    }
+
+    fn persist_warmup_manifest_if_due(&self) {
+        use crate::storage::engine::pager_warmup::{
+            warmup_manifest_enabled, SYNC_MANIFEST_DEBOUNCE_SECS,
+        };
+        if self.config.read_only || !warmup_manifest_enabled() {
+            return;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs())
+            .max(1);
+        let prev = self
+            .last_warmup_save_secs
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if prev != 0 && now.saturating_sub(prev) < SYNC_MANIFEST_DEBOUNCE_SECS {
+            return;
+        }
+        let _ = self.persist_warmup_manifest();
+    }
+
+    /// Persist up to `warmup_page_cap(cache_capacity)` hot resident page IDs
+    /// into `<db>.warmup` atomically so cold restarts pre-warm sequentially
+    /// via `read_stream`. Returns the number of page IDs written (`0` on
+    /// read-only, disabled via `REDDB_DISABLE_WARMUP_MANIFEST=1`, or empty cache).
+    pub fn persist_warmup_manifest(&self) -> usize {
+        use crate::storage::engine::pager_warmup::{
+            encode_warmup_manifest, record_warmup_save, warmup_manifest_enabled, warmup_page_cap,
+            write_warmup_manifest_atomic,
+        };
+        if self.config.read_only || !warmup_manifest_enabled() {
+            return 0;
+        }
+        let cap = warmup_page_cap(self.cache_capacity());
+        if cap == 0 {
+            return 0;
+        }
+        let total_pages = self.page_count().unwrap_or(0);
+        let ids = self.core.hot_page_ids(cap);
+        if ids.is_empty() {
+            return 0;
+        }
+        let encoded = encode_warmup_manifest(total_pages, self.encryption.is_some(), &ids);
+        if write_warmup_manifest_atomic(self.path(), &encoded).is_ok() {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs())
+                .max(1);
+            self.last_warmup_save_secs
+                .store(now, std::sync::atomic::Ordering::Relaxed);
+            record_warmup_save();
+            ids.len()
+        } else {
+            0
+        }
+    }
+
+    /// Pre-warm the hot working set recorded in `<db>.warmup` on cold open
+    /// using batched `read_stream` coalesced I/O (`io_uring` / `preadv`).
+    ///
+    /// Fails open on missing, corrupt, truncated, or mismatched manifests so
+    /// warmup hints can never break `Pager::open` or weaken page checksum/LSN
+    /// verification.
+    pub fn prewarm_from_manifest(&self) -> usize {
+        use crate::storage::engine::pager_warmup::{
+            decode_warmup_manifest, read_warmup_manifest_bounded, record_warmup_corrupt_fallback,
+            record_warmup_load, warmup_manifest_enabled, warmup_page_cap, PREWARM_BATCH_PAGES,
+        };
+        if !warmup_manifest_enabled() {
+            return 0;
+        }
+        let cap = warmup_page_cap(self.cache_capacity());
+        if cap == 0 {
+            return 0;
+        }
+        let bytes = match read_warmup_manifest_bounded(self.path()) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return 0,
+            Err(reason) => {
+                record_warmup_corrupt_fallback();
+                tracing::warn!(
+                    path = %self.path().display(),
+                    ?reason,
+                    "ignoring unreadable cold-start warmup manifest; continuing cold open"
+                );
+                return 0;
+            }
+        };
+        let mut page_ids = match decode_warmup_manifest(&bytes) {
+            Ok(ids) => ids,
+            Err(reason) => {
+                record_warmup_corrupt_fallback();
+                tracing::warn!(
+                    path = %self.path().display(),
+                    ?reason,
+                    "ignoring corrupt cold-start warmup manifest; continuing cold open"
+                );
+                return 0;
+            }
+        };
+        let total_pages = self.page_count().unwrap_or(0);
+        page_ids.retain(|&id| {
+            id >= reddb_engine::storage::pager_io::FIRST_ALLOCATABLE_PAGE && id < total_pages
+        });
+        if page_ids.len() > cap {
+            page_ids.truncate(cap);
+        }
+        if page_ids.is_empty() {
+            return 0;
+        }
+
+        let start = std::time::Instant::now();
+        let stream_cfg = self.read_stream.lock().config();
+        let mut warmup_exec = reddb_file::read_stream::ReadStreamExecutor::new();
+        if self.encryption.is_some() {
+            // Encrypted databases store authenticated ciphertext on disk; issue
+            // coalesced OS page-cache prefetch without bypassing per-page AEAD
+            // or perturbing query-time `read_stream` telemetry counters.
+            let pages_u64: Vec<u64> = page_ids.iter().map(|&id| u64::from(id)).collect();
+            let planner = reddb_file::read_stream::ReadStreamPlanner::new(stream_cfg);
+            let runs = planner.plan_lookahead_runs(&pages_u64);
+            if !runs.is_empty() {
+                let _ = self.core.with_file_shared(|file| {
+                    super::super::prefetch::prefetch_runs_with_executor(
+                        &mut warmup_exec,
+                        &file.0,
+                        &runs,
+                        PAGE_SIZE,
+                    )
+                });
+            }
+            let elapsed_us = start.elapsed().as_micros() as u64;
+            record_warmup_load(page_ids.len(), elapsed_us);
+            return page_ids.len();
+        }
+
+        let mut installed = 0usize;
+        for chunk in page_ids.chunks(PREWARM_BATCH_PAGES) {
+            let read_result = self.core.with_file_shared(|file| {
+                super::super::prefetch::read_pages_coalesced_raw(
+                    &mut warmup_exec,
+                    &file.0,
+                    chunk,
+                    stream_cfg,
+                )
+            });
+            let Ok(Ok(raw_pages)) = read_result else {
+                break;
+            };
+            for (&id, raw) in chunk.iter().zip(raw_pages) {
+                if let Ok(arr) = <[u8; PAGE_SIZE]>::try_from(raw) {
+                    if self.core.install_prewarmed_page(id, arr) {
+                        installed += 1;
+                    }
+                }
+            }
+        }
+        if installed > 0 {
+            let elapsed_us = start.elapsed().as_micros() as u64;
+            record_warmup_load(installed, elapsed_us);
+        }
+        installed
+    }
+
     #[cfg(test)]
     fn dwb_path(path: &Path) -> PathBuf {
         reddb_file::layout::pager_dwb_shadow_path(path)
@@ -910,6 +1084,9 @@ mod tests {
     fn cleanup(path: &Path) {
         let _ = std::fs::remove_file(path);
         let _ = std::fs::remove_file(Pager::dwb_path(path));
+        let _ = std::fs::remove_file(crate::storage::engine::pager_warmup::warmup_manifest_path(
+            path,
+        ));
     }
 
     fn read_zone(path: &Path) -> Vec<u8> {

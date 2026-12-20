@@ -163,6 +163,9 @@ pub struct Pager {
     /// zero atomic RMW contention across cores).
     read_stream_distance: std::sync::atomic::AtomicUsize,
     read_executor: Mutex<reddb_file::read_stream::ReadStreamExecutor>,
+    /// Unix timestamp (seconds) of the last persisted cold-start warmup manifest
+    /// (`0` = not yet persisted since open), used to debounce `sync()` refreshes.
+    last_warmup_save_secs: std::sync::atomic::AtomicU64,
 }
 
 #[doc(hidden)]
@@ -685,8 +688,10 @@ impl reddb_engine::storage::page_store::PageStore for Pager {
 mod pager_impl;
 impl Drop for Pager {
     fn drop(&mut self) {
-        // Try to flush on drop
+        // Try to flush on drop, then persist the final hot working-set manifest
+        // so serverless / edge cold restarts pre-warm resident pages cleanly.
         let _ = self.flush();
+        let _ = self.persist_warmup_manifest();
     }
 }
 
@@ -790,6 +795,9 @@ mod tests {
         // pager BEFORE calling this (every call site uses an inner block) so the
         // drop-time flush cannot re-create a sidecar after removal.
         let _ = fs::remove_file(path);
+        let _ = fs::remove_file(crate::storage::engine::pager_warmup::warmup_manifest_path(
+            path,
+        ));
         for sidecar in reddb_file::layout::pager_shadow_sidecar_paths(path) {
             let _ = fs::remove_file(sidecar);
         }
