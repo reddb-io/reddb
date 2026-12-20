@@ -1382,15 +1382,23 @@ const MAX_SHARDS: usize = 128;
 
 fn choose_shard_count(capacity: usize) -> usize {
     let cap = capacity.max(MIN_CACHE_CAPACITY);
-    if cap <= 64 {
-        cap.next_power_of_two().min(8)
+    let target_shards = if cap < 8 {
+        // Largest power-of-two divisor of `cap` so every shard index is a
+        // valid bitmask target AND every shard receives an equal slot share
+        // (zero unreachable shards and zero spurious eviction on contiguous
+        // windows for capacities 1..=7: 1->1, 2->2, 3->1, 4->4, 5->1, 6->2,
+        // 7->1).
+        1usize << cap.trailing_zeros()
+    } else if cap <= 64 {
+        8
     } else if cap < 512 {
         16
     } else if cap < 8_192 {
         64
     } else {
         MAX_SHARDS
-    }
+    };
+    target_shards.min(MAX_SHARDS)
 }
 
 /// Sharded page cache.
@@ -1411,7 +1419,8 @@ pub struct PageCache {
 impl PageCache {
     pub fn new(capacity: usize) -> Self {
         let capacity = capacity.max(MIN_CACHE_CAPACITY);
-        let shard_count = choose_shard_count(capacity).min(capacity);
+        let shard_count = choose_shard_count(capacity);
+        debug_assert!(shard_count.is_power_of_two() && shard_count <= capacity);
         let base = capacity / shard_count;
         let extra = capacity % shard_count;
         let shards: Vec<PageCacheShard> = (0..shard_count)
@@ -2717,6 +2726,192 @@ mod tests {
                 after_hits - before_hits,
                 (threads * ops_per_thread) as u64,
                 "thread-striped stats must account for every concurrent hit across {threads} threads"
+            );
+        }
+    }
+
+    #[test]
+    fn small_capacity_contiguous_windows_achieve_full_occupancy() {
+        // Capacity 0 normalizes to 1 cleanly without underflow or shift panic.
+        let zero_cache = PageCache::new(0);
+        assert_eq!(zero_cache.capacity(), 1);
+        assert_eq!(zero_cache.shard_count(), 1);
+        assert!(zero_cache.insert(1, make_page(1)).is_none());
+        assert_eq!(zero_cache.len(), 1);
+        assert!(zero_cache.get(1).is_some());
+
+        for cap in 1..=7_usize {
+            for start in 0..=128_u32 {
+                let cache = PageCache::new(cap);
+                assert_eq!(cache.capacity(), cap);
+                for offset in 0..cap as u32 {
+                    let pid = start + offset;
+                    let evicted = cache.insert(pid, make_page(pid));
+                    assert!(
+                        evicted.is_none(),
+                        "cap={cap} start={start} pid={pid} unexpectedly evicted a dirty page"
+                    );
+                }
+                assert_eq!(
+                    cache.len(),
+                    cap,
+                    "cap={cap} start={start} must retain 100% of contiguous window"
+                );
+                assert_eq!(
+                    cache.stats().evictions,
+                    0,
+                    "cap={cap} start={start} must incur zero spurious evictions"
+                );
+                for offset in 0..cap as u32 {
+                    let pid = start + offset;
+                    let page = cache
+                        .get(pid)
+                        .unwrap_or_else(|| panic!("cap={cap} start={start} missing pid={pid}"));
+                    assert_eq!(page.page_id(), pid);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shard_reachability_and_exact_capacity_sum_across_1_to_128() {
+        let expected_small = [
+            (1usize, 1usize),
+            (2, 2),
+            (3, 1),
+            (4, 4),
+            (5, 1),
+            (6, 2),
+            (7, 1),
+        ];
+        for (cap, want_shards) in expected_small {
+            let cache = PageCache::new(cap);
+            assert_eq!(
+                cache.shard_count(),
+                want_shards,
+                "cap={cap} should pick largest power-of-two divisor"
+            );
+        }
+
+        for cap in 1..=128_usize {
+            let cache = PageCache::new(cap);
+            let sc = cache.shard_count();
+            assert!(
+                sc.is_power_of_two(),
+                "cap={cap} shard_count={sc} must be a power of two"
+            );
+            assert!(
+                sc <= cap,
+                "cap={cap} shard_count={sc} must not exceed capacity"
+            );
+            if cap >= 8 {
+                let expected = if cap <= 64 { 8 } else { 16 };
+                assert_eq!(
+                    sc, expected,
+                    "cap={cap} >= 8 shard count must stay unchanged"
+                );
+            }
+            let sum_cap: usize = cache.shards.iter().map(PageCacheShard::capacity).sum();
+            assert_eq!(sum_cap, cap, "cap={cap} shard capacity sum mismatch");
+            assert_eq!(cache.capacity(), cap);
+
+            // Insert `0..sc` and verify every single shard is directly reachable.
+            for pid in 0..sc as u32 {
+                assert!(cache.insert(pid, make_page(pid)).is_none());
+            }
+            for (idx, shard) in cache.shards.iter().enumerate() {
+                assert_eq!(
+                    shard.len(),
+                    1,
+                    "cap={cap} shard {idx}/{sc} must be reachable and hold pid={idx}"
+                );
+                assert!(shard.contains(idx as u32));
+            }
+        }
+    }
+
+    #[test]
+    fn small_capacity_dirty_pinned_and_ring_eviction_consistency() {
+        for cap in [3usize, 5, 6, 7] {
+            // 1. Dirty insert + pin protection + selective flush + unpin.
+            let cache = PageCache::new(cap);
+            for pid in 1..=cap as u32 {
+                assert!(cache.insert_dirty(pid, make_page(pid)).is_none());
+            }
+            assert_eq!(cache.len(), cap);
+            assert_eq!(cache.dirty_count(), cap);
+            assert!(cache.pin(1));
+
+            // Insert one extra page: pinned page 1 must NEVER be evicted, and
+            // the evicted dirty victim must be returned losslessly.
+            let extra = (cap as u32) + 1;
+            let evicted = cache.insert_dirty(extra, make_page(extra));
+            assert!(
+                evicted.is_some(),
+                "cap={cap} inserting over full dirty cache must return dirty victim"
+            );
+            assert!(
+                cache.contains(1),
+                "cap={cap} pinned page 1 must survive eviction"
+            );
+            assert!(
+                cache.contains(extra),
+                "cap={cap} newly inserted page must reside"
+            );
+            assert!(cache.unpin(1));
+
+            let flushed = cache.flush_dirty_pages(&[1, extra]);
+            assert_eq!(
+                flushed.len(),
+                2,
+                "cap={cap} flush_dirty_pages must find both"
+            );
+            assert_eq!(cache.dirty_count(), cap - 2);
+
+            // 2. BufferAccessStrategy clean ring recycling on small capacities.
+            let ring_cache = PageCache::new(cap);
+            let hot_count = cap - 2; // leave 2 slots for CustomRing(2)
+            for hot_id in 0..hot_count as u32 {
+                assert!(ring_cache.insert(hot_id, make_page(hot_id)).is_none());
+                assert!(ring_cache.get(hot_id).is_some()); // mark visited=true
+            }
+            let mut read_ring = RingBufferContext::new(BufferAccessStrategy::CustomRing(2));
+            for cold_id in 100..124_u32 {
+                assert!(ring_cache
+                    .get_with_strategy(cold_id, &mut read_ring)
+                    .is_none());
+                assert!(ring_cache
+                    .insert_if_absent_with_strategy(cold_id, make_page(cold_id), &mut read_ring)
+                    .is_none());
+            }
+            assert!(
+                read_ring.recycled_pages() >= 18,
+                "cap={cap} CustomRing(2) should recycle cold scan pages (got {})",
+                read_ring.recycled_pages()
+            );
+            for hot_id in 0..hot_count as u32 {
+                assert!(
+                    ring_cache.contains(hot_id),
+                    "cap={cap} hot page {hot_id} must remain protected from CustomRing(2) scan"
+                );
+            }
+
+            // 3. BufferAccessStrategy dirty ring lossless victim accounting.
+            let dirty_ring_cache = PageCache::new(cap);
+            let mut write_ring = RingBufferContext::new(BufferAccessStrategy::CustomRing(2));
+            let mut evicted_dirty = 0usize;
+            for pid in 200..220_u32 {
+                evicted_dirty += dirty_ring_cache
+                    .insert_dirty_with_strategy(pid, make_page(pid), &mut write_ring)
+                    .len();
+            }
+            let resident = (200..220_u32)
+                .filter(|&pid| dirty_ring_cache.contains(pid))
+                .count();
+            assert_eq!(
+                resident + evicted_dirty,
+                20,
+                "cap={cap} BulkWrite ring must never drop dirty pages"
             );
         }
     }
