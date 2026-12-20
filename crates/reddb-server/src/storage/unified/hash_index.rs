@@ -444,6 +444,227 @@ fn key_as_u64(key: &[u8]) -> Option<u64> {
     <[u8; 8]>::try_from(key).ok().map(u64::from_le_bytes)
 }
 
+/// Passive relaxed-atomic telemetry snapshot for skewed non-unique
+/// `CompactPostings::Many` inserts (`selection/README.md` §2).
+///
+/// Updated strictly outside shard write locks using `Ordering::Relaxed` so we
+/// can measure real-workload posting-length skew, duplicate rate, and
+/// out-of-order ID lag before promoting a tail-bound or sliding-window hint.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ManyPostingSkewSnapshot {
+    pub many_inserts_total: u64,
+    pub many_duplicates_total: u64,
+    pub len_2_to_7: u64,
+    pub len_8_to_31: u64,
+    pub len_32_to_255: u64,
+    pub len_256_to_1023: u64,
+    pub len_1024_to_4095: u64,
+    pub len_4096_plus: u64,
+    pub max_observed_len: u64,
+    pub lag_samples_total: u64,
+    pub lag_above_max: u64,
+    pub lag_within_window_64: u64,
+    pub lag_within_tail_256: u64,
+    pub lag_outside_tail_256: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ManyPostingLagClass {
+    AboveMax,
+    WithinWindow64AndTail256,
+    WithinWindow64Only,
+    WithinTail256Only,
+    OutsideTail256,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ManyPostingSample {
+    len: usize,
+    is_duplicate: bool,
+    lag: Option<ManyPostingLagClass>,
+}
+
+const MANY_POSTING_TAIL_WINDOW: usize = 256;
+const MANY_POSTING_LAG_SAMPLE_MASK: u32 = 0xF; // sample 1st + 1-in-16 Many inserts
+
+#[repr(align(128))]
+struct ManyPostingSkewCounters {
+    many_inserts_total: std::sync::atomic::AtomicU64,
+    many_duplicates_total: std::sync::atomic::AtomicU64,
+    len_2_to_7: std::sync::atomic::AtomicU64,
+    len_8_to_31: std::sync::atomic::AtomicU64,
+    len_32_to_255: std::sync::atomic::AtomicU64,
+    len_256_to_1023: std::sync::atomic::AtomicU64,
+    len_1024_to_4095: std::sync::atomic::AtomicU64,
+    len_4096_plus: std::sync::atomic::AtomicU64,
+    max_observed_len: std::sync::atomic::AtomicU64,
+    lag_samples_total: std::sync::atomic::AtomicU64,
+    lag_above_max: std::sync::atomic::AtomicU64,
+    lag_within_window_64: std::sync::atomic::AtomicU64,
+    lag_within_tail_256: std::sync::atomic::AtomicU64,
+    lag_outside_tail_256: std::sync::atomic::AtomicU64,
+}
+
+impl ManyPostingSkewCounters {
+    const fn new() -> Self {
+        use std::sync::atomic::AtomicU64;
+        Self {
+            many_inserts_total: AtomicU64::new(0),
+            many_duplicates_total: AtomicU64::new(0),
+            len_2_to_7: AtomicU64::new(0),
+            len_8_to_31: AtomicU64::new(0),
+            len_32_to_255: AtomicU64::new(0),
+            len_256_to_1023: AtomicU64::new(0),
+            len_1024_to_4095: AtomicU64::new(0),
+            len_4096_plus: AtomicU64::new(0),
+            max_observed_len: AtomicU64::new(0),
+            lag_samples_total: AtomicU64::new(0),
+            lag_above_max: AtomicU64::new(0),
+            lag_within_window_64: AtomicU64::new(0),
+            lag_within_tail_256: AtomicU64::new(0),
+            lag_outside_tail_256: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn record(&self, sample: ManyPostingSample) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.many_inserts_total.fetch_add(1, Relaxed);
+        if sample.is_duplicate {
+            self.many_duplicates_total.fetch_add(1, Relaxed);
+        }
+        let len = sample.len;
+        let bucket = if len < 8 {
+            &self.len_2_to_7
+        } else if len < 32 {
+            &self.len_8_to_31
+        } else if len < 256 {
+            &self.len_32_to_255
+        } else if len < 1024 {
+            &self.len_256_to_1023
+        } else if len < 4096 {
+            &self.len_1024_to_4095
+        } else {
+            &self.len_4096_plus
+        };
+        bucket.fetch_add(1, Relaxed);
+        let len_u64 = len as u64;
+        if len_u64 > self.max_observed_len.load(Relaxed) {
+            self.max_observed_len.fetch_max(len_u64, Relaxed);
+        }
+        if let Some(lag) = sample.lag {
+            self.lag_samples_total.fetch_add(1, Relaxed);
+            match lag {
+                ManyPostingLagClass::AboveMax => {
+                    self.lag_above_max.fetch_add(1, Relaxed);
+                }
+                ManyPostingLagClass::WithinWindow64AndTail256 => {
+                    self.lag_within_window_64.fetch_add(1, Relaxed);
+                    self.lag_within_tail_256.fetch_add(1, Relaxed);
+                }
+                ManyPostingLagClass::WithinWindow64Only => {
+                    self.lag_within_window_64.fetch_add(1, Relaxed);
+                }
+                ManyPostingLagClass::WithinTail256Only => {
+                    self.lag_within_tail_256.fetch_add(1, Relaxed);
+                }
+                ManyPostingLagClass::OutsideTail256 => {
+                    self.lag_outside_tail_256.fetch_add(1, Relaxed);
+                }
+            }
+        }
+    }
+
+    fn snapshot(&self) -> ManyPostingSkewSnapshot {
+        use std::sync::atomic::Ordering::Relaxed;
+        ManyPostingSkewSnapshot {
+            many_inserts_total: self.many_inserts_total.load(Relaxed),
+            many_duplicates_total: self.many_duplicates_total.load(Relaxed),
+            len_2_to_7: self.len_2_to_7.load(Relaxed),
+            len_8_to_31: self.len_8_to_31.load(Relaxed),
+            len_32_to_255: self.len_32_to_255.load(Relaxed),
+            len_256_to_1023: self.len_256_to_1023.load(Relaxed),
+            len_1024_to_4095: self.len_1024_to_4095.load(Relaxed),
+            len_4096_plus: self.len_4096_plus.load(Relaxed),
+            max_observed_len: self.max_observed_len.load(Relaxed),
+            lag_samples_total: self.lag_samples_total.load(Relaxed),
+            lag_above_max: self.lag_above_max.load(Relaxed),
+            lag_within_window_64: self.lag_within_window_64.load(Relaxed),
+            lag_within_tail_256: self.lag_within_tail_256.load(Relaxed),
+            lag_outside_tail_256: self.lag_outside_tail_256.load(Relaxed),
+        }
+    }
+}
+
+static MANY_POSTING_SKEW_COUNTERS: ManyPostingSkewCounters = ManyPostingSkewCounters::new();
+
+/// Snapshot passive off-lock skew telemetry across all `CompactPostings::Many`
+/// non-unique hash-index inserts in this process.
+pub fn hash_index_many_posting_skew_snapshot() -> ManyPostingSkewSnapshot {
+    MANY_POSTING_SKEW_COUNTERS.snapshot()
+}
+
+#[inline]
+fn record_many_posting_sample(sample: ManyPostingSample) {
+    MANY_POSTING_SKEW_COUNTERS.record(sample);
+}
+
+fn probe_many_posting(
+    ids: &[EntityId],
+    incoming: EntityId,
+    sample_lag: bool,
+) -> (bool, ManyPostingSample) {
+    let len = ids.len();
+    if !sample_lag {
+        let is_duplicate = ids.contains(&incoming);
+        return (
+            is_duplicate,
+            ManyPostingSample {
+                len,
+                is_duplicate,
+                lag: None,
+            },
+        );
+    }
+    let incoming_raw = incoming.raw();
+    let prefix_end = len.saturating_sub(MANY_POSTING_TAIL_WINDOW);
+    let mut is_duplicate = false;
+    let mut max_id = 0u64;
+    let mut prefix_max: Option<u64> = None;
+    for (idx, &id) in ids.iter().enumerate() {
+        let raw = id.raw();
+        if raw == incoming_raw {
+            is_duplicate = true;
+        }
+        if raw > max_id {
+            max_id = raw;
+        }
+        if idx < prefix_end {
+            prefix_max = Some(prefix_max.map_or(raw, |cur| cur.max(raw)));
+        }
+    }
+    let lag = if incoming_raw > max_id {
+        ManyPostingLagClass::AboveMax
+    } else {
+        let within_64 = max_id.saturating_sub(incoming_raw) < 64;
+        let above_prefix = prefix_max.is_none_or(|p| incoming_raw > p);
+        match (within_64, above_prefix) {
+            (true, true) => ManyPostingLagClass::WithinWindow64AndTail256,
+            (true, false) => ManyPostingLagClass::WithinWindow64Only,
+            (false, true) => ManyPostingLagClass::WithinTail256Only,
+            (false, false) => ManyPostingLagClass::OutsideTail256,
+        }
+    };
+    (
+        is_duplicate,
+        ManyPostingSample {
+            len,
+            is_duplicate,
+            lag: Some(lag),
+        },
+    )
+}
+
 /// A single hash index on one or more columns
 pub struct HashIndex {
     /// Maps key bytes → set of entity IDs
@@ -455,6 +676,8 @@ pub struct HashIndex {
     key_count: usize,
     /// Estimated key, posting-list and map-entry bytes.
     entry_memory_bytes: usize,
+    /// Shard-local non-atomic sequence for 1-in-16 passive `Many` lag sampling.
+    many_sample_seq: u32,
 }
 
 impl HashIndex {
@@ -466,6 +689,7 @@ impl HashIndex {
             unique,
             key_count: 0,
             entry_memory_bytes: 0,
+            many_sample_seq: 0,
         }
     }
 
@@ -513,8 +737,19 @@ impl HashIndex {
     /// Insert a key → entity mapping from a borrowed slice (zero heap allocation
     /// for keys ≤ 22 bytes such as integers, bigints, floats, UUIDs, short text).
     pub fn insert_slice(&mut self, key: &[u8], entity_id: EntityId) -> Result<(), HashIndexError> {
+        if let Some(sample) = self.insert_slice_with_sample(key, entity_id)? {
+            record_many_posting_sample(sample);
+        }
+        Ok(())
+    }
+
+    fn insert_slice_with_sample(
+        &mut self,
+        key: &[u8],
+        entity_id: EntityId,
+    ) -> Result<Option<ManyPostingSample>, HashIndexError> {
         if self.paged.is_some() {
-            return Ok(());
+            return Ok(None);
         }
         if let Some(k) = key_as_u64(key) {
             match &mut self.entries {
@@ -524,7 +759,7 @@ impl HashIndex {
                     self.entries = HashIndexEntries::Fixed8Unique(map);
                     self.key_count += 1;
                     self.entry_memory_bytes += FIXED8_HASH_ENTRY_BYTES;
-                    return Ok(());
+                    return Ok(None);
                 }
                 HashIndexEntries::Fixed8Unique(map) => {
                     if let Some(&existing) = map.get(&k) {
@@ -532,14 +767,14 @@ impl HashIndex {
                             return Err(HashIndexError::DuplicateKey);
                         }
                         if existing == entity_id {
-                            return Ok(());
+                            return Ok(None);
                         }
                         // Non-unique collision: promote to Generic postings map.
                     } else {
                         map.insert(k, entity_id);
                         self.key_count += 1;
                         self.entry_memory_bytes += FIXED8_HASH_ENTRY_BYTES;
-                        return Ok(());
+                        return Ok(None);
                     }
                 }
                 HashIndexEntries::Generic(_) => {}
@@ -554,7 +789,16 @@ impl HashIndex {
             if self.unique && !entry.is_empty() {
                 return Err(HashIndexError::DuplicateKey);
             }
-            if !entry.contains(&entity_id) {
+            let (already_present, sample) = match entry {
+                CompactPostings::Many(ids) => {
+                    self.many_sample_seq = self.many_sample_seq.wrapping_add(1);
+                    let sample_lag = (self.many_sample_seq & MANY_POSTING_LAG_SAMPLE_MASK) == 1;
+                    let (dup, sample) = probe_many_posting(ids.as_slice(), entity_id, sample_lag);
+                    (dup, Some(sample))
+                }
+                _ => (entry.contains(&entity_id), None),
+            };
+            if !already_present {
                 if entry.is_empty() {
                     self.entry_memory_bytes += key_bytes + 48;
                 }
@@ -562,7 +806,7 @@ impl HashIndex {
                 entry.push(entity_id);
                 self.key_count += 1;
             }
-            return Ok(());
+            return Ok(sample);
         }
         self.entry_memory_bytes += key_bytes + 48 + std::mem::size_of::<EntityId>();
         map.insert(
@@ -570,17 +814,28 @@ impl HashIndex {
             CompactPostings::One(entity_id),
         );
         self.key_count += 1;
-        Ok(())
+        Ok(None)
     }
 
     /// Insert a key → entity mapping.
     /// Returns `Err` if the index is unique and the key already exists.
     pub fn insert(&mut self, key: Vec<u8>, entity_id: EntityId) -> Result<(), HashIndexError> {
+        if let Some(sample) = self.insert_with_sample(key, entity_id)? {
+            record_many_posting_sample(sample);
+        }
+        Ok(())
+    }
+
+    fn insert_with_sample(
+        &mut self,
+        key: Vec<u8>,
+        entity_id: EntityId,
+    ) -> Result<Option<ManyPostingSample>, HashIndexError> {
         if self.paged.is_some() {
-            return Ok(());
+            return Ok(None);
         }
         if key.len() == 8 {
-            return self.insert_slice(&key, entity_id);
+            return self.insert_slice_with_sample(&key, entity_id);
         }
         let key_bytes = key.len();
         self.ensure_generic();
@@ -591,7 +846,16 @@ impl HashIndex {
         if self.unique && !entry.is_empty() {
             return Err(HashIndexError::DuplicateKey);
         }
-        if !entry.contains(&entity_id) {
+        let (already_present, sample) = match entry {
+            CompactPostings::Many(ids) => {
+                self.many_sample_seq = self.many_sample_seq.wrapping_add(1);
+                let sample_lag = (self.many_sample_seq & MANY_POSTING_LAG_SAMPLE_MASK) == 1;
+                let (dup, sample) = probe_many_posting(ids.as_slice(), entity_id, sample_lag);
+                (dup, Some(sample))
+            }
+            _ => (entry.contains(&entity_id), None),
+        };
+        if !already_present {
             if entry.is_empty() {
                 self.entry_memory_bytes += key_bytes + 48;
             }
@@ -599,7 +863,7 @@ impl HashIndex {
             entry.push(entity_id);
             self.key_count += 1;
         }
-        Ok(())
+        Ok(sample)
     }
 
     /// Lookup all entity IDs for an exact key match. O(1).
@@ -1085,7 +1349,14 @@ impl ShardedHashIndex {
         if self.paged.is_some() {
             return Ok(());
         }
-        self.shard_for(key).write().insert_slice(key, entity_id)
+        let sample = {
+            let mut shard = self.shard_for(key).write();
+            shard.insert_slice_with_sample(key, entity_id)?
+        };
+        if let Some(sample) = sample {
+            record_many_posting_sample(sample);
+        }
+        Ok(())
     }
 
     /// Insert an owned key into its cache-padded shard.
@@ -1093,7 +1364,14 @@ impl ShardedHashIndex {
         if self.paged.is_some() {
             return Ok(());
         }
-        self.shard_for(&key).write().insert(key, entity_id)
+        let sample = {
+            let mut shard = self.shard_for(&key).write();
+            shard.insert_with_sample(key, entity_id)?
+        };
+        if let Some(sample) = sample {
+            record_many_posting_sample(sample);
+        }
+        Ok(())
     }
 
     /// Atomically replace `old_id` with `new_id` under one shard write lock.
@@ -2140,5 +2418,135 @@ mod tests {
             mgr.lookup("accounts", "idx_pk", &k42).unwrap(),
             vec![EntityId::new(99)]
         );
+    }
+
+    #[test]
+    fn selection_pilot2_passive_many_posting_sampling_tracks_length_duplicates_and_lag_off_lock() {
+        // CompactPostings inline layout stays strictly 16 bytes (zero growth).
+        assert_eq!(std::mem::size_of::<CompactPostings>(), 16);
+        assert_eq!(std::mem::align_of::<ManyPostingSkewCounters>(), 128);
+
+        // 1. Direct lag classifier coverage across all 5 lag classes on an isolated
+        //    counter instance (100% deterministic under parallel test execution).
+        let local = ManyPostingSkewCounters::new();
+        let mut ids: Vec<EntityId> = (1..=300u64).map(|i| EntityId::new(i * 10)).collect();
+        // prefix_end = 44 (indices 0..44 => IDs 10..=440, prefix_max = 440), max_id = 3000.
+        let (dup, s_above) = probe_many_posting(&ids, EntityId::new(3010), true);
+        assert!(!dup);
+        assert_eq!(s_above.lag, Some(ManyPostingLagClass::AboveMax));
+        local.record(s_above);
+
+        let (dup, s_w64_tail) = probe_many_posting(&ids, EntityId::new(2975), true);
+        assert!(!dup);
+        assert_eq!(
+            s_w64_tail.lag,
+            Some(ManyPostingLagClass::WithinWindow64AndTail256)
+        );
+        local.record(s_w64_tail);
+
+        let (dup, s_tail_only) = probe_many_posting(&ids, EntityId::new(1505), true);
+        assert!(!dup);
+        assert_eq!(
+            s_tail_only.lag,
+            Some(ManyPostingLagClass::WithinTail256Only)
+        );
+        local.record(s_tail_only);
+
+        let (dup, s_outside) = probe_many_posting(&ids, EntityId::new(205), true);
+        assert!(!dup);
+        assert_eq!(s_outside.lag, Some(ManyPostingLagClass::OutsideTail256));
+        local.record(s_outside);
+
+        // Duplicate inside prefix also sets is_duplicate = true.
+        let (dup, s_dup) = probe_many_posting(&ids, EntityId::new(200), true);
+        assert!(dup);
+        assert_eq!(s_dup.lag, Some(ManyPostingLagClass::OutsideTail256));
+        local.record(s_dup);
+
+        // High ID in old prefix creates a WithinWindow64Only case:
+        // prefix[0] = 5000, max_id = 5000, incoming = 4990 (within 64 of max, <= prefix_max).
+        ids[0] = EntityId::new(5000);
+        let (dup, s_w64_only) = probe_many_posting(&ids, EntityId::new(4990), true);
+        assert!(!dup);
+        assert_eq!(
+            s_w64_only.lag,
+            Some(ManyPostingLagClass::WithinWindow64Only)
+        );
+        local.record(s_w64_only);
+
+        let snap = local.snapshot();
+        assert_eq!(snap.many_inserts_total, 6);
+        assert_eq!(snap.many_duplicates_total, 1);
+        assert_eq!(snap.len_256_to_1023, 6);
+        assert_eq!(snap.max_observed_len, 300);
+        assert_eq!(snap.lag_samples_total, 6);
+        assert_eq!(snap.lag_above_max, 1);
+        assert_eq!(snap.lag_within_window_64, 2);
+        assert_eq!(snap.lag_within_tail_256, 2);
+        assert_eq!(snap.lag_outside_tail_256, 2);
+
+        // 2. End-to-end ShardedHashIndex verification: unique indexes emit zero
+        //    Many samples, while skewed non-unique inserts record off-lock samples
+        //    without changing posting contents or memory accounting.
+        let mgr = HashIndexManager::new();
+        mgr.create_index(&HashIndexConfig {
+            name: "idx_unique".into(),
+            collection: "skew_test".into(),
+            columns: vec!["id".into()],
+            unique: true,
+        })
+        .unwrap();
+        mgr.create_index(&HashIndexConfig {
+            name: "idx_tenant".into(),
+            collection: "skew_test".into(),
+            columns: vec!["tenant".into()],
+            unique: false,
+        })
+        .unwrap();
+
+        let before = hash_index_many_posting_skew_snapshot();
+        for i in 1..=32i64 {
+            mgr.insert_slice(
+                "skew_test",
+                "idx_unique",
+                &i.to_le_bytes(),
+                EntityId::new(i as u64),
+            )
+            .unwrap();
+        }
+        // Skewed non-unique key: 300 distinct IDs + 4 duplicates.
+        let hot_key = b"tenant-hot";
+        for i in 1..=300u64 {
+            mgr.insert_slice("skew_test", "idx_tenant", hot_key, EntityId::new(i * 4))
+                .unwrap();
+        }
+        for dup_id in [4u64, 8, 12, 16] {
+            mgr.insert_slice("skew_test", "idx_tenant", hot_key, EntityId::new(dup_id))
+                .unwrap();
+        }
+        let after = hash_index_many_posting_skew_snapshot();
+
+        // First 2 inserts build One -> Many; remaining 298 + 4 dups = 302 Many probes.
+        assert!(
+            after.many_inserts_total - before.many_inserts_total >= 302,
+            "expected >=302 Many inserts sampled: before={before:?} after={after:?}"
+        );
+        assert!(
+            after.many_duplicates_total - before.many_duplicates_total >= 4,
+            "expected >=4 duplicate probes sampled"
+        );
+        assert!(after.len_2_to_7 - before.len_2_to_7 >= 6);
+        assert!(after.len_8_to_31 - before.len_8_to_31 >= 24);
+        assert!(after.len_32_to_255 - before.len_32_to_255 >= 224);
+        assert!(after.len_256_to_1023 - before.len_256_to_1023 >= 48);
+        assert!(after.max_observed_len >= 300);
+        assert!(after.lag_samples_total - before.lag_samples_total >= 19);
+        assert!(after.lag_above_max - before.lag_above_max >= 18);
+
+        // Posting contents are 100% preserved in exact insertion order with zero duplicates.
+        let postings = mgr.lookup("skew_test", "idx_tenant", hot_key).unwrap();
+        assert_eq!(postings.len(), 300);
+        assert_eq!(postings[0], EntityId::new(4));
+        assert_eq!(postings[299], EntityId::new(1200));
     }
 }

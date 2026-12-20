@@ -57,15 +57,17 @@ impl RedDBRuntime {
                             )
                         },
                     )?;
-                    let path = path.map(|path| {
-                        path.into_runtime(|id| {
-                            access
-                                .nodes
-                                .remove(&id)
-                                .flatten()
-                                .expect("path node passed policy")
+                    let path = path
+                        .map(|path| {
+                            path.into_runtime(&mut memory, |id| {
+                                access
+                                    .nodes
+                                    .remove(&id)
+                                    .flatten()
+                                    .expect("path node passed policy")
+                            })
                         })
-                    });
+                        .transpose()?;
                     return Ok(path_result(source, target, direction, path, nodes_visited));
                 }
                 // A numeric input can also be a label. Preserve normal endpoint resolution.
@@ -95,15 +97,17 @@ impl RedDBRuntime {
                 Ok(())
             },
         )?;
-        let path = path.map(|path| {
-            path.into_runtime(|id| {
-                stored_node_to_runtime(
-                    graph
-                        .get_node(&id.raw().to_string())
-                        .expect("path node exists"),
-                )
+        let path = path
+            .map(|path| {
+                path.into_runtime(&mut memory, |id| {
+                    stored_node_to_runtime(
+                        graph
+                            .get_node(&id.raw().to_string())
+                            .expect("path node exists"),
+                    )
+                })
             })
-        });
+            .transpose()?;
         Ok(path_result(source, target, direction, path, nodes_visited))
     }
 }
@@ -201,7 +205,7 @@ impl PathAccess {
         direction: RuntimeGraphDirection,
         filters: Option<&BTreeSet<String>>,
         memory: &mut GraphMemory<'a>,
-        consume: &mut VisitNeighbor<'a, '_>,
+        consume: &mut VisitNeighbor<'a, '_, NumericPathEdge>,
     ) -> RedDBResult<()> {
         let mut last_seen = None;
         graph.visit_incident_edge_candidates(current, memory, |graph, batch, memory| {
@@ -257,10 +261,10 @@ impl PathAccess {
                 if !self.node_allowed(graph, neighbor, memory)? {
                     continue;
                 }
-                entity_memory.entry::<RuntimeGraphEdge>(40 + edge_type.len())?;
-                let edge = RuntimeGraphEdge {
-                    source: from.raw().to_string(),
-                    target: to.raw().to_string(),
+                entity_memory.entry::<NumericPathEdge>(edge_type.len())?;
+                let edge = NumericPathEdge {
+                    source: from,
+                    target: to,
                     edge_type,
                     weight: match &entity.data {
                         EntityData::Edge(data) => data.weight,
@@ -276,32 +280,87 @@ impl PathAccess {
     }
 }
 
-#[derive(Debug)]
-struct HopPath {
-    nodes: Vec<EntityId>,
-    edges: Vec<RuntimeGraphEdge>,
+/// Edge representation stored in BFS predecessor maps.
+///
+/// The indexed numeric path keeps compact `EntityId` endpoints (`NumericPathEdge`,
+/// 48 bytes) and defers decimal string formatting until the single winning path is
+/// joined, while the materialized projection path keeps its pre-built
+/// `RuntimeGraphEdge` unchanged.
+trait PathEdge: Sized {
+    fn dynamic_bytes(&self) -> usize;
+    fn into_runtime(self, memory: &mut GraphMemory<'_>) -> RedDBResult<RuntimeGraphEdge>;
 }
 
-impl HopPath {
-    fn into_runtime(self, node: impl FnMut(EntityId) -> RuntimeGraphNode) -> RuntimeGraphPath {
-        RuntimeGraphPath {
-            hop_count: self.edges.len(),
-            total_weight: self.edges.iter().map(|edge| f64::from(edge.weight)).sum(),
-            nodes: self.nodes.into_iter().map(node).collect(),
-            edges: self.edges,
-        }
+impl PathEdge for RuntimeGraphEdge {
+    fn dynamic_bytes(&self) -> usize {
+        self.source.len() + self.target.len() + self.edge_type.len()
+    }
+
+    fn into_runtime(self, _memory: &mut GraphMemory<'_>) -> RedDBResult<RuntimeGraphEdge> {
+        Ok(self)
     }
 }
 
-type Previous = HashMap<EntityId, Option<(EntityId, RuntimeGraphEdge)>>;
+#[derive(Debug)]
+struct NumericPathEdge {
+    source: EntityId,
+    target: EntityId,
+    edge_type: String,
+    weight: f32,
+}
 
-struct SearchSide {
-    previous: Previous,
+impl PathEdge for NumericPathEdge {
+    fn dynamic_bytes(&self) -> usize {
+        self.edge_type.len()
+    }
+
+    fn into_runtime(self, memory: &mut GraphMemory<'_>) -> RedDBResult<RuntimeGraphEdge> {
+        // Charge peak output admission (struct + up to two 20-byte decimal u64
+        // strings + label) before formatting the winning path's endpoints.
+        memory.entry::<RuntimeGraphEdge>(40 + self.edge_type.len())?;
+        Ok(RuntimeGraphEdge {
+            source: self.source.raw().to_string(),
+            target: self.target.raw().to_string(),
+            edge_type: self.edge_type,
+            weight: self.weight,
+        })
+    }
+}
+
+#[derive(Debug)]
+struct HopPath<E> {
+    nodes: Vec<EntityId>,
+    edges: Vec<E>,
+}
+
+impl<E: PathEdge> HopPath<E> {
+    fn into_runtime(
+        self,
+        memory: &mut GraphMemory<'_>,
+        node: impl FnMut(EntityId) -> RuntimeGraphNode,
+    ) -> RedDBResult<RuntimeGraphPath> {
+        let mut edges = Vec::with_capacity(self.edges.len());
+        for edge in self.edges {
+            edges.push(edge.into_runtime(memory)?);
+        }
+        Ok(RuntimeGraphPath {
+            hop_count: edges.len(),
+            total_weight: edges.iter().map(|edge| f64::from(edge.weight)).sum(),
+            nodes: self.nodes.into_iter().map(node).collect(),
+            edges,
+        })
+    }
+}
+
+type Previous<E> = HashMap<EntityId, Option<(EntityId, E)>>;
+
+struct SearchSide<E> {
+    previous: Previous<E>,
     frontier: Vec<EntityId>,
     depth: usize,
 }
 
-impl SearchSide {
+impl<E> SearchSide<E> {
     fn new(start: EntityId) -> Self {
         Self {
             previous: HashMap::from([(start, None)]),
@@ -311,10 +370,10 @@ impl SearchSide {
     }
 }
 
-type VisitNeighbor<'a, 'callback> =
-    dyn FnMut(EntityId, RuntimeGraphEdge, &mut GraphMemory<'a>) -> RedDBResult<bool> + 'callback;
+type VisitNeighbor<'a, 'callback, E> =
+    dyn FnMut(EntityId, E, &mut GraphMemory<'a>) -> RedDBResult<bool> + 'callback;
 
-fn bidirectional_search<'a>(
+fn bidirectional_search<'a, E: PathEdge>(
     source: EntityId,
     target: EntityId,
     direction: RuntimeGraphDirection,
@@ -323,9 +382,9 @@ fn bidirectional_search<'a>(
         EntityId,
         RuntimeGraphDirection,
         &mut GraphMemory<'a>,
-        &mut VisitNeighbor<'a, '_>,
+        &mut VisitNeighbor<'a, '_, E>,
     ) -> RedDBResult<()>,
-) -> RedDBResult<(Option<HopPath>, usize)> {
+) -> RedDBResult<(Option<HopPath<E>>, usize)> {
     if source == target {
         return Ok((
             Some(HopPath {
@@ -340,10 +399,10 @@ fn bidirectional_search<'a>(
         RuntimeGraphDirection::Incoming => RuntimeGraphDirection::Outgoing,
         RuntimeGraphDirection::Both => RuntimeGraphDirection::Both,
     };
-    memory.entry::<(EntityId, Option<(EntityId, RuntimeGraphEdge)>)>(0)?;
-    memory.entry::<(EntityId, Option<(EntityId, RuntimeGraphEdge)>)>(0)?;
-    let mut forward = SearchSide::new(source);
-    let mut backward = SearchSide::new(target);
+    memory.entry::<(EntityId, Option<(EntityId, E)>)>(0)?;
+    memory.entry::<(EntityId, Option<(EntityId, E)>)>(0)?;
+    let mut forward = SearchSide::<E>::new(source);
+    let mut backward = SearchSide::<E>::new(target);
     let mut nodes_visited = 0;
     while !forward.frontier.is_empty() && !backward.frontier.is_empty() {
         let (side, other, direction) = if (forward.frontier.len(), forward.depth)
@@ -387,13 +446,15 @@ fn bidirectional_search<'a>(
     Ok((None, nodes_visited))
 }
 
-fn admit_path_edge(memory: &mut GraphMemory<'_>, edge: &RuntimeGraphEdge) -> RedDBResult<()> {
-    memory.entry::<(EntityId, Option<(EntityId, RuntimeGraphEdge)>)>(
-        edge.source.len() + edge.target.len() + edge.edge_type.len(),
-    )
+fn admit_path_edge<E: PathEdge>(memory: &mut GraphMemory<'_>, edge: &E) -> RedDBResult<()> {
+    memory.entry::<(EntityId, Option<(EntityId, E)>)>(edge.dynamic_bytes())
 }
 
-fn join_paths(meeting: EntityId, mut forward: Previous, mut backward: Previous) -> HopPath {
+fn join_paths<E>(
+    meeting: EntityId,
+    mut forward: Previous<E>,
+    mut backward: Previous<E>,
+) -> HopPath<E> {
     let mut nodes = vec![meeting];
     let mut edges = Vec::new();
     let mut current = meeting;
@@ -417,4 +478,502 @@ fn join_paths(meeting: EntityId, mut forward: Previous, mut backward: Previous) 
         current = parent;
     }
     HopPath { nodes, edges }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type SynthGraph = Vec<Vec<(usize, bool, bool, u32)>>;
+    const HIGH_ID_OFFSET: u64 = u64::MAX - 65_535;
+
+    fn high_id(idx: usize) -> EntityId {
+        EntityId::new(HIGH_ID_OFFSET + idx as u64)
+    }
+
+    fn add_synth_edge(g: &mut SynthGraph, u: usize, v: usize, allowed: bool, salt: u32) {
+        g[u].push((v, true, allowed, salt));
+        g[v].push((u, false, allowed, salt));
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct CanonicalPathOutput {
+        nodes: Vec<EntityId>,
+        edges: Vec<(String, String, String, u32)>,
+        nodes_visited: usize,
+        accepted_callbacks: usize,
+    }
+
+    fn run_eager_kernel(
+        runtime: &RedDBRuntime,
+        g: &SynthGraph,
+        s: usize,
+        t: usize,
+        dir: RuntimeGraphDirection,
+    ) -> (CanonicalPathOutput, usize, u64) {
+        let mut memory = GraphMemory::new(runtime);
+        let mut accepted = 0usize;
+        let mut formats = 0usize;
+        let (path, nodes_visited) = bidirectional_search::<RuntimeGraphEdge>(
+            high_id(s),
+            high_id(t),
+            dir,
+            &mut memory,
+            |v, d, m, f| {
+                let idx = (v.raw() - HIGH_ID_OFFSET) as usize;
+                for &(u, out, ok, salt) in &g[idx] {
+                    if !ok
+                        || !match d {
+                            RuntimeGraphDirection::Outgoing => out,
+                            RuntimeGraphDirection::Incoming => !out,
+                            RuntimeGraphDirection::Both => true,
+                        }
+                    {
+                        continue;
+                    }
+                    let (a, b) = if out {
+                        (v, high_id(u))
+                    } else {
+                        (high_id(u), v)
+                    };
+                    formats += 2;
+                    let edge = RuntimeGraphEdge {
+                        source: a.raw().to_string(),
+                        target: b.raw().to_string(),
+                        edge_type: if salt % 2 == 1 { "FRIEND" } else { "FOLLOWS" }.to_owned(),
+                        weight: if salt % 17 == 0 {
+                            -0.0
+                        } else {
+                            salt as f32 * 0.125
+                        },
+                    };
+                    accepted += 1;
+                    if !f(high_id(u), edge, m)? {
+                        break;
+                    }
+                }
+                Ok(())
+            },
+        )
+        .expect("eager kernel");
+        let pred_bytes = memory.net_admitted_bytes_for_test();
+        let (nodes, edges) = match path {
+            Some(p) => {
+                let edges = p
+                    .edges
+                    .into_iter()
+                    .map(|e| (e.source, e.target, e.edge_type, e.weight.to_bits()))
+                    .collect();
+                (p.nodes, edges)
+            }
+            None => (Vec::new(), Vec::new()),
+        };
+        (
+            CanonicalPathOutput {
+                nodes,
+                edges,
+                nodes_visited,
+                accepted_callbacks: accepted,
+            },
+            formats,
+            pred_bytes,
+        )
+    }
+
+    fn run_late_kernel(
+        runtime: &RedDBRuntime,
+        g: &SynthGraph,
+        s: usize,
+        t: usize,
+        dir: RuntimeGraphDirection,
+    ) -> (CanonicalPathOutput, usize, u64) {
+        let mut memory = GraphMemory::new(runtime);
+        let mut accepted = 0usize;
+        let (path, nodes_visited) = bidirectional_search::<NumericPathEdge>(
+            high_id(s),
+            high_id(t),
+            dir,
+            &mut memory,
+            |v, d, m, f| {
+                let idx = (v.raw() - HIGH_ID_OFFSET) as usize;
+                for &(u, out, ok, salt) in &g[idx] {
+                    if !ok
+                        || !match d {
+                            RuntimeGraphDirection::Outgoing => out,
+                            RuntimeGraphDirection::Incoming => !out,
+                            RuntimeGraphDirection::Both => true,
+                        }
+                    {
+                        continue;
+                    }
+                    let (a, b) = if out {
+                        (v, high_id(u))
+                    } else {
+                        (high_id(u), v)
+                    };
+                    let edge = NumericPathEdge {
+                        source: a,
+                        target: b,
+                        edge_type: if salt % 2 == 1 { "FRIEND" } else { "FOLLOWS" }.to_owned(),
+                        weight: if salt % 17 == 0 {
+                            -0.0
+                        } else {
+                            salt as f32 * 0.125
+                        },
+                    };
+                    accepted += 1;
+                    if !f(high_id(u), edge, m)? {
+                        break;
+                    }
+                }
+                Ok(())
+            },
+        )
+        .expect("late kernel");
+        let pred_bytes = memory.net_admitted_bytes_for_test();
+        let mut formats = 0usize;
+        let (nodes, edges) = match path {
+            Some(p) => {
+                let mut out_edges = Vec::with_capacity(p.edges.len());
+                for e in p.edges {
+                    let rt = e.into_runtime(&mut memory).expect("admit output edge");
+                    formats += 2;
+                    out_edges.push((rt.source, rt.target, rt.edge_type, rt.weight.to_bits()));
+                }
+                (p.nodes, out_edges)
+            }
+            None => (Vec::new(), Vec::new()),
+        };
+        (
+            CanonicalPathOutput {
+                nodes,
+                edges,
+                nodes_visited,
+                accepted_callbacks: accepted,
+            },
+            formats,
+            pred_bytes,
+        )
+    }
+
+    #[test]
+    fn selection_pilot1_numeric_edge_layout_is_compact() {
+        assert!(
+            std::mem::size_of::<NumericPathEdge>() < std::mem::size_of::<RuntimeGraphEdge>(),
+            "NumericPathEdge ({}) must be strictly smaller than RuntimeGraphEdge ({})",
+            std::mem::size_of::<NumericPathEdge>(),
+            std::mem::size_of::<RuntimeGraphEdge>()
+        );
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(std::mem::size_of::<NumericPathEdge>(), 48);
+    }
+
+    #[test]
+    fn selection_pilot1_late_endpoint_formatting_matches_eager_reference_across_shapes() {
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
+
+        // 1. Differential equivalence across 12,000 generated queries (self-loops,
+        //    parallel edges, denied edges, 3 directions, high u64 IDs, -0.0 weights).
+        let mut seed = 9175_u64;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as usize
+        };
+        let mut checked = 0usize;
+        for _ in 0..160 {
+            let mut g = vec![Vec::new(); 24];
+            for _ in 0..80 {
+                add_synth_edge(&mut g, rnd() % 24, rnd() % 24, rnd() % 3 != 0, rnd() as u32);
+            }
+            for _ in 0..25 {
+                let (s, t) = (rnd() % 24, rnd() % 24);
+                for dir in [
+                    RuntimeGraphDirection::Outgoing,
+                    RuntimeGraphDirection::Incoming,
+                    RuntimeGraphDirection::Both,
+                ] {
+                    let (eager_out, _, _) = run_eager_kernel(&runtime, &g, s, t, dir);
+                    let (late_out, _, _) = run_late_kernel(&runtime, &g, s, t, dir);
+                    assert_eq!(
+                        eager_out, late_out,
+                        "eager vs late mismatch on seed graph s={s} t={t} dir={dir:?}"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 12_000);
+
+        // 2. Hub (3 hops, 2048 spokes): proves drastic format reduction (4096+ -> 6)
+        //    and ~2x lower predecessor memory charge with identical path output.
+        {
+            let mut g = vec![Vec::new(); 2052];
+            for i in 4..g.len() {
+                add_synth_edge(&mut g, 0, i, true, i as u32);
+            }
+            for i in 0..3 {
+                add_synth_edge(&mut g, i, i + 1, true, 17 * (i as u32));
+            }
+            let (eager_out, eager_fmt, eager_mem) =
+                run_eager_kernel(&runtime, &g, 0, 3, RuntimeGraphDirection::Outgoing);
+            let (late_out, late_fmt, late_mem) =
+                run_late_kernel(&runtime, &g, 0, 3, RuntimeGraphDirection::Outgoing);
+            assert_eq!(eager_out, late_out);
+            assert_eq!(late_fmt, 6, "3-hop path must format exactly 6 endpoints");
+            assert!(
+                eager_fmt >= 4_096,
+                "hub eager baseline expected >=4096 formats, got {eager_fmt}"
+            );
+            assert!(
+                late_mem * 3 < eager_mem * 2,
+                "expected substantial predecessor memory drop: eager={eager_mem} late={late_mem}"
+            );
+        }
+
+        // 3. Many duplicate neighbors: proves rejected-duplicate neighbors pay zero formats.
+        {
+            let mut g = vec![Vec::new(); 1024];
+            for i in 0..128 {
+                add_synth_edge(&mut g, 0, i + 4, true, i as u32);
+                add_synth_edge(&mut g, 256 + i, 3, true, i as u32);
+                for j in 0..16 {
+                    add_synth_edge(&mut g, i + 4, 512 + j, true, j as u32);
+                }
+            }
+            add_synth_edge(&mut g, 512, 256, true, 16);
+            let (eager_out, eager_fmt, eager_mem) =
+                run_eager_kernel(&runtime, &g, 0, 3, RuntimeGraphDirection::Outgoing);
+            let (late_out, late_fmt, late_mem) =
+                run_late_kernel(&runtime, &g, 0, 3, RuntimeGraphDirection::Outgoing);
+            assert_eq!(eager_out, late_out);
+            assert_eq!(late_fmt, 8, "4-hop layered path formats only 8 endpoints");
+            assert!(
+                eager_fmt > 1_000,
+                "expected >1000 eager formats, got {eager_fmt}"
+            );
+            assert!(late_mem < eager_mem);
+        }
+
+        // 4. Chain (512 hops): identical output and ~2x smaller predecessor charge.
+        {
+            let target = 512;
+            let mut g = vec![Vec::new(); target + 1];
+            for i in 0..target {
+                add_synth_edge(&mut g, i, i + 1, true, i as u32);
+            }
+            let (eager_out, eager_fmt, eager_mem) =
+                run_eager_kernel(&runtime, &g, 0, target, RuntimeGraphDirection::Outgoing);
+            let (late_out, late_fmt, late_mem) =
+                run_late_kernel(&runtime, &g, 0, target, RuntimeGraphDirection::Outgoing);
+            assert_eq!(eager_out, late_out);
+            assert_eq!(eager_fmt, late_fmt);
+            assert!(late_mem * 3 < eager_mem * 2);
+        }
+
+        // 5. Diamond tied shortest paths across all 3 directions: exact tie-breaking preserved.
+        {
+            let mut g = vec![Vec::new(); 4];
+            add_synth_edge(&mut g, 0, 1, true, 1);
+            add_synth_edge(&mut g, 0, 2, true, 2);
+            add_synth_edge(&mut g, 1, 3, true, 3);
+            add_synth_edge(&mut g, 2, 3, true, 4);
+            for dir in [
+                RuntimeGraphDirection::Outgoing,
+                RuntimeGraphDirection::Incoming,
+                RuntimeGraphDirection::Both,
+            ] {
+                let (eager_out, _, _) = run_eager_kernel(&runtime, &g, 0, 3, dir);
+                let (late_out, _, _) = run_late_kernel(&runtime, &g, 0, 3, dir);
+                assert_eq!(eager_out, late_out, "diamond tie mismatch for {dir:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn selection_pilot1_runtime_indexed_matches_materialized_with_rls_and_budgets() {
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let store = runtime.db().store();
+        store.get_or_create_collection("links");
+
+        let mut node_ids = Vec::new();
+        for idx in 0..40usize {
+            let id = store.next_entity_id();
+            store
+                .insert(
+                    "links",
+                    UnifiedEntity::graph_node(id, format!("n{idx}"), "Node", HashMap::new()),
+                )
+                .expect("insert node");
+            node_ids.push(id);
+        }
+        let add_edge = |from_idx: usize, to_idx: usize, label: &str, weight: f32| {
+            store
+                .insert(
+                    "links",
+                    UnifiedEntity::graph_edge(
+                        store.next_entity_id(),
+                        label,
+                        node_ids[from_idx].raw().to_string(),
+                        node_ids[to_idx].raw().to_string(),
+                        weight,
+                        HashMap::new(),
+                    ),
+                )
+                .expect("insert edge");
+        };
+
+        // Hub spokes at node 0 + diamond 0 -> {1, 2} -> 3 + chain 3 -> 4 -> 5.
+        for spoke in 6..40usize {
+            add_edge(0, spoke, "SPOKE", spoke as f32 * 0.25);
+        }
+        add_edge(0, 1, "ROAD", -0.0);
+        add_edge(0, 2, "ROAD", 1.5);
+        add_edge(1, 3, "ROAD", 2.25);
+        add_edge(2, 3, "ROAD", 0.5);
+        add_edge(3, 4, "RAIL", 3.0);
+        add_edge(4, 5, "RAIL", 4.0);
+
+        let all_collections_proj = RuntimeGraphProjection {
+            node_labels: None,
+            node_types: None,
+            edge_labels: None,
+        };
+
+        let src = node_ids[0].raw().to_string();
+        let dst = node_ids[5].raw().to_string();
+        for (dir, labels) in [
+            (RuntimeGraphDirection::Outgoing, None),
+            (RuntimeGraphDirection::Both, None),
+            (
+                RuntimeGraphDirection::Outgoing,
+                Some(vec!["ROAD".to_string(), "RAIL".to_string()]),
+            ),
+            (
+                RuntimeGraphDirection::Incoming,
+                Some(vec!["ROAD".to_string(), "RAIL".to_string()]),
+            ),
+        ] {
+            let (q_src, q_dst) = if dir == RuntimeGraphDirection::Incoming {
+                (&dst, &src)
+            } else {
+                (&src, &dst)
+            };
+            let indexed = runtime
+                .graph_bidirectional_shortest_path(q_src, q_dst, dir, labels.clone(), None)
+                .expect("indexed path");
+            let materialized = runtime
+                .graph_bidirectional_shortest_path(
+                    q_src,
+                    q_dst,
+                    dir,
+                    labels,
+                    Some(all_collections_proj.clone()),
+                )
+                .expect("materialized path");
+            assert_eq!(indexed.source, materialized.source);
+            assert_eq!(indexed.target, materialized.target);
+            assert_eq!(indexed.nodes_visited, materialized.nodes_visited);
+            let idx_path = indexed.path.expect("indexed path found");
+            let mat_path = materialized.path.expect("materialized path found");
+            assert_eq!(idx_path.hop_count, mat_path.hop_count);
+            assert_eq!(
+                idx_path.total_weight.to_bits(),
+                mat_path.total_weight.to_bits()
+            );
+            let idx_nodes: Vec<&str> = idx_path.nodes.iter().map(|n| n.id.as_str()).collect();
+            let mat_nodes: Vec<&str> = mat_path.nodes.iter().map(|n| n.id.as_str()).collect();
+            assert_eq!(idx_nodes, mat_nodes);
+            let idx_edges: Vec<(&str, &str, &str, u32)> = idx_path
+                .edges
+                .iter()
+                .map(|e| {
+                    (
+                        e.source.as_str(),
+                        e.target.as_str(),
+                        e.edge_type.as_str(),
+                        e.weight.to_bits(),
+                    )
+                })
+                .collect();
+            let mat_edges: Vec<(&str, &str, &str, u32)> = mat_path
+                .edges
+                .iter()
+                .map(|e| {
+                    (
+                        e.source.as_str(),
+                        e.target.as_str(),
+                        e.edge_type.as_str(),
+                        e.weight.to_bits(),
+                    )
+                })
+                .collect();
+            assert_eq!(idx_edges, mat_edges);
+        }
+
+        // Tight function budget still rejects cleanly.
+        {
+            let _budget = function_budget::Scope::enter(2, 10_000).expect("budget");
+            let err = runtime
+                .graph_bidirectional_shortest_path(
+                    &src,
+                    &dst,
+                    RuntimeGraphDirection::Outgoing,
+                    None,
+                    None,
+                )
+                .expect_err("tight work budget must fail");
+            assert!(
+                err.to_string().contains("execution work_max exceeded"),
+                "unexpected budget error: {err}"
+            );
+        }
+
+        // Real RLS policy denying one branch of the diamond (`n1`) forces both
+        // indexed and materialized paths onto `0 -> 2 -> 3 -> 4 -> 5` identically.
+        for query in [
+            "CREATE POLICY nodes ON NODES OF links USING (label != 'n1')",
+            "CREATE POLICY edges ON EDGES OF links USING (true)",
+            "ALTER TABLE links ENABLE ROW LEVEL SECURITY",
+        ] {
+            runtime.execute_query(query).expect("rls policy");
+        }
+        let indexed_rls = runtime
+            .graph_bidirectional_shortest_path(
+                &src,
+                &dst,
+                RuntimeGraphDirection::Outgoing,
+                None,
+                None,
+            )
+            .expect("indexed rls path");
+        let materialized_rls = runtime
+            .graph_bidirectional_shortest_path(
+                &src,
+                &dst,
+                RuntimeGraphDirection::Outgoing,
+                None,
+                Some(all_collections_proj),
+            )
+            .expect("materialized rls path");
+        let idx_rls_path = indexed_rls.path.expect("indexed rls path found");
+        let mat_rls_path = materialized_rls.path.expect("materialized rls path found");
+        let idx_rls_labels: Vec<&str> = idx_rls_path
+            .nodes
+            .iter()
+            .map(|n| n.label.as_str())
+            .collect();
+        let mat_rls_labels: Vec<&str> = mat_rls_path
+            .nodes
+            .iter()
+            .map(|n| n.label.as_str())
+            .collect();
+        assert_eq!(idx_rls_labels, vec!["n0", "n2", "n3", "n4", "n5"]);
+        assert_eq!(idx_rls_labels, mat_rls_labels);
+        assert_eq!(
+            idx_rls_path.total_weight.to_bits(),
+            mat_rls_path.total_weight.to_bits()
+        );
+    }
 }
