@@ -6,11 +6,11 @@ const DEFAULT_REPLICA_RELAY_MAX_SEGMENTS: usize = 64;
 // write amplification inside the WAL while still collapsing small bursts into a
 // single sealed relay segment file on disk. Stored as raw `Value::Blob` with
 // automatic C3 TOAST zstd compression (zero hex bloat).
-const COALESCED_RELAY_MAX_RECORDS: usize = 8;
-const COALESCED_RELAY_MAX_BYTES: usize = 8 * 1024;
+const COALESCED_RELAY_MAX_RECORDS: usize = 64;
+const COALESCED_RELAY_MAX_BYTES: usize = 64 * 1024;
 const REPLICA_STAGE_WAL_MAGIC: &[u8; 4] = b"RRW1";
 const REPLICA_STAGE_WAL_HEADER_LEN: usize = 28;
-const REPLICA_STAGE_WAL_TRUNCATE_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024;
+const REPLICA_STAGE_WAL_TRUNCATE_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Sequential append-only staging WAL written by Stage 1 (`walreceiver`) of
 /// the PG-style WAL-first replica loop (`M-07` Part 5).

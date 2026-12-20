@@ -210,7 +210,7 @@ impl PipelinedReplicaApplier {
         stage_wal: Arc<parking_lot::Mutex<super::impl_primary_replica_file::ReplicaStageWal>>,
         initial_applied_lsn: u64,
     ) -> Option<Self> {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<StageApplyMsg>(64);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<StageApplyMsg>(512);
         let shared_applied_lsn = Arc::new(std::sync::atomic::AtomicU64::new(initial_applied_lsn));
         let last_error = Arc::new(parking_lot::Mutex::new(None::<String>));
         let worker_applied = Arc::clone(&shared_applied_lsn);
@@ -318,9 +318,9 @@ impl PipelinedReplicaApplier {
                             *has_buffered_relay = false;
                         }
                     }
-                    let _ = stage_wal
-                        .lock()
-                        .maybe_truncate_if_caught_up(*current_applied);
+                    if let Some(mut wal) = stage_wal.try_lock() {
+                        let _ = wal.maybe_truncate_if_caught_up(*current_applied);
+                    }
                     Ok(())
                 };
 
@@ -333,8 +333,13 @@ impl PipelinedReplicaApplier {
                             mut oldest_available_lsn,
                             mut bidi_ack_tx,
                         } => {
+                            const STAGE2_COALESCE_TARGET: usize = 64;
+                            const STAGE2_COALESCE_WAIT: std::time::Duration =
+                                std::time::Duration::from_millis(3);
                             let mut pending_drain = None;
                             let mut saw_shutdown = false;
+                            let coalesce_deadline =
+                                std::time::Instant::now() + STAGE2_COALESCE_WAIT;
                             while changes.len() < MAX_COALESCED_RECORDS {
                                 match rx.try_recv() {
                                     Ok(StageApplyMsg::Batch {
@@ -360,7 +365,52 @@ impl PipelinedReplicaApplier {
                                         saw_shutdown = true;
                                         break;
                                     }
-                                    Err(_) => break,
+                                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                                        let pending_max_lsn =
+                                            changes.last().map(|c| c.lsn).unwrap_or(0);
+                                        if changes.len() >= STAGE2_COALESCE_TARGET
+                                            || pending_max_lsn
+                                                >= runtime
+                                                    .inner
+                                                    .replica_watermark_signal
+                                                    .min_waited_lsn()
+                                        {
+                                            break;
+                                        }
+                                        let Some(remaining) = coalesce_deadline
+                                            .checked_duration_since(std::time::Instant::now())
+                                        else {
+                                            break;
+                                        };
+                                        match rx.recv_timeout(remaining) {
+                                            Ok(StageApplyMsg::Batch {
+                                                changes: more_changes,
+                                                raw_records: more_raw,
+                                                primary_lsn: more_primary,
+                                                oldest_available_lsn: more_oldest,
+                                                bidi_ack_tx: more_ack,
+                                            }) => {
+                                                changes.extend(more_changes);
+                                                raw_records.extend(more_raw);
+                                                primary_lsn = primary_lsn.max(more_primary);
+                                                oldest_available_lsn =
+                                                    more_oldest.or(oldest_available_lsn);
+                                                if more_ack.is_some() {
+                                                    bidi_ack_tx = more_ack;
+                                                }
+                                            }
+                                            Ok(StageApplyMsg::Drain(reply)) => {
+                                                pending_drain = Some(reply);
+                                                break;
+                                            }
+                                            Ok(StageApplyMsg::Shutdown) => {
+                                                saw_shutdown = true;
+                                                break;
+                                            }
+                                            Err(_) => break,
+                                        }
+                                    }
+                                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
                                 }
                             }
                             if !failed {

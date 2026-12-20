@@ -108,7 +108,7 @@ struct DurableLogicalRecord {
 
 impl DurableLogicalRecord {
     fn from_record(record: &ChangeRecord) -> Self {
-        let bytes = record.encode();
+        let bytes = record.encode_compact();
         let is_catalog_create = record.operation == ChangeOperation::Transaction
             && record
                 .metadata
@@ -210,12 +210,12 @@ impl PendingLogicalChanges {
         self.encoded_bytes = self
             .records
             .iter()
-            .map(|(_, record)| record.encode().len())
+            .map(|(_, record)| record.encode_compact().len())
             .sum();
     }
 
     fn push(&mut self, xid: u64, record: ChangeRecord) -> RedDBResult<()> {
-        let bytes = record.encode().len();
+        let bytes = record.encode_compact().len();
         if self.rejected
             || self.records.len() >= MAX_PENDING_RECORDS
             || self.encoded_bytes.saturating_add(bytes) > MAX_PENDING_BYTES
@@ -812,6 +812,15 @@ impl RedDBRuntime {
         })
     }
 
+    /// Returns `true` when at least one Primary writer has staged a logical
+    /// outbox LSN in `.rdb` WAL and is completing its coalesced fsync /
+    /// publication handoff. Used by `StreamWalBidi` to coalesce concurrent
+    /// writers from the same `.rdb` fsync wave into a single gRPC frame
+    /// without adding any delay for lone single-thread writers.
+    pub(crate) fn has_inflight_primary_outboxes(&self) -> bool {
+        !self.inner.pending_outbox_lsns.lock().is_empty()
+    }
+
     fn wait_for_prior_outboxes_durable(&self, target_lsn: u64) {
         if target_lsn == 0 {
             return;
@@ -850,7 +859,7 @@ impl RedDBRuntime {
                 if records.len() > MAX_PENDING_RECORDS
                     || records
                         .iter()
-                        .map(|record| record.encode().len())
+                        .map(|record| record.encode_compact().len())
                         .sum::<usize>()
                         > MAX_PENDING_BYTES
                 {
@@ -1923,17 +1932,27 @@ mod receipt_tests {
             ownership_epoch: None,
         };
         let original = DurableLogicalRecord::from_record(&rec);
+        assert!(
+            original
+                .bytes
+                .starts_with(&reddb_wire::replication::change_record::CHANGE_RECORD_BINARY_MAGIC),
+            "M-07 Part 6A must emit RCB1 compact binary payloads in Primary outbox"
+        );
         let encoded = encode_outbox_payload_binary(std::slice::from_ref(&original));
         let decoded = decode_outbox_payload_value(Some(&reddb_types::Value::Blob(encoded)))
             .expect("decode RBO1 binary outbox");
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].lsn, 42);
         assert_eq!(decoded[0].bytes, original.bytes);
+        let decoded_rec = ChangeRecord::decode(&decoded[0].bytes).expect("decode RCB1 record");
+        assert_eq!(decoded_rec.lsn, 42);
+        assert_eq!(decoded_rec.entity_bytes, rec.entity_bytes);
 
         // Legacy Value::Text JSON array format must continue decoding identically.
+        let legacy_json_bytes = rec.encode();
         let legacy_json =
             crate::serde_json::to_string(&vec![
-                String::from_utf8(original.bytes.clone()).expect("utf-8")
+                String::from_utf8(legacy_json_bytes.clone()).expect("legacy json utf-8")
             ])
             .expect("serialize legacy json");
         let legacy_decoded =
@@ -1941,7 +1960,10 @@ mod receipt_tests {
                 .expect("decode legacy text outbox");
         assert_eq!(legacy_decoded.len(), 1);
         assert_eq!(legacy_decoded[0].lsn, 42);
-        assert_eq!(legacy_decoded[0].bytes, original.bytes);
+        assert_eq!(legacy_decoded[0].bytes, legacy_json_bytes);
+        let legacy_rec =
+            ChangeRecord::decode(&legacy_decoded[0].bytes).expect("decode legacy JSON record");
+        assert_eq!(legacy_rec.entity_bytes, rec.entity_bytes);
     }
 
     #[test]
