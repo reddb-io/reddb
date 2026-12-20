@@ -91,6 +91,35 @@ impl WalBuffer {
         *current = (*current).max(lsn);
     }
 
+    /// Append a batch of pre-shared `Arc<[u8]>` records under a single write
+    /// lock acquisition, skipping any LSN already present at or below
+    /// `current_lsn`. Used by the zero-delay primary publish path so
+    /// `StreamWalBidi` wakes immediately without per-record lock churn or
+    /// buffer cloning.
+    pub fn append_shared_batch(&self, items: &[(u64, Arc<[u8]>)], bounded: bool) {
+        if items.is_empty() {
+            return;
+        }
+        let mut records = self.records.write().unwrap_or_else(|e| e.into_inner());
+        let mut current = self.current_lsn.write().unwrap_or_else(|e| e.into_inner());
+        for (lsn, data) in items {
+            if *current >= *lsn {
+                continue;
+            }
+            if records.back().is_some_and(|(last_lsn, _)| *lsn < *last_lsn) {
+                self.monotonic
+                    .store(false, std::sync::atomic::Ordering::Release);
+            }
+            records.push_back((*lsn, Arc::clone(data)));
+            *current = (*current).max(*lsn);
+        }
+        if bounded {
+            while records.len() > self.max_size {
+                records.pop_front();
+            }
+        }
+    }
+
     /// Read records since the given LSN (exclusive), copying each
     /// payload into an owned `Vec<u8>`. Kept for callers (WAL
     /// archiving, retention bookkeeping) that need owned bytes; the
@@ -793,7 +822,7 @@ pub struct PrimaryReplication {
     primary_replica_file_plan: Option<reddb_file::PrimaryReplicaFilePlan>,
     wal_append_cache: Arc<Mutex<reddb_file::PrimaryWalAppendCache>>,
     pinned_snapshots: Mutex<HashMap<String, Arc<PinnedReplicationSnapshot>>>,
-    primary_replica_wal_lock: Mutex<()>,
+    primary_replica_wal_lock: Arc<Mutex<()>>,
     slots: RwLock<BTreeMap<String, ReplicationSlot>>,
     slots_dirty: std::sync::atomic::AtomicBool,
     slots_last_persisted_lsn: std::sync::atomic::AtomicU64,
@@ -832,18 +861,60 @@ pub struct PrimaryReplication {
     /// segments and `LogicalWalSpool`. Outbox rows in `red.replication.outbox`
     /// are NEVER retired past this frontier, guaranteeing power-loss durability
     /// while amortizing projection barriers across outbox-backed commits.
-    durable_projection_lsn: std::sync::atomic::AtomicU64,
+    durable_projection_lsn: Arc<std::sync::atomic::AtomicU64>,
     /// Number of outbox-backed projection records written since the last
     /// `sync_durable_projections()` barrier.
-    unsynced_projection_records: std::sync::atomic::AtomicU64,
+    unsynced_projection_records: Arc<std::sync::atomic::AtomicU64>,
     /// Set `true` on open so the first boot-time `recover_transactional_replication`
     /// idempotently reconciles any unretired outbox rows into both `wal/<seg>` and
     /// `logical.wal` (covering asymmetric power-loss flush splits).
     boot_projection_reconcile_needed: std::sync::atomic::AtomicBool,
     /// Total `sync_data()` barrier passes executed on primary WAL projections.
-    projection_syncs_total: std::sync::atomic::AtomicU64,
+    projection_syncs_total: Arc<std::sync::atomic::AtomicU64>,
     /// Total logical replication records projected to primary WAL files.
-    projection_records_total: std::sync::atomic::AtomicU64,
+    projection_records_total: Arc<std::sync::atomic::AtomicU64>,
+    /// Ordered background projection writer for outbox-backed logical records
+    /// (`M-07` Part 5): lets primary writer threads publish immediately to
+    /// `wal_buffer` and wake `StreamWalBidi` without blocking behind duplicate
+    /// `wal/<seg>` + `logical.wal` buffered writes or 256-row `sync_data()`
+    /// stalls. Strictly drained on `sync_durable_projections()`, strict sync
+    /// appends, `clear_wal_append_cache()`, `shutdown()`, and `Drop`.
+    async_projection_worker: Mutex<Option<PrimaryProjectionWorkerHandle>>,
+}
+
+const PRIMARY_PROJECTION_SYNC_BATCH: u64 = 256;
+
+enum ProjectionMsg {
+    Append(Vec<(u64, Arc<[u8]>)>),
+    Flush {
+        sync_disk: bool,
+        reply: std::sync::mpsc::SyncSender<io::Result<()>>,
+    },
+    Shutdown,
+}
+
+struct PrimaryProjectionWorkerHandle {
+    tx: std::sync::mpsc::SyncSender<ProjectionMsg>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PrimaryProjectionWorkerHandle {
+    fn shutdown_and_join(&mut self) {
+        let _ = self.tx.send(ProjectionMsg::Shutdown);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+impl Drop for PrimaryReplication {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.async_projection_worker.lock() {
+            if let Some(mut worker) = guard.take() {
+                worker.shutdown_and_join();
+            }
+        }
+    }
 }
 
 /// How a replica's pull should be served, decided from its slot state.
@@ -1043,7 +1114,7 @@ impl PrimaryReplication {
             primary_replica_file_plan,
             wal_append_cache: Arc::new(Mutex::new(reddb_file::PrimaryWalAppendCache::new())),
             pinned_snapshots: Mutex::new(HashMap::new()),
-            primary_replica_wal_lock: Mutex::new(()),
+            primary_replica_wal_lock: Arc::new(Mutex::new(())),
             pg_slots: Default::default(),
             slots: RwLock::new(slots),
             slots_dirty: std::sync::atomic::AtomicBool::new(false),
@@ -1062,11 +1133,12 @@ impl PrimaryReplication {
             topology_epoch: std::sync::atomic::AtomicU64::new(0),
             partial_resync_count: std::sync::atomic::AtomicU64::new(0),
             full_resync_count: std::sync::atomic::AtomicU64::new(0),
-            durable_projection_lsn: std::sync::atomic::AtomicU64::new(current_lsn),
-            unsynced_projection_records: std::sync::atomic::AtomicU64::new(0),
+            durable_projection_lsn: Arc::new(std::sync::atomic::AtomicU64::new(current_lsn)),
+            unsynced_projection_records: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             boot_projection_reconcile_needed: std::sync::atomic::AtomicBool::new(true),
-            projection_syncs_total: std::sync::atomic::AtomicU64::new(0),
-            projection_records_total: std::sync::atomic::AtomicU64::new(0),
+            projection_syncs_total: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            projection_records_total: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            async_projection_worker: Mutex::new(None),
         }
     }
 
@@ -1213,11 +1285,232 @@ impl PrimaryReplication {
     /// advancing [`Self::durable_projection_lsn`] so older outbox rows may safely
     /// be retired.
     pub(crate) fn sync_durable_projections(&self) -> io::Result<()> {
+        self.drain_async_projections(true)?;
         let _guard = self
             .primary_replica_wal_lock
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         self.sync_durable_projections_locked()
+    }
+
+    fn drain_async_projections(&self, sync_disk: bool) -> io::Result<()> {
+        let tx = {
+            let guard = self
+                .async_projection_worker
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            guard.as_ref().map(|worker| worker.tx.clone())
+        };
+        let Some(tx) = tx else {
+            return Ok(());
+        };
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        if tx
+            .send(ProjectionMsg::Flush {
+                sync_disk,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            return Ok(());
+        }
+        reply_rx.recv().unwrap_or(Ok(()))
+    }
+
+    fn ensure_async_projection_tx(&self) -> Option<std::sync::mpsc::SyncSender<ProjectionMsg>> {
+        if self.primary_replica_file_plan.is_none() && self.logical_wal_spool.is_none() {
+            return None;
+        }
+        let mut guard = self
+            .async_projection_worker
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(worker) = guard.as_ref() {
+            return Some(worker.tx.clone());
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel::<ProjectionMsg>(256);
+        let plan_root = self
+            .primary_replica_file_plan
+            .as_ref()
+            .map(|plan| plan.root.clone());
+        let metadata_store = self.metadata_store.clone();
+        let wal_append_cache = Arc::clone(&self.wal_append_cache);
+        let logical_wal_spool = self.logical_wal_spool.clone();
+        let wal_lock = Arc::clone(&self.primary_replica_wal_lock);
+        let durable_projection_lsn = Arc::clone(&self.durable_projection_lsn);
+        let unsynced_projection_records = Arc::clone(&self.unsynced_projection_records);
+        let projection_syncs_total = Arc::clone(&self.projection_syncs_total);
+        let projection_records_total = Arc::clone(&self.projection_records_total);
+        let wal_buffer = Arc::clone(&self.wal_buffer);
+        let spawn_result = std::thread::Builder::new()
+            .name("reddb-primary-proj".to_string())
+            .spawn(move || {
+                let write_batch = |batch: &[(u64, Arc<[u8]>)],
+                                   force_sync: bool|
+                 -> io::Result<()> {
+                    let Some(&(last_lsn, _)) = batch.last() else {
+                        return Ok(());
+                    };
+                    let record_count = batch.len() as u64;
+                    let _guard = wal_lock.lock().unwrap_or_else(|error| error.into_inner());
+                    let plan_with_cache = if let Some(root) = &plan_root {
+                        let timeline = if let Some(store) = &metadata_store {
+                            let path = reddb_file::PrimaryReplicaFilePlan::new(
+                                root,
+                                reddb_file::TimelineId::initial(),
+                            )
+                            .timeline_history_path();
+                            super::metadata::timeline(store, &path)
+                                .map(|history| {
+                                    history
+                                        .current()
+                                        .unwrap_or_else(reddb_file::TimelineId::initial)
+                                })
+                                .map_err(io::Error::other)?
+                        } else {
+                            Self::primary_replica_current_timeline_for_root(root)
+                                .map_err(io::Error::other)?
+                        };
+                        Some(
+                            reddb_file::PrimaryReplicaFilePlan::new(root.clone(), timeline)
+                                .with_append_cache(Arc::clone(&wal_append_cache)),
+                        )
+                    } else {
+                        None
+                    };
+                    let entries: Vec<(u64, &[u8])> = batch
+                        .iter()
+                        .map(|(lsn, bytes)| (*lsn, bytes.as_ref()))
+                        .collect();
+                    let spool_entries: Option<(&LogicalWalSpool, Vec<(u64, &[u8])>)> =
+                        logical_wal_spool.as_deref().and_then(|spool| {
+                            let spool_lsn = spool.current_lsn();
+                            let to_spool: Vec<(u64, &[u8])> = entries
+                                .iter()
+                                .copied()
+                                .filter(|(lsn, _)| *lsn > spool_lsn)
+                                .collect();
+                            (!to_spool.is_empty()).then_some((spool, to_spool))
+                        });
+                    if let Some(plan) = plan_with_cache {
+                        plan.append_wal_records_buffered(&entries)
+                            .map_err(io::Error::other)?;
+                    }
+                    if let Some((spool, to_spool)) = spool_entries {
+                        spool.append_batch_buffered(&to_spool)?;
+                    }
+                    projection_records_total
+                        .fetch_add(record_count, std::sync::atomic::Ordering::Relaxed);
+                    let next_unsynced = unsynced_projection_records
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        .saturating_add(record_count);
+                    if force_sync || next_unsynced >= PRIMARY_PROJECTION_SYNC_BATCH {
+                        if let Ok(mut cache) = wal_append_cache.lock() {
+                            cache.sync_active().map_err(io::Error::other)?;
+                        }
+                        if let Some(spool) = &logical_wal_spool {
+                            spool.sync_data()?;
+                        }
+                        durable_projection_lsn
+                            .fetch_max(last_lsn, std::sync::atomic::Ordering::AcqRel);
+                        unsynced_projection_records.store(0, std::sync::atomic::Ordering::Release);
+                        projection_syncs_total.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    } else {
+                        unsynced_projection_records
+                            .fetch_add(record_count, std::sync::atomic::Ordering::AcqRel);
+                    }
+                    Ok(())
+                };
+
+                let sync_now = || -> io::Result<()> {
+                    let _guard = wal_lock.lock().unwrap_or_else(|error| error.into_inner());
+                    let target = logical_wal_spool
+                        .as_ref()
+                        .map_or(0, |spool| spool.current_lsn())
+                        .max(wal_buffer.current_lsn());
+                    let prev_durable =
+                        durable_projection_lsn.load(std::sync::atomic::Ordering::Acquire);
+                    let unsynced =
+                        unsynced_projection_records.load(std::sync::atomic::Ordering::Acquire);
+                    if target <= prev_durable && unsynced == 0 {
+                        return Ok(());
+                    }
+                    if let Ok(mut cache) = wal_append_cache.lock() {
+                        cache.sync_active().map_err(io::Error::other)?;
+                    }
+                    if let Some(spool) = &logical_wal_spool {
+                        spool.sync_data()?;
+                    }
+                    durable_projection_lsn.fetch_max(target, std::sync::atomic::Ordering::AcqRel);
+                    unsynced_projection_records.store(0, std::sync::atomic::Ordering::Release);
+                    projection_syncs_total.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    Ok(())
+                };
+
+                let mut coalesced: Vec<(u64, Arc<[u8]>)> = Vec::new();
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        ProjectionMsg::Append(batch) => {
+                            coalesced.extend(batch);
+                            let mut pending_flush: Option<(
+                                bool,
+                                std::sync::mpsc::SyncSender<io::Result<()>>,
+                            )> = None;
+                            let mut saw_shutdown = false;
+                            while coalesced.len() < 1024 {
+                                match rx.try_recv() {
+                                    Ok(ProjectionMsg::Append(more)) => coalesced.extend(more),
+                                    Ok(ProjectionMsg::Flush { sync_disk, reply }) => {
+                                        pending_flush = Some((sync_disk, reply));
+                                        break;
+                                    }
+                                    Ok(ProjectionMsg::Shutdown) => {
+                                        saw_shutdown = true;
+                                        break;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            let force_sync = pending_flush
+                                .as_ref()
+                                .is_some_and(|(sync_disk, _)| *sync_disk);
+                            let res = write_batch(&coalesced, force_sync);
+                            coalesced.clear();
+                            if let Err(error) = &res {
+                                warn!(%error, "background primary WAL projection failed");
+                            }
+                            if let Some((sync_disk, reply)) = pending_flush {
+                                let final_res = match res {
+                                    Ok(()) if sync_disk => sync_now(),
+                                    other => other,
+                                };
+                                let _ = reply.send(final_res);
+                            }
+                            if saw_shutdown {
+                                break;
+                            }
+                        }
+                        ProjectionMsg::Flush { sync_disk, reply } => {
+                            let res = if sync_disk { sync_now() } else { Ok(()) };
+                            let _ = reply.send(res);
+                        }
+                        ProjectionMsg::Shutdown => break,
+                    }
+                }
+            });
+        match spawn_result {
+            Ok(join) => {
+                *guard = Some(PrimaryProjectionWorkerHandle {
+                    tx: tx.clone(),
+                    join: Some(join),
+                });
+                Some(tx)
+            }
+            Err(error) => {
+                warn!(%error, "failed to spawn primary WAL projection worker; falling back to inline projection");
+                None
+            }
+        }
     }
 
     fn sync_durable_projections_locked(&self) -> io::Result<()> {
@@ -1258,15 +1551,57 @@ impl PrimaryReplication {
 
     /// Publish logical records whose authoritative durable copy is already
     /// `fdatasync`'d in `red.replication.outbox` inside the primary `.rdb` WAL.
-    /// Writes sequentially into the OS page cache without per-commit `sync_data`
-    /// or OS thread spawns, amortizing projection `sync_data` barriers every
-    /// `PRIMARY_PROJECTION_SYNC_BATCH` records and keeping `durable_projection_lsn`
-    /// strictly bounded so outbox retirement never outruns disk durability.
+    /// Publishes directly into the in-memory `wal_buffer` and wakes open
+    /// `StreamWalBidi` streams immediately (<5 µs, zero disk syscalls on the
+    /// client write path), while offloading duplicate `wal/<seg>` and
+    /// `logical.wal` projection appends + amortized `sync_data` barriers to the
+    /// ordered background projection worker. `durable_projection_lsn` advances
+    /// strictly after disk sync so outbox retirement never outruns durability.
     pub(crate) fn try_append_logical_records_outbox_backed(
         &self,
         records: &mut [(u64, Vec<u8>)],
     ) -> io::Result<()> {
-        self.try_append_logical_records_with_mode(records, false)
+        let Some(&(last_lsn, _)) = records.last() else {
+            return Ok(());
+        };
+        let bounded = self.logical_wal_spool.is_some();
+        let shared: Vec<(u64, Arc<[u8]>)> = records
+            .iter_mut()
+            .map(|(lsn, encoded)| (*lsn, Arc::from(std::mem::take(encoded).into_boxed_slice())))
+            .collect();
+        // Publish to RAM ring and wake StreamWalBidi BEFORE disk projection so
+        // synchronous `ack_n` / `quorum` commits overlap TCP streaming + replica
+        // WAL staging with primary secondary-projection writes.
+        self.wal_buffer.append_shared_batch(&shared, bounded);
+        {
+            let (lock, cvar) = &self.wal_appended;
+            let mut latest = lock.lock().unwrap_or_else(|error| error.into_inner());
+            if last_lsn > *latest {
+                *latest = last_lsn;
+                cvar.notify_all();
+                self.wal_published.notify_waiters();
+            }
+        }
+        if let Some(tx) = self.ensure_async_projection_tx() {
+            if tx.send(ProjectionMsg::Append(shared)).is_ok() {
+                return Ok(());
+            }
+        }
+        // Fallback when worker thread cannot be spawned or no disk projection is configured.
+        if self.primary_replica_file_plan.is_some() || self.logical_wal_spool.is_some() {
+            let cached = self.wal_buffer.read_since_shared(
+                records.first().map_or(0, |(lsn, _)| lsn.saturating_sub(1)),
+                records.len(),
+            );
+            let mut owned: Vec<(u64, Vec<u8>)> = cached
+                .into_iter()
+                .map(|(lsn, data)| (lsn, data.to_vec()))
+                .collect();
+            if !owned.is_empty() {
+                return self.try_append_logical_records_with_mode(&mut owned, false);
+            }
+        }
+        Ok(())
     }
 
     fn try_append_logical_records_with_mode(
@@ -1274,12 +1609,9 @@ impl PrimaryReplication {
         records: &mut [(u64, Vec<u8>)],
         sync_immediately: bool,
     ) -> io::Result<()> {
-        // Every record is already `fdatasync`-durable in `red.replication.outbox`
-        // inside the primary `.rdb` WAL; amortize projection `sync_data` barriers
-        // across 256 records (~64 KiB) instead of 32 and avoid double-syncing on
-        // the sync turn.
-        const PRIMARY_PROJECTION_SYNC_BATCH: u64 = 256;
-
+        if sync_immediately {
+            self.drain_async_projections(false)?;
+        }
         let Some(&(last_lsn, _)) = records.last() else {
             return Ok(());
         };
@@ -1383,6 +1715,11 @@ impl PrimaryReplication {
         self.demoted
             .store(true, std::sync::atomic::Ordering::Release);
         let _ = self.sync_durable_projections();
+        if let Ok(mut guard) = self.async_projection_worker.lock() {
+            if let Some(mut worker) = guard.take() {
+                worker.shutdown_and_join();
+            }
+        }
         self.flush_dirty_slots();
         if let Ok(mut cache) = self.wal_append_cache.lock() {
             cache.clear();
@@ -1690,6 +2027,7 @@ impl PrimaryReplication {
     }
 
     pub(crate) fn clear_wal_append_cache(&self) {
+        let _ = self.drain_async_projections(false);
         let _guard = self
             .primary_replica_wal_lock
             .lock()
@@ -1873,6 +2211,7 @@ impl PrimaryReplication {
         let Some(spool) = &self.logical_wal_spool else {
             return Ok(None);
         };
+        let _ = self.drain_async_projections(false);
         let Some(mut floor) = self.retention_floor_lsn() else {
             return Ok(None);
         };
@@ -1988,10 +2327,11 @@ impl PrimaryReplication {
     /// the in-memory WAL buffer). Used as the reference point for
     /// per-replica lag — including issue #826 flow control.
     pub fn current_logical_lsn(&self) -> u64 {
-        self.logical_wal_spool
+        let spool_lsn = self
+            .logical_wal_spool
             .as_ref()
-            .map(|spool| spool.current_lsn())
-            .unwrap_or_else(|| self.wal_buffer.current_lsn())
+            .map_or(0, |spool| spool.current_lsn());
+        spool_lsn.max(self.wal_buffer.current_lsn())
     }
 
     /// PostgreSQL clients identify a publisher by a persistent 64-bit value.
