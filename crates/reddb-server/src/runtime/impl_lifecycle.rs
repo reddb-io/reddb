@@ -921,6 +921,8 @@ impl RedDBRuntime {
                 has_cluster_coordinator: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(not(target_family = "wasm"))]
                 cluster_coordinator: parking_lot::RwLock::new(None),
+                #[cfg(all(test, not(target_family = "wasm")))]
+                fast_lookup_sim_hook: parking_lot::Mutex::new(None),
                 _scratch_dir: scratch_dir,
             }),
         };

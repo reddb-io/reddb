@@ -1704,6 +1704,13 @@ struct RuntimeInner {
     #[cfg(not(target_family = "wasm"))]
     cluster_coordinator:
         parking_lot::RwLock<Option<Arc<crate::cluster::live_coordinator::LiveClusterCoordinator>>>,
+    /// Per-instance deterministic simulation hook for fast point lookups
+    /// (`M-18` Slice 2, `#[cfg(test)]` only — zero production overhead, zero
+    /// process-global state).
+    #[cfg(all(test, not(target_family = "wasm")))]
+    fast_lookup_sim_hook: parking_lot::Mutex<
+        Option<crate::cluster::live_coordinator::deterministic_sim::ActorHandle>,
+    >,
     /// Exclusive claim on `RedDBOptions::scratch_dir`; released last.
     _scratch_dir: Option<reddb_file::host::ScratchDir>,
 }
@@ -1735,6 +1742,38 @@ impl RedDBRuntime {
     #[cfg(test)]
     pub(crate) fn stop_background_tasks_for_test(&mut self) {
         drop(self.background_tasks.take());
+    }
+
+    /// Run one MVCC history-reclaim burst, for a test outside `runtime`.
+    #[cfg(test)]
+    pub(crate) fn try_reclaim_history_burst_for_test(&self) -> usize {
+        self.try_reclaim_history_burst()
+    }
+
+    /// Install or clear a per-instance deterministic simulation hook for
+    /// `execute_fast_point_lookup_plan` (`M-18` Slice 2).
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(crate) fn install_fast_lookup_sim_hook(
+        &self,
+        hook: Option<crate::cluster::live_coordinator::deterministic_sim::ActorHandle>,
+    ) {
+        *self.inner.fast_lookup_sim_hook.lock() = hook;
+    }
+
+    /// Arrive at a lock-free fast-lookup cut-point if a per-instance hook is
+    /// installed. Drops the hook mutex BEFORE waiting on the controller channel.
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(crate) fn fast_lookup_sim_arrive(
+        &self,
+        point: crate::cluster::live_coordinator::deterministic_sim::Point,
+    ) -> crate::cluster::live_coordinator::deterministic_sim::Decision {
+        let handle = self.inner.fast_lookup_sim_hook.lock().clone();
+        match handle {
+            Some(actor) => actor.arrive(point).unwrap_or(
+                crate::cluster::live_coordinator::deterministic_sim::Decision::StopBeforeNextStage,
+            ),
+            None => crate::cluster::live_coordinator::deterministic_sim::Decision::Continue,
+        }
     }
 
     /// Checkpoints this runtime completed, for a test outside this module.

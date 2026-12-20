@@ -1669,11 +1669,17 @@ impl RedDBRuntime {
             records.clear();
             records.reserve(candidates.len().min(row_limit).min(4));
             let mut fallback = false;
+            #[cfg(all(test, not(target_family = "wasm")))]
+            let stale_has_backing_before_loop = manager.has_backing();
 
             for &id in candidates {
                 if records.len() >= row_limit {
                     break;
                 }
+                #[cfg(all(test, not(target_family = "wasm")))]
+                let _ = self.fast_lookup_sim_arrive(
+                    crate::cluster::live_coordinator::deterministic_sim::Point::CandidateReady,
+                );
                 let outcome = if let Some(outcome) = manager.get_with(id, |entity| {
                     scanned += 1;
                     project_entity(entity)
@@ -1683,6 +1689,23 @@ impl RedDBRuntime {
                     // RAM without cloning the full `UnifiedEntity`.
                     outcome
                 } else {
+                    #[cfg(all(test, not(target_family = "wasm")))]
+                    {
+                        let _ = self.fast_lookup_sim_arrive(
+                            crate::cluster::live_coordinator::deterministic_sim::Point::ResidentMiss,
+                        );
+                        let retry_decision = self.fast_lookup_sim_arrive(
+                            crate::cluster::live_coordinator::deterministic_sim::Point::BeforeBackingRetry,
+                        );
+                        if retry_decision
+                            == crate::cluster::live_coordinator::deterministic_sim::Decision::StopBeforeNextStage
+                            && !stale_has_backing_before_loop
+                        {
+                            // M-18 B-34 negative control: reproduces the pre-fix stale
+                            // pre-loop `has_backing == false` skip of `manager.try_get`.
+                            continue;
+                        }
+                    }
                     // B-34: never rely on a pre-loop `has_backing` boolean.
                     // A concurrent background checkpoint can drain `growing`/
                     // `sealed` and install `backing` mid-lookup. `manager.try_get`
@@ -1732,7 +1755,8 @@ impl RedDBRuntime {
                 && !plan.collection_mutation.has_pending_inserts()
                 && !plan.collection_mutation.is_active()
                 && !plan.unscoped_mutation.is_active()
-                && (plan.is_unique_index && attempt == 0 || gen_after == gen_before);
+                && ((plan.is_unique_index && attempt == 0 && candidates.is_empty())
+                    || gen_after == gen_before);
             if clean_read {
                 break;
             }
@@ -6470,5 +6494,807 @@ mod tests {
             final_row.result.records[0].get("balance"),
             Some(&Value::BigInt(120))
         );
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    mod m18_b34 {
+        use super::*;
+        use crate::cluster::live_coordinator::deterministic_sim::{
+            ChannelSimController, Decision, Point, ReplaySchedule, Schedule, SimConfig, Step,
+        };
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        #[derive(Clone, Debug, Eq, PartialEq)]
+        struct ReferenceRow {
+            id: i64,
+            tenant: String,
+            balance: i64,
+            version: i64,
+            rid: u64,
+            entity_id: crate::storage::EntityId,
+            xmin: u64,
+            xmax: u64,
+        }
+
+        fn as_i64(val: Option<&Value>) -> Result<i64, String> {
+            match val {
+                Some(Value::Integer(v) | Value::BigInt(v)) => Ok(*v),
+                other => Err(format!("expected integer value, got {other:?}")),
+            }
+        }
+
+        fn as_u64(val: Option<&Value>) -> Result<u64, String> {
+            match val {
+                Some(Value::UnsignedInteger(v)) => Ok(*v),
+                Some(Value::Integer(v) | Value::BigInt(v)) if *v >= 0 => Ok(*v as u64),
+                other => Err(format!("expected unsigned integer value, got {other:?}")),
+            }
+        }
+
+        fn as_text(val: Option<&Value>) -> Result<String, String> {
+            match val {
+                Some(Value::Text(s)) => Ok(s.to_string()),
+                other => Err(format!("expected text value, got {other:?}")),
+            }
+        }
+
+        fn row_field<'a>(
+            row: &'a crate::storage::unified::RowData,
+            schema: Option<&[String]>,
+            name: &str,
+            fallback_idx: usize,
+        ) -> Option<&'a Value> {
+            row.get_field(name).or_else(|| {
+                let pos = schema
+                    .and_then(|cols| cols.iter().position(|c| c == name))
+                    .unwrap_or(fallback_idx);
+                row.columns.get(pos)
+            })
+        }
+
+        /// Capture a full reference snapshot of every MVCC-visible row in `table`,
+        /// including all column values AND logical/physical version identity.
+        fn capture_reference_snapshot(
+            rt: &RedDBRuntime,
+            table: &str,
+        ) -> BTreeMap<i64, ReferenceRow> {
+            let (snap, guard) = rt.snapshot_manager().fresh_retained_snapshot();
+            let store = rt.db().store();
+            let manager = store.get_collection(table).expect("table exists");
+            let schema = manager.column_schema();
+            let schema_slice = schema.as_deref().map(Vec::as_slice);
+            let mut out = BTreeMap::new();
+            manager
+                .try_for_each_entity(usize::MAX, |entity| {
+                    if !snap.sees(entity.xmin, entity.xmax) {
+                        return true;
+                    }
+                    let row = entity.data.as_row().expect("table row");
+                    let id = as_i64(row_field(row, schema_slice, "id", 0)).expect("id");
+                    let tenant =
+                        as_text(row_field(row, schema_slice, "tenant", 1)).expect("tenant");
+                    let balance =
+                        as_i64(row_field(row, schema_slice, "balance", 2)).expect("balance");
+                    let version =
+                        as_i64(row_field(row, schema_slice, "version", 3)).expect("version");
+                    let prev = out.insert(
+                        id,
+                        ReferenceRow {
+                            id,
+                            tenant,
+                            balance,
+                            version,
+                            rid: entity.logical_id().raw(),
+                            entity_id: entity.id,
+                            xmin: entity.xmin,
+                            xmax: entity.xmax,
+                        },
+                    );
+                    assert!(
+                        prev.is_none(),
+                        "duplicate visible PK id={id} in reference snapshot"
+                    );
+                    true
+                })
+                .expect("scan collection across resident + backing");
+            drop(guard);
+            out
+        }
+
+        struct B34PointLookupOracle;
+
+        impl B34PointLookupOracle {
+            /// Compare the FULL returned row (every column + logical `rid` +
+            /// `version`) against one or more allowed linearization reference
+            /// snapshots. Catches missing rows, swapped rows, stale versions,
+            /// resurrected deletes, and phantom absent-key hits.
+            fn check_lookup(
+                key: i64,
+                result: &RuntimeQueryResult,
+                allowed_snapshots: &[&BTreeMap<i64, ReferenceRow>],
+                context: &str,
+            ) -> Result<(), String> {
+                if result.engine != "runtime-table" {
+                    return Err(format!(
+                        "B-34 oracle [{context}]: unexpected engine {:?}",
+                        result.engine
+                    ));
+                }
+                let expected_cols = ["id", "tenant", "balance", "version"];
+                let got_cols: Vec<&str> =
+                    result.result.columns.iter().map(String::as_str).collect();
+                if got_cols != expected_cols {
+                    return Err(format!(
+                        "B-34 oracle [{context}]: column mismatch got={got_cols:?} expected={expected_cols:?}"
+                    ));
+                }
+                let records = &result.result.records;
+                if records.len() > 1 {
+                    return Err(format!(
+                        "B-34 oracle [{context}]: unique key id={key} returned {} rows",
+                        records.len()
+                    ));
+                }
+                let got_row = if let Some(rec) = records.first() {
+                    Some((
+                        as_i64(rec.get("id"))?,
+                        as_text(rec.get("tenant"))?,
+                        as_i64(rec.get("balance"))?,
+                        as_i64(rec.get("version"))?,
+                        as_u64(rec.get("rid"))?,
+                    ))
+                } else {
+                    None
+                };
+
+                let matches_any =
+                    allowed_snapshots
+                        .iter()
+                        .any(|snap| match (snap.get(&key), &got_row) {
+                            (None, None) => true,
+                            (Some(want), Some((id, tenant, balance, version, rid))) => {
+                                *id == want.id
+                                    && *tenant == want.tenant
+                                    && *balance == want.balance
+                                    && *version == want.version
+                                    && *rid == want.rid
+                            }
+                            _ => false,
+                        });
+
+                if !matches_any {
+                    let expected_views: Vec<Option<&ReferenceRow>> =
+                        allowed_snapshots.iter().map(|s| s.get(&key)).collect();
+                    return Err(match &got_row {
+                        None => format!(
+                            "B-34 oracle [{context}]: missing committed row id={key} (expected one of {expected_views:?}, got None)"
+                        ),
+                        Some(actual) => format!(
+                            "B-34 oracle [{context}]: row/version mismatch for id={key}: got={actual:?}, expected one of {expected_views:?}"
+                        ),
+                    });
+                }
+                Ok(())
+            }
+        }
+
+        const LOOKUP_SQL: &str =
+            "SELECT id, tenant, balance, version FROM b34_accounts WHERE id = $1";
+
+        fn seed_b34_runtime(path: &std::path::Path) -> (RedDBRuntime, RedDBOptions) {
+            let mut options = RedDBOptions::persistent(path)
+                .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
+            options.group_commit.window_us_override = Some(0);
+            let mut rt = RedDBRuntime::with_options(options.clone()).expect("open runtime");
+            rt.stop_background_tasks_for_test();
+            rt.execute_query(
+                "CREATE TABLE b34_accounts (id BIGINT PRIMARY KEY, tenant TEXT, balance BIGINT, version BIGINT)",
+            )
+            .expect("create b34_accounts");
+            let values = (1..=16i64)
+                .map(|id| format!("({id}, 't{id}', {}, 1)", id * 10))
+                .collect::<Vec<_>>()
+                .join(", ");
+            rt.execute_query(&format!(
+                "INSERT INTO b34_accounts (id, tenant, balance, version) VALUES {values}"
+            ))
+            .expect("seed 16 rows");
+            (rt, options)
+        }
+
+        #[test]
+        fn m18_b34_lookup_across_checkpoint_resident_miss_update_delete_absent_and_reopen() {
+            std::thread::Builder::new()
+                .name("m18-b34-main".into())
+                .stack_size(8 * 1024 * 1024)
+                .spawn(|| {
+                    let dir = tempfile::tempdir().expect("tempdir");
+                    let path = dir.path().join("m18_b34.rdb");
+                    let (rt, options) = seed_b34_runtime(&path);
+                    let rt = Arc::new(rt);
+                    let mgr = rt
+                        .db()
+                        .store()
+                        .get_collection("b34_accounts")
+                        .expect("b34_accounts");
+                    assert!(
+                        !mgr.has_backing(),
+                        "table must start resident (no paged backing before first checkpoint)"
+                    );
+
+                    // Scenario D (pre-checkpoint): absent key returns 0 rows on fast path.
+                    let snap_v1 = capture_reference_snapshot(&rt, "b34_accounts");
+                    let absent_pre = rt
+                        .try_fast_param_indexed_lookup(LOOKUP_SQL, &[Value::Integer(9999)])
+                        .expect("absent pre-checkpoint lookup stays on fast path")
+                        .expect("absent pre-checkpoint ok");
+                    B34PointLookupOracle::check_lookup(
+                        9999,
+                        &absent_pre,
+                        &[&snap_v1],
+                        "absent key pre-checkpoint",
+                    )
+                    .expect("oracle: absent key pre-checkpoint");
+
+                    // Scenario A: pause fast point lookup at CandidateReady (no locks held!),
+                    // move committed candidate id=7 from growing/sealed into paged backing
+                    // via a REAL checkpoint, then resume through ResidentMiss ->
+                    // BeforeBackingRetry -> manager.try_get!
+                    {
+                        let row7_entity_id = snap_v1[&7].entity_id;
+                        assert!(
+                            mgr.get_with(row7_entity_id, |_| ()).is_some(),
+                            "row 7 must start resident before checkpoint"
+                        );
+
+                        let cfg = SimConfig::new("b34_candidate_ready_ckpt", 3401, "id=7")
+                            .with_deadline(Duration::from_secs(5));
+                        let mut ctrl = ChannelSimController::new(cfg);
+                        let reader_actor = ctrl.actor(0);
+                        let ckpt_actor = ctrl.actor(1);
+                        rt.install_fast_lookup_sim_hook(Some(reader_actor));
+
+                        let rt_r = Arc::clone(&rt);
+                        let reader_thread = std::thread::Builder::new()
+                            .name("b34-reader-a".into())
+                            .stack_size(8 * 1024 * 1024)
+                            .spawn(move || {
+                                rt_r.try_fast_param_indexed_lookup(LOOKUP_SQL, &[Value::Integer(7)])
+                                    .expect("lookup id=7 must remain on fast path")
+                                    .expect("lookup id=7 ok")
+                            })
+                            .expect("spawn reader");
+
+                        let rt_c = Arc::clone(&rt);
+                        let ckpt_thread = std::thread::Builder::new()
+                            .name("b34-ckpt-a".into())
+                            .stack_size(8 * 1024 * 1024)
+                            .spawn(move || {
+                                assert_eq!(
+                                    ckpt_actor
+                                        .arrive(Point::BeforeCutover)
+                                        .expect("ckpt before cutover"),
+                                    Decision::Continue
+                                );
+                                rt_c.checkpoint().expect("real checkpoint");
+                                assert_eq!(
+                                    ckpt_actor
+                                        .arrive(Point::BeforeVisibility)
+                                        .expect("ckpt finished"),
+                                    Decision::Continue
+                                );
+                            })
+                            .expect("spawn checkpointer");
+
+                        // 1. Reader resolves candidate id=7 while has_backing==false and parks.
+                        ctrl.wait_for_parked(Step::new(0, Point::CandidateReady, 0))
+                            .expect("reader parked at CandidateReady");
+                        // 2. Run REAL checkpoint while reader is parked (proves ZERO lock held!).
+                        ctrl.expect_and_decide(
+                            Step::new(1, Point::BeforeCutover, 0),
+                            Decision::Continue,
+                        )
+                        .expect("start checkpoint");
+                        ctrl.wait_for_parked(Step::new(1, Point::BeforeVisibility, 0))
+                            .expect("checkpoint completed");
+                        ctrl.expect_and_decide(
+                            Step::new(1, Point::BeforeVisibility, 0),
+                            Decision::Continue,
+                        )
+                        .expect("finish checkpointer");
+
+                        assert!(
+                            mgr.has_backing(),
+                            "checkpoint must have installed paged backing"
+                        );
+                        assert!(
+                            mgr.get_with(row7_entity_id, |_| ()).is_none(),
+                            "checkpoint must have drained row 7 from growing/sealed into backing"
+                        );
+
+                        // 3. Resume reader -> MUST hit ResidentMiss -> BeforeBackingRetry -> backing hit!
+                        ctrl.expect_and_decide(
+                            Step::new(0, Point::CandidateReady, 0),
+                            Decision::Continue,
+                        )
+                        .expect("resume CandidateReady");
+                        ctrl.expect_and_decide(
+                            Step::new(0, Point::ResidentMiss, 0),
+                            Decision::Continue,
+                        )
+                        .expect("observe ResidentMiss");
+                        ctrl.expect_and_decide(
+                            Step::new(0, Point::BeforeBackingRetry, 0),
+                            Decision::Continue,
+                        )
+                        .expect("continue BeforeBackingRetry");
+
+                        ckpt_thread.join().expect("join ckpt");
+                        let res = reader_thread.join().expect("join reader");
+                        rt.install_fast_lookup_sim_hook(None);
+
+                        B34PointLookupOracle::check_lookup(
+                            7,
+                            &res,
+                            &[&snap_v1],
+                            "Scenario A: CandidateReady -> checkpoint -> ResidentMiss -> BeforeBackingRetry",
+                        )
+                        .expect("oracle: Scenario A");
+
+                        // Authoritative replay of the recorded Scenario A trace.
+                        let trace = ctrl.trace("b34_scenario_a_ok");
+                        let replay = ReplaySchedule::from_trace(&trace);
+                        for (step, decision) in &trace.decisions {
+                            assert_eq!(replay.arrive(*step), *decision);
+                        }
+                        replay
+                            .verify_complete()
+                            .expect("Scenario A replay must pass");
+                    }
+
+                    // Scenario B: separate ResidentMiss interleaving with concurrent UPDATE +
+                    // checkpoint. Reader resolves old candidate id=17 -> checkpoint moves it
+                    // to backing -> reader parks at ResidentMiss -> Writer UPDATES id=17 to
+                    // version=2 + checkpoints -> reader resumes through BeforeBackingRetry and
+                    // MUST retry to observe exact version=2 (zero phantom miss!).
+                    {
+                        rt.execute_query(
+                            "INSERT INTO b34_accounts (id, tenant, balance, version) VALUES (17, 't17', 170, 1)",
+                        )
+                        .expect("insert id=17");
+                        let snap_before_upd = capture_reference_snapshot(&rt, "b34_accounts");
+                        let old_eid_17 = snap_before_upd[&17].entity_id;
+
+                        let cfg = SimConfig::new("b34_resident_miss_update", 3402, "id=17:v1->v2")
+                            .with_deadline(Duration::from_secs(5));
+                        let mut ctrl = ChannelSimController::new(cfg);
+                        let reader_actor = ctrl.actor(0);
+                        let mutator_actor = ctrl.actor(1);
+                        rt.install_fast_lookup_sim_hook(Some(reader_actor));
+
+                        let rt_r = Arc::clone(&rt);
+                        let reader_thread = std::thread::Builder::new()
+                            .name("b34-reader-b".into())
+                            .stack_size(8 * 1024 * 1024)
+                            .spawn(move || {
+                                rt_r.try_fast_param_indexed_lookup(LOOKUP_SQL, &[Value::Integer(17)])
+                                    .expect("updated-key lookup must stay on fast path")
+                                    .expect("updated-key lookup ok")
+                            })
+                            .expect("spawn reader B");
+
+                        let rt_w = Arc::clone(&rt);
+                        let writer_thread = std::thread::Builder::new()
+                            .name("b34-writer-b".into())
+                            .stack_size(8 * 1024 * 1024)
+                            .spawn(move || {
+                                // Stage 1: checkpoint old v1 into backing while reader is at CandidateReady.
+                                assert_eq!(
+                                    mutator_actor
+                                        .arrive(Point::BeforeCutover)
+                                        .expect("w stage 1"),
+                                    Decision::Continue
+                                );
+                                rt_w.checkpoint().expect("checkpoint v1");
+                                // Stage 2: UPDATE id=17 -> v2 + checkpoint while reader is at ResidentMiss.
+                                assert_eq!(
+                                    mutator_actor
+                                        .arrive(Point::BeforeCutover)
+                                        .expect("w stage 2"),
+                                    Decision::Continue
+                                );
+                                rt_w.execute_query(
+                                    "UPDATE b34_accounts SET tenant = 'updated', balance = 999, version = 2 WHERE id = 17",
+                                )
+                                .expect("update id=17 to v2");
+                                rt_w.checkpoint().expect("checkpoint v2");
+                                assert_eq!(
+                                    mutator_actor
+                                        .arrive(Point::BeforeVisibility)
+                                        .expect("w done"),
+                                    Decision::Continue
+                                );
+                            })
+                            .expect("spawn writer B");
+
+                        // Pause reader at CandidateReady (occ 0), run Stage 1 checkpoint.
+                        ctrl.wait_for_parked(Step::new(0, Point::CandidateReady, 0))
+                            .expect("reader B parked at CandidateReady(0)");
+                        ctrl.expect_and_decide(
+                            Step::new(1, Point::BeforeCutover, 0),
+                            Decision::Continue,
+                        )
+                        .expect("run stage 1 checkpoint");
+                        ctrl.wait_for_parked(Step::new(1, Point::BeforeCutover, 1))
+                            .expect("stage 1 checkpoint completed");
+                        assert!(
+                            mgr.get_with(old_eid_17, |_| ()).is_none(),
+                            "old id=17 must have drained to backing"
+                        );
+
+                        // Advance reader into ResidentMiss(0) and park it there!
+                        ctrl.expect_and_decide(
+                            Step::new(0, Point::CandidateReady, 0),
+                            Decision::Continue,
+                        )
+                        .expect("advance to ResidentMiss(0)");
+                        ctrl.wait_for_parked(Step::new(0, Point::ResidentMiss, 0))
+                            .expect("reader B parked at ResidentMiss(0)");
+
+                        // Run concurrent UPDATE + checkpoint while reader is parked at ResidentMiss!
+                        ctrl.expect_and_decide(
+                            Step::new(1, Point::BeforeCutover, 1),
+                            Decision::Continue,
+                        )
+                        .expect("run UPDATE + checkpoint");
+                        ctrl.wait_for_parked(Step::new(1, Point::BeforeVisibility, 0))
+                            .expect("UPDATE + checkpoint completed");
+                        ctrl.expect_and_decide(
+                            Step::new(1, Point::BeforeVisibility, 0),
+                            Decision::Continue,
+                        )
+                        .expect("finish writer B");
+                        writer_thread.join().expect("join writer B");
+
+                        let snap_after_upd = capture_reference_snapshot(&rt, "b34_accounts");
+                        assert_eq!(snap_after_upd[&17].version, 2);
+                        assert_ne!(snap_after_upd[&17].entity_id, old_eid_17);
+
+                        // Resume attempt 0 (sees superseded old_eid_17 xmax -> retries attempt 1!)
+                        ctrl.expect_and_decide(
+                            Step::new(0, Point::ResidentMiss, 0),
+                            Decision::Continue,
+                        )
+                        .expect("resume ResidentMiss(0)");
+                        ctrl.expect_and_decide(
+                            Step::new(0, Point::BeforeBackingRetry, 0),
+                            Decision::Continue,
+                        )
+                        .expect("resume BeforeBackingRetry(0)");
+                        // Attempt 1 resolves new_eid_17 from backing -> returns v2!
+                        ctrl.expect_and_decide(
+                            Step::new(0, Point::CandidateReady, 1),
+                            Decision::Continue,
+                        )
+                        .expect("attempt 1 CandidateReady(1)");
+                        ctrl.expect_and_decide(
+                            Step::new(0, Point::ResidentMiss, 1),
+                            Decision::Continue,
+                        )
+                        .expect("attempt 1 ResidentMiss(1)");
+                        ctrl.expect_and_decide(
+                            Step::new(0, Point::BeforeBackingRetry, 1),
+                            Decision::Continue,
+                        )
+                        .expect("attempt 1 BeforeBackingRetry(1)");
+
+                        let res_upd = reader_thread.join().expect("join reader B");
+                        rt.install_fast_lookup_sim_hook(None);
+
+                        B34PointLookupOracle::check_lookup(
+                            17,
+                            &res_upd,
+                            &[&snap_after_upd],
+                            "Scenario B: ResidentMiss -> concurrent UPDATE + checkpoint -> retry v2",
+                        )
+                        .expect("oracle: Scenario B updated key");
+                    }
+
+                    // Scenario C: separate BeforeBackingRetry interleaving with concurrent
+                    // DELETE + checkpoint. Reader pauses right at BeforeBackingRetry ->
+                    // Writer DELETES id=18 + checkpoints -> reader resumes into
+                    // manager.try_get and MUST return 0 rows (zero resurrection!).
+                    {
+                        rt.execute_query(
+                            "INSERT INTO b34_accounts (id, tenant, balance, version) VALUES (18, 't18', 180, 1)",
+                        )
+                        .expect("insert id=18");
+
+                        let cfg = SimConfig::new("b34_backing_retry_delete", 3403, "id=18:del")
+                            .with_deadline(Duration::from_secs(5));
+                        let mut ctrl = ChannelSimController::new(cfg);
+                        let reader_actor = ctrl.actor(0);
+                        let mutator_actor = ctrl.actor(1);
+                        rt.install_fast_lookup_sim_hook(Some(reader_actor));
+
+                        let rt_r = Arc::clone(&rt);
+                        let reader_thread = std::thread::Builder::new()
+                            .name("b34-reader-c".into())
+                            .stack_size(8 * 1024 * 1024)
+                            .spawn(move || {
+                                rt_r.try_fast_param_indexed_lookup(LOOKUP_SQL, &[Value::Integer(18)])
+                                    .expect("deleted-key lookup must stay on fast path")
+                                    .expect("deleted-key lookup ok")
+                            })
+                            .expect("spawn reader C");
+
+                        let rt_w = Arc::clone(&rt);
+                        let writer_thread = std::thread::Builder::new()
+                            .name("b34-writer-c".into())
+                            .stack_size(8 * 1024 * 1024)
+                            .spawn(move || {
+                                assert_eq!(
+                                    mutator_actor
+                                        .arrive(Point::BeforeCutover)
+                                        .expect("c stage 1"),
+                                    Decision::Continue
+                                );
+                                rt_w.checkpoint().expect("checkpoint id=18 to backing");
+                                assert_eq!(
+                                    mutator_actor
+                                        .arrive(Point::BeforeCutover)
+                                        .expect("c stage 2"),
+                                    Decision::Continue
+                                );
+                                rt_w.execute_query("DELETE FROM b34_accounts WHERE id = 18")
+                                    .expect("delete id=18");
+                                rt_w.checkpoint().expect("checkpoint delete id=18");
+                                assert_eq!(
+                                    mutator_actor
+                                        .arrive(Point::BeforeVisibility)
+                                        .expect("c done"),
+                                    Decision::Continue
+                                );
+                            })
+                            .expect("spawn writer C");
+
+                        // Move id=18 into backing while reader is parked at CandidateReady(0).
+                        ctrl.wait_for_parked(Step::new(0, Point::CandidateReady, 0))
+                            .expect("reader C parked CandidateReady");
+                        ctrl.expect_and_decide(
+                            Step::new(1, Point::BeforeCutover, 0),
+                            Decision::Continue,
+                        )
+                        .expect("checkpoint id=18");
+                        ctrl.wait_for_parked(Step::new(1, Point::BeforeCutover, 1))
+                            .expect("checkpoint id=18 done");
+
+                        // Advance reader past ResidentMiss(0) and park at BeforeBackingRetry(0)!
+                        ctrl.expect_and_decide(
+                            Step::new(0, Point::CandidateReady, 0),
+                            Decision::Continue,
+                        )
+                        .expect("resume CandidateReady");
+                        ctrl.expect_and_decide(
+                            Step::new(0, Point::ResidentMiss, 0),
+                            Decision::Continue,
+                        )
+                        .expect("pass ResidentMiss");
+                        ctrl.wait_for_parked(Step::new(0, Point::BeforeBackingRetry, 0))
+                            .expect("reader C parked at BeforeBackingRetry(0)");
+
+                        // Execute DELETE + checkpoint while reader is parked at BeforeBackingRetry!
+                        ctrl.expect_and_decide(
+                            Step::new(1, Point::BeforeCutover, 1),
+                            Decision::Continue,
+                        )
+                        .expect("run DELETE + checkpoint");
+                        ctrl.wait_for_parked(Step::new(1, Point::BeforeVisibility, 0))
+                            .expect("DELETE + checkpoint done");
+                        ctrl.expect_and_decide(
+                            Step::new(1, Point::BeforeVisibility, 0),
+                            Decision::Continue,
+                        )
+                        .expect("finish writer C");
+                        writer_thread.join().expect("join writer C");
+
+                        let snap_after_del = capture_reference_snapshot(&rt, "b34_accounts");
+                        assert!(
+                            !snap_after_del.contains_key(&18),
+                            "id=18 must be absent from reference snapshot after DELETE"
+                        );
+
+                        ctrl.expect_and_decide(
+                            Step::new(0, Point::BeforeBackingRetry, 0),
+                            Decision::Continue,
+                        )
+                        .expect("resume BeforeBackingRetry(0)");
+
+                        let res_del = reader_thread.join().expect("join reader C");
+                        rt.install_fast_lookup_sim_hook(None);
+
+                        B34PointLookupOracle::check_lookup(
+                            18,
+                            &res_del,
+                            &[&snap_after_del],
+                            "Scenario C: BeforeBackingRetry -> concurrent DELETE + checkpoint",
+                        )
+                        .expect("oracle: Scenario C deleted key");
+                    }
+
+                    // Scenario D (post-checkpoint): absent key returns 0 rows on backed fast path.
+                    let snap_pre_reopen = capture_reference_snapshot(&rt, "b34_accounts");
+                    let absent_post = rt
+                        .try_fast_param_indexed_lookup(LOOKUP_SQL, &[Value::Integer(9999)])
+                        .expect("absent post-checkpoint lookup stays on fast path")
+                        .expect("absent post-checkpoint ok");
+                    B34PointLookupOracle::check_lookup(
+                        9999,
+                        &absent_post,
+                        &[&snap_pre_reopen],
+                        "absent key post-checkpoint",
+                    )
+                    .expect("oracle: absent key post-checkpoint");
+
+                    // Scenario E: cold reopen from disk — verify EVERY key (1..=18 + 9999)
+                    // matches the full reference snapshot (columns + version + rid).
+                    drop(mgr);
+                    drop(rt);
+                    let mut reopened =
+                        RedDBRuntime::with_options(options).expect("reopen runtime");
+                    reopened.stop_background_tasks_for_test();
+                    let snap_reopen = capture_reference_snapshot(&reopened, "b34_accounts");
+                    assert_eq!(snap_reopen.len(), 17, "expected 16 seeded + id=17 (id=18 deleted)");
+                    assert_eq!(snap_reopen[&17].tenant, "updated");
+                    assert_eq!(snap_reopen[&17].balance, 999);
+                    assert_eq!(snap_reopen[&17].version, 2);
+                    assert!(!snap_reopen.contains_key(&18));
+
+                    for key in (1..=18i64).chain(std::iter::once(9999i64)) {
+                        let res = reopened
+                            .try_fast_param_indexed_lookup(LOOKUP_SQL, &[Value::Integer(key)])
+                            .expect("reopen lookup stays on fast path")
+                            .expect("reopen lookup ok");
+                        B34PointLookupOracle::check_lookup(
+                            key,
+                            &res,
+                            &[&snap_reopen],
+                            &format!("Scenario E reopen id={key}"),
+                        )
+                        .expect("oracle: reopen full row & version parity");
+                    }
+                })
+                .expect("spawn m18 b34 thread")
+                .join()
+                .expect("m18 b34 thread panicked");
+        }
+
+        #[test]
+        fn m18_b34_negative_control_stale_pre_loop_has_backing_and_swapped_row_trip_oracle() {
+            std::thread::Builder::new()
+                .name("m18-b34-neg".into())
+                .stack_size(8 * 1024 * 1024)
+                .spawn(|| {
+                    let dir = tempfile::tempdir().expect("tempdir");
+                    let path = dir.path().join("m18_b34_neg.rdb");
+                    let (rt, _options) = seed_b34_runtime(&path);
+                    let rt = Arc::new(rt);
+                    let snap_v1 = capture_reference_snapshot(&rt, "b34_accounts");
+
+                    // 1. Stale pre-loop `has_backing == false` negative control:
+                    //    Pause at CandidateReady -> run real checkpoint -> pass ResidentMiss ->
+                    //    inject Decision::StopBeforeNextStage at BeforeBackingRetry (exact
+                    //    pre-B-34 stale `continue`). MUST return 0 rows and TRIP the oracle!
+                    let cfg = SimConfig::new("b34_neg_stale_backing", 3409, "id=7:stale")
+                        .with_deadline(Duration::from_secs(5));
+                    let mut ctrl = ChannelSimController::new(cfg);
+                    let reader_actor = ctrl.actor(0);
+                    let ckpt_actor = ctrl.actor(1);
+                    rt.install_fast_lookup_sim_hook(Some(reader_actor));
+
+                    let rt_r = Arc::clone(&rt);
+                    let reader_thread = std::thread::Builder::new()
+                        .name("b34-neg-reader".into())
+                        .stack_size(8 * 1024 * 1024)
+                        .spawn(move || {
+                            rt_r.try_fast_param_indexed_lookup(LOOKUP_SQL, &[Value::Integer(7)])
+                                .expect("stale negative control stays on fast path")
+                                .expect("fast path returned Ok")
+                        })
+                        .expect("spawn neg reader");
+
+                    let rt_c = Arc::clone(&rt);
+                    let ckpt_thread = std::thread::Builder::new()
+                        .name("b34-neg-ckpt".into())
+                        .stack_size(8 * 1024 * 1024)
+                        .spawn(move || {
+                            assert_eq!(
+                                ckpt_actor
+                                    .arrive(Point::BeforeCutover)
+                                    .expect("neg ckpt start"),
+                                Decision::Continue
+                            );
+                            rt_c.checkpoint().expect("neg real checkpoint");
+                            assert_eq!(
+                                ckpt_actor
+                                    .arrive(Point::BeforeVisibility)
+                                    .expect("neg ckpt done"),
+                                Decision::Continue
+                            );
+                        })
+                        .expect("spawn neg ckpt");
+
+                    ctrl.wait_for_parked(Step::new(0, Point::CandidateReady, 0))
+                        .expect("neg reader parked CandidateReady");
+                    ctrl.expect_and_decide(
+                        Step::new(1, Point::BeforeCutover, 0),
+                        Decision::Continue,
+                    )
+                    .expect("run neg checkpoint");
+                    ctrl.wait_for_parked(Step::new(1, Point::BeforeVisibility, 0))
+                        .expect("neg checkpoint done");
+                    ctrl.expect_and_decide(
+                        Step::new(1, Point::BeforeVisibility, 0),
+                        Decision::Continue,
+                    )
+                    .expect("finish neg ckpt");
+
+                    ctrl.expect_and_decide(
+                        Step::new(0, Point::CandidateReady, 0),
+                        Decision::Continue,
+                    )
+                    .expect("resume neg CandidateReady");
+                    ctrl.expect_and_decide(Step::new(0, Point::ResidentMiss, 0), Decision::Continue)
+                        .expect("pass neg ResidentMiss");
+                    ctrl.expect_and_decide(
+                        Step::new(0, Point::BeforeBackingRetry, 0),
+                        Decision::StopBeforeNextStage,
+                    )
+                    .expect("inject stale pre-loop has_backing skip");
+
+                    ckpt_thread.join().expect("join neg ckpt");
+                    let buggy_res = reader_thread.join().expect("join neg reader");
+                    rt.install_fast_lookup_sim_hook(None);
+
+                    assert!(
+                        buggy_res.result.records.is_empty(),
+                        "stale pre-loop has_backing negative control must reproduce empty 0-row miss"
+                    );
+                    let err = B34PointLookupOracle::check_lookup(
+                        7,
+                        &buggy_res,
+                        &[&snap_v1],
+                        "neg: stale pre-loop has_backing",
+                    )
+                    .expect_err("negative control: stale pre-loop has_backing MUST trip B-34 oracle");
+                    assert!(
+                        err.contains("missing committed row id=7"),
+                        "unexpected oracle error: {err}"
+                    );
+
+                    // 2. Swapped-row negative control: querying id=7 but checking a result
+                    //    containing id=8 MUST fail the oracle (whereas COUNT/SUM would not!).
+                    let row8 = rt
+                        .try_fast_param_indexed_lookup(LOOKUP_SQL, &[Value::Integer(8)])
+                        .expect("read id=8")
+                        .expect("ok");
+                    let swap_err = B34PointLookupOracle::check_lookup(
+                        7,
+                        &row8,
+                        &[&snap_v1],
+                        "neg: swapped row 8 for key 7",
+                    )
+                    .expect_err("negative control: swapped row MUST trip B-34 oracle");
+                    assert!(
+                        swap_err.contains("row/version mismatch"),
+                        "unexpected swapped-row oracle error: {swap_err}"
+                    );
+                })
+                .expect("spawn m18 b34 neg thread")
+                .join()
+                .expect("m18 b34 neg thread panicked");
+        }
     }
 }
