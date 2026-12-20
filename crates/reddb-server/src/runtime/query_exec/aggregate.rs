@@ -2952,9 +2952,10 @@ fn try_execute_parallel_single_col_numeric_aggs(
         .store()
         .get_collection(query.table.as_str())
         .ok_or_else(|| RedDBError::NotFound(query.table.clone()))?;
-    if manager.has_backing() || db.collection_has_timed_visibility(query.table.as_str()) {
+    if db.collection_has_timed_visibility(query.table.as_str()) {
         return Ok(None);
     }
+    let has_backing = manager.has_backing();
 
     let table_name = query.table.as_str();
     let table_alias = query.alias.as_deref().unwrap_or(table_name);
@@ -3040,9 +3041,151 @@ fn try_execute_parallel_single_col_numeric_aggs(
     let output_schema = std::sync::Arc::new(schema_names);
     let schema_len = output_schema.len();
 
+    // Backed zero-allocation projected streaming fast path (`B-35c`):
+    // Streams only the requested group + numeric columns straight out of pinned
+    // B-tree leaf pages without materializing `RER2` frames, `UnifiedEntity`,
+    // `HashMap`, or unused columns (e.g. 200B+ `payload`), while merging any
+    // resident overlay rows and preserving exact MVCC, moderation, SSI, and
+    // `ReadLimitExceeded` semantics.
+    if has_backing {
+        if numeric_slots > INLINE_NUMERIC_SLOTS
+            || !matches!(
+                group_accessor.fallback,
+                super::filter_compiled::EntityFieldKind::RowField(_)
+                    | super::filter_compiled::EntityFieldKind::RowFieldFast { .. }
+            )
+        {
+            return Ok(None);
+        }
+        let mut agg_col_names = [""; reddb_engine::storage::entity_codec::MAX_PROJECTED_AGG_SLOTS];
+        let mut agg_col_indices =
+            [None; reddb_engine::storage::entity_codec::MAX_PROJECTED_AGG_SLOTS];
+        let mut agg_accessors: Vec<(usize, &FastEntityAccessor)> =
+            Vec::with_capacity(numeric_slots);
+        for output in &outputs {
+            match output {
+                FastAggOutput::Sum { slot, accessor, .. }
+                | FastAggOutput::Avg { slot, accessor, .. } => {
+                    if !matches!(
+                        accessor.fallback,
+                        super::filter_compiled::EntityFieldKind::RowField(_)
+                            | super::filter_compiled::EntityFieldKind::RowFieldFast { .. }
+                    ) {
+                        return Ok(None);
+                    }
+                    agg_col_names[*slot] = accessor.name.as_str();
+                    agg_col_indices[*slot] = accessor.schema_idx.map(usize::from);
+                    agg_accessors.push((*slot, accessor));
+                }
+                FastAggOutput::Group { .. } | FastAggOutput::CountStar { .. } => {}
+            }
+        }
+        let spec = reddb_engine::storage::entity_codec::GroupAggProjectionSpec {
+            group_col_name: group_accessor.name.as_str(),
+            group_col_idx: group_accessor.schema_idx.map(usize::from),
+            agg_col_names,
+            agg_col_indices,
+            agg_slot_count: numeric_slots,
+        };
+        let budget_active = crate::runtime::function_budget::active();
+        if budget_active {
+            crate::runtime::function_budget::charge(0)?;
+        }
+        let mut table = FastSingleGroupTable::new(
+            manager.count().min(max_groups).min(1024),
+            numeric_slots,
+            max_groups,
+            hasher,
+        );
+        let mut bail = false;
+        let mut abort_err: Option<RedDBError> = None;
+        let mut scanned = 0u32;
+        let scan_res = manager.try_scan_projected_for_group_agg(
+            snapshot.as_ref(),
+            usize::MAX,
+            &spec,
+            |item| {
+                if budget_active {
+                    if let Err(err) = crate::runtime::function_budget::charge(1) {
+                        abort_err = Some(err);
+                        return false;
+                    }
+                }
+                if cancel.is_active() && (scanned & 255) == 0 {
+                    if let Err(err) = cancel.check() {
+                        abort_err = Some(err);
+                        return false;
+                    }
+                }
+                scanned = scanned.wrapping_add(1);
+                match item {
+                    reddb_engine::storage::manager::ProjectedGroupScanItem::Projected(row) => {
+                        match table.update_borrowed_group(
+                            row.group_value,
+                            &row.agg_values,
+                            numeric_slots,
+                        ) {
+                            Ok(true) => true,
+                            Ok(false) => {
+                                bail = true;
+                                false
+                            }
+                            Err(err) => {
+                                abort_err = Some(err);
+                                false
+                            }
+                        }
+                    }
+                    reddb_engine::storage::manager::ProjectedGroupScanItem::Entity(entity) => {
+                        let Some(group_val) = group_accessor.get_value(entity) else {
+                            bail = true;
+                            return false;
+                        };
+                        let mut agg_vals =
+                            [None; reddb_engine::storage::entity_codec::MAX_PROJECTED_AGG_SLOTS];
+                        for &(slot, accessor) in &agg_accessors {
+                            if let Some(v) = accessor.get_value(entity) {
+                                agg_vals[slot] = super::aggregate_value_to_f64(v.as_ref());
+                            }
+                        }
+                        match table.update_value_group(group_val.as_ref(), &agg_vals, numeric_slots)
+                        {
+                            Ok(true) => true,
+                            Ok(false) => {
+                                bail = true;
+                                false
+                            }
+                            Err(err) => {
+                                abort_err = Some(err);
+                                false
+                            }
+                        }
+                    }
+                }
+            },
+        );
+        if let Some(err) = abort_err {
+            return Err(err);
+        }
+        scan_res.map_err(RedDBError::from)?;
+        if budget_active {
+            crate::runtime::function_budget::charge(0)?;
+        }
+        if bail {
+            return Ok(None);
+        }
+        return Ok(Some(table.into_result(
+            &outputs,
+            &output_slots,
+            &output_schema,
+            schema_len,
+            order_by,
+        )));
+    }
+
     // Direct single-pass L1/L2-resident fast path for small/medium resident tables
     // (< 65,536 rows): avoids 2-stage radix scatter allocations, OS thread spawning,
-    // per-row Cow wrapping, and per-row schema string comparisons.
+    // per-row Cow/Arc<str> clones, and supports both unordered and `ORDER BY group`.
     if !use_radix && numeric_slots <= INLINE_NUMERIC_SLOTS {
         if let (Some(ref row_schema_arc), Some(g_idx_u16)) =
             (schema_cols.as_ref(), group_accessor.schema_idx)
@@ -3066,11 +3209,10 @@ fn try_execute_parallel_single_col_numeric_aggs(
                 }
             }
             if all_direct {
-                let mut map: crate::runtime::fast_hash::FastHashMap<
-                    SingleGroupKey,
-                    FastNumericGroupState,
-                > = crate::runtime::fast_hash::FastHashMap::with_capacity_and_hasher(
+                let mut table = FastSingleGroupTable::new(
                     manager.count().min(max_groups).min(1024),
+                    numeric_slots,
+                    max_groups,
                     hasher,
                 );
                 let mut bail = false;
@@ -3099,33 +3241,22 @@ fn try_execute_parallel_single_col_numeric_aggs(
                         bail = true;
                         return false;
                     }
-                    let Some(key) = SingleGroupKey::from_value(&row.columns[g_idx]) else {
-                        bail = true;
-                        return false;
-                    };
-                    let next_len = map.len() + 1;
-                    let state = match map.entry(key) {
-                        std::collections::hash_map::Entry::Occupied(occ) => occ.into_mut(),
-                        std::collections::hash_map::Entry::Vacant(vac) => {
-                            if let Err(err) = crate::runtime::materialization_limit::check(
-                                "aggregation",
-                                next_len,
-                                max_groups,
-                            ) {
-                                limit_err = Some(err);
-                                return false;
-                            }
-                            vac.insert(FastNumericGroupState::new(numeric_slots))
-                        }
-                    };
-                    state.rows += 1;
+                    let mut agg_vals =
+                        [None; reddb_engine::storage::entity_codec::MAX_PROJECTED_AGG_SLOTS];
                     for &(slot, col_idx) in &agg_cols {
-                        if let Some(num) = super::aggregate_value_to_f64(&row.columns[col_idx]) {
-                            state.sums[slot] += num;
-                            state.counts[slot] += 1;
+                        agg_vals[slot] = super::aggregate_value_to_f64(&row.columns[col_idx]);
+                    }
+                    match table.update_value_group(&row.columns[g_idx], &agg_vals, numeric_slots) {
+                        Ok(true) => true,
+                        Ok(false) => {
+                            bail = true;
+                            false
+                        }
+                        Err(err) => {
+                            limit_err = Some(err);
+                            false
                         }
                     }
-                    true
                 });
                 if let Some(err) = cancel_err {
                     return Err(err);
@@ -3134,51 +3265,13 @@ fn try_execute_parallel_single_col_numeric_aggs(
                     return Err(err);
                 }
                 if !bail {
-                    if order_by.is_none() {
-                        let mut records = Vec::with_capacity(map.len());
-                        for (key, state) in map {
-                            let mut group_val = Some(key.into_value());
-                            let mut values = vec![Value::Null; schema_len];
-                            for (output, &col_idx) in outputs.iter().zip(output_slots.iter()) {
-                                values[col_idx] = match output {
-                                    FastAggOutput::Group { .. } => {
-                                        group_val.take().unwrap_or_else(|| values[col_idx].clone())
-                                    }
-                                    FastAggOutput::CountStar { .. } => {
-                                        Value::Integer(state.rows as i64)
-                                    }
-                                    FastAggOutput::Sum { slot, .. } => {
-                                        if state.counts[*slot] == 0 {
-                                            Value::Null
-                                        } else {
-                                            sum_f64_to_value(state.sums[*slot])
-                                        }
-                                    }
-                                    FastAggOutput::Avg { slot, .. } => {
-                                        let count = state.counts[*slot];
-                                        if count == 0 {
-                                            Value::Null
-                                        } else {
-                                            Value::Float(state.sums[*slot] / count as f64)
-                                        }
-                                    }
-                                };
-                            }
-                            records.push(UnifiedRecord::with_schema(
-                                std::sync::Arc::clone(&output_schema),
-                                values,
-                            ));
-                        }
-                        return Ok(Some(UnifiedResult {
-                            columns: outputs
-                                .iter()
-                                .map(|output| output.output_name().to_string())
-                                .collect(),
-                            records,
-                            stats: Default::default(),
-                            pre_serialized_json: None,
-                        }));
-                    }
+                    return Ok(Some(table.into_result(
+                        &outputs,
+                        &output_slots,
+                        &output_schema,
+                        schema_len,
+                        order_by,
+                    )));
                 }
             }
         }
@@ -4151,6 +4244,293 @@ fn single_group_key_rank(key: &SingleGroupKey) -> u8 {
         SingleGroupKey::UInt(_) => 3,
         SingleGroupKey::Uuid(_) => 4,
         SingleGroupKey::Text(_) => 5,
+    }
+}
+
+/// Zero-allocation-on-hit single-column group accumulator shared by the
+/// resident direct loop and the backed leaf-projected streaming path (`B-35c`).
+///
+/// Probing `text_groups` by `&str` (`Arc<str>: Borrow<str>`) avoids allocating
+/// or refcount-bumping an `Arc<str>` on every row, and `int_groups` avoids
+/// enum discriminant hashing for integer group columns.
+struct FastSingleGroupTable {
+    text_groups: crate::runtime::fast_hash::FastHashMap<std::sync::Arc<str>, FastNumericGroupState>,
+    int_groups: crate::runtime::fast_hash::FastHashMap<i64, FastNumericGroupState>,
+    other_groups: crate::runtime::fast_hash::FastHashMap<SingleGroupKey, FastNumericGroupState>,
+    numeric_slots: usize,
+    max_groups: usize,
+}
+
+impl FastSingleGroupTable {
+    fn new(
+        capacity_hint: usize,
+        numeric_slots: usize,
+        max_groups: usize,
+        hasher: crate::runtime::fast_hash::SeededFastBuildHasher,
+    ) -> Self {
+        Self {
+            text_groups: crate::runtime::fast_hash::FastHashMap::with_capacity_and_hasher(
+                capacity_hint.min(256),
+                hasher,
+            ),
+            int_groups: crate::runtime::fast_hash::FastHashMap::with_hasher(hasher),
+            other_groups: crate::runtime::fast_hash::FastHashMap::with_hasher(hasher),
+            numeric_slots,
+            max_groups,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.text_groups.len() + self.int_groups.len() + self.other_groups.len()
+    }
+
+    #[inline]
+    fn accumulate_state(
+        state: &mut FastNumericGroupState,
+        agg_values: &[Option<f64>; reddb_engine::storage::entity_codec::MAX_PROJECTED_AGG_SLOTS],
+        agg_slot_count: usize,
+    ) {
+        state.rows += 1;
+        for (slot, val) in agg_values.iter().enumerate().take(agg_slot_count) {
+            if let Some(num) = *val {
+                state.sums[slot] += num;
+                state.counts[slot] += 1;
+            }
+        }
+    }
+
+    #[inline]
+    fn update_other(
+        &mut self,
+        key: SingleGroupKey,
+        agg_values: &[Option<f64>; reddb_engine::storage::entity_codec::MAX_PROJECTED_AGG_SLOTS],
+        agg_slot_count: usize,
+    ) -> Result<(), RedDBError> {
+        let next_len = self.len() + 1;
+        let state = match self.other_groups.entry(key) {
+            std::collections::hash_map::Entry::Occupied(occ) => occ.into_mut(),
+            std::collections::hash_map::Entry::Vacant(vac) => {
+                crate::runtime::materialization_limit::check(
+                    "aggregation",
+                    next_len,
+                    self.max_groups,
+                )?;
+                vac.insert(FastNumericGroupState::new(self.numeric_slots))
+            }
+        };
+        Self::accumulate_state(state, agg_values, agg_slot_count);
+        Ok(())
+    }
+
+    #[inline]
+    fn update_borrowed_group(
+        &mut self,
+        group: reddb_file::native_value::BorrowedGroupValue<'_>,
+        agg_values: &[Option<f64>; reddb_engine::storage::entity_codec::MAX_PROJECTED_AGG_SLOTS],
+        agg_slot_count: usize,
+    ) -> Result<bool, RedDBError> {
+        use reddb_file::native_value::BorrowedGroupValue;
+        match group {
+            BorrowedGroupValue::Text(s) => {
+                if let Some(state) = self.text_groups.get_mut(s) {
+                    Self::accumulate_state(state, agg_values, agg_slot_count);
+                    return Ok(true);
+                }
+                crate::runtime::materialization_limit::check(
+                    "aggregation",
+                    self.len() + 1,
+                    self.max_groups,
+                )?;
+                let state = self
+                    .text_groups
+                    .entry(std::sync::Arc::from(s))
+                    .or_insert_with(|| FastNumericGroupState::new(self.numeric_slots));
+                Self::accumulate_state(state, agg_values, agg_slot_count);
+                Ok(true)
+            }
+            BorrowedGroupValue::Int(n) => {
+                if let Some(state) = self.int_groups.get_mut(&n) {
+                    Self::accumulate_state(state, agg_values, agg_slot_count);
+                    return Ok(true);
+                }
+                crate::runtime::materialization_limit::check(
+                    "aggregation",
+                    self.len() + 1,
+                    self.max_groups,
+                )?;
+                let state = self
+                    .int_groups
+                    .entry(n)
+                    .or_insert_with(|| FastNumericGroupState::new(self.numeric_slots));
+                Self::accumulate_state(state, agg_values, agg_slot_count);
+                Ok(true)
+            }
+            BorrowedGroupValue::Null => {
+                self.update_other(SingleGroupKey::Null, agg_values, agg_slot_count)?;
+                Ok(true)
+            }
+            BorrowedGroupValue::Bool(b) => {
+                self.update_other(SingleGroupKey::Bool(b), agg_values, agg_slot_count)?;
+                Ok(true)
+            }
+            BorrowedGroupValue::BigInt(n) => {
+                self.update_other(SingleGroupKey::BigInt(n), agg_values, agg_slot_count)?;
+                Ok(true)
+            }
+            BorrowedGroupValue::UInt(u) => {
+                self.update_other(SingleGroupKey::UInt(u), agg_values, agg_slot_count)?;
+                Ok(true)
+            }
+            BorrowedGroupValue::Uuid(u) => {
+                self.update_other(SingleGroupKey::Uuid(u), agg_values, agg_slot_count)?;
+                Ok(true)
+            }
+            BorrowedGroupValue::Unsupported => Ok(false),
+        }
+    }
+
+    #[inline]
+    fn update_value_group(
+        &mut self,
+        value: &Value,
+        agg_values: &[Option<f64>; reddb_engine::storage::entity_codec::MAX_PROJECTED_AGG_SLOTS],
+        agg_slot_count: usize,
+    ) -> Result<bool, RedDBError> {
+        use reddb_file::native_value::BorrowedGroupValue;
+        let borrowed = match value {
+            Value::Null => BorrowedGroupValue::Null,
+            Value::Boolean(b) => BorrowedGroupValue::Bool(*b),
+            Value::Integer(n) => BorrowedGroupValue::Int(*n),
+            Value::BigInt(n) => BorrowedGroupValue::BigInt(*n),
+            Value::UnsignedInteger(u) => BorrowedGroupValue::UInt(*u),
+            Value::Uuid(u) => BorrowedGroupValue::Uuid(*u),
+            Value::Text(s) => BorrowedGroupValue::Text(s.as_ref()),
+            _ => return Ok(false),
+        };
+        self.update_borrowed_group(borrowed, agg_values, agg_slot_count)
+    }
+
+    fn materialize_record(
+        key: SingleGroupKey,
+        state: FastNumericGroupState,
+        outputs: &[FastAggOutput],
+        output_slots: &[usize],
+        output_schema: &std::sync::Arc<Vec<std::sync::Arc<str>>>,
+        schema_len: usize,
+    ) -> UnifiedRecord {
+        let mut group_val = Some(key.into_value());
+        let mut values = vec![Value::Null; schema_len];
+        for (output, &col_idx) in outputs.iter().zip(output_slots.iter()) {
+            values[col_idx] = match output {
+                FastAggOutput::Group { .. } => {
+                    group_val.take().unwrap_or_else(|| values[col_idx].clone())
+                }
+                FastAggOutput::CountStar { .. } => Value::Integer(state.rows as i64),
+                FastAggOutput::Sum { slot, .. } => {
+                    if state.counts[*slot] == 0 {
+                        Value::Null
+                    } else {
+                        sum_f64_to_value(state.sums[*slot])
+                    }
+                }
+                FastAggOutput::Avg { slot, .. } => {
+                    let count = state.counts[*slot];
+                    if count == 0 {
+                        Value::Null
+                    } else {
+                        Value::Float(state.sums[*slot] / count as f64)
+                    }
+                }
+            };
+        }
+        UnifiedRecord::with_schema(std::sync::Arc::clone(output_schema), values)
+    }
+
+    fn into_result(
+        self,
+        outputs: &[FastAggOutput],
+        output_slots: &[usize],
+        output_schema: &std::sync::Arc<Vec<std::sync::Arc<str>>>,
+        schema_len: usize,
+        order_by: Option<(bool, bool)>,
+    ) -> UnifiedResult {
+        let total = self.len();
+        let records = if let Some((ascending, nulls_first)) = order_by {
+            let mut groups: Vec<(SingleGroupKey, FastNumericGroupState)> =
+                Vec::with_capacity(total);
+            for (k, st) in self.text_groups {
+                groups.push((SingleGroupKey::Text(k), st));
+            }
+            for (k, st) in self.int_groups {
+                groups.push((SingleGroupKey::Int(k), st));
+            }
+            for (k, st) in self.other_groups {
+                groups.push((k, st));
+            }
+            groups.sort_by(|(left, _), (right, _)| {
+                let ord = compare_single_group_key(left, right, nulls_first);
+                if ascending {
+                    ord
+                } else {
+                    ord.reverse()
+                }
+            });
+            let mut out = Vec::with_capacity(groups.len());
+            for (key, state) in groups {
+                out.push(Self::materialize_record(
+                    key,
+                    state,
+                    outputs,
+                    output_slots,
+                    output_schema,
+                    schema_len,
+                ));
+            }
+            out
+        } else {
+            let mut out = Vec::with_capacity(total);
+            for (k, st) in self.text_groups {
+                out.push(Self::materialize_record(
+                    SingleGroupKey::Text(k),
+                    st,
+                    outputs,
+                    output_slots,
+                    output_schema,
+                    schema_len,
+                ));
+            }
+            for (k, st) in self.int_groups {
+                out.push(Self::materialize_record(
+                    SingleGroupKey::Int(k),
+                    st,
+                    outputs,
+                    output_slots,
+                    output_schema,
+                    schema_len,
+                ));
+            }
+            for (k, st) in self.other_groups {
+                out.push(Self::materialize_record(
+                    k,
+                    st,
+                    outputs,
+                    output_slots,
+                    output_schema,
+                    schema_len,
+                ));
+            }
+            out
+        };
+        UnifiedResult {
+            columns: outputs
+                .iter()
+                .map(|output| output.output_name().to_string())
+                .collect(),
+            records,
+            stats: Default::default(),
+            pre_serialized_json: None,
+        }
     }
 }
 
@@ -6497,5 +6877,615 @@ mod indexed_aggregate_tests {
                 .top_k(2),
             vec![("US".to_string(), 70), ("BR".to_string(), 40)]
         );
+    }
+
+    #[test]
+    fn b35c_backed_groupby_and_cold_mixed_oltp_parity_and_perf() {
+        use crate::api::RedDBOptions;
+        use crate::runtime::RedDBRuntime;
+        use std::time::Instant;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("b35c.rdb");
+        let mut options = RedDBOptions::persistent(&db_path)
+            .with_memory_budget(256 * 1024 * 1024)
+            .with_bounded_disk_residency(true)
+            .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
+        options.group_commit.window_us_override = Some(0);
+        let rt = RedDBRuntime::with_options(options.clone()).expect("open");
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .expect("disable result cache");
+
+        rt.execute_query(
+            "CREATE TABLE accounts (id INTEGER PRIMARY KEY, tenant TEXT, balance BIGINT, payload TEXT)",
+        )
+        .expect("create table");
+        rt.execute_query("CREATE INDEX idx_accounts_tenant ON accounts (tenant)")
+            .expect("create tenant index");
+
+        let payload = "x".repeat(200);
+        let total_rows: i64 = 16_000;
+        let tenants = 16i64;
+        for batch_start in (1..=total_rows).step_by(100) {
+            let mut placeholders = Vec::with_capacity(100);
+            let mut params = Vec::with_capacity(400);
+            for i in 0..100i64 {
+                let id = batch_start + i;
+                let base = i * 4;
+                placeholders.push(format!(
+                    "(${}, ${}, ${}, ${})",
+                    base + 1,
+                    base + 2,
+                    base + 3,
+                    base + 4
+                ));
+                params.push(Value::Integer(id));
+                params.push(Value::text(format!("tenant-{:02}", id % tenants)));
+                params.push(Value::BigInt(id * 10));
+                params.push(Value::text(payload.clone()));
+            }
+            let sql = format!(
+                "INSERT INTO accounts (id, tenant, balance, payload) VALUES {}",
+                placeholders.join(", ")
+            );
+            rt.execute_query_with_params(&sql, &params)
+                .expect("batch insert");
+        }
+
+        let query_unordered =
+            "SELECT tenant, COUNT(*), SUM(balance), AVG(balance) FROM accounts GROUP BY tenant";
+        let query_ordered =
+            "SELECT tenant, COUNT(*), SUM(balance) FROM accounts GROUP BY tenant ORDER BY tenant";
+
+        let extract_groups = |res: &crate::runtime::RuntimeQueryResult| -> Vec<(String, i64, f64)> {
+            let mut out: Vec<(String, i64, f64)> = res
+                .result
+                .records
+                .iter()
+                .map(|r| {
+                    let t = match r.get("tenant") {
+                        Some(Value::Text(s)) => s.to_string(),
+                        other => panic!("expected text tenant, got {other:?}"),
+                    };
+                    let c = match r.get("COUNT(*)") {
+                        Some(Value::Integer(n)) => *n,
+                        Some(Value::UnsignedInteger(n)) => *n as i64,
+                        other => panic!("expected int count, got {other:?}"),
+                    };
+                    let s = match r.get("SUM(balance)") {
+                        Some(Value::Integer(n)) => *n as f64,
+                        Some(Value::BigInt(n)) => *n as f64,
+                        Some(Value::Float(f)) => *f,
+                        other => panic!("expected numeric sum, got {other:?}"),
+                    };
+                    (t, c, s)
+                })
+                .collect();
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            out
+        };
+
+        // 1. Pre-checkpoint (resident) baseline
+        let baseline_res = rt.execute_query(query_unordered).expect("resident warmup");
+        let baseline_groups = extract_groups(&baseline_res);
+        assert_eq!(baseline_groups.len(), tenants as usize);
+        let t0 = Instant::now();
+        for _ in 0..5 {
+            let r = rt.execute_query(query_unordered).expect("resident groupby");
+            assert_eq!(r.result.records.len(), tenants as usize);
+        }
+        let resident_ms = t0.elapsed().as_secs_f64() * 1000.0 / 5.0;
+
+        let t0_ord = Instant::now();
+        for _ in 0..5 {
+            let r = rt.execute_query(query_ordered).expect("resident ordered");
+            assert_eq!(r.result.records.len(), tenants as usize);
+        }
+        let resident_ord_ms = t0_ord.elapsed().as_secs_f64() * 1000.0 / 5.0;
+
+        // 2. Force publication to paged backing (`0` overlay rows)
+        rt.checkpoint().expect("checkpoint to paged backing");
+        let mgr = rt
+            .db()
+            .store()
+            .get_collection("accounts")
+            .expect("accounts");
+        assert!(
+            mgr.has_backing(),
+            "accounts must have paged backing after checkpoint"
+        );
+
+        let backed0_res = rt.execute_query(query_unordered).expect("backed0 warmup");
+        assert_eq!(extract_groups(&backed0_res), baseline_groups);
+        let t1 = Instant::now();
+        let (_, backed0_metrics) = reddb_engine::storage::scan_metrics::capture(|| {
+            for _ in 0..5 {
+                let r = rt.execute_query(query_unordered).expect("backed0 groupby");
+                assert_eq!(r.result.records.len(), tenants as usize);
+            }
+        });
+        let backed0_ms = t1.elapsed().as_secs_f64() * 1000.0 / 5.0;
+
+        let t1_ord = Instant::now();
+        for _ in 0..5 {
+            let r = rt.execute_query(query_ordered).expect("backed0 ordered");
+            assert_eq!(r.result.records.len(), tenants as usize);
+            // Verify strict ORDER BY tenant ascending
+            let names: Vec<String> = r
+                .result
+                .records
+                .iter()
+                .map(|rec| rec.get("tenant").unwrap().display_string())
+                .collect();
+            let mut sorted = names.clone();
+            sorted.sort();
+            assert_eq!(names, sorted, "ORDER BY tenant must be strictly sorted");
+        }
+        let backed0_ord_ms = t1_ord.elapsed().as_secs_f64() * 1000.0 / 5.0;
+
+        // 3. Cold FastParamUpdatePlan updates (exercises overlay shadowing + xmax + new rows!)
+        let update_sql = "UPDATE accounts SET balance = balance + $1 WHERE id = $2";
+        // Warm update plan on 1 row first (`1` overlay write)
+        rt.execute_query_with_params(update_sql, &[Value::Integer(100), Value::Integer(1)])
+            .expect("update id=1");
+        let backed1_res = rt.execute_query(query_unordered).expect("backed1 groupby");
+        let mut expected_after_1 = baseline_groups.clone();
+        expected_after_1[1].2 += 100.0; // id=1 -> tenant-01
+        assert_eq!(extract_groups(&backed1_res), expected_after_1);
+
+        // Now run 400 cold updates across disjoint IDs (2..=401) and track logical page reads!
+        let tu = Instant::now();
+        let (_, update_scan_metrics) = reddb_engine::storage::scan_metrics::capture(|| {
+            for id in 2..=401i64 {
+                let r = rt
+                    .execute_query_with_params(
+                        update_sql,
+                        &[Value::Integer(50), Value::Integer(id)],
+                    )
+                    .expect("cold update");
+                assert_eq!(r.affected_rows, 1);
+            }
+        });
+        let cold_update_400_ms = tu.elapsed().as_secs_f64() * 1000.0;
+        let cold_update_page_reads = update_scan_metrics.logical_page_reads;
+
+        // Delete 16 rows (one per tenant, ids 1000..1016) to test tombstones + backing.removed!
+        for id in 1000..1016i64 {
+            let r = rt
+                .execute_query_with_params(
+                    "DELETE FROM accounts WHERE id = $1",
+                    &[Value::Integer(id)],
+                )
+                .expect("delete cold row");
+            assert_eq!(r.affected_rows, 1);
+        }
+
+        // Insert 200 brand-new overlay rows (ids 20_001..=20_200)
+        for batch_start in (20_001..=20_200i64).step_by(100) {
+            let mut placeholders = Vec::with_capacity(100);
+            let mut params = Vec::with_capacity(400);
+            for i in 0..100i64 {
+                let id = batch_start + i;
+                let base = i * 4;
+                placeholders.push(format!(
+                    "(${}, ${}, ${}, ${})",
+                    base + 1,
+                    base + 2,
+                    base + 3,
+                    base + 4
+                ));
+                params.push(Value::Integer(id));
+                params.push(Value::text(format!("tenant-{:02}", id % tenants)));
+                params.push(Value::BigInt(id * 10));
+                params.push(Value::text(payload.clone()));
+            }
+            let sql = format!(
+                "INSERT INTO accounts (id, tenant, balance, payload) VALUES {}",
+                placeholders.join(", ")
+            );
+            rt.execute_query_with_params(&sql, &params)
+                .expect("overlay batch insert");
+        }
+
+        // Compute exact expected groups via ground truth arithmetic
+        let mut expected_overlay = expected_after_1;
+        for id in 2..=401i64 {
+            expected_overlay[(id % tenants) as usize].2 += 50.0;
+        }
+        for id in 1000..1016i64 {
+            let t = (id % tenants) as usize;
+            expected_overlay[t].1 -= 1;
+            expected_overlay[t].2 -= (id * 10) as f64;
+        }
+        for id in 20_001..=20_200i64 {
+            let t = (id % tenants) as usize;
+            expected_overlay[t].1 += 1;
+            expected_overlay[t].2 += (id * 10) as f64;
+        }
+
+        let overlay_res = rt
+            .execute_query(query_unordered)
+            .expect("backed+overlay groupby");
+        assert_eq!(extract_groups(&overlay_res), expected_overlay);
+        let t2 = Instant::now();
+        for _ in 0..5 {
+            let r = rt
+                .execute_query(query_unordered)
+                .expect("backed+overlay groupby");
+            assert_eq!(r.result.records.len(), tenants as usize);
+        }
+        let backed_overlay_ms = t2.elapsed().as_secs_f64() * 1000.0 / 5.0;
+
+        eprintln!(
+            "[B-35c BENCH] rows=16000 resident={resident_ms:.2}ms resident_ord={resident_ord_ms:.2}ms \
+             backed0={backed0_ms:.2}ms (file_reads={} cache_hits={}) backed0_ord={backed0_ord_ms:.2}ms \
+             backed_overlay={backed_overlay_ms:.2}ms cold_400_updates={cold_update_400_ms:.2}ms \
+             cold_400_page_reads={cold_update_page_reads}",
+            backed0_metrics.file_page_reads, backed0_metrics.page_cache_hits
+        );
+        assert_eq!(
+            backed0_metrics.file_page_reads, 0,
+            "warm backed0 GROUP BY must stay 100% cache-resident with 0 file re-reads"
+        );
+        // With 16k rows in a 2-level B-tree, 1x PK hash lookup (~3 pages) + 1x
+        // primary lookup (~4 pages) = ~2,800 logical page reads vs 6,803 before.
+        assert!(
+            cold_update_page_reads <= 3_200,
+            "expected <= 3200 logical page reads across 400 cold updates (1x lookup), got {cold_update_page_reads}"
+        );
+    }
+
+    #[test]
+    fn b35c_backed_groupby_edge_cases_mvcc_nulls_types_reopen() {
+        use crate::api::RedDBOptions;
+        use crate::runtime::RedDBRuntime;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("b35c_edges.rdb");
+        let mut options = RedDBOptions::persistent(&db_path)
+            .with_memory_budget(256 * 1024 * 1024)
+            .with_bounded_disk_residency(true)
+            .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
+        options.group_commit.window_us_override = Some(0);
+
+        let long_group = "long-toast-group-".repeat(200); // > 2 KiB -> zstd 0x85 fallback
+        {
+            let rt = RedDBRuntime::with_options(options.clone()).expect("open");
+            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                .expect("disable result cache");
+            rt.execute_query(
+                "CREATE TABLE mixed_agg (id INTEGER PRIMARY KEY, grp TEXT, ig INTEGER, flag BOOLEAN, val DOUBLE)",
+            )
+            .expect("create mixed_agg");
+
+            // Insert NULL group, normal text, TOASTed >2 KiB text, NULL vals, and ints
+            let rows: Vec<(i64, Option<&str>, Option<i64>, Option<bool>, Option<f64>)> = vec![
+                (1, Some("alpha"), Some(10), Some(true), Some(1.5)),
+                (2, Some("alpha"), Some(10), Some(true), None),
+                (3, Some("beta"), Some(20), Some(false), Some(2.5)),
+                (4, Some("beta"), Some(20), Some(false), Some(3.5)),
+                (5, None, None, None, Some(10.0)),
+                (6, None, None, None, None),
+                (7, Some("all_null_val"), Some(30), Some(true), None),
+                (
+                    8,
+                    Some(long_group.as_str()),
+                    Some(40),
+                    Some(false),
+                    Some(7.0),
+                ),
+            ];
+            for (id, grp, ig, flag, val) in rows {
+                rt.execute_query_with_params(
+                    "INSERT INTO mixed_agg (id, grp, ig, flag, val) VALUES ($1, $2, $3, $4, $5)",
+                    &[
+                        Value::Integer(id),
+                        grp.map(Value::text).unwrap_or(Value::Null),
+                        ig.map(Value::Integer).unwrap_or(Value::Null),
+                        flag.map(Value::Boolean).unwrap_or(Value::Null),
+                        val.map(Value::Float).unwrap_or(Value::Null),
+                    ],
+                )
+                .expect("insert");
+            }
+
+            let queries = [
+                "SELECT grp, COUNT(*), SUM(val), AVG(val) FROM mixed_agg GROUP BY grp ORDER BY grp ASC NULLS LAST",
+                "SELECT grp, COUNT(*), SUM(val) FROM mixed_agg GROUP BY grp ORDER BY grp DESC NULLS FIRST",
+                "SELECT ig, COUNT(*), SUM(ig), SUM(val) FROM mixed_agg GROUP BY ig ORDER BY ig ASC NULLS LAST",
+                "SELECT flag, COUNT(*), SUM(val) FROM mixed_agg GROUP BY flag ORDER BY flag ASC NULLS LAST",
+            ];
+            let collect_rows = |res: crate::runtime::RuntimeQueryResult| -> Vec<Vec<Value>> {
+                let cols = res.result.columns;
+                res.result
+                    .records
+                    .into_iter()
+                    .map(|r| {
+                        cols.iter()
+                            .map(|c| r.get(c).cloned().unwrap_or(Value::Null))
+                            .collect()
+                    })
+                    .collect()
+            };
+            let resident_expected: Vec<Vec<Vec<Value>>> = queries
+                .iter()
+                .map(|q| collect_rows(rt.execute_query(q).expect("resident query")))
+                .collect();
+
+            // Force to paged backing and verify exact parity across every edge case
+            rt.checkpoint().expect("checkpoint");
+            assert!(rt
+                .db()
+                .store()
+                .get_collection("mixed_agg")
+                .unwrap()
+                .has_backing());
+            for (q, exp) in queries.iter().zip(resident_expected.iter()) {
+                let got = collect_rows(rt.execute_query(q).expect("backed query"));
+                assert_eq!(&got, exp, "backed parity mismatch for query: {q}");
+            }
+
+            // MVCC isolation: uncommitted transaction on a separate connection must
+            // NOT leak into autocommit backed GROUP BY, and rollback stays hidden!
+            set_current_connection_id(91);
+            rt.execute_query("BEGIN").expect("begin");
+            rt.execute_query(
+                "INSERT INTO mixed_agg (id, grp, ig, flag, val) VALUES (99, 'alpha', 10, true, 500.0)",
+            )
+            .expect("tx insert");
+            rt.execute_query("UPDATE mixed_agg SET val = 999.0 WHERE id = 1")
+                .expect("tx update");
+            set_current_connection_id(92);
+            let during_tx =
+                collect_rows(rt.execute_query(queries[0]).expect("autocommit during tx"));
+            assert_eq!(
+                during_tx, resident_expected[0],
+                "uncommitted tx leaked into backed GROUP BY"
+            );
+            set_current_connection_id(91);
+            rt.execute_query("ROLLBACK").expect("rollback");
+            set_current_connection_id(92);
+            let after_rb = collect_rows(
+                rt.execute_query(queries[0])
+                    .expect("autocommit after rollback"),
+            );
+            assert_eq!(
+                after_rb, resident_expected[0],
+                "rolled-back tx leaked into backed GROUP BY"
+            );
+        }
+
+        // Cold reopen from disk
+        {
+            let rt = RedDBRuntime::with_options(options).expect("reopen");
+            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                .expect("disable result cache");
+            let reopened = rt
+                .execute_query(
+                    "SELECT grp, COUNT(*), SUM(val) FROM mixed_agg GROUP BY grp ORDER BY grp ASC NULLS LAST",
+                )
+                .expect("reopened groupby");
+            assert_eq!(reopened.result.records.len(), 5);
+            let alpha = reopened
+                .result
+                .records
+                .iter()
+                .find(|r| r.get("grp") == Some(&Value::text("alpha")))
+                .expect("alpha group");
+            assert_eq!(alpha.get("COUNT(*)"), Some(&Value::Integer(2)));
+            assert_eq!(alpha.get("SUM(val)"), Some(&Value::Float(1.5)));
+            let all_null = reopened
+                .result
+                .records
+                .iter()
+                .find(|r| r.get("grp") == Some(&Value::text("all_null_val")))
+                .expect("all_null_val group");
+            assert_eq!(all_null.get("COUNT(*)"), Some(&Value::Integer(1)));
+            assert_eq!(all_null.get("SUM(val)"), Some(&Value::Null));
+            let long_rec = reopened
+                .result
+                .records
+                .iter()
+                .find(|r| r.get("grp") == Some(&Value::text(long_group.as_str())))
+                .expect("TOAST long group");
+            assert_eq!(long_rec.get("COUNT(*)"), Some(&Value::Integer(1)));
+            assert_eq!(long_rec.get("SUM(val)"), Some(&Value::Integer(7)));
+        }
+    }
+
+    #[test]
+    fn b35c_cold_fast_param_update_concurrent_mixed_oltp_and_reopen() {
+        use crate::api::RedDBOptions;
+        use crate::runtime::RedDBRuntime;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        std::thread::Builder::new()
+            .name("b35c-cold-mixed".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let db_path = dir.path().join("b35c_cold_mixed.rdb");
+                let mut options = RedDBOptions::persistent(&db_path)
+                    .with_memory_budget(256 * 1024 * 1024)
+                    .with_bounded_disk_residency(true)
+                    .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
+                options.group_commit.window_us_override = Some(0);
+
+                let rows = 800i64;
+                let writers = 4usize;
+                let updates_per_writer = 120i64;
+                let delta_per_update = 7i64;
+                let initial_sum: i64 = (1..=rows).map(|id| id * 10).sum();
+                let expected_final_sum =
+                    initial_sum + (writers as i64) * updates_per_writer * delta_per_update;
+
+                {
+                    let rt = Arc::new(RedDBRuntime::with_options(options.clone()).expect("open"));
+                    rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                        .expect("disable result cache");
+                    rt.execute_query(
+                        "CREATE TABLE accounts (id INTEGER PRIMARY KEY, tenant TEXT, balance BIGINT, payload TEXT)",
+                    )
+                    .expect("create table");
+                    rt.execute_query("CREATE INDEX idx_accounts_tenant ON accounts (tenant)")
+                        .expect("create index");
+                    for batch_start in (1..=rows).step_by(100) {
+                        let vals: Vec<String> = (batch_start..batch_start + 100)
+                            .map(|id| format!("({id},'t-{}',{},'pad-{id}')", id % 8, id * 10))
+                            .collect();
+                        rt.execute_query(&format!(
+                            "INSERT INTO accounts (id, tenant, balance, payload) VALUES {}",
+                            vals.join(",")
+                        ))
+                        .expect("seed batch");
+                    }
+                    // Force all 800 rows cold into paged backing
+                    rt.checkpoint().expect("initial checkpoint");
+                    assert!(rt
+                        .db()
+                        .store()
+                        .get_collection("accounts")
+                        .unwrap()
+                        .has_backing());
+
+                    let done = Arc::new(AtomicBool::new(false));
+                    let mut reader_handles = Vec::new();
+                    for r in 0..4usize {
+                        let rt_r = Arc::clone(&rt);
+                        let done_r = Arc::clone(&done);
+                        reader_handles.push(
+                            std::thread::Builder::new()
+                                .stack_size(8 * 1024 * 1024)
+                                .spawn(move || {
+                                    let mut iter = 0i64;
+                                    while !done_r.load(Ordering::Acquire) {
+                                        if (iter + r as i64) % 10 == 0 {
+                                            let res = rt_r
+                                                .execute_query(
+                                                    "SELECT tenant, COUNT(*), SUM(balance) FROM accounts GROUP BY tenant",
+                                                )
+                                                .expect("concurrent backed groupby");
+                                            assert_eq!(res.result.records.len(), 8);
+                                            let total_cnt: i64 = res
+                                                .result
+                                                .records
+                                                .iter()
+                                                .map(|rec| match rec.get("COUNT(*)") {
+                                                    Some(Value::Integer(n)) => *n,
+                                                    other => panic!("bad count: {other:?}"),
+                                                })
+                                                .sum();
+                                            assert_eq!(total_cnt, rows);
+                                        } else {
+                                            let pk = ((iter * 37 + r as i64 * 13) % rows) + 1;
+                                            let res = rt_r
+                                                .execute_query_with_params(
+                                                    "SELECT id, balance FROM accounts WHERE id = $1",
+                                                    &[Value::Integer(pk)],
+                                                )
+                                                .expect("concurrent point read");
+                                            assert_eq!(
+                                                res.result.records.len(),
+                                                1,
+                                                "missing row pk={pk} during cold mixed OLTP"
+                                            );
+                                        }
+                                        iter += 1;
+                                    }
+                                })
+                                .expect("spawn reader"),
+                        );
+                    }
+
+                    let mut writer_handles = Vec::new();
+                    for w in 0..writers {
+                        let rt_w = Arc::clone(&rt);
+                        writer_handles.push(
+                            std::thread::Builder::new()
+                                .stack_size(8 * 1024 * 1024)
+                                .spawn(move || {
+                                    for i in 0..updates_per_writer {
+                                        // Mix disjoint cold PKs (first 80) and contested hot PKs (last 40)
+                                        let pk = if i < 80 {
+                                            (w as i64) * 100 + i + 1
+                                        } else {
+                                            ((i - 80) % 16) + 1
+                                        };
+                                        let res = rt_w
+                                            .execute_query_with_params(
+                                                "UPDATE accounts SET balance = balance + $1 WHERE id = $2",
+                                                &[Value::Integer(delta_per_update), Value::Integer(pk)],
+                                            )
+                                            .expect("cold mixed update");
+                                        assert_eq!(res.affected_rows, 1);
+                                    }
+                                })
+                                .expect("spawn writer"),
+                        );
+                    }
+                    for h in writer_handles {
+                        h.join().expect("join writer");
+                    }
+                    done.store(true, Ordering::Release);
+                    for h in reader_handles {
+                        h.join().expect("join reader");
+                    }
+
+                    // Verify exact total sum + sparse post-update checkpoint
+                    let res = rt
+                        .execute_query("SELECT tenant, COUNT(*), SUM(balance) FROM accounts GROUP BY tenant")
+                        .expect("post-mixed groupby");
+                    let got_sum: i64 = res
+                        .result
+                        .records
+                        .iter()
+                        .map(|r| match r.get("SUM(balance)") {
+                            Some(Value::Integer(n)) => *n,
+                            Some(Value::BigInt(n)) => *n,
+                            Some(Value::Float(f)) => *f as i64,
+                            other => panic!("unexpected sum: {other:?}"),
+                        })
+                        .sum();
+                    assert_eq!(got_sum, expected_final_sum, "lost update in cold mixed OLTP");
+                    let sec_res = rt
+                        .execute_query("SELECT id, balance FROM accounts WHERE tenant = 't-3'")
+                        .expect("secondary index scan after FastParamUpdatePlan");
+                    assert_eq!(
+                        sec_res.result.records.len(),
+                        (rows / 8) as usize,
+                        "secondary index idx_accounts_tenant count mismatch after FastParamUpdatePlan"
+                    );
+                    rt.checkpoint().expect("post-update sparse checkpoint");
+                }
+
+                // Cold reopen from disk and re-verify exact persisted balances
+                {
+                    let rt = RedDBRuntime::with_options(options).expect("reopen");
+                    rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                        .expect("disable result cache");
+                    let res = rt
+                        .execute_query("SELECT tenant, COUNT(*), SUM(balance) FROM accounts GROUP BY tenant ORDER BY tenant")
+                        .expect("reopened groupby");
+                    assert_eq!(res.result.records.len(), 8);
+                    let got_sum: i64 = res
+                        .result
+                        .records
+                        .iter()
+                        .map(|r| match r.get("SUM(balance)") {
+                            Some(Value::Integer(n)) => *n,
+                            Some(Value::BigInt(n)) => *n,
+                            Some(Value::Float(f)) => *f as i64,
+                            other => panic!("unexpected sum: {other:?}"),
+                        })
+                        .sum();
+                    assert_eq!(got_sum, expected_final_sum, "reopened sum mismatch");
+                }
+            })
+            .expect("spawn")
+            .join()
+            .expect("join");
     }
 }

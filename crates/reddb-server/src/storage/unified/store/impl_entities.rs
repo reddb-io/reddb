@@ -2242,8 +2242,31 @@ impl UnifiedStore {
         &self,
         collection: &str,
         old_version: UnifiedEntity,
+        new_version: UnifiedEntity,
+        metadata: Option<&Metadata>,
+    ) -> Result<Option<(super::commit::PendingResultCacheAppend, Vec<StoreWalAction>)>, StoreError>
+    {
+        self.install_versioned_table_row_update_enqueued_with_cold_hint(
+            collection,
+            old_version,
+            new_version,
+            metadata,
+            None,
+        )
+    }
+
+    /// Cold-aware variant of [`Self::install_versioned_table_row_update_enqueued`]
+    /// (`B-35c`): when the caller already decoded `old_version` and its
+    /// persisted metadata from a pinned backing generation, installs
+    /// `old_version` directly via `SegmentManager::update_replacing_backed`
+    /// without re-reading the B-tree under `vault_publication_lock`.
+    pub(crate) fn install_versioned_table_row_update_enqueued_with_cold_hint(
+        &self,
+        collection: &str,
+        old_version: UnifiedEntity,
         mut new_version: UnifiedEntity,
         metadata: Option<&Metadata>,
+        cold_old_hint: Option<(Option<Metadata>, u64)>,
     ) -> Result<Option<(super::commit::PendingResultCacheAppend, Vec<StoreWalAction>)>, StoreError>
     {
         super::config_keys::validate_config_entity(collection, &new_version)?;
@@ -2253,11 +2276,22 @@ impl UnifiedStore {
 
         let old_id = old_version.id;
         let new_id = new_version.id;
-        let inherited_metadata = metadata.cloned().or_else(|| manager.get_metadata(old_id));
+        let (cold_meta_for_old, cold_backing_rev) = match cold_old_hint {
+            Some((cold_meta, rev)) => (cold_meta, Some(rev)),
+            None => (None, None),
+        };
+        let inherited_metadata = metadata
+            .cloned()
+            .or_else(|| cold_meta_for_old.clone())
+            .or_else(|| manager.get_metadata(old_id));
 
         self.resident.entity_cache.remove(old_id.raw());
         self.resident.entity_cache.remove(new_id.raw());
-        manager.update(old_version.clone())?;
+        if let Some(rev) = cold_backing_rev {
+            manager.update_replacing_backed(old_version, cold_meta_for_old, rev)?;
+        } else {
+            manager.update(old_version)?;
+        }
         #[cfg(test)]
         if let Some(hook) = self.test_versioned_update_after_old.lock().clone() {
             hook();
@@ -2294,9 +2328,12 @@ impl UnifiedStore {
                 "injected update failure after new version",
             )));
         }
-        if let Some(metadata) = inherited_metadata {
+        let has_new_metadata = if let Some(metadata) = inherited_metadata {
             manager.set_metadata(new_id, metadata)?;
-        }
+            true
+        } else {
+            false
+        };
         self.resident
             .context_index
             .index_entity(collection, &new_version);
@@ -2305,7 +2342,11 @@ impl UnifiedStore {
         }
 
         let old_metadata = manager.get_metadata(old_id);
-        let new_metadata = manager.get_metadata(new_id);
+        let new_metadata = if has_new_metadata {
+            manager.get_metadata(new_id)
+        } else {
+            None
+        };
         let fv = self.format_version();
         // The inserted segment assigns the sequence identity. Persist that
         // canonical image, rather than the caller's pre-insertion clone.

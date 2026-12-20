@@ -599,6 +599,11 @@ impl UnifiedStore {
         }
         *times += 1;
         *last = now;
+        tracing::debug!(
+            collection,
+            attempt = *times,
+            "first_publication_due: requesting initial paged backing publication"
+        );
         true
     }
 
