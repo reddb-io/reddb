@@ -671,7 +671,10 @@ impl<'a> QueryRequestExecutor<'a> {
             }
         };
         let still_in_transaction = self.runtime.current_xid().is_some();
-        if !still_in_transaction {
+        // Autocommit reads never insert into `pending_commit_policies`, and
+        // transaction aborts/disconnects clean up via `discard_pending_store_wal_actions`.
+        // Skip the global mutex on pure autocommit reads (`!in_transaction && !is_write && !is_commit`).
+        if !still_in_transaction && (in_transaction || is_write || is_commit) {
             self.runtime
                 .inner
                 .pending_commit_policies
@@ -741,6 +744,9 @@ fn commit_statement_kind(sql: &str, prepared: Option<&QueryExpr>) -> RedDBResult
     {
         inner = statement;
     }
+    if prepared.is_none() && is_strict_simple_pk_select(inner) {
+        return Ok((false, false));
+    }
     let parsed = if prepared.is_some() {
         None
     } else if super::impl_core::has_with_prefix(inner) {
@@ -764,6 +770,511 @@ fn commit_statement_kind(sql: &str, prepared: Option<&QueryExpr>) -> RedDBResult
         ))
     );
     Ok((write, commit))
+}
+
+/// Strictly restricted, zero-allocation classifier for canonical single-table
+/// PK equality `SELECT` statements (`M-14` Read Scaling):
+///
+/// `SELECT (* | <col> [, <col>]*) FROM <table> WHERE <col> = (<i64> | $<n>)`
+///
+/// Guarantees soundness by construction:
+/// - Rejects comments (`--`, `/*`), quotes, parentheses (functions/subqueries),
+///   extra operators, CTEs, semicolons (including trailing `;` which `parse_multi`
+///   does not accept), `FOR UPDATE`/`UNION`/trailing clauses, or any SQL clause
+///   keyword in identifier positions.
+/// - Any unrecognized, complex, or invalid input returns `false` and falls
+///   through cleanly to full `parse_multi` classification with 100% parity.
+#[inline]
+fn is_strict_simple_pk_select(sql: &str) -> bool {
+    parse_strict_simple_pk_select(sql).is_some()
+}
+
+#[inline]
+fn parse_strict_simple_pk_select(sql: &str) -> Option<()> {
+    let body = sql.trim();
+    let bytes = body.as_bytes();
+    if bytes.len() < 16 {
+        return None;
+    }
+
+    // Fast byte-level pre-screen: forbid quotes, parens, semicolons, comments,
+    // and any non-ASCII or unexpected punctuation.
+    let mut prev = 0u8;
+    for &b in bytes {
+        if prev == b'-' && b == b'-' {
+            return None;
+        }
+        let ok = b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'_' | b' ' | b'\t' | b'\r' | b'\n' | b',' | b'.' | b'*' | b'=' | b'-' | b'$'
+            );
+        if !ok {
+            return None;
+        }
+        prev = b;
+    }
+
+    let mut pos = 0usize;
+    let skip_ws = |pos: &mut usize| {
+        while *pos < bytes.len() && bytes[*pos].is_ascii_whitespace() {
+            *pos += 1;
+        }
+    };
+    let read_ident = |pos: &mut usize| -> Option<&str> {
+        let start = *pos;
+        let &first = bytes.get(start)?;
+        if !(first.is_ascii_alphabetic() || first == b'_') {
+            return None;
+        }
+        *pos += 1;
+        while *pos < bytes.len() && (bytes[*pos].is_ascii_alphanumeric() || bytes[*pos] == b'_') {
+            *pos += 1;
+        }
+        Some(&body[start..*pos])
+    };
+    let read_ident_or_qualified = |pos: &mut usize| -> Option<()> {
+        let first = read_ident(pos)?;
+        if is_reserved_fast_select_keyword(first) {
+            return None;
+        }
+        if bytes.get(*pos) == Some(&b'.') {
+            *pos += 1;
+            let second = read_ident(pos)?;
+            if is_reserved_fast_select_keyword(second) {
+                return None;
+            }
+        }
+        Some(())
+    };
+
+    // 1. Leading `SELECT` keyword followed by whitespace.
+    let kw_select = read_ident(&mut pos)?;
+    if !kw_select.eq_ignore_ascii_case("SELECT") {
+        return None;
+    }
+    let before_ws = pos;
+    skip_ws(&mut pos);
+    if pos == before_ws {
+        return None;
+    }
+
+    // 2. Projection list: `*` OR 1..=64 comma-separated plain/qualified column identifiers.
+    if bytes.get(pos) == Some(&b'*') {
+        pos += 1;
+        let before_from_ws = pos;
+        skip_ws(&mut pos);
+        if pos == before_from_ws {
+            return None;
+        }
+    } else {
+        let mut col_count = 0usize;
+        loop {
+            read_ident_or_qualified(&mut pos)?;
+            col_count += 1;
+            if col_count > 64 {
+                return None;
+            }
+            skip_ws(&mut pos);
+            if bytes.get(pos) == Some(&b',') {
+                pos += 1;
+                skip_ws(&mut pos);
+                continue;
+            }
+            break;
+        }
+    }
+
+    // 3. `FROM <table_ident>`
+    let kw_from = read_ident(&mut pos)?;
+    if !kw_from.eq_ignore_ascii_case("FROM") {
+        return None;
+    }
+    let before_tbl_ws = pos;
+    skip_ws(&mut pos);
+    if pos == before_tbl_ws {
+        return None;
+    }
+    let table_ident = read_ident(&mut pos)?;
+    if is_reserved_fast_select_keyword(table_ident) {
+        return None;
+    }
+    let before_where_ws = pos;
+    skip_ws(&mut pos);
+    if pos == before_where_ws {
+        return None;
+    }
+
+    // 4. `WHERE <col_or_qual> = (<signed_i64> | $<pos_digits>)`
+    let kw_where = read_ident(&mut pos)?;
+    if !kw_where.eq_ignore_ascii_case("WHERE") {
+        return None;
+    }
+    let before_pred_ws = pos;
+    skip_ws(&mut pos);
+    if pos == before_pred_ws {
+        return None;
+    }
+    read_ident_or_qualified(&mut pos)?;
+    skip_ws(&mut pos);
+    if bytes.get(pos) != Some(&b'=') {
+        return None;
+    }
+    pos += 1;
+    // Reject `==`.
+    if bytes.get(pos) == Some(&b'=') {
+        return None;
+    }
+    skip_ws(&mut pos);
+
+    // 5. RHS: either `$<1..>` positional placeholder or valid `i64` integer literal.
+    if bytes.get(pos) == Some(&b'$') {
+        pos += 1;
+        let start = pos;
+        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+            pos += 1;
+        }
+        if pos == start || bytes[start] == b'0' {
+            return None;
+        }
+        body[start..pos].parse::<usize>().ok()?;
+    } else {
+        let start = pos;
+        if bytes.get(pos) == Some(&b'-') {
+            pos += 1;
+        }
+        let digit_start = pos;
+        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+            pos += 1;
+        }
+        if pos == digit_start {
+            return None;
+        }
+        body[digit_start..pos].parse::<i64>().ok()?;
+        body[start..pos].parse::<i64>().ok()?;
+    }
+
+    // 6. Strict end-of-input: reject ANY trailing tokens (`FOR UPDATE`, `UNION`, etc.).
+    (pos == bytes.len()).then_some(())
+}
+
+#[inline]
+fn is_reserved_fast_select_keyword(ident: &str) -> bool {
+    // Reject any SQL clause/DML/DDL/boolean keyword in identifier positions so
+    // `parse_multi` is guaranteed to parse every accepted string as `QueryExpr::Table`.
+    let mut upper = [0u8; 16];
+    let bytes = ident.as_bytes();
+    if bytes.len() > upper.len() {
+        return false;
+    }
+    for (dst, &src) in upper.iter_mut().zip(bytes) {
+        *dst = src.to_ascii_uppercase();
+    }
+    matches!(
+        &upper[..bytes.len()],
+        b"SELECT"
+            | b"FROM"
+            | b"WHERE"
+            | b"INTO"
+            | b"AS"
+            | b"DISTINCT"
+            | b"ALL"
+            | b"AND"
+            | b"OR"
+            | b"NOT"
+            | b"IN"
+            | b"IS"
+            | b"NULL"
+            | b"TRUE"
+            | b"FALSE"
+            | b"CASE"
+            | b"WHEN"
+            | b"THEN"
+            | b"ELSE"
+            | b"END"
+            | b"JOIN"
+            | b"INNER"
+            | b"LEFT"
+            | b"RIGHT"
+            | b"FULL"
+            | b"CROSS"
+            | b"ON"
+            | b"USING"
+            | b"GROUP"
+            | b"ORDER"
+            | b"HAVING"
+            | b"LIMIT"
+            | b"OFFSET"
+            | b"UNION"
+            | b"INTERSECT"
+            | b"EXCEPT"
+            | b"FOR"
+            | b"WITH"
+            | b"WITHIN"
+            | b"INSERT"
+            | b"UPDATE"
+            | b"DELETE"
+            | b"CREATE"
+            | b"DROP"
+            | b"ALTER"
+            | b"BEGIN"
+            | b"COMMIT"
+            | b"ROLLBACK"
+            | b"SET"
+            | b"SHOW"
+            | b"EXPLAIN"
+            | b"ANALYZE"
+            | b"VALUES"
+            | b"RETURNING"
+            | b"LATERAL"
+            | b"TABLE"
+            | b"DOCUMENT"
+            | b"VECTOR"
+            | b"GRAPH"
+            | b"QUEUE"
+            | b"TIMESERIES"
+            | b"KV"
+            | b"VAULT"
+            | b"MATCH"
+            | b"SEARCH"
+            | b"FETCH"
+            | b"TOP"
+            | b"BY"
+    )
+}
+
+#[cfg(test)]
+mod fast_classify_tests {
+    use super::*;
+
+    fn slow_commit_statement_kind(sql: &str) -> RedDBResult<(bool, bool)> {
+        let mut inner = sql;
+        while let Some((_, statement)) = super::super::within_clause::try_strip_within_prefix(inner)
+            .map_err(RedDBError::Query)?
+        {
+            inner = statement;
+        }
+        let parsed = if super::super::impl_core::has_with_prefix(inner) {
+            reddb_rql::parser::parse(inner)
+                .ok()
+                .and_then(|query| crate::storage::query::executors::inline_ctes(query).ok())
+        } else {
+            parse_multi(inner).ok()
+        };
+        let expr = parsed.as_ref();
+        let write = matches!(
+            expr,
+            Some(QueryExpr::Insert(_) | QueryExpr::Update(_) | QueryExpr::Delete(_))
+        ) || matches!(
+            expr,
+            Some(QueryExpr::CreateTable(create))
+                if create.collection_model == crate::catalog::CollectionModel::KV
+        ) || super::super::statement_frame::statement_is_write(inner)
+            || expr.is_none();
+        let commit = matches!(
+            expr,
+            Some(QueryExpr::TransactionControl(
+                reddb_rql::ast::TxnControl::Commit
+            ))
+        );
+        Ok((write, commit))
+    }
+
+    #[test]
+    fn fast_pk_select_classifier_matches_full_parser_across_valid_and_adversarial_inputs() {
+        let should_fast_accept = [
+            "SELECT id, tenant_id, amount FROM m14_orders WHERE id = 123",
+            "  select  *  from  m14_orders  where  id = -42  ",
+            "SELECT o.id, o.payload FROM m14_orders WHERE o.id = 999999",
+            "SELECT id, payload FROM m14_ram WHERE id = $1",
+            "SELECT id FROM t WHERE id=0",
+        ];
+        for sql in should_fast_accept {
+            assert!(
+                is_strict_simple_pk_select(sql),
+                "expected fast accept for: {sql}"
+            );
+            assert_eq!(
+                commit_statement_kind(sql, None).expect("fast kind"),
+                slow_commit_statement_kind(sql).expect("slow kind"),
+                "oracle mismatch for: {sql}"
+            );
+            assert!(
+                matches!(parse_multi(sql), Ok(QueryExpr::Table(_))),
+                "accepted SQL must parse as QueryExpr::Table: {sql}"
+            );
+        }
+
+        // Wrapped in WITHIN prefix: still strips WITHIN first, then classifies cleanly!
+        let within_sql = "WITHIN TENANT 'acme' SELECT id, amount FROM m14_orders WHERE id = 7";
+        assert!(!is_strict_simple_pk_select(within_sql));
+        assert_eq!(
+            commit_statement_kind(within_sql, None).expect("within fast"),
+            slow_commit_statement_kind(within_sql).expect("within slow")
+        );
+
+        let must_reject_to_full_parser = [
+            "SELECT id, tenant_id, amount FROM m14_orders WHERE id = 123;",
+            "SELECT id FROM t WHERE id = 1; DROP TABLE t",
+            "SELECT id FROM t WHERE id = 1; SELECT id FROM t WHERE id = 2",
+            "SELECT id FROM t WHERE id = 1 -- comment",
+            "SELECT id FROM t WHERE id = 1 /* comment */",
+            "SELECT id FROM t WHERE id = 1 FOR UPDATE",
+            "SELECT id FROM t WHERE id = 1 UNION SELECT id FROM t WHERE id = 2",
+            "SELECT id FROM t WHERE id = 1 LIMIT 1",
+            "SELECT my_side_effect(id) FROM t WHERE id = 1",
+            "SELECT INTO dst FROM src WHERE id = 1",
+            "SELECT FROM t WHERE id = 1",
+            "SELECT id, FROM t WHERE id = 1",
+            "SELECT id FROM t WHERE id == 1",
+            "SELECT id FROM t WHERE id = 99999999999999999999999999",
+            "SELECT id FROM t WHERE id = $0",
+            "SELECT id FROM t WHERE id = 'abc'",
+            "WITH cte AS (SELECT 1 AS id) SELECT id FROM cte WHERE id = 1",
+            "INSERT INTO t (id) VALUES (1)",
+            "UPDATE t SET a = 1 WHERE id = 1",
+            "DELETE FROM t WHERE id = 1",
+            "COMMIT",
+            "SELECT id FROM t WHERE id = 1 AND active = 1",
+            "SELECT id FROM t WHERE id = 1 OR id = 2",
+            "SELECT id FROM t",
+            "",
+            "SELECT",
+        ];
+        for sql in must_reject_to_full_parser {
+            assert!(
+                !is_strict_simple_pk_select(sql),
+                "must reject to full parser: {sql}"
+            );
+            assert_eq!(
+                commit_statement_kind(sql, None).expect("fast fallback"),
+                slow_commit_statement_kind(sql).expect("slow oracle"),
+                "fallback oracle mismatch for: {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn fast_pk_select_on_published_8kib_overflow_rows_borrows_overflow_pages_with_zero_extra_clones(
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("m14-overflow-e2e.rdb");
+        let opts = crate::RedDBOptions::persistent(&path)
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_bounded_disk_residency(true)
+            .with_auto_checkpoint(0);
+        let mut runtime = RedDBRuntime::with_options(opts).expect("runtime");
+        runtime.stop_background_tasks_for_test();
+        runtime
+            .execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .expect("disable result cache");
+        runtime
+            .execute_query("CREATE TABLE m14_ovf (id INTEGER PRIMARY KEY, tag TEXT, payload BLOB)")
+            .expect("create table");
+        // Small inline rows (ids 1..=8) vs incompressible 9,000 B PRNG rows (ids 9..=16)
+        // that cannot LZ4-compress under the 6,144 B B-tree overflow threshold.
+        let inline_payload: Vec<u8> = (0..128u32).map(|i| (i & 0xFF) as u8).collect();
+        let mut prng: u64 = 0x9E37_79B9_7F4A_7C15;
+        let overflow_payload: Vec<u8> = (0..9_000usize)
+            .map(|_| {
+                prng ^= prng << 13;
+                prng ^= prng >> 7;
+                prng ^= prng << 17;
+                (prng >> 56) as u8
+            })
+            .collect();
+        for id in 1i64..=16 {
+            let blob = if id <= 8 {
+                inline_payload.clone()
+            } else {
+                overflow_payload.clone()
+            };
+            runtime
+                .execute_query_with_params(
+                    "INSERT INTO m14_ovf (id, tag, payload) VALUES ($1, $2, $3)",
+                    &[
+                        Value::Integer(id),
+                        Value::text(format!("row-{id}")),
+                        Value::Blob(blob),
+                    ],
+                )
+                .expect("insert row");
+        }
+        runtime.checkpoint().expect("checkpoint to paged B-tree");
+
+        let prepared = PreparedRegistry::new();
+        let executor = QueryRequestExecutor::new(&runtime, &prepared);
+        let inline_sql = "SELECT id, tag, payload FROM m14_ovf WHERE id = 3";
+        let overflow_sql = "SELECT id, tag, payload FROM m14_ovf WHERE id = 12";
+        assert!(is_strict_simple_pk_select(inline_sql));
+        assert!(is_strict_simple_pk_select(overflow_sql));
+
+        // Warm both inline and overflow paths once.
+        let warm_inline = executor
+            .execute(QueryRequest::sql(inline_sql, Vec::new()))
+            .expect("warm inline read");
+        assert_eq!(
+            warm_inline.result.records[0].get("payload"),
+            Some(&Value::Blob(inline_payload.clone()))
+        );
+        let warm_overflow = executor
+            .execute(QueryRequest::sql(overflow_sql, Vec::new()))
+            .expect("warm overflow read");
+        assert_eq!(
+            warm_overflow.result.records[0].get("payload"),
+            Some(&Value::Blob(overflow_payload.clone()))
+        );
+
+        let inline_clones_before = reddb_engine::storage::page_cache::owned_page_clone_hits_total();
+        let inline_borrowed_before =
+            reddb_engine::storage::page_cache::borrowed_page_stats_snapshot().borrowed_hits_total;
+        for _ in 0..32 {
+            let res = executor
+                .execute(QueryRequest::sql(inline_sql, Vec::new()))
+                .expect("hot inline read");
+            assert_eq!(res.result.records.len(), 1);
+            assert_eq!(res.result.records[0].get("id"), Some(&Value::Integer(3)));
+            assert_eq!(
+                res.result.records[0].get("payload"),
+                Some(&Value::Blob(inline_payload.clone()))
+            );
+        }
+        let inline_clones = reddb_engine::storage::page_cache::owned_page_clone_hits_total()
+            .saturating_sub(inline_clones_before);
+        let inline_borrowed = reddb_engine::storage::page_cache::borrowed_page_stats_snapshot()
+            .borrowed_hits_total
+            .saturating_sub(inline_borrowed_before);
+
+        let overflow_clones_before =
+            reddb_engine::storage::page_cache::owned_page_clone_hits_total();
+        let overflow_borrowed_before =
+            reddb_engine::storage::page_cache::borrowed_page_stats_snapshot().borrowed_hits_total;
+        for _ in 0..32 {
+            let res = executor
+                .execute(QueryRequest::sql(overflow_sql, Vec::new()))
+                .expect("hot overflow read");
+            assert_eq!(res.result.records.len(), 1);
+            assert_eq!(res.result.records[0].get("id"), Some(&Value::Integer(12)));
+            assert_eq!(
+                res.result.records[0].get("payload"),
+                Some(&Value::Blob(overflow_payload.clone()))
+            );
+        }
+        let overflow_clones = reddb_engine::storage::page_cache::owned_page_clone_hits_total()
+            .saturating_sub(overflow_clones_before);
+        let overflow_borrowed = reddb_engine::storage::page_cache::borrowed_page_stats_snapshot()
+            .borrowed_hits_total
+            .saturating_sub(overflow_borrowed_before);
+
+        assert_eq!(
+            overflow_clones, inline_clones,
+            "8 KiB overflow chain reads must add 0 extra hot 16 KiB Page::clones vs inline reads"
+        );
+        assert!(
+            overflow_borrowed >= inline_borrowed.saturating_add(32),
+            "each warm 8 KiB overflow read must hit borrowed with_read_page: overflow={overflow_borrowed} inline={inline_borrowed}"
+        );
+    }
 }
 
 #[cfg(test)]

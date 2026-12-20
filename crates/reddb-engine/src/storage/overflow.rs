@@ -129,6 +129,48 @@ pub struct OverflowChain<'p, P: PageStore> {
     pager: &'p P,
 }
 
+/// Stack-inline cycle detector for overflow chains (`<= 8` pages = `~130 KiB`
+/// with zero heap allocation, spilling to `HashSet<u32>` for huge chains).
+struct VisitedOverflowPages {
+    inline: [u32; 8],
+    len: usize,
+    spill: Option<HashSet<u32>>,
+}
+
+impl VisitedOverflowPages {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            inline: [0; 8],
+            len: 0,
+            spill: None,
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, page_id: u32) -> bool {
+        if let Some(set) = self.spill.as_mut() {
+            return set.insert(page_id);
+        }
+        if self.inline[..self.len].contains(&page_id) {
+            return false;
+        }
+        if self.len < self.inline.len() {
+            self.inline[self.len] = page_id;
+            self.len += 1;
+            true
+        } else {
+            let mut set = HashSet::with_capacity(16);
+            for &id in &self.inline {
+                set.insert(id);
+            }
+            let inserted = set.insert(page_id);
+            self.spill = Some(set);
+            inserted
+        }
+    }
+}
+
 impl<'p, P: PageStore> OverflowChain<'p, P> {
     pub fn new(pager: &'p P) -> Self {
         Self { pager }
@@ -173,6 +215,10 @@ impl<'p, P: PageStore> OverflowChain<'p, P> {
 
     /// Walk the chain and return the concatenated payload.
     ///
+    /// Uses zero-clone borrowed page reads (`PageStore::with_read_page`) so
+    /// authoritative cached pages retain their warmed `OnceLock` BLAKE3 proof
+    /// digest across warm reads without cloning 16 KiB pages or re-hashing.
+    ///
     /// `total_len` must match the actual bytes carried by the chain; if it
     /// does not, a `LengthMismatch` error is returned (no truncation, no
     /// silent extension).
@@ -181,26 +227,33 @@ impl<'p, P: PageStore> OverflowChain<'p, P> {
         let mut out = Vec::with_capacity(expected);
         let mut current = head_page_id;
         let mut collected: u64 = 0;
-        let mut visited = HashSet::new();
+        let mut visited = VisitedOverflowPages::new();
 
         while current != 0 {
             if !visited.insert(current) {
                 return Err(OverflowError::CycleDetected { page_id: current });
             }
-            let page = self.pager.read_page(current).map_err(OverflowError::from)?;
-            let (next, len) = read_chain_header(&page)?;
-            let len_usize = len as usize;
-            collected += len as u64;
+            let next = self
+                .pager
+                .with_read_page(current, |page| -> Result<u32, OverflowError> {
+                    let (next, len) = read_chain_header(page)?;
+                    let len_usize = len as usize;
+                    let next_collected = collected + len as u64;
 
-            if collected > total_len {
-                return Err(OverflowError::LengthMismatch {
-                    expected: total_len,
-                    actual: collected,
-                });
-            }
+                    if next_collected > total_len {
+                        return Err(OverflowError::LengthMismatch {
+                            expected: total_len,
+                            actual: next_collected,
+                        });
+                    }
 
-            let payload = &page.content()[OVERFLOW_PAGE_HEADER..OVERFLOW_PAGE_HEADER + len_usize];
-            out.extend_from_slice(payload);
+                    let payload =
+                        &page.content()[OVERFLOW_PAGE_HEADER..OVERFLOW_PAGE_HEADER + len_usize];
+                    out.extend_from_slice(payload);
+                    collected = next_collected;
+                    Ok(next)
+                })
+                .map_err(OverflowError::from)??;
             current = next;
         }
 
@@ -219,24 +272,160 @@ impl<'p, P: PageStore> OverflowChain<'p, P> {
     pub fn free(&self, head_page_id: u32) -> Result<(), OverflowError> {
         let mut current = head_page_id;
         let mut first = true;
-        let mut visited = HashSet::new();
+        let mut visited = VisitedOverflowPages::new();
         while current != 0 {
             if !visited.insert(current) {
                 return Err(OverflowError::CycleDetected { page_id: current });
             }
-            let page = self.pager.read_page(current).map_err(OverflowError::from)?;
-            if page.page_type().map_err(PagerError::from)? != PageType::Overflow {
-                return Err(if first {
-                    OverflowError::InvalidHead { page_id: current }
-                } else {
-                    OverflowError::NotOverflowPage { page_id: current }
-                });
-            }
-            let (next, _) = read_chain_header(&page)?;
+            let next = self
+                .pager
+                .with_read_page(current, |page| -> Result<u32, OverflowError> {
+                    if page.page_type().map_err(PagerError::from)? != PageType::Overflow {
+                        return Err(if first {
+                            OverflowError::InvalidHead { page_id: current }
+                        } else {
+                            OverflowError::NotOverflowPage { page_id: current }
+                        });
+                    }
+                    let (next, _) = read_chain_header(page)?;
+                    Ok(next)
+                })
+                .map_err(OverflowError::from)??;
             self.pager.free_page(current)?;
             current = next;
             first = false;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::page_cache::{borrowed_page_stats_snapshot, owned_page_clone_hits_total};
+    use crate::storage::pager::{NoWal, Pager, PagerConfig};
+    use reddb_file::{OpenMode, StdVfs, Vfs};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempRdbGuard(PathBuf);
+
+    impl TempRdbGuard {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(1);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "reddb-overflow-{label}-{}-{n}.rdb",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&path);
+            Self(path)
+        }
+    }
+
+    impl Drop for TempRdbGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn make_pager(label: &str) -> (TempRdbGuard, Pager<<StdVfs as Vfs>::File, NoWal>) {
+        let guard = TempRdbGuard::new(label);
+        let file = StdVfs
+            .open(&guard.0, OpenMode::create_keep())
+            .expect("open temp rdb");
+        let pager = Pager::open_owned(
+            file,
+            guard.0.clone(),
+            PagerConfig {
+                cache_size: 64,
+                ..Default::default()
+            },
+            NoWal,
+            true,
+        )
+        .expect("create pager");
+        (guard, pager)
+    }
+
+    #[test]
+    fn overflow_read_uses_borrowed_pages_with_zero_hot_clones_and_exact_payloads() {
+        let (_guard, pager) = make_pager("borrowed-read");
+        let chain = OverflowChain::new(&pager);
+
+        // Single-page (~8 KiB), multi-page (~40 KiB), and spill-path (>8 pages = ~160 KiB).
+        for size in [0usize, 1, 8_192, 40_000, 160_000] {
+            let payload: Vec<u8> = (0..size).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
+            let (head, total_len) = chain.store(&payload).expect("store overflow chain");
+            assert_eq!(total_len, size as u64);
+
+            // Warm read once, then verify 16 repeated reads perform 0 16 KiB Page::clones,
+            // record borrowed page hits, and return byte-identical payloads.
+            assert_eq!(chain.read(head, total_len).expect("warm read"), payload);
+            let clones_before = owned_page_clone_hits_total();
+            let borrowed_before = borrowed_page_stats_snapshot();
+            for _ in 0..16 {
+                let got = chain.read(head, total_len).expect("borrowed overflow read");
+                assert_eq!(got, payload);
+            }
+            let clones_after = owned_page_clone_hits_total();
+            let borrowed_after = borrowed_page_stats_snapshot();
+            assert_eq!(
+                clones_after.saturating_sub(clones_before),
+                0,
+                "overflow read of {size} B must not clone resident cached pages"
+            );
+            assert!(
+                borrowed_after.borrowed_hits_total > borrowed_before.borrowed_hits_total,
+                "overflow read of {size} B must record zero-copy borrowed page hits"
+            );
+
+            // Length mismatch errors preserved identically (short and long).
+            if total_len > 0 {
+                assert!(matches!(
+                    chain.read(head, total_len - 1),
+                    Err(OverflowError::LengthMismatch { .. })
+                ));
+            }
+            assert!(matches!(
+                chain.read(head, total_len + 1),
+                Err(OverflowError::LengthMismatch { .. })
+            ));
+
+            chain.free(head).expect("free overflow chain");
+        }
+    }
+
+    #[test]
+    fn overflow_read_and_free_preserve_cycle_and_type_validation() {
+        let (_guard, pager) = make_pager("cycle-type");
+        let chain = OverflowChain::new(&pager);
+
+        // Non-overflow page rejected on both read and free.
+        let non_ovf = pager.allocate_page(PageType::BTreeLeaf).expect("alloc");
+        let non_ovf_id = non_ovf.page_id();
+        pager.write_page(non_ovf_id, non_ovf).expect("write");
+        assert!(matches!(
+            chain.read(non_ovf_id, 10),
+            Err(OverflowError::NotOverflowPage { page_id }) if page_id == non_ovf_id
+        ));
+        assert!(matches!(
+            chain.free(non_ovf_id),
+            Err(OverflowError::InvalidHead { page_id }) if page_id == non_ovf_id
+        ));
+
+        // Self-cycle rejected on both read and free.
+        let mut cyc = pager.allocate_page(PageType::Overflow).expect("alloc ovf");
+        let cyc_id = cyc.page_id();
+        write_chain_header(&mut cyc, cyc_id, 16);
+        pager.write_page(cyc_id, cyc).expect("write cyc");
+        assert!(matches!(
+            chain.read(cyc_id, 64),
+            Err(OverflowError::CycleDetected { page_id }) if page_id == cyc_id
+        ));
+        assert!(matches!(
+            chain.free(cyc_id),
+            Err(OverflowError::CycleDetected { page_id }) if page_id == cyc_id
+        ));
     }
 }
