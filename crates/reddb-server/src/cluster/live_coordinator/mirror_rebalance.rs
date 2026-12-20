@@ -246,6 +246,45 @@ fn next_mirror_move(
     best
 }
 
+/// Outcome of awaiting every FIFO mirror delta batch enqueued for a backfill
+/// round or locked cutover (`M-07` Part 7). Distinguishes hard fencing (must
+/// abort immediately) from transient stream reconnect / peer stall failures
+/// (safe to retry without discarding a completed base snapshot).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DeltaBatchAwait {
+    Accepted,
+    Fenced(String),
+    Transient(String),
+}
+
+async fn await_all_mirror_batches(
+    rxs: Vec<tokio::sync::oneshot::Receiver<MirrorShipOutcome>>,
+    timeout: Duration,
+) -> DeltaBatchAwait {
+    let deadline = Instant::now() + timeout;
+    for rx in rxs {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return DeltaBatchAwait::Transient("mirror delta delivery timed out".to_string());
+        };
+        match tokio::time::timeout(remaining, rx).await {
+            Ok(Ok(MirrorShipOutcome::Accepted)) => {}
+            Ok(Ok(MirrorShipOutcome::Fenced(reason))) => {
+                return DeltaBatchAwait::Fenced(reason);
+            }
+            Ok(Ok(MirrorShipOutcome::Failed(reason))) => {
+                return DeltaBatchAwait::Transient(reason);
+            }
+            Ok(Err(_)) => {
+                return DeltaBatchAwait::Transient("mirror shipper channel dropped".to_string());
+            }
+            Err(_) => {
+                return DeltaBatchAwait::Transient("mirror delta delivery timed out".to_string());
+            }
+        }
+    }
+    DeltaBatchAwait::Accepted
+}
+
 impl LiveClusterCoordinator {
     pub(super) fn urgent_local_vacancy(
         &self,
@@ -488,12 +527,18 @@ impl LiveClusterCoordinator {
         if !resuming_pending {
             // Iterative pre-cutover delta convergence (outside `range_write_lock`):
             // while the base snapshot streamed, concurrent writes may have landed on
-            // this range. Drain the bulk of `(synced_lsn..=cur_lsn]` in up to 4
+            // this range. Drain the bulk of `(synced_lsn..=cur_lsn]` in up to 6
             // unlocked rounds so the final locked cutover ships only a tiny tail
             // (<= 64 records) and never stalls writers or discards completed snapshots.
-            const PRE_CUTOVER_MAX_ROUNDS: usize = 4;
+            // Transient stream-reconnect or peer-stall errors retry `(synced_lsn..=cur_lsn]`
+            // (target apply is strictly idempotent by LSN) instead of throwing away
+            // the completed base snapshot and triggering sawtooth re-snapshots.
+            const PRE_CUTOVER_MAX_ROUNDS: usize = 6;
             const PRE_CUTOVER_CONVERGENCE_LAG: u64 = 64;
-            for round in 0..PRE_CUTOVER_MAX_ROUNDS {
+            const PRE_CUTOVER_MAX_TRANSIENT_RETRIES: usize = 3;
+            let mut transient_retries = 0usize;
+            let mut round = 0usize;
+            while round < PRE_CUTOVER_MAX_ROUNDS {
                 #[cfg(test)]
                 {
                     let _ = self.sim_arrive(super::deterministic_sim::Point::ProofReady);
@@ -532,10 +577,10 @@ impl LiveClusterCoordinator {
                     return Err(stale());
                 };
                 let mut round_records = 0u64;
-                let mut round_rx = None;
+                let mut round_rxs = Vec::with_capacity(delta_batches.len());
                 for (batch_records, fragments) in delta_batches {
                     round_records = round_records.saturating_add(u64::from(batch_records));
-                    round_rx = self.enqueue_mirror_batch(
+                    let Some(rx) = self.enqueue_mirror_batch(
                         &req.collection,
                         req.range_id,
                         &target.grpc_addr,
@@ -544,17 +589,22 @@ impl LiveClusterCoordinator {
                         batch_records,
                         fragments,
                         true,
-                    );
+                    ) else {
+                        return Err(stale());
+                    };
+                    round_rxs.push(rx);
                 }
-                let Some(rx) = round_rx else {
+                if round_rxs.is_empty() {
                     return Err(stale());
-                };
-                match tokio::time::timeout(MIRROR_DELIVERY_TIMEOUT, rx).await {
-                    Ok(Ok(MirrorShipOutcome::Accepted)) => {
+                }
+                match await_all_mirror_batches(round_rxs, MIRROR_DELIVERY_TIMEOUT).await {
+                    DeltaBatchAwait::Accepted => {
                         synced_sent = synced_sent.saturating_add(round_records);
                         synced_lsn = cur_lsn;
+                        transient_retries = 0;
+                        round += 1;
                     }
-                    other => {
+                    DeltaBatchAwait::Fenced(reason) => {
                         tracing::warn!(
                             target: "reddb::cluster",
                             collection = %req.collection,
@@ -563,10 +613,29 @@ impl LiveClusterCoordinator {
                             round,
                             synced_lsn,
                             cur_lsn,
-                            outcome = ?other,
-                            "mirror pre-cutover WAL delta delivery failed"
+                            %reason,
+                            "mirror pre-cutover WAL delta fenced"
                         );
                         return Err(stale());
+                    }
+                    DeltaBatchAwait::Transient(reason) => {
+                        transient_retries += 1;
+                        tracing::warn!(
+                            target: "reddb::cluster",
+                            collection = %req.collection,
+                            range_id = req.range_id,
+                            target = %target.node_id,
+                            round,
+                            transient_retries,
+                            synced_lsn,
+                            cur_lsn,
+                            %reason,
+                            "mirror pre-cutover WAL delta delivery failed; preserving snapshot for retry"
+                        );
+                        if transient_retries > PRE_CUTOVER_MAX_TRANSIENT_RETRIES {
+                            return Err(stale());
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
                     }
                 }
             }
@@ -580,93 +649,118 @@ impl LiveClusterCoordinator {
         ) {
             return Err(stale());
         }
-        let (synced_sent, synced_lsn, delta_rx) = {
-            let mut state = lock.lock();
-            self.sync_from_supervisor_log();
-            let cur_lsn = self.local_range_applied_lsn(&req.collection, req.range_id);
-            if self.catalog.read().range(&coll, id) != Some(&range)
-                || term != self.supervisor.current_term()
-                || !self.supervisor.has_valid_cluster_lease()
-                || cur_lsn < synced_lsn
-            {
-                return Err(stale());
-            }
-            let mut extra_records = 0u64;
-            let mut rx = None;
-            if !resuming_pending && cur_lsn > synced_lsn {
-                // Concurrent live writes landed on this owner while the base
-                // snapshot and pre-cutover rounds streamed to `target`. Ship
-                // the exact contiguous WAL tail `(synced_lsn..=cur_lsn]` onto
-                // `target`'s ordered FIFO shipper channel while holding `lock`,
-                // and install `state.pending` atomically so `cur_lsn + 1` enters
-                // the exact same FIFO channel strictly behind the delta with
-                // zero gaps and zero livelock.
-                let Some(delta_batches) = self.recovery_wal.lock().delta_after(
-                    &req.collection,
-                    req.range_id,
-                    range.epoch().value(),
-                    write_term,
-                    synced_lsn,
-                    cur_lsn,
-                ) else {
-                    tracing::warn!(
-                        target: "reddb::cluster",
-                        collection = %req.collection,
-                        range_id = req.range_id,
-                        target = %target.node_id,
-                        synced_lsn,
-                        cur_lsn,
-                        lag = cur_lsn.saturating_sub(synced_lsn),
-                        "mirror cutover WAL delta unavailable in RecoveryWal"
-                    );
-                    return Err(stale());
+        const CUTOVER_MAX_ATTEMPTS: usize = 2;
+        let (final_synced_sent, final_synced_lsn) = {
+            let mut cutover_result = None;
+            for attempt in 0..CUTOVER_MAX_ATTEMPTS {
+                let (attempt_sent, attempt_lsn, cutover_rxs) = {
+                    let mut state = lock.lock();
+                    self.sync_from_supervisor_log();
+                    let cur_lsn = self.local_range_applied_lsn(&req.collection, req.range_id);
+                    if self.catalog.read().range(&coll, id) != Some(&range)
+                        || term != self.supervisor.current_term()
+                        || !self.supervisor.has_valid_cluster_lease()
+                        || cur_lsn < synced_lsn
+                    {
+                        return Err(stale());
+                    }
+                    let mut extra_records = 0u64;
+                    let mut rxs = Vec::new();
+                    if !resuming_pending && cur_lsn > synced_lsn {
+                        // Concurrent live writes landed on this owner while the base
+                        // snapshot and pre-cutover rounds streamed to `target`. Ship
+                        // the exact contiguous WAL tail `(synced_lsn..=cur_lsn]` onto
+                        // `target`'s ordered FIFO shipper channel while holding `lock`,
+                        // and install `state.pending` atomically so `cur_lsn + 1` enters
+                        // the exact same FIFO channel strictly behind the delta with
+                        // zero gaps and zero livelock.
+                        let Some(delta_batches) = self.recovery_wal.lock().delta_after(
+                            &req.collection,
+                            req.range_id,
+                            range.epoch().value(),
+                            write_term,
+                            synced_lsn,
+                            cur_lsn,
+                        ) else {
+                            tracing::warn!(
+                                target: "reddb::cluster",
+                                collection = %req.collection,
+                                range_id = req.range_id,
+                                target = %target.node_id,
+                                synced_lsn,
+                                cur_lsn,
+                                lag = cur_lsn.saturating_sub(synced_lsn),
+                                "mirror cutover WAL delta unavailable in RecoveryWal"
+                            );
+                            return Err(stale());
+                        };
+                        rxs.reserve(delta_batches.len());
+                        for (batch_records, fragments) in delta_batches {
+                            extra_records = extra_records.saturating_add(u64::from(batch_records));
+                            let Some(rx) = self.enqueue_mirror_batch(
+                                &req.collection,
+                                req.range_id,
+                                &target.grpc_addr,
+                                write_term,
+                                range.epoch().value(),
+                                batch_records,
+                                fragments,
+                                true,
+                            ) else {
+                                return Err(stale());
+                            };
+                            rxs.push(rx);
+                        }
+                        if rxs.is_empty() {
+                            return Err(stale());
+                        }
+                    }
+                    state.pending = Some((req.expected_catalog_version, target.grpc_addr.clone()));
+                    (synced_sent.saturating_add(extra_records), cur_lsn, rxs)
                 };
-                for (batch_records, fragments) in delta_batches {
-                    extra_records = extra_records.saturating_add(u64::from(batch_records));
-                    rx = self.enqueue_mirror_batch(
-                        &req.collection,
-                        req.range_id,
-                        &target.grpc_addr,
-                        write_term,
-                        range.epoch().value(),
-                        batch_records,
-                        fragments,
-                        true,
-                    );
+                #[cfg(test)]
+                {
+                    let _ = self.sim_arrive(super::deterministic_sim::Point::PendingInstalled);
                 }
-                if rx.is_none() {
-                    return Err(stale());
+                if cutover_rxs.is_empty() {
+                    cutover_result = Some((attempt_sent, attempt_lsn));
+                    break;
+                }
+                match await_all_mirror_batches(cutover_rxs, MIRROR_DELIVERY_TIMEOUT).await {
+                    DeltaBatchAwait::Accepted => {
+                        cutover_result = Some((attempt_sent, attempt_lsn));
+                        break;
+                    }
+                    outcome => {
+                        let is_fenced = matches!(outcome, DeltaBatchAwait::Fenced(_));
+                        tracing::warn!(
+                            target: "reddb::cluster",
+                            collection = %req.collection,
+                            range_id = req.range_id,
+                            target = %target.node_id,
+                            attempt,
+                            synced_lsn,
+                            attempt_lsn,
+                            ?outcome,
+                            "mirror cutover WAL delta delivery failed"
+                        );
+                        {
+                            let mut state = lock.lock();
+                            if state.pending.as_ref().is_some_and(|(v, addr)| {
+                                *v == req.expected_catalog_version && addr == &target.grpc_addr
+                            }) {
+                                state.pending = None;
+                            }
+                        }
+                        if is_fenced || attempt + 1 >= CUTOVER_MAX_ATTEMPTS {
+                            return Err(stale());
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
                 }
             }
-            state.pending = Some((req.expected_catalog_version, target.grpc_addr.clone()));
-            (synced_sent.saturating_add(extra_records), cur_lsn, rx)
+            cutover_result.ok_or_else(stale)?
         };
-        #[cfg(test)]
-        {
-            let _ = self.sim_arrive(super::deterministic_sim::Point::PendingInstalled);
-        }
-        if let Some(rx) = delta_rx {
-            let outcome = tokio::time::timeout(MIRROR_DELIVERY_TIMEOUT, rx).await;
-            let delivered = matches!(outcome, Ok(Ok(MirrorShipOutcome::Accepted)));
-            if !delivered {
-                tracing::warn!(
-                    target: "reddb::cluster",
-                    collection = %req.collection,
-                    range_id = req.range_id,
-                    target = %target.node_id,
-                    synced_lsn,
-                    ?outcome,
-                    "mirror cutover WAL delta delivery failed"
-                );
-                let mut state = lock.lock();
-                if state.pending.as_ref().is_some_and(|(v, addr)| {
-                    *v == req.expected_catalog_version && addr == &target.grpc_addr
-                }) {
-                    state.pending = None;
-                }
-                return Err(stale());
-            }
-        }
         let reply = self
             .supervisor
             .propose_to_leader(DurableControlPlaneKind::OwnershipTransition, payload)
@@ -675,7 +769,7 @@ impl LiveClusterCoordinator {
         if !reply.committed {
             return Err(RedDBError::Internal(reply.error));
         }
-        Ok((synced_sent, synced_lsn))
+        Ok((final_synced_sent, final_synced_lsn))
     }
 }
 
@@ -1534,6 +1628,39 @@ mod tests {
         assert!(
             err.contains("non-contiguous tail") || err.contains("gap"),
             "unexpected oracle error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn await_all_mirror_batches_detects_earlier_batch_failure_and_distinguishes_fencing() {
+        // 1. All accepted -> Accepted.
+        let (tx1, rx1) = tokio::sync::oneshot::channel();
+        let (tx2, rx2) = tokio::sync::oneshot::channel();
+        let _ = tx1.send(MirrorShipOutcome::Accepted);
+        let _ = tx2.send(MirrorShipOutcome::Accepted);
+        assert_eq!(
+            await_all_mirror_batches(vec![rx1, rx2], Duration::from_secs(1)).await,
+            DeltaBatchAwait::Accepted
+        );
+
+        // 2. Earlier batch transiently fails even though later batch succeeds -> Transient (not silently dropped!).
+        let (tx1, rx1) = tokio::sync::oneshot::channel();
+        let (tx2, rx2) = tokio::sync::oneshot::channel();
+        let _ = tx1.send(MirrorShipOutcome::Failed("peer stream reset".into()));
+        let _ = tx2.send(MirrorShipOutcome::Accepted);
+        assert_eq!(
+            await_all_mirror_batches(vec![rx1, rx2], Duration::from_secs(1)).await,
+            DeltaBatchAwait::Transient("peer stream reset".into())
+        );
+
+        // 3. Hard fence must surface as Fenced so caller aborts immediately without retry.
+        let (tx1, rx1) = tokio::sync::oneshot::channel();
+        let (tx2, rx2) = tokio::sync::oneshot::channel();
+        let _ = tx1.send(MirrorShipOutcome::Accepted);
+        let _ = tx2.send(MirrorShipOutcome::Fenced("stale epoch".into()));
+        assert_eq!(
+            await_all_mirror_batches(vec![rx1, rx2], Duration::from_secs(1)).await,
+            DeltaBatchAwait::Fenced("stale epoch".into())
         );
     }
 }
