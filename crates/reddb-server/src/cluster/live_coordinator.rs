@@ -1065,6 +1065,7 @@ const MAX_CONCURRENT_SNAPSHOT_APPLIES: usize = 2;
 
 struct SnapshotApplyGate {
     active: Mutex<usize>,
+    active_count: AtomicUsize,
     cv: Condvar,
     limit: AtomicUsize,
 }
@@ -1077,9 +1078,14 @@ impl SnapshotApplyGate {
     fn new(limit: usize) -> Self {
         Self {
             active: Mutex::new(0),
+            active_count: AtomicUsize::new(0),
             cv: Condvar::new(),
             limit: AtomicUsize::new(limit.max(1)),
         }
+    }
+
+    fn active_count(&self) -> usize {
+        self.active_count.load(Ordering::Acquire)
     }
 
     fn set_limit(&self, limit: usize) {
@@ -1108,6 +1114,7 @@ impl SnapshotApplyGate {
             }
         }
         *active += 1;
+        self.active_count.store(*active, Ordering::Release);
         Some(SnapshotApplyGuard { gate: self })
     }
 }
@@ -1116,6 +1123,7 @@ impl Drop for SnapshotApplyGuard<'_> {
     fn drop(&mut self) {
         let mut active = self.gate.active.lock();
         *active = active.saturating_sub(1);
+        self.gate.active_count.store(*active, Ordering::Release);
         self.gate.cv.notify_one();
     }
 }
@@ -1469,7 +1477,21 @@ impl LiveClusterCoordinator {
         ClusterWrite(&self.active_writes)
     }
 
+    /// True while this receiving node is actively applying or completing range
+    /// snapshot installs during join/crash recovery (`B-37` / `B-35b` Part 2).
+    /// Non-blocking (`try_read` / `try_lock`) so background checkpoint ticks
+    /// never contend with active snapshot apply threads.
+    pub(crate) fn snapshot_install_active(&self) -> bool {
+        if self.snapshot_apply_gate.active_count() > 0 {
+            return true;
+        }
+        self.has_active_incomplete_snapshot_installs()
+    }
+
     pub(crate) fn checkpoint_recovery_pending(&self) -> bool {
+        if self.snapshot_install_active() {
+            return true;
+        }
         if self
             .active_backfills
             .try_lock()
@@ -14604,6 +14626,59 @@ mod tests {
             .insert("b".into(), ClusterPeerInfo::witness("b", "b:5001"));
         assert!(!coord.checkpoint_recovery_pending());
         assert!(coord.checkpoint_quiet_period().is_some());
+    }
+
+    #[tokio::test]
+    async fn b37_snapshot_install_marks_receiver_repair_active_until_complete() {
+        use crate::replication::supervisor::SupervisorMode;
+        use crate::replication::SupervisorConfig;
+        use crate::RedDBOptions;
+
+        let local = ClusterPeerInfo::data("a", "a:5001", "", "");
+        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+        let config = SupervisorConfig::from_failover_profile(
+            "a",
+            "a:5001",
+            vec![local.to_supervisor_peer()],
+            crate::replication::FailoverProfile::AGGRESSIVE,
+        )
+        .with_mode(SupervisorMode::ShardedCluster);
+        let sup = SupervisorNode::new_data_with_inventory(runtime, config, Some("test".into()));
+        let cfg = ClusterConfig::new("test", "a", "a:5001", "", "", vec![local]);
+        let coord = LiveClusterCoordinator::new(cfg, sup);
+        let _ = coord.supervisor.run_election_round().await;
+        assert!(!coord.snapshot_install_active());
+        assert!(!coord.checkpoint_recovery_pending());
+
+        // 1. Active `SnapshotApplyGate` guard marks receiver repair active even
+        //    before or between durable `snapshot_installs` fence transitions.
+        {
+            let _guard = coord
+                .snapshot_apply_gate
+                .acquire(Duration::from_millis(50))
+                .expect("acquire gate");
+            assert_eq!(coord.snapshot_apply_gate.active_count(), 1);
+            assert!(coord.snapshot_install_active());
+            assert!(coord.checkpoint_recovery_pending());
+            assert_eq!(coord.checkpoint_quiet_period(), None);
+        }
+        assert_eq!(coord.snapshot_apply_gate.active_count(), 0);
+        assert!(!coord.snapshot_install_active());
+
+        // 2. Non-displaced incomplete range snapshot installs mark receiver
+        //    repair active until `finish` clears the pending fence.
+        coord
+            .snapshot_installs
+            .begin(None, "logs", 1, 8192)
+            .expect("begin install");
+        assert!(coord.snapshot_install_active());
+        assert!(coord.checkpoint_recovery_pending());
+        coord
+            .snapshot_installs
+            .finish(None, "logs", 1, 8192)
+            .expect("finish install");
+        assert!(!coord.snapshot_install_active());
+        assert!(!coord.checkpoint_recovery_pending());
     }
 
     #[test]

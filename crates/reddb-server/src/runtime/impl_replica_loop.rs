@@ -31,9 +31,28 @@ impl ReplicaReplayWatermark {
     }
 }
 
+#[derive(Clone)]
+struct ReplicaHealthPublisher {
+    pending: tokio::sync::watch::Sender<bool>,
+    published_healthy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ReplicaHealthPublisher {
+    fn publish(&self) {
+        // Skip redundant `watch` + `spawn_blocking` wakeups once `"healthy"`
+        // has already been queued until `discard_pending()` clears it on a
+        // non-healthy state transition.
+        if self.published_healthy.swap(true, AtomicOrdering::AcqRel) {
+            return;
+        }
+        // The cursor already carries the frontier. One pending signal suffices.
+        let _ = self.pending.send(true);
+    }
+}
+
 struct ReplicaHealthWriter {
     pending: tokio::sync::watch::Sender<bool>,
-    published_healthy: std::sync::atomic::AtomicBool,
+    published_healthy: std::sync::Arc<std::sync::atomic::AtomicBool>,
     write_lock: std::sync::Arc<parking_lot::Mutex<()>>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -61,9 +80,16 @@ impl ReplicaHealthWriter {
         });
         Self {
             pending,
-            published_healthy: std::sync::atomic::AtomicBool::new(false),
+            published_healthy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             write_lock,
             task,
+        }
+    }
+
+    fn publisher(&self) -> ReplicaHealthPublisher {
+        ReplicaHealthPublisher {
+            pending: self.pending.clone(),
+            published_healthy: std::sync::Arc::clone(&self.published_healthy),
         }
     }
 
@@ -266,6 +292,296 @@ fn peek_compact_change_header(bytes: &[u8]) -> Option<(ChangeOperation, u64, u64
 }
 
 #[cfg(not(target_family = "wasm"))]
+enum StageWalMsg {
+    Append {
+        decoded_changes: Option<Vec<ChangeRecord>>,
+        raw_records: Vec<(u64, Vec<u8>)>,
+        stage_terms: Vec<u64>,
+        batch_max_lsn: u64,
+        primary_lsn: u64,
+        oldest_available_lsn: Option<u64>,
+        ack_tx: tokio::sync::mpsc::Sender<crate::grpc::proto::WalStreamBidiRequest>,
+    },
+    Drain(std::sync::mpsc::SyncSender<Result<u64, String>>),
+    Shutdown {
+        truncate_if_clean: bool,
+    },
+}
+
+/// Dedicated Stage-1 WAL-first persistence worker (`reddb-replica-stage-wal`,
+/// `B-38` / `M-07` Part 7B).
+///
+/// Decouples `wal_stage.bin` `fdatasync` from the `reddb-replica-io` async
+/// loop so Tonic HTTP/2 frames keep draining without `block_in_place` stalls,
+/// group-commits any back-to-back batches that arrive while the prior `fdatasync`
+/// is in flight, immediately fires inline binary `WalStreamBidiAck` on disk
+/// durability, and hands the durable byte range off to Stage 2.
+#[cfg(not(target_family = "wasm"))]
+struct ReplicaStageWalWorker {
+    tx: std::sync::mpsc::SyncSender<StageWalMsg>,
+    shared_staged_lsn: Arc<std::sync::atomic::AtomicU64>,
+    has_error: Arc<std::sync::atomic::AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl ReplicaStageWalWorker {
+    #[allow(clippy::too_many_arguments)]
+    fn start(
+        runtime: RedDBRuntime,
+        wal: Arc<parking_lot::Mutex<super::impl_primary_replica_file::ReplicaStageWal>>,
+        pipelined_tx: std::sync::mpsc::SyncSender<StageApplyMsg>,
+        shared_applied_lsn: Arc<std::sync::atomic::AtomicU64>,
+        shared_safe_reset_lsn: Arc<std::sync::atomic::AtomicU64>,
+        health_publisher: ReplicaHealthPublisher,
+        initial_staged_lsn: u64,
+    ) -> Option<Self> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<StageWalMsg>(64);
+        let shared_staged_lsn = Arc::new(std::sync::atomic::AtomicU64::new(initial_staged_lsn));
+        let has_error = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_staged = Arc::clone(&shared_staged_lsn);
+        let worker_has_error = Arc::clone(&has_error);
+        let join = std::thread::Builder::new()
+            .name("reddb-replica-stage-wal".to_string())
+            .spawn(move || {
+                const MAX_STAGE_COALESCE_RECORDS: usize = 512;
+                let mut failed = false;
+                let mut worker_error: Option<String> = None;
+                let mut deferred_msg: Option<StageWalMsg> = None;
+                let mut truncate_on_exit = false;
+
+                loop {
+                    let msg = match deferred_msg.take() {
+                        Some(msg) => msg,
+                        None => match rx.recv() {
+                            Ok(msg) => msg,
+                            Err(_) => break,
+                        },
+                    };
+                    match msg {
+                        StageWalMsg::Append {
+                            mut decoded_changes,
+                            mut raw_records,
+                            mut stage_terms,
+                            mut batch_max_lsn,
+                            mut primary_lsn,
+                            mut oldest_available_lsn,
+                            mut ack_tx,
+                        } => {
+                            let mut pending_drain = None;
+                            let mut saw_shutdown = false;
+                            while !failed && raw_records.len() < MAX_STAGE_COALESCE_RECORDS {
+                                match rx.try_recv() {
+                                    Ok(StageWalMsg::Append {
+                                        decoded_changes: more_decoded,
+                                        raw_records: more_raw,
+                                        stage_terms: more_terms,
+                                        batch_max_lsn: more_max,
+                                        primary_lsn: more_primary,
+                                        oldest_available_lsn: more_oldest,
+                                        ack_tx: more_ack,
+                                    }) => {
+                                        let compatible = decoded_changes.is_some()
+                                            == more_decoded.is_some()
+                                            && raw_records.len().saturating_add(more_raw.len())
+                                                <= MAX_STAGE_COALESCE_RECORDS;
+                                        if !compatible {
+                                            deferred_msg = Some(StageWalMsg::Append {
+                                                decoded_changes: more_decoded,
+                                                raw_records: more_raw,
+                                                stage_terms: more_terms,
+                                                batch_max_lsn: more_max,
+                                                primary_lsn: more_primary,
+                                                oldest_available_lsn: more_oldest,
+                                                ack_tx: more_ack,
+                                            });
+                                            break;
+                                        }
+                                        if let (Some(dst), Some(src)) =
+                                            (decoded_changes.as_mut(), more_decoded)
+                                        {
+                                            dst.extend(src);
+                                        }
+                                        raw_records.extend(more_raw);
+                                        stage_terms.extend(more_terms);
+                                        batch_max_lsn = batch_max_lsn.max(more_max);
+                                        primary_lsn = primary_lsn.max(more_primary);
+                                        oldest_available_lsn =
+                                            more_oldest.or(oldest_available_lsn);
+                                        ack_tx = more_ack;
+                                    }
+                                    Ok(StageWalMsg::Drain(reply)) => {
+                                        pending_drain = Some(reply);
+                                        break;
+                                    }
+                                    Ok(StageWalMsg::Shutdown { truncate_if_clean }) => {
+                                        saw_shutdown = true;
+                                        truncate_on_exit = truncate_if_clean;
+                                        break;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            if !failed {
+                                let safe_reset =
+                                    shared_safe_reset_lsn.load(AtomicOrdering::Acquire);
+                                let stage_res = {
+                                    let mut guard = wal.lock();
+                                    guard.rewind_before_write_if_caught_up(safe_reset);
+                                    let refs: Vec<(u64, u64, &[u8])> = raw_records
+                                        .iter()
+                                        .zip(stage_terms.iter())
+                                        .map(|((lsn, data), &term)| (*lsn, term, data.as_slice()))
+                                        .collect();
+                                    guard.append_batch_and_sync(&refs)
+                                };
+                                match stage_res {
+                                    Ok((staged_lsn, stage_start_offset, stage_end_offset)) => {
+                                        let durable_lsn = staged_lsn.max(batch_max_lsn);
+                                        worker_staged.store(durable_lsn, AtomicOrdering::Release);
+                                        let applied_so_far =
+                                            shared_applied_lsn.load(AtomicOrdering::Acquire);
+                                        let apply_errors = runtime.replica_apply_error_counts();
+                                        let apply_errors_total = apply_errors
+                                            .iter()
+                                            .map(|(_, count)| *count)
+                                            .sum::<u64>();
+                                        let divergence_total = apply_errors
+                                            .iter()
+                                            .find(|(kind, _)| {
+                                                matches!(
+                                                    kind,
+                                                    crate::replication::logical::ApplyErrorKind::Divergence
+                                                )
+                                            })
+                                            .map(|(_, count)| *count)
+                                            .unwrap_or(0);
+                                        let ack_frame = crate::grpc::proto::WalStreamBidiRequest {
+                                            open: None,
+                                            ack: Some(crate::grpc::proto::WalStreamBidiAck {
+                                                applied_lsn: applied_so_far,
+                                                durable_lsn,
+                                                apply_errors_total,
+                                                divergence_total,
+                                            }),
+                                        };
+                                        let ack_ok = match ack_tx.try_send(ack_frame) {
+                                            Ok(()) => true,
+                                            Err(tokio::sync::mpsc::error::TrySendError::Full(
+                                                frame,
+                                            )) => ack_tx.blocking_send(frame).is_ok(),
+                                            Err(tokio::sync::mpsc::error::TrySendError::Closed(
+                                                _,
+                                            )) => false,
+                                        };
+                                        let apply_msg = StageApplyMsg::Batch {
+                                            decoded_changes,
+                                            raw_records,
+                                            stage_start_offset,
+                                            stage_end_offset,
+                                            primary_lsn,
+                                            oldest_available_lsn,
+                                            bidi_ack_tx: Some(ack_tx),
+                                        };
+                                        if pipelined_tx.send(apply_msg).is_err() {
+                                            failed = true;
+                                            worker_error =
+                                                Some("replica Stage-2 applier disconnected".into());
+                                            worker_has_error.store(true, AtomicOrdering::Release);
+                                        } else if !ack_ok {
+                                            failed = true;
+                                            worker_error =
+                                                Some("primary bidi ACK stream closed".into());
+                                            worker_has_error.store(true, AtomicOrdering::Release);
+                                        } else {
+                                            health_publisher.publish();
+                                        }
+                                    }
+                                    Err(err) => {
+                                        failed = true;
+                                        worker_error = Some(format!(
+                                            "failed to persist replica stage WAL: {err}"
+                                        ));
+                                        worker_has_error.store(true, AtomicOrdering::Release);
+                                    }
+                                }
+                            }
+                            if let Some(reply) = pending_drain {
+                                let err = worker_error.take();
+                                worker_has_error.store(false, AtomicOrdering::Release);
+                                failed = false;
+                                let _ = reply.send(match err {
+                                    Some(msg) => Err(msg),
+                                    None => Ok(worker_staged.load(AtomicOrdering::Acquire)),
+                                });
+                            }
+                            if saw_shutdown {
+                                break;
+                            }
+                        }
+                        StageWalMsg::Drain(reply) => {
+                            let err = worker_error.take();
+                            worker_has_error.store(false, AtomicOrdering::Release);
+                            failed = false;
+                            let _ = reply.send(match err {
+                                Some(msg) => Err(msg),
+                                None => Ok(worker_staged.load(AtomicOrdering::Acquire)),
+                            });
+                        }
+                        StageWalMsg::Shutdown { truncate_if_clean } => {
+                            truncate_on_exit = truncate_if_clean;
+                            break;
+                        }
+                    }
+                }
+                if truncate_on_exit && !failed {
+                    let safe_reset = shared_safe_reset_lsn.load(AtomicOrdering::Acquire);
+                    let mut guard = wal.lock();
+                    if safe_reset >= worker_staged.load(AtomicOrdering::Acquire) {
+                        let _ = guard.truncate_all();
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self {
+            tx,
+            shared_staged_lsn,
+            has_error,
+            join: Some(join),
+        })
+    }
+
+    fn has_error(&self) -> bool {
+        self.has_error.load(AtomicOrdering::Acquire)
+    }
+
+    async fn drain(&self) -> Result<u64, String> {
+        let tx = self.tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+            if tx.send(StageWalMsg::Drain(reply_tx)).is_err() {
+                return Err("replica Stage-1 WAL worker stopped".to_string());
+            }
+            reply_rx
+                .recv()
+                .unwrap_or_else(|_| Err("replica Stage-1 WAL worker dropped".to_string()))
+        })
+        .await
+        .unwrap_or_else(|err| Err(err.to_string()))
+    }
+
+    async fn shutdown(mut self, truncate_if_clean: bool) {
+        let _ = self.tx.send(StageWalMsg::Shutdown { truncate_if_clean });
+        if let Some(join) = self.join.take() {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = join.join();
+            })
+            .await;
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
 enum StageApplyMsg {
     Batch {
         /// Optional pre-decoded changes (populated only for legacy JSON records;
@@ -286,6 +602,7 @@ enum StageApplyMsg {
 struct PipelinedReplicaApplier {
     tx: std::sync::mpsc::SyncSender<StageApplyMsg>,
     shared_applied_lsn: Arc<std::sync::atomic::AtomicU64>,
+    shared_safe_reset_lsn: Arc<std::sync::atomic::AtomicU64>,
     last_error: Arc<parking_lot::Mutex<Option<String>>>,
     join: Option<std::thread::JoinHandle<()>>,
 }
@@ -297,13 +614,15 @@ impl PipelinedReplicaApplier {
         replica_id: String,
         applier: Arc<parking_lot::Mutex<LogicalChangeApplier>>,
         replayed_wal: Arc<parking_lot::Mutex<Option<ReplicaReplayWatermark>>>,
-        stage_wal: Arc<parking_lot::Mutex<super::impl_primary_replica_file::ReplicaStageWal>>,
         initial_applied_lsn: u64,
     ) -> Option<Self> {
         let (tx, rx) = std::sync::mpsc::sync_channel::<StageApplyMsg>(512);
         let shared_applied_lsn = Arc::new(std::sync::atomic::AtomicU64::new(initial_applied_lsn));
+        let shared_safe_reset_lsn =
+            Arc::new(std::sync::atomic::AtomicU64::new(initial_applied_lsn));
         let last_error = Arc::new(parking_lot::Mutex::new(None::<String>));
         let worker_applied = Arc::clone(&shared_applied_lsn);
+        let worker_safe_reset = Arc::clone(&shared_safe_reset_lsn);
         let worker_error = Arc::clone(&last_error);
         let join = std::thread::Builder::new()
             .name("reddb-replica-apply".to_string())
@@ -419,12 +738,10 @@ impl PipelinedReplicaApplier {
                         }
                     }
                     if !*has_buffered_relay {
-                        if let Some(mut wal) = stage_wal.try_lock() {
-                            let _ = wal.maybe_reset_if_caught_up(
-                                *current_applied,
-                                *materialized_relay_lsn,
-                            );
-                        }
+                        worker_safe_reset.fetch_max(
+                            (*current_applied).min(*materialized_relay_lsn),
+                            AtomicOrdering::Release,
+                        );
                     }
                     Ok(())
                 };
@@ -627,9 +944,9 @@ impl PipelinedReplicaApplier {
                                     }
                                 }
                                 if !has_buffered_relay {
-                                    let _ = stage_wal.lock().maybe_reset_if_caught_up(
-                                        current_applied,
-                                        materialized_relay_lsn,
+                                    worker_safe_reset.fetch_max(
+                                        current_applied.min(materialized_relay_lsn),
+                                        AtomicOrdering::Release,
                                     );
                                 }
                                 let err = worker_error.lock().take();
@@ -653,9 +970,9 @@ impl PipelinedReplicaApplier {
                                 }
                             }
                             if !has_buffered_relay {
-                                let _ = stage_wal.lock().maybe_reset_if_caught_up(
-                                    current_applied,
-                                    materialized_relay_lsn,
+                                worker_safe_reset.fetch_max(
+                                    current_applied.min(materialized_relay_lsn),
+                                    AtomicOrdering::Release,
                                 );
                             }
                             let err = worker_error.lock().take();
@@ -674,13 +991,17 @@ impl PipelinedReplicaApplier {
                     }
                 }
                 if !failed && materialized_relay_lsn >= current_applied {
-                    let _ = stage_wal.lock().truncate_all();
+                    worker_safe_reset.fetch_max(
+                        current_applied.min(materialized_relay_lsn),
+                        AtomicOrdering::Release,
+                    );
                 }
             })
             .ok()?;
         Some(Self {
             tx,
             shared_applied_lsn,
+            shared_safe_reset_lsn,
             last_error,
             join: Some(join),
         })
@@ -2505,6 +2826,7 @@ impl RedDBRuntime {
                     self.inner.replica_apply_metrics.clone(),
                 ),
             ));
+            let health_writer = ReplicaHealthWriter::start(self.clone());
             let stage_wal = if std::env::var(REPLICA_LOOP_CRASH_ENV).is_err() {
                 self.replica_stage_wal_path(&replica_id)
                     .and_then(|path| {
@@ -2515,16 +2837,27 @@ impl RedDBRuntime {
             } else {
                 None
             };
-            let mut pipelined_applier = stage_wal.as_ref().and_then(|wal| {
+            let mut pipelined_applier = stage_wal.as_ref().and_then(|_| {
                 PipelinedReplicaApplier::start(
                     self.clone(),
                     replica_id.clone(),
                     Arc::clone(&shared_applier),
                     Arc::clone(&shared_replayed_wal),
-                    Arc::clone(wal),
                     since_lsn,
                 )
             });
+            let mut stage_wal_worker = match (stage_wal.as_ref(), pipelined_applier.as_ref()) {
+                (Some(wal), Some(pipelined)) => ReplicaStageWalWorker::start(
+                    self.clone(),
+                    Arc::clone(wal),
+                    pipelined.tx.clone(),
+                    Arc::clone(&pipelined.shared_applied_lsn),
+                    Arc::clone(&pipelined.shared_safe_reset_lsn),
+                    health_writer.publisher(),
+                    since_lsn,
+                ),
+                _ => None,
+            };
             let mut has_pipelined_inflight = false;
             // Register the replica and publish a healthy link state before
             // entering the 30-second tail-follow wait on an empty primary.
@@ -2547,7 +2880,6 @@ impl RedDBRuntime {
             let mut prefetched = None;
             let mut relay_files = tokio::task::JoinSet::new();
             let mut has_buffered_relay = false;
-            let health_writer = ReplicaHealthWriter::start(self.clone());
             let persist_health_with_catchup =
                 |state: &str, message: &str, primary_lsn, oldest_lsn, catchup| {
                     health_writer.discard_pending();
@@ -2595,6 +2927,26 @@ impl RedDBRuntime {
                     }
                 };
                 if let Err(error) = &pull_result {
+                    if has_pipelined_inflight {
+                        if let Some(ref sw) = stage_wal_worker {
+                            if let Ok(durable) = sw.drain().await {
+                                since_lsn = durable;
+                            } else {
+                                since_lsn = sw.shared_staged_lsn.load(AtomicOrdering::Acquire);
+                            }
+                        }
+                        if let Some(ref pipelined) = pipelined_applier {
+                            match pipelined.drain().await {
+                                Ok(applied) => {
+                                    since_lsn = since_lsn.max(applied);
+                                }
+                                Err(_) => {
+                                    since_lsn = self.config_u64("replication.last_applied_lsn", 0);
+                                }
+                            }
+                        }
+                        has_pipelined_inflight = false;
+                    }
                     active_stream = None;
                     await_data = false;
                     persist_health(
@@ -2657,6 +3009,9 @@ impl RedDBRuntime {
                         }
                         if chunk.needs_rebootstrap {
                             if has_pipelined_inflight {
+                                if let Some(ref sw) = stage_wal_worker {
+                                    let _ = sw.drain().await;
+                                }
                                 if let Some(ref pipelined) = pipelined_applier {
                                     let _ = pipelined.drain().await;
                                 }
@@ -2709,8 +3064,14 @@ impl RedDBRuntime {
                                 .await
                                 {
                                     Ok(Ok(outcome)) => {
+                                        if let Some(ref sw) = stage_wal_worker {
+                                            let _ = sw.drain().await;
+                                        }
                                         if let Some(old) = pipelined_applier.take() {
                                             old.shutdown().await;
+                                        }
+                                        if let Some(old_sw) = stage_wal_worker.take() {
+                                            old_sw.shutdown(false).await;
                                         }
                                         since_lsn = outcome.checkpoint_lsn;
                                         installed_snapshot_token = outcome.snapshot_token;
@@ -2730,9 +3091,22 @@ impl RedDBRuntime {
                                                 replica_id.clone(),
                                                 Arc::clone(&shared_applier),
                                                 Arc::clone(&shared_replayed_wal),
-                                                Arc::clone(wal),
                                                 since_lsn,
                                             );
+                                            stage_wal_worker =
+                                                pipelined_applier.as_ref().and_then(|pipelined| {
+                                                    ReplicaStageWalWorker::start(
+                                                        self.clone(),
+                                                        Arc::clone(wal),
+                                                        pipelined.tx.clone(),
+                                                        Arc::clone(&pipelined.shared_applied_lsn),
+                                                        Arc::clone(
+                                                            &pipelined.shared_safe_reset_lsn,
+                                                        ),
+                                                        health_writer.publisher(),
+                                                        since_lsn,
+                                                    )
+                                                });
                                         }
                                         has_pipelined_inflight = false;
                                         persist_health_with_catchup(
@@ -2863,8 +3237,14 @@ impl RedDBRuntime {
                                 .await
                                 {
                                     Ok(Ok(outcome)) => {
+                                        if let Some(ref sw) = stage_wal_worker {
+                                            let _ = sw.drain().await;
+                                        }
                                         if let Some(old) = pipelined_applier.take() {
                                             old.shutdown().await;
+                                        }
+                                        if let Some(old_sw) = stage_wal_worker.take() {
+                                            old_sw.shutdown(false).await;
                                         }
                                         since_lsn = outcome.checkpoint_lsn;
                                         installed_snapshot_token = outcome.snapshot_token;
@@ -2884,9 +3264,22 @@ impl RedDBRuntime {
                                                 replica_id.clone(),
                                                 Arc::clone(&shared_applier),
                                                 Arc::clone(&shared_replayed_wal),
-                                                Arc::clone(wal),
                                                 since_lsn,
                                             );
+                                            stage_wal_worker =
+                                                pipelined_applier.as_ref().and_then(|pipelined| {
+                                                    ReplicaStageWalWorker::start(
+                                                        self.clone(),
+                                                        Arc::clone(wal),
+                                                        pipelined.tx.clone(),
+                                                        Arc::clone(&pipelined.shared_applied_lsn),
+                                                        Arc::clone(
+                                                            &pipelined.shared_safe_reset_lsn,
+                                                        ),
+                                                        health_writer.publisher(),
+                                                        since_lsn,
+                                                    )
+                                                });
                                         }
                                         has_pipelined_inflight = false;
                                         persist_health(
@@ -3019,11 +3412,41 @@ impl RedDBRuntime {
                             .as_ref()
                             .and_then(|s| s.bidi_ack_tx.clone());
                         if !chunk.records.is_empty() {
-                            if let (Some(wal), Some(pipelined), Some(ack_tx)) = (
-                                stage_wal.as_ref(),
+                            if let (Some(sw), Some(pipelined), Some(ack_tx)) = (
+                                stage_wal_worker.as_ref(),
                                 pipelined_applier.as_ref(),
                                 wal_first_ack_tx,
                             ) {
+                                if sw.has_error() {
+                                    let drain_res = sw.drain().await;
+                                    let _ = pipelined.drain().await;
+                                    since_lsn = sw
+                                        .shared_staged_lsn
+                                        .load(AtomicOrdering::Acquire)
+                                        .max(self.config_u64("replication.last_applied_lsn", 0));
+                                    has_pipelined_inflight = false;
+                                    active_stream = None;
+                                    prefetched = None;
+                                    let err_msg = drain_res
+                                        .err()
+                                        .unwrap_or_else(|| "replica stage WAL error".to_string());
+                                    persist_health(
+                                        "relay_error",
+                                        &err_msg,
+                                        current_lsn,
+                                        oldest_available_lsn,
+                                    );
+                                    if !cancellable_sleep(
+                                        std::time::Duration::from_millis(poll_ms),
+                                        &stopped,
+                                        &shutdown_notify,
+                                    )
+                                    .await
+                                    {
+                                        break 'replay;
+                                    }
+                                    continue 'replay;
+                                }
                                 let validated_plain = if pipelined.last_error.lock().is_none() {
                                     let current_term = self.current_replication_term();
                                     let range_authority = self
@@ -3118,116 +3541,70 @@ impl RedDBRuntime {
                                         .into_iter()
                                         .map(|r| (r.lsn, r.data))
                                         .collect();
-                                    // Dedicated 2-thread `reddb-replica-io` runtime: use
-                                    // `block_in_place` so Worker 1 keeps driving Tonic HTTP/2
-                                    // while Worker 2 performs the fixed-extent in-place
-                                    // `wal_stage.bin` `fdatasync` with zero `spawn_blocking`
-                                    // thread-pool hop latency.
-                                    let stage_res = tokio::task::block_in_place(|| {
-                                        let refs: Vec<(u64, u64, &[u8])> = raw_records
-                                            .iter()
-                                            .zip(stage_terms.iter())
-                                            .map(|((lsn, data), &term)| {
-                                                (*lsn, term, data.as_slice())
+                                    // Hand off to dedicated `reddb-replica-stage-wal`
+                                    // worker (`B-38`) so HTTP/2 chunk reads keep
+                                    // pipelining without `block_in_place` stalls while
+                                    // concurrent batches group-commit on `wal_stage.bin`.
+                                    let msg = StageWalMsg::Append {
+                                        decoded_changes,
+                                        raw_records,
+                                        stage_terms,
+                                        batch_max_lsn,
+                                        primary_lsn,
+                                        oldest_available_lsn,
+                                        ack_tx,
+                                    };
+                                    let enqueued = match sw.tx.try_send(msg) {
+                                        Ok(()) => true,
+                                        Err(std::sync::mpsc::TrySendError::Full(msg)) => {
+                                            let tx_bg = sw.tx.clone();
+                                            tokio::task::spawn_blocking(move || {
+                                                tx_bg.send(msg).is_ok()
                                             })
-                                            .collect();
-                                        wal.lock().append_batch_and_sync(&refs)
-                                    });
-                                    match stage_res {
-                                        Ok((staged_lsn, stage_start_offset, stage_end_offset)) => {
-                                            let durable_lsn = staged_lsn.max(batch_max_lsn);
-                                            let applied_so_far = pipelined
-                                                .shared_applied_lsn
-                                                .load(AtomicOrdering::Acquire);
-                                            since_lsn = durable_lsn;
-                                            pending_ack_lsn = Some(durable_lsn);
-                                            let ack_res = acknowledge_replica_cursor(
-                                                &mut client,
-                                                &request_auth,
-                                                self,
-                                                &replica_id,
-                                                applied_so_far,
-                                                durable_lsn,
-                                                Some(&ack_tx),
-                                            )
-                                            .await;
-                                            let msg = StageApplyMsg::Batch {
-                                                decoded_changes,
-                                                raw_records,
-                                                stage_start_offset,
-                                                stage_end_offset,
-                                                primary_lsn,
-                                                oldest_available_lsn,
-                                                bidi_ack_tx: Some(ack_tx),
-                                            };
-                                            match pipelined.tx.try_send(msg) {
-                                                Ok(()) => {
-                                                    has_pipelined_inflight = true;
-                                                }
-                                                Err(std::sync::mpsc::TrySendError::Full(msg)) => {
-                                                    let tx_bg = pipelined.tx.clone();
-                                                    let _ = tokio::task::spawn_blocking(move || {
-                                                        let _ = tx_bg.send(msg);
-                                                    })
-                                                    .await;
-                                                    has_pipelined_inflight = true;
-                                                }
-                                                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
-                                                    active_stream = None;
-                                                }
-                                            }
-                                            if ack_res.is_ok() {
-                                                pending_ack_lsn = None;
-                                                health_writer.publish();
-                                                continue 'replay;
-                                            }
-                                            active_stream = None;
-                                            persist_health(
-                                                "ack_error",
-                                                "primary ack_replica_lsn request failed",
-                                                current_lsn,
-                                                oldest_available_lsn,
-                                            );
-                                            if !cancellable_sleep(
-                                                std::time::Duration::from_millis(poll_ms),
-                                                &stopped,
-                                                &shutdown_notify,
-                                            )
                                             .await
-                                            {
-                                                break 'replay;
-                                            }
-                                            continue 'replay;
+                                            .unwrap_or(false)
                                         }
-                                        Err(err) => {
-                                            active_stream = None;
-                                            prefetched = None;
-                                            persist_health(
-                                                "relay_error",
-                                                &format!(
-                                                    "failed to persist replica stage WAL: {err}"
-                                                ),
-                                                current_lsn,
-                                                oldest_available_lsn,
-                                            );
-                                            if !cancellable_sleep(
-                                                std::time::Duration::from_millis(poll_ms),
-                                                &stopped,
-                                                &shutdown_notify,
-                                            )
-                                            .await
-                                            {
-                                                break 'replay;
-                                            }
-                                            continue 'replay;
+                                        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                                            false
                                         }
+                                    };
+                                    if enqueued {
+                                        since_lsn = batch_max_lsn;
+                                        has_pipelined_inflight = true;
+                                        continue 'replay;
                                     }
+                                    active_stream = None;
+                                    prefetched = None;
+                                    if !cancellable_sleep(
+                                        std::time::Duration::from_millis(poll_ms),
+                                        &stopped,
+                                        &shutdown_notify,
+                                    )
+                                    .await
+                                    {
+                                        break 'replay;
+                                    }
+                                    continue 'replay;
                                 }
                             }
                         }
-                        // Barrier: drain any in-flight Stage-2 batches before executing
-                        // a non-plain op (DDL / Transaction / Refresh / error / idle sync).
+                        // Barrier: drain Stage-1 WAL worker FIRST, then Stage-2
+                        // applier before executing a non-plain op (DDL /
+                        // Transaction / Refresh / error / idle sync).
                         if has_pipelined_inflight {
+                            let mut stage_err = None;
+                            if let Some(ref sw) = stage_wal_worker {
+                                match sw.drain().await {
+                                    Ok(staged) => {
+                                        since_lsn = staged;
+                                    }
+                                    Err(err) => {
+                                        stage_err = Some(err);
+                                        since_lsn =
+                                            sw.shared_staged_lsn.load(AtomicOrdering::Acquire);
+                                    }
+                                }
+                            }
                             if let Some(ref pipelined) = pipelined_applier {
                                 match pipelined.drain().await {
                                     Ok(applied) => {
@@ -3244,6 +3621,26 @@ impl RedDBRuntime {
                                 }
                             }
                             has_pipelined_inflight = false;
+                            if let Some(err) = stage_err {
+                                active_stream = None;
+                                prefetched = None;
+                                persist_health(
+                                    "relay_error",
+                                    &err,
+                                    current_lsn,
+                                    oldest_available_lsn,
+                                );
+                                if !cancellable_sleep(
+                                    std::time::Duration::from_millis(poll_ms),
+                                    &stopped,
+                                    &shutdown_notify,
+                                )
+                                .await
+                                {
+                                    break 'replay;
+                                }
+                                continue 'replay;
+                            }
                         }
                         if !chunk.records.is_empty() {
                             // One durable relay slot per replica. A later commit may
@@ -3780,8 +4177,14 @@ impl RedDBRuntime {
                     }
                 }
             }
+            if let Some(ref sw) = stage_wal_worker {
+                let _ = sw.drain().await;
+            }
             if let Some(pipelined) = pipelined_applier.take() {
                 pipelined.shutdown().await;
+            }
+            if let Some(sw) = stage_wal_worker.take() {
+                sw.shutdown(true).await;
             }
             while let Some(result) = relay_files.join_next().await {
                 let _ = result;

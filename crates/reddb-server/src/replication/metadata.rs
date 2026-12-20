@@ -25,19 +25,37 @@ pub(crate) fn read(store: &UnifiedStore, key: &str) -> io::Result<Option<Vec<u8>
 }
 
 pub(crate) fn write(store: &UnifiedStore, key: &str, bytes: &[u8]) -> io::Result<()> {
+    write_many(store, &[(key, bytes)])
+}
+
+/// Persist multiple replication control metadata records in ONE `.rdb` WAL
+/// commit + ONE `sync_control_metadata()` barrier under `vault_publication_lock`
+/// (`B-38` / `M-07` Part 7B).
+pub(crate) fn write_many(store: &UnifiedStore, entries: &[(&str, &[u8])]) -> io::Result<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
     if UnifiedStore::deferred_store_wal_capture_active() {
         return Err(io::Error::other(
             "replication control metadata cannot join an uncommitted transaction",
         ));
     }
     let _publication = store.vault_publication_lock.lock();
-    timeline_crash_point(key, "timeline_before_wal");
-    store
-        .try_set_storage_metadata_value(key, reddb_types::Value::Blob(bytes.to_vec()))
-        .map_err(io::Error::other)?;
-    timeline_crash_point(key, "timeline_after_wal");
+    for &(key, _) in entries {
+        timeline_crash_point(key, "timeline_before_wal");
+    }
+    for &(key, bytes) in entries {
+        store
+            .try_set_storage_metadata_value(key, reddb_types::Value::Blob(bytes.to_vec()))
+            .map_err(io::Error::other)?;
+    }
+    for &(key, _) in entries {
+        timeline_crash_point(key, "timeline_after_wal");
+    }
     store.sync_control_metadata().map_err(io::Error::other)?;
-    timeline_crash_point(key, "timeline_after_sync");
+    for &(key, _) in entries {
+        timeline_crash_point(key, "timeline_after_sync");
+    }
     Ok(())
 }
 

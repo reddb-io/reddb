@@ -153,6 +153,35 @@ impl LiveClusterCoordinator {
         })
     }
 
+    /// Non-blocking check for whether this receiving node still has at least
+    /// one non-displaced incomplete range snapshot install (`B-37`).
+    pub(super) fn has_active_incomplete_snapshot_installs(&self) -> bool {
+        let Some(state) = self.snapshot_installs.state.try_read() else {
+            return true;
+        };
+        if state.pending.is_empty() {
+            return false;
+        }
+        let Some(catalog) = self.catalog.try_read() else {
+            return true;
+        };
+        let Some(mirrors) = self.range_mirrors.try_lock() else {
+            return true;
+        };
+        state.pending.iter().any(|(collection, ranges)| {
+            let Ok(coll_id) = CollectionId::new(collection) else {
+                return !ranges.is_empty();
+            };
+            ranges.keys().any(|&id| {
+                let displaced = catalog
+                    .range(&coll_id, RangeId::new(id))
+                    .is_some_and(|range| range.role_of(&self.local_identity) == RangeRole::NoCopy)
+                    && !mirrors.contains_key(&(collection.clone(), id));
+                !displaced
+            })
+        })
+    }
+
     pub(crate) fn collection_read_generation(&self, collection: &str) -> ReadGeneration {
         let state = self.snapshot_installs.state.read();
         ReadGeneration {
