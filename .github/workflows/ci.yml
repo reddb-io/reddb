@@ -362,8 +362,9 @@ jobs:
         run: cargo test --locked -p reddb-io-client --features redwire --test conformance redwire
       - name: Run Rust client router, remote routing, causal fail-closed, and topology E2E regressions
         run: |
+          cargo test --locked -p reddb-io-wire --lib sql_routing
           cargo test --locked -p reddb-io-client --all-features --lib router
-          cargo test --locked -p reddb-io-client --all-features --test remote_routing --test causal_fail_closed --test topology_e2e
+          cargo test --locked -p reddb-io-client --all-features --test remote_routing --test causal_fail_closed --test topology_e2e --test b68_kv_replica_routing
 
   docs-matrix:
     # Issue #568 — public docs (README, docs/legacy/query/*.md, driver READMEs) are
