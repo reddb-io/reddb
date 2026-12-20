@@ -816,17 +816,17 @@ pub struct PrimaryReplication {
     // Serving a replica must make progress while every query worker waits for its ACK.
     pub(crate) wal_read_admission: crate::transport::execution_admission::ExecutionAdmission,
     metadata_store: Option<Arc<crate::storage::unified::UnifiedStore>>,
-    metadata_error: Mutex<Option<String>>,
+    metadata_error: Arc<Mutex<Option<String>>>,
     slot_path: Option<PathBuf>,
     slot_catalog_path: Option<PathBuf>,
     primary_replica_file_plan: Option<reddb_file::PrimaryReplicaFilePlan>,
     wal_append_cache: Arc<Mutex<reddb_file::PrimaryWalAppendCache>>,
     pinned_snapshots: Mutex<HashMap<String, Arc<PinnedReplicationSnapshot>>>,
     primary_replica_wal_lock: Arc<Mutex<()>>,
-    slots: RwLock<BTreeMap<String, ReplicationSlot>>,
-    slots_dirty: std::sync::atomic::AtomicBool,
-    slots_last_persisted_lsn: std::sync::atomic::AtomicU64,
-    slots_last_persisted_unix_ms: std::sync::atomic::AtomicU64,
+    slots: Arc<RwLock<BTreeMap<String, ReplicationSlot>>>,
+    slots_dirty: Arc<std::sync::atomic::AtomicBool>,
+    slots_last_persisted_lsn: Arc<std::sync::atomic::AtomicU64>,
+    slots_last_persisted_unix_ms: Arc<std::sync::atomic::AtomicU64>,
     last_pruned_wal_segment: std::sync::atomic::AtomicU64,
     last_spool_pruned_lsn: std::sync::atomic::AtomicU64,
     pg_slots: parking_lot::Mutex<pg_slots::PgSlots>,
@@ -907,7 +907,7 @@ impl Drop for ActiveWalStreamGuard {
     }
 }
 
-const PRIMARY_PROJECTION_SYNC_BATCH: u64 = 256;
+const PRIMARY_PROJECTION_SYNC_BATCH: u64 = 512;
 
 enum ProjectionMsg {
     Append(Vec<(u64, Arc<[u8]>)>),
@@ -915,6 +915,10 @@ enum ProjectionMsg {
         sync_disk: bool,
         reply: std::sync::mpsc::SyncSender<io::Result<()>>,
     },
+    /// Offloaded dirty replication-slot catalog flush so `StreamWalBidi` inline
+    /// ACK processing on the Tokio HTTP/2 reactor never blocks behind
+    /// `vault_publication_lock` + `.rdb` `fdatasync` (`M-07` Part 7).
+    FlushSlots,
     Shutdown,
 }
 
@@ -1133,7 +1137,7 @@ impl PrimaryReplication {
             wal_read_admission: crate::transport::execution_admission::ExecutionAdmission::for_host(
             ),
             metadata_store: None,
-            metadata_error: Mutex::new(None),
+            metadata_error: Arc::new(Mutex::new(None)),
             slot_path,
             slot_catalog_path,
             primary_replica_file_plan,
@@ -1141,12 +1145,12 @@ impl PrimaryReplication {
             pinned_snapshots: Mutex::new(HashMap::new()),
             primary_replica_wal_lock: Arc::new(Mutex::new(())),
             pg_slots: Default::default(),
-            slots: RwLock::new(slots),
-            slots_dirty: std::sync::atomic::AtomicBool::new(false),
-            slots_last_persisted_lsn: std::sync::atomic::AtomicU64::new(0),
-            slots_last_persisted_unix_ms: std::sync::atomic::AtomicU64::new(
+            slots: Arc::new(RwLock::new(slots)),
+            slots_dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            slots_last_persisted_lsn: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            slots_last_persisted_unix_ms: Arc::new(std::sync::atomic::AtomicU64::new(
                 u64::try_from(now_ms).unwrap_or(u64::MAX),
-            ),
+            )),
             last_pruned_wal_segment: std::sync::atomic::AtomicU64::new(0),
             last_spool_pruned_lsn: std::sync::atomic::AtomicU64::new(0),
             // Legacy JSON cannot encode a timeline. Native catalogs are
@@ -1184,13 +1188,13 @@ impl PrimaryReplication {
         if let Some(bytes) = &stored_catalog {
             let catalog =
                 reddb_file::ReplicationSlotCatalog::decode(bytes).map_err(io::Error::other)?;
-            primary.slots = RwLock::new(
+            primary.slots = Arc::new(RwLock::new(
                 catalog
                     .slots
                     .into_iter()
                     .map(|slot| (slot.replica_id.clone(), slot))
                     .collect(),
-            );
+            ));
         } else {
             // Validate legacy sources before importing. An unreadable source
             // must not silently become an empty authoritative catalog.
@@ -1387,6 +1391,14 @@ impl PrimaryReplication {
             .as_ref()
             .map(|plan| plan.root.clone());
         let metadata_store = self.metadata_store.clone();
+        let metadata_error = Arc::clone(&self.metadata_error);
+        let slot_path = self.slot_path.clone();
+        let slot_catalog_path = self.slot_catalog_path.clone();
+        let slots = Arc::clone(&self.slots);
+        let slots_dirty = Arc::clone(&self.slots_dirty);
+        let slots_last_persisted_lsn = Arc::clone(&self.slots_last_persisted_lsn);
+        let slots_last_persisted_unix_ms = Arc::clone(&self.slots_last_persisted_unix_ms);
+        let slot_timeline = self.slot_timeline;
         let wal_append_cache = Arc::clone(&self.wal_append_cache);
         let logical_wal_spool = self.logical_wal_spool.clone();
         let wal_lock = Arc::clone(&self.primary_replica_wal_lock);
@@ -1400,6 +1412,29 @@ impl PrimaryReplication {
         let spawn_result = std::thread::Builder::new()
             .name("reddb-primary-proj".to_string())
             .spawn(move || {
+                let flush_slots_bg = || {
+                    if !slots_dirty.load(std::sync::atomic::Ordering::Acquire) {
+                        return;
+                    }
+                    let _publication = metadata_store
+                        .as_ref()
+                        .map(|store| store.vault_publication_lock.lock());
+                    let slots_guard = slots.read().unwrap_or_else(|e| e.into_inner());
+                    if !slots_dirty.load(std::sync::atomic::Ordering::Acquire) {
+                        return;
+                    }
+                    persist_slots_with_parts(
+                        metadata_store.as_deref(),
+                        &metadata_error,
+                        slot_path.as_deref(),
+                        slot_catalog_path.as_deref(),
+                        slot_timeline,
+                        &slots_guard,
+                        &slots_dirty,
+                        &slots_last_persisted_lsn,
+                        &slots_last_persisted_unix_ms,
+                    );
+                };
                 let write_batch = |batch: &[(u64, Arc<[u8]>)],
                                    force_sync: bool|
                  -> io::Result<()> {
@@ -1408,31 +1443,13 @@ impl PrimaryReplication {
                     };
                     let record_count = batch.len() as u64;
                     let _guard = wal_lock.lock().unwrap_or_else(|error| error.into_inner());
-                    let plan_with_cache = if let Some(root) = &plan_root {
-                        let timeline = if let Some(store) = &metadata_store {
-                            let path = reddb_file::PrimaryReplicaFilePlan::new(
-                                root,
-                                reddb_file::TimelineId::initial(),
-                            )
-                            .timeline_history_path();
-                            super::metadata::timeline(store, &path)
-                                .map(|history| {
-                                    history
-                                        .current()
-                                        .unwrap_or_else(reddb_file::TimelineId::initial)
-                                })
-                                .map_err(io::Error::other)?
-                        } else {
-                            Self::primary_replica_current_timeline_for_root(root)
-                                .map_err(io::Error::other)?
-                        };
-                        Some(
-                            reddb_file::PrimaryReplicaFilePlan::new(root.clone(), timeline)
-                                .with_append_cache(Arc::clone(&wal_append_cache)),
-                        )
-                    } else {
-                        None
-                    };
+                    // Reuse fixed primary `slot_timeline` directly instead of
+                    // acquiring store metadata locks & decoding timeline on
+                    // every projection batch (`M-07` Part 7).
+                    let plan_with_cache = plan_root.as_ref().map(|root| {
+                        reddb_file::PrimaryReplicaFilePlan::new(root.clone(), slot_timeline)
+                            .with_append_cache(Arc::clone(&wal_append_cache))
+                    });
                     let entries: Vec<(u64, &[u8])> = batch
                         .iter()
                         .map(|(lsn, bytes)| (*lsn, bytes.as_ref()))
@@ -1511,6 +1528,7 @@ impl PrimaryReplication {
                                 bool,
                                 std::sync::mpsc::SyncSender<io::Result<()>>,
                             )> = None;
+                            let mut saw_flush_slots = false;
                             let mut saw_shutdown = false;
                             while coalesced.len() < 1024 {
                                 match rx.try_recv() {
@@ -1518,6 +1536,9 @@ impl PrimaryReplication {
                                     Ok(ProjectionMsg::Flush { sync_disk, reply }) => {
                                         pending_flush = Some((sync_disk, reply));
                                         break;
+                                    }
+                                    Ok(ProjectionMsg::FlushSlots) => {
+                                        saw_flush_slots = true;
                                     }
                                     Ok(ProjectionMsg::Shutdown) => {
                                         saw_shutdown = true;
@@ -1538,6 +1559,9 @@ impl PrimaryReplication {
                                 }
                                 boot_projection_reconcile_needed
                                     .store(true, std::sync::atomic::Ordering::Release);
+                            }
+                            if saw_flush_slots {
+                                flush_slots_bg();
                             }
                             if let Some((sync_disk, reply)) = pending_flush {
                                 let final_res = match res {
@@ -1575,6 +1599,9 @@ impl PrimaryReplication {
                                 Ok(())
                             };
                             let _ = reply.send(res);
+                        }
+                        ProjectionMsg::FlushSlots => {
+                            flush_slots_bg();
                         }
                         ProjectionMsg::Shutdown => break,
                     }
@@ -2542,7 +2569,20 @@ impl PrimaryReplication {
                 }
             }
             if need_persist {
-                self.flush_dirty_slots();
+                // Offload dirty slot persistence off the Tokio HTTP/2 ACK
+                // reactor whenever the background projection worker is active
+                // (`M-07` Part 7). Explicit slot reads, WAL pruning, and
+                // shutdown still flush synchronously via `flush_dirty_slots()`.
+                let offloaded = self
+                    .active_wal_streams
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    > 0
+                    && self
+                        .ensure_async_projection_tx()
+                        .is_some_and(|tx| tx.try_send(ProjectionMsg::FlushSlots).is_ok());
+                if !offloaded {
+                    self.flush_dirty_slots();
+                }
             }
             return;
         }
@@ -2876,63 +2916,17 @@ impl PrimaryReplication {
     }
 
     fn persist_slots_locked(&self, slots: &BTreeMap<String, ReplicationSlot>) {
-        let max_restart = slots
-            .values()
-            .map(|slot| slot.restart_lsn)
-            .max()
-            .unwrap_or(0);
-        let now_u64 = crate::utils::now_unix_millis();
-        if let Some(store) = &self.metadata_store {
-            let result = slots::slot_catalog_from_map(slots, self.slot_timeline)
-                .and_then(|catalog| catalog.encode())
-                .map_err(io::Error::other)
-                .and_then(|bytes| super::metadata::write(store, super::metadata::SLOTS, &bytes));
-            let mut last_error = self
-                .metadata_error
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            if let Err(error) = result {
-                *last_error = Some(error.to_string());
-                warn!(target: "reddb::replication::slots", %error,
-                    "failed to persist replication slots inside database");
-            } else {
-                *last_error = None;
-                self.slots_dirty
-                    .store(false, std::sync::atomic::Ordering::Release);
-                self.slots_last_persisted_lsn
-                    .store(max_restart, std::sync::atomic::Ordering::Release);
-                self.slots_last_persisted_unix_ms
-                    .store(now_u64, std::sync::atomic::Ordering::Release);
-            }
-            return;
-        }
-        if let Err(err) =
-            persist_replication_slots(self.slot_path.as_deref(), slots, self.slot_timeline)
-        {
-            warn!(
-                target: "reddb::replication::slots",
-                error = %err,
-                "failed to persist replication slots"
-            );
-        }
-        if let Err(err) = persist_replication_slot_catalog(
+        persist_slots_with_parts(
+            self.metadata_store.as_deref(),
+            &self.metadata_error,
+            self.slot_path.as_deref(),
             self.slot_catalog_path.as_deref(),
-            slots,
             self.slot_timeline,
-        ) {
-            warn!(
-                target: "reddb::replication::slots",
-                error = %err,
-                "failed to persist binary replication slot catalog"
-            );
-        } else {
-            self.slots_dirty
-                .store(false, std::sync::atomic::Ordering::Release);
-            self.slots_last_persisted_lsn
-                .store(max_restart, std::sync::atomic::Ordering::Release);
-            self.slots_last_persisted_unix_ms
-                .store(now_u64, std::sync::atomic::Ordering::Release);
-        }
+            slots,
+            &self.slots_dirty,
+            &self.slots_last_persisted_lsn,
+            &self.slots_last_persisted_unix_ms,
+        );
     }
 
     pub(crate) fn ensure_slot_metadata_durable(&self) -> io::Result<()> {
@@ -2945,6 +2939,64 @@ impl PrimaryReplication {
             Some(error) => Err(io::Error::other(error.clone())),
             None => Ok(()),
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persist_slots_with_parts(
+    metadata_store: Option<&crate::storage::unified::UnifiedStore>,
+    metadata_error: &Mutex<Option<String>>,
+    slot_path: Option<&Path>,
+    slot_catalog_path: Option<&Path>,
+    slot_timeline: reddb_file::TimelineId,
+    slots: &BTreeMap<String, ReplicationSlot>,
+    slots_dirty: &std::sync::atomic::AtomicBool,
+    slots_last_persisted_lsn: &std::sync::atomic::AtomicU64,
+    slots_last_persisted_unix_ms: &std::sync::atomic::AtomicU64,
+) {
+    let max_restart = slots
+        .values()
+        .map(|slot| slot.restart_lsn)
+        .max()
+        .unwrap_or(0);
+    let now_u64 = crate::utils::now_unix_millis();
+    if let Some(store) = metadata_store {
+        let result = slots::slot_catalog_from_map(slots, slot_timeline)
+            .and_then(|catalog| catalog.encode())
+            .map_err(io::Error::other)
+            .and_then(|bytes| super::metadata::write(store, super::metadata::SLOTS, &bytes));
+        let mut last_error = metadata_error
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Err(error) = result {
+            *last_error = Some(error.to_string());
+            warn!(target: "reddb::replication::slots", %error,
+                "failed to persist replication slots inside database");
+        } else {
+            *last_error = None;
+            slots_dirty.store(false, std::sync::atomic::Ordering::Release);
+            slots_last_persisted_lsn.store(max_restart, std::sync::atomic::Ordering::Release);
+            slots_last_persisted_unix_ms.store(now_u64, std::sync::atomic::Ordering::Release);
+        }
+        return;
+    }
+    if let Err(err) = persist_replication_slots(slot_path, slots, slot_timeline) {
+        warn!(
+            target: "reddb::replication::slots",
+            error = %err,
+            "failed to persist replication slots"
+        );
+    }
+    if let Err(err) = persist_replication_slot_catalog(slot_catalog_path, slots, slot_timeline) {
+        warn!(
+            target: "reddb::replication::slots",
+            error = %err,
+            "failed to persist binary replication slot catalog"
+        );
+    } else {
+        slots_dirty.store(false, std::sync::atomic::Ordering::Release);
+        slots_last_persisted_lsn.store(max_restart, std::sync::atomic::Ordering::Release);
+        slots_last_persisted_unix_ms.store(now_u64, std::sync::atomic::Ordering::Release);
     }
 }
 

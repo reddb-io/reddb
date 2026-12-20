@@ -2,34 +2,180 @@ use super::*;
 use reddb_types::encoding::hex;
 
 const DEFAULT_REPLICA_RELAY_MAX_SEGMENTS: usize = 64;
-// Keep the WAL-backed coalesced relay tail small enough to avoid O(N^2) rewrite
-// write amplification inside the WAL while still collapsing small bursts into a
-// single sealed relay segment file on disk. Stored as raw `Value::Blob` with
-// automatic C3 TOAST zstd compression (zero hex bloat).
-const COALESCED_RELAY_MAX_RECORDS: usize = 64;
-const COALESCED_RELAY_MAX_BYTES: usize = 64 * 1024;
+// Legacy non-stage coalesced WAL-backed relay cap kept small (`8` / `16 KiB`)
+// so fallback callers never suffer quadratic prefix-rewrite amplification.
+// Live `StreamWalBidi` Stage-1/Stage-2 uses O(1) 56-byte `RRP1` bookmarks into
+// the preallocated append-only `wal_stage.bin` and seals 256-record / 256 KiB
+// segments cleanly (`B-36`).
+const COALESCED_RELAY_MAX_RECORDS: usize = 8;
+const COALESCED_RELAY_MAX_BYTES: usize = 16 * 1024;
+const STAGE_RELAY_SEAL_RECORDS: u64 = 256;
+const STAGE_RELAY_SEAL_BYTES: u64 = 256 * 1024;
+const STAGE_RELAY_BOOKMARK_MAGIC: &[u8; 4] = b"RRP1";
+const STAGE_RELAY_BOOKMARK_LEN: usize = 56;
 const REPLICA_STAGE_WAL_MAGIC: &[u8; 4] = b"RRW1";
 const REPLICA_STAGE_WAL_HEADER_LEN: usize = 28;
-const REPLICA_STAGE_WAL_TRUNCATE_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024;
+const REPLICA_STAGE_WAL_PREALLOC_BYTES: u64 = 4 * 1024 * 1024;
+const REPLICA_STAGE_WAL_RESET_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024;
 
-/// Sequential append-only staging WAL written by Stage 1 (`walreceiver`) of
-/// the PG-style WAL-first replica loop (`M-07` Part 5).
+/// Compact 56-byte immutable pointer stored in `replication.relay.pending.<id>`
+/// when Stage 1 has already durably `sync_data()`'d raw `RRW1` records into
+/// `wal_stage.bin` (`B-36`). Eliminates O(N^2) growing `ReplicaRelayLogSegment`
+/// re-encoding and per-wave 64-segment manifest rewrites from Stage-2 `.rdb` WAL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct StageRelayBookmark {
+    pub timeline: u64,
+    pub start_lsn: u64,
+    pub end_lsn: u64,
+    pub stage_start_offset: u64,
+    pub stage_end_offset: u64,
+    pub record_count: u64,
+}
+
+impl StageRelayBookmark {
+    pub(super) fn encode(self) -> [u8; STAGE_RELAY_BOOKMARK_LEN] {
+        let mut out = [0u8; STAGE_RELAY_BOOKMARK_LEN];
+        out[0..4].copy_from_slice(STAGE_RELAY_BOOKMARK_MAGIC);
+        out[4..12].copy_from_slice(&self.timeline.to_le_bytes());
+        out[12..20].copy_from_slice(&self.start_lsn.to_le_bytes());
+        out[20..28].copy_from_slice(&self.end_lsn.to_le_bytes());
+        out[28..36].copy_from_slice(&self.stage_start_offset.to_le_bytes());
+        out[36..44].copy_from_slice(&self.stage_end_offset.to_le_bytes());
+        out[44..52].copy_from_slice(&self.record_count.to_le_bytes());
+        let crc = crc32fast::hash(&out[0..52]);
+        out[52..56].copy_from_slice(&crc.to_le_bytes());
+        out
+    }
+
+    pub(super) fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != STAGE_RELAY_BOOKMARK_LEN || &bytes[0..4] != STAGE_RELAY_BOOKMARK_MAGIC {
+            return None;
+        }
+        let expected_crc = u32::from_le_bytes(bytes[52..56].try_into().ok()?);
+        if crc32fast::hash(&bytes[0..52]) != expected_crc {
+            return None;
+        }
+        let timeline = u64::from_le_bytes(bytes[4..12].try_into().ok()?);
+        let start_lsn = u64::from_le_bytes(bytes[12..20].try_into().ok()?);
+        let end_lsn = u64::from_le_bytes(bytes[20..28].try_into().ok()?);
+        let stage_start_offset = u64::from_le_bytes(bytes[28..36].try_into().ok()?);
+        let stage_end_offset = u64::from_le_bytes(bytes[36..44].try_into().ok()?);
+        let record_count = u64::from_le_bytes(bytes[44..52].try_into().ok()?);
+        if start_lsn == 0
+            || end_lsn < start_lsn
+            || stage_end_offset <= stage_start_offset
+            || record_count == 0
+        {
+            return None;
+        }
+        Some(Self {
+            timeline,
+            start_lsn,
+            end_lsn,
+            stage_start_offset,
+            stage_end_offset,
+            record_count,
+        })
+    }
+
+    pub(super) fn is_seal_ready(&self) -> bool {
+        self.record_count >= STAGE_RELAY_SEAL_RECORDS
+            || self
+                .stage_end_offset
+                .saturating_sub(self.stage_start_offset)
+                >= STAGE_RELAY_SEAL_BYTES
+    }
+}
+
+/// Preallocated sequential append-only staging WAL written by Stage 1
+/// (`walreceiver`) of the PG-style WAL-first replica loop (`M-07` Part 5 & 7).
 ///
-/// Each received `StreamWalBidi` batch is persisted in ONE sequential
-/// `write_all` + `sync_data()` (~250–400 B/row, zero `vault_publication_lock`,
-/// zero B-tree/index work, zero O(N^2) relay re-encoding) so the replica can
-/// immediately emit its inline binary `WalStreamBidiAck { durable_lsn }` while
-/// Stage 2 (`startup` applier) decodes, applies, and advances `applied_lsn` /
-/// `LsnWaitRegistry` in parallel.
+/// Preallocates a fixed zero-filled `4 MiB` file so steady-state `sync_data()`
+/// overwrites in-place without extending ext4/xfs `i_size` or triggering
+/// filesystem journal commits, and trails each write with a 4-byte zero
+/// terminator so recovery stops cleanly at the exact end of valid frames.
 ///
 /// Crash & promotion safety: `validate_replica_relay_history` (called on boot
-/// recovery and failover promotion) replays any valid `lsn > last_applied_lsn`
-/// frames from this file before opening reads or promoting the replica.
+/// recovery and failover promotion) first seals any pending `RRP1` bookmark
+/// referencing `wal_stage.bin`, then replays any valid `lsn > last_applied_lsn`
+/// frames before opening reads or promoting the replica.
 pub(super) struct ReplicaStageWal {
     file: std::fs::File,
     scratch: Vec<u8>,
-    written_bytes: u64,
+    write_offset: u64,
+    preallocated_bytes: u64,
     max_staged_lsn: u64,
+}
+
+fn scan_stage_wal_valid_end(file: &mut std::fs::File) -> std::io::Result<u64> {
+    use std::io::{Read, Seek};
+
+    file.seek(std::io::SeekFrom::Start(0))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let mut cursor = 0usize;
+    while cursor + REPLICA_STAGE_WAL_HEADER_LEN <= bytes.len() {
+        if &bytes[cursor..cursor + 4] != REPLICA_STAGE_WAL_MAGIC {
+            break;
+        }
+        let lsn = u64::from_le_bytes(
+            bytes[cursor + 4..cursor + 12]
+                .try_into()
+                .expect("8-byte lsn"),
+        );
+        let term = u64::from_le_bytes(
+            bytes[cursor + 12..cursor + 20]
+                .try_into()
+                .expect("8-byte term"),
+        );
+        let len = u32::from_le_bytes(
+            bytes[cursor + 20..cursor + 24]
+                .try_into()
+                .expect("4-byte len"),
+        ) as usize;
+        let expected_crc = u32::from_le_bytes(
+            bytes[cursor + 24..cursor + 28]
+                .try_into()
+                .expect("4-byte crc"),
+        );
+        let payload_start = cursor + REPLICA_STAGE_WAL_HEADER_LEN;
+        let Some(payload_end) = payload_start.checked_add(len) else {
+            break;
+        };
+        if payload_end > bytes.len() {
+            break;
+        }
+        let payload = &bytes[payload_start..payload_end];
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&lsn.to_le_bytes());
+        hasher.update(&term.to_le_bytes());
+        hasher.update(&(len as u32).to_le_bytes());
+        hasher.update(payload);
+        if hasher.finalize() != expected_crc {
+            break;
+        }
+        cursor = payload_end;
+    }
+    Ok(cursor as u64)
+}
+
+fn zero_fill_file_to(file: &mut std::fs::File, target_len: u64) -> std::io::Result<u64> {
+    use std::io::{Seek, Write};
+
+    let current_len = file.seek(std::io::SeekFrom::End(0))?;
+    if current_len >= target_len {
+        return Ok(current_len);
+    }
+    const ZERO_CHUNK: [u8; 64 * 1024] = [0u8; 64 * 1024];
+    let mut remaining = target_len - current_len;
+    while remaining > 0 {
+        let to_write =
+            usize::try_from(remaining.min(ZERO_CHUNK.len() as u64)).unwrap_or(ZERO_CHUNK.len());
+        file.write_all(&ZERO_CHUNK[..to_write])?;
+        remaining -= to_write as u64;
+    }
+    file.sync_data()?;
+    Ok(target_len)
 }
 
 impl ReplicaStageWal {
@@ -39,36 +185,53 @@ impl ReplicaStageWal {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        // Use `read + write` with explicit seek-to-end instead of `append(true)`
-        // so `set_len(0)` truncation succeeds on both Windows and Unix.
+        // Use `read + write` with explicit offset seeks instead of `append(true)`
+        // so fixed-extent in-place overwrites and resets work on both Windows and Unix.
         let mut file = std::fs::OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .open(path)?;
-        let written_bytes = file.seek(std::io::SeekFrom::End(0))?;
+        let file_len = file.seek(std::io::SeekFrom::End(0))?;
+        let (write_offset, preallocated_bytes) = if file_len == 0 {
+            let prealloc = zero_fill_file_to(&mut file, REPLICA_STAGE_WAL_PREALLOC_BYTES)?;
+            (0, prealloc)
+        } else {
+            let valid_end = scan_stage_wal_valid_end(&mut file)?;
+            let prealloc = if file_len < REPLICA_STAGE_WAL_PREALLOC_BYTES {
+                zero_fill_file_to(&mut file, REPLICA_STAGE_WAL_PREALLOC_BYTES)?
+            } else {
+                file_len
+            };
+            (valid_end, prealloc)
+        };
         Ok(Self {
             file,
             scratch: Vec::with_capacity(16 * 1024),
-            written_bytes,
+            write_offset,
+            preallocated_bytes,
             max_staged_lsn: initial_lsn,
         })
     }
 
+    /// Append CRC32-framed `RRW1` records in-place and `sync_data()`.
+    /// Returns `(batch_max_lsn, stage_start_offset, stage_end_offset)` so Stage 2
+    /// can emit an O(1) 56-byte `RRP1` bookmark into these immutable bytes.
     pub(super) fn append_batch_and_sync(
         &mut self,
         records: &[(u64, u64, &[u8])],
-    ) -> std::io::Result<u64> {
-        use std::io::Write;
+    ) -> std::io::Result<(u64, u64, u64)> {
+        use std::io::{Seek, Write};
 
         if records.is_empty() {
-            return Ok(self.max_staged_lsn);
+            return Ok((self.max_staged_lsn, self.write_offset, self.write_offset));
         }
         self.scratch.clear();
         let est_bytes: usize = records
             .iter()
             .map(|(_, _, payload)| REPLICA_STAGE_WAL_HEADER_LEN + payload.len())
-            .sum();
+            .sum::<usize>()
+            .saturating_add(4);
         self.scratch.reserve(est_bytes);
         let mut batch_max = self.max_staged_lsn;
         for &(lsn, term, payload) in records {
@@ -96,19 +259,53 @@ impl ReplicaStageWal {
             self.scratch.extend_from_slice(payload);
             batch_max = batch_max.max(lsn);
         }
+        let payload_written = self.scratch.len() as u64;
+        // Trailing 4 zero bytes terminate recovery scans inside the preallocated ring
+        // in the same `write_all` + `sync_data` syscall.
+        self.scratch.extend_from_slice(&[0u8; 4]);
+        let start_offset = self.write_offset;
+        let end_offset = start_offset.saturating_add(payload_written);
+        self.file.seek(std::io::SeekFrom::Start(start_offset))?;
         self.file.write_all(&self.scratch)?;
         self.file.sync_data()?;
-        self.written_bytes = self.written_bytes.saturating_add(self.scratch.len() as u64);
+        self.write_offset = end_offset;
+        if end_offset.saturating_add(4) > self.preallocated_bytes {
+            self.preallocated_bytes = end_offset.saturating_add(4);
+        }
         self.max_staged_lsn = batch_max;
-        Ok(batch_max)
+        Ok((batch_max, start_offset, end_offset))
     }
 
-    pub(super) fn maybe_truncate_if_caught_up(&mut self, applied_lsn: u64) -> std::io::Result<()> {
+    /// Rewind the preallocated staging ring to offset 0 ONLY when every staged
+    /// record is BOTH durably applied in `.rdb` AND sealed into an immutable
+    /// relay segment file (so no `RRP1` bookmark references any byte offset in
+    /// `wal_stage.bin`). Keeps the preallocated `4 MiB` extent warm on disk.
+    pub(super) fn maybe_reset_if_caught_up(
+        &mut self,
+        applied_lsn: u64,
+        materialized_relay_lsn: u64,
+    ) -> std::io::Result<bool> {
         if applied_lsn >= self.max_staged_lsn
-            && self.written_bytes >= REPLICA_STAGE_WAL_TRUNCATE_THRESHOLD_BYTES
+            && materialized_relay_lsn >= self.max_staged_lsn
+            && self.write_offset >= REPLICA_STAGE_WAL_RESET_THRESHOLD_BYTES
         {
-            self.truncate_all()?;
+            self.reset_to_start()?;
+            return Ok(true);
         }
+        Ok(false)
+    }
+
+    pub(super) fn reset_to_start(&mut self) -> std::io::Result<()> {
+        use std::io::{Seek, Write};
+
+        self.file.seek(std::io::SeekFrom::Start(0))?;
+        self.file.write_all(&[0u8; 4])?;
+        if self.preallocated_bytes > REPLICA_STAGE_WAL_PREALLOC_BYTES {
+            self.file.set_len(REPLICA_STAGE_WAL_PREALLOC_BYTES)?;
+            self.preallocated_bytes = REPLICA_STAGE_WAL_PREALLOC_BYTES;
+        }
+        self.file.sync_data()?;
+        self.write_offset = 0;
         Ok(())
     }
 
@@ -118,9 +315,120 @@ impl ReplicaStageWal {
         self.file.set_len(0)?;
         self.file.seek(std::io::SeekFrom::Start(0))?;
         self.file.sync_data()?;
-        self.written_bytes = 0;
+        self.write_offset = 0;
+        self.preallocated_bytes = 0;
         Ok(())
     }
+}
+
+/// Read and CRC32-verify an immutable `[start_offset..end_offset]` byte slice
+/// from `wal_stage.bin` matching an `RRP1` bookmark (`B-36`).
+pub(super) fn read_staged_wal_range(
+    path: &std::path::Path,
+    start_offset: u64,
+    end_offset: u64,
+    expected_start_lsn: u64,
+    expected_end_lsn: u64,
+) -> std::io::Result<Vec<(u64, Vec<u8>)>> {
+    use std::io::{Read, Seek};
+
+    if end_offset <= start_offset {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "empty replica stage WAL byte range",
+        ));
+    }
+    let slice_len = usize::try_from(end_offset - start_offset).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "replica stage WAL range exceeds addressable memory",
+        )
+    })?;
+    let mut file = std::fs::File::open(path)?;
+    file.seek(std::io::SeekFrom::Start(start_offset))?;
+    let mut bytes = vec![0u8; slice_len];
+    file.read_exact(&mut bytes)?;
+
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    let mut prev_lsn = 0u64;
+    while cursor < bytes.len() {
+        if cursor + REPLICA_STAGE_WAL_HEADER_LEN > bytes.len()
+            || &bytes[cursor..cursor + 4] != REPLICA_STAGE_WAL_MAGIC
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "corrupt header inside replica stage WAL bookmark range",
+            ));
+        }
+        let lsn = u64::from_le_bytes(
+            bytes[cursor + 4..cursor + 12]
+                .try_into()
+                .expect("8-byte lsn"),
+        );
+        let term = u64::from_le_bytes(
+            bytes[cursor + 12..cursor + 20]
+                .try_into()
+                .expect("8-byte term"),
+        );
+        let len = u32::from_le_bytes(
+            bytes[cursor + 20..cursor + 24]
+                .try_into()
+                .expect("4-byte len"),
+        ) as usize;
+        let expected_crc = u32::from_le_bytes(
+            bytes[cursor + 24..cursor + 28]
+                .try_into()
+                .expect("4-byte crc"),
+        );
+        let payload_start = cursor + REPLICA_STAGE_WAL_HEADER_LEN;
+        let payload_end = payload_start.checked_add(len).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "stage WAL length overflow")
+        })?;
+        if payload_end > bytes.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "truncated payload inside replica stage WAL bookmark range",
+            ));
+        }
+        let payload = &bytes[payload_start..payload_end];
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&lsn.to_le_bytes());
+        hasher.update(&term.to_le_bytes());
+        hasher.update(&(len as u32).to_le_bytes());
+        hasher.update(payload);
+        if hasher.finalize() != expected_crc {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "CRC32 mismatch inside replica stage WAL bookmark range",
+            ));
+        }
+        if lsn <= prev_lsn {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "non-monotonic LSN inside replica stage WAL bookmark range",
+            ));
+        }
+        prev_lsn = lsn;
+        out.push((lsn, payload.to_vec()));
+        cursor = payload_end;
+    }
+    let Some((first_lsn, _)) = out.first() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "no records found in replica stage WAL bookmark range",
+        ));
+    };
+    let last_lsn = out.last().map(|(lsn, _)| *lsn).unwrap_or(0);
+    if *first_lsn != expected_start_lsn || last_lsn != expected_end_lsn {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "replica stage WAL bookmark range LSN mismatch: expected {expected_start_lsn}..={expected_end_lsn}, got {first_lsn}..={last_lsn}"
+            ),
+        ));
+    }
+    Ok(out)
 }
 
 pub(super) fn read_staged_wal_records_after(
@@ -320,6 +628,11 @@ impl RedDBRuntime {
     /// failover promotion when Stage-1 WAL-first ACKs ran ahead of Stage-2 apply.
     pub(crate) fn recover_replica_stage_wal(&self, replica_id: &str) -> RedDBResult<u64> {
         let _relay = self.inner.replica_relay_materialization.lock();
+        // CRITICAL crash-safety ordering (`B-36`): seal any unmaterialized
+        // `RRP1` stage-backed bookmark from `wal_stage.bin` BEFORE
+        // `recover_replica_stage_wal` replays later frames and truncates
+        // `wal_stage.bin`.
+        let _ = self.seal_stage_backed_replica_relay_locked(replica_id)?;
         let Some(plan) = self.primary_replica_file_plan_result()? else {
             return Ok(self.config_u64("replication.last_applied_lsn", 0));
         };
@@ -485,10 +798,206 @@ impl RedDBRuntime {
     // Copy them under the publication lock, then write the file outside it.
     pub(super) fn materialize_pending_replica_relay(&self, replica_id: &str) -> RedDBResult<()> {
         let _relay = self.inner.replica_relay_materialization.lock();
+        let _ = self.seal_stage_backed_replica_relay_locked(replica_id)?;
         let Some(pending) = self.pending_replica_relay(replica_id)? else {
             return Ok(());
         };
         pending.materialize()
+    }
+
+    /// Seal any pending `RRP1` stage-backed bookmark into a verified immutable
+    /// `.relay` segment file on disk + update `replication.relay.<id>` manifest
+    /// and clear the bookmark (`B-36`). Returns the highest sealed LSN (or 0 if
+    /// no `RRP1` bookmark was pending).
+    pub(super) fn seal_stage_backed_replica_relay(&self, replica_id: &str) -> RedDBResult<u64> {
+        let _relay = self.inner.replica_relay_materialization.lock();
+        self.seal_stage_backed_replica_relay_locked(replica_id)
+    }
+
+    fn seal_stage_backed_replica_relay_locked(&self, replica_id: &str) -> RedDBResult<u64> {
+        let store = self.inner.db.snapshot().store();
+        let pending_key = replica_relay_wal_key(replica_id);
+        let bookmark = {
+            let _publication = store.vault_publication_lock.lock();
+            let Some(bytes) = crate::replication::metadata::read(&store, &pending_key)? else {
+                return Ok(0);
+            };
+            let Some(bm) = StageRelayBookmark::decode(&bytes) else {
+                return Ok(0);
+            };
+            bm
+        };
+        let Some(plan) = self.primary_replica_file_plan_result()? else {
+            return Err(RedDBError::Internal(
+                "stage-backed relay bookmark requires a primary-replica file plan".into(),
+            ));
+        };
+        if bookmark.timeline != plan.timeline.0 {
+            return Err(RedDBError::Internal(format!(
+                "stage-backed relay bookmark timeline {} does not match current timeline {}",
+                bookmark.timeline, plan.timeline.0
+            )));
+        }
+        let stage_path = plan.relay_dir(replica_id).join("wal_stage.bin");
+        let staged_records = read_staged_wal_range(
+            &stage_path,
+            bookmark.stage_start_offset,
+            bookmark.stage_end_offset,
+            bookmark.start_lsn,
+            bookmark.end_lsn,
+        )
+        .map_err(|err| RedDBError::Internal(format!("seal stage-backed relay bookmark: {err}")))?;
+        let relay_records: Vec<reddb_file::ReplicaRelayLogRecord> = staged_records
+            .into_iter()
+            .map(|(lsn, payload)| reddb_file::ReplicaRelayLogRecord::new(lsn, payload))
+            .collect();
+        let segment =
+            reddb_file::ReplicaRelayLogSegment::from_records(plan.timeline, relay_records)
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        let start_lsn = segment.start_lsn;
+        let end_lsn = segment.end_lsn;
+        let relative_path = reddb_file::layout::relay_segment_relative_path(start_lsn, end_lsn);
+        let seg_path = plan.relay_dir(replica_id).join(&relative_path);
+        let checksum = segment
+            .write_verified_to_path(&seg_path)
+            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        let segment_ref =
+            reddb_file::RelayLogSegmentRef::new(relative_path, start_lsn, end_lsn, checksum)
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+
+        let applied_lsn = self
+            .config_u64("replication.last_applied_lsn", 0)
+            .max(end_lsn);
+        let max_segments = replica_relay_max_segments();
+        let relay_dir = plan.relay_dir(replica_id);
+        let manifest_path = plan.relay_manifest_path(replica_id);
+        let manifest_key = format!("replication.relay.{}", hex::encode(replica_id));
+        let mut pruned_segment_paths = Vec::new();
+        {
+            let _publication = store.vault_publication_lock.lock();
+            // Verify bookmark was not already cleared or advanced concurrently.
+            let current_raw = crate::replication::metadata::read(&store, &pending_key)?;
+            if current_raw.as_deref() != Some(&bookmark.encode()[..]) {
+                return Ok(end_lsn);
+            }
+            let mut manifest = self.current_replica_relay_manifest(replica_id, plan.timeline)?;
+            if end_lsn > manifest.flushed_lsn {
+                manifest
+                    .push_segment(segment_ref)
+                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            }
+            manifest
+                .mark_applied(applied_lsn.min(manifest.flushed_lsn))
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            while manifest.segments.len() > max_segments
+                && manifest
+                    .segments
+                    .first()
+                    .is_some_and(|seg| seg.end_lsn < manifest.applied_lsn)
+            {
+                let removed = manifest.segments.remove(0);
+                pruned_segment_paths.push(relay_dir.join(removed.relative_path));
+            }
+            let manifest_bytes = manifest
+                .encode()
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            crate::replication::metadata::write(&store, &manifest_key, &manifest_bytes)
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            crate::replication::metadata::write(&store, &pending_key, &[])
+                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        }
+        remove_pruned_relay_segments(&pruned_segment_paths);
+        if let Err(error) = crate::replication::metadata::retire_legacy(&manifest_path) {
+            tracing::warn!(%error, "failed to retire legacy replica relay manifest");
+        }
+        Ok(end_lsn)
+    }
+
+    /// Stage-2 O(1) commit path for `StreamWalBidi` waves already durably
+    /// `sync_data()`'d into `wal_stage.bin[wave_start_offset..wave_end_offset]`
+    /// (`B-36`). Persists ONLY a 56-byte `RRP1` bookmark + replica cursor +
+    /// user row WAL actions in ONE `.rdb` WAL commit (zero growing segment
+    /// re-encoding and zero per-wave 64-segment manifest rewrites!).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_replica_stage_backed_relay_with_cursor(
+        &self,
+        replica_id: &str,
+        wave_first_lsn: u64,
+        wave_last_lsn: u64,
+        wave_record_count: u64,
+        wave_start_offset: u64,
+        wave_end_offset: u64,
+        cursor: &crate::serde_json::Value,
+        replay_wal: crate::storage::unified::DeferredStoreWalActions,
+    ) -> RedDBResult<RelayDeferral> {
+        let store = self.inner.db.snapshot().store();
+        let Some(plan) = self.primary_replica_file_plan_result()? else {
+            store.publish_replica_control_with_wal(&[], cursor, replay_wal)?;
+            return Ok(RelayDeferral::Synced);
+        };
+        let pending_key = replica_relay_wal_key(replica_id);
+        let force_seal = super::impl_replica_loop::replica_loop_has_relay_crash_injection();
+
+        // Check outside the final publication lock if a legacy blob or
+        // non-contiguous `RRP1` bookmark must be sealed first.
+        let need_pre_seal = {
+            let _publication = store.vault_publication_lock.lock();
+            match crate::replication::metadata::read(&store, &pending_key)? {
+                Some(bytes) if !bytes.is_empty() => match StageRelayBookmark::decode(&bytes) {
+                    Some(prev) => {
+                        prev.timeline != plan.timeline.0
+                            || prev.stage_end_offset != wave_start_offset
+                            || prev.end_lsn >= wave_first_lsn
+                    }
+                    None => true,
+                },
+                _ => false,
+            }
+        };
+        if need_pre_seal {
+            self.materialize_pending_replica_relay(replica_id)?;
+        }
+
+        let _publication = store.vault_publication_lock.lock();
+        let existing_bm = crate::replication::metadata::read(&store, &pending_key)?
+            .filter(|b| !b.is_empty())
+            .and_then(|b| StageRelayBookmark::decode(&b));
+        let next_bm = match existing_bm {
+            Some(prev)
+                if prev.timeline == plan.timeline.0
+                    && prev.stage_end_offset == wave_start_offset
+                    && wave_first_lsn > prev.end_lsn =>
+            {
+                StageRelayBookmark {
+                    timeline: plan.timeline.0,
+                    start_lsn: prev.start_lsn,
+                    end_lsn: wave_last_lsn,
+                    stage_start_offset: prev.stage_start_offset,
+                    stage_end_offset: wave_end_offset,
+                    record_count: prev.record_count.saturating_add(wave_record_count),
+                }
+            }
+            _ => StageRelayBookmark {
+                timeline: plan.timeline.0,
+                start_lsn: wave_first_lsn,
+                end_lsn: wave_last_lsn,
+                stage_start_offset: wave_start_offset,
+                stage_end_offset: wave_end_offset,
+                record_count: wave_record_count,
+            },
+        };
+        let encoded = next_bm.encode().to_vec();
+        let metadata = [(pending_key.as_str(), reddb_types::Value::Blob(encoded))];
+        super::impl_replica_loop::maybe_crash_replica_loop(
+            super::impl_replica_loop::REPLICA_LOOP_BEFORE_PROGRESS_COMMIT,
+            wave_last_lsn,
+        );
+        store.publish_replica_control_values_with_wal(&metadata, cursor, replay_wal)?;
+        if force_seal || next_bm.is_seal_ready() {
+            Ok(RelayDeferral::SealReady)
+        } else {
+            Ok(RelayDeferral::Buffered)
+        }
     }
 
     fn pending_replica_relay(&self, replica_id: &str) -> RedDBResult<Option<PendingReplicaRelay>> {
@@ -499,6 +1008,9 @@ impl RedDBRuntime {
         else {
             return Ok(None);
         };
+        if bytes.is_empty() || StageRelayBookmark::decode(&bytes).is_some() {
+            return Ok(None);
+        }
         let plan = self
             .primary_replica_file_plan_result()?
             .ok_or_else(|| RedDBError::Internal("WAL-backed relay requires a file plan".into()))?;
@@ -1223,6 +1735,7 @@ impl RedDBRuntime {
         applied_lsn: u64,
     ) -> RedDBResult<reddb_file::TimelineHistory> {
         let _relay = self.inner.replica_relay_materialization.lock();
+        let _ = self.seal_stage_backed_replica_relay_locked(replica_id)?;
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         // Replay may have published another WAL-backed segment since validation.
@@ -1316,6 +1829,11 @@ impl RedDBRuntime {
     ) -> RedDBResult<RelayDeferral> {
         assert!(cursor.is_some() || replay_wal.is_empty());
         assert!(!defer_segment || !replay_wal.is_empty());
+        // If a prior Stage-2 wave left an unsealed `RRP1` stage-backed bookmark
+        // in `replication.relay.pending.<id>`, seal it cleanly before recording
+        // a non-stage-backed batch (e.g., DDL/Transaction) so relay segments
+        // stay strictly contiguous.
+        let _ = self.seal_stage_backed_replica_relay(replica_id)?;
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         let Some(plan) = self.primary_replica_file_plan_result()? else {
@@ -1970,16 +2488,23 @@ mod tests {
                 .iter()
                 .map(|(lsn, raw)| (*lsn, 1u64, raw.as_slice()))
                 .collect();
-            let staged = stage_wal
+            let (staged, start_off, end_off) = stage_wal
                 .append_batch_and_sync(&refs)
                 .expect("stage records");
             assert_eq!(staged, head);
+            assert_eq!(start_off, 0);
+            assert!(end_off > 0);
         }
         {
+            use std::io::Seek;
             let mut f = std::fs::OpenOptions::new()
-                .append(true)
+                .read(true)
+                .write(true)
                 .open(&stage_path)
                 .expect("open stage wal for torn tail");
+            let valid_end = scan_stage_wal_valid_end(&mut f).expect("scan valid end");
+            f.seek(std::io::SeekFrom::Start(valid_end))
+                .expect("seek valid end");
             f.write_all(b"RRW1\x99\x00\x00\x00\x00\x00\x00\x00truncated-tail")
                 .expect("write torn tail");
         }
@@ -2012,5 +2537,192 @@ mod tests {
             0,
             "stage WAL must be truncated after durable recovery"
         );
+    }
+
+    #[test]
+    fn stage_backed_rrp1_bookmark_stays_56_bytes_and_recovers_with_later_staged_frames() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let primary_path = dir.path().join("primary_rrp1.rdb");
+        let replica_path = dir.path().join("replica_rrp1.rdb");
+
+        let primary = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&primary_path)
+                .with_replication(crate::replication::ReplicationConfig::primary()),
+        )
+        .expect("primary");
+        primary
+            .execute_query("CREATE TABLE rrp_t (id INTEGER PRIMARY KEY, v TEXT)")
+            .expect("create table");
+        for i in 1..=20i64 {
+            primary
+                .execute_query(&format!(
+                    "INSERT INTO rrp_t (id, v) VALUES ({i}, 'row-{i}')"
+                ))
+                .expect("insert");
+        }
+        let repl = primary.primary_replication().expect("primary repl");
+        repl.sync_durable_projections()
+            .expect("sync primary projections");
+        let head = primary.primary_logical_head_lsn();
+        let all_records = repl.wal_buffer.read_since(0, 64);
+        assert_eq!(all_records.len() as u64, head);
+
+        let replica = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&replica_path)
+                .with_replication(crate::replication::ReplicationConfig::replica(
+                    "http://127.0.0.1:1",
+                ))
+                .with_replica_loop_enabled(false),
+        )
+        .expect("replica");
+        let replica_id = replica.resolve_replica_id();
+        let stage_path = replica
+            .replica_stage_wal_path(&replica_id)
+            .expect("stage wal path");
+        let plan = replica.primary_replica_file_plan().expect("plan");
+
+        // Apply DDL (LSN 1) first via standard path so table exists on replica.
+        let ddl_change =
+            crate::replication::cdc::ChangeRecord::decode(&all_records[0].1).expect("decode ddl");
+        let applier = crate::replication::logical::LogicalChangeApplier::new(0);
+        applier
+            .apply_fenced_with_progress(
+                replica.inner.db.snapshot().as_ref(),
+                &ddl_change,
+                crate::replication::logical::ApplyMode::Replica,
+                None,
+                None,
+            )
+            .expect("apply ddl");
+        let ddl_cursor = crate::json!({ "last_applied_lsn": 1 });
+        replica
+            .record_replica_relay_batch_with_cursor(
+                &replica_id,
+                &[(1, all_records[0].1.as_slice())],
+                1,
+                Some(&ddl_cursor),
+                crate::storage::unified::DeferredStoreWalActions::default(),
+                false,
+            )
+            .expect("record ddl relay");
+
+        // Stage DML records 2..=15 in 3 small waves into preallocated `wal_stage.bin`
+        // and commit Stage-2 progress using the O(1) 56-byte `RRP1` bookmark.
+        let mut stage_wal = ReplicaStageWal::open(&stage_path, 1).expect("open stage wal");
+        assert_eq!(
+            std::fs::metadata(&stage_path).expect("prealloc meta").len(),
+            REPLICA_STAGE_WAL_PREALLOC_BYTES,
+            "fresh wal_stage.bin must preallocate fixed extent to avoid ext4 i_size journal commits"
+        );
+        let dml = &all_records[1..];
+        let mut prev_end_off = 0u64;
+        for wave in dml[..15].chunks(5) {
+            let refs: Vec<(u64, u64, &[u8])> = wave
+                .iter()
+                .map(|(lsn, raw)| (*lsn, 1u64, raw.as_slice()))
+                .collect();
+            let (staged_lsn, start_off, end_off) =
+                stage_wal.append_batch_and_sync(&refs).expect("stage wave");
+            assert_eq!(start_off, prev_end_off);
+            prev_end_off = end_off;
+
+            let wave_first = wave.first().unwrap().0;
+            let wave_last = wave.last().unwrap().0;
+            assert_eq!(staged_lsn, wave_last);
+            let changes: Vec<_> = wave
+                .iter()
+                .map(|(_, raw)| crate::replication::cdc::ChangeRecord::decode(raw).unwrap())
+                .collect();
+            let mut publish = |actions: crate::storage::unified::DeferredStoreWalActions| {
+                let cursor = crate::json!({ "last_applied_lsn": wave_last });
+                let deferral = replica.record_replica_stage_backed_relay_with_cursor(
+                    &replica_id,
+                    wave_first,
+                    wave_last,
+                    wave.len() as u64,
+                    start_off,
+                    end_off,
+                    &cursor,
+                    actions,
+                )?;
+                assert_eq!(deferral, RelayDeferral::Buffered);
+                Ok(())
+            };
+            applier
+                .apply_replica_batch_with_progress(
+                    replica.inner.db.snapshot().as_ref(),
+                    &changes,
+                    None,
+                    Some(
+                        &mut publish
+                            as &mut crate::replication::logical::ReplicaProgressPublisher<'_>,
+                    ),
+                )
+                .expect("apply staged wave");
+
+            // Pending relay entry MUST remain strictly 56 bytes (`RRP1`) across every wave!
+            let pending_bytes = crate::replication::metadata::read(
+                &replica.inner.db.snapshot().store(),
+                &replica_relay_wal_key(&replica_id),
+            )
+            .expect("read pending")
+            .expect("pending present");
+            assert_eq!(
+                pending_bytes.len(),
+                STAGE_RELAY_BOOKMARK_LEN,
+                "stage-backed relay pending entry must stay constant 56-byte RRP1 bookmark"
+            );
+            let bm = StageRelayBookmark::decode(&pending_bytes).expect("decode RRP1");
+            assert_eq!(bm.start_lsn, 2);
+            assert_eq!(bm.end_lsn, wave_last);
+            assert_eq!(bm.stage_start_offset, 0);
+            assert_eq!(bm.stage_end_offset, end_off);
+        }
+
+        // Now simulate a crash where Stage 1 ALREADY durably staged the remaining
+        // 5 DML records (17..=21) into `wal_stage.bin` past the unsealed `RRP1`
+        // bookmark (2..=16), BEFORE Stage 2 applied them.
+        let tail = &dml[15..];
+        let tail_refs: Vec<(u64, u64, &[u8])> = tail
+            .iter()
+            .map(|(lsn, raw)| (*lsn, 1u64, raw.as_slice()))
+            .collect();
+        let (tail_lsn, _, _) = stage_wal
+            .append_batch_and_sync(&tail_refs)
+            .expect("stage tail");
+        assert_eq!(tail_lsn, head);
+        drop(stage_wal);
+
+        // Crash recovery / failover promotion validation MUST:
+        // 1) Seal the `RRP1` bookmark (2..=16) from `wal_stage.bin` FIRST,
+        // 2) Replay the remaining staged frames (17..=21) into `.rdb` + relay,
+        // 3) Validate every materialized relay segment on disk with 0 gaps!
+        replica
+            .validate_replica_relay_history(&replica_id)
+            .expect("validate_replica_relay_history must seal RRP1 and replay staged tail");
+        assert_eq!(replica.config_u64("replication.last_applied_lsn", 0), head);
+        let count_res = replica
+            .execute_query("SELECT COUNT(*) AS cnt FROM rrp_t")
+            .expect("query recovered rows");
+        assert_eq!(
+            count_res.result.records[0].get("cnt"),
+            Some(&Value::Integer(20))
+        );
+        let manifest = replica
+            .replica_relay_manifest(&replica_id)
+            .expect("manifest")
+            .expect("manifest present");
+        assert_eq!(manifest.applied_lsn, head);
+        assert!(
+            manifest
+                .segments
+                .iter()
+                .any(|s| s.start_lsn == 2 && s.end_lsn == 16),
+            "expected sealed RRP1 segment 2..=16 in manifest: {:?}",
+            manifest.segments
+        );
+        manifest
+            .validate_segments(plan.relay_dir(&replica_id))
+            .expect("all materialized relay segments must pass CRC32 validation");
     }
 }

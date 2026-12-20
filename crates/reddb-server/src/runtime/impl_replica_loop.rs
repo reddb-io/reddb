@@ -33,6 +33,7 @@ impl ReplicaReplayWatermark {
 
 struct ReplicaHealthWriter {
     pending: tokio::sync::watch::Sender<bool>,
+    published_healthy: std::sync::atomic::AtomicBool,
     write_lock: std::sync::Arc<parking_lot::Mutex<()>>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -60,12 +61,19 @@ impl ReplicaHealthWriter {
         });
         Self {
             pending,
+            published_healthy: std::sync::atomic::AtomicBool::new(false),
             write_lock,
             task,
         }
     }
 
     fn publish(&self) {
+        // Skip redundant `watch` + `spawn_blocking` wakeups once `"healthy"`
+        // has already been queued until `discard_pending()` clears it on a
+        // non-healthy state transition.
+        if self.published_healthy.swap(true, AtomicOrdering::AcqRel) {
+            return;
+        }
         // The cursor already carries the frontier. One pending signal suffices.
         assert!(
             self.pending.send(true).is_ok(),
@@ -76,6 +84,7 @@ impl ReplicaHealthWriter {
     fn discard_pending(&self) {
         // Only the replay loop submits observations. Discard the queued one and
         // let an in-flight write finish before persisting a different state.
+        self.published_healthy.store(false, AtomicOrdering::Release);
         self.pending.send_replace(false);
         let _finished = self.write_lock.lock();
     }
@@ -161,8 +170,14 @@ async fn acknowledge_replica_cursor(
                 divergence_total,
             }),
         };
-        if ack_tx.send(frame).await.is_ok() {
-            return Ok(());
+        match ack_tx.try_send(frame) {
+            Ok(()) => return Ok(()),
+            Err(tokio::sync::mpsc::error::TrySendError::Full(frame)) => {
+                if ack_tx.send(frame).await.is_ok() {
+                    return Ok(());
+                }
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
         }
     }
     let ack_payload = reddb_wire::replication::WalStreamAck {
@@ -179,11 +194,86 @@ async fn acknowledge_replica_cursor(
     client.ack_replica_lsn(ack_request).await.map(|_| ())
 }
 
+/// Zero-allocation header peeker for `RCB1` compact binary `ChangeRecord`
+/// payloads (`M-07` Part 7). Lets Stage 1 (`walreceiver`) validate operation,
+/// term, LSN contiguity, and range-authority fence in ~15 ns/record before
+/// `wal_stage.bin` `fdatasync` + inline `WalStreamBidiAck`, moving full
+/// `ChangeRecord::decode` allocations off the pre-ACK critical path into
+/// Stage 2 (`reddb-replica-apply`).
+#[cfg(not(target_family = "wasm"))]
+fn peek_compact_change_header(bytes: &[u8]) -> Option<(ChangeOperation, u64, u64, Option<u64>)> {
+    const BIN_FLAG_ENTITY_BYTES: u16 = 1 << 0;
+    const BIN_FLAG_RANGE_ID: u16 = 1 << 5;
+    const BIN_FLAG_OWNERSHIP_EPOCH: u16 = 1 << 6;
+    const BIN_FLAG_CUSTOM_KIND: u16 = 1 << 7;
+    const BIN_FLAG_KNOWN_MASK: u16 = 0x00ff;
+
+    let rest =
+        bytes.strip_prefix(&reddb_wire::replication::change_record::CHANGE_RECORD_BINARY_MAGIC)?;
+    // flags(2) + op(1) + term(8) + lsn(8) + ts(8) + entity_id(8) + coll_len(4) = 39
+    if rest.len() < 39 {
+        return None;
+    }
+    let flags = u16::from_le_bytes([rest[0], rest[1]]);
+    if (flags & !BIN_FLAG_KNOWN_MASK) != 0 {
+        return None;
+    }
+    let op = ChangeOperation::from_wire_byte(rest[2])?;
+    let term = u64::from_le_bytes(rest[3..11].try_into().ok()?);
+    let lsn = u64::from_le_bytes(rest[11..19].try_into().ok()?);
+    let coll_len = u32::from_le_bytes(rest[35..39].try_into().ok()?) as usize;
+    let mut cursor = 39usize.checked_add(coll_len)?;
+    if cursor > rest.len() {
+        return None;
+    }
+    if (flags & BIN_FLAG_CUSTOM_KIND) != 0 {
+        if cursor + 4 > rest.len() {
+            return None;
+        }
+        let kind_len = u32::from_le_bytes(rest[cursor..cursor + 4].try_into().ok()?) as usize;
+        cursor = cursor.checked_add(4)?.checked_add(kind_len)?;
+        if cursor > rest.len() {
+            return None;
+        }
+    }
+    if (flags & BIN_FLAG_RANGE_ID) != 0 {
+        cursor = cursor.checked_add(8)?;
+        if cursor > rest.len() {
+            return None;
+        }
+    }
+    let ownership_epoch = if (flags & BIN_FLAG_OWNERSHIP_EPOCH) != 0 {
+        if cursor + 8 > rest.len() {
+            return None;
+        }
+        let epoch = u64::from_le_bytes(rest[cursor..cursor + 8].try_into().ok()?);
+        cursor += 8;
+        Some(epoch)
+    } else {
+        None
+    };
+    if (flags & BIN_FLAG_ENTITY_BYTES) != 0 {
+        if cursor + 4 > rest.len() {
+            return None;
+        }
+        let entity_len = u32::from_le_bytes(rest[cursor..cursor + 4].try_into().ok()?) as usize;
+        let entity_end = cursor.checked_add(4)?.checked_add(entity_len)?;
+        if entity_end > rest.len() {
+            return None;
+        }
+    }
+    Some((op, term, lsn, ownership_epoch))
+}
+
 #[cfg(not(target_family = "wasm"))]
 enum StageApplyMsg {
     Batch {
-        changes: Vec<ChangeRecord>,
+        /// Optional pre-decoded changes (populated only for legacy JSON records;
+        /// `None` on the `RCB1` fast path so Stage 2 decodes off the pre-ACK path).
+        decoded_changes: Option<Vec<ChangeRecord>>,
         raw_records: Vec<(u64, Vec<u8>)>,
+        stage_start_offset: u64,
+        stage_end_offset: u64,
         primary_lsn: u64,
         oldest_available_lsn: Option<u64>,
         bidi_ack_tx: Option<tokio::sync::mpsc::Sender<crate::grpc::proto::WalStreamBidiRequest>>,
@@ -220,17 +310,20 @@ impl PipelinedReplicaApplier {
             .spawn(move || {
                 const MAX_COALESCED_RECORDS: usize = 512;
                 let mut current_applied = initial_applied_lsn;
+                let mut materialized_relay_lsn = initial_applied_lsn;
                 let mut has_buffered_relay = false;
                 let mut failed = false;
 
                 let apply_wave = |wave_changes: &[ChangeRecord],
-                                  wave_raw: &[(u64, Vec<u8>)],
+                                  wave_start_offset: u64,
+                                  wave_end_offset: u64,
                                   primary_lsn: u64,
                                   oldest_available_lsn: Option<u64>,
                                   bidi_ack_tx: Option<
                     &tokio::sync::mpsc::Sender<crate::grpc::proto::WalStreamBidiRequest>,
                 >,
                                   current_applied: &mut u64,
+                                  materialized_relay_lsn: &mut u64,
                                   has_buffered_relay: &mut bool|
                  -> Result<(), String> {
                     if wave_changes.is_empty() {
@@ -241,14 +334,14 @@ impl PipelinedReplicaApplier {
                     let range_authority =
                         runtime.inner.write_gate.primary_replica_range_authority();
                     let mut final_watermark = *wm_guard;
+                    let first_lsn = wave_changes.first().map(|c| c.lsn).unwrap_or(0);
                     let mut last_lsn = *current_applied;
-                    let mut relay_refs: Vec<(u64, &[u8])> = Vec::with_capacity(wave_raw.len());
-                    for ((_, raw), change) in wave_raw.iter().zip(wave_changes.iter()) {
+                    for change in wave_changes {
                         final_watermark =
                             Some(ReplicaReplayWatermark::including(final_watermark, change));
                         last_lsn = last_lsn.max(change.lsn);
-                        relay_refs.push((change.lsn, raw.as_slice()));
                     }
+                    let wave_count = wave_changes.len() as u64;
                     let mut relay_deferral =
                         super::impl_primary_replica_file::RelayDeferral::Synced;
                     let mut publish_progress = |actions: DeferredStoreWalActions| {
@@ -258,13 +351,15 @@ impl PipelinedReplicaApplier {
                             primary_lsn,
                             oldest_available_lsn,
                         )?;
-                        let deferral = runtime.record_replica_relay_batch_with_cursor(
+                        let deferral = runtime.record_replica_stage_backed_relay_with_cursor(
                             &replica_id,
-                            &relay_refs,
+                            first_lsn,
                             last_lsn,
-                            Some(&cursor),
+                            wave_count,
+                            wave_start_offset,
+                            wave_end_offset,
+                            &cursor,
                             actions,
-                            true,
                         )?;
                         relay_deferral = deferral;
                         Ok(())
@@ -309,26 +404,64 @@ impl PipelinedReplicaApplier {
                     match relay_deferral {
                         super::impl_primary_replica_file::RelayDeferral::SealReady => {
                             *has_buffered_relay = false;
-                            let _ = runtime.materialize_pending_replica_relay(&replica_id);
+                            if let Ok(sealed) = runtime.seal_stage_backed_replica_relay(&replica_id)
+                            {
+                                *materialized_relay_lsn = (*materialized_relay_lsn).max(sealed);
+                            }
                         }
                         super::impl_primary_replica_file::RelayDeferral::Buffered => {
                             *has_buffered_relay = true;
                         }
                         super::impl_primary_replica_file::RelayDeferral::Synced => {
                             *has_buffered_relay = false;
+                            *materialized_relay_lsn =
+                                (*materialized_relay_lsn).max(*current_applied);
                         }
                     }
-                    if let Some(mut wal) = stage_wal.try_lock() {
-                        let _ = wal.maybe_truncate_if_caught_up(*current_applied);
+                    if !*has_buffered_relay {
+                        if let Some(mut wal) = stage_wal.try_lock() {
+                            let _ = wal.maybe_reset_if_caught_up(
+                                *current_applied,
+                                *materialized_relay_lsn,
+                            );
+                        }
                     }
                     Ok(())
                 };
 
-                while let Ok(msg) = rx.recv() {
+                let decode_batch = |decoded_changes: Option<Vec<ChangeRecord>>,
+                                    raw_records: &[(u64, Vec<u8>)]|
+                 -> Result<Vec<ChangeRecord>, String> {
+                    if let Some(changes) = decoded_changes {
+                        return Ok(changes);
+                    }
+                    let mut out = Vec::with_capacity(raw_records.len());
+                    for (lsn, raw) in raw_records {
+                        let change = ChangeRecord::decode(raw).map_err(|err| {
+                            format!(
+                                "failed to decode staged logical WAL record at LSN {lsn}: {err}"
+                            )
+                        })?;
+                        out.push(change);
+                    }
+                    Ok(out)
+                };
+
+                let mut deferred_msg: Option<StageApplyMsg> = None;
+                loop {
+                    let msg = match deferred_msg.take() {
+                        Some(msg) => msg,
+                        None => match rx.recv() {
+                            Ok(msg) => msg,
+                            Err(_) => break,
+                        },
+                    };
                     match msg {
                         StageApplyMsg::Batch {
-                            mut changes,
-                            mut raw_records,
+                            decoded_changes,
+                            raw_records,
+                            stage_start_offset,
+                            mut stage_end_offset,
                             mut primary_lsn,
                             mut oldest_available_lsn,
                             mut bidi_ack_tx,
@@ -336,25 +469,57 @@ impl PipelinedReplicaApplier {
                             const STAGE2_COALESCE_TARGET: usize = 64;
                             const STAGE2_COALESCE_WAIT: std::time::Duration =
                                 std::time::Duration::from_millis(3);
+                            let mut changes = match decode_batch(decoded_changes, &raw_records) {
+                                Ok(c) => c,
+                                Err(err) => {
+                                    failed = true;
+                                    *worker_error.lock() = Some(err);
+                                    Vec::new()
+                                }
+                            };
                             let mut pending_drain = None;
                             let mut saw_shutdown = false;
                             let coalesce_deadline =
                                 std::time::Instant::now() + STAGE2_COALESCE_WAIT;
-                            while changes.len() < MAX_COALESCED_RECORDS {
+                            while !failed && changes.len() < MAX_COALESCED_RECORDS {
                                 match rx.try_recv() {
                                     Ok(StageApplyMsg::Batch {
-                                        changes: more_changes,
+                                        decoded_changes: more_decoded,
                                         raw_records: more_raw,
+                                        stage_start_offset: more_start,
+                                        stage_end_offset: more_end,
                                         primary_lsn: more_primary,
                                         oldest_available_lsn: more_oldest,
                                         bidi_ack_tx: more_ack,
                                     }) => {
-                                        changes.extend(more_changes);
-                                        raw_records.extend(more_raw);
-                                        primary_lsn = primary_lsn.max(more_primary);
-                                        oldest_available_lsn = more_oldest.or(oldest_available_lsn);
-                                        if more_ack.is_some() {
-                                            bidi_ack_tx = more_ack;
+                                        if more_start != stage_end_offset {
+                                            deferred_msg = Some(StageApplyMsg::Batch {
+                                                decoded_changes: more_decoded,
+                                                raw_records: more_raw,
+                                                stage_start_offset: more_start,
+                                                stage_end_offset: more_end,
+                                                primary_lsn: more_primary,
+                                                oldest_available_lsn: more_oldest,
+                                                bidi_ack_tx: more_ack,
+                                            });
+                                            break;
+                                        }
+                                        match decode_batch(more_decoded, &more_raw) {
+                                            Ok(more_changes) => {
+                                                changes.extend(more_changes);
+                                                stage_end_offset = more_end;
+                                                primary_lsn = primary_lsn.max(more_primary);
+                                                oldest_available_lsn =
+                                                    more_oldest.or(oldest_available_lsn);
+                                                if more_ack.is_some() {
+                                                    bidi_ack_tx = more_ack;
+                                                }
+                                            }
+                                            Err(err) => {
+                                                failed = true;
+                                                *worker_error.lock() = Some(err);
+                                                break;
+                                            }
                                         }
                                     }
                                     Ok(StageApplyMsg::Drain(reply)) => {
@@ -384,19 +549,42 @@ impl PipelinedReplicaApplier {
                                         };
                                         match rx.recv_timeout(remaining) {
                                             Ok(StageApplyMsg::Batch {
-                                                changes: more_changes,
+                                                decoded_changes: more_decoded,
                                                 raw_records: more_raw,
+                                                stage_start_offset: more_start,
+                                                stage_end_offset: more_end,
                                                 primary_lsn: more_primary,
                                                 oldest_available_lsn: more_oldest,
                                                 bidi_ack_tx: more_ack,
                                             }) => {
-                                                changes.extend(more_changes);
-                                                raw_records.extend(more_raw);
-                                                primary_lsn = primary_lsn.max(more_primary);
-                                                oldest_available_lsn =
-                                                    more_oldest.or(oldest_available_lsn);
-                                                if more_ack.is_some() {
-                                                    bidi_ack_tx = more_ack;
+                                                if more_start != stage_end_offset {
+                                                    deferred_msg = Some(StageApplyMsg::Batch {
+                                                        decoded_changes: more_decoded,
+                                                        raw_records: more_raw,
+                                                        stage_start_offset: more_start,
+                                                        stage_end_offset: more_end,
+                                                        primary_lsn: more_primary,
+                                                        oldest_available_lsn: more_oldest,
+                                                        bidi_ack_tx: more_ack,
+                                                    });
+                                                    break;
+                                                }
+                                                match decode_batch(more_decoded, &more_raw) {
+                                                    Ok(more_changes) => {
+                                                        changes.extend(more_changes);
+                                                        stage_end_offset = more_end;
+                                                        primary_lsn = primary_lsn.max(more_primary);
+                                                        oldest_available_lsn =
+                                                            more_oldest.or(oldest_available_lsn);
+                                                        if more_ack.is_some() {
+                                                            bidi_ack_tx = more_ack;
+                                                        }
+                                                    }
+                                                    Err(err) => {
+                                                        failed = true;
+                                                        *worker_error.lock() = Some(err);
+                                                        break;
+                                                    }
                                                 }
                                             }
                                             Ok(StageApplyMsg::Drain(reply)) => {
@@ -416,11 +604,13 @@ impl PipelinedReplicaApplier {
                             if !failed {
                                 if let Err(err) = apply_wave(
                                     &changes,
-                                    &raw_records,
+                                    stage_start_offset,
+                                    stage_end_offset,
                                     primary_lsn,
                                     oldest_available_lsn,
                                     bidi_ack_tx.as_ref(),
                                     &mut current_applied,
+                                    &mut materialized_relay_lsn,
                                     &mut has_buffered_relay,
                                 ) {
                                     failed = true;
@@ -430,11 +620,18 @@ impl PipelinedReplicaApplier {
                             if let Some(reply) = pending_drain {
                                 if has_buffered_relay && !failed {
                                     has_buffered_relay = false;
-                                    let _ = runtime.materialize_pending_replica_relay(&replica_id);
+                                    if let Ok(sealed) =
+                                        runtime.seal_stage_backed_replica_relay(&replica_id)
+                                    {
+                                        materialized_relay_lsn = materialized_relay_lsn.max(sealed);
+                                    }
                                 }
-                                let _ = stage_wal
-                                    .lock()
-                                    .maybe_truncate_if_caught_up(current_applied);
+                                if !has_buffered_relay {
+                                    let _ = stage_wal.lock().maybe_reset_if_caught_up(
+                                        current_applied,
+                                        materialized_relay_lsn,
+                                    );
+                                }
                                 let err = worker_error.lock().take();
                                 failed = false;
                                 let _ = reply.send(match err {
@@ -449,11 +646,18 @@ impl PipelinedReplicaApplier {
                         StageApplyMsg::Drain(reply) => {
                             if has_buffered_relay && !failed {
                                 has_buffered_relay = false;
-                                let _ = runtime.materialize_pending_replica_relay(&replica_id);
+                                if let Ok(sealed) =
+                                    runtime.seal_stage_backed_replica_relay(&replica_id)
+                                {
+                                    materialized_relay_lsn = materialized_relay_lsn.max(sealed);
+                                }
                             }
-                            let _ = stage_wal
-                                .lock()
-                                .maybe_truncate_if_caught_up(current_applied);
+                            if !has_buffered_relay {
+                                let _ = stage_wal.lock().maybe_reset_if_caught_up(
+                                    current_applied,
+                                    materialized_relay_lsn,
+                                );
+                            }
                             let err = worker_error.lock().take();
                             failed = false;
                             let _ = reply.send(match err {
@@ -465,9 +669,11 @@ impl PipelinedReplicaApplier {
                     }
                 }
                 if has_buffered_relay && !failed {
-                    let _ = runtime.materialize_pending_replica_relay(&replica_id);
+                    if let Ok(sealed) = runtime.seal_stage_backed_replica_relay(&replica_id) {
+                        materialized_relay_lsn = materialized_relay_lsn.max(sealed);
+                    }
                 }
-                if !failed {
+                if !failed && materialized_relay_lsn >= current_applied {
                     let _ = stage_wal.lock().truncate_all();
                 }
             })
@@ -1730,6 +1936,81 @@ mod tests {
     }
 
     #[test]
+    fn peek_compact_change_header_matches_full_decode_across_flags_and_rejects_truncated() {
+        let samples = [
+            ChangeRecord {
+                term: 3,
+                lsn: 42,
+                timestamp: 123456,
+                operation: ChangeOperation::Insert,
+                collection: "orders".into(),
+                entity_id: 99,
+                entity_kind: "row".into(),
+                entity_bytes: Some(vec![1, 2, 3, 4, 5]),
+                metadata: None,
+                publication: None,
+                old_key: None,
+                refresh_records: None,
+                range_id: None,
+                ownership_epoch: None,
+            },
+            ChangeRecord {
+                term: 7,
+                lsn: 1001,
+                timestamp: 999999,
+                operation: ChangeOperation::Update,
+                collection: "metrics".into(),
+                entity_id: 555,
+                entity_kind: "timeseries".into(),
+                entity_bytes: Some(vec![9u8; 64]),
+                metadata: None,
+                publication: None,
+                old_key: None,
+                refresh_records: None,
+                range_id: Some(3),
+                ownership_epoch: Some(11),
+            },
+            ChangeRecord {
+                term: 9,
+                lsn: 1002,
+                timestamp: 999999,
+                operation: ChangeOperation::Delete,
+                collection: "kv".into(),
+                entity_id: 77,
+                entity_kind: "kv".into(),
+                entity_bytes: None,
+                metadata: None,
+                publication: None,
+                old_key: None,
+                refresh_records: None,
+                range_id: Some(1),
+                ownership_epoch: Some(4),
+            },
+            ChangeRecord::for_refresh(1003, 999999, "items", vec![vec![1, 2]]).with_term(9),
+        ];
+
+        for rec in &samples {
+            let compact = rec.encode_compact();
+            let peeked = peek_compact_change_header(&compact)
+                .expect("valid RCB1 frame must peek without allocations");
+            assert_eq!(
+                peeked,
+                (rec.operation, rec.term, rec.lsn, rec.ownership_epoch)
+            );
+            // Legacy JSON must return None so caller falls back to full decode.
+            let legacy = rec.encode();
+            assert_eq!(peek_compact_change_header(&legacy), None);
+        }
+
+        // Truncated entity payload inside RCB1 must be rejected cleanly.
+        let mut truncated = samples[1].encode_compact();
+        truncated.pop();
+        assert_eq!(peek_compact_change_header(&truncated), None);
+        // Short header must be rejected cleanly.
+        assert_eq!(peek_compact_change_header(b"RCB1short"), None);
+    }
+
+    #[test]
     fn wal_chunk_coalescing_merges_buffered_records_and_defers_rebootstrap_or_overflow() {
         let mk_chunk = |lsns: &[u64], current_lsn: u64, needs_rebootstrap: bool| {
             reddb_wire::replication::WalStreamChunk {
@@ -2743,46 +3024,92 @@ impl RedDBRuntime {
                                 pipelined_applier.as_ref(),
                                 wal_first_ack_tx,
                             ) {
-                                let decoded_plain = if pipelined.last_error.lock().is_none() {
+                                let validated_plain = if pipelined.last_error.lock().is_none() {
                                     let current_term = self.current_replication_term();
                                     let range_authority = self
                                         .inner
                                         .write_gate
                                         .primary_replica_range_authority();
                                     let mut expected_lsn = since_lsn;
-                                    let mut changes = Vec::with_capacity(chunk.records.len());
+                                    let mut terms = Vec::with_capacity(chunk.records.len());
+                                    let mut decoded_legacy: Option<Vec<ChangeRecord>> = None;
                                     let mut eligible = true;
-                                    for record in &chunk.records {
-                                        let Ok(change) = ChangeRecord::decode(&record.data) else {
-                                            eligible = false;
-                                            break;
-                                        };
+                                    for (idx, record) in chunk.records.iter().enumerate() {
+                                        let (op, term, lsn, ownership_epoch) =
+                                            if let Some(hdr) =
+                                                peek_compact_change_header(&record.data)
+                                            {
+                                                if let Some(ref mut prev_decoded) = decoded_legacy {
+                                                    let Ok(change) =
+                                                        ChangeRecord::decode(&record.data)
+                                                    else {
+                                                        eligible = false;
+                                                        break;
+                                                    };
+                                                    prev_decoded.push(change);
+                                                }
+                                                hdr
+                                            } else {
+                                                let Ok(change) = ChangeRecord::decode(&record.data)
+                                                else {
+                                                    eligible = false;
+                                                    break;
+                                                };
+                                                if decoded_legacy.is_none() {
+                                                    let mut prev =
+                                                        Vec::with_capacity(chunk.records.len());
+                                                    for prior in &chunk.records[..idx] {
+                                                        let Ok(c) =
+                                                            ChangeRecord::decode(&prior.data)
+                                                        else {
+                                                            eligible = false;
+                                                            break;
+                                                        };
+                                                        prev.push(c);
+                                                    }
+                                                    if !eligible {
+                                                        break;
+                                                    }
+                                                    decoded_legacy = Some(prev);
+                                                }
+                                                let hdr = (
+                                                    change.operation,
+                                                    change.term,
+                                                    change.lsn,
+                                                    change.ownership_epoch,
+                                                );
+                                                if let Some(ref mut list) = decoded_legacy {
+                                                    list.push(change);
+                                                }
+                                                hdr
+                                            };
                                         let is_plain = matches!(
-                                            change.operation,
+                                            op,
                                             ChangeOperation::Insert
                                                 | ChangeOperation::Update
                                                 | ChangeOperation::Delete
                                         );
-                                        let contiguous =
-                                            change.lsn == expected_lsn.saturating_add(1);
-                                        let term_ok = change.term >= current_term;
+                                        let contiguous = lsn == expected_lsn.saturating_add(1);
+                                        let term_ok = term >= current_term;
                                         let auth_ok = range_authority.as_ref().is_none_or(|auth| {
-                                            change.term >= auth.min_term
-                                                && change.ownership_epoch.unwrap_or(0)
+                                            term >= auth.min_term
+                                                && ownership_epoch.unwrap_or(0)
                                                     >= auth.min_ownership_epoch
                                         });
                                         if !is_plain || !contiguous || !term_ok || !auth_ok {
                                             eligible = false;
                                             break;
                                         }
-                                        expected_lsn = change.lsn;
-                                        changes.push(change);
+                                        expected_lsn = lsn;
+                                        terms.push(term);
                                     }
-                                    eligible.then_some((changes, expected_lsn))
+                                    eligible.then_some((decoded_legacy, terms, expected_lsn))
                                 } else {
                                     None
                                 };
-                                if let Some((changes, batch_max_lsn)) = decoded_plain {
+                                if let Some((decoded_changes, stage_terms, batch_max_lsn)) =
+                                    validated_plain
+                                {
                                     if let Some(result) = relay_files.join_next().await {
                                         result.expect("invariant: replica relay worker must complete");
                                     }
@@ -2791,10 +3118,12 @@ impl RedDBRuntime {
                                         .into_iter()
                                         .map(|r| (r.lsn, r.data))
                                         .collect();
-                                    let stage_terms: Vec<u64> =
-                                        changes.iter().map(|c| c.term).collect();
-                                    let wal_for_sync = Arc::clone(wal);
-                                    let stage_res = tokio::task::spawn_blocking(move || {
+                                    // Dedicated 2-thread `reddb-replica-io` runtime: use
+                                    // `block_in_place` so Worker 1 keeps driving Tonic HTTP/2
+                                    // while Worker 2 performs the fixed-extent in-place
+                                    // `wal_stage.bin` `fdatasync` with zero `spawn_blocking`
+                                    // thread-pool hop latency.
+                                    let stage_res = tokio::task::block_in_place(|| {
                                         let refs: Vec<(u64, u64, &[u8])> = raw_records
                                             .iter()
                                             .zip(stage_terms.iter())
@@ -2802,16 +3131,10 @@ impl RedDBRuntime {
                                                 (*lsn, term, data.as_slice())
                                             })
                                             .collect();
-                                        let staged_lsn =
-                                            wal_for_sync.lock().append_batch_and_sync(&refs)?;
-                                        Ok::<(u64, Vec<(u64, Vec<u8>)>), std::io::Error>((
-                                            staged_lsn,
-                                            raw_records,
-                                        ))
-                                    })
-                                    .await;
+                                        wal.lock().append_batch_and_sync(&refs)
+                                    });
                                     match stage_res {
-                                        Ok(Ok((staged_lsn, raw_records))) => {
+                                        Ok((staged_lsn, stage_start_offset, stage_end_offset)) => {
                                             let durable_lsn = staged_lsn.max(batch_max_lsn);
                                             let applied_so_far = pipelined
                                                 .shared_applied_lsn
@@ -2829,8 +3152,10 @@ impl RedDBRuntime {
                                             )
                                             .await;
                                             let msg = StageApplyMsg::Batch {
-                                                changes,
+                                                decoded_changes,
                                                 raw_records,
+                                                stage_start_offset,
+                                                stage_end_offset,
                                                 primary_lsn,
                                                 oldest_available_lsn,
                                                 bidi_ack_tx: Some(ack_tx),
@@ -2874,7 +3199,7 @@ impl RedDBRuntime {
                                             }
                                             continue 'replay;
                                         }
-                                        Ok(Err(err)) => {
+                                        Err(err) => {
                                             active_stream = None;
                                             prefetched = None;
                                             persist_health(
@@ -2896,7 +3221,6 @@ impl RedDBRuntime {
                                             }
                                             continue 'replay;
                                         }
-                                        Err(_) => break 'replay,
                                     }
                                 }
                             }
