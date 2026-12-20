@@ -665,8 +665,9 @@ async fn start_wal_stream_sender(
     let mut pending = std::collections::VecDeque::from(first_records);
     let first_chunk = take_wal_stream_chunk(&metadata_probe, &mut pending, max_chunk_bytes)?;
     let runtime = grpc.runtime.clone();
-    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    let (tx, rx) = tokio::sync::mpsc::channel(64);
     tokio::spawn(async move {
+        let _active_stream_guard = await_data.then(|| primary.register_active_wal_stream());
         let mut next_chunk = first_chunk;
         loop {
             let sent_count = next_chunk.records.len();
@@ -717,6 +718,35 @@ async fn start_wal_stream_sender(
                     }
                     if tx.is_closed() {
                         return;
+                    }
+                    // M-07 Part 6: Wave-coalesce concurrent Primary writers
+                    // that shared the SAME `.rdb` WAL `fdatasync`. When a lone
+                    // writer commits (`has_inflight_primary_outboxes() == false`)
+                    // we add 0 us delay; when sibling writers from the same
+                    // fsync wave are finishing their 10-50 us publication handoff,
+                    // briefly absorb them (up to 150 us) so one `StreamWalBidi`
+                    // frame carries the whole wave -> one Replica `fdatasync`.
+                    if runtime.has_inflight_primary_outboxes() {
+                        const WAL_STREAM_WAVE_COALESCE_MAX: std::time::Duration =
+                            std::time::Duration::from_micros(150);
+                        const WAL_STREAM_WAVE_TARGET_RECORDS: u64 = 16;
+                        let coalesce_deadline =
+                            std::time::Instant::now() + WAL_STREAM_WAVE_COALESCE_MAX;
+                        while runtime.has_inflight_primary_outboxes()
+                            && primary.current_logical_lsn().saturating_sub(since_lsn)
+                                < WAL_STREAM_WAVE_TARGET_RECORDS
+                        {
+                            let Some(remaining) =
+                                coalesce_deadline.checked_duration_since(std::time::Instant::now())
+                            else {
+                                break;
+                            };
+                            let head_now = primary.current_logical_lsn();
+                            tokio::select! {
+                                _ = tx.closed() => return,
+                                _ = primary.await_logical_lsn_after(head_now, remaining) => {}
+                            }
+                        }
                     }
                     if primary.is_demoted() {
                         let _ = tx

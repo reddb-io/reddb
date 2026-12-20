@@ -364,10 +364,11 @@ fn oversized_transaction_cannot_commit_a_partial_source_or_projection() {
     primary
         .execute_query("BEGIN")
         .expect("transaction should begin");
-    // Incompressible bytes exercise the encoded-record limit, not the value
-    // compressor's best case for a repeated string.
+    // Incompressible bytes exercise the encoded-record limit (MAX_PENDING_BYTES = 4 MiB),
+    // not the value compressor's best case for a repeated string. With M-07 Part 6A `RCB1`
+    // compact binary encoding (zero 2x hex expansion), 5 MiB raw exceeds the 4 MiB ceiling.
     let mut seed = 1u64;
-    let bytes = (0..3 * 1024 * 1024)
+    let bytes = (0..5 * 1024 * 1024)
         .map(|_| {
             seed ^= seed << 13;
             seed ^= seed >> 7;
@@ -425,6 +426,15 @@ fn autocommit_multi_row_insert_publishes_batched_outbox_and_retires_prior_fronti
             "INSERT INTO bulk_items (id, note) VALUES {values}"
         ))
         .expect("50-row autocommit insert should succeed");
+
+    // Advance durable projection frontier (automatic syncs are amortized every
+    // 256 records) so the follow-up insert can safely retire the 50-row outbox
+    // atomically in its replacement WAL batch.
+    primary
+        .primary_replication()
+        .expect("primary replication")
+        .sync_durable_projections()
+        .expect("sync durable projections");
 
     // Follow with a single-row autocommit insert and verify outbox stays at 1 retained frontier row.
     primary
@@ -521,5 +531,53 @@ fn outbox_backed_projection_amortizes_syncs_and_recovers_cleanly() {
         seg.records.len() >= 20,
         "expected >= 20 WAL segment records after reopen, got {}",
         seg.records.len()
+    );
+}
+
+#[test]
+fn async_projection_worker_io_failure_latches_and_recovers_in_order() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let path = directory.path().join("primary_async_err.rdb");
+    let options = RedDBOptions::persistent(&path).with_replication(ReplicationConfig::primary());
+    let primary = RedDBRuntime::with_options(options.clone()).expect("primary");
+    primary
+        .execute_query("CREATE TABLE async_rows (id INT)")
+        .expect("schema");
+    let repl = primary.primary_replication().expect("primary replication");
+    // Simulate a live StreamWalBidi subscriber so PrimaryProjectionWorker runs
+    // on the asynchronous background offload path.
+    let _stream_guard = repl.register_active_wal_stream();
+    let spool = reddb_server::replication::primary::LogicalWalSpool::path_for(&path);
+    repl.logical_wal_spool
+        .as_ref()
+        .expect("logical WAL spool")
+        .close_writer();
+    let saved = directory.path().join("saved.spool");
+    std::fs::rename(&spool, &saved).expect("retain original spool");
+    std::fs::create_dir(&spool).expect("make spool append fail");
+
+    // Enqueue an async projection write whose background disk write will fail.
+    let _ = primary.execute_query("INSERT INTO async_rows (id) VALUES (1)");
+    // Draining projections MUST surface the latched background I/O error and
+    // leave reconciliation armed rather than silently dropping the record.
+    let sync_err = repl
+        .sync_durable_projections()
+        .expect_err("background projection I/O failure must surface");
+    assert!(!sync_err.to_string().is_empty());
+
+    // Restore the spool and commit a second row: recovery must replay row 1
+    // from the durable `.rdb` outbox before publishing row 2 with zero gaps.
+    std::fs::remove_dir(&spool).expect("remove injected failure");
+    std::fs::rename(&saved, &spool).expect("restore original spool");
+    primary
+        .execute_query("INSERT INTO async_rows (id) VALUES (2)")
+        .expect("recovery commit should succeed");
+    repl.sync_durable_projections()
+        .expect("projections should sync cleanly after recovery");
+    let records = logical_records(&primary);
+    assert_eq!(
+        records.iter().map(|record| record.lsn).collect::<Vec<_>>(),
+        vec![2, 3],
+        "failed async projection must be replayed in exact LSN order on recovery"
     );
 }

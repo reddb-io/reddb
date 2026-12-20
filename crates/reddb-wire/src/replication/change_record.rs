@@ -265,12 +265,30 @@ impl ChangeRecord {
             .into_bytes()
     }
 
+    /// Compact binary encoding prefixed with [`CHANGE_RECORD_BINARY_MAGIC`]
+    /// (`b"RCB1"`), avoiding UTF-8 JSON formatting and 2x hex expansion of
+    /// `entity_bytes`. Transparently decoded by [`Self::decode`].
+    pub fn encode_compact(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(
+            CHANGE_RECORD_BINARY_MAGIC.len()
+                + 64
+                + self.collection.len()
+                + self.entity_bytes.as_ref().map_or(0, Vec::len),
+        );
+        buf.extend_from_slice(&CHANGE_RECORD_BINARY_MAGIC);
+        self.encode_binary_into(&mut buf);
+        buf
+    }
+
     pub fn with_term(mut self, term: u64) -> Self {
         self.term = term;
         self
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        if let Some(rest) = bytes.strip_prefix(&CHANGE_RECORD_BINARY_MAGIC) {
+            return Self::decode_binary(rest);
+        }
         let text = std::str::from_utf8(bytes).map_err(|err| err.to_string())?;
         let value = serde_json::from_str::<JsonValue>(text).map_err(|err| err.to_string())?;
         let operation = value
@@ -569,6 +587,10 @@ impl ChangeRecord {
     }
 }
 
+/// 4-byte magic prefix for single-record compact binary `ChangeRecord`
+/// payloads emitted by [`ChangeRecord::encode_compact`]. Never collides with
+/// JSON objects (`'{'`).
+pub const CHANGE_RECORD_BINARY_MAGIC: [u8; 4] = *b"RCB1";
 pub const CHANGE_BATCH_MAGIC: [u8; 4] = *b"RDCB";
 pub const CHANGE_BATCH_VERSION: u8 = 1;
 pub const CHANGE_BATCH_CODEC_RAW: u8 = 0;
@@ -1185,5 +1207,68 @@ mod tests {
         assert!(decode_change_batch_binary(b"RDCB\x01\x00\x01\x00\x00\x00").is_err());
         // Valid 0-record batch with trailing garbage rejected.
         assert!(decode_change_batch_binary(b"RDCB\x01\x00\x00\x00\x00\x00\xff").is_err());
+    }
+
+    #[test]
+    fn encode_compact_round_trips_through_decode_and_beats_json_size() {
+        let rec = ChangeRecord {
+            term: 3,
+            lsn: 42,
+            timestamp: 1_700_000_000_000,
+            operation: ChangeOperation::Insert,
+            collection: "accounts".into(),
+            entity_id: 999,
+            entity_kind: "row".into(),
+            entity_bytes: Some(vec![0xab; 320]),
+            metadata: Some(serde_json::json!({"origin": "primary"})),
+            old_key: Some(vec![("id".into(), "999".into())]),
+            publication: Some(PublishedRelation {
+                names: vec!["pub_main".into()],
+                columns: vec![("id".into(), 20, true), ("payload".into(), 25, false)],
+            }),
+            refresh_records: None,
+            range_id: Some(7),
+            ownership_epoch: Some(2),
+        };
+        let compact = rec.encode_compact();
+        let json = rec.encode();
+        assert!(compact.starts_with(&CHANGE_RECORD_BINARY_MAGIC));
+        assert!(
+            compact.len() * 3 < json.len() * 2,
+            "compact binary ({}) should be dramatically smaller than JSON+hex ({})",
+            compact.len(),
+            json.len()
+        );
+        // Plain OLTP row (without metadata/publication) beats JSON+hex by >2x.
+        let plain = ChangeRecord {
+            metadata: None,
+            old_key: None,
+            publication: None,
+            range_id: None,
+            ownership_epoch: None,
+            ..rec.clone()
+        };
+        assert!(plain.encode_compact().len() * 2 < plain.encode().len());
+        let decoded_compact = ChangeRecord::decode(&compact).expect("decode compact");
+        let decoded_json = ChangeRecord::decode(&json).expect("decode json");
+        assert_eq!(decoded_compact.term, decoded_json.term);
+        assert_eq!(decoded_compact.lsn, decoded_json.lsn);
+        assert_eq!(decoded_compact.timestamp, decoded_json.timestamp);
+        assert_eq!(decoded_compact.operation, decoded_json.operation);
+        assert_eq!(decoded_compact.collection, decoded_json.collection);
+        assert_eq!(decoded_compact.entity_id, decoded_json.entity_id);
+        assert_eq!(decoded_compact.entity_kind, decoded_json.entity_kind);
+        assert_eq!(decoded_compact.entity_bytes, decoded_json.entity_bytes);
+        assert_eq!(decoded_compact.metadata, decoded_json.metadata);
+        assert_eq!(decoded_compact.old_key, decoded_json.old_key);
+        let pub_c = decoded_compact.publication.as_ref().expect("compact pub");
+        let pub_j = decoded_json.publication.as_ref().expect("json pub");
+        assert_eq!(pub_c.names, pub_j.names);
+        assert_eq!(pub_c.columns, pub_j.columns);
+        assert_eq!(decoded_compact.range_id, decoded_json.range_id);
+        assert_eq!(
+            decoded_compact.ownership_epoch,
+            decoded_json.ownership_epoch
+        );
     }
 }

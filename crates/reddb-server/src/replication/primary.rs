@@ -865,14 +865,26 @@ pub struct PrimaryReplication {
     /// Number of outbox-backed projection records written since the last
     /// `sync_durable_projections()` barrier.
     unsynced_projection_records: Arc<std::sync::atomic::AtomicU64>,
-    /// Set `true` on open so the first boot-time `recover_transactional_replication`
-    /// idempotently reconciles any unretired outbox rows into both `wal/<seg>` and
-    /// `logical.wal` (covering asymmetric power-loss flush splits).
-    boot_projection_reconcile_needed: std::sync::atomic::AtomicBool,
+    /// Set `true` on open (or after a background projection I/O failure) so
+    /// recovery idempotently reconciles any unretired outbox rows into both
+    /// `wal/<seg>` and `logical.wal` (covering asymmetric power-loss flush splits).
+    boot_projection_reconcile_needed: Arc<std::sync::atomic::AtomicBool>,
     /// Total `sync_data()` barrier passes executed on primary WAL projections.
     projection_syncs_total: Arc<std::sync::atomic::AtomicU64>,
     /// Total logical replication records projected to primary WAL files.
     projection_records_total: Arc<std::sync::atomic::AtomicU64>,
+    /// Latched I/O error from the background `PrimaryProjectionWorker`.
+    /// Checked on subsequent outbox-backed publishes and `sync_durable_projections()`
+    /// so disk-projection failures are never silently dropped and always trigger
+    /// ordered outbox reconciliation once the underlying storage recovers.
+    last_projection_error: Arc<Mutex<Option<String>>>,
+    /// Number of currently connected streaming WAL replicas (`StreamWal` /
+    /// `StreamWalBidi`). Background projection offload activates when at least
+    /// one streaming replica is active (overlapping primary secondary disk
+    /// projection with TCP + replica `fdatasync`); standalone primaries with 0
+    /// active streams project inline (still amortizing `sync_data` every 256
+    /// records) so local WAL files and I/O errors are observed immediately.
+    active_wal_streams: Arc<std::sync::atomic::AtomicUsize>,
     /// Ordered background projection writer for outbox-backed logical records
     /// (`M-07` Part 5): lets primary writer threads publish immediately to
     /// `wal_buffer` and wake `StreamWalBidi` without blocking behind duplicate
@@ -880,6 +892,19 @@ pub struct PrimaryReplication {
     /// stalls. Strictly drained on `sync_durable_projections()`, strict sync
     /// appends, `clear_wal_append_cache()`, `shutdown()`, and `Drop`.
     async_projection_worker: Mutex<Option<PrimaryProjectionWorkerHandle>>,
+}
+
+/// RAII guard tracking an active `StreamWal` / `StreamWalBidi` subscriber on
+/// [`PrimaryReplication`]. Decrements `active_wal_streams` on drop.
+pub struct ActiveWalStreamGuard {
+    counter: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Drop for ActiveWalStreamGuard {
+    fn drop(&mut self) {
+        self.counter
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
 }
 
 const PRIMARY_PROJECTION_SYNC_BATCH: u64 = 256;
@@ -1135,9 +1160,11 @@ impl PrimaryReplication {
             full_resync_count: std::sync::atomic::AtomicU64::new(0),
             durable_projection_lsn: Arc::new(std::sync::atomic::AtomicU64::new(current_lsn)),
             unsynced_projection_records: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            boot_projection_reconcile_needed: std::sync::atomic::AtomicBool::new(true),
+            boot_projection_reconcile_needed: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             projection_syncs_total: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             projection_records_total: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            last_projection_error: Arc::new(Mutex::new(None)),
+            active_wal_streams: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             async_projection_worker: Mutex::new(None),
         }
     }
@@ -1277,15 +1304,41 @@ impl PrimaryReplication {
     }
 
     pub(crate) fn mark_boot_projection_reconciled(&self) {
+        if let Ok(mut guard) = self.last_projection_error.lock() {
+            *guard = None;
+        }
         self.boot_projection_reconcile_needed
             .store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Register an active streaming WAL replica subscriber. The returned guard
+    /// automatically unregisters on stream close or drop.
+    pub fn register_active_wal_stream(&self) -> ActiveWalStreamGuard {
+        self.active_wal_streams
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        ActiveWalStreamGuard {
+            counter: Arc::clone(&self.active_wal_streams),
+        }
+    }
+
+    fn take_latched_projection_error(&self) -> Option<String> {
+        self.last_projection_error
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
     }
 
     /// Issue `sync_data()` on both the active WAL segment and `LogicalWalSpool`,
     /// advancing [`Self::durable_projection_lsn`] so older outbox rows may safely
     /// be retired.
-    pub(crate) fn sync_durable_projections(&self) -> io::Result<()> {
-        self.drain_async_projections(true)?;
+    pub fn sync_durable_projections(&self) -> io::Result<()> {
+        if let Err(error) = self.drain_async_projections(true) {
+            let _ = self.take_latched_projection_error();
+            return Err(error);
+        }
+        if let Some(error) = self.take_latched_projection_error() {
+            return Err(io::Error::other(error));
+        }
         let _guard = self
             .primary_replica_wal_lock
             .lock()
@@ -1341,6 +1394,8 @@ impl PrimaryReplication {
         let unsynced_projection_records = Arc::clone(&self.unsynced_projection_records);
         let projection_syncs_total = Arc::clone(&self.projection_syncs_total);
         let projection_records_total = Arc::clone(&self.projection_records_total);
+        let last_projection_error = Arc::clone(&self.last_projection_error);
+        let boot_projection_reconcile_needed = Arc::clone(&self.boot_projection_reconcile_needed);
         let wal_buffer = Arc::clone(&self.wal_buffer);
         let spawn_result = std::thread::Builder::new()
             .name("reddb-primary-proj".to_string())
@@ -1478,10 +1533,25 @@ impl PrimaryReplication {
                             coalesced.clear();
                             if let Err(error) = &res {
                                 warn!(%error, "background primary WAL projection failed");
+                                if let Ok(mut latched) = last_projection_error.lock() {
+                                    *latched = Some(error.to_string());
+                                }
+                                boot_projection_reconcile_needed
+                                    .store(true, std::sync::atomic::Ordering::Release);
                             }
                             if let Some((sync_disk, reply)) = pending_flush {
                                 let final_res = match res {
-                                    Ok(()) if sync_disk => sync_now(),
+                                    Ok(()) if sync_disk => {
+                                        let sync_res = sync_now();
+                                        if let Err(error) = &sync_res {
+                                            if let Ok(mut latched) = last_projection_error.lock() {
+                                                *latched = Some(error.to_string());
+                                            }
+                                            boot_projection_reconcile_needed
+                                                .store(true, std::sync::atomic::Ordering::Release);
+                                        }
+                                        sync_res
+                                    }
                                     other => other,
                                 };
                                 let _ = reply.send(final_res);
@@ -1491,7 +1561,19 @@ impl PrimaryReplication {
                             }
                         }
                         ProjectionMsg::Flush { sync_disk, reply } => {
-                            let res = if sync_disk { sync_now() } else { Ok(()) };
+                            let res = if sync_disk {
+                                let sync_res = sync_now();
+                                if let Err(error) = &sync_res {
+                                    if let Ok(mut latched) = last_projection_error.lock() {
+                                        *latched = Some(error.to_string());
+                                    }
+                                    boot_projection_reconcile_needed
+                                        .store(true, std::sync::atomic::Ordering::Release);
+                                }
+                                sync_res
+                            } else {
+                                Ok(())
+                            };
                             let _ = reply.send(res);
                         }
                         ProjectionMsg::Shutdown => break,
@@ -1564,44 +1646,62 @@ impl PrimaryReplication {
         let Some(&(last_lsn, _)) = records.last() else {
             return Ok(());
         };
-        let bounded = self.logical_wal_spool.is_some();
-        let shared: Vec<(u64, Arc<[u8]>)> = records
-            .iter_mut()
-            .map(|(lsn, encoded)| (*lsn, Arc::from(std::mem::take(encoded).into_boxed_slice())))
-            .collect();
-        // Publish to RAM ring and wake StreamWalBidi BEFORE disk projection so
-        // synchronous `ack_n` / `quorum` commits overlap TCP streaming + replica
-        // WAL staging with primary secondary-projection writes.
-        self.wal_buffer.append_shared_batch(&shared, bounded);
-        {
-            let (lock, cvar) = &self.wal_appended;
-            let mut latest = lock.lock().unwrap_or_else(|error| error.into_inner());
-            if last_lsn > *latest {
-                *latest = last_lsn;
-                cvar.notify_all();
-                self.wal_published.notify_waiters();
-            }
+        if let Some(error) = self.take_latched_projection_error() {
+            return Err(io::Error::other(error));
         }
-        if let Some(tx) = self.ensure_async_projection_tx() {
-            if tx.send(ProjectionMsg::Append(shared)).is_ok() {
+        // Only offload disk projections asynchronously when at least one
+        // streaming replica (`StreamWal` / `StreamWalBidi`) is connected so
+        // overlapping primary secondary writes with TCP + replica `fdatasync`
+        // wins latency. Standalone primaries with 0 active streams project
+        // inline (still amortizing `sync_data` every 256 records) so local WAL
+        // files and spool I/O errors are observed synchronously.
+        if self
+            .active_wal_streams
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
+        {
+            if let Some(tx) = self.ensure_async_projection_tx() {
+                let bounded = self.logical_wal_spool.is_some();
+                let shared: Vec<(u64, Arc<[u8]>)> = records
+                    .iter_mut()
+                    .map(|(lsn, encoded)| {
+                        (*lsn, Arc::from(std::mem::take(encoded).into_boxed_slice()))
+                    })
+                    .collect();
+                // Publish to RAM ring and wake StreamWalBidi BEFORE disk
+                // projection so synchronous `ack_n` / `quorum` commits overlap
+                // TCP streaming + replica WAL staging with primary
+                // secondary-projection writes.
+                self.wal_buffer.append_shared_batch(&shared, bounded);
+                {
+                    let (lock, cvar) = &self.wal_appended;
+                    let mut latest = lock.lock().unwrap_or_else(|error| error.into_inner());
+                    if last_lsn > *latest {
+                        *latest = last_lsn;
+                        cvar.notify_all();
+                        self.wal_published.notify_waiters();
+                    }
+                }
+                if tx.send(ProjectionMsg::Append(shared)).is_ok() {
+                    return Ok(());
+                }
+                // Channel closed unexpectedly: recover owned payloads from RAM
+                // ring and project inline.
+                let cached = self.wal_buffer.read_since_shared(
+                    records.first().map_or(0, |(lsn, _)| lsn.saturating_sub(1)),
+                    records.len(),
+                );
+                let mut owned: Vec<(u64, Vec<u8>)> = cached
+                    .into_iter()
+                    .map(|(lsn, data)| (lsn, data.to_vec()))
+                    .collect();
+                if !owned.is_empty() {
+                    return self.try_append_logical_records_with_mode(&mut owned, false);
+                }
                 return Ok(());
             }
         }
-        // Fallback when worker thread cannot be spawned or no disk projection is configured.
-        if self.primary_replica_file_plan.is_some() || self.logical_wal_spool.is_some() {
-            let cached = self.wal_buffer.read_since_shared(
-                records.first().map_or(0, |(lsn, _)| lsn.saturating_sub(1)),
-                records.len(),
-            );
-            let mut owned: Vec<(u64, Vec<u8>)> = cached
-                .into_iter()
-                .map(|(lsn, data)| (lsn, data.to_vec()))
-                .collect();
-            if !owned.is_empty() {
-                return self.try_append_logical_records_with_mode(&mut owned, false);
-            }
-        }
-        Ok(())
+        self.try_append_logical_records_with_mode(records, false)
     }
 
     fn try_append_logical_records_with_mode(
@@ -1676,6 +1776,9 @@ impl PrimaryReplication {
                 .store(0, std::sync::atomic::Ordering::Release);
             self.projection_syncs_total
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if sync_immediately {
+                let _ = self.take_latched_projection_error();
+            }
         } else {
             self.unsynced_projection_records
                 .fetch_add(record_count, std::sync::atomic::Ordering::AcqRel);
