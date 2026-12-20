@@ -6952,6 +6952,35 @@ impl LiveClusterCoordinator {
             batch_insert::owner_ack_budget(self.supervisor.inventory_id().is_some(), sql.len()),
             || {
                 let before = runtime.cdc_current_lsn();
+                let is_kv_write = matches!(
+                    parsed_expr,
+                    Some(QueryExpr::KvCommand(
+                        KvCommand::Put {
+                            model: crate::catalog::CollectionModel::KV,
+                            ..
+                        } | KvCommand::Incr {
+                            model: crate::catalog::CollectionModel::KV,
+                            ..
+                        } | KvCommand::Cas {
+                            model: crate::catalog::CollectionModel::KV,
+                            ..
+                        }
+                    ))
+                ) || (parsed_expr.is_none()
+                    && runtime
+                        .db()
+                        .collection_contract_arc(coll_id.as_str())
+                        .is_some_and(|contract| {
+                            contract.declared_model == crate::catalog::CollectionModel::KV
+                        }));
+                let prior_kv_id = if is_kv_write {
+                    std::str::from_utf8(shard_key)
+                        .ok()
+                        .and_then(|key| runtime.get_kv(coll_id.as_str(), key).ok().flatten())
+                        .map(|(_, id)| id)
+                } else {
+                    None
+                };
                 let capture = runtime.current_xid().is_none()
                     && match &parsed_expr {
                         Some(QueryExpr::Insert(query)) => query.on_conflict.is_some(),
@@ -6982,11 +7011,46 @@ impl LiveClusterCoordinator {
                 } else {
                     runtime.cdc_poll(before, 4096)
                 };
+                // Atomic non-versioned KV replacements (`kv_write::create(..., Some(old_id))`)
+                // physically remove `old_id` and insert `new_id` on the owner while emitting
+                // only `Insert(new_id)` to `CdcBuffer` (1P+2R synthesizes `Delete(old_id)`
+                // inside `impl_cdc.rs`, whereas cluster range replication polls `CdcBuffer`).
+                // Prepend `Delete(old_id)` when `old_id` was physically removed so mirrors
+                // never retain duplicate stale rows for the replaced key.
+                let replaced_kv_delete = if result.affected_rows > 0 {
+                    if let Some(old_id) = prior_kv_id {
+                        let has_insert = cdc.iter().any(|event| {
+                            event.collection == coll_id.as_str()
+                                && event.operation == ChangeOperation::Insert
+                        });
+                        let already_deleted = cdc.iter().any(|event| {
+                            event.collection == coll_id.as_str()
+                                && event.operation == ChangeOperation::Delete
+                                && event.entity_id == old_id.raw()
+                        });
+                        let removed = has_insert
+                            && !already_deleted
+                            && runtime
+                                .db()
+                                .store()
+                                .try_get(coll_id.as_str(), old_id, usize::MAX)
+                                .map_err(RedDBError::from)?
+                                .is_none();
+                        removed.then(|| (ChangeOperation::Delete, old_id.raw(), "kv".to_string()))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 let batch = captured.unwrap_or_default();
-                let changes = cdc
+                let changes = replaced_kv_delete
                     .into_iter()
-                    .filter(|event| event.collection == coll_id.as_str())
-                    .map(|event| (event.operation, event.entity_id, event.entity_kind))
+                    .chain(
+                        cdc.into_iter()
+                            .filter(|event| event.collection == coll_id.as_str())
+                            .map(|event| (event.operation, event.entity_id, event.entity_kind)),
+                    )
                     .chain(
                         batch
                             .inserted
@@ -11614,28 +11678,44 @@ where
             KvCommand::Put {
                 collection, key, ..
             }
+            | KvCommand::Incr {
+                collection, key, ..
+            }
+            | KvCommand::Cas {
+                collection, key, ..
+            }
             | KvCommand::Delete {
                 collection, key, ..
             }
             | KvCommand::Rotate {
                 collection, key, ..
             }
-            | KvCommand::Purge { collection, key } => ClusterStatement::SingleKeyOp {
-                collection: collection.clone(),
-                shard_key: key.as_bytes().to_vec(),
-                is_write: true,
-            },
+            | KvCommand::Purge { collection, key }
+                if !is_system_collection(collection)
+                    && !crate::runtime::impl_kv::is_red_config_name(collection) =>
+            {
+                ClusterStatement::SingleKeyOp {
+                    collection: collection.clone(),
+                    shard_key: key.as_bytes().to_vec(),
+                    is_write: true,
+                }
+            }
             KvCommand::Get {
                 collection, key, ..
             }
             | KvCommand::Reveal {
                 collection, key, ..
             }
-            | KvCommand::History { collection, key } => ClusterStatement::SingleKeyOp {
-                collection: collection.clone(),
-                shard_key: key.as_bytes().to_vec(),
-                is_write: false,
-            },
+            | KvCommand::History { collection, key }
+                if !is_system_collection(collection)
+                    && !crate::runtime::impl_kv::is_red_config_name(collection) =>
+            {
+                ClusterStatement::SingleKeyOp {
+                    collection: collection.clone(),
+                    shard_key: key.as_bytes().to_vec(),
+                    is_write: false,
+                }
+            }
             _ => ClusterStatement::LocalOnly,
         },
         QueryExpr::ConfigCommand(cfg) => {
@@ -18559,5 +18639,345 @@ mod tests {
             err2.contains("positive ACK"),
             "unexpected oracle error: {err2}"
         );
+    }
+
+    #[test]
+    fn b45_kv_incr_decr_and_cas_classify_as_single_key_writes() {
+        let runtime = RedDBRuntime::in_memory().unwrap();
+        let cases = [
+            ("KV INCR hits", "kv_default", "hits"),
+            ("KV INCR counters.hits BY 5", "counters", "hits"),
+            ("KV DECR stock", "kv_default", "stock"),
+            ("KV DECR counters.hits BY 2", "counters", "hits"),
+            ("KV CAS lock EXPECT NULL SET 'held'", "kv_default", "lock"),
+            ("KV CAS counters.hits EXPECT 4 SET 10", "counters", "hits"),
+        ];
+        for (sql, expected_coll, expected_key) in cases {
+            let (stmt, expr) = classify_cluster_query_with_expr(
+                &runtime,
+                sql,
+                &[],
+                None,
+                |_| "key".into(),
+                |_| None,
+            );
+            assert!(
+                matches!(expr, Some(QueryExpr::KvCommand(_))),
+                "expected parsed KvCommand for `{sql}`, got {expr:?}"
+            );
+            assert!(
+                matches!(
+                    stmt,
+                    ClusterStatement::SingleKeyOp {
+                        ref collection,
+                        ref shard_key,
+                        is_write: true,
+                    } if collection == expected_coll && shard_key == expected_key.as_bytes()
+                ),
+                "expected SingleKeyOp write ({expected_coll}/{expected_key}) for `{sql}`"
+            );
+        }
+
+        // System collections must remain LocalOnly so reject_red_config_kv handles them.
+        let (sys_stmt, _) = classify_cluster_query_with_expr(
+            &runtime,
+            "KV INCR red.config.hits",
+            &[],
+            None,
+            |_| "key".into(),
+            |_| None,
+        );
+        assert!(
+            matches!(sys_stmt, ClusterStatement::LocalOnly),
+            "system collection KV INCR must remain LocalOnly"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn b45_three_node_cluster_replicates_kv_incr_decr_cas_and_replaces_prior_rows() {
+        use crate::auth::{AuthConfig, AuthStore};
+        use crate::grpc::{GrpcServerOptions, RedDBGrpcServer};
+        use crate::replication::supervisor::{SupervisorConfig, SupervisorMode, SupervisorPeer};
+        use crate::replication::FailoverProfile;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let listeners: Vec<std::net::TcpListener> = (0..3)
+            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port"))
+            .collect();
+        let addrs: Vec<String> = listeners
+            .iter()
+            .map(|l| l.local_addr().unwrap().to_string())
+            .collect();
+        let urls: Vec<String> = addrs.iter().map(|a| format!("http://{a}")).collect();
+        let node_ids = ["n1", "n2", "n3"];
+
+        let all_cluster_peers: Vec<ClusterPeerInfo> = (0..3)
+            .map(|i| ClusterPeerInfo::data(node_ids[i], &urls[i], "", ""))
+            .collect();
+        let all_sup_peers: Vec<SupervisorPeer> = (0..3)
+            .map(|i| SupervisorPeer::data(node_ids[i], &urls[i]))
+            .collect();
+
+        let mut runtimes = Vec::new();
+        let mut coords = Vec::new();
+        let mut servers = Vec::new();
+
+        for (i, listener) in listeners.into_iter().enumerate() {
+            let db_path = dir.path().join(format!("{}.rdb", node_ids[i]));
+            let rt = RedDBRuntime::with_options(
+                crate::RedDBOptions::persistent(db_path)
+                    .with_storage_profile(crate::StorageDeployPreset::Cluster.selection())
+                    .expect("cluster preset"),
+            )
+            .expect("persistent runtime");
+            let sup_cfg = SupervisorConfig::from_failover_profile(
+                node_ids[i],
+                &urls[i],
+                all_sup_peers.clone(),
+                FailoverProfile::AGGRESSIVE,
+            )
+            .with_mode(SupervisorMode::ShardedCluster);
+            let sup = SupervisorNode::new_data(rt.clone(), sup_cfg);
+            let mut cfg = ClusterConfig::new(
+                "b45-cluster",
+                node_ids[i],
+                &urls[i],
+                "",
+                "",
+                all_cluster_peers.clone(),
+            );
+            cfg.default_commit_policy = CommitPolicy::AckN(2);
+            let coord = LiveClusterCoordinator::new(cfg, Arc::clone(&sup));
+            coord
+                .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
+                .expect("attach runtime");
+
+            let server = RedDBGrpcServer::with_options(
+                rt.clone(),
+                GrpcServerOptions {
+                    bind_addr: addrs[i].clone(),
+                    tls: None,
+                },
+                Arc::new(AuthStore::new(AuthConfig {
+                    require_auth: false,
+                    ..AuthConfig::default()
+                })),
+            )
+            .with_supervisor(sup);
+            let task = tokio::spawn(async move {
+                let _ = server.serve_on(listener).await;
+            });
+            runtimes.push(rt);
+            coords.push(coord);
+            servers.push(task);
+        }
+
+        // Establish a 3-copy range for `counters` owned by n1 with hot mirrors n2 and n3.
+        let coll = CollectionId::new("counters").unwrap();
+        let range = RangeOwnership::establish(
+            coll,
+            RangeId::new(1),
+            ShardKeyMode::Hash,
+            RangeBounds::full(),
+            node_identity_for_id("n1"),
+            [node_identity_for_id("n2"), node_identity_for_id("n3")],
+            PlacementMetadata::with_replication_factor(3),
+        );
+        let event = ClusterCatalogEvent::EstablishCollection {
+            collection: "counters".into(),
+            shard_column: "key".into(),
+            shard_key_mode: "hash".into(),
+            ranges: vec![WireRangeOwnership::from_range(&range)],
+            time_bucket_ns: None,
+        };
+        for coord in &coords {
+            coord.apply_catalog_event(event.clone());
+        }
+
+        // Create the KV collection on every node (mirrors normal CREATE KV DDL broadcast).
+        for rt in &runtimes {
+            let _guard = LocalExecGuard::enter();
+            rt.execute_query("CREATE KV counters").expect("create kv");
+        }
+
+        // Execute cluster KV operations from a mix of non-owner mirrors (n2, n3) and owner (n1)
+        // via `intercept_query` (the exact cluster ingress path invoked by `QueryRequest`).
+        let exec = |node_idx: usize, sql: &'static str| {
+            let coord = Arc::clone(&coords[node_idx]);
+            tokio::task::spawn_blocking(move || {
+                coord
+                    .intercept_query(sql, &[], None, 0, false)
+                    .map(|opt| opt.expect("KV command must be intercepted by cluster coordinator"))
+            })
+        };
+
+        // 1. KV INCR on missing key from non-owner n2 -> 1
+        let r1 = exec(1, "KV INCR counters.hits")
+            .await
+            .unwrap()
+            .expect("incr 1");
+        assert_eq!(r1.result.records[0].get("value"), Some(&Value::Integer(1)));
+
+        // 2. KV INCR BY 5 on existing key from non-owner n3 -> 6
+        let r2 = exec(2, "KV INCR counters.hits BY 5")
+            .await
+            .unwrap()
+            .expect("incr +5");
+        assert_eq!(r2.result.records[0].get("value"), Some(&Value::Integer(6)));
+
+        // 3. KV DECR BY 2 from owner n1 -> 4
+        let r3 = exec(0, "KV DECR counters.hits BY 2")
+            .await
+            .unwrap()
+            .expect("decr -2");
+        assert_eq!(r3.result.records[0].get("value"), Some(&Value::Integer(4)));
+
+        // 4. KV CAS matching value from non-owner n2 -> ok=true, value=10
+        let r4 = exec(1, "KV CAS counters.hits EXPECT 4 SET 10")
+            .await
+            .unwrap()
+            .expect("cas match");
+        assert_eq!(r4.result.records[0].get("ok"), Some(&Value::Boolean(true)));
+        assert_eq!(
+            r4.result.records[0].get("current"),
+            Some(&Value::Integer(4))
+        );
+        assert_eq!(r4.affected_rows, 1);
+
+        // 5. KV CAS mismatch from non-owner n3 -> ok=false, affected_rows=0, no coverage error
+        let r5 = exec(2, "KV CAS counters.hits EXPECT 999 SET 20")
+            .await
+            .unwrap()
+            .expect("cas mismatch");
+        assert_eq!(r5.result.records[0].get("ok"), Some(&Value::Boolean(false)));
+        assert_eq!(
+            r5.result.records[0].get("current"),
+            Some(&Value::Integer(10))
+        );
+        assert_eq!(r5.affected_rows, 0);
+
+        // 6. KV CAS EXPECT NULL on absent key from non-owner n2 -> ok=true; second attempt -> ok=false
+        let r6 = exec(1, "KV CAS counters.lock EXPECT NULL SET 'holder-a'")
+            .await
+            .unwrap()
+            .expect("cas expect null");
+        assert_eq!(r6.result.records[0].get("ok"), Some(&Value::Boolean(true)));
+        let r7 = exec(2, "KV CAS counters.lock EXPECT NULL SET 'holder-b'")
+            .await
+            .unwrap()
+            .expect("cas expect null conflict");
+        assert_eq!(r7.result.records[0].get("ok"), Some(&Value::Boolean(false)));
+        assert_eq!(
+            r7.result.records[0].get("current"),
+            Some(&Value::text("holder-a"))
+        );
+
+        let live_kv_count = |rt: &RedDBRuntime| -> usize {
+            let mut live = 0usize;
+            rt.db()
+                .store()
+                .get_collection("counters")
+                .expect("counters collection")
+                .try_for_each_entity(usize::MAX, |entity| {
+                    if entity.xmax == 0 {
+                        live += 1;
+                    }
+                    true
+                })
+                .expect("scan counters");
+            live
+        };
+
+        // 7. Verify ALL 3 nodes (owner + both hot mirrors) have the exact latest values
+        //    and ZERO leaked live replaced rows — both live AND after checkpoint!
+        //    (Hot mirrors retain MVCC tombstones `xmax != 0` until normal MVCC vacuum
+        //    so in-flight snapshots stay consistent; live `xmax == 0` rows must be 2.)
+        for (idx, rt) in runtimes.iter().enumerate() {
+            let hits = rt
+                .get_kv("counters", "hits")
+                .expect("get_kv hits")
+                .map(|(v, _)| v);
+            assert_eq!(
+                hits,
+                Some(Value::Integer(10)),
+                "node {} live hits mismatch",
+                node_ids[idx]
+            );
+            let lock = rt
+                .get_kv("counters", "lock")
+                .expect("get_kv lock")
+                .map(|(v, _)| v);
+            assert_eq!(
+                lock,
+                Some(Value::text("holder-a")),
+                "node {} live lock mismatch",
+                node_ids[idx]
+            );
+            assert_eq!(
+                live_kv_count(rt),
+                2,
+                "node {} must retain exactly 2 live KV rows without stale replacements",
+                node_ids[idx]
+            );
+
+            // Checkpoint to cold B-tree backing (where non-versioned key lookup stops at
+            // the first live physical row in ID order) and re-verify exact values.
+            rt.checkpoint().expect("checkpoint node");
+            let hits_after = rt
+                .get_kv("counters", "hits")
+                .expect("get_kv hits after checkpoint")
+                .map(|(v, _)| v);
+            assert_eq!(
+                hits_after,
+                Some(Value::Integer(10)),
+                "node {} post-checkpoint hits mismatch (stale replaced row leaked!)",
+                node_ids[idx]
+            );
+            assert_eq!(
+                live_kv_count(rt),
+                2,
+                "node {} post-checkpoint live count mismatch",
+                node_ids[idx]
+            );
+            let listed = {
+                let _guard = LocalExecGuard::enter();
+                rt.execute_query("KV LIST counters").expect("kv list")
+            };
+            assert_eq!(
+                listed.result.records.len(),
+                2,
+                "node {} KV LIST must return exactly 2 live entries",
+                node_ids[idx]
+            );
+        }
+
+        // 8. Also verify fast-path KV PUT replacement tombstones/replaces prior row on mirrors.
+        exec(1, "KV PUT counters.hits = '42'")
+            .await
+            .unwrap()
+            .expect("kv put replace");
+        for (idx, rt) in runtimes.iter().enumerate() {
+            rt.checkpoint().expect("checkpoint after kv put");
+            let hits = rt
+                .get_kv("counters", "hits")
+                .expect("get_kv hits after put")
+                .map(|(v, _)| v);
+            assert_eq!(
+                hits,
+                Some(Value::text("42")),
+                "node {} post-PUT checkpoint hits mismatch",
+                node_ids[idx]
+            );
+            assert_eq!(
+                live_kv_count(rt),
+                2,
+                "node {} post-PUT live count mismatch",
+                node_ids[idx]
+            );
+        }
+
+        for task in servers {
+            task.abort();
+        }
     }
 }
