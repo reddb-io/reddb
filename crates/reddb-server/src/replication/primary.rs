@@ -888,10 +888,14 @@ pub struct PrimaryReplication {
     /// Ordered background projection writer for outbox-backed logical records
     /// (`M-07` Part 5): lets primary writer threads publish immediately to
     /// `wal_buffer` and wake `StreamWalBidi` without blocking behind duplicate
-    /// `wal/<seg>` + `logical.wal` buffered writes or 256-row `sync_data()`
-    /// stalls. Strictly drained on `sync_durable_projections()`, strict sync
-    /// appends, `clear_wal_append_cache()`, `shutdown()`, and `Drop`.
+    /// `wal/<seg>` + `logical.wal` buffered writes or `sync_data()` stalls.
+    /// Strictly drained on `sync_durable_projections()`, strict sync appends,
+    /// `clear_wal_append_cache()`, `shutdown()`, and `Drop`.
     async_projection_worker: Mutex<Option<PrimaryProjectionWorkerHandle>>,
+    /// Single-flight gate for offloaded background WAL/spool pruning triggered
+    /// from inline binary `StreamWalBidi` ACKs (`B-39`), ensuring pruning never
+    /// blocks the Tokio HTTP/2 ACK reader task and at most one prune runs at once.
+    prune_in_flight: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// RAII guard tracking an active `StreamWal` / `StreamWalBidi` subscriber on
@@ -907,7 +911,39 @@ impl Drop for ActiveWalStreamGuard {
     }
 }
 
-const PRIMARY_PROJECTION_SYNC_BATCH: u64 = 512;
+/// RAII single-flight guard for background WAL/spool pruning (`B-39`).
+pub(crate) struct BackgroundPruneGuard {
+    flag: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for BackgroundPruneGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+const PRIMARY_PROJECTION_SYNC_BATCH: u64 = 2_048;
+
+fn primary_wal_prune_keep_tail() -> u64 {
+    static KEEP_TAIL: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *KEEP_TAIL.get_or_init(|| {
+        std::env::var("RED_PRIMARY_WAL_PRUNE_KEEP_TAIL")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(1_024)
+    })
+}
+
+fn primary_wal_prune_stride() -> u64 {
+    static STRIDE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *STRIDE.get_or_init(|| {
+        std::env::var("RED_PRIMARY_WAL_PRUNE_STRIDE")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(2_048)
+            .max(1)
+    })
+}
 
 enum ProjectionMsg {
     Append(Vec<(u64, Arc<[u8]>)>),
@@ -1170,6 +1206,7 @@ impl PrimaryReplication {
             last_projection_error: Arc::new(Mutex::new(None)),
             active_wal_streams: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             async_projection_worker: Mutex::new(None),
+            prune_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -1322,6 +1359,47 @@ impl PrimaryReplication {
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         ActiveWalStreamGuard {
             counter: Arc::clone(&self.active_wal_streams),
+        }
+    }
+
+    /// Try to claim the single-flight background prune gate (`B-39`).
+    pub(crate) fn try_begin_background_prune(&self) -> Option<BackgroundPruneGuard> {
+        self.prune_in_flight
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .ok()
+            .map(|_| BackgroundPruneGuard {
+                flag: Arc::clone(&self.prune_in_flight),
+            })
+    }
+
+    /// Desired Primary `.rdb` WAL group-commit wave width for synchronous
+    /// replication (`B-39`): `0` when no streaming replica is connected, `1`
+    /// for 1-writer serial traffic (`0 µs` linger), and `2..=8` during
+    /// concurrent multi-writer `ack_n` bursts.
+    pub(crate) fn sync_coalesce_target(&self, staged_writers: usize) -> usize {
+        if self
+            .active_wal_streams
+            .load(std::sync::atomic::Ordering::Acquire)
+            == 0
+        {
+            return 0;
+        }
+        self.commit_waiter.sync_coalesce_target(staged_writers)
+    }
+
+    pub(crate) fn note_primary_wave_outcome(&self, coalesced_count: usize) {
+        if self
+            .active_wal_streams
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
+        {
+            self.commit_waiter
+                .note_primary_wave_outcome(coalesced_count);
         }
     }
 
@@ -2298,21 +2376,20 @@ impl PrimaryReplication {
     }
 
     pub(crate) fn spool_prune_candidate(&self) -> bool {
+        if self
+            .prune_in_flight
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return false;
+        }
         let Some(spool) = &self.logical_wal_spool else {
             return false;
         };
         let Some(floor) = self.retention_floor_lsn() else {
             return false;
         };
-        let keep_tail = std::env::var("RED_PRIMARY_WAL_PRUNE_KEEP_TAIL")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(1_024);
-        let stride = std::env::var("RED_PRIMARY_WAL_PRUNE_STRIDE")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(2_048)
-            .max(1);
+        let keep_tail = primary_wal_prune_keep_tail();
+        let stride = primary_wal_prune_stride();
         let target = floor.saturating_sub(keep_tail);
         if target == 0 {
             return false;
@@ -2320,7 +2397,10 @@ impl PrimaryReplication {
         let prev_pruned = self
             .last_spool_pruned_lsn
             .load(std::sync::atomic::Ordering::Acquire);
-        if target <= prev_pruned {
+        // Fast lock-free stride gate: avoids locking `LogicalWalSpool` on
+        // every inline binary ACK when fewer than `stride` LSNs have advanced
+        // since the last prune (`B-39`).
+        if target < prev_pruned.saturating_add(stride) {
             return false;
         }
         let Ok(Some(oldest)) = spool.oldest_lsn() else {
@@ -2348,15 +2428,8 @@ impl PrimaryReplication {
         if let Some(&min_fork) = fork_lsns.iter().min() {
             floor = floor.min(min_fork);
         }
-        let keep_tail = std::env::var("RED_PRIMARY_WAL_PRUNE_KEEP_TAIL")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(1_024);
-        let stride = std::env::var("RED_PRIMARY_WAL_PRUNE_STRIDE")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(2_048)
-            .max(1);
+        let keep_tail = primary_wal_prune_keep_tail();
+        let stride = primary_wal_prune_stride();
         let target = floor.saturating_sub(keep_tail);
         if target == 0 {
             return Ok(None);

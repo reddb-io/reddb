@@ -30,6 +30,12 @@ pub(super) struct PrimaryOutboxTracker {
     seeded: bool,
     ready_to_publish: std::collections::BTreeMap<u64, (EntityId, u64, Vec<DurableLogicalRecord>)>,
     unretired: std::collections::VecDeque<(u64, EntityId)>,
+    /// Paged `.rdb` WAL coordinates `(lane_id, wal_generation, target_lsn)` for
+    /// currently in-flight primary outboxes keyed by `last_lsn` (`B-39`). Lets
+    /// the first writer waking from a coalesced `.rdb` `fdatasync` wait up to
+    /// ~100 µs for sibling commits already durable in the SAME `.rdb` wave so
+    /// all of them publish in ONE `wal_buffer` batch -> ONE `StreamWalBidi` frame.
+    inflight_wal_coords: std::collections::HashMap<u64, (usize, u64, u64)>,
 }
 
 impl PrimaryOutboxTracker {
@@ -37,6 +43,7 @@ impl PrimaryOutboxTracker {
         self.seeded = false;
         self.ready_to_publish.clear();
         self.unretired.clear();
+        self.inflight_wal_coords.clear();
     }
 }
 
@@ -246,6 +253,9 @@ pub(crate) struct PendingPrimaryOutbox {
     outbox_id: EntityId,
     durable_records: Vec<DurableLogicalRecord>,
     retired_deletes: Vec<StoreWalAction>,
+    /// Paged `.rdb` WAL coordinates `(lane_id, wal_generation, target_lsn)` when
+    /// enqueued onto a paged WAL lane (`B-39`).
+    wal_coords: Option<(usize, u64, u64)>,
 }
 
 pub(crate) enum StagedPrimaryOutbox {
@@ -677,8 +687,17 @@ impl RedDBRuntime {
         }
 
         replication_crash_point("before_wal");
-        self.inner.pending_outbox_lsns.lock().insert(last);
-        let pending_wal = match store.enqueue_deferred_store_wal_actions(actions) {
+        let staged_count = {
+            let mut pending = self.inner.pending_outbox_lsns.lock();
+            pending.insert(last);
+            pending.len()
+        };
+        let sync_coalesce_target = self.primary_replication().map_or(0u8, |primary| {
+            u8::try_from(primary.sync_coalesce_target(staged_count)).unwrap_or(u8::MAX)
+        });
+        let pending_wal = match store
+            .enqueue_deferred_store_wal_actions_with_sync_target(actions, sync_coalesce_target)
+        {
             Ok(pending) => pending,
             Err(error) => {
                 self.inner.outbox_tracker.lock().invalidate();
@@ -708,18 +727,29 @@ impl RedDBRuntime {
         });
 
         match pending_wal {
-            Some((wal_pending, wal_actions)) => Ok(StagedPrimaryOutbox::PendingFsync {
-                wal_pending,
-                wal_actions,
-                outbox: PendingPrimaryOutbox {
-                    cdc_lsn,
-                    first_lsn: last,
-                    last_lsn: last,
-                    outbox_id,
-                    durable_records,
-                    retired_deletes,
-                },
-            }),
+            Some((wal_pending, wal_actions)) => {
+                let wal_coords = wal_pending.paged_wal_coords();
+                if let Some(coords) = wal_coords {
+                    self.inner
+                        .outbox_tracker
+                        .lock()
+                        .inflight_wal_coords
+                        .insert(last, coords);
+                }
+                Ok(StagedPrimaryOutbox::PendingFsync {
+                    wal_pending,
+                    wal_actions,
+                    outbox: PendingPrimaryOutbox {
+                        cdc_lsn,
+                        first_lsn: last,
+                        last_lsn: last,
+                        outbox_id,
+                        durable_records,
+                        retired_deletes,
+                        wal_coords,
+                    },
+                })
+            }
             None => {
                 for delete_action in &retired_deletes {
                     let _ = store.apply_replayed_action(delete_action, true);
@@ -946,8 +976,17 @@ impl RedDBRuntime {
         }
 
         replication_crash_point("before_wal");
-        self.inner.pending_outbox_lsns.lock().insert(last_lsn);
-        let pending_wal = match store.enqueue_deferred_store_wal_actions(actions) {
+        let staged_count = {
+            let mut pending = self.inner.pending_outbox_lsns.lock();
+            pending.insert(last_lsn);
+            pending.len()
+        };
+        let sync_coalesce_target = self.primary_replication().map_or(0u8, |primary| {
+            u8::try_from(primary.sync_coalesce_target(staged_count)).unwrap_or(u8::MAX)
+        });
+        let pending_wal = match store
+            .enqueue_deferred_store_wal_actions_with_sync_target(actions, sync_coalesce_target)
+        {
             Ok(pending) => pending,
             Err(error) => {
                 self.inner.outbox_tracker.lock().invalidate();
@@ -977,18 +1016,29 @@ impl RedDBRuntime {
         });
 
         let staged = match pending_wal {
-            Some((wal_pending, wal_actions)) => StagedPrimaryOutbox::PendingFsync {
-                wal_pending,
-                wal_actions,
-                outbox: PendingPrimaryOutbox {
-                    cdc_lsn: last_cdc_lsn,
-                    first_lsn,
-                    last_lsn,
-                    outbox_id,
-                    durable_records,
-                    retired_deletes,
-                },
-            },
+            Some((wal_pending, wal_actions)) => {
+                let wal_coords = wal_pending.paged_wal_coords();
+                if let Some(coords) = wal_coords {
+                    self.inner
+                        .outbox_tracker
+                        .lock()
+                        .inflight_wal_coords
+                        .insert(last_lsn, coords);
+                }
+                StagedPrimaryOutbox::PendingFsync {
+                    wal_pending,
+                    wal_actions,
+                    outbox: PendingPrimaryOutbox {
+                        cdc_lsn: last_cdc_lsn,
+                        first_lsn,
+                        last_lsn,
+                        outbox_id,
+                        durable_records,
+                        retired_deletes,
+                        wal_coords,
+                    },
+                }
+            }
             None => {
                 for delete_action in &retired_deletes {
                     let _ = store.apply_replayed_action(delete_action, true);
@@ -1050,6 +1100,7 @@ impl RedDBRuntime {
         }
         {
             let mut tracker = self.inner.outbox_tracker.lock();
+            tracker.inflight_wal_coords.remove(&outbox.last_lsn);
             if tracker.seeded {
                 tracker
                     .unretired
@@ -1066,8 +1117,65 @@ impl RedDBRuntime {
             .remove(&outbox.last_lsn);
         self.inner.pending_outbox_cv.notify_all();
         replication_crash_point("after_wal");
+        if let Some((lane_id, wal_generation, _)) = outbox.wal_coords {
+            if let Some(durable_wal_lsn) = store.paged_wal_durable_lsn(lane_id, wal_generation) {
+                self.wait_for_same_wave_siblings(lane_id, wal_generation, durable_wal_lsn);
+            }
+        }
         self.publish_staged_primary_outbox_already_durable(outbox.last_lsn)?;
         Ok(outbox.cdc_lsn)
+    }
+
+    /// Briefly wait (up to 100 µs, waking immediately on `pending_outbox_cv`)
+    /// for sibling writers whose `.rdb` WAL records ALREADY became durable in
+    /// the SAME coalesced `fdatasync` wave (`target_lsn <= durable_wal_lsn`) to
+    /// move into `ready_to_publish`, so all siblings from one Primary fsync
+    /// publish as ONE atomic `wal_buffer` batch -> ONE `StreamWalBidi` frame
+    /// (`B-39`). Adds 0 ns when no same-wave sibling is pending (e.g. 1w serial).
+    fn wait_for_same_wave_siblings(
+        &self,
+        lane_id: usize,
+        wal_generation: u64,
+        durable_wal_lsn: u64,
+    ) {
+        let same_wave_lsns: Vec<u64> = {
+            let tracker = self.inner.outbox_tracker.lock();
+            if tracker.inflight_wal_coords.is_empty() {
+                return;
+            }
+            tracker
+                .inflight_wal_coords
+                .iter()
+                .filter_map(|(&lsn, &(l, g, target))| {
+                    (l == lane_id && g == wal_generation && target <= durable_wal_lsn)
+                        .then_some(lsn)
+                })
+                .collect()
+        };
+        if same_wave_lsns.is_empty() {
+            return;
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_micros(100);
+        let mut guard = self.inner.pending_outbox_lsns.lock();
+        while same_wave_lsns.iter().any(|lsn| guard.contains(lsn)) {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            #[cfg(windows)]
+            {
+                drop(guard);
+                std::thread::yield_now();
+                guard = self.inner.pending_outbox_lsns.lock();
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = self
+                    .inner
+                    .pending_outbox_cv
+                    .wait_until(&mut guard, deadline);
+            }
+        }
     }
 
     pub(crate) fn publish_staged_primary_outbox_already_durable(
@@ -1307,8 +1415,17 @@ impl RedDBRuntime {
                 actions.push(delete_action.clone());
             }
             replication_crash_point("before_wal");
-            self.inner.pending_outbox_lsns.lock().insert(last);
-            let pending_wal = match store.enqueue_deferred_store_wal_actions(actions) {
+            let staged_count = {
+                let mut pending = self.inner.pending_outbox_lsns.lock();
+                pending.insert(last);
+                pending.len()
+            };
+            let sync_coalesce_target = self.primary_replication().map_or(0u8, |primary| {
+                u8::try_from(primary.sync_coalesce_target(staged_count)).unwrap_or(u8::MAX)
+            });
+            let pending_wal = match store
+                .enqueue_deferred_store_wal_actions_with_sync_target(actions, sync_coalesce_target)
+            {
                 Ok(pending) => pending,
                 Err(error) => {
                     self.inner.outbox_tracker.lock().invalidate();
@@ -1798,6 +1915,7 @@ impl RedDBRuntime {
         if ready.is_empty() {
             return Ok(());
         }
+        let published_batches = ready.len();
         let mut ready_iter = ready.into_iter();
         loop {
             let mut group: Vec<_> = ready_iter
@@ -1817,6 +1935,7 @@ impl RedDBRuntime {
                 return Err(err);
             }
         }
+        primary.note_primary_wave_outcome(published_batches);
         Ok(())
     }
 
@@ -2487,5 +2606,140 @@ mod receipt_tests {
             .execute_query("SELECT id FROM accounts WHERE tenant = 't-02'")
             .expect("secondary index query after reopen");
         assert!(!by_tenant.result.records.is_empty());
+    }
+
+    #[test]
+    fn b39_eight_concurrent_sync_primary_writers_coalesce_fsyncs_and_publish_contiguously() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("b39_primary_coalesce.rdb");
+        let opts = RedDBOptions::persistent(&path)
+            .with_storage_profile(
+                crate::storage::profile::StorageDeployPreset::PrimaryReplicaProductionHa
+                    .selection(),
+            )
+            .expect("primary-replica-production-ha")
+            .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
+            .with_replication(crate::replication::ReplicationConfig::primary());
+        let rt = RedDBRuntime::with_options(opts).expect("open paged primary");
+        rt.execute_query(
+            "CREATE TABLE accounts (id INT PRIMARY KEY, tenant TEXT, balance INT, payload TEXT)",
+        )
+        .expect("create table");
+        rt.execute_query("CREATE INDEX idx_accounts_tenant ON accounts (tenant)")
+            .expect("create secondary index");
+        rt.execute_query(
+            "INSERT INTO accounts (id, tenant, balance, payload) VALUES (1, 't-01', 100, 'warm')",
+        )
+        .expect("warmup insert");
+
+        let primary = rt.primary_replication().expect("primary replication");
+        // Simulate an active streaming replica + single-flight prune gate check.
+        let _stream_guard = primary.register_active_wal_stream();
+        {
+            let prune1 = primary
+                .try_begin_background_prune()
+                .expect("first prune gate claim");
+            assert!(
+                primary.try_begin_background_prune().is_none(),
+                "background prune gate must be strictly single-flight"
+            );
+            drop(prune1);
+            assert!(
+                primary.try_begin_background_prune().is_some(),
+                "prune gate must release on drop"
+            );
+        }
+
+        // Background simulated replica ACKing published LSNs after a ~1 ms
+        // remote `wal_stage.bin` sync delay (matching live 1P+2R `ack_n=1`).
+        let stop_ack = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_ack_bg = std::sync::Arc::clone(&stop_ack);
+        let primary_ack = std::sync::Arc::clone(&primary);
+        let ack_thread = std::thread::spawn(move || {
+            let mut acked = primary_ack.current_logical_lsn();
+            while !stop_ack_bg.load(std::sync::atomic::Ordering::Acquire) {
+                let head = primary_ack.current_logical_lsn();
+                if head > acked {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    let latest = primary_ack.current_logical_lsn();
+                    primary_ack.ack_replica_lsn_from_rpc("sim-r1", latest, latest, 0, 0);
+                    acked = latest;
+                } else {
+                    let _ = primary_ack
+                        .wait_for_logical_lsn_after(acked, std::time::Duration::from_millis(5));
+                }
+            }
+        });
+
+        let base_lsn = primary.current_logical_lsn();
+        let store = rt.db().store();
+        let fsyncs_before = store.wal_fsync_count();
+
+        let workers = 8usize;
+        let per_worker = 16usize;
+        let total_rows = workers * per_worker;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(workers));
+        let mut handles = Vec::with_capacity(workers);
+        for w in 0..workers {
+            let rt_w = rt.clone();
+            let b = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                for j in 0..per_worker {
+                    let id = (100 + w * per_worker + j) as i64;
+                    let params = vec![
+                        reddb_types::Value::Integer(id),
+                        reddb_types::Value::text(format!("t-{:02}", id % 10)),
+                        reddb_types::Value::Integer(id * 13),
+                        reddb_types::Value::text(format!("payload-{id}")),
+                    ];
+                    let res = rt_w
+                        .execute_query_with_params(
+                            "INSERT INTO accounts (id, tenant, balance, payload) VALUES ($1, $2, $3, $4)",
+                            &params,
+                        )
+                        .expect("sync insert");
+                    let lsn = res
+                        .bookmark
+                        .as_deref()
+                        .map(|bm| {
+                            crate::replication::CausalBookmark::decode(bm)
+                                .expect("bookmark")
+                                .commit_lsn()
+                        })
+                        .expect("commit bookmark");
+                    rt_w.enforce_commit_policy_for_policy(
+                        lsn,
+                        crate::replication::CommitPolicy::AckN(1),
+                    )
+                    .expect("ack_n=1 reached");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("worker join");
+        }
+        stop_ack.store(true, std::sync::atomic::Ordering::Release);
+        ack_thread.join().expect("ack thread join");
+
+        let fsyncs_after = store.wal_fsync_count();
+        let fsync_delta = fsyncs_after.saturating_sub(fsyncs_before);
+        assert!(
+            fsync_delta <= (total_rows as u64) / 2,
+            "B-39 expected >=2x .rdb WAL fsync coalescing across 8 concurrent ack_n=1 writers ({fsync_delta} fsyncs for {total_rows} rows)"
+        );
+        assert_eq!(
+            primary.current_logical_lsn(),
+            base_lsn + total_rows as u64,
+            "all {total_rows} concurrent commits must publish contiguous logical LSNs without gaps"
+        );
+
+        let all = rt
+            .execute_query("SELECT COUNT(*) AS cnt FROM accounts")
+            .expect("count");
+        assert_eq!(
+            all.result.records[0].get("cnt"),
+            Some(&reddb_types::Value::Integer((1 + total_rows) as i64))
+        );
     }
 }

@@ -503,15 +503,15 @@ fn take_wal_stream_chunk(
     max_chunk_bytes: usize,
 ) -> Result<GrpcWalStreamChunk, Status> {
     let mut chunk = metadata.clone();
+    let mut chunk_encoded_len = chunk.encoded_len();
     while let Some((lsn, data)) = records.front() {
         let record = grpc_wal_record(*lsn, Arc::clone(data));
         let record_len = record.encoded_len();
-        let encoded_len = chunk
-            .encoded_len()
+        let next_encoded_len = chunk_encoded_len
             .saturating_add(1)
             .saturating_add(prost::length_delimiter_len(record_len))
             .saturating_add(record_len);
-        if encoded_len > max_chunk_bytes {
+        if next_encoded_len > max_chunk_bytes {
             if chunk.records.is_empty() {
                 return Err(Status::resource_exhausted(format!(
                     "logical record at LSN {lsn} exceeds WAL stream chunk limit"
@@ -521,6 +521,7 @@ fn take_wal_stream_chunk(
         }
         records.pop_front();
         chunk.records.push(record);
+        chunk_encoded_len = next_encoded_len;
     }
     Ok(chunk)
 }
@@ -719,34 +720,15 @@ async fn start_wal_stream_sender(
                     if tx.is_closed() {
                         return;
                     }
-                    // M-07 Part 6: Wave-coalesce concurrent Primary writers
-                    // that shared the SAME `.rdb` WAL `fdatasync`. When a lone
-                    // writer commits (`has_inflight_primary_outboxes() == false`)
-                    // we add 0 us delay; when sibling writers from the same
-                    // fsync wave are finishing their 10-50 us publication handoff,
-                    // briefly absorb them (up to 150 us) so one `StreamWalBidi`
-                    // frame carries the whole wave -> one Replica `fdatasync`.
+                    // B-39: Never park on `tokio::time::timeout(150 µs)` (Tokio's
+                    // 1 ms timer wheel rounds sub-ms timeouts into 1–2 ms stalls
+                    // on every concurrent wave). Wave-fused outbox publication in
+                    // `transactional_replication.rs` already publishes all sibling
+                    // commits from the same `.rdb` fsync in one batch; a single
+                    // zero-timer cooperative yield absorbs any immediately-ready
+                    // publication without stalling on a timer.
                     if runtime.has_inflight_primary_outboxes() {
-                        const WAL_STREAM_WAVE_COALESCE_MAX: std::time::Duration =
-                            std::time::Duration::from_micros(150);
-                        const WAL_STREAM_WAVE_TARGET_RECORDS: u64 = 16;
-                        let coalesce_deadline =
-                            std::time::Instant::now() + WAL_STREAM_WAVE_COALESCE_MAX;
-                        while runtime.has_inflight_primary_outboxes()
-                            && primary.current_logical_lsn().saturating_sub(since_lsn)
-                                < WAL_STREAM_WAVE_TARGET_RECORDS
-                        {
-                            let Some(remaining) =
-                                coalesce_deadline.checked_duration_since(std::time::Instant::now())
-                            else {
-                                break;
-                            };
-                            let head_now = primary.current_logical_lsn();
-                            tokio::select! {
-                                _ = tx.closed() => return,
-                                _ = primary.await_logical_lsn_after(head_now, remaining) => {}
-                            }
-                        }
+                        tokio::task::yield_now().await;
                     }
                     if primary.is_demoted() {
                         let _ = tx
@@ -3717,18 +3699,28 @@ impl RedDb for GrpcRuntime {
                 });
                 let needs_spool_prune = primary.spool_prune_candidate();
                 if needs_wal_prune || needs_spool_prune {
-                    let rt_prune = runtime.clone();
-                    let rid_prune = replica_id.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let _ = rt_prune.ack_primary_replica_lsn_from_rpc(
-                            &rid_prune,
-                            ack.applied_lsn,
-                            ack.durable_lsn,
-                            ack.apply_errors_total,
-                            ack.divergence_total,
-                        );
-                    })
-                    .await;
+                    // B-39: Offload WAL segment / `logical.wal` spool pruning
+                    // fire-and-forget behind a single-flight atomic gate so
+                    // 30–60 ms spool rewrites NEVER block inline binary ACKs on
+                    // the `StreamWalBidi` HTTP/2 reader task.
+                    if let Some(prune_guard) = primary.try_begin_background_prune() {
+                        let rt_prune = runtime.clone();
+                        let rid_prune = replica_id.clone();
+                        let applied_lsn = ack.applied_lsn;
+                        let durable_lsn = ack.durable_lsn;
+                        let apply_errors_total = ack.apply_errors_total;
+                        let divergence_total = ack.divergence_total;
+                        tokio::task::spawn_blocking(move || {
+                            let _guard = prune_guard;
+                            let _ = rt_prune.ack_primary_replica_lsn_from_rpc(
+                                &rid_prune,
+                                applied_lsn,
+                                durable_lsn,
+                                apply_errors_total,
+                                divergence_total,
+                            );
+                        });
+                    }
                 }
             }
         });

@@ -1488,8 +1488,40 @@ impl LiveClusterCoordinator {
         self.has_active_incomplete_snapshot_installs()
     }
 
+    /// True while any cataloged range has fewer active replicas (owner + hot
+    /// mirrors) than its desired replication factor capped by admitted data
+    /// peers (`B-37` Part 2).
+    ///
+    /// Non-blocking (`try_read`) so background checkpoint ticks on surviving
+    /// hot mirrors, owners, and recovering receivers all defer non-hard-cap
+    /// republishes during failover/backfill without contending with live
+    /// topology transitions. Healthy 1-node or 2-node clusters with `rf=3`
+    /// cap `desired_rf` by `data_peers` so they never falsely trigger.
+    pub(crate) fn catalog_has_degraded_ranges(&self) -> bool {
+        let Some(peers) = self.peers.try_read() else {
+            return true;
+        };
+        let data_peers = peers.values().filter(|peer| !peer.is_witness).count();
+        drop(peers);
+        if data_peers <= 1 {
+            return false;
+        }
+        let Some(catalog) = self.catalog.try_read() else {
+            return true;
+        };
+        let degraded = catalog.entries().any(|range| {
+            let desired_rf = range
+                .placement()
+                .replication_factor()
+                .min(data_peers)
+                .max(1);
+            1usize.saturating_add(range.hot_mirror_replicas().len()) < desired_rf
+        });
+        degraded
+    }
+
     pub(crate) fn checkpoint_recovery_pending(&self) -> bool {
-        if self.snapshot_install_active() {
+        if self.snapshot_install_active() || self.catalog_has_degraded_ranges() {
             return true;
         }
         if self
@@ -14752,6 +14784,121 @@ mod tests {
             .finish(None, "logs", 1, 8192)
             .expect("finish install");
         assert!(!coord.snapshot_install_active());
+        assert!(!coord.checkpoint_recovery_pending());
+    }
+
+    #[tokio::test]
+    async fn b37_pt2_degraded_range_marks_surviving_hot_mirror_recovery_pending() {
+        use crate::replication::supervisor::SupervisorMode;
+        use crate::replication::SupervisorConfig;
+        use crate::RedDBOptions;
+
+        let n1 = ClusterPeerInfo::data("node-1", "n1:5001", "", "");
+        let n2 = ClusterPeerInfo::data("node-2", "n2:5001", "", "");
+        let n3 = ClusterPeerInfo::data("node-3", "n3:5001", "", "");
+        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap();
+        let config = SupervisorConfig::from_failover_profile(
+            "node-2",
+            "n2:5001",
+            vec![
+                n1.to_supervisor_peer(),
+                n2.to_supervisor_peer(),
+                n3.to_supervisor_peer(),
+            ],
+            crate::replication::FailoverProfile::AGGRESSIVE,
+        )
+        .with_mode(SupervisorMode::ShardedCluster);
+        let sup = SupervisorNode::new_data_with_inventory(runtime, config, Some("test".into()));
+        let cfg = ClusterConfig::new(
+            "test",
+            "node-2",
+            "n2:5001",
+            "",
+            "",
+            vec![n1.clone(), n2.clone(), n3.clone()],
+        );
+        let coord = LiveClusterCoordinator::new(cfg, sup);
+        // Node-2 is a non-leader surviving hot mirror (zero local backfills,
+        // zero snapshot installs). Admit all 3 data peers into `peers`.
+        {
+            let mut peers = coord.peers.write();
+            peers.insert(n1.node_id.clone(), n1);
+            peers.insert(n2.node_id.clone(), n2);
+            peers.insert(n3.node_id.clone(), n3);
+        }
+        assert!(!coord.supervisor.is_control_leader());
+        assert!(!coord.catalog_has_degraded_ranges());
+
+        let coll = CollectionId::new("items").unwrap();
+        let healthy = RangeOwnership::establish(
+            coll.clone(),
+            RangeId::new(0),
+            ShardKeyMode::Hash,
+            RangeBounds::new(
+                RangeBound::key(0u16.to_be_bytes()),
+                RangeBound::key(16384u16.to_be_bytes()),
+            )
+            .unwrap(),
+            node_identity_for_id("node-1"),
+            [
+                node_identity_for_id("node-2"),
+                node_identity_for_id("node-3"),
+            ],
+            PlacementMetadata::with_replication_factor(3),
+        );
+        coord.apply_catalog_event(ClusterCatalogEvent::EstablishCollection {
+            collection: "items".into(),
+            shard_column: "id".into(),
+            shard_key_mode: "hash".into(),
+            ranges: vec![WireRangeOwnership::from_range(&healthy)],
+            time_bucket_ns: None,
+        });
+        assert!(!coord.catalog_has_degraded_ranges());
+        assert!(!coord.checkpoint_recovery_pending());
+
+        // RF=1 range on a 3-node cluster must never be flagged degraded.
+        let rf1_coll = CollectionId::new("ephemeral").unwrap();
+        let rf1 = RangeOwnership::establish(
+            rf1_coll,
+            RangeId::new(0),
+            ShardKeyMode::Hash,
+            RangeBounds::new(
+                RangeBound::key(0u16.to_be_bytes()),
+                RangeBound::key(16384u16.to_be_bytes()),
+            )
+            .unwrap(),
+            node_identity_for_id("node-1"),
+            [],
+            PlacementMetadata::with_replication_factor(1),
+        );
+        coord.apply_catalog_event(ClusterCatalogEvent::EstablishCollection {
+            collection: "ephemeral".into(),
+            shard_column: "id".into(),
+            shard_key_mode: "hash".into(),
+            ranges: vec![WireRangeOwnership::from_range(&rf1)],
+            time_bucket_ns: None,
+        });
+        assert!(!coord.catalog_has_degraded_ranges());
+
+        // Strip node-3 from hot mirrors (simulating Phase 4 SIGKILL / Phase 5
+        // recovery): surviving hot mirror node-2 MUST see degraded state.
+        let mut degraded_wire = WireRangeOwnership::from_range(&healthy);
+        degraded_wire.hot_mirror_replicas = vec!["node-2".to_string()];
+        degraded_wire.ownership_epoch += 1;
+        coord.apply_catalog_event(ClusterCatalogEvent::UpdateRange {
+            range: degraded_wire,
+        });
+        assert!(coord.catalog_has_degraded_ranges());
+        assert!(coord.checkpoint_recovery_pending());
+        assert_eq!(coord.checkpoint_quiet_period(), None);
+
+        // Restore node-3 into hot mirrors: degraded deferral clears immediately.
+        let mut recovered_wire = WireRangeOwnership::from_range(&healthy);
+        recovered_wire.ownership_epoch += 2;
+        coord.apply_catalog_event(ClusterCatalogEvent::UpdateRange {
+            range: recovered_wire,
+        });
+        assert!(!coord.catalog_has_degraded_ranges());
         assert!(!coord.checkpoint_recovery_pending());
     }
 

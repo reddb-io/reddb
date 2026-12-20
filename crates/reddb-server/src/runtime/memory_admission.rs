@@ -153,7 +153,7 @@ impl ClusterCheckpointWindow {
         wal: u64,
         quiet: Option<std::time::Duration>,
         repairing: bool,
-        snapshot_installing: bool,
+        defer_row_cap: bool,
     ) -> Option<BackgroundCheckpointSource> {
         use std::time::Duration;
         // Leave half the byte budget for the burst following the row trigger.
@@ -186,7 +186,7 @@ impl ClusterCheckpointWindow {
         let age = now.duration_since(active.first);
         // The first heartbeat can precede the first backfill. Remember the
         // outage until this window drains, even if the age cap falls in that gap.
-        let effective_repairing = repairing || snapshot_installing;
+        let effective_repairing = repairing || defer_row_cap;
         active.repair_deferred |= effective_repairing;
         if active.wal != wal || quiet.is_none() || effective_repairing {
             active.changed = now;
@@ -202,15 +202,15 @@ impl ClusterCheckpointWindow {
             return Some(BackgroundCheckpointSource::LargeDelta);
         }
         // 3. Hard sparse-delta row safety ceiling (`<= 75%` of CHECKPOINT_MUTATIONS_MAX)
-        //    fires during normal bursts and sender-side repair so live OLTP
-        //    publications stay sparse. While a receiving node is actively
-        //    installing range snapshots (`snapshot_installing`, `B-37`), a
-        //    single range reset+install already mutates 10k-20k rows; defer
-        //    `RepairRowCap` until installs finish (or hard `WalCap` / critical
-        //    memory pressure fires) so we avoid repeated 2.5-3s full-collection
-        //    republishes mid-recovery.
+        //    fires during normal bursts so live OLTP publications stay sparse.
+        //    While a cluster range is degraded/under-replicated (`B-37` Pt 2) or
+        //    a receiving node is actively installing range snapshots (`B-37`),
+        //    defer `RowCap` / `RepairRowCap` / `AgeCap` on owners, surviving hot
+        //    mirrors, AND receivers until recovery converges (or hard `WalCap` /
+        //    critical memory pressure fires) so mirror acks & snapshot backfills
+        //    never stall behind multi-second `vault_publication_lock` checkpoints.
         let repair_row_cap = cluster_repair_row_cap(threshold);
-        if !snapshot_installing && rows >= repair_row_cap {
+        if !defer_row_cap && rows >= repair_row_cap {
             return Some(
                 if active.repair_deferred || effective_repairing || in_cooldown {
                     BackgroundCheckpointSource::RepairRowCap
@@ -221,7 +221,7 @@ impl ClusterCheckpointWindow {
         }
         // 4. Pace non-critical background checkpoints after a recent publication
         //    so slow multi-collection pauses cannot storm every 2.5-5 s at 3-7 MB WAL.
-        if in_cooldown || snapshot_installing {
+        if in_cooldown || defer_row_cap {
             return None;
         }
         // 5. Normal continuous-burst row cap (`4x threshold`, <= 8,192 rows) fires
@@ -711,15 +711,18 @@ impl crate::RedDBRuntime {
         false
     }
 
-    /// Whether this node is actively receiving/installing range snapshots (`B-37`).
+    /// Whether this node is actively receiving/installing range snapshots OR
+    /// observes any degraded/under-replicated range in the cluster catalog
+    /// (`B-37` + `B-37` Part 2).
     #[cfg(not(target_family = "wasm"))]
-    pub(super) fn cluster_snapshot_install_active(&self) -> bool {
-        self.cluster_coordinator()
-            .is_some_and(|coord| coord.snapshot_install_active())
+    pub(super) fn cluster_degraded_or_installing_active(&self) -> bool {
+        self.cluster_coordinator().is_some_and(|coord| {
+            coord.snapshot_install_active() || coord.catalog_has_degraded_ranges()
+        })
     }
 
     #[cfg(target_family = "wasm")]
-    pub(super) fn cluster_snapshot_install_active(&self) -> bool {
+    pub(super) fn cluster_degraded_or_installing_active(&self) -> bool {
         false
     }
 
@@ -805,9 +808,8 @@ impl crate::RedDBRuntime {
             (source, Some(0u64), self.cluster_repair_active(), false)
         } else {
             let quiet = quiet();
-            let snapshot_installing = self.cluster_snapshot_install_active();
-            let repairing =
-                (quiet.is_none() && self.cluster_repair_active()) || snapshot_installing;
+            let defer_row_cap = self.cluster_degraded_or_installing_active();
+            let repairing = (quiet.is_none() && self.cluster_repair_active()) || defer_row_cap;
             let Some(source) = ClusterCheckpointWindow::evaluate_with_snapshot_install(
                 pending,
                 started,
@@ -816,7 +818,7 @@ impl crate::RedDBRuntime {
                 wal,
                 quiet,
                 repairing,
-                snapshot_installing,
+                defer_row_cap,
             ) else {
                 return Ok(false);
             };
@@ -1649,6 +1651,78 @@ mod tests {
                 false,
             ),
             Some(BackgroundCheckpointSource::RepairRowCap)
+        );
+    }
+
+    #[test]
+    fn b37_pt2_surviving_hot_mirror_defers_row_cap_while_cluster_degraded_until_recovered_or_wal_cap(
+    ) {
+        use std::time::{Duration, Instant};
+
+        let threshold = CLUSTER_DELTA_ROWS;
+        let normal_cap = cluster_normal_row_cap(threshold);
+        let repair_cap = cluster_repair_row_cap(threshold);
+        let t0 = Instant::now();
+        let mut pending = None;
+
+        // Surviving hot mirror with 9,000 rows / 6 MiB WAL (past normal `RowCap`
+        // 8,192) defers while any catalog range is degraded (`defer_row_cap = true`).
+        assert_eq!(
+            ClusterCheckpointWindow::evaluate_with_snapshot_install(
+                &mut pending,
+                t0,
+                threshold,
+                normal_cap + 1_000,
+                6 * 1024 * 1024,
+                None,
+                true,
+                true,
+            ),
+            None
+        );
+        // Even past `repair_row_cap` (12,288) and past 60s `AgeCap`, surviving
+        // hot mirrors stay deferred while degraded so mirror ACKs never stall.
+        assert_eq!(
+            ClusterCheckpointWindow::evaluate_with_snapshot_install(
+                &mut pending,
+                t0 + Duration::from_secs(75),
+                threshold,
+                repair_cap + 4_000,
+                24 * 1024 * 1024,
+                None,
+                true,
+                true,
+            ),
+            None
+        );
+        // Hard `WalCap` (`256 MiB`) ALWAYS fires immediately even while degraded.
+        assert_eq!(
+            ClusterCheckpointWindow::evaluate_with_snapshot_install(
+                &mut pending,
+                t0 + Duration::from_secs(76),
+                threshold,
+                repair_cap + 4_000,
+                CLUSTER_DELTA_WAL_BYTES,
+                None,
+                true,
+                true,
+            ),
+            Some(BackgroundCheckpointSource::WalCap)
+        );
+        // Once all ranges converge back to desired RF (`defer_row_cap = false`),
+        // normal checkpointing resumes cleanly.
+        assert_eq!(
+            ClusterCheckpointWindow::evaluate_with_snapshot_install(
+                &mut pending,
+                t0 + Duration::from_secs(77),
+                threshold,
+                normal_cap + 1_000,
+                6 * 1024 * 1024,
+                None,
+                false,
+                false,
+            ),
+            Some(BackgroundCheckpointSource::AgeCap)
         );
     }
 
