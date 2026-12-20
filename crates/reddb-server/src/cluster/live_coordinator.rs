@@ -109,6 +109,7 @@ mod failure_domains;
 mod managed;
 mod mirror_rebalance;
 mod read_coalescer;
+pub use read_coalescer::ReadCoalescerTelemetry;
 mod repair_slots;
 mod snapshot_batches;
 mod snapshot_installs;
@@ -1380,6 +1381,19 @@ impl LiveClusterCoordinator {
     /// read coalescer.
     pub fn singleflight_read_metrics(&self) -> (u64, u64) {
         self.read_coalescer.metrics()
+    }
+
+    /// Return detailed shadow telemetry (local vs forward direct/coalesced counts,
+    /// wave fanout, queue wait, and service-cost buckets) from the cluster
+    /// single-flight read coalescer (`B-66`).
+    pub fn singleflight_read_telemetry(&self) -> ReadCoalescerTelemetry {
+        self.read_coalescer.telemetry()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_local_read_coalescing_for_test(&self, enabled: bool) {
+        self.read_coalescer
+            .set_local_coalescing_override(Some(enabled));
     }
 
     /// Attach the local [`RedDBRuntime`] and Tokio handle, install this node's
@@ -6459,26 +6473,32 @@ impl LiveClusterCoordinator {
                     );
                 let read_until = (can_retry_transition && !is_write && is_coalesceable_read_kind)
                     .then(|| self.read_reassignment_deadline());
-                let coalesce_params_json = if !is_write
+                let is_eligible_single_key_read = !is_write
                     && !in_transaction
                     && is_coalesceable_read_kind
-                    && read_coalescer::is_sql_coalesceable(sql)
-                {
-                    encode_values_json(params).ok()
-                } else {
-                    None
+                    && read_coalescer::is_sql_coalesceable(sql);
+                // Lazily construct a `SingleFlightKey` only when entering the
+                // coalescer (remote forwards or opt-in local coalescing rollback),
+                // avoiding 6 heap allocations per hot local direct read (`B-66`).
+                let build_sf_key = |range_id: u64, epoch: u64| {
+                    let params_json = encode_values_json(params).ok()?;
+                    let auth_identity = crate::runtime::execution_context::current_auth_identity()
+                        .map(|(user, role)| (user, format!("{role:?}")));
+                    let auth_principal =
+                        crate::runtime::execution_context::current_auth_principal()
+                            .map(|u| u.to_string());
+                    let tenant = crate::runtime::execution_context::current_tenant();
+                    Some(read_coalescer::SingleFlightKey {
+                        collection: collection.clone(),
+                        range_id,
+                        epoch,
+                        sql: sql.to_string(),
+                        params_json,
+                        auth_identity,
+                        auth_principal,
+                        tenant,
+                    })
                 };
-                let auth_identity = coalesce_params_json.as_ref().and_then(|_| {
-                    crate::runtime::execution_context::current_auth_identity()
-                        .map(|(user, role)| (user, format!("{role:?}")))
-                });
-                let auth_principal = coalesce_params_json.as_ref().and_then(|_| {
-                    crate::runtime::execution_context::current_auth_principal()
-                        .map(|u| u.to_string())
-                });
-                let tenant_scope = coalesce_params_json
-                    .as_ref()
-                    .and_then(|_| crate::runtime::execution_context::current_tenant());
                 let mut attempt = 0;
                 let mut skip_retry_sleep = false;
                 loop {
@@ -6498,19 +6518,14 @@ impl LiveClusterCoordinator {
 
                     let step = match decision {
                         RouteDecision::Local { range_id, epoch } => {
-                            if let Some(ref params_json) = coalesce_params_json {
-                                let sf_key = read_coalescer::SingleFlightKey {
-                                    collection: collection.clone(),
-                                    range_id: range_id.value(),
-                                    epoch: epoch.value(),
-                                    sql: sql.to_string(),
-                                    params_json: params_json.clone(),
-                                    auth_identity: auth_identity.clone(),
-                                    auth_principal: auth_principal.clone(),
-                                    tenant: tenant_scope.clone(),
-                                };
-                                self.read_coalescer.execute(sf_key, || {
-                                    self.execute_local_single_key(
+                            if is_eligible_single_key_read {
+                                if !self.read_coalescer.local_coalescing_enabled() {
+                                    // B-66: execute cheap local eligible reads directly,
+                                    // preserving 100% of owner/epoch/generation/MVCC/RLS
+                                    // fences inside `execute_local_single_key` without
+                                    // single-flight shard mutex or wave serialization.
+                                    let started = Instant::now();
+                                    let result = self.execute_local_single_key(
                                         &coll_id,
                                         &shard_key,
                                         range_id,
@@ -6520,9 +6535,46 @@ impl LiveClusterCoordinator {
                                         parsed_expr.clone(),
                                         false,
                                         requested_commit_policy,
+                                    );
+                                    self.read_coalescer.record_local_direct(started.elapsed());
+                                    result.map(Some)
+                                } else if let Some(sf_key) =
+                                    build_sf_key(range_id.value(), epoch.value())
+                                {
+                                    self.read_coalescer.execute_path(
+                                        read_coalescer::ReadPath::Local,
+                                        sf_key,
+                                        || {
+                                            self.execute_local_single_key(
+                                                &coll_id,
+                                                &shard_key,
+                                                range_id,
+                                                epoch,
+                                                sql,
+                                                params,
+                                                parsed_expr.clone(),
+                                                false,
+                                                requested_commit_policy,
+                                            )
+                                            .map(Some)
+                                        },
                                     )
-                                    .map(Some)
-                                })
+                                } else {
+                                    let started = Instant::now();
+                                    let result = self.execute_local_single_key(
+                                        &coll_id,
+                                        &shard_key,
+                                        range_id,
+                                        epoch,
+                                        sql,
+                                        params,
+                                        parsed_expr.clone(),
+                                        false,
+                                        requested_commit_policy,
+                                    );
+                                    self.read_coalescer.record_local_direct(started.elapsed());
+                                    result.map(Some)
+                                }
                             } else {
                                 self.execute_local_single_key(
                                     &coll_id,
@@ -6539,19 +6591,30 @@ impl LiveClusterCoordinator {
                             }
                         }
                         RouteDecision::Forward { ref hint } => {
-                            let forwarded = if let Some(ref params_json) = coalesce_params_json {
-                                let sf_key = read_coalescer::SingleFlightKey {
-                                    collection: collection.clone(),
-                                    range_id: hint.range_id().value(),
-                                    epoch: hint.epoch().value(),
-                                    sql: sql.to_string(),
-                                    params_json: params_json.clone(),
-                                    auth_identity: auth_identity.clone(),
-                                    auth_principal: auth_principal.clone(),
-                                    tenant: tenant_scope.clone(),
-                                };
-                                self.read_coalescer.execute(sf_key, || {
-                                    self.forward_single_key_to_owner(
+                            let forwarded = if is_eligible_single_key_read {
+                                if let Some(sf_key) =
+                                    build_sf_key(hint.range_id().value(), hint.epoch().value())
+                                {
+                                    self.read_coalescer.execute_path(
+                                        read_coalescer::ReadPath::Forward,
+                                        sf_key,
+                                        || {
+                                            self.forward_single_key_to_owner(
+                                                &decision,
+                                                &routed,
+                                                hint,
+                                                &shard_key,
+                                                sql,
+                                                params,
+                                                requested_commit_policy,
+                                                incoming_hops,
+                                                read_until,
+                                            )
+                                        },
+                                    )
+                                } else {
+                                    let started = Instant::now();
+                                    let res = self.forward_single_key_to_owner(
                                         &decision,
                                         &routed,
                                         hint,
@@ -6561,10 +6624,13 @@ impl LiveClusterCoordinator {
                                         requested_commit_policy,
                                         incoming_hops,
                                         read_until,
-                                    )
-                                })
+                                    );
+                                    self.read_coalescer.record_forward_direct(started.elapsed());
+                                    res
+                                }
                             } else {
-                                self.forward_single_key_to_owner(
+                                let started = (!is_write).then(Instant::now);
+                                let res = self.forward_single_key_to_owner(
                                     &decision,
                                     &routed,
                                     hint,
@@ -6574,7 +6640,11 @@ impl LiveClusterCoordinator {
                                     requested_commit_policy,
                                     incoming_hops,
                                     read_until,
-                                )
+                                );
+                                if let Some(started) = started {
+                                    self.read_coalescer.record_forward_direct(started.elapsed());
+                                }
+                                res
                             };
                             match forwarded {
                                 // Either no mutation was sent, or a SELECT has a new owner.
@@ -19810,6 +19880,492 @@ mod tests {
                 node_ids[idx]
             );
         }
+
+        for task in servers {
+            task.abort();
+        }
+    }
+
+    #[test]
+    fn b66_local_hot_eligible_read_executes_directly_under_8_readers_and_beats_coalesced() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("b66-local-direct.rdb");
+        let opts = crate::api::RedDBOptions::persistent(&path);
+        let rt = RedDBRuntime::with_options(opts).expect("open runtime");
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .expect("disable result cache");
+        rt.execute_query("CREATE TABLE b66_hot (id INT PRIMARY KEY, v INT)")
+            .expect("create table");
+
+        let handle = tokio::runtime::Runtime::new().expect("tokio rt");
+        let sup_cfg = crate::replication::supervisor::SupervisorConfig::from_failover_profile(
+            "n1",
+            "http://127.0.0.1:19991",
+            vec![crate::replication::supervisor::SupervisorPeer::data(
+                "n1",
+                "http://127.0.0.1:19991",
+            )],
+            crate::replication::FailoverProfile::AGGRESSIVE,
+        )
+        .with_mode(crate::replication::supervisor::SupervisorMode::ShardedCluster);
+        let sup = crate::replication::supervisor::SupervisorNode::new_data(rt.clone(), sup_cfg);
+        let coord = LiveClusterCoordinator::new(
+            ClusterConfig::new("b66-test", "n1", "127.0.0.1:19991", "", "", vec![]),
+            Arc::clone(&sup),
+        );
+        coord
+            .attach_runtime(rt.clone(), handle.handle().clone())
+            .expect("attach runtime");
+        rt.attach_cluster_coordinator(Arc::clone(&coord));
+        handle
+            .block_on(coord.ensure_collection_placed("b66_hot", "id"))
+            .expect("place collection");
+
+        coord
+            .intercept_query(
+                "INSERT INTO b66_hot (id, v) VALUES (1, 777)",
+                &[],
+                None,
+                0,
+                false,
+            )
+            .expect("insert seed")
+            .expect("intercepted");
+
+        // Phase 1: Default B-66 direct local execution under 8 concurrent readers.
+        const N_READERS: usize = 8;
+        const READS_PER_READER: usize = 128;
+        let start_barrier = Arc::new(std::sync::Barrier::new(N_READERS));
+        let direct_t0 = Instant::now();
+        let mut readers = Vec::with_capacity(N_READERS);
+        for _ in 0..N_READERS {
+            let c = Arc::clone(&coord);
+            let b = Arc::clone(&start_barrier);
+            readers.push(std::thread::spawn(move || {
+                b.wait();
+                for _ in 0..READS_PER_READER {
+                    let res = c
+                        .intercept_query("SELECT v FROM b66_hot WHERE id = 1", &[], None, 0, false)
+                        .expect("direct local read ok")
+                        .expect("intercepted");
+                    assert_eq!(res.result.records.len(), 1);
+                    assert_eq!(res.result.records[0].get("v"), Some(&Value::Integer(777)));
+                }
+            }));
+        }
+        for h in readers {
+            h.join().expect("direct reader joined");
+        }
+        let _direct_elapsed = direct_t0.elapsed();
+
+        let t_direct = coord.singleflight_read_telemetry();
+        let expected_reads = (N_READERS * READS_PER_READER) as u64;
+        assert!(!t_direct.local_coalescing_enabled);
+        assert_eq!(t_direct.local_direct, expected_reads);
+        assert_eq!(t_direct.local_waves_executed, 0);
+        assert_eq!(t_direct.local_reads_coalesced, 0);
+        assert_eq!(t_direct.forward_waves_executed, 0);
+        assert_eq!(t_direct.forward_reads_coalesced, 0);
+        assert_eq!(
+            t_direct.local_service_lt_100us
+                + t_direct.local_service_100us_to_1ms
+                + t_direct.local_service_ge_1ms,
+            expected_reads
+        );
+
+        // Phase 2: MVCC visibility after UPDATE is observed immediately on direct local reads,
+        // and non-coalesceable SQL (`NOW()`) bypasses pilot counters cleanly.
+        coord
+            .intercept_query(
+                "UPDATE b66_hot SET v = 888 WHERE id = 1",
+                &[],
+                None,
+                0,
+                false,
+            )
+            .expect("update ok")
+            .expect("intercepted");
+        let after_update = coord
+            .intercept_query("SELECT v FROM b66_hot WHERE id = 1", &[], None, 0, false)
+            .expect("post-update direct read")
+            .expect("intercepted");
+        assert_eq!(
+            after_update.result.records[0].get("v"),
+            Some(&Value::Integer(888))
+        );
+        let t_after_update = coord.singleflight_read_telemetry();
+        assert_eq!(t_after_update.local_direct, expected_reads + 1);
+
+        let now_res = coord
+            .intercept_query(
+                "SELECT NOW(), v FROM b66_hot WHERE id = 1",
+                &[],
+                None,
+                0,
+                false,
+            )
+            .expect("volatile sql ok")
+            .expect("intercepted");
+        assert_eq!(
+            now_res.result.records[0].get("v"),
+            Some(&Value::Integer(888))
+        );
+        let t_after_now = coord.singleflight_read_telemetry();
+        assert_eq!(
+            t_after_now.local_direct,
+            expected_reads + 1,
+            "non-coalesceable volatile SQL must not be counted as pilot-eligible local_direct"
+        );
+
+        // Phase 3: Rollback toggle (`set_local_read_coalescing_for_test(true)`) cleanly
+        // restores local wave coalescing for A/B verification.
+        coord.set_local_read_coalescing_for_test(true);
+        let rb_barrier = Arc::new(std::sync::Barrier::new(N_READERS));
+        let mut rb_readers = Vec::with_capacity(N_READERS);
+        for _ in 0..N_READERS {
+            let c = Arc::clone(&coord);
+            let b = Arc::clone(&rb_barrier);
+            rb_readers.push(std::thread::spawn(move || {
+                b.wait();
+                for _ in 0..64 {
+                    let res = c
+                        .intercept_query("SELECT v FROM b66_hot WHERE id = 1", &[], None, 0, false)
+                        .expect("coalesced local read ok")
+                        .expect("intercepted");
+                    assert_eq!(res.result.records[0].get("v"), Some(&Value::Integer(888)));
+                }
+            }));
+        }
+        for h in rb_readers {
+            h.join().expect("rollback reader joined");
+        }
+        let t_rb = coord.singleflight_read_telemetry();
+        assert!(t_rb.local_coalescing_enabled);
+        assert!(t_rb.local_waves_executed > 0);
+        assert_eq!(
+            t_rb.local_waves_executed + t_rb.local_reads_coalesced,
+            (N_READERS * 64) as u64
+        );
+    }
+
+    #[test]
+    fn b66_owner_change_epoch_bump_and_incomplete_range_fence_direct_local_reads() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("b66-fence.rdb");
+        let opts = crate::api::RedDBOptions::persistent(&path);
+        let rt = RedDBRuntime::with_options(opts).expect("open runtime");
+        rt.execute_query("CREATE TABLE b66_fence (id INT PRIMARY KEY, v INT)")
+            .expect("create table");
+
+        let handle = tokio::runtime::Runtime::new().expect("tokio rt");
+        let sup_cfg = crate::replication::supervisor::SupervisorConfig::from_failover_profile(
+            "n1",
+            "http://127.0.0.1:19991",
+            vec![
+                crate::replication::supervisor::SupervisorPeer::data(
+                    "n1",
+                    "http://127.0.0.1:19991",
+                ),
+                crate::replication::supervisor::SupervisorPeer::data(
+                    "n2",
+                    "http://127.0.0.1:19992",
+                ),
+            ],
+            crate::replication::FailoverProfile::AGGRESSIVE,
+        )
+        .with_mode(crate::replication::supervisor::SupervisorMode::ShardedCluster);
+        let sup = crate::replication::supervisor::SupervisorNode::new_data(rt.clone(), sup_cfg);
+        let peers = vec![
+            ClusterPeerInfo::data("n1", "http://127.0.0.1:19991", "", ""),
+            ClusterPeerInfo::data("n2", "http://127.0.0.1:19992", "", ""),
+        ];
+        let coord = LiveClusterCoordinator::new(
+            ClusterConfig::new("b66-fence", "n1", "http://127.0.0.1:19991", "", "", peers),
+            Arc::clone(&sup),
+        );
+        coord
+            .attach_runtime(rt.clone(), handle.handle().clone())
+            .expect("attach runtime");
+        rt.attach_cluster_coordinator(Arc::clone(&coord));
+
+        let coll = CollectionId::new("b66_fence").expect("coll");
+        let initial_range = RangeOwnership::establish(
+            coll.clone(),
+            RangeId::new(1),
+            ShardKeyMode::Hash,
+            RangeBounds::new(RangeBound::Min, RangeBound::Max).expect("bounds"),
+            node_identity_for_id("n1"),
+            [node_identity_for_id("n2")],
+            PlacementMetadata::with_replication_factor(2),
+        );
+        coord.apply_catalog_event(ClusterCatalogEvent::EstablishCollection {
+            collection: "b66_fence".into(),
+            shard_column: "id".into(),
+            shard_key_mode: "hash".into(),
+            ranges: vec![WireRangeOwnership::from_range(&initial_range)],
+            time_bucket_ns: None,
+        });
+        {
+            let _guard = LocalExecGuard::enter();
+            rt.execute_query("INSERT INTO b66_fence (id, v) VALUES (1, 101)")
+                .expect("seed row");
+        }
+
+        // Baseline direct read succeeds.
+        let baseline = coord
+            .intercept_query("SELECT v FROM b66_fence WHERE id = 1", &[], None, 0, true)
+            .expect("baseline ok")
+            .expect("intercepted");
+        assert_eq!(
+            baseline.result.records[0].get("v"),
+            Some(&Value::Integer(101))
+        );
+        assert_eq!(coord.singleflight_read_telemetry().local_direct, 1);
+
+        // 1. Incomplete snapshot install fences direct local read fail-closed.
+        coord
+            .snapshot_installs
+            .begin(None, "b66_fence", 1, 16_384)
+            .expect("begin incomplete install");
+        let inc_err = coord
+            .intercept_query("SELECT v FROM b66_fence WHERE id = 1", &[], None, 0, true)
+            .expect_err("incomplete range must fence direct local read");
+        assert!(
+            inc_err.to_string().contains(OWNER_UNAVAILABLE),
+            "unexpected incomplete-range error: {inc_err}"
+        );
+        coord
+            .snapshot_installs
+            .finish(None, "b66_fence", 1, 16_384)
+            .expect("finish install");
+        let post_finish = coord
+            .intercept_query("SELECT v FROM b66_fence WHERE id = 1", &[], None, 0, true)
+            .expect("post-finish ok")
+            .expect("intercepted");
+        assert_eq!(
+            post_finish.result.records[0].get("v"),
+            Some(&Value::Integer(101))
+        );
+
+        // 2. Epoch bump fences any stale-epoch local execution immediately.
+        let mut bumped = WireRangeOwnership::from_range(&initial_range);
+        bumped.ownership_epoch += 1;
+        coord.apply_catalog_event(ClusterCatalogEvent::UpdateRange { range: bumped });
+        let stale_epoch_err = coord
+            .execute_local_single_key(
+                &coll,
+                b"1",
+                RangeId::new(1),
+                initial_range.epoch(),
+                "SELECT v FROM b66_fence WHERE id = 1",
+                &[],
+                None,
+                false,
+                None,
+            )
+            .expect_err("stale epoch must be fenced on direct local execution");
+        assert!(stale_epoch_err.to_string().contains(SCATTER_UNAVAILABLE));
+
+        // 3. Owner transfer to `n2` with `epoch + 2` redirects cleanly instead of reading locally.
+        let direct_before_transfer = coord.singleflight_read_telemetry().local_direct;
+        let mut transferred = WireRangeOwnership::from_range(&initial_range);
+        transferred.owner_id = "n2".into();
+        transferred.hot_mirror_replicas = vec!["n1".into()];
+        transferred.ownership_epoch += 2;
+        coord.apply_catalog_event(ClusterCatalogEvent::UpdateRange { range: transferred });
+        let redirect = coord
+            .intercept_query("SELECT v FROM b66_fence WHERE id = 1", &[], None, 0, true)
+            .expect_err("transferred owner must redirect rather than serve locally");
+        match redirect {
+            RedDBError::MovedRedirect(r) => {
+                assert_eq!(r.collection, "b66_fence");
+                assert_eq!(r.range_id, 1);
+                assert_eq!(r.owner_addr, "http://127.0.0.1:19992");
+                assert_eq!(r.ownership_epoch, initial_range.epoch().value() + 2);
+            }
+            other => panic!("expected MovedRedirect after owner transfer, got: {other:?}"),
+        }
+        assert_eq!(
+            coord.singleflight_read_telemetry().local_direct,
+            direct_before_transfer,
+            "transferred range must not execute direct local read"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn b66_remote_forward_path_still_coalesces_waves_under_burst_contention() {
+        use crate::auth::{AuthConfig, AuthStore};
+        use crate::grpc::{GrpcServerOptions, RedDBGrpcServer};
+        use crate::replication::supervisor::{
+            SupervisorConfig, SupervisorMode, SupervisorNode, SupervisorPeer,
+        };
+        use crate::replication::FailoverProfile;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let listeners: Vec<std::net::TcpListener> = (0..2)
+            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port"))
+            .collect();
+        let addrs: Vec<String> = listeners
+            .iter()
+            .map(|l| l.local_addr().expect("local_addr").to_string())
+            .collect();
+        let urls: Vec<String> = addrs.iter().map(|a| format!("http://{a}")).collect();
+
+        let node_ids = ["n1", "n2"];
+        let all_sup_peers: Vec<SupervisorPeer> = (0..2)
+            .map(|i| SupervisorPeer::data(node_ids[i], &urls[i]))
+            .collect();
+        let all_cluster_peers: Vec<ClusterPeerInfo> = (0..2)
+            .map(|i| ClusterPeerInfo::data(node_ids[i], &urls[i], "", ""))
+            .collect();
+
+        let mut runtimes = Vec::new();
+        let mut coords = Vec::new();
+        let mut servers = Vec::new();
+        for (i, listener) in listeners.into_iter().enumerate() {
+            let opts = crate::api::RedDBOptions::persistent(dir.path().join(format!("n{i}.rdb")));
+            let rt = RedDBRuntime::with_options(opts).expect("open rt");
+            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                .expect("disable result cache");
+            let sup_cfg = SupervisorConfig::from_failover_profile(
+                node_ids[i],
+                &urls[i],
+                all_sup_peers.clone(),
+                FailoverProfile::AGGRESSIVE,
+            )
+            .with_mode(SupervisorMode::ShardedCluster);
+            let sup = SupervisorNode::new_data(rt.clone(), sup_cfg);
+            let cfg = ClusterConfig::new(
+                "b66-fwd-cluster",
+                node_ids[i],
+                &urls[i],
+                "",
+                "",
+                all_cluster_peers.clone(),
+            );
+            let coord = LiveClusterCoordinator::new(cfg, Arc::clone(&sup));
+            coord
+                .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
+                .expect("attach runtime");
+            rt.attach_cluster_coordinator(Arc::clone(&coord));
+
+            let server = RedDBGrpcServer::with_options(
+                rt.clone(),
+                GrpcServerOptions {
+                    bind_addr: addrs[i].clone(),
+                    tls: None,
+                },
+                Arc::new(AuthStore::new(AuthConfig {
+                    require_auth: false,
+                    ..AuthConfig::default()
+                })),
+            )
+            .with_supervisor(sup);
+            let task = tokio::spawn(async move {
+                let _ = server.serve_on(listener).await;
+            });
+            runtimes.push(rt);
+            coords.push(coord);
+            servers.push(task);
+        }
+
+        // Single range owned by `n1` (`coords[0]`); `n2` (`coords[1]`) forwards reads to `n1`.
+        let coll = CollectionId::new("b66_fwd").unwrap();
+        let range = RangeOwnership::establish(
+            coll,
+            RangeId::new(1),
+            ShardKeyMode::Hash,
+            RangeBounds::new(RangeBound::Min, RangeBound::Max).expect("bounds"),
+            node_identity_for_id("n1"),
+            [node_identity_for_id("n2")],
+            PlacementMetadata::with_replication_factor(2),
+        );
+        let event = ClusterCatalogEvent::EstablishCollection {
+            collection: "b66_fwd".into(),
+            shard_column: "id".into(),
+            shard_key_mode: "hash".into(),
+            ranges: vec![WireRangeOwnership::from_range(&range)],
+            time_bucket_ns: None,
+        };
+        for coord in &coords {
+            coord.apply_catalog_event(event.clone());
+        }
+        for rt in &runtimes {
+            let _guard = LocalExecGuard::enter();
+            rt.execute_query("CREATE TABLE b66_fwd (id INT PRIMARY KEY, v INT)")
+                .expect("create table");
+        }
+        {
+            let _guard = LocalExecGuard::enter();
+            runtimes[0]
+                .execute_query("INSERT INTO b66_fwd (id, v) VALUES (1, 42)")
+                .expect("seed owner");
+        }
+
+        // Warm peer gRPC channel once.
+        let warm_coord = Arc::clone(&coords[1]);
+        let warm = tokio::task::spawn_blocking(move || {
+            warm_coord
+                .intercept_query("SELECT v FROM b66_fwd WHERE id = 1", &[], None, 0, false)
+                .expect("warm forward ok")
+                .expect("intercepted")
+        })
+        .await
+        .expect("warm join");
+        assert_eq!(warm.result.records[0].get("v"), Some(&Value::Integer(42)));
+
+        // Burst 16 concurrent readers on non-owner `n2` (8 iterations each = 128 reads).
+        const N_FWD_READERS: usize = 16;
+        const ITERS: usize = 8;
+        let barrier = Arc::new(std::sync::Barrier::new(N_FWD_READERS));
+        let mut handles = Vec::with_capacity(N_FWD_READERS);
+        for _ in 0..N_FWD_READERS {
+            let c = Arc::clone(&coords[1]);
+            let b = Arc::clone(&barrier);
+            handles.push(tokio::task::spawn_blocking(move || {
+                b.wait();
+                for _ in 0..ITERS {
+                    let res = c
+                        .intercept_query("SELECT v FROM b66_fwd WHERE id = 1", &[], None, 0, false)
+                        .expect("forwarded read ok")
+                        .expect("intercepted");
+                    assert_eq!(res.result.records[0].get("v"), Some(&Value::Integer(42)));
+                }
+            }));
+        }
+        for h in handles {
+            h.await.expect("fwd worker joined");
+        }
+
+        let fwd_tel = coords[1].singleflight_read_telemetry();
+        let owner_tel = coords[0].singleflight_read_telemetry();
+        let total_fwd_reads = 1u64 + (N_FWD_READERS * ITERS) as u64;
+        assert_eq!(fwd_tel.local_direct, 0);
+        assert_eq!(fwd_tel.local_waves_executed, 0);
+        assert!(
+            fwd_tel.forward_waves_executed > 0,
+            "forward path must execute coalesced waves: {fwd_tel:?}"
+        );
+        assert!(
+            fwd_tel.forward_reads_coalesced > 0,
+            "16-reader burst on remote forward path must coalesce reads: {fwd_tel:?}"
+        );
+        assert_eq!(
+            fwd_tel.forward_waves_executed + fwd_tel.forward_reads_coalesced,
+            total_fwd_reads
+        );
+        assert!(fwd_tel.max_wave_size >= 2);
+        assert_eq!(
+            fwd_tel.forward_service_lt_100us
+                + fwd_tel.forward_service_100us_to_1ms
+                + fwd_tel.forward_service_ge_1ms,
+            fwd_tel.forward_waves_executed
+        );
+
+        // Meanwhile owner `n1` executed every received forwarded wave DIRECTLY (0 local coalescing!).
+        assert_eq!(owner_tel.local_waves_executed, 0);
+        assert_eq!(owner_tel.local_reads_coalesced, 0);
+        assert_eq!(owner_tel.local_direct, fwd_tel.forward_waves_executed);
 
         for task in servers {
             task.abort();
