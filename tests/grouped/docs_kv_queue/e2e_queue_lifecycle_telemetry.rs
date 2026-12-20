@@ -12,7 +12,7 @@ mod support;
 use std::time::Duration;
 
 use reddb::application::ExecuteQueryInput;
-use reddb::RedDBRuntime;
+use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
 use support::prometheus::get;
@@ -53,21 +53,41 @@ fn nack_to_dlq_emits_audit_event_and_increments_prom_counters() {
     exec(&rt, "QUEUE GROUP CREATE tasks workers");
     exec(&rt, "QUEUE PUSH tasks 'job-dlq'");
 
-    // Read 1 + NACK 1 → requeue (retry outcome).
+    // Read 1 → pending gauge must report 1 while in-flight, then clear after NACK 1.
     let first = exec(
         &rt,
         "QUEUE READ tasks GROUP workers CONSUMER worker1 COUNT 1",
     );
     let message_id = message_id_of(&first);
+    let (status, inflight_body) = get(rt.clone_runtime(), "/metrics");
+    assert_eq!(status, 200, "metrics endpoint should return 200");
+    assert!(
+        inflight_body.contains("queue_pending_gauge{queue=\"tasks\",group=\"workers\"} 1"),
+        "expected pending gauge = 1 while Read 1 is in-flight. body:\n{inflight_body}"
+    );
     exec(
         &rt,
         &format!("QUEUE NACK tasks GROUP workers '{}'", message_id),
     );
+    let (status, after_nack1) = get(rt.clone_runtime(), "/metrics");
+    assert_eq!(status, 200, "metrics endpoint should return 200");
+    assert!(
+        !after_nack1
+            .lines()
+            .any(|line| line.starts_with("queue_pending_gauge{queue=\"tasks\",group=\"workers\"}")),
+        "expected pending gauge to clear after NACK 1. body:\n{after_nack1}"
+    );
 
-    // Read 2 + NACK 2 → DLQ promotion.
+    // Read 2 → pending gauge returns to 1, then NACK 2 promotes to DLQ.
     let _ = exec(
         &rt,
         "QUEUE READ tasks GROUP workers CONSUMER worker1 COUNT 1",
+    );
+    let (status, inflight2_body) = get(rt.clone_runtime(), "/metrics");
+    assert_eq!(status, 200, "metrics endpoint should return 200");
+    assert!(
+        inflight2_body.contains("queue_pending_gauge{queue=\"tasks\",group=\"workers\"} 1"),
+        "expected pending gauge = 1 while Read 2 is in-flight. body:\n{inflight2_body}"
     );
     exec(
         &rt,
@@ -133,15 +153,69 @@ fn nack_to_dlq_emits_audit_event_and_increments_prom_counters() {
         ),
         "missing dlq-nack counter line. body:\n{body}"
     );
-    // After both NACKs the pending row is gone, so the gauge
-    // either reports 0 for the (tasks, workers) pair or omits it.
-    if let Some(line) = body
-        .lines()
-        .find(|line| line.starts_with("queue_pending_gauge{queue=\"tasks\",group=\"workers\"}"))
-    {
-        assert!(
-            line.trim_end().ends_with(" 0"),
-            "expected pending gauge to be zero, got: {line}"
-        );
-    }
+    // After both NACKs the pending row is gone, so no active
+    // queue_pending_gauge sample remains for (tasks, workers).
+    assert!(
+        !body
+            .lines()
+            .any(|line| line.starts_with("queue_pending_gauge{queue=\"tasks\",group=\"workers\"}")),
+        "expected pending gauge to clear after DLQ promotion. body:\n{body}"
+    );
+}
+
+#[test]
+fn pending_gauge_tracks_read_cold_reopen_and_ack_end_to_end() {
+    let db_file = support::temp_db_file("queue-pending-gauge-e2e");
+    let message_id =
+        {
+            let rt = RedDBRuntime::with_options(RedDBOptions::persistent(db_file.path()))
+                .expect("open persistent runtime");
+            exec(&rt, "CREATE QUEUE jobs");
+            exec(&rt, "QUEUE GROUP CREATE jobs runners");
+            exec(&rt, "QUEUE PUSH jobs 'item-1'");
+
+            let (status, before_read) = get(rt.clone(), "/metrics");
+            assert_eq!(status, 200);
+            assert!(
+                !before_read.lines().any(|line| line
+                    .starts_with("queue_pending_gauge{queue=\"jobs\",group=\"runners\"}")),
+                "pending gauge must be empty before READ. body:\n{before_read}"
+            );
+
+            let delivered = exec(&rt, "QUEUE READ jobs GROUP runners CONSUMER r1 COUNT 1");
+            let id = message_id_of(&delivered);
+
+            let (status, inflight) = get(rt.clone(), "/metrics");
+            assert_eq!(status, 200);
+            assert!(
+                inflight.contains("queue_pending_gauge{queue=\"jobs\",group=\"runners\"} 1"),
+                "expected queue_pending_gauge = 1 after READ. body:\n{inflight}"
+            );
+
+            rt.checkpoint().expect("checkpoint");
+            id
+        };
+
+    // Cold reopen forces red.queue.meta to be backed by paged storage.
+    let reopened = RedDBRuntime::with_options(RedDBOptions::persistent(db_file.path()))
+        .expect("reopen persistent runtime");
+    let (status, after_reopen) = get(reopened.clone(), "/metrics");
+    assert_eq!(status, 200);
+    assert!(
+        after_reopen.contains("queue_pending_gauge{queue=\"jobs\",group=\"runners\"} 1"),
+        "expected queue_pending_gauge = 1 after checkpoint + cold reopen. body:\n{after_reopen}"
+    );
+
+    exec(
+        &reopened,
+        &format!("QUEUE ACK jobs GROUP runners '{}'", message_id),
+    );
+    let (status, after_ack) = get(reopened, "/metrics");
+    assert_eq!(status, 200);
+    assert!(
+        !after_ack
+            .lines()
+            .any(|line| line.starts_with("queue_pending_gauge{queue=\"jobs\",group=\"runners\"}")),
+        "expected queue_pending_gauge to clear after ACK. body:\n{after_ack}"
+    );
 }
