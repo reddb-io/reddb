@@ -4,37 +4,48 @@ use super::super::secondary_index::{
     SECONDARY_KEY_BYTES_MAX,
 };
 use super::*;
-use reddb_engine::storage::collection_read::{
-    CollectionCursor, CollectionRead, EncodedRecord, PagedCollection,
-};
+use reddb_engine::storage::collection_read::{CollectionCursor, CollectionRead, EncodedRecord};
 use reddb_engine::storage::segment_key_lookup::SegmentKeyLookup;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 type Source = Arc<dyn CollectionRead + Send + Sync>;
 
 /// Rows buffered per paced primary staging batch.
-/// Large enough to amortize ownership-epoch + catalog sync overhead across
-/// thousands of rows while keeping each `vault_publication_lock` hold brief.
-const STAGED_PRIMARY_BATCH_ROWS: usize = 4_096;
+/// Low-memory edge budgets keep smaller 4,096-row batches; server budgets
+/// (`>= 16 MiB` staging budget) use 16,384-row batches to slash ownership-epoch
+/// and manifest fsync cycles during off-lock first publication (`M-14` Stage 1B).
+const STAGED_PRIMARY_BATCH_ROWS_EDGE: usize = 4_096;
+const STAGED_PRIMARY_BATCH_ROWS_SERVER: usize = 16_384;
 const STAGED_PRIMARY_BATCH_BYTES: usize = 4 * 1024 * 1024;
-/// Postings buffered per paced index staging batch.
+const STAGED_PRIMARY_BATCH_BYTES_SERVER: usize = 8 * 1024 * 1024;
+/// Postings buffered per paced index staging batch (packed jointly across all
+/// non-spilled key + secondary index trees on servers).
 const STAGED_INDEX_BATCH_POSTINGS: usize = 8_192;
+const STAGED_INDEX_BATCH_POSTINGS_SERVER: usize = 65_536;
 const STAGED_INDEX_BATCH_BYTES: usize = 4 * 1024 * 1024;
+const STAGED_INDEX_BATCH_BYTES_SERVER: usize = 8 * 1024 * 1024;
 /// Matches `CheckpointVersion::remember_deferred_row`.
 const STAGED_DEFERRED_ROWS_MAX: usize = 1_024;
-/// Maximum bounded off-lock catch-up passes executed after initial staging
-/// before entering the final `vault_publication_lock` cut (`M-14` Stage 1).
-const MAX_OFF_LOCK_CATCHUP_PASSES: usize = 4;
+/// Maximum bounded off-lock catch-up passes executed after fused initial
+/// staging before entering the final `vault_publication_lock` cut (`M-14` Stage 1B).
+const MAX_OFF_LOCK_CATCHUP_PASSES: usize = 5;
 /// Changed-ID tail size considered small enough to finish directly inside the
 /// final publication cut without another off-lock pass.
 const OFF_LOCK_CONVERGED_ROWS: usize = 2_048;
-/// Mid-stage primary catch-up threshold between Phase 2a (primary copy) and
-/// Phase 2b (index build) to reset the 16,384-ID change-history budget before
-/// indexing begins.
-const MID_STAGE_PRIMARY_CATCHUP_MIN_ROWS: usize = 1_024;
+/// Maximum changed-ID tail allowed to hand off directly to the final cut when
+/// off-lock catch-up hits its time, byte, or non-decreasing pass budget instead
+/// of discarding the staged tree and forcing a full synchronous rebuild.
+const OFF_LOCK_FINAL_CUT_HANDOFF_MAX: usize =
+    crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX / 2;
 /// Cumulative wall-clock ceiling for off-lock multi-pass catch-up per
-/// collection so sustained write overload aborts promptly to safe fallback.
-const OFF_LOCK_CATCHUP_TIME_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+/// collection so sustained write overload hands off or aborts promptly.
+/// Debug builds allow a wider ceiling so unoptimized test suites don't cut off
+/// deterministic multi-pass catch-up prematurely under parallel CPU load.
+const OFF_LOCK_CATCHUP_TIME_BUDGET: std::time::Duration = if cfg!(debug_assertions) {
+    std::time::Duration::from_secs(30)
+} else {
+    std::time::Duration::from_secs(5)
+};
 /// Cumulative encoded-byte ceiling for off-lock catch-up passes per collection.
 const OFF_LOCK_CATCHUP_BYTES_BUDGET: usize = 64 * 1024 * 1024;
 
@@ -59,18 +70,22 @@ pub(crate) struct PacedPrimaryTelemetry {
 type CatchupPassHook = Box<dyn FnMut(&str, usize) + Send>;
 
 #[cfg(test)]
-static CATCHUP_PASS_HOOK: parking_lot::Mutex<Option<CatchupPassHook>> =
-    parking_lot::Mutex::new(None);
+thread_local! {
+    static CATCHUP_PASS_HOOK: std::cell::RefCell<Option<CatchupPassHook>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 #[cfg(test)]
 fn fire_catchup_pass_hook(collection: &str, pass: usize) {
-    let mut hook = CATCHUP_PASS_HOOK.lock().take();
+    let mut hook = CATCHUP_PASS_HOOK.with(|slot| slot.borrow_mut().take());
     if let Some(mut f) = hook.take() {
         f(collection, pass);
-        let mut slot = CATCHUP_PASS_HOOK.lock();
-        if slot.is_none() {
-            *slot = Some(f);
-        }
+        CATCHUP_PASS_HOOK.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(f);
+            }
+        });
     }
 }
 
@@ -80,7 +95,9 @@ pub(super) struct CatchupPassHookGuard;
 #[cfg(test)]
 impl Drop for CatchupPassHookGuard {
     fn drop(&mut self) {
-        *CATCHUP_PASS_HOOK.lock() = None;
+        CATCHUP_PASS_HOOK.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
     }
 }
 
@@ -88,7 +105,9 @@ impl Drop for CatchupPassHookGuard {
 pub(super) fn set_catchup_pass_hook(
     hook: impl FnMut(&str, usize) + Send + 'static,
 ) -> CatchupPassHookGuard {
-    *CATCHUP_PASS_HOOK.lock() = Some(Box::new(hook));
+    CATCHUP_PASS_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
     CatchupPassHookGuard
 }
 
@@ -189,6 +208,22 @@ impl StagedPostingRun {
         Ok(())
     }
 
+    fn take_sorted_entries(&mut self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let bytes = &self.bytes;
+        let posting = |&(start, length): &(u32, u16)| {
+            &bytes[start as usize..start as usize + usize::from(length)]
+        };
+        self.spans
+            .sort_unstable_by(|a, b| posting(a).cmp(posting(b)));
+        let mut entries = Vec::with_capacity(self.spans.len());
+        for span in &self.spans {
+            entries.push((posting(span).to_vec(), Vec::new()));
+        }
+        self.spans.clear();
+        self.bytes.clear();
+        entries
+    }
+
     fn take_sorted_batches(&mut self) -> Vec<Vec<(Vec<u8>, Vec<u8>)>> {
         let bytes = &self.bytes;
         let posting = |&(start, length): &(u32, u16)| {
@@ -270,6 +305,195 @@ impl StagedPostingRun {
     }
 }
 
+/// Single-pass off-lock index posting collector fed directly from Phase 2a's
+/// in-memory normalized entities (`M-14` Stage 1B), eliminating the redundant
+/// Phase 2b B-tree scan and record decode while coalescing all non-spilled
+/// index writes into minimal joint multi-tree ownership epochs.
+struct StagedIndexCollector {
+    indexed: bool,
+    key_run: StagedPostingRun,
+    sec_builds: Vec<(String, SecondaryIndexSpec, StagedPostingRun)>,
+    per_run_bytes: usize,
+    key_buf: [u8; SECONDARY_KEY_BYTES_MAX],
+}
+
+impl StagedIndexCollector {
+    fn new(
+        secondary_specs: &BTreeMap<String, SecondaryIndexSpec>,
+        index_run_budget: usize,
+    ) -> Self {
+        let num_runs = 1 + secondary_specs.len();
+        let per_run_bytes = (index_run_budget / num_runs).max(128 * 1024);
+        let sec_builds = secondary_specs
+            .iter()
+            .map(|(name, spec)| (name.clone(), spec.clone(), StagedPostingRun::default()))
+            .collect();
+        Self {
+            indexed: true,
+            key_run: StagedPostingRun::default(),
+            sec_builds,
+            per_run_bytes,
+            key_buf: [0u8; SECONDARY_KEY_BYTES_MAX],
+        }
+    }
+
+    /// Pure in-memory posting projection (zero locks, zero I/O) safe to run
+    /// inside `SegmentManager::get_with`.
+    fn record_entity(&mut self, entity: &UnifiedEntity) -> Result<(), StoreError> {
+        if self.indexed {
+            if matches!(&entity.data, EntityData::Row(row) if row.named.is_none()
+                && row.schema.is_none() && !row.columns.is_empty())
+            {
+                self.indexed = false;
+                self.key_run = StagedPostingRun::default();
+            } else if let Some(key) = SegmentKeyLookup::key(entity) {
+                let fingerprint = reddb_file::native_key_index::fingerprint(key);
+                let candidate =
+                    reddb_file::native_key_index::encode_candidate(&fingerprint, entity.id.raw());
+                self.key_run.push(&candidate);
+            }
+        }
+        for (_, spec, run) in &mut self.sec_builds {
+            let Some(length) = spec.projector.project(entity, &mut self.key_buf)? else {
+                continue;
+            };
+            if length > self.key_buf.len() {
+                return Err(StoreError::Serialization(
+                    "secondary key exceeds its bounded buffer".into(),
+                ));
+            }
+            let mut posting = [0u8; SECONDARY_KEY_BYTES_MAX + 8];
+            posting[..length].copy_from_slice(&self.key_buf[..length]);
+            posting[length..length + 8].copy_from_slice(&entity.id.raw().to_be_bytes());
+            run.push(&posting[..length + 8]);
+        }
+        Ok(())
+    }
+
+    /// Spill oversized runs strictly outside any segment shard lock.
+    fn maybe_spill(&mut self, store: &UnifiedStore, pager: &Arc<Pager>) -> Result<(), StoreError> {
+        if self.indexed && self.key_run.bytes() >= self.per_run_bytes {
+            self.key_run.spill(store, pager)?;
+        }
+        for (_, _, run) in &mut self.sec_builds {
+            if run.bytes() >= self.per_run_bytes {
+                run.spill(store, pager)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(
+        mut self,
+        store: &UnifiedStore,
+        pager: &Arc<Pager>,
+        batch_postings_limit: usize,
+        batch_byte_limit: usize,
+    ) -> Result<PreparedKeyIndex, StoreError> {
+        let key_tree = UnifiedStore::new_derived_btree(pager)?;
+        let mut sec_trees: Vec<(String, SecondaryIndexSpec, Arc<BTree>, StagedPostingRun)> =
+            Vec::with_capacity(self.sec_builds.len());
+        for (name, spec, run) in self.sec_builds {
+            sec_trees.push((name, spec, UnifiedStore::new_derived_btree(pager)?, run));
+        }
+
+        // Sort every non-spilled run completely off-lock and pack slices across
+        // key + secondary trees into joint multi-tree ownership epochs.
+        let mut sorted_runs: Vec<(Arc<BTree>, Vec<(Vec<u8>, Vec<u8>)>)> = Vec::new();
+        let mut spilled_runs: Vec<(Arc<BTree>, StagedPostingRun)> = Vec::new();
+
+        if self.indexed && !self.key_run.is_empty() {
+            if self.key_run.spilled.is_empty() {
+                sorted_runs.push((Arc::clone(&key_tree), self.key_run.take_sorted_entries()));
+            } else {
+                spilled_runs.push((Arc::clone(&key_tree), self.key_run));
+            }
+        }
+        for (_, _, tree, run) in &mut sec_trees {
+            let mut run = std::mem::take(run);
+            if run.is_empty() {
+                continue;
+            }
+            if run.spilled.is_empty() {
+                sorted_runs.push((Arc::clone(tree), run.take_sorted_entries()));
+            } else {
+                spilled_runs.push((Arc::clone(tree), run));
+            }
+        }
+
+        if !sorted_runs.is_empty() {
+            let mut pending: Vec<(Arc<BTree>, Vec<(Vec<u8>, Vec<u8>)>)> = Vec::new();
+            let mut pending_postings = 0usize;
+            let mut pending_bytes = 0usize;
+            let flush_joint = |pending: &mut Vec<(Arc<BTree>, Vec<(Vec<u8>, Vec<u8>)>)>,
+                               pending_postings: &mut usize,
+                               pending_bytes: &mut usize|
+             -> Result<(), StoreError> {
+                if pending.is_empty() {
+                    return Ok(());
+                }
+                let refs: Vec<(&Arc<BTree>, &[(Vec<u8>, Vec<u8>)])> = pending
+                    .iter()
+                    .map(|(tree, entries)| (tree, entries.as_slice()))
+                    .collect();
+                store.write_staged_trees_batch(&refs)?;
+                pending.clear();
+                *pending_postings = 0;
+                *pending_bytes = 0;
+                Ok(())
+            };
+
+            for (tree, entries) in sorted_runs {
+                let mut current_chunk: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+                for entry in entries {
+                    let entry_bytes = entry.0.len() + 8;
+                    if (pending_postings > 0 || !current_chunk.is_empty())
+                        && (pending_postings.saturating_add(current_chunk.len())
+                            >= batch_postings_limit
+                            || pending_bytes.saturating_add(entry_bytes) > batch_byte_limit)
+                    {
+                        if !current_chunk.is_empty() {
+                            pending_postings = pending_postings.saturating_add(current_chunk.len());
+                            pending.push((Arc::clone(&tree), std::mem::take(&mut current_chunk)));
+                        }
+                        flush_joint(&mut pending, &mut pending_postings, &mut pending_bytes)?;
+                    }
+                    pending_bytes = pending_bytes.saturating_add(entry_bytes);
+                    current_chunk.push(entry);
+                }
+                if !current_chunk.is_empty() {
+                    pending_postings = pending_postings.saturating_add(current_chunk.len());
+                    pending.push((tree, current_chunk));
+                }
+            }
+            flush_joint(&mut pending, &mut pending_postings, &mut pending_bytes)?;
+        }
+
+        for (tree, run) in spilled_runs {
+            run.finish_into(store, pager, &tree)?;
+        }
+
+        let secondary = sec_trees
+            .into_iter()
+            .map(|(name, spec, tree, _)| {
+                (
+                    name,
+                    PublishedSecondaryIndex {
+                        identity: spec.identity,
+                        tree,
+                    },
+                )
+            })
+            .collect();
+
+        Ok(PreparedKeyIndex {
+            indexed: self.indexed,
+            tree: key_tree,
+            secondary,
+        })
+    }
+}
+
 impl PreparedCollection {
     /// Catch up this off-lock staged collection to the authoritative state
     /// under `vault_publication_lock` and the active checkpoint ownership epoch.
@@ -308,7 +532,12 @@ impl PreparedCollection {
             return Ok(None);
         }
 
-        let Some(mutated_ids) = manager.checkpoint_mutations_since(&self.snapshot_revisions) else {
+        let Some(mutated_ids) = (match &self._staging_first_pub_guard {
+            Some(guard) => guard
+                .collect_mutations(&self.snapshot_revisions, manager)
+                .map(|(ids, _)| ids),
+            None => manager.checkpoint_mutations_since(&self.snapshot_revisions),
+        }) else {
             record_cut_hold();
             let mut t = store.paced_primary_telemetry.lock();
             t.cut_aborted_journal_lost += 1;
@@ -684,6 +913,7 @@ impl PreparedCollection {
         &mut self,
         store: &UnifiedStore,
         manager: &Arc<SegmentManager>,
+        primary_batch_rows: usize,
         batch_byte_limit: usize,
         read_limit: usize,
     ) -> Result<bool, StoreError> {
@@ -695,7 +925,7 @@ impl PreparedCollection {
 
         for pass in 0..MAX_OFF_LOCK_CATCHUP_PASSES {
             #[cfg(test)]
-            fire_catchup_pass_hook(&self.collection, pass + 1);
+            fire_catchup_pass_hook(&self.collection, pass);
             let pass_started = std::time::Instant::now();
 
             // Brief metadata-only capture under `vault_publication_lock`.
@@ -721,9 +951,12 @@ impl PreparedCollection {
                         Some("identity or state changed during off-lock catch-up");
                     return Ok(false);
                 }
-                let Some(mutated_ids) =
-                    manager.checkpoint_mutations_since(&self.snapshot_revisions)
-                else {
+                let Some((mutated_ids, used_drain)) = (match &self._staging_first_pub_guard {
+                    Some(guard) => guard.collect_mutations(&self.snapshot_revisions, manager),
+                    None => manager
+                        .checkpoint_mutations_since(&self.snapshot_revisions)
+                        .map(|ids| (ids, false)),
+                }) else {
                     let mut t = store.paced_primary_telemetry.lock();
                     t.cut_aborted_journal_lost += 1;
                     t.last_fallback_reason =
@@ -751,17 +984,29 @@ impl PreparedCollection {
                 if delta_len <= OFF_LOCK_CONVERGED_ROWS {
                     return Ok(true);
                 }
-                if delta_len > crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX {
+                let max_pass_ids = if used_drain {
+                    super::super::checkpoint_delta::FIRST_PUB_MAX_DRAINED_IDS
+                } else {
+                    crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX
+                };
+                if delta_len > max_pass_ids {
                     let mut t = store.paced_primary_telemetry.lock();
                     t.cut_aborted_delta_limit += 1;
                     t.last_fallback_reason =
-                        Some("off-lock catch-up exceeded CHECKPOINT_MUTATIONS_MAX");
+                        Some("off-lock catch-up exceeded mutation tracking ceiling");
                     return Ok(false);
                 }
                 if work_elapsed >= OFF_LOCK_CATCHUP_TIME_BUDGET
                     || cumulative_bytes >= OFF_LOCK_CATCHUP_BYTES_BUDGET
                     || (pass >= 2 && delta_len >= prev_delta_len)
                 {
+                    if delta_len <= OFF_LOCK_FINAL_CUT_HANDOFF_MAX {
+                        // Tail already fits cleanly within half of
+                        // `CHECKPOINT_MUTATIONS_MAX`: hand off directly to
+                        // `catch_up_in_checkpoint` instead of discarding the
+                        // staged tree and triggering a full synchronous rebuild.
+                        return Ok(true);
+                    }
                     let mut t = store.paced_primary_telemetry.lock();
                     t.cut_aborted_pass_budget += 1;
                     t.last_fallback_reason =
@@ -769,6 +1014,12 @@ impl PreparedCollection {
                     return Ok(false);
                 }
                 let next_revisions = manager.checkpoint_revisions();
+                // Atomically commit the drain accumulator to `next_revisions`
+                // while holding `vault_publication_lock` so new writes arriving
+                // during this off-lock pass accumulate cleanly for the next pass.
+                if let Some(guard) = &self._staging_first_pub_guard {
+                    guard.reset_to_revisions(&next_revisions);
+                }
                 let specs = store
                     .secondary_index_specs
                     .read()
@@ -1019,17 +1270,24 @@ impl PreparedCollection {
                 can_reuse_key_index = false;
             }
 
-            // Apply primary delta in paced crash-safe ownership epochs.
-            store.apply_staged_primary_catchup(&self.tree, &upserts, &deletes, batch_byte_limit)?;
-
-            // Apply staged index postings in lockstep (or drop stale staged
-            // indexes so final checkpoint rebuilds them cleanly if mismatch).
-            if can_reuse_key_index {
-                if !postings.is_empty() {
-                    store.apply_staged_postings_catchup(postings)?;
-                }
+            // Apply primary delta AND staged index postings together in a
+            // single coalesced ownership epoch whenever they fit in one chunk
+            // (cutting `vault_publication_lock` holds and registry fsyncs in half).
+            let postings_for_epoch = if can_reuse_key_index && !postings.is_empty() {
+                Some(postings)
             } else {
                 drop(postings);
+                None
+            };
+            store.apply_staged_catchup(
+                &self.tree,
+                &upserts,
+                &deletes,
+                postings_for_epoch,
+                primary_batch_rows,
+                batch_byte_limit,
+            )?;
+            if !can_reuse_key_index {
                 self.key_index = None;
             }
 
@@ -1061,7 +1319,12 @@ impl PreparedCollection {
         // After exhausting MAX_OFF_LOCK_CATCHUP_PASSES, verify the remaining
         // tail still fits within CHECKPOINT_MUTATIONS_MAX before handing off.
         let _publication = store.vault_publication_lock.lock();
-        let Some(mutated_ids) = manager.checkpoint_mutations_since(&self.snapshot_revisions) else {
+        let Some(mutated_ids) = (match &self._staging_first_pub_guard {
+            Some(guard) => guard
+                .collect_mutations(&self.snapshot_revisions, manager)
+                .map(|(ids, _)| ids),
+            None => manager.checkpoint_mutations_since(&self.snapshot_revisions),
+        }) else {
             let mut t = store.paced_primary_telemetry.lock();
             t.cut_aborted_journal_lost += 1;
             t.last_fallback_reason =
@@ -1112,7 +1375,33 @@ impl UnifiedStore {
         let Some(pager) = self.pager.as_ref() else {
             return Ok(None);
         };
-        let batch_byte_limit = (budget / 4).clamp(256 * 1024, STAGED_PRIMARY_BATCH_BYTES);
+        let server_scale = budget >= 16 * 1024 * 1024;
+        let primary_batch_rows = if server_scale {
+            STAGED_PRIMARY_BATCH_ROWS_SERVER
+        } else {
+            STAGED_PRIMARY_BATCH_ROWS_EDGE
+        };
+        let index_batch_postings = if server_scale {
+            STAGED_INDEX_BATCH_POSTINGS_SERVER
+        } else {
+            STAGED_INDEX_BATCH_POSTINGS
+        };
+        let batch_byte_limit = (budget / 4).clamp(
+            256 * 1024,
+            if server_scale {
+                STAGED_PRIMARY_BATCH_BYTES_SERVER
+            } else {
+                STAGED_PRIMARY_BATCH_BYTES
+            },
+        );
+        let index_batch_byte_limit = (budget / 4).clamp(
+            256 * 1024,
+            if server_scale {
+                STAGED_INDEX_BATCH_BYTES_SERVER
+            } else {
+                STAGED_INDEX_BATCH_BYTES
+            },
+        );
         let index_run_budget = (budget / 2).clamp(512 * 1024, POSTING_RUNS_BYTES_MAX);
         let read_limit = self
             .config
@@ -1228,8 +1517,14 @@ impl UnifiedStore {
                         },
                     );
                 }
-                let staging_first_pub_guard = (manager.backing_root_page().unwrap_or(0) == 0)
-                    .then(|| self.claim_staging_first_publication(&name));
+                let staging_first_pub_guard =
+                    (manager.backing_root_page().unwrap_or(0) == 0).then(|| {
+                        self.claim_staging_first_publication(
+                            &name,
+                            &manager,
+                            snapshot_revisions.clone(),
+                        )
+                    });
                 chosen.push(StagedCandidate {
                     collection: name,
                     manager,
@@ -1272,7 +1567,10 @@ impl UnifiedStore {
                 &t0_excluded,
                 &t0_pending_vault,
                 t0_untracked_visibility_revision,
+                primary_batch_rows,
                 batch_byte_limit,
+                index_batch_postings,
+                index_batch_byte_limit,
                 index_run_budget,
                 read_limit,
             )? {
@@ -1308,7 +1606,10 @@ impl UnifiedStore {
         t0_excluded: &HashSet<u64>,
         t0_pending_vault: &HashSet<EntityId>,
         t0_untracked_visibility_revision: u64,
+        primary_batch_rows: usize,
         batch_byte_limit: usize,
+        index_batch_postings: usize,
+        index_batch_byte_limit: usize,
         index_run_budget: usize,
         read_limit: usize,
     ) -> Result<Option<PreparedCollection>, StoreError> {
@@ -1331,15 +1632,28 @@ impl UnifiedStore {
         let mut deferred_overflow = false;
         let mut staged_entity_count: u64 = 0;
 
+        // Single-pass fused Phase 2a + 2b (`M-14` Stage 1B): collect key and
+        // secondary-index postings directly from the in-memory normalized
+        // entities we already serialize here, eliminating the redundant
+        // Phase 2b B-tree scan and record decode.
+        let mut index_collector = self
+            .config
+            .resident_memory_bytes_max
+            .is_some()
+            .then(|| StagedIndexCollector::new(&candidate.secondary_specs, index_run_budget));
+
         let mut records: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         let mut batch_bytes = 0usize;
         let mut flush_record = |id: EntityId, value: Vec<u8>| -> Result<(), StoreError> {
             let entry_bytes = value.len() + 8;
             if !records.is_empty()
-                && (records.len() >= STAGED_PRIMARY_BATCH_ROWS
+                && (records.len() >= primary_batch_rows
                     || batch_bytes.saturating_add(entry_bytes) > batch_byte_limit)
             {
                 self.write_staged_primary_batch(&candidate.tree, &records)?;
+                if let Some(guard) = &candidate._staging_first_pub_guard {
+                    guard.drain_if_needed();
+                }
                 records.clear();
                 batch_bytes = 0;
             }
@@ -1351,10 +1665,11 @@ impl UnifiedStore {
 
         let encode_resident = |id: EntityId,
                                deferred_rows: &mut Vec<EntityId>,
-                               overflow: &mut bool|
-         -> Option<Vec<u8>> {
+                               overflow: &mut bool,
+                               collector: &mut Option<StagedIndexCollector>|
+         -> Result<Option<Vec<u8>>, StoreError> {
             let metadata = candidate.manager.get_metadata(id);
-            candidate.manager.get_with(id, |entity| {
+            let encoded = candidate.manager.get_with(id, |entity| {
                 let hidden =
                     t0_pending_vault.contains(&entity.id) || t0_excluded.contains(&entity.xmin);
                 let normalize_xmax = t0_excluded.contains(&entity.xmax);
@@ -1372,7 +1687,7 @@ impl UnifiedStore {
                     }
                 }
                 if hidden {
-                    return None;
+                    return Ok(None);
                 }
                 let mut normalized = std::borrow::Cow::Borrowed(entity);
                 if normalize_xmax {
@@ -1383,13 +1698,23 @@ impl UnifiedStore {
                         .to_mut()
                         .retain_branch_deletions(|xid| !t0_excluded.contains(&xid));
                 }
-                Some(serialize_paged_entity_record_with_compression(
+                // Pure in-memory posting projection (zero locks/I/O) while we
+                // already hold `&normalized`; any spill happens AFTER `get_with`.
+                if let Some(col) = collector.as_mut() {
+                    col.record_entity(&normalized)?;
+                }
+                Ok(Some(serialize_paged_entity_record_with_compression(
                     &normalized,
                     metadata.as_ref(),
                     format_version,
                     dense_rows.as_ref().and_then(|select| select(&normalized)),
-                ))
-            })?
+                )))
+            });
+            match encoded {
+                Some(Ok(bytes)) => Ok(bytes),
+                Some(Err(error)) => Err(error),
+                None => Ok(None),
+            }
         };
 
         // Stream merged ascending EntityIds from `base` + `resident_ids`.
@@ -1409,17 +1734,29 @@ impl UnifiedStore {
                             cursor.skip_record()?;
                         }
                         resident_iter.next();
-                        if let Some(bytes) =
-                            encode_resident(r, &mut snapshot_deferred_rows, &mut deferred_overflow)
-                        {
+                        if let Some(bytes) = encode_resident(
+                            r,
+                            &mut snapshot_deferred_rows,
+                            &mut deferred_overflow,
+                            &mut index_collector,
+                        )? {
+                            if let Some(col) = index_collector.as_mut() {
+                                col.maybe_spill(self, pager)?;
+                            }
                             flush_record(r, bytes)?;
                         }
                     }
                     (None, Some(r)) => {
                         resident_iter.next();
-                        if let Some(bytes) =
-                            encode_resident(r, &mut snapshot_deferred_rows, &mut deferred_overflow)
-                        {
+                        if let Some(bytes) = encode_resident(
+                            r,
+                            &mut snapshot_deferred_rows,
+                            &mut deferred_overflow,
+                            &mut index_collector,
+                        )? {
+                            if let Some(col) = index_collector.as_mut() {
+                                col.maybe_spill(self, pager)?;
+                            }
                             flush_record(r, bytes)?;
                         }
                     }
@@ -1429,7 +1766,21 @@ impl UnifiedStore {
                             continue;
                         }
                         match cursor.next_record(read_limit) {
-                            Ok(Some(record)) => flush_record(record.id, record.bytes)?,
+                            Ok(Some(record)) => {
+                                if let Some(col) = index_collector.as_mut() {
+                                    match record.decode_with_budget(format_version, read_limit) {
+                                        Ok((entity, _)) => {
+                                            col.record_entity(&entity)?;
+                                            col.maybe_spill(self, pager)?;
+                                        }
+                                        Err(StoreError::ReadLimitExceeded { .. }) => {
+                                            index_collector = None;
+                                        }
+                                        Err(error) => return Err(error),
+                                    }
+                                }
+                                flush_record(record.id, record.bytes)?;
+                            }
                             Ok(None) => break,
                             Err(StoreError::ReadLimitExceeded { .. }) => return Ok(None),
                             Err(error) => return Err(error),
@@ -1445,9 +1796,15 @@ impl UnifiedStore {
                 if deferred_overflow {
                     break;
                 }
-                if let Some(bytes) =
-                    encode_resident(r, &mut snapshot_deferred_rows, &mut deferred_overflow)
-                {
+                if let Some(bytes) = encode_resident(
+                    r,
+                    &mut snapshot_deferred_rows,
+                    &mut deferred_overflow,
+                    &mut index_collector,
+                )? {
+                    if let Some(col) = index_collector.as_mut() {
+                        col.maybe_spill(self, pager)?;
+                    }
                     flush_record(r, bytes)?;
                 }
             }
@@ -1458,239 +1815,19 @@ impl UnifiedStore {
         }
         if !records.is_empty() {
             self.write_staged_primary_batch(&candidate.tree, &records)?;
-        }
-
-        // Mid-stage primary catch-up (`M-14` Stage 1): if significant writes
-        // arrived while Phase 2a streamed primary rows, absorb them into the
-        // unpublished primary tree and advance `snapshot_revisions` BEFORE
-        // Phase 2b builds indexes. This both indexes the fresher cut directly
-        // and resets the 16,384-ID change-history budget for Phase 2b.
-        let mut cut_excluded = t0_excluded.clone();
-        let mut cut_pending_vault = t0_pending_vault.clone();
-        let mut cut_untracked_vis = t0_untracked_visibility_revision;
-        {
-            #[cfg(test)]
-            fire_catchup_pass_hook(&candidate.collection, 0);
-
-            let mid_snapshot = {
-                let _publication = self.vault_publication_lock.lock();
-                let (_, excluded, untracked_vis) = self.snapshot_manager.get().map_or_else(
-                    || (0, HashSet::new(), 0),
-                    |s| s.checkpoint_projection_state(),
-                );
-                let pending = self.pending_vault_versions.read().clone();
-                let hidden_graph_ids = self
-                    .resident
-                    .snapshot_excluded_graph_ids(&pending, &excluded);
-                if !hidden_graph_ids.is_empty()
-                    || candidate.format_version != self.format_version()
-                    || candidate.snapshot_backing_revision != candidate.manager.backing_revision()
-                {
-                    let mut t = self.paced_primary_telemetry.lock();
-                    t.cut_aborted_identity_or_state += 1;
-                    t.last_fallback_reason =
-                        Some("identity or state changed before mid-stage primary catch-up");
-                    return Ok(None);
-                }
-                let Some(mutated_ids) = candidate
-                    .manager
-                    .checkpoint_mutations_since(&candidate.snapshot_revisions)
-                else {
-                    let mut t = self.paced_primary_telemetry.lock();
-                    t.cut_aborted_journal_lost += 1;
-                    t.last_fallback_reason =
-                        Some("mutation journal lost coverage before mid-stage primary catch-up");
-                    return Ok(None);
-                };
-                let next_removed_vec = candidate.manager.backing_removed_rows();
-                let mut delta_ids: BTreeSet<EntityId> = mutated_ids.into_iter().collect();
-                for &id in &next_removed_vec {
-                    if !candidate.snapshot_removed.contains(&id) {
-                        delta_ids.insert(id);
-                    }
-                }
-                delta_ids.extend(snapshot_deferred_rows.iter().copied());
-                delta_ids.extend(cut_pending_vault.symmetric_difference(&pending).copied());
-                {
-                    let mut t = self.paced_primary_telemetry.lock();
-                    t.max_changed_ids = t.max_changed_ids.max(delta_ids.len() as u64);
-                }
-                if delta_ids.len() > crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX {
-                    let mut t = self.paced_primary_telemetry.lock();
-                    t.cut_aborted_delta_limit += 1;
-                    t.last_fallback_reason =
-                        Some("mid-stage primary catch-up exceeded CHECKPOINT_MUTATIONS_MAX");
-                    return Ok(None);
-                }
-                if delta_ids.len() >= MID_STAGE_PRIMARY_CATCHUP_MIN_ROWS {
-                    Some((
-                        delta_ids,
-                        candidate.manager.checkpoint_revisions(),
-                        next_removed_vec,
-                        excluded,
-                        pending,
-                        untracked_vis,
-                    ))
-                } else {
-                    None
-                }
-            };
-
-            if let Some((
-                delta_ids,
-                next_revisions,
-                next_removed_vec,
-                next_excluded,
-                next_pending_vault,
-                next_untracked_vis,
-            )) = mid_snapshot
-            {
-                let delta_len = delta_ids.len();
-                let next_removed_set: HashSet<EntityId> = next_removed_vec.into_iter().collect();
-                let mut upserts: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-                let mut deletes: Vec<EntityId> = Vec::new();
-                let mut next_deferred_rows: Vec<EntityId> = Vec::new();
-                let mut entity_count_delta: i128 = 0;
-                let mut probe = candidate.tree.sorted_probe();
-
-                for id in delta_ids {
-                    let key_bytes = id.raw().to_be_bytes();
-                    let old_bytes = probe
-                        .get(&key_bytes, read_limit)
-                        .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
-
-                    let mut current_entity =
-                        candidate.manager.get_with(id, |entity| entity.clone());
-                    let mut current_metadata = if current_entity.is_some() {
-                        candidate.manager.get_metadata(id)
-                    } else {
-                        None
-                    };
-                    if current_entity.is_none()
-                        && old_bytes.is_some()
-                        && candidate.manager.has_backing()
-                        && !next_removed_set.contains(&id)
-                    {
-                        current_entity = candidate.manager.try_get(id, read_limit)?;
-                        if current_entity.is_some() {
-                            current_metadata =
-                                candidate.manager.try_get_metadata(id, read_limit)?;
-                        }
-                    }
-
-                    let mut new_bytes: Option<Vec<u8>> = None;
-                    if let Some(mut entity) = current_entity {
-                        let hidden = next_pending_vault.contains(&entity.id)
-                            || next_excluded.contains(&entity.xmin);
-                        let normalize_xmax = next_excluded.contains(&entity.xmax);
-                        let normalize_branch = entity.branch_version().is_some_and(|branch| {
-                            branch
-                                .deletions
-                                .iter()
-                                .any(|(_, xid)| next_excluded.contains(xid))
-                        });
-                        if hidden || normalize_xmax || normalize_branch {
-                            if next_deferred_rows.len() == STAGED_DEFERRED_ROWS_MAX {
-                                let mut t = self.paced_primary_telemetry.lock();
-                                t.cut_aborted_delta_limit += 1;
-                                t.last_fallback_reason = Some(
-                                    "deferred row budget exceeded during mid-stage primary catch-up",
-                                );
-                                return Ok(None);
-                            }
-                            next_deferred_rows.push(entity.id);
-                        }
-                        if hidden {
-                            if let Some(bytes) = old_bytes.as_ref() {
-                                let rec = EncodedRecord {
-                                    id,
-                                    bytes: bytes.clone(),
-                                };
-                                let (old_ent, _) =
-                                    rec.decode_with_budget(format_version, read_limit)?;
-                                if old_ent.xmin != entity.xmin {
-                                    let mut t = self.paced_primary_telemetry.lock();
-                                    t.cut_aborted_uncommitted_xmin += 1;
-                                    t.last_fallback_reason = Some(
-                                        "uncommitted xmin mismatch during mid-stage primary catch-up",
-                                    );
-                                    return Ok(None);
-                                }
-                            }
-                        } else {
-                            if normalize_xmax {
-                                entity.xmax = 0;
-                            }
-                            if normalize_branch {
-                                entity.retain_branch_deletions(|xid| !next_excluded.contains(&xid));
-                            }
-                            new_bytes = Some(serialize_paged_entity_record_with_compression(
-                                &entity,
-                                current_metadata.as_ref(),
-                                format_version,
-                                dense_rows.as_ref().and_then(|select| select(&entity)),
-                            ));
-                        }
-                    }
-
-                    match (&old_bytes, &new_bytes) {
-                        (Some(old), Some(new)) if old == new => continue,
-                        (None, None) => continue,
-                        (Some(_), None) => {
-                            deletes.push(id);
-                            entity_count_delta -= 1;
-                        }
-                        (None, Some(new)) => {
-                            upserts.push((key_bytes.to_vec(), new.clone()));
-                            entity_count_delta += 1;
-                        }
-                        (Some(_), Some(new)) => {
-                            upserts.push((key_bytes.to_vec(), new.clone()));
-                        }
-                    }
-                }
-                drop(probe);
-
-                self.apply_staged_primary_catchup(
-                    &candidate.tree,
-                    &upserts,
-                    &deletes,
-                    batch_byte_limit,
-                )?;
-
-                staged_entity_count = (staged_entity_count as i128)
-                    .checked_add(entity_count_delta)
-                    .and_then(|v| u64::try_from(v).ok())
-                    .ok_or_else(|| {
-                        StoreError::Serialization(
-                            "staged entity count underflow during mid-stage primary catch-up"
-                                .into(),
-                        )
-                    })?;
-                candidate.snapshot_revisions = next_revisions;
-                candidate.snapshot_removed = next_removed_set;
-                snapshot_deferred_rows = next_deferred_rows;
-                cut_excluded = next_excluded;
-                cut_pending_vault = next_pending_vault;
-                cut_untracked_vis = next_untracked_vis;
-
-                let mut t = self.paced_primary_telemetry.lock();
-                t.catchup_passes += 1;
-                t.catchup_rows_applied = t.catchup_rows_applied.saturating_add(delta_len as u64);
+            if let Some(guard) = &candidate._staging_first_pub_guard {
+                guard.drain_if_needed();
             }
         }
-        let _ = cut_excluded;
 
-        // Phase 2b: build key index + declared secondary indexes completely
-        // off-lock in a single scan of the unpublished `candidate.tree`.
-        let key_index = self.stage_collection_indexes_off_lock(
-            pager,
-            &candidate.tree,
-            &candidate.secondary_specs,
-            format_version,
-            index_run_budget,
-            read_limit,
-        )?;
+        // Flush all key + secondary index postings collected in-pass into
+        // minimal joint multi-tree ownership epochs (zero disk re-scan!).
+        let key_index = match index_collector {
+            Some(collector) => {
+                Some(collector.finish(self, pager, index_batch_postings, index_batch_byte_limit)?)
+            }
+            None => None,
+        };
 
         let mut prepared = PreparedCollection {
             collection: candidate.collection,
@@ -1702,19 +1839,21 @@ impl UnifiedStore {
             snapshot_revisions: candidate.snapshot_revisions,
             snapshot_backing_revision: candidate.snapshot_backing_revision,
             snapshot_removed: candidate.snapshot_removed,
-            snapshot_pending_vault: cut_pending_vault,
+            snapshot_pending_vault: t0_pending_vault.clone(),
             snapshot_deferred_rows,
-            snapshot_untracked_visibility_revision: cut_untracked_vis,
+            snapshot_untracked_visibility_revision: t0_untracked_visibility_revision,
             staged_entity_count,
             _staging_first_pub_guard: candidate._staging_first_pub_guard,
         };
 
-        // Phase 2c (`M-14` Stage 1): bounded off-lock multi-pass catch-up so
-        // sustained concurrent writes during Phase 2b converge below
-        // `OFF_LOCK_CONVERGED_ROWS` before entering the final publication lock.
+        // Phase 2c (`M-14` Stage 1B): bounded off-lock multi-pass catch-up
+        // updating primary + index trees in coalesced epochs and advancing
+        // the first-publication headroom watermark after each pass so
+        // sustained concurrent write floods converge deterministically.
         if !prepared.catch_up_off_lock_bounded(
             self,
             &candidate.manager,
+            primary_batch_rows,
             batch_byte_limit,
             read_limit,
         )? {
@@ -1722,155 +1861,6 @@ impl UnifiedStore {
         }
 
         Ok(Some(prepared))
-    }
-
-    fn stage_collection_indexes_off_lock(
-        &self,
-        pager: &Arc<Pager>,
-        data_tree: &Arc<BTree>,
-        secondary_specs: &BTreeMap<String, SecondaryIndexSpec>,
-        format_version: u32,
-        index_run_budget: usize,
-        read_limit: usize,
-    ) -> Result<Option<PreparedKeyIndex>, StoreError> {
-        if self.config.resident_memory_bytes_max.is_none() {
-            return Ok(None);
-        }
-        let num_runs = 1 + secondary_specs.len();
-        let per_run_bytes = (index_run_budget / num_runs).max(128 * 1024);
-
-        let mut indexed = true;
-        let mut key_run = StagedPostingRun::default();
-        let mut sec_builds: Vec<(String, SecondaryIndexSpec, StagedPostingRun)> = secondary_specs
-            .iter()
-            .map(|(name, spec)| (name.clone(), spec.clone(), StagedPostingRun::default()))
-            .collect();
-
-        let source = PagedCollection::new(Arc::clone(data_tree));
-        let mut cursor = source.scan()?;
-        let mut key_buf = [0u8; SECONDARY_KEY_BYTES_MAX];
-
-        while let Some(record) = cursor.next_record(read_limit)? {
-            let (entity, _) = match record.decode_with_budget(format_version, read_limit) {
-                Ok(decoded) => decoded,
-                Err(StoreError::ReadLimitExceeded { .. }) => return Ok(None),
-                Err(error) => return Err(error),
-            };
-            if indexed {
-                if matches!(&entity.data, EntityData::Row(row) if row.named.is_none()
-                    && row.schema.is_none() && !row.columns.is_empty())
-                {
-                    indexed = false;
-                    key_run = StagedPostingRun::default();
-                } else if let Some(key) = SegmentKeyLookup::key(&entity) {
-                    let fingerprint = reddb_file::native_key_index::fingerprint(key);
-                    let candidate = reddb_file::native_key_index::encode_candidate(
-                        &fingerprint,
-                        entity.id.raw(),
-                    );
-                    key_run.push(&candidate);
-                    if key_run.bytes() >= per_run_bytes {
-                        key_run.spill(self, pager)?;
-                    }
-                }
-            }
-            for (_, spec, run) in &mut sec_builds {
-                let Some(length) = spec.projector.project(&entity, &mut key_buf)? else {
-                    continue;
-                };
-                if length > key_buf.len() {
-                    return Err(StoreError::Serialization(
-                        "secondary key exceeds its bounded buffer".into(),
-                    ));
-                }
-                let mut posting = [0u8; SECONDARY_KEY_BYTES_MAX + 8];
-                posting[..length].copy_from_slice(&key_buf[..length]);
-                posting[length..length + 8].copy_from_slice(&entity.id.raw().to_be_bytes());
-                run.push(&posting[..length + 8]);
-                if run.bytes() >= per_run_bytes {
-                    run.spill(self, pager)?;
-                }
-            }
-        }
-        drop(cursor);
-
-        let key_tree = Self::new_derived_btree(pager)?;
-        let mut sec_trees: Vec<(String, SecondaryIndexSpec, Arc<BTree>, StagedPostingRun)> =
-            Vec::with_capacity(sec_builds.len());
-        for (name, spec, run) in sec_builds {
-            sec_trees.push((name, spec, Self::new_derived_btree(pager)?, run));
-        }
-
-        // Fast coalesce path: if no run spilled and the combined postings across
-        // key + secondary indexes fit in a single paced batch, sort off-lock and
-        // flush every index tree in one catalog publication.
-        let total_small_spans: usize = (if indexed { key_run.spans.len() } else { 0 })
-            + sec_trees
-                .iter()
-                .map(|(_, _, _, r)| r.spans.len())
-                .sum::<usize>();
-        let total_small_bytes: usize = (if indexed { key_run.bytes() } else { 0 })
-            + sec_trees
-                .iter()
-                .map(|(_, _, _, r)| r.bytes())
-                .sum::<usize>();
-        let any_spilled = (indexed && !key_run.spilled.is_empty())
-            || sec_trees.iter().any(|(_, _, _, r)| !r.spilled.is_empty());
-
-        if !any_spilled
-            && total_small_spans <= STAGED_INDEX_BATCH_POSTINGS
-            && total_small_bytes <= STAGED_INDEX_BATCH_BYTES
-        {
-            let mut owned_batches: Vec<(Arc<BTree>, Vec<(Vec<u8>, Vec<u8>)>)> = Vec::new();
-            if indexed && !key_run.is_empty() {
-                for batch in key_run.take_sorted_batches() {
-                    owned_batches.push((Arc::clone(&key_tree), batch));
-                }
-            }
-            for (_, _, tree, run) in &mut sec_trees {
-                if !run.is_empty() {
-                    for batch in run.take_sorted_batches() {
-                        owned_batches.push((Arc::clone(tree), batch));
-                    }
-                }
-            }
-            if !owned_batches.is_empty() {
-                let refs: Vec<(&Arc<BTree>, &[(Vec<u8>, Vec<u8>)])> = owned_batches
-                    .iter()
-                    .map(|(tree, batch)| (tree, batch.as_slice()))
-                    .collect();
-                self.write_staged_trees_batch(&refs)?;
-            }
-        } else {
-            if indexed && !key_run.is_empty() {
-                key_run.finish_into(self, pager, &key_tree)?;
-            }
-            for (_, _, tree, run) in &mut sec_trees {
-                let run = std::mem::take(run);
-                if !run.is_empty() {
-                    run.finish_into(self, pager, tree)?;
-                }
-            }
-        }
-
-        let secondary = sec_trees
-            .into_iter()
-            .map(|(name, spec, tree, _)| {
-                (
-                    name,
-                    PublishedSecondaryIndex {
-                        identity: spec.identity,
-                        tree,
-                    },
-                )
-            })
-            .collect();
-
-        Ok(Some(PreparedKeyIndex {
-            indexed,
-            tree: key_tree,
-            secondary,
-        }))
     }
 
     fn write_staged_primary_batch(
@@ -1888,10 +1878,14 @@ impl UnifiedStore {
         &self,
         batches: &[(&Arc<BTree>, &[(Vec<u8>, Vec<u8>)])],
     ) -> Result<(), StoreError> {
+        let commit = self.commit.as_ref().expect("logged checkpoint");
+        // Pre-drain any large pending WAL burst BEFORE acquiring
+        // `vault_publication_lock` so foreground writers aren't stalled behind
+        // an unrelated group-commit fsync.
+        commit.force_sync().map_err(StoreError::Io)?;
         let _publication = self.vault_publication_lock.lock();
         let pager = self.pager.as_ref().expect("paged checkpoint");
         let _ownership = pager.lock_ownership_mutations();
-        let commit = self.commit.as_ref().expect("logged checkpoint");
         commit.force_sync().map_err(StoreError::Io)?;
         let epoch = commit
             .next_page_ownership_epoch(self)
@@ -1923,23 +1917,29 @@ impl UnifiedStore {
         Ok(())
     }
 
-    fn apply_staged_primary_catchup(
+    fn apply_staged_catchup(
         &self,
         tree: &Arc<BTree>,
         upserts: &[(Vec<u8>, Vec<u8>)],
         deletes: &[EntityId],
+        mut postings: Option<PostingPlan<'_>>,
+        primary_batch_rows: usize,
         batch_byte_limit: usize,
     ) -> Result<(), StoreError> {
-        if upserts.is_empty() && deletes.is_empty() {
+        if upserts.is_empty()
+            && deletes.is_empty()
+            && postings.as_ref().is_none_or(PostingPlan::is_empty)
+        {
             return Ok(());
         }
-        // Apply upserts in bounded ownership-epoch chunks so foreground writers
-        // never experience a long lock hold during catch-up passes.
+        // Apply upserts in bounded ownership-epoch chunks and coalesce deletes
+        // plus index postings into the final primary epoch so a catch-up pass
+        // pays only one `vault_publication_lock` + registry flush cycle.
         let mut idx = 0usize;
         while idx < upserts.len() {
             let mut end = idx;
             let mut bytes = 0usize;
-            while end < upserts.len() && (end - idx) < STAGED_PRIMARY_BATCH_ROWS {
+            while end < upserts.len() && (end - idx) < primary_batch_rows {
                 let entry_bytes = upserts[end].0.len() + upserts[end].1.len();
                 if end > idx && bytes.saturating_add(entry_bytes) > batch_byte_limit {
                     break;
@@ -1948,26 +1948,36 @@ impl UnifiedStore {
                 end += 1;
             }
             let chunk = &upserts[idx..end];
-            let chunk_deletes: &[EntityId] = if end == upserts.len() { deletes } else { &[] };
-            self.apply_staged_primary_catchup_epoch(tree, chunk, chunk_deletes)?;
+            let is_last = end == upserts.len();
+            let chunk_deletes: &[EntityId] = if is_last { deletes } else { &[] };
+            let chunk_postings = if is_last { postings.take() } else { None };
+            self.apply_staged_catchup_epoch(tree, chunk, chunk_deletes, chunk_postings)?;
             idx = end;
         }
-        if upserts.is_empty() && !deletes.is_empty() {
-            self.apply_staged_primary_catchup_epoch(tree, &[], deletes)?;
+        if upserts.is_empty()
+            && (!deletes.is_empty() || postings.as_ref().is_some_and(|p| !p.is_empty()))
+        {
+            self.apply_staged_catchup_epoch(tree, &[], deletes, postings)?;
         }
         Ok(())
     }
 
-    fn apply_staged_primary_catchup_epoch(
+    fn apply_staged_catchup_epoch(
         &self,
         tree: &Arc<BTree>,
         upserts: &[(Vec<u8>, Vec<u8>)],
         deletes: &[EntityId],
+        postings: Option<PostingPlan<'_>>,
     ) -> Result<(), StoreError> {
+        let touched_posting_trees: Vec<Arc<BTree>> = postings
+            .as_ref()
+            .map(|p| p.trees().into_iter().map(Arc::clone).collect())
+            .unwrap_or_default();
+        let commit = self.commit.as_ref().expect("logged checkpoint");
+        commit.force_sync().map_err(StoreError::Io)?;
         let _publication = self.vault_publication_lock.lock();
         let pager = self.pager.as_ref().expect("paged checkpoint");
         let _ownership = pager.lock_ownership_mutations();
-        let commit = self.commit.as_ref().expect("logged checkpoint");
         commit.force_sync().map_err(StoreError::Io)?;
         let epoch = commit
             .next_page_ownership_epoch(self)
@@ -1984,6 +1994,7 @@ impl UnifiedStore {
             }
         }
         let mut fence = Fence(pager, true);
+        let touched_primary = !upserts.is_empty() || !deletes.is_empty();
         if !upserts.is_empty() {
             tree.upsert_batch_sorted(upserts)
                 .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
@@ -1993,43 +2004,16 @@ impl UnifiedStore {
                 .delete(&id.raw().to_be_bytes())
                 .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
         }
-        self.retire_btree(Arc::clone(tree));
-        self.flush_paged_registry()?;
-        commit
-            .finish_count_batch_ownership_epoch(self, epoch)
-            .map_err(StoreError::Io)?;
-        fence.1 = false;
-        Ok(())
-    }
-
-    fn apply_staged_postings_catchup(&self, postings: PostingPlan<'_>) -> Result<(), StoreError> {
-        if postings.is_empty() {
-            return Ok(());
+        if touched_primary {
+            self.retire_btree(Arc::clone(tree));
         }
-        let touched: Vec<Arc<BTree>> = postings.trees().into_iter().map(Arc::clone).collect();
-        let _publication = self.vault_publication_lock.lock();
-        let pager = self.pager.as_ref().expect("paged checkpoint");
-        let _ownership = pager.lock_ownership_mutations();
-        let commit = self.commit.as_ref().expect("logged checkpoint");
-        commit.force_sync().map_err(StoreError::Io)?;
-        let epoch = commit
-            .next_page_ownership_epoch(self)
-            .map_err(StoreError::Io)?;
-        commit
-            .begin_page_ownership_epoch(self, epoch)
-            .map_err(StoreError::Io)?;
-        struct Fence<'a>(&'a Pager, bool);
-        impl Drop for Fence<'_> {
-            fn drop(&mut self) {
-                if self.1 {
-                    self.0.fence_interrupted_ownership();
+        if let Some(postings) = postings {
+            if !postings.is_empty() {
+                let _ = postings.apply(false)?;
+                for index_tree in touched_posting_trees {
+                    self.retire_btree(index_tree);
                 }
             }
-        }
-        let mut fence = Fence(pager, true);
-        let _ = postings.apply(false)?;
-        for tree in touched {
-            self.retire_btree(tree);
         }
         self.flush_paged_registry()?;
         commit
