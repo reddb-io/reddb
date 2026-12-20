@@ -5,6 +5,8 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::OnceLock;
 
 use super::compression::{
     delta_decode_timestamps, delta_encode_timestamps, xor_decode_values, xor_encode_values,
@@ -199,6 +201,11 @@ impl TimeSeriesChunk {
     /// Maximum timestamp in the chunk
     pub fn max_timestamp(&self) -> Option<u64> {
         self.timestamps.last().copied()
+    }
+
+    /// Sorted timestamps once the chunk has been sealed.
+    pub(crate) fn sorted_timestamps(&self) -> Option<&[u64]> {
+        self.sealed.then_some(self.timestamps.as_slice())
     }
 
     /// Seal the chunk: compress data and prevent further writes
@@ -565,6 +572,431 @@ pub fn query_column_block_range(
     })
 }
 
+/// Environment variable disabling the One-Bit Clock sealed TimeSeries exact
+/// `COUNT(*)` fast path (`1` / `true` / `yes` / `on` forces stock LZ4 range
+/// decoding on every sealed TimeSeries block).
+pub const DISABLE_TS_CLOCK_COUNT_ENV: &str = "REDDB_DISABLE_TS_CLOCK_COUNT";
+
+static TS_CLOCK_COUNT_ENV_ENABLED: OnceLock<bool> = OnceLock::new();
+/// Test-only runtime override (`0` = follow env, `1` = force disabled, `2` = force enabled).
+static TS_CLOCK_COUNT_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+static TS_CLOCK_COUNT_RESOLVED_TOTAL: AtomicU64 = AtomicU64::new(0);
+static TS_CLOCK_COUNT_FALLBACK_TOTAL: AtomicU64 = AtomicU64::new(0);
+static TS_CLOCK_PROOFS_BUILT_TOTAL: AtomicU64 = AtomicU64::new(0);
+static TS_CLOCK_PROOFS_EVICTED_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// Returns whether the One-Bit Clock sealed TimeSeries `COUNT(*)` fast path is
+/// enabled (defaults to `true`; set `REDDB_DISABLE_TS_CLOCK_COUNT=1` to roll back).
+#[inline]
+pub fn ts_clock_count_enabled() -> bool {
+    match TS_CLOCK_COUNT_OVERRIDE.load(Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    *TS_CLOCK_COUNT_ENV_ENABLED.get_or_init(|| {
+        !std::env::var(DISABLE_TS_CLOCK_COUNT_ENV)
+            .ok()
+            .is_some_and(|raw| {
+                matches!(
+                    raw.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            })
+    })
+}
+
+/// Cumulative telemetry snapshot for the One-Bit Clock sealed TimeSeries
+/// `COUNT(*)` fast path exported on `GET /metrics`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TsClockCountStatsSnapshot {
+    pub enabled: bool,
+    pub resolved_total: u64,
+    pub fallback_total: u64,
+    pub proofs_built_total: u64,
+    pub proofs_evicted_total: u64,
+}
+
+/// Read cumulative One-Bit Clock sealed TimeSeries `COUNT(*)` counters.
+pub fn ts_clock_count_stats_snapshot() -> TsClockCountStatsSnapshot {
+    TsClockCountStatsSnapshot {
+        enabled: ts_clock_count_enabled(),
+        resolved_total: TS_CLOCK_COUNT_RESOLVED_TOTAL.load(Ordering::Relaxed),
+        fallback_total: TS_CLOCK_COUNT_FALLBACK_TOTAL.load(Ordering::Relaxed),
+        proofs_built_total: TS_CLOCK_PROOFS_BUILT_TOTAL.load(Ordering::Relaxed),
+        proofs_evicted_total: TS_CLOCK_PROOFS_EVICTED_TOTAL.load(Ordering::Relaxed),
+    }
+}
+
+/// Record query-level batched One-Bit Clock resolution & fallback counts once
+/// per SQL query (avoiding global hit-path atomic contention inside block loops).
+#[inline]
+pub(crate) fn record_ts_clock_count_batch(resolved: u64, fallback: u64) {
+    if resolved > 0 {
+        TS_CLOCK_COUNT_RESOLVED_TOTAL.fetch_add(resolved, Ordering::Relaxed);
+    }
+    if fallback > 0 {
+        TS_CLOCK_COUNT_FALLBACK_TOTAL.fetch_add(fallback, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+pub(crate) fn record_ts_clock_proof_built() {
+    TS_CLOCK_PROOFS_BUILT_TOTAL.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn record_ts_clock_proof_evicted(count: u64) {
+    if count > 0 {
+        TS_CLOCK_PROOFS_EVICTED_TOTAL.fetch_add(count, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn ts_clock_count_override_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+}
+
+#[cfg(test)]
+pub(crate) struct ScopedTsClockCountOverride {
+    prev: u8,
+}
+
+#[cfg(test)]
+impl ScopedTsClockCountOverride {
+    pub(crate) fn force(enabled: bool) -> Self {
+        let prev = TS_CLOCK_COUNT_OVERRIDE.swap(if enabled { 2 } else { 1 }, Ordering::AcqRel);
+        Self { prev }
+    }
+}
+
+#[cfg(test)]
+impl Drop for ScopedTsClockCountOverride {
+    fn drop(&mut self) {
+        TS_CLOCK_COUNT_OVERRIDE.store(self.prev, Ordering::Release);
+    }
+}
+
+/// Seal-time one-bit early-arrival clock proof for an immutable sealed RDCC
+/// `ColumnBlock`.
+///
+/// For sorted timestamps `ts[0..row_count]` with scheduled tick
+/// `tick(i) = origin + i * period` (`period > 0`), every sample satisfies
+/// `|ts[i] - tick(i)| <= max_error < ceil(period / 2)`, which implies strict
+/// monotonicity and pairwise disjoint error intervals around each tick.
+///
+/// When `max_error == 0` (perfectly regular cadence), `early_bits` is empty
+/// (zero per-row memory overhead). Otherwise, bit `i` stores `ts[i] < tick(i)`
+/// (1 bit per row = 1 KiB for 8,192 rows).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClockScheduleProof {
+    origin: u64,
+    period: u64,
+    max_error: u64,
+    row_count: usize,
+    early_bits: Box<[u64]>,
+}
+
+impl ClockScheduleProof {
+    /// Validate sorted timestamps against an explicit `(origin, period)` clock
+    /// schedule and build a one-bit early-arrival proof if every sample stays
+    /// strictly within `< ceil(period / 2)` of its scheduled tick.
+    pub fn build_with_schedule(ts: &[u64], origin: u64, period: u64) -> Option<Self> {
+        if period == 0 || ts.is_empty() || !ts.windows(2).all(|w| w[0] <= w[1]) {
+            return None;
+        }
+        let max_allowed_exclusive = period / 2 + period % 2;
+        let mut max_error = 0u64;
+        let mut early = vec![0u64; ts.len().div_ceil(64)];
+        for (i, &x) in ts.iter().enumerate() {
+            let tick = origin.checked_add(period.checked_mul(i as u64)?)?;
+            let err = x.abs_diff(tick);
+            if err >= max_allowed_exclusive {
+                return None;
+            }
+            if err > max_error {
+                max_error = err;
+            }
+            if x < tick {
+                early[i / 64] |= 1u64 << (i % 64);
+            }
+        }
+        let early_bits = if max_error == 0 {
+            Box::new([])
+        } else {
+            early.into_boxed_slice()
+        };
+        Some(Self {
+            origin,
+            period,
+            max_error,
+            row_count: ts.len(),
+            early_bits,
+        })
+    }
+
+    /// Deterministically infer a valid `(origin, period)` clock schedule from
+    /// sorted timestamps and verify every sample via [`Self::build_with_schedule`].
+    ///
+    /// Returns `None` on empty, unsorted, duplicate, missing-sample, or sparse
+    /// timestamp sequences without mutating anything.
+    pub fn infer_from_sorted(ts: &[u64]) -> Option<Self> {
+        let len = ts.len();
+        if len == 0 {
+            return None;
+        }
+        if len == 1 {
+            return Self::build_with_schedule(ts, ts[0], 1);
+        }
+        // Any sequence with max_error < ceil(period / 2) is strictly increasing;
+        // checking up front rejects unsorted arrays and duplicates in O(N).
+        if !ts.windows(2).all(|w| w[0] < w[1]) {
+            return None;
+        }
+
+        let steps = (len - 1) as u128;
+        let span = (ts[len - 1] as u128) - (ts[0] as u128);
+        let span_period_u128 = (span + steps / 2) / steps;
+        let span_period = u64::try_from(span_period_u128).ok().filter(|&p| p > 0);
+
+        // Closed-form integer OLS slope for evenly indexed x_i = i:
+        //   num = sum_{i=0}^{n-1} (2*i - (n - 1)) * (ts[i] - ts[0])
+        //   den = n * (n - 1) * (n + 1) / 6
+        let ols_period = (|| -> Option<u64> {
+            let n = len as i128;
+            let base = ts[0];
+            let mut num: i128 = 0;
+            for (idx, &x) in ts.iter().enumerate() {
+                let weight = 2 * (idx as i128) - (n - 1);
+                let rel = (x - base) as i128;
+                num = num.checked_add(weight.checked_mul(rel)?)?;
+            }
+            if num <= 0 {
+                return None;
+            }
+            let den = n.checked_mul(n - 1)?.checked_mul(n + 1)? / 6;
+            let rounded = (num + den / 2) / den;
+            u64::try_from(rounded).ok().filter(|&p| p > 0)
+        })();
+
+        let mut candidates = [0u64; 2];
+        let mut candidate_count = 0usize;
+        if let Some(p) = ols_period {
+            candidates[candidate_count] = p;
+            candidate_count += 1;
+        }
+        if let Some(p) = span_period {
+            if candidate_count == 0 || candidates[0] != p {
+                candidates[candidate_count] = p;
+                candidate_count += 1;
+            }
+        }
+
+        for &period in &candidates[..candidate_count] {
+            if let Some(origin) = Self::infer_origin_for_period(ts, period) {
+                if let Some(proof) = Self::build_with_schedule(ts, origin, period) {
+                    return Some(proof);
+                }
+            }
+        }
+        None
+    }
+
+    fn infer_origin_for_period(ts: &[u64], period: u64) -> Option<u64> {
+        let p = period as i128;
+        let half_ceil = (period / 2 + period % 2) as i128;
+        let max_span = (half_ceil - 1).saturating_mul(2);
+        let mut min_r = i128::MAX;
+        let mut max_r = i128::MIN;
+        for (i, &x) in ts.iter().enumerate() {
+            let r = (x as i128) - (i as i128).checked_mul(p)?;
+            if r < min_r {
+                min_r = r;
+            }
+            if r > max_r {
+                max_r = r;
+            }
+            // Early-exit non-periodic blocks as soon as residual spread proves
+            // no origin can keep |r - origin| < ceil(period / 2).
+            if max_r - min_r > max_span {
+                return None;
+            }
+        }
+        // Chebyshev center minimizes max |r[i] - origin|.
+        let mut best_origin = (min_r + max_r).div_euclid(2).max(0);
+        let best_err = (max_r - best_origin).max(best_origin - min_r);
+        if best_err >= half_ceil {
+            return None;
+        }
+        // For jittered epoch-aligned schedules (ts[i] = k*P + i*P + jitter),
+        // finite-sample Chebyshev center can sit 1-2 units off k*P. Snapping
+        // to the nearest multiple of period when it stays strictly valid and
+        // within a tight slack lets tick-aligned SQL queries hit offset == 0
+        // and resolve via early_bits. Never snap perfectly regular (err == 0).
+        if best_err > 0 {
+            let aligned = ((best_origin + p / 2).div_euclid(p)) * p;
+            if aligned >= 0 && aligned <= u64::MAX as i128 {
+                let aligned_err = (max_r - aligned).max(aligned - min_r);
+                let slack = (best_err / 4).max(4);
+                if aligned_err < half_ceil && aligned_err <= best_err + slack {
+                    best_origin = aligned;
+                }
+            }
+        }
+        u64::try_from(best_origin).ok()
+    }
+
+    #[inline]
+    pub fn origin(&self) -> u64 {
+        self.origin
+    }
+
+    #[inline]
+    pub fn period(&self) -> u64 {
+        self.period
+    }
+
+    #[inline]
+    pub fn max_error(&self) -> u64 {
+        self.max_error
+    }
+
+    #[inline]
+    pub fn row_count(&self) -> usize {
+        self.row_count
+    }
+
+    /// Heap bytes occupied by the early-arrival bitset (`0` when regular).
+    #[inline]
+    pub fn early_bits_bytes(&self) -> usize {
+        self.early_bits.len() * std::mem::size_of::<u64>()
+    }
+
+    /// Total memory footprint of this derived proof in bytes for memory accounting.
+    #[inline]
+    pub fn memory_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.early_bits_bytes()
+    }
+
+    /// Exact count of timestamps strictly less than `q` (`ts.partition_point(|&x| (x as i128) < q)`).
+    ///
+    /// Uses widened `i128` arithmetic so inclusive `end = u64::MAX` (`q = u64::MAX + 1`)
+    /// never overflows. Returns `None` only when `q` falls inside the ambiguous
+    /// half of the nearest row's error interval.
+    #[inline]
+    pub fn rank(&self, q: i128) -> Option<usize> {
+        let d = self.period as i128;
+        let t = q - self.origin as i128;
+        let i = (t + d / 2).div_euclid(d);
+        if i < 0 {
+            return Some(0);
+        }
+        if i >= self.row_count as i128 {
+            return Some(self.row_count);
+        }
+        let offset = t - i * d;
+        let e = self.max_error as i128;
+        let i = i as usize;
+        if offset <= -e {
+            return Some(i);
+        }
+        if offset > e {
+            return Some(i + 1);
+        }
+        // `max_error == 0` always returns above (`offset <= 0` or `offset > 0`).
+        let early = (self.early_bits[i / 64] >> (i % 64)) & 1 == 1;
+        if early && offset >= 0 {
+            return Some(i + 1);
+        }
+        if !early && offset <= 0 {
+            return Some(i);
+        }
+        None
+    }
+
+    /// Exact inclusive window count `|[start_ns, end_ns]|`, or `None` when
+    /// either boundary falls inside an ambiguous jitter band and requires the
+    /// stock LZ4 timestamp range decoder.
+    #[inline]
+    pub fn count_inclusive(&self, start_ns: u64, end_ns: u64) -> Option<usize> {
+        if start_ns > end_ns {
+            return Some(0);
+        }
+        let hi = self.rank(end_ns as i128 + 1)?;
+        let lo = self.rank(start_ns as i128)?;
+        Some(hi - lo)
+    }
+}
+
+/// Resolution path taken by [`count_column_block_range_with_clock_eval`].
+pub(crate) enum ClockCountOutcome {
+    /// Reversed window or granule min/max proved zero overlap (already zero-LZ4).
+    GranulePruned,
+    /// Frame CRC validated and exact count answered by `ClockScheduleProof` without LZ4 decode.
+    ResolvedByClockProof,
+    /// Proof present but boundary fell inside ambiguous jitter band; fell back to stock decoder.
+    FallbackAmbiguous,
+    /// No proof attached (or disabled); answered by stock decoder.
+    FallbackNoProof,
+    /// Cold block had no proof yet; stock decoder answered count and attempted one-shot learning.
+    LearnedFallback(Option<ClockScheduleProof>),
+}
+
+/// Exact `COUNT(*)` over `[start_ns, end_ns]` on a sealed RDCC `ColumnBlock`
+/// with optional One-Bit Clock proof evaluation and one-shot cold-block learning.
+///
+/// Frame magic, directory, and CRC32 validation are ALWAYS performed before
+/// returning any proof-derived count, matching [`aggregate_column_block_range`].
+pub(crate) fn count_column_block_range_with_clock_eval(
+    bytes: &[u8],
+    start_ns: u64,
+    end_ns: u64,
+    try_learn: bool,
+    eval_proof: impl FnOnce(usize) -> Option<Option<usize>>,
+) -> Result<(usize, ClockCountOutcome), ColumnBlockError> {
+    let frame = reddb_file::decode_column_block_frame(bytes)?;
+    if start_ns > end_ns || range_without_matching_granules(&frame, start_ns, end_ns).is_some() {
+        return Ok((0, ClockCountOutcome::GranulePruned));
+    }
+    let timestamps = frame
+        .columns
+        .iter()
+        .find(|col| {
+            col.column_id == COLUMNAR_TS_COLUMN_ID
+                && col.logical_type == DataType::UnsignedInteger.to_byte()
+        })
+        .ok_or(ColumnBlockError::BadDirectory)?;
+    let _values = frame
+        .columns
+        .iter()
+        .find(|col| {
+            col.column_id == COLUMNAR_VALUE_COLUMN_ID
+                && col.logical_type == DataType::Float.to_byte()
+        })
+        .ok_or(ColumnBlockError::BadDirectory)?;
+
+    let count = usize::try_from(frame.row_count).map_err(|_| ColumnBlockError::BadDirectory)?;
+    if ts_clock_count_enabled() {
+        if let Some(eval) = eval_proof(count) {
+            if let Some(matched) = eval {
+                return Ok((matched, ClockCountOutcome::ResolvedByClockProof));
+            }
+            let rows = timestamp_rows(timestamps.stream, count, start_ns, end_ns)?;
+            return Ok((rows.len(), ClockCountOutcome::FallbackAmbiguous));
+        }
+        if try_learn {
+            let (rows, learned) =
+                timestamp_rows_and_learn_clock(timestamps.stream, count, start_ns, end_ns)?;
+            return Ok((rows.len(), ClockCountOutcome::LearnedFallback(learned)));
+        }
+    }
+    let rows = timestamp_rows(timestamps.stream, count, start_ns, end_ns)?;
+    Ok((rows.len(), ClockCountOutcome::FallbackNoProof))
+}
+
 /// Count rows in the inclusive time window of a block from
 /// [`TimeSeriesChunk::seal_columnar`]. Only the timestamp stream is decoded.
 pub fn count_column_block_range(
@@ -682,6 +1114,59 @@ fn timestamp_rows(
     let start = timestamps.partition_point(|&bytes| u64::from_le_bytes(bytes) < start_ns);
     let end = timestamps.partition_point(|&bytes| u64::from_le_bytes(bytes) <= end_ns);
     Ok(start..end)
+}
+
+/// Same exact range decode as [`timestamp_rows`], while reusing the already
+/// decompressed timestamp buffer to infer a [`ClockScheduleProof`] in one shot.
+fn timestamp_rows_and_learn_clock(
+    stream: &[u8],
+    count: usize,
+    start_ns: u64,
+    end_ns: u64,
+) -> Result<(Range<usize>, Option<ClockScheduleProof>), ColumnBlockError> {
+    if let Some(payload) = numeric_residuals(stream, ColumnCodec::DoubleDelta, count)? {
+        let mut timestamp = 0u64;
+        let mut delta = 0u64;
+        let mut start = 0usize;
+        let mut end = 0usize;
+        let mut past_end = false;
+        let mut all_ts = Vec::with_capacity(count);
+        for (index, &word) in payload[4..].as_chunks::<8>().0.iter().enumerate() {
+            let value = u64::from_le_bytes(word);
+            if index == 0 {
+                timestamp = value;
+            } else {
+                delta = delta.wrapping_add(value);
+                timestamp = timestamp.wrapping_add(delta);
+            }
+            all_ts.push(timestamp);
+            if !past_end {
+                if timestamp > end_ns {
+                    past_end = true;
+                } else {
+                    start += usize::from(timestamp < start_ns);
+                    end += 1;
+                }
+            }
+        }
+        let proof = (all_ts.len() == count)
+            .then(|| ClockScheduleProof::infer_from_sorted(&all_ts))
+            .flatten();
+        return Ok((start..end, proof));
+    }
+    let data = decode_bytes(stream)?;
+    let (timestamps, remainder) = data.as_chunks::<8>();
+    if !remainder.is_empty() || timestamps.len() != count {
+        return Err(ColumnBlockError::BadDirectory);
+    }
+    let all_ts: Vec<u64> = timestamps
+        .iter()
+        .map(|&bytes| u64::from_le_bytes(bytes))
+        .collect();
+    let start = all_ts.partition_point(|&ts| ts < start_ns);
+    let end = all_ts.partition_point(|&ts| ts <= end_ns);
+    let proof = ClockScheduleProof::infer_from_sorted(&all_ts);
+    Ok((start..end, proof))
 }
 
 // Only prune without decoding when a complete timestamp index proves every
@@ -1335,5 +1820,249 @@ mod tests {
         // Compressed data stored alongside raw, so ratio is of compressed vs raw
         assert!(ratio > 0.0);
         assert!(ratio <= 1.0);
+    }
+
+    #[test]
+    fn clock_schedule_proof_exhaustive_small_domain_rank_oracle() {
+        let mut checked = 0usize;
+        for d in 1..=10u64 {
+            let r = (d - 1) / 2;
+            for a in 0..=2 * r {
+                for b in 0..=2 * r {
+                    for c in 0..=2 * r {
+                        let ts = [20 + a - r, 20 + d + b - r, 20 + 2 * d + c - r];
+                        let proof = ClockScheduleProof::build_with_schedule(&ts, 20, d)
+                            .expect("valid jitter within strict half-period bound");
+                        if proof.max_error() == 0 {
+                            assert_eq!(
+                                proof.early_bits_bytes(),
+                                0,
+                                "perfectly regular schedule must omit bit array"
+                            );
+                        }
+                        for q in 0..=60i128 {
+                            if let Some(k) = proof.rank(q) {
+                                assert_eq!(
+                                    k,
+                                    ts.partition_point(|&x| (x as i128) < q),
+                                    "rank mismatch for d={d} ts={ts:?} q={q}"
+                                );
+                            }
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 149_450);
+    }
+
+    #[test]
+    fn clock_schedule_proof_oracle_fixtures_and_frame_corruption_parity() {
+        let mut seed = 65_723u64;
+        let mut next_rand = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        for (n, mode) in [
+            (1024usize, "aligned"),
+            (8192, "aligned"),
+            (8192, "random"),
+            (8192, "ambiguous"),
+            (8192, "missing"),
+            (8192, "duplicate"),
+            (8192, "regular"),
+            (8192, "shifted_origin"),
+        ] {
+            let origin = if mode == "shifted_origin" {
+                10_000_377u64
+            } else {
+                10_000_000u64
+            };
+            let period = 1_000u64;
+            let mut ts: Vec<u64> = (0..n)
+                .map(|i| {
+                    let jitter = if mode == "regular" {
+                        20
+                    } else {
+                        next_rand() % 41
+                    };
+                    origin + period * i as u64 + jitter - 20
+                })
+                .collect();
+            if mode == "missing" {
+                for v in &mut ts[n / 2..] {
+                    *v += period;
+                }
+            }
+            if mode == "duplicate" {
+                ts[n / 2] = ts[n / 2 - 1];
+            }
+
+            let mut chunk = TimeSeriesChunk::with_max_points("clock.fixture", HashMap::new(), n);
+            for (idx, &t) in ts.iter().enumerate() {
+                assert!(chunk.append(t, (idx % 21) as f64 * 0.125));
+            }
+            let mut block_bytes = chunk
+                .seal_columnar_with_granule_size(5, 12, DEFAULT_GRANULE_SIZE)
+                .expect("seal columnar fixture");
+
+            let inferred = ClockScheduleProof::infer_from_sorted(&ts);
+            match mode {
+                "missing" | "duplicate" => {
+                    assert!(
+                        inferred.is_none(),
+                        "{mode} fixture must reject clock proof inference"
+                    );
+                    assert!(
+                        ClockScheduleProof::build_with_schedule(&ts, origin, period).is_none(),
+                        "{mode} fixture must reject explicit schedule build"
+                    );
+                }
+                "regular" => {
+                    let p = inferred.as_ref().expect("regular fixture must infer proof");
+                    assert_eq!(p.max_error(), 0);
+                    assert_eq!(p.early_bits_bytes(), 0);
+                    assert_eq!(p.origin(), origin);
+                    assert_eq!(p.period(), period);
+                }
+                "shifted_origin" => {
+                    let p = inferred
+                        .as_ref()
+                        .expect("shifted_origin fixture must infer proof");
+                    assert_eq!(p.period(), period);
+                    assert!(
+                        p.max_error() <= 22,
+                        "shifted_origin must keep Chebyshev center without distorting error: {}",
+                        p.max_error()
+                    );
+                }
+                _ => {
+                    let p = inferred
+                        .as_ref()
+                        .expect("jittered fixture must infer proof");
+                    assert_eq!(p.period(), period);
+                    assert_eq!(p.origin(), origin);
+                    assert_eq!(p.early_bits_bytes(), n.div_ceil(64) * 8);
+                }
+            }
+
+            let mut queries = vec![
+                (0u64, 0u64),
+                (0, u64::MAX),
+                (u64::MAX, u64::MAX),
+                (5, 2),
+                (ts[n / 2], ts[n / 2]),
+            ];
+            for _ in 0..512 {
+                let i = next_rand() % (n as u64 - 64);
+                let shift = match mode {
+                    "random" | "shifted_origin" => next_rand() % period,
+                    "ambiguous" => 1,
+                    _ => 0,
+                };
+                let a = origin + i * period + shift;
+                queries.push((a, a + period * 63 - 1));
+            }
+
+            let mut resolved_by_proof = 0usize;
+            for &(a, b) in &queries {
+                let expected = if a > b {
+                    0
+                } else {
+                    ts.partition_point(|&t| t <= b) - ts.partition_point(|&t| t < a)
+                };
+                let stock = count_column_block_range(&block_bytes, a, b).expect("stock count");
+                assert_eq!(stock, expected, "stock mismatch on {mode} [{a}, {b}]");
+
+                let (fast, outcome) =
+                    count_column_block_range_with_clock_eval(&block_bytes, a, b, false, |rows| {
+                        inferred.as_ref().map(|p| {
+                            if p.row_count() == rows {
+                                p.count_inclusive(a, b)
+                            } else {
+                                None
+                            }
+                        })
+                    })
+                    .expect("fast count");
+                assert_eq!(fast, expected, "fast mismatch on {mode} [{a}, {b}]");
+                if matches!(outcome, ClockCountOutcome::ResolvedByClockProof) {
+                    resolved_by_proof += 1;
+                }
+            }
+
+            match mode {
+                "aligned" => assert!(
+                    resolved_by_proof >= 510,
+                    "{mode} n={n} expected >= 510 proof resolutions, got {resolved_by_proof}"
+                ),
+                "regular" => assert!(
+                    resolved_by_proof >= 512,
+                    "regular expected >= 512 proof resolutions, got {resolved_by_proof}"
+                ),
+                "random" | "shifted_origin" => assert!(
+                    resolved_by_proof >= 480,
+                    "{mode} expected >= 480 proof resolutions, got {resolved_by_proof}"
+                ),
+                "ambiguous" => assert!(
+                    resolved_by_proof >= 100 && resolved_by_proof < queries.len(),
+                    "ambiguous expected partial resolution + fallback, got {resolved_by_proof}"
+                ),
+                "missing" | "duplicate" => assert_eq!(resolved_by_proof, 0),
+                _ => {}
+            }
+
+            // Flip 1 bit in the middle of the RDCC frame: BOTH paths must reject via CRC.
+            let mid = block_bytes.len() / 2;
+            block_bytes[mid] ^= 1;
+            assert!(matches!(
+                count_column_block_range(&block_bytes, 0, u64::MAX),
+                Err(ColumnBlockError::ChecksumMismatch { .. })
+            ));
+            assert!(matches!(
+                count_column_block_range_with_clock_eval(
+                    &block_bytes,
+                    0,
+                    u64::MAX,
+                    false,
+                    |rows| inferred.as_ref().map(|p| (p.row_count() == rows)
+                        .then(|| p.count_inclusive(0, u64::MAX))
+                        .flatten())
+                ),
+                Err(ColumnBlockError::ChecksumMismatch { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn clock_schedule_proof_extreme_edges_and_sparse_rejection() {
+        // Empty & unsorted rejected.
+        assert!(ClockScheduleProof::infer_from_sorted(&[]).is_none());
+        assert!(ClockScheduleProof::infer_from_sorted(&[20, 10, 30]).is_none());
+
+        // Single-row edge at 0 and u64::MAX.
+        let p0 = ClockScheduleProof::infer_from_sorted(&[0]).expect("single 0");
+        assert_eq!(p0.early_bits_bytes(), 0);
+        assert_eq!(p0.count_inclusive(0, 0), Some(1));
+        assert_eq!(p0.count_inclusive(1, u64::MAX), Some(0));
+
+        let pmax = ClockScheduleProof::infer_from_sorted(&[u64::MAX]).expect("single max");
+        assert_eq!(pmax.count_inclusive(u64::MAX, u64::MAX), Some(1));
+        assert_eq!(pmax.count_inclusive(0, u64::MAX - 1), Some(0));
+        assert_eq!(pmax.count_inclusive(0, u64::MAX), Some(1));
+
+        // Near u64::MAX multi-row regular cadence (no i128/u64 overflow).
+        let near_max = [u64::MAX - 2000, u64::MAX - 1000, u64::MAX];
+        let p_near = ClockScheduleProof::infer_from_sorted(&near_max).expect("near max");
+        assert_eq!(p_near.count_inclusive(u64::MAX - 1000, u64::MAX), Some(2));
+        assert_eq!(p_near.count_inclusive(u64::MAX, u64::MAX - 1), Some(0));
+
+        // Sparse exponential gaps rejected cleanly.
+        let sparse = [1u64, 10, 100, 1_000, 10_000, 100_000];
+        assert!(ClockScheduleProof::infer_from_sorted(&sparse).is_none());
     }
 }

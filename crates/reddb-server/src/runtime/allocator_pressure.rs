@@ -223,11 +223,25 @@ impl AllocatorPressure {
             );
         }
 
+        let db = runtime.db();
+        let hypertables = db.hypertables();
+        if quarters < 4 {
+            // Drop disposable derived TimeSeries clock-proof hints first under
+            // memory pressure; sealed RDCC bytes and SQL projections stay intact.
+            hypertables.set_clock_proof_pressure_shed(true);
+            let freed = hypertables.evict_clock_proofs();
+            if freed > 0 {
+                accounting.record_pressure_reclamation(freed as u64);
+            }
+        } else {
+            hypertables.set_clock_proof_pressure_shed(false);
+        }
+
         let cache = runtime.result_blob_cache();
         cache.retarget_l1(
             accounting.working_set_target(cache.config().l1_bytes_max() as u64) as usize,
         );
-        let store = runtime.db().store();
+        let store = db.store();
         if let Some(pager) = store.pager() {
             let target = accounting.working_set_target(pager.cache_capacity() as u64);
             pager.retarget_cache(target as usize);

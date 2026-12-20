@@ -3779,7 +3779,9 @@ fn columnar_range_state(
     projections: &[Projection],
     plan: &CompiledAggPlan,
 ) -> RedDBResult<Option<SlottedAggState>> {
-    use crate::storage::timeseries::chunk::aggregate_column_block_range;
+    use crate::storage::timeseries::chunk::{
+        aggregate_column_block_range, record_ts_clock_count_batch,
+    };
 
     let registry = db.hypertables();
     let Some(proof) = registry.sql_projection(&query.table) else {
@@ -3857,6 +3859,8 @@ fn columnar_range_state(
     }
     let mut state = SlottedAggState::new(plan);
     let mut sum = 0.0;
+    let mut clock_resolved = 0u64;
+    let mut clock_fallback = 0u64;
     let morsel_plan = resolve_htap_morsel_plan(db, proof.rows as usize);
     if !cfg!(target_family = "wasm") && morsel_plan.workers > 1 && proof.blocks.len() >= 2 {
         #[cfg(not(target_family = "wasm"))]
@@ -3865,10 +3869,10 @@ fn columnar_range_state(
 
             let mut upgraded = Vec::with_capacity(proof.blocks.len());
             for block in &proof.blocks {
-                let Some(bytes) = block.upgrade() else {
+                let Some(sealed) = block.upgrade() else {
                     return Ok(None);
                 };
-                upgraded.push(bytes);
+                upgraded.push(sealed);
             }
             let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
             cancel.check()?;
@@ -3876,7 +3880,7 @@ fn columnar_range_state(
             let cursor = AtomicUsize::new(0);
             let failed = AtomicBool::new(false);
             let cancelled = AtomicBool::new(false);
-            let partials: Vec<(u64, f64)> = std::thread::scope(|scope| {
+            let partials: Vec<(u64, f64, u64, u64)> = std::thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(active_workers);
                 for _ in 0..active_workers {
                     let cursor_ref = &cursor;
@@ -3884,9 +3888,12 @@ fn columnar_range_state(
                     let cancelled_ref = &cancelled;
                     let cancel_ref = &cancel;
                     let blocks_ref = &upgraded;
+                    let registry_ref = &registry;
                     handles.push(scope.spawn(move || {
                         let mut local_count = 0u64;
                         let mut local_sum = 0.0f64;
+                        let mut local_resolved = 0u64;
+                        let mut local_fallback = 0u64;
                         loop {
                             if failed_ref.load(Ordering::Acquire)
                                 || cancelled_ref.load(Ordering::Acquire)
@@ -3901,23 +3908,41 @@ fn columnar_range_state(
                             if idx >= blocks_ref.len() {
                                 break;
                             }
-                            match aggregate_column_block_range(
-                                &blocks_ref[idx],
-                                start,
-                                end,
-                                need_sum,
-                            ) {
-                                Ok((count, partial)) => {
-                                    local_count += count as u64;
-                                    local_sum += partial.unwrap_or_default();
+                            if need_sum {
+                                match aggregate_column_block_range(
+                                    &blocks_ref[idx].bytes,
+                                    start,
+                                    end,
+                                    true,
+                                ) {
+                                    Ok((count, partial)) => {
+                                        local_count += count as u64;
+                                        local_sum += partial.unwrap_or_default();
+                                    }
+                                    Err(_) => {
+                                        failed_ref.store(true, Ordering::Release);
+                                        break;
+                                    }
                                 }
-                                Err(_) => {
-                                    failed_ref.store(true, Ordering::Release);
-                                    break;
+                            } else {
+                                match registry_ref.count_sealed_block_range(
+                                    &blocks_ref[idx],
+                                    start,
+                                    end,
+                                ) {
+                                    Ok((count, resolved, fallback)) => {
+                                        local_count += count as u64;
+                                        local_resolved += u64::from(resolved);
+                                        local_fallback += u64::from(fallback);
+                                    }
+                                    Err(_) => {
+                                        failed_ref.store(true, Ordering::Release);
+                                        break;
+                                    }
                                 }
                             }
                         }
-                        (local_count, local_sum)
+                        (local_count, local_sum, local_resolved, local_fallback)
                     }));
                 }
                 handles
@@ -3931,25 +3956,40 @@ fn columnar_range_state(
             if failed.load(Ordering::Acquire) {
                 return Ok(None);
             }
-            for (c, s) in partials {
+            for (c, s, r, f) in partials {
                 state.count += c;
                 sum += s;
+                clock_resolved += r;
+                clock_fallback += f;
             }
         }
     } else {
         for block in &proof.blocks {
-            let Some(bytes) = block.upgrade() else {
+            let Some(sealed) = block.upgrade() else {
                 return Ok(None);
             };
             crate::runtime::query_budget::charge(0)?;
-            let Ok((count, partial)) = aggregate_column_block_range(&bytes, start, end, need_sum)
-            else {
-                return Ok(None);
-            };
-            state.count += count as u64;
-            sum += partial.unwrap_or_default();
+            if need_sum {
+                let Ok((count, partial)) =
+                    aggregate_column_block_range(&sealed.bytes, start, end, true)
+                else {
+                    return Ok(None);
+                };
+                state.count += count as u64;
+                sum += partial.unwrap_or_default();
+            } else {
+                let Ok((count, resolved, fallback)) =
+                    registry.count_sealed_block_range(&sealed, start, end)
+                else {
+                    return Ok(None);
+                };
+                state.count += count as u64;
+                clock_resolved += u64::from(resolved);
+                clock_fallback += u64::from(fallback);
+            }
         }
     }
+    record_ts_clock_count_batch(clock_resolved, clock_fallback);
     crate::runtime::query_budget::charge(0)?;
     if need_sum {
         state.sums.fill(sum);

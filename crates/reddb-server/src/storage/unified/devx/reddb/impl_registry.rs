@@ -256,10 +256,10 @@ impl RedDB {
                     hypertable: table.name.clone(),
                     start_ns: chunk.start_ns,
                 };
-                if let Some(bytes) = registry.shared_block(&id) {
+                if let Some(block) = registry.shared_block(&id) {
                     blocks.insert(
                         chunk.start_ns.to_string(),
-                        Json::String(Base64::Standard.encode(&*bytes)),
+                        Json::String(Base64::Standard.encode(&block.bytes)),
                     );
                 }
             }

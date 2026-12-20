@@ -4,7 +4,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::*;
-use crate::storage::timeseries::hypertable::SqlProjection;
+use crate::storage::timeseries::chunk::{ts_clock_count_enabled, ClockScheduleProof};
+use crate::storage::timeseries::hypertable::{SealedColumnBlock, SqlProjection};
 use crate::storage::timeseries::DEFAULT_TIMESERIES_CHUNK_INTERVAL_NS;
 use reddb_file::physical_metadata::ProjectionSeal;
 
@@ -434,11 +435,19 @@ impl RedDBRuntime {
                         .map_err(|err| {
                             RedDBError::Internal(format!("columnar page write failed: {err}"))
                         })?;
-                    let bytes = Arc::new(bytes);
+                    let clock_proof =
+                        if ts_clock_count_enabled() && !registry.is_clock_proof_pressure_shed() {
+                            chunk
+                                .sorted_timestamps()
+                                .and_then(ClockScheduleProof::infer_from_sorted)
+                        } else {
+                            None
+                        };
+                    let block = Arc::new(SealedColumnBlock::new(bytes, clock_proof));
                     if let Some(proof) = &mut proof {
-                        proof.blocks.push(Arc::downgrade(&bytes));
+                        proof.blocks.push(Arc::downgrade(&block));
                     }
-                    registry.seal_shared_block(&meta.id, page, bytes);
+                    registry.seal_shared_block(&meta.id, page, block);
                     outcome.columnar_chunks_sealed += 1;
                     outcome.chunks_sealed += 1;
                     changed = true;
@@ -1669,8 +1678,8 @@ fn projection_seal(
         let block = handle.upgrade()?;
         hash.update(&chunk.id.start_ns.to_le_bytes());
         hash.update(&chunk.end_ns_exclusive.to_le_bytes());
-        hash.update(&(block.len() as u64).to_le_bytes());
-        hash.update(&block);
+        hash.update(&(block.bytes.len() as u64).to_le_bytes());
+        hash.update(&block.bytes);
     }
     Some(ProjectionSeal {
         digest: *hash.finalize().as_bytes(),
@@ -1708,7 +1717,7 @@ fn verified_projection(
     let mut covered = 0u64;
     for chunk in chunks {
         let block = registry.shared_block(&chunk.id)?;
-        let frame = reddb_file::decode_column_block_frame(&block).ok()?;
+        let frame = reddb_file::decode_column_block_frame(&block.bytes).ok()?;
         covered = covered.checked_add(frame.row_count)?;
         proof.blocks.push(Arc::downgrade(&block));
     }
@@ -1788,8 +1797,17 @@ fn verified_projection(
         for &(ts, value) in &remaining[..n] {
             expected.append(ts, value);
         }
-        if expected.seal_columnar(meta.id.start_ns, 0).ok()? != *block {
+        if expected.seal_columnar(meta.id.start_ns, 0).ok()? != block.bytes {
             return None;
+        }
+        if block.should_try_lazy_clock_proof()
+            && ts_clock_count_enabled()
+            && !registry.is_clock_proof_pressure_shed()
+        {
+            let learned = expected
+                .sorted_timestamps()
+                .and_then(ClockScheduleProof::infer_from_sorted);
+            registry.install_block_clock_proof(&block, learned);
         }
         remaining = &remaining[n..];
     }
@@ -2368,5 +2386,254 @@ mod hydration_tests {
             .execute_query("SELECT value FROM metrics WHERE tags.host = 'srv3'")
             .unwrap();
         assert_eq!(filtered.result.records.len(), 5);
+    }
+
+    #[test]
+    fn sealed_hypertable_one_bit_clock_count_parity_rollback_eviction_and_reopen() {
+        use crate::storage::memory_pools::MemoryPool;
+        use crate::storage::timeseries::chunk::{
+            ts_clock_count_override_lock, ts_clock_count_stats_snapshot, ScopedTsClockCountOverride,
+        };
+
+        let _override_guard = ts_clock_count_override_lock();
+        let dir = tempfile::tempdir().expect("ts clock dir");
+        let path = dir.path().join("ts-clock-sql.rdb");
+        let opts = crate::RedDBOptions::persistent(&path)
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_bounded_disk_residency(true)
+            .with_auto_checkpoint(0);
+
+        const CHUNK_NS: u64 = 1_000_000_000; // 1s chunks
+        const PERIOD_NS: u64 = 1_000_000; // 1ms ticks
+        const BASE_NS: u64 = 1_700_000_000 * CHUNK_NS;
+
+        let mut all_points: Vec<(u64, f64)> = Vec::new();
+        let mut seed = 0x5EED_C10Cu64;
+        let mut next_jitter = || -> i64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % 41) as i64 - 20 // ±20 ns jitter around 1ms period
+        };
+
+        // 2 chunks × 200 jittered points = 400 rows (triggers multi-block morsel path too).
+        // Start each chunk 10 periods after the chunk boundary so ±20 ns jitter stays
+        // strictly inside `[chunk_base, chunk_base + CHUNK_NS)`.
+        for chunk_idx in 0..2u64 {
+            let chunk_base = BASE_NS + chunk_idx * CHUNK_NS + 10 * PERIOD_NS;
+            for i in 0..200u64 {
+                let ts = (chunk_base + i * PERIOD_NS).wrapping_add_signed(next_jitter());
+                let val = ((chunk_idx * 200 + i) % 17) as f64 * 0.5;
+                all_points.push((ts, val));
+            }
+        }
+        all_points.sort_by_key(|(ts, _)| *ts);
+
+        let oracle_count = |lo: u64, hi: u64| -> i64 {
+            if lo > hi {
+                return 0;
+            }
+            all_points
+                .iter()
+                .filter(|&&(ts, _)| ts >= lo && ts <= hi)
+                .count() as i64
+        };
+        let oracle_sum = |lo: u64, hi: u64| -> f64 {
+            all_points
+                .iter()
+                .filter(|&&(ts, _)| ts >= lo && ts <= hi)
+                .map(|&(_, v)| v)
+                .sum()
+        };
+
+        {
+            let rt = RedDBRuntime::with_options(opts.clone()).expect("open runtime");
+            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                .expect("disable result cache");
+            rt.execute_query("CREATE HYPERTABLE sensor_clock TIME_COLUMN ts CHUNK_INTERVAL '1s'")
+                .expect("create columnar hypertable");
+
+            for batch in all_points.chunks(50) {
+                let tuples = batch
+                    .iter()
+                    .map(|(ts, val)| format!("({ts}, {val})"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                rt.execute_query(&format!(
+                    "INSERT INTO sensor_clock (ts, value) VALUES {tuples}"
+                ))
+                .expect("insert points");
+            }
+
+            let sealed = rt.seal_hypertable_chunks("sensor_clock").expect("seal");
+            assert_eq!(sealed, 2);
+            assert!(
+                rt.db()
+                    .hypertables()
+                    .sql_projection("sensor_clock")
+                    .is_some(),
+                "expected active SqlProjection after sealing all chunks"
+            );
+
+            // Derived clock proofs must be resident and charged into IndexMemory.
+            let proof_bytes = rt.db().hypertables().clock_proof_bytes_in_use();
+            assert!(
+                proof_bytes > 0,
+                "expected nonzero derived clock proof bytes after sealing jittered chunks"
+            );
+            rt.refresh_memory_accounting();
+            assert!(
+                rt.memory_accounting().used_bytes(MemoryPool::IndexMemory) >= proof_bytes,
+                "clock proof side data must be charged into MemoryPool::IndexMemory"
+            );
+
+            let before = ts_clock_count_stats_snapshot();
+
+            // Tick-aligned, cross-chunk, reversed, and SUM queries must match oracle 100%.
+            let windows = [
+                (BASE_NS + 10 * PERIOD_NS, BASE_NS + 90 * PERIOD_NS - 1),
+                (
+                    BASE_NS + 50 * PERIOD_NS,
+                    BASE_NS + CHUNK_NS + 120 * PERIOD_NS - 1,
+                ),
+                (BASE_NS + 100 * PERIOD_NS, BASE_NS + 20 * PERIOD_NS), // reversed
+            ];
+            for (lo, hi) in windows {
+                let res = rt
+                    .execute_query(&format!(
+                        "SELECT COUNT(*) AS n FROM sensor_clock WHERE ts >= {lo} AND ts <= {hi}"
+                    ))
+                    .expect("clock COUNT(*)");
+                assert_eq!(
+                    res.result.records[0].get("n"),
+                    Some(&Value::Integer(oracle_count(lo, hi))),
+                    "COUNT(*) mismatch for [{lo}, {hi}]"
+                );
+            }
+
+            let after_clock = ts_clock_count_stats_snapshot();
+            assert!(
+                after_clock.resolved_total > before.resolved_total,
+                "expected One-Bit Clock proof to resolve SQL COUNT(*) without LZ4 decode: before={before:?} after={after_clock:?}"
+            );
+
+            // SUM(value) stays strictly on stock exact path (unchanged order/semantics).
+            let (sum_lo, sum_hi) = (BASE_NS + 10 * PERIOD_NS, BASE_NS + 90 * PERIOD_NS - 1);
+            let sum_res = rt
+                .execute_query(&format!(
+                    "SELECT COUNT(*) AS n, SUM(value) AS s FROM sensor_clock WHERE ts >= {sum_lo} AND ts <= {sum_hi}"
+                ))
+                .expect("SUM query");
+            assert_eq!(
+                sum_res.result.records[0].get("n"),
+                Some(&Value::Integer(oracle_count(sum_lo, sum_hi)))
+            );
+            let actual_sum = match sum_res.result.records[0].get("s") {
+                Some(Value::Float(f)) => *f,
+                Some(Value::Integer(i)) => *i as f64,
+                other => panic!("unexpected SUM value: {other:?}"),
+            };
+            assert!(
+                (actual_sum - oracle_sum(sum_lo, sum_hi)).abs() < 1e-9,
+                "SUM mismatch: actual={actual_sum} expected={}",
+                oracle_sum(sum_lo, sum_hi)
+            );
+
+            // Rollback switch (`REDDB_DISABLE_TS_CLOCK_COUNT=1` equivalent) bypasses clock path cleanly.
+            {
+                let _disabled = ScopedTsClockCountOverride::force(false);
+                let snap_pre = ts_clock_count_stats_snapshot();
+                assert!(!snap_pre.enabled);
+                let res = rt
+                    .execute_query(&format!(
+                        "SELECT COUNT(*) AS n FROM sensor_clock WHERE ts >= {} AND ts <= {}",
+                        BASE_NS + 10 * PERIOD_NS,
+                        BASE_NS + 90 * PERIOD_NS - 1
+                    ))
+                    .expect("disabled rollback COUNT(*)");
+                assert_eq!(
+                    res.result.records[0].get("n"),
+                    Some(&Value::Integer(oracle_count(
+                        BASE_NS + 10 * PERIOD_NS,
+                        BASE_NS + 90 * PERIOD_NS - 1
+                    )))
+                );
+                let snap_post = ts_clock_count_stats_snapshot();
+                assert_eq!(
+                    snap_post.resolved_total, snap_pre.resolved_total,
+                    "rollback switch must bypass One-Bit Clock resolution"
+                );
+            }
+
+            // Independent pressure eviction drops derived proofs without breaking SqlProjection.
+            let evict_before = ts_clock_count_stats_snapshot();
+            let freed = rt.db().hypertables().evict_clock_proofs();
+            assert_eq!(freed as u64, proof_bytes);
+            assert_eq!(rt.db().hypertables().clock_proof_bytes_in_use(), 0);
+            let evict_after = ts_clock_count_stats_snapshot();
+            assert!(evict_after.proofs_evicted_total >= evict_before.proofs_evicted_total + 2);
+            assert!(
+                rt.db()
+                    .hypertables()
+                    .sql_projection("sensor_clock")
+                    .is_some(),
+                "evicting derived clock proofs must keep SqlProjection intact"
+            );
+
+            // Query still succeeds via stock LZ4 fallback after eviction.
+            let res_after_evict = rt
+                .execute_query(&format!(
+                    "SELECT COUNT(*) AS n FROM sensor_clock WHERE ts >= {} AND ts <= {}",
+                    BASE_NS + 10 * PERIOD_NS,
+                    BASE_NS + 90 * PERIOD_NS - 1
+                ))
+                .expect("COUNT(*) after proof eviction");
+            assert_eq!(
+                res_after_evict.result.records[0].get("n"),
+                Some(&Value::Integer(oracle_count(
+                    BASE_NS + 10 * PERIOD_NS,
+                    BASE_NS + 90 * PERIOD_NS - 1
+                )))
+            );
+
+            rt.checkpoint().expect("checkpoint sealed hypertable");
+        }
+
+        // Cold reopen: verify exact counts survive restart and clock proof re-engages cleanly.
+        {
+            let reopened = RedDBRuntime::with_options(opts).expect("reopen sealed hypertable");
+            reopened
+                .execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                .expect("disable result cache");
+            let lo = BASE_NS + 25 * PERIOD_NS;
+            let hi = BASE_NS + CHUNK_NS + 75 * PERIOD_NS - 1;
+            let expected = oracle_count(lo, hi);
+
+            let q1 = reopened
+                .execute_query(&format!(
+                    "SELECT COUNT(*) AS n FROM sensor_clock WHERE ts >= {lo} AND ts <= {hi}"
+                ))
+                .expect("cold reopen query 1");
+            assert_eq!(
+                q1.result.records[0].get("n"),
+                Some(&Value::Integer(expected))
+            );
+
+            let before_q2 = ts_clock_count_stats_snapshot();
+            let q2 = reopened
+                .execute_query(&format!(
+                    "SELECT COUNT(*) AS n FROM sensor_clock WHERE ts >= {lo} AND ts <= {hi}"
+                ))
+                .expect("warm reopened query 2");
+            assert_eq!(
+                q2.result.records[0].get("n"),
+                Some(&Value::Integer(expected))
+            );
+            let after_q2 = ts_clock_count_stats_snapshot();
+            assert!(
+                after_q2.resolved_total > before_q2.resolved_total,
+                "expected reopened sealed blocks to resolve COUNT(*) via One-Bit Clock proof on warm query: before={before_q2:?} after={after_q2:?}"
+            );
+        }
     }
 }
