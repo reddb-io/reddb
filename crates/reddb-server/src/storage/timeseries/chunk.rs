@@ -683,20 +683,24 @@ impl Drop for ScopedTsClockCountOverride {
 /// Seal-time one-bit early-arrival clock proof for an immutable sealed RDCC
 /// `ColumnBlock`.
 ///
-/// For sorted timestamps `ts[0..row_count]` with scheduled tick
-/// `tick(i) = origin + i * period` (`period > 0`), every sample satisfies
-/// `|ts[i] - tick(i)| <= max_error < ceil(period / 2)`, which implies strict
-/// monotonicity and pairwise disjoint error intervals around each tick.
+/// For sorted timestamps `ts[0..row_count]` with constant tick multiplicity
+/// `multiplicity >= 1` (`row_count == tick_count * multiplicity`, where each
+/// group of `multiplicity` consecutive rows shares the exact same timestamp
+/// `d[i]`) and scheduled tick `tick(i) = origin + i * period` (`period > 0`),
+/// every distinct tick satisfies `|d[i] - tick(i)| <= max_error < ceil(period / 2)`,
+/// which implies strict monotonicity of distinct ticks and pairwise disjoint
+/// error intervals around each tick.
 ///
 /// When `max_error == 0` (perfectly regular cadence), `early_bits` is empty
-/// (zero per-row memory overhead). Otherwise, bit `i` stores `ts[i] < tick(i)`
-/// (1 bit per row = 1 KiB for 8,192 rows).
+/// (zero per-row memory overhead). Otherwise, bit `i` stores `d[i] < tick(i)`
+/// (1 bit per distinct tick = 1 KiB for 8,192 distinct ticks).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClockScheduleProof {
     origin: u64,
     period: u64,
     max_error: u64,
-    row_count: usize,
+    tick_count: usize,
+    multiplicity: usize,
     early_bits: Box<[u64]>,
 }
 
@@ -705,13 +709,27 @@ impl ClockScheduleProof {
     /// schedule and build a one-bit early-arrival proof if every sample stays
     /// strictly within `< ceil(period / 2)` of its scheduled tick.
     pub fn build_with_schedule(ts: &[u64], origin: u64, period: u64) -> Option<Self> {
-        if period == 0 || ts.is_empty() || !ts.windows(2).all(|w| w[0] <= w[1]) {
+        Self::build_with_multiplicity(ts, 1, origin, period)
+    }
+
+    fn build_with_multiplicity(
+        distinct_ts: &[u64],
+        multiplicity: usize,
+        origin: u64,
+        period: u64,
+    ) -> Option<Self> {
+        if period == 0
+            || multiplicity == 0
+            || distinct_ts.is_empty()
+            || distinct_ts.len().checked_mul(multiplicity).is_none()
+            || !distinct_ts.windows(2).all(|w| w[0] <= w[1])
+        {
             return None;
         }
         let max_allowed_exclusive = period / 2 + period % 2;
         let mut max_error = 0u64;
-        let mut early = vec![0u64; ts.len().div_ceil(64)];
-        for (i, &x) in ts.iter().enumerate() {
+        let mut early = vec![0u64; distinct_ts.len().div_ceil(64)];
+        for (i, &x) in distinct_ts.iter().enumerate() {
             let tick = origin.checked_add(period.checked_mul(i as u64)?)?;
             let err = x.abs_diff(tick);
             if err >= max_allowed_exclusive {
@@ -733,26 +751,58 @@ impl ClockScheduleProof {
             origin,
             period,
             max_error,
-            row_count: ts.len(),
+            tick_count: distinct_ts.len(),
+            multiplicity,
             early_bits,
         })
     }
 
     /// Deterministically infer a valid `(origin, period)` clock schedule from
-    /// sorted timestamps and verify every sample via [`Self::build_with_schedule`].
+    /// sorted timestamps (including constant-multiplicity multi-device blocks
+    /// where every distinct tick carries the exact same row count `k >= 1`) and
+    /// verify every sample via [`Self::build_with_multiplicity`].
     ///
-    /// Returns `None` on empty, unsorted, duplicate, missing-sample, or sparse
-    /// timestamp sequences without mutating anything.
+    /// Returns `None` on empty, unsorted, non-uniform duplicate, missing-sample,
+    /// or sparse timestamp sequences without mutating anything.
     pub fn infer_from_sorted(ts: &[u64]) -> Option<Self> {
         let len = ts.len();
         if len == 0 {
             return None;
         }
+        let first = ts[0];
+        let k = ts.iter().take_while(|&&x| x == first).count();
+        if k == 1 {
+            return Self::infer_from_sorted_strict(ts, 1);
+        }
+        if !len.is_multiple_of(k) {
+            return None;
+        }
+        let tick_count = len / k;
+        let mut distinct = Vec::with_capacity(tick_count);
+        for g in 0..tick_count {
+            let base = g * k;
+            let tick_ts = ts[base];
+            if g > 0 && tick_ts <= ts[base - 1] {
+                return None;
+            }
+            if !ts[base + 1..base + k].iter().all(|&x| x == tick_ts) {
+                return None;
+            }
+            distinct.push(tick_ts);
+        }
+        Self::infer_from_sorted_strict(&distinct, k)
+    }
+
+    fn infer_from_sorted_strict(ts: &[u64], multiplicity: usize) -> Option<Self> {
+        let len = ts.len();
+        if len == 0 {
+            return None;
+        }
         if len == 1 {
-            return Self::build_with_schedule(ts, ts[0], 1);
+            return Self::build_with_multiplicity(ts, multiplicity, ts[0], 1);
         }
         // Any sequence with max_error < ceil(period / 2) is strictly increasing;
-        // checking up front rejects unsorted arrays and duplicates in O(N).
+        // checking up front rejects unsorted arrays and irregular duplicates in O(N).
         if !ts.windows(2).all(|w| w[0] < w[1]) {
             return None;
         }
@@ -795,14 +845,61 @@ impl ClockScheduleProof {
             }
         }
 
+        let mut best: Option<Self> = None;
         for &period in &candidates[..candidate_count] {
             if let Some(origin) = Self::infer_origin_for_period(ts, period) {
-                if let Some(proof) = Self::build_with_schedule(ts, origin, period) {
-                    return Some(proof);
+                if let Some(proof) = Self::build_with_multiplicity(ts, multiplicity, origin, period)
+                {
+                    best = Some(proof);
+                    break;
                 }
             }
         }
-        None
+        // For jittered short blocks (e.g. 100 ticks at 100ms), finite-sample OLS
+        // slope can drift by a few hundred ns off the true wall-clock cadence.
+        // Try snapping to a clean decimal clock unit (1us..1s) when it remains
+        // strictly verified and within tight error slack so tick-aligned queries
+        // hit offset == 0 via early_bits. Never snap perfectly regular (err == 0).
+        if let Some(ref raw) = best {
+            if raw.max_error > 0 {
+                let slack = (raw.max_error / 4).max(4);
+                let max_allowed = raw.max_error.saturating_add(slack);
+                for unit in [
+                    1_000_000_000u64,
+                    100_000_000,
+                    10_000_000,
+                    1_000_000,
+                    100_000,
+                    10_000,
+                    1_000,
+                ] {
+                    if raw.period < unit {
+                        continue;
+                    }
+                    let snapped = ((raw.period as u128 + (unit as u128) / 2) / (unit as u128))
+                        * (unit as u128);
+                    let Ok(snapped_u64) = u64::try_from(snapped) else {
+                        continue;
+                    };
+                    if snapped_u64 == 0
+                        || snapped_u64 == raw.period
+                        || snapped_u64.abs_diff(raw.period) > raw.period / 1_000
+                    {
+                        continue;
+                    }
+                    if let Some(origin) = Self::infer_origin_for_period(ts, snapped_u64) {
+                        if let Some(proof) =
+                            Self::build_with_multiplicity(ts, multiplicity, origin, snapped_u64)
+                        {
+                            if proof.max_error <= max_allowed {
+                                return Some(proof);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        best
     }
 
     fn infer_origin_for_period(ts: &[u64], period: u64) -> Option<u64> {
@@ -866,7 +963,12 @@ impl ClockScheduleProof {
 
     #[inline]
     pub fn row_count(&self) -> usize {
-        self.row_count
+        self.tick_count * self.multiplicity
+    }
+
+    #[inline]
+    pub fn multiplicity(&self) -> usize {
+        self.multiplicity
     }
 
     /// Heap bytes occupied by the early-arrival bitset (`0` when regular).
@@ -881,21 +983,17 @@ impl ClockScheduleProof {
         std::mem::size_of::<Self>() + self.early_bits_bytes()
     }
 
-    /// Exact count of timestamps strictly less than `q` (`ts.partition_point(|&x| (x as i128) < q)`).
-    ///
-    /// Uses widened `i128` arithmetic so inclusive `end = u64::MAX` (`q = u64::MAX + 1`)
-    /// never overflows. Returns `None` only when `q` falls inside the ambiguous
-    /// half of the nearest row's error interval.
+    /// Exact count of distinct ticks strictly less than `q`.
     #[inline]
-    pub fn rank(&self, q: i128) -> Option<usize> {
+    fn tick_rank(&self, q: i128) -> Option<usize> {
         let d = self.period as i128;
         let t = q - self.origin as i128;
         let i = (t + d / 2).div_euclid(d);
         if i < 0 {
             return Some(0);
         }
-        if i >= self.row_count as i128 {
-            return Some(self.row_count);
+        if i >= self.tick_count as i128 {
+            return Some(self.tick_count);
         }
         let offset = t - i * d;
         let e = self.max_error as i128;
@@ -915,6 +1013,16 @@ impl ClockScheduleProof {
             return Some(i);
         }
         None
+    }
+
+    /// Exact count of timestamps strictly less than `q` (`ts.partition_point(|&x| (x as i128) < q)`).
+    ///
+    /// Uses widened `i128` arithmetic so inclusive `end = u64::MAX` (`q = u64::MAX + 1`)
+    /// never overflows. Returns `None` only when `q` falls inside the ambiguous
+    /// half of the nearest tick's error interval.
+    #[inline]
+    pub fn rank(&self, q: i128) -> Option<usize> {
+        self.tick_rank(q).map(|ticks| ticks * self.multiplicity)
     }
 
     /// Exact inclusive window count `|[start_ns, end_ns]|`, or `None` when
@@ -2064,5 +2172,128 @@ mod tests {
         // Sparse exponential gaps rejected cleanly.
         let sparse = [1u64, 10, 100, 1_000, 10_000, 100_000];
         assert!(ClockScheduleProof::infer_from_sorted(&sparse).is_none());
+    }
+
+    #[test]
+    fn clock_schedule_proof_multi_device_constant_multiplicity_and_irregular_rejection() {
+        let origin = 1_700_000_000_000_000_000u64;
+        let period = 100_000_000u64; // 100ms
+        let ticks = 100usize;
+        let devices = 10usize;
+
+        for (mode, jitter_max) in [("regular_multi", 0i64), ("jittered_multi", 120_000i64)] {
+            let mut state = 0x51a7_c0de_1234_9876u64;
+            let mut next_rand = || {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                state >> 16
+            };
+
+            let mut ts = Vec::with_capacity(ticks * devices);
+            for i in 0..ticks {
+                let tick = origin + (i as u64) * period;
+                let sample = if jitter_max == 0 {
+                    tick
+                } else {
+                    let span = (2 * jitter_max + 1) as u64;
+                    let delta = (next_rand() % span) as i64 - jitter_max;
+                    (tick as i128 + delta as i128) as u64
+                };
+                for _ in 0..devices {
+                    ts.push(sample);
+                }
+            }
+
+            let mut chunk =
+                TimeSeriesChunk::with_max_points("clock.multi", HashMap::new(), ts.len());
+            for (idx, &t) in ts.iter().enumerate() {
+                assert!(chunk.append(t, (idx % 17) as f64));
+            }
+            let mut block_bytes = chunk
+                .seal_columnar_with_granule_size(9, 0, DEFAULT_GRANULE_SIZE)
+                .expect("seal columnar multi-device");
+
+            let proof =
+                ClockScheduleProof::infer_from_sorted(&ts).expect("infer multi-device proof");
+            assert_eq!(proof.multiplicity(), devices);
+            assert_eq!(proof.row_count(), ticks * devices);
+            if jitter_max == 0 {
+                assert_eq!(proof.period(), period);
+                assert_eq!(proof.early_bits_bytes(), 0);
+            } else {
+                assert!(
+                    proof.period().abs_diff(period) <= 5_000,
+                    "expected inferred period near {period}, got {}",
+                    proof.period()
+                );
+                assert_eq!(proof.early_bits_bytes(), ticks.div_ceil(64) * 8);
+            }
+
+            let mut resolved = 0usize;
+            for i in 0..80u64 {
+                let lo = origin + i * period;
+                let hi = origin + (i + 15) * period - 1;
+                let expected = ts.partition_point(|&t| t <= hi) - ts.partition_point(|&t| t < lo);
+                let (fast, outcome) =
+                    count_column_block_range_with_clock_eval(&block_bytes, lo, hi, false, |rows| {
+                        (proof.row_count() == rows).then(|| proof.count_inclusive(lo, hi))
+                    })
+                    .expect("count multi-device");
+                assert_eq!(fast, expected, "{mode} mismatch [{lo}, {hi}]");
+                if matches!(outcome, ClockCountOutcome::ResolvedByClockProof) {
+                    resolved += 1;
+                }
+            }
+            assert!(
+                resolved >= 78,
+                "{mode} expected >= 78 proof resolutions, got {resolved}"
+            );
+
+            // Single-bit corruption must still be rejected by frame CRC32.
+            let mid = block_bytes.len() / 2;
+            block_bytes[mid] ^= 1;
+            assert!(matches!(
+                count_column_block_range_with_clock_eval(
+                    &block_bytes,
+                    0,
+                    u64::MAX,
+                    false,
+                    |rows| (proof.row_count() == rows).then(|| proof.count_inclusive(0, u64::MAX))
+                ),
+                Err(ColumnBlockError::ChecksumMismatch { .. })
+            ));
+        }
+
+        // Single-tick multi-device constant multiplicity.
+        let single_tick = vec![origin; 16];
+        let p_single =
+            ClockScheduleProof::infer_from_sorted(&single_tick).expect("single-tick multi");
+        assert_eq!(p_single.multiplicity(), 16);
+        assert_eq!(p_single.row_count(), 16);
+        assert_eq!(p_single.count_inclusive(origin, origin), Some(16));
+        assert_eq!(p_single.count_inclusive(0, origin - 1), Some(0));
+
+        // Irregular multiplicity (one tick has 9 rows instead of 10) must be rejected cleanly.
+        let mut irregular = Vec::new();
+        for i in 0..10u64 {
+            let count = if i == 5 { 9 } else { 10 };
+            for _ in 0..count {
+                irregular.push(origin + i * period);
+            }
+        }
+        assert!(ClockScheduleProof::infer_from_sorted(&irregular).is_none());
+
+        // Tail tick with an extra row (divisible total length but uneven buckets) rejected.
+        let mut uneven = Vec::new();
+        for i in 0..6u64 {
+            let count = match i {
+                2 => 9,
+                3 => 11,
+                _ => 10,
+            };
+            for _ in 0..count {
+                uneven.push(origin + i * period);
+            }
+        }
+        assert!(ClockScheduleProof::infer_from_sorted(&uneven).is_none());
     }
 }

@@ -366,6 +366,7 @@ impl RedDBRuntime {
             rows: 0,
             sum_exact: true,
             blocks: Vec::with_capacity(chunks.len()),
+            unsealed_windows: Vec::new(),
         });
         let mut sum = ExactSumBound {
             scale: 1.0,
@@ -510,10 +511,13 @@ impl RedDBRuntime {
                 continue;
             }
             let chunks = registry.show_chunks(name);
+            let has_sealed_columnar = chunks.iter().any(|c| c.sealed && c.columnar_page.is_some());
             if chunks.is_empty()
-                || chunks
-                    .iter()
-                    .any(|c| !c.sealed || c.columnar_page.is_none() || c.ttl_override_ns.is_some())
+                || !has_sealed_columnar
+                || chunks.iter().any(|c| c.ttl_override_ns.is_some())
+                || !chunks
+                    .windows(2)
+                    .all(|pair| pair[0].end_ns_exclusive <= pair[1].id.start_ns)
                 || self.vcs_is_versioned(name).unwrap_or(true)
             {
                 continue;
@@ -1645,7 +1649,7 @@ fn materialize_row_points(
 fn projection_seal(
     image: (u32, [u8; 32]),
     spec: &crate::storage::timeseries::HypertableSpec,
-    chunks: &[crate::storage::timeseries::ChunkMeta],
+    sealed_chunks: &[&crate::storage::timeseries::ChunkMeta],
     contract: &crate::physical::CollectionContract,
     proof: &SqlProjection,
 ) -> Option<ProjectionSeal> {
@@ -1674,12 +1678,18 @@ fn projection_seal(
         hash.update(&lo.to_le_bytes());
         hash.update(&hi.to_le_bytes());
     }
-    for (chunk, handle) in chunks.iter().zip(&proof.blocks) {
+    hash.update(&(sealed_chunks.len() as u64).to_le_bytes());
+    for (chunk, handle) in sealed_chunks.iter().zip(&proof.blocks) {
         let block = handle.upgrade()?;
         hash.update(&chunk.id.start_ns.to_le_bytes());
         hash.update(&chunk.end_ns_exclusive.to_le_bytes());
         hash.update(&(block.bytes.len() as u64).to_le_bytes());
         hash.update(&block.bytes);
+    }
+    hash.update(&(proof.unsealed_windows.len() as u64).to_le_bytes());
+    for &(u_start, u_end_excl) in &proof.unsealed_windows {
+        hash.update(&u_start.to_le_bytes());
+        hash.update(&u_end_excl.to_le_bytes());
     }
     Some(ProjectionSeal {
         digest: *hash.finalize().as_bytes(),
@@ -1704,6 +1714,19 @@ fn verified_projection(
     } else {
         None
     };
+    let mut sealed_chunks: Vec<&crate::storage::timeseries::ChunkMeta> =
+        Vec::with_capacity(chunks.len());
+    let mut unsealed_windows: Vec<(u64, u64)> = Vec::new();
+    for chunk in chunks {
+        if chunk.sealed && chunk.columnar_page.is_some() {
+            sealed_chunks.push(chunk);
+        } else {
+            unsealed_windows.push((chunk.id.start_ns, chunk.end_ns_exclusive));
+        }
+    }
+    if sealed_chunks.is_empty() {
+        return None;
+    }
     let mut proof = SqlProjection {
         source: Arc::downgrade(manager),
         revisions: manager.checkpoint_revisions(),
@@ -1712,16 +1735,20 @@ fn verified_projection(
         time_column: spec.time_column.clone(),
         rows: manager.count() as u64,
         sum_exact: true,
-        blocks: Vec::with_capacity(chunks.len()),
+        blocks: Vec::with_capacity(sealed_chunks.len()),
+        unsealed_windows,
     };
     let mut covered = 0u64;
-    for chunk in chunks {
+    for chunk in &sealed_chunks {
         let block = registry.shared_block(&chunk.id)?;
         let frame = reddb_file::decode_column_block_frame(&block.bytes).ok()?;
         covered = covered.checked_add(frame.row_count)?;
         proof.blocks.push(Arc::downgrade(&block));
     }
-    if covered == 0 || covered != proof.rows {
+    if covered == 0
+        || (proof.unsealed_windows.is_empty() && covered != proof.rows)
+        || (!proof.unsealed_windows.is_empty() && covered > proof.rows)
+    {
         return None;
     }
     let image = pin.as_ref().and_then(|cut| cut.sealed_primary_image());
@@ -1732,7 +1759,7 @@ fn verified_projection(
     if let (Some(image), Some(saved)) = (image, registry.projection_seal(&spec.name)) {
         proof.writer_range = saved.writer_range;
         proof.sum_exact = saved.sum_exact;
-        if projection_seal(image, spec, chunks, contract, &proof)? == saved {
+        if projection_seal(image, spec, &sealed_chunks, contract, &proof)? == saved {
             return current(&proof).then_some((proof, None));
         }
         proof.writer_range = None;
@@ -1783,38 +1810,45 @@ fn verified_projection(
     }
     points.sort_by_key(|p| p.0);
     let mut remaining = points.as_slice();
-    for (meta, handle) in chunks.iter().zip(&proof.blocks) {
-        let block = handle.upgrade()?;
+    let mut block_idx = 0usize;
+    for meta in chunks {
         let n = remaining.partition_point(|p| p.0 < meta.end_ns_exclusive);
-        if n == 0 || remaining[0].0 < meta.id.start_ns {
+        if n > 0 && remaining[0].0 < meta.id.start_ns {
             return None;
         }
-        let mut expected = crate::storage::timeseries::TimeSeriesChunk::with_max_points(
-            spec.name.clone(),
-            HashMap::new(),
-            n,
-        );
-        for &(ts, value) in &remaining[..n] {
-            expected.append(ts, value);
-        }
-        if expected.seal_columnar(meta.id.start_ns, 0).ok()? != block.bytes {
-            return None;
-        }
-        if block.should_try_lazy_clock_proof()
-            && ts_clock_count_enabled()
-            && !registry.is_clock_proof_pressure_shed()
-        {
-            let learned = expected
-                .sorted_timestamps()
-                .and_then(ClockScheduleProof::infer_from_sorted);
-            registry.install_block_clock_proof(&block, learned);
+        if meta.sealed && meta.columnar_page.is_some() {
+            if n == 0 {
+                return None;
+            }
+            let block = proof.blocks.get(block_idx)?.upgrade()?;
+            block_idx += 1;
+            let mut expected = crate::storage::timeseries::TimeSeriesChunk::with_max_points(
+                spec.name.clone(),
+                HashMap::new(),
+                n,
+            );
+            for &(ts, value) in &remaining[..n] {
+                expected.append(ts, value);
+            }
+            if expected.seal_columnar(meta.id.start_ns, 0).ok()? != block.bytes {
+                return None;
+            }
+            if block.should_try_lazy_clock_proof()
+                && ts_clock_count_enabled()
+                && !registry.is_clock_proof_pressure_shed()
+            {
+                let learned = expected
+                    .sorted_timestamps()
+                    .and_then(ClockScheduleProof::infer_from_sorted);
+                registry.install_block_clock_proof(&block, learned);
+            }
         }
         remaining = &remaining[n..];
     }
-    if !remaining.is_empty() || !current(&proof) {
+    if !remaining.is_empty() || block_idx != proof.blocks.len() || !current(&proof) {
         return None;
     }
-    let seal = image.and_then(|id| projection_seal(id, spec, chunks, contract, &proof));
+    let seal = image.and_then(|id| projection_seal(id, spec, &sealed_chunks, contract, &proof));
     Some((proof, seal))
 }
 
@@ -2633,6 +2667,283 @@ mod hydration_tests {
             assert!(
                 after_q2.resolved_total > before_q2.resolved_total,
                 "expected reopened sealed blocks to resolve COUNT(*) via One-Bit Clock proof on warm query: before={before_q2:?} after={after_q2:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn b51_checkpoint_tail_chunk_multi_device_clock_proof_group_by_and_top_k_survive_reopen() {
+        std::thread::Builder::new()
+            .name("b51-hypertable-e2e".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(b51_checkpoint_tail_chunk_multi_device_clock_proof_group_by_and_top_k_body)
+            .expect("spawn b51 test thread")
+            .join()
+            .expect("b51 test thread panicked");
+    }
+
+    fn b51_checkpoint_tail_chunk_multi_device_clock_proof_group_by_and_top_k_body() {
+        use crate::storage::timeseries::chunk::ts_clock_count_stats_snapshot;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("b51-hypertable.rdb");
+        let opts = crate::RedDBOptions::persistent(&path)
+            .with_bounded_disk_residency(true)
+            .with_auto_checkpoint(0);
+
+        const CHUNKS: u64 = 10;
+        const CHUNK_NS: u64 = 10_000_000_000; // 10s
+        const TICKS_PER_CHUNK: u64 = 100; // 100ms ticks
+        const PERIOD_NS: u64 = CHUNK_NS / TICKS_PER_CHUNK;
+        const DEVICES: u64 = 10;
+        const BASE_NS: u64 = 1_700_000_000_000_000_000;
+
+        let mut all_rows: Vec<(u64, String, f64)> =
+            Vec::with_capacity((CHUNKS * TICKS_PER_CHUNK * DEVICES) as usize);
+        for chunk_idx in 0..CHUNKS {
+            for tick in 0..TICKS_PER_CHUNK {
+                let ts = BASE_NS + chunk_idx * CHUNK_NS + tick * PERIOD_NS;
+                for dev in 0..DEVICES {
+                    let dev_name = format!("dev_{dev:02}");
+                    let val = ((chunk_idx * 100 + tick + dev * 7) % 1000) as f64 * 0.5;
+                    all_rows.push((ts, dev_name, val));
+                }
+            }
+        }
+
+        let sealed_lo = BASE_NS + CHUNK_NS;
+        let sealed_hi = BASE_NS + 8 * CHUNK_NS - 1;
+        let sealed_expected = all_rows
+            .iter()
+            .filter(|(ts, _, _)| *ts >= sealed_lo && *ts <= sealed_hi)
+            .count() as i64;
+        assert_eq!(sealed_expected, 7_000);
+
+        let tail_lo = BASE_NS + 5 * CHUNK_NS;
+        let tail_hi = BASE_NS + 9 * CHUNK_NS + 50 * PERIOD_NS;
+        let tail_expected = all_rows
+            .iter()
+            .filter(|(ts, _, _)| *ts >= tail_lo && *ts <= tail_hi)
+            .count() as i64;
+        assert_eq!(tail_expected, 4_510);
+
+        let check_queries = |rt: &RedDBRuntime,
+                             expect_zero_row_scan: bool,
+                             expected_sealed: i64| {
+            let (res_sealed, m_sealed) = reddb_engine::storage::scan_metrics::capture(|| {
+                rt.execute_query(&format!(
+                    "SELECT COUNT(*) AS n FROM bench_ts WHERE ts >= {sealed_lo} AND ts <= {sealed_hi}"
+                ))
+                .expect("sealed range count")
+            });
+            assert_eq!(
+                res_sealed.result.records[0].get("n"),
+                Some(&Value::Integer(expected_sealed))
+            );
+            let scan = m_sealed.count_scan.expect("observed count scan");
+            assert_eq!(scan.matched, expected_sealed as u64);
+            if expect_zero_row_scan {
+                assert_eq!(
+                    scan.resident + scan.decoded,
+                    0,
+                    "sealed-prefix COUNT(*) must visit zero row entities, visited resident={} decoded={}",
+                    scan.resident,
+                    scan.decoded
+                );
+            }
+
+            // Range overlapping the open tail chunk must fall back cleanly to exact row count.
+            let res_tail = rt
+                .execute_query(&format!(
+                    "SELECT COUNT(*) AS n FROM bench_ts WHERE ts >= {tail_lo} AND ts <= {tail_hi}"
+                ))
+                .expect("tail-overlapping count");
+            let expected_tail = if expected_sealed == sealed_expected {
+                tail_expected
+            } else {
+                tail_expected + (expected_sealed - sealed_expected)
+            };
+            assert_eq!(
+                res_tail.result.records[0].get("n"),
+                Some(&Value::Integer(expected_tail))
+            );
+
+            // GROUP BY device_id over sealed range (untyped hypertable: declared_schema == false).
+            let res_group = rt
+                .execute_query(&format!(
+                    "SELECT device_id, COUNT(*) AS cnt, AVG(val) AS avg_v FROM bench_ts WHERE ts >= {sealed_lo} AND ts <= {sealed_hi} GROUP BY device_id ORDER BY device_id"
+                ))
+                .expect("group by device_id");
+            assert_eq!(res_group.result.records.len(), DEVICES as usize);
+            if expected_sealed == sealed_expected {
+                for dev in 0..DEVICES {
+                    let dev_name = format!("dev_{dev:02}");
+                    let rec = &res_group.result.records[dev as usize];
+                    assert_eq!(rec.get("device_id"), Some(&Value::text(dev_name.clone())));
+                    assert_eq!(rec.get("cnt"), Some(&Value::Integer(700)));
+                    let expected_avg: f64 = all_rows
+                        .iter()
+                        .filter(|(ts, d, _)| *ts >= sealed_lo && *ts <= sealed_hi && d == &dev_name)
+                        .map(|(_, _, v)| *v)
+                        .sum::<f64>()
+                        / 700.0;
+                    let actual_avg = match rec.get("avg_v") {
+                        Some(Value::Float(f)) => *f,
+                        Some(Value::Integer(i)) => *i as f64,
+                        other => panic!("unexpected avg_v: {other:?}"),
+                    };
+                    assert!(
+                        (actual_avg - expected_avg).abs() < 1e-9,
+                        "avg mismatch for {dev_name}: actual={actual_avg} expected={expected_avg}"
+                    );
+                }
+            }
+
+            // Streaming Top-K DESC / ASC / OFFSET over all 10,000 rows.
+            let max_ts = BASE_NS + (CHUNKS - 1) * CHUNK_NS + (TICKS_PER_CHUNK - 1) * PERIOD_NS;
+            let res_desc = rt
+                .execute_query("SELECT ts, device_id, val FROM bench_ts ORDER BY ts DESC LIMIT 10")
+                .expect("ORDER BY ts DESC LIMIT 10");
+            assert_eq!(res_desc.result.records.len(), 10);
+            for rec in &res_desc.result.records {
+                assert_eq!(rec.get("ts"), Some(&Value::Integer(max_ts as i64)));
+            }
+
+            let res_desc_off = rt
+                .execute_query(
+                    "SELECT ts, device_id FROM bench_ts ORDER BY ts DESC LIMIT 5 OFFSET 10",
+                )
+                .expect("ORDER BY ts DESC LIMIT 5 OFFSET 10");
+            assert_eq!(res_desc_off.result.records.len(), 5);
+            for rec in &res_desc_off.result.records {
+                assert_eq!(
+                    rec.get("ts"),
+                    Some(&Value::Integer((max_ts - PERIOD_NS) as i64))
+                );
+            }
+
+            let res_asc = rt
+                .execute_query("SELECT ts, device_id FROM bench_ts ORDER BY ts ASC LIMIT 10")
+                .expect("ORDER BY ts ASC LIMIT 10");
+            assert_eq!(res_asc.result.records.len(), 10);
+            for rec in &res_asc.result.records {
+                assert_eq!(rec.get("ts"), Some(&Value::Integer(BASE_NS as i64)));
+            }
+        };
+
+        // Phase 1: ingest + ordinary checkpoint() (NO manual seal_hypertable_chunks).
+        {
+            let rt = RedDBRuntime::with_options(opts.clone()).expect("open phase 1");
+            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                .expect("disable result cache");
+            rt.execute_query("CREATE HYPERTABLE bench_ts TIME_COLUMN ts CHUNK_INTERVAL '10s'")
+                .expect("create hypertable");
+            for batch in all_rows.chunks(50) {
+                let tuples = batch
+                    .iter()
+                    .map(|(ts, dev, val)| format!("({ts}, '{dev}', {val})"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                rt.execute_query(&format!(
+                    "INSERT INTO bench_ts (ts, device_id, val) VALUES {tuples}"
+                ))
+                .expect("insert batch");
+            }
+
+            let before_ckpt = ts_clock_count_stats_snapshot();
+            rt.checkpoint().expect("checkpoint seals 9 non-tail chunks");
+            let after_ckpt = ts_clock_count_stats_snapshot();
+
+            // 9 older chunks sealed columnar, 10th tail chunk left open.
+            assert_eq!(rt.columnar_chunk_count("bench_ts"), 9);
+            assert!(
+                after_ckpt.proofs_built_total >= before_ckpt.proofs_built_total + 9,
+                "expected 9 multi-device clock proofs built during checkpoint seal: before={before_ckpt:?} after={after_ckpt:?}"
+            );
+            let proj = rt
+                .db()
+                .hypertables()
+                .sql_projection("bench_ts")
+                .expect("sealed-prefix SqlProjection must publish despite open tail chunk");
+            assert_eq!(proj.blocks.len(), 9);
+            assert_eq!(
+                proj.unsealed_windows,
+                vec![(BASE_NS + 9 * CHUNK_NS, BASE_NS + 10 * CHUNK_NS)]
+            );
+
+            let before_q = ts_clock_count_stats_snapshot();
+            check_queries(&rt, true, sealed_expected);
+            let after_q = ts_clock_count_stats_snapshot();
+            assert!(
+                after_q.resolved_total > before_q.resolved_total,
+                "expected multi-device clock proofs to resolve COUNT(*) on live checkpointed runtime: before={before_q:?} after={after_q:?}"
+            );
+        }
+
+        // Phase 2: cold reopen must hit persisted ProjectionSeal with 0 row scans,
+        // lazily learn multi-device ClockScheduleProofs on query #1, and resolve in O(1) on query #2.
+        {
+            let (rt, boot_metrics) = reddb_engine::storage::scan_metrics::capture(|| {
+                RedDBRuntime::with_options(opts.clone()).expect("cold reopen phase 2")
+            });
+            assert_eq!(
+                boot_metrics.projection_rows_checked, 0,
+                "cold reopen must certify sealed-prefix ProjectionSeal without rescanning primary rows"
+            );
+            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                .expect("disable result cache");
+            assert!(
+                rt.db().hypertables().sql_projection("bench_ts").is_some(),
+                "sealed-prefix SqlProjection must survive cold reopen"
+            );
+
+            let before_cold = ts_clock_count_stats_snapshot();
+            check_queries(&rt, true, sealed_expected);
+            let after_cold = ts_clock_count_stats_snapshot();
+            assert!(
+                after_cold.proofs_built_total > before_cold.proofs_built_total,
+                "cold reopen query #1 must lazily learn multi-device clock proofs: before={before_cold:?} after={after_cold:?}"
+            );
+
+            let before_warm = ts_clock_count_stats_snapshot();
+            check_queries(&rt, true, sealed_expected);
+            let after_warm = ts_clock_count_stats_snapshot();
+            assert!(
+                after_warm.resolved_total > before_warm.resolved_total,
+                "cold reopen query #2 must resolve COUNT(*) via multi-device clock proof: before={before_warm:?} after={after_warm:?}"
+            );
+
+            // Late write into sealed chunk 2 invalidates projection immediately and across reopen.
+            let late_ts = BASE_NS + 2 * CHUNK_NS + 5 * PERIOD_NS;
+            rt.execute_query(&format!(
+                "INSERT INTO bench_ts (ts, device_id, val) VALUES ({late_ts}, 'dev_00', 42.0)"
+            ))
+            .expect("late insert into sealed chunk");
+            let res_late = rt
+                .execute_query(&format!(
+                    "SELECT COUNT(*) AS n FROM bench_ts WHERE ts >= {sealed_lo} AND ts <= {sealed_hi}"
+                ))
+                .expect("count after late insert");
+            assert_eq!(
+                res_late.result.records[0].get("n"),
+                Some(&Value::Integer(sealed_expected + 1))
+            );
+            rt.checkpoint().expect("checkpoint with stale sealed chunk");
+        }
+
+        // Phase 3: reopen after late write into sealed chunk must reject stale block and return exact count.
+        {
+            let rt = RedDBRuntime::with_options(opts).expect("reopen phase 3");
+            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                .expect("disable result cache");
+            let res_reopen = rt
+                .execute_query(&format!(
+                    "SELECT COUNT(*) AS n FROM bench_ts WHERE ts >= {sealed_lo} AND ts <= {sealed_hi}"
+                ))
+                .expect("count after reopen with late write");
+            assert_eq!(
+                res_reopen.result.records[0].get("n"),
+                Some(&Value::Integer(sealed_expected + 1))
             );
         }
     }

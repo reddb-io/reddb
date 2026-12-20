@@ -418,6 +418,25 @@ pub(crate) struct SqlProjection {
     pub rows: u64,
     pub sum_exact: bool,
     pub blocks: Vec<std::sync::Weak<SealedColumnBlock>>,
+    /// Half-open `[start_ns, end_ns_exclusive)` windows of chunks that are NOT
+    /// covered by `blocks` (such as an active open tail chunk left unsealed by
+    /// `seal_hypertable_chunks_for_checkpoint`). Empty when all chunks are sealed.
+    pub unsealed_windows: Vec<(u64, u64)>,
+}
+
+impl SqlProjection {
+    /// True when the inclusive query range `[start_ns, end_ns]` does not
+    /// intersect any unsealed chunk window, proving every matching row in this
+    /// immutable snapshot resides inside `self.blocks`.
+    #[inline]
+    pub(crate) fn range_covered_by_sealed_blocks(&self, start_ns: u64, end_ns: u64) -> bool {
+        if self.unsealed_windows.is_empty() || start_ns > end_ns {
+            return true;
+        }
+        !self.unsealed_windows.iter().any(|&(u_start, u_end_excl)| {
+            u_start < u_end_excl && start_ns < u_end_excl && end_ns >= u_start
+        })
+    }
 }
 
 impl std::fmt::Debug for HypertableRegistry {

@@ -30,7 +30,7 @@ pub(crate) use reddb_engine::query::runtime::aggregation::{
 };
 use reddb_engine::query::runtime::text::RegexCache;
 
-use super::filter_compiled::{classify_field, EntityColumnResolver};
+use super::filter_compiled::{classify_field, classify_field_with_schema, EntityColumnResolver};
 use crate::api::{RedDBError, RedDBResult};
 use crate::runtime::join_filter::{
     eval_projection_value_with_db, evaluate_aggregate_filter_with_db,
@@ -668,10 +668,11 @@ fn aggregate_rows(
     // See `runtime/query_exec/filter_compiled.rs` for the algorithm
     // and `runtime/query_exec/table.rs` for the canonical scan-path
     // wire-up.
+    let inferred_schema = declared_table.then(|| manager.column_schema()).flatten();
     let compiled_filter = effective_filter.as_ref().map(|filter| {
         use super::filter_compiled::CompiledEntityFilter;
-        if let Some(schema) = declared_table.then(|| manager.column_schema()).flatten() {
-            CompiledEntityFilter::compile_with_schema(filter, table_name, table_alias, &schema)
+        if let Some(ref schema) = inferred_schema {
+            CompiledEntityFilter::compile_with_schema(filter, table_name, table_alias, schema)
         } else {
             CompiledEntityFilter::compile(filter, table_name, table_alias)
         }
@@ -696,7 +697,12 @@ fn aggregate_rows(
                 }
                 match &expr.expression {
                     Expr::Column { field, .. } => {
-                        let kind = classify_field(field, table_name, table_alias);
+                        let kind = match inferred_schema.as_deref() {
+                            Some(schema) => {
+                                classify_field_with_schema(field, table_name, table_alias, schema)
+                            }
+                            None => classify_field(field, table_name, table_alias),
+                        };
                         if matches!(
                             kind,
                             super::filter_compiled::EntityFieldKind::DocumentPath(_)
@@ -730,7 +736,12 @@ fn aggregate_rows(
                 };
                 match args.first() {
                     Some(Projection::Field(field, _)) => {
-                        let kind = classify_field(field, table_name, table_alias);
+                        let kind = match inferred_schema.as_deref() {
+                            Some(schema) => {
+                                classify_field_with_schema(field, table_name, table_alias, schema)
+                            }
+                            None => classify_field(field, table_name, table_alias),
+                        };
                         if matches!(
                             kind,
                             super::filter_compiled::EntityFieldKind::DocumentPath(_)
@@ -746,7 +757,12 @@ fn aggregate_rows(
                             table: String::new(),
                             column: col.clone(),
                         };
-                        let kind = classify_field(&field, table_name, table_alias);
+                        let kind = match inferred_schema.as_deref() {
+                            Some(schema) => {
+                                classify_field_with_schema(&field, table_name, table_alias, schema)
+                            }
+                            None => classify_field(&field, table_name, table_alias),
+                        };
                         if matches!(
                             kind,
                             super::filter_compiled::EntityFieldKind::DocumentPath(_)
@@ -1020,7 +1036,7 @@ fn aggregate_rows(
             }};
         }
 
-        if !declared_schema {
+        if !declared_schema && entity_may_contain_secret(entity) {
             if let Some(record) = get_or_make_record!() {
                 let mut discovered = false;
                 for column in record.column_names() {
@@ -4001,6 +4017,37 @@ fn build_fast_numeric_agg_output(
     }
 }
 
+/// Zero-allocation conservative check for whether an untyped entity could
+/// introduce a `Value::Secret` column when materialized into a `UnifiedRecord`.
+///
+/// Ordinary schemaless tables and `CREATE HYPERTABLE` rows store plain typed
+/// values in `row.columns` / `row.named` with no `RDOC` binary body, so this
+/// avoids materializing a full `UnifiedRecord` + `HashMap` on every scanned row.
+#[inline]
+fn entity_may_contain_secret(entity: &crate::storage::UnifiedEntity) -> bool {
+    match &entity.data {
+        crate::storage::EntityData::Row(row) => {
+            if row.columns.iter().any(|v| matches!(v, Value::Secret(_))) {
+                return true;
+            }
+            if row
+                .named
+                .as_ref()
+                .is_some_and(|m| m.values().any(|v| matches!(v, Value::Secret(_))))
+            {
+                return true;
+            }
+            matches!(
+                row.get_field("body"),
+                Some(Value::Json(bytes))
+                    if bytes.starts_with(reddb_types::document_body_codec::MAGIC)
+            )
+        }
+        crate::storage::EntityData::TimeSeries(_) => false,
+        _ => true,
+    }
+}
+
 pub(crate) fn is_scalar_count_query(query: &TableQuery) -> bool {
     effective_table_group_by_exprs(query).is_empty()
         && matches!(effective_table_projections(query).as_slice(),
@@ -4053,6 +4100,9 @@ fn columnar_range_state(
         }
         _ => return Ok(None),
     };
+    if !proof.range_covered_by_sealed_blocks(start, end) {
+        return Ok(None);
+    }
     let mut need_sum = false;
     for projection in projections {
         let Projection::Function(name, args) = projection else {
