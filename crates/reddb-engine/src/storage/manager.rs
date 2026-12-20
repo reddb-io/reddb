@@ -19,8 +19,9 @@ pub use backing::{BackingRefusal, BackingReservation, CleanBackingCut, PagedEnti
 mod graph_index_merge;
 
 use parking_lot::RwLock;
+use std::cell::UnsafeCell;
 use std::collections::{BTreeSet, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 use super::entity::{EntityId, EntityKind, UnifiedEntity};
@@ -198,7 +199,7 @@ struct PhysicalRootCacheEntry {
 /// release retired payloads; a later sweep revisits any replacement segments.
 #[doc(hidden)]
 pub struct PhysicalScanCursor {
-    sources: Vec<(Weak<RwLock<GrowingSegment>>, SegmentScanCursor)>,
+    sources: Vec<(Weak<ShardedRwLock<GrowingSegment>>, SegmentScanCursor)>,
     source: usize,
 }
 
@@ -206,6 +207,63 @@ pub struct PhysicalScanCursor {
 struct MetadataExpiryIndex {
     by_deadline: BTreeSet<(u64, EntityId)>,
     by_entity: HashMap<EntityId, u64>,
+}
+
+/// `RwLock<MetadataExpiryIndex>` paired with a lock-free `AtomicUsize` count
+/// synchronized automatically on every write-guard drop so hot point-read
+/// paths check `scheduled_metadata_expiry_count() == 0` with zero locks (`M-14`).
+#[derive(Default)]
+struct TrackedMetadataExpiry {
+    inner: RwLock<MetadataExpiryIndex>,
+    count: AtomicUsize,
+}
+
+struct TrackedMetadataExpiryWriteGuard<'a> {
+    guard: parking_lot::RwLockWriteGuard<'a, MetadataExpiryIndex>,
+    count: &'a AtomicUsize,
+}
+
+impl std::ops::Deref for TrackedMetadataExpiryWriteGuard<'_> {
+    type Target = MetadataExpiryIndex;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for TrackedMetadataExpiryWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for TrackedMetadataExpiryWriteGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.count
+            .store(self.guard.by_entity.len(), Ordering::Release);
+    }
+}
+
+impl TrackedMetadataExpiry {
+    #[inline]
+    fn read(&self) -> parking_lot::RwLockReadGuard<'_, MetadataExpiryIndex> {
+        self.inner.read()
+    }
+
+    #[inline]
+    fn write(&self) -> TrackedMetadataExpiryWriteGuard<'_> {
+        TrackedMetadataExpiryWriteGuard {
+            guard: self.inner.write(),
+            count: &self.count,
+        }
+    }
+
+    #[inline]
+    fn scheduled_count(&self) -> usize {
+        self.count.load(Ordering::Acquire)
+    }
 }
 
 impl MetadataExpiryIndex {
@@ -228,10 +286,6 @@ impl MetadataExpiryIndex {
             .map(|(_, entity_id)| *entity_id)
             .take(limit)
             .collect()
-    }
-
-    fn scheduled_count(&self) -> usize {
-        self.by_entity.len()
     }
 
     fn entries(&self) -> Vec<(u64, EntityId)> {
@@ -344,6 +398,232 @@ impl<T> std::ops::Deref for CachePadded<T> {
     }
 }
 
+/// Number of 128-byte-padded reader lock slots inside [`ShardedRwLock`].
+/// Eliminates cross-core MESI cache-line bouncing across 2..=16 concurrent
+/// reader threads on read-mostly segment structures (`M-14`).
+const SHARDED_RWLOCK_SLOTS: usize = 16;
+
+static NEXT_SHARDED_RWLOCK_THREAD_SLOT: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn sharded_rwlock_thread_slot() -> usize {
+    thread_local! {
+        static SLOT: usize = NEXT_SHARDED_RWLOCK_THREAD_SLOT.fetch_add(1, Ordering::Relaxed)
+            & (SHARDED_RWLOCK_SLOTS - 1);
+    }
+    SLOT.with(|s| *s)
+}
+
+#[repr(align(128))]
+struct PaddedReadSlot(RwLock<()>);
+
+/// Reader-sharded `RwLock` with 16 cache-line-pair-padded (`#[repr(align(128))]`)
+/// reader slots. Readers only touch their own thread-assigned 128-byte cache line
+/// (zero cross-core coherence traffic); writers acquire all 16 slots in strict
+/// ascending order `0..16` (deadlock-free, strictly mutually exclusive).
+struct ShardedRwLock<T> {
+    slots: [PaddedReadSlot; SHARDED_RWLOCK_SLOTS],
+    data: UnsafeCell<T>,
+}
+
+// SAFETY: Synchronizes shared `&T` access via per-slot read guards and exclusive
+// `&mut T` access via all-slot write guards, matching `parking_lot::RwLock<T>`.
+unsafe impl<T: Send> Send for ShardedRwLock<T> {}
+unsafe impl<T: Send + Sync> Sync for ShardedRwLock<T> {}
+
+struct ShardedRwLockReadGuard<'a, T> {
+    _guard: parking_lot::RwLockReadGuard<'a, ()>,
+    data: &'a T,
+}
+
+impl<T> std::ops::Deref for ShardedRwLockReadGuard<'_, T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.data
+    }
+}
+
+struct ShardedRwLockWriteGuard<'a, T> {
+    _guards: [parking_lot::RwLockWriteGuard<'a, ()>; SHARDED_RWLOCK_SLOTS],
+    data: &'a mut T,
+}
+
+impl<T> std::ops::Deref for ShardedRwLockWriteGuard<'_, T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.data
+    }
+}
+
+impl<T> std::ops::DerefMut for ShardedRwLockWriteGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.data
+    }
+}
+
+impl<T> ShardedRwLock<T> {
+    fn new(value: T) -> Self {
+        Self {
+            slots: std::array::from_fn(|_| PaddedReadSlot(RwLock::new(()))),
+            data: UnsafeCell::new(value),
+        }
+    }
+
+    #[inline]
+    fn read(&self) -> ShardedRwLockReadGuard<'_, T> {
+        let guard = self.slots[sharded_rwlock_thread_slot()].0.read_recursive();
+        // SAFETY: Holding any slot's read guard excludes all writers.
+        ShardedRwLockReadGuard {
+            _guard: guard,
+            data: unsafe { &*self.data.get() },
+        }
+    }
+
+    #[inline]
+    fn read_recursive(&self) -> ShardedRwLockReadGuard<'_, T> {
+        self.read()
+    }
+
+    #[inline]
+    fn get_mut(&mut self) -> &mut T {
+        self.data.get_mut()
+    }
+
+    #[inline]
+    fn try_read(&self) -> Option<ShardedRwLockReadGuard<'_, T>> {
+        let guard = self.slots[sharded_rwlock_thread_slot()]
+            .0
+            .try_read_recursive()?;
+        // SAFETY: Holding any slot's read guard excludes all writers.
+        Some(ShardedRwLockReadGuard {
+            _guard: guard,
+            data: unsafe { &*self.data.get() },
+        })
+    }
+
+    #[inline]
+    fn try_read_recursive(&self) -> Option<ShardedRwLockReadGuard<'_, T>> {
+        self.try_read()
+    }
+
+    #[inline]
+    fn write(&self) -> ShardedRwLockWriteGuard<'_, T> {
+        let guards = std::array::from_fn(|i| self.slots[i].0.write());
+        // SAFETY: Holding all 16 write guards in ascending order guarantees
+        // exclusive access against all readers and all other writers.
+        ShardedRwLockWriteGuard {
+            _guards: guards,
+            data: unsafe { &mut *self.data.get() },
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn try_write(&self) -> Option<ShardedRwLockWriteGuard<'_, T>> {
+        let mut acquired: [Option<parking_lot::RwLockWriteGuard<'_, ()>>; SHARDED_RWLOCK_SLOTS] =
+            std::array::from_fn(|_| None);
+        for (i, slot) in self.slots.iter().enumerate() {
+            match slot.0.try_write() {
+                Some(guard) => acquired[i] = Some(guard),
+                None => return None,
+            }
+        }
+        let guards = acquired.map(|g| g.expect("all slots acquired"));
+        // SAFETY: Holding all 16 write guards guarantees exclusive access.
+        Some(ShardedRwLockWriteGuard {
+            _guards: guards,
+            data: unsafe { &mut *self.data.get() },
+        })
+    }
+}
+
+impl UnifiedSegment for Arc<ShardedRwLock<GrowingSegment>> {
+    fn id(&self) -> SegmentId {
+        self.read().id()
+    }
+
+    fn state(&self) -> SegmentState {
+        self.read().state()
+    }
+
+    fn collection(&self) -> &str {
+        "unknown"
+    }
+
+    fn stats(&self) -> super::segment::SegmentStats {
+        self.read().stats()
+    }
+
+    fn entity_count(&self) -> usize {
+        self.read().entity_count()
+    }
+
+    fn contains(&self, id: EntityId) -> bool {
+        self.read().contains(id)
+    }
+
+    fn get(&self, _id: EntityId) -> Option<&UnifiedEntity> {
+        None
+    }
+
+    fn get_mut(&mut self, _id: EntityId) -> Option<&mut UnifiedEntity> {
+        None
+    }
+
+    fn insert(&mut self, entity: UnifiedEntity) -> Result<EntityId, SegmentError> {
+        self.write().insert(entity)
+    }
+
+    fn update(&mut self, entity: UnifiedEntity) -> Result<(), SegmentError> {
+        self.write().update(entity)
+    }
+
+    fn update_hot(
+        &mut self,
+        entity: UnifiedEntity,
+        modified_columns: &[String],
+    ) -> Result<(), SegmentError> {
+        self.write().update_hot(entity, modified_columns)
+    }
+
+    fn delete(&mut self, id: EntityId) -> Result<bool, SegmentError> {
+        self.write().delete(id)
+    }
+
+    fn get_metadata(&self, id: EntityId) -> Option<Metadata> {
+        self.read().get_metadata(id)
+    }
+
+    fn set_metadata(&mut self, id: EntityId, metadata: Metadata) -> Result<(), SegmentError> {
+        self.write().set_metadata(id, metadata)
+    }
+
+    fn seal(&mut self) -> Result<(), SegmentError> {
+        self.write().seal()
+    }
+
+    fn should_seal(&self, config: &SegmentConfig) -> bool {
+        self.read().should_seal(config)
+    }
+
+    fn iter(&self) -> Box<dyn Iterator<Item = &UnifiedEntity> + '_> {
+        Box::new(std::iter::empty())
+    }
+
+    fn iter_kind(&self, _kind_filter: &str) -> Box<dyn Iterator<Item = &UnifiedEntity> + '_> {
+        Box::new(std::iter::empty())
+    }
+
+    fn filter_metadata(&self, filters: &[(String, MetadataFilter)]) -> Vec<EntityId> {
+        self.read().filter_metadata(filters)
+    }
+}
+
 /// Number of primary-key hash stripes for single-row constraint admission.
 /// Power of two so stripe selection is a single bitmask after hashing.
 pub const ROW_CONSTRAINT_STRIPES: usize = 64;
@@ -376,12 +656,13 @@ pub struct SegmentManager {
     /// acquisition per row (from 4 lock ops per insert → 2).
     total_entities_atomic: CachePadded<AtomicU64>,
     sealed_row_count: Arc<parking_lot::Mutex<super::segment::SealedRowCount>>,
-    /// Currently active growing segment (cache-line isolated from write counters)
-    growing: CachePadded<RwLock<Option<Arc<RwLock<GrowingSegment>>>>>,
-    /// Sealed segments (immutable, queryable)
-    sealed: CachePadded<RwLock<Vec<Arc<RwLock<GrowingSegment>>>>>,
+    /// Currently active growing segment (reader-sharded to eliminate cross-core
+    /// MESI cache-line bouncing on concurrent point reads).
+    growing: ShardedRwLock<Option<Arc<ShardedRwLock<GrowingSegment>>>>,
+    /// Sealed segments (immutable, queryable, reader-sharded).
+    sealed: ShardedRwLock<Vec<Arc<ShardedRwLock<GrowingSegment>>>>,
     /// Retired sources still owned by readers. Weak handles never prolong payload lifetime.
-    retired: RwLock<Vec<Weak<RwLock<GrowingSegment>>>>,
+    retired: RwLock<Vec<Weak<ShardedRwLock<GrowingSegment>>>>,
     /// Payload and resident bytes of the last sample `memory_usage` could
     /// take without waiting for a lock.
     memory_sample: (AtomicU64, AtomicU64),
@@ -398,7 +679,7 @@ pub struct SegmentManager {
     /// Absolute deadlines derived from per-entity TTL metadata. Current paged
     /// files persist this projection in their resume trailer; older files
     /// rebuild it in bounded maintenance ticks. Sweeps are O(log N + batch).
-    metadata_expiry: RwLock<MetadataExpiryIndex>,
+    metadata_expiry: TrackedMetadataExpiry,
     /// False only while an older paged generation is being inventoried in
     /// bounded background ticks. New stores and versioned resume projections
     /// start complete, including the empty case.
@@ -406,6 +687,9 @@ pub struct SegmentManager {
     /// Shared column schema: column_name → index in Vec<Value>.
     /// Populated on first bulk_insert. Enables columnar storage (Vec instead of HashMap per row).
     column_schema: RwLock<Option<Arc<Vec<String>>>>,
+    /// Monotonic epoch incremented whenever `column_schema` changes so fast-path
+    /// point lookups can validate their cached schema Arc with one atomic load.
+    schema_epoch: CachePadded<AtomicU64>,
     // A bounded set of exact named-row shapes. Dynamic collections have no
     // declared schema; sharing their names must not invent a table contract.
     recovery_row_schemas: RwLock<Vec<Arc<Vec<String>>>>,
@@ -455,16 +739,17 @@ impl SegmentManager {
             next_row_id: CachePadded::new(AtomicU64::new(1)),
             total_entities_atomic: CachePadded::new(AtomicU64::new(0)),
             sealed_row_count: Default::default(),
-            growing: CachePadded::new(RwLock::new(None)),
-            sealed: CachePadded::new(RwLock::new(Vec::new())),
+            growing: ShardedRwLock::new(None),
+            sealed: ShardedRwLock::new(Vec::new()),
             retired: RwLock::new(Vec::new()),
             memory_sample: (AtomicU64::new(0), AtomicU64::new(0)),
             archived: RwLock::new(Vec::new()),
             entity_segment: RwLock::new(HashMap::new()),
             live_row_version_hints: RwLock::new(HashMap::new()),
-            metadata_expiry: RwLock::new(MetadataExpiryIndex::default()),
+            metadata_expiry: TrackedMetadataExpiry::default(),
             metadata_expiry_projection_ready: AtomicBool::new(true),
             column_schema: RwLock::new(None),
+            schema_epoch: CachePadded::new(AtomicU64::new(0)),
             recovery_row_schemas: RwLock::new(Vec::new()),
             stats: RwLock::new(ManagerStats::default()),
             consolidation: RwLock::new(None),
@@ -507,12 +792,19 @@ impl SegmentManager {
         let cols: Vec<String> = named.keys().cloned().collect();
         let arc = Arc::new(cols);
         *self.column_schema.write() = Some(Arc::clone(&arc));
+        self.schema_epoch.fetch_add(1, Ordering::Release);
         arc
     }
 
     /// Get the column schema if it exists.
     pub fn column_schema(&self) -> Option<Arc<Vec<String>>> {
         self.column_schema.read().clone()
+    }
+
+    /// Lock-free monotonic epoch for `column_schema` validation on point reads.
+    #[inline]
+    pub fn column_schema_epoch(&self) -> u64 {
+        self.schema_epoch.load(Ordering::Acquire)
     }
 
     // Positional file records omit the shared column names. Restore them on
@@ -547,6 +839,7 @@ impl SegmentManager {
         let mut schema = self.column_schema.write();
         if schema.is_none() {
             *schema = Some(Arc::new(columns));
+            self.schema_epoch.fetch_add(1, Ordering::Release);
         }
     }
 
@@ -667,8 +960,9 @@ impl SegmentManager {
                 add(&run.merged);
             }
         }
-        let mut bookkeeping =
-            (retired.capacity() * std::mem::size_of::<Weak<RwLock<GrowingSegment>>>()) as u64;
+        let mut bookkeeping = (retired.capacity()
+            * std::mem::size_of::<Weak<ShardedRwLock<GrowingSegment>>>())
+            as u64;
         if let Some(run) = consolidation.as_ref() {
             bookkeeping = bookkeeping
                 .saturating_add(
@@ -775,7 +1069,18 @@ impl SegmentManager {
     /// Concurrent writers each clone the `Arc` under a shared read lock, then compete
     /// on the segment's own write lock. This eliminates the global write-lock serialisation
     /// that previously throttled concurrent inserts to ~238 ops/s.
-    fn get_or_create_growing(&self) -> Arc<RwLock<GrowingSegment>> {
+    /// Atomically reserve `n` contiguous sequence numbers on the active growing
+    /// segment so parallel multi-row batch inserts can pre-assign `sequence_id`
+    /// and pre-serialize WAL records outside segment and publication locks (M-14).
+    pub fn reserve_sequence_range(&self, n: u64) -> u64 {
+        let seg = self.get_or_create_growing();
+        let start = seg.read().reserve_sequence_range(n);
+        self.next_sequence_id
+            .fetch_max(start.saturating_add(n), Ordering::Relaxed);
+        start
+    }
+
+    fn get_or_create_growing(&self) -> Arc<ShardedRwLock<GrowingSegment>> {
         // Common case: segment already exists — shared read lock, zero contention.
         {
             let growing = self.growing.read();
@@ -797,7 +1102,7 @@ impl SegmentManager {
             segment.set_track_checkpoint_mutations(false);
         }
         segment.restore_sequence_id_next(self.next_sequence_id.load(Ordering::SeqCst));
-        let segment_arc = Arc::new(RwLock::new(segment));
+        let segment_arc = Arc::new(ShardedRwLock::new(segment));
         *growing = Some(Arc::clone(&segment_arc));
 
         self.emit(LifecycleEvent::SegmentCreated(id));
@@ -1079,9 +1384,25 @@ impl SegmentManager {
 
     /// Turbo bulk insert — single lock acquisition for the entire batch.
     /// Skips bloom filter and cross-ref indexing for maximum speed.
-    pub fn bulk_insert(
+    pub fn bulk_insert(&self, entities: Vec<UnifiedEntity>) -> Result<Vec<EntityId>, SegmentError> {
+        self.bulk_insert_with_mode(entities, false)
+    }
+
+    /// Parallel-prep bulk insert: entities already carry pre-allocated
+    /// `EntityId`, `row_id`, and `sequence_id` (from `reserve_sequence_range`)
+    /// and pre-normalized columnar rows so WAL records could be serialized
+    /// outside all locks (M-14).
+    pub fn bulk_insert_preserving_sequence(
+        &self,
+        entities: Vec<UnifiedEntity>,
+    ) -> Result<Vec<EntityId>, SegmentError> {
+        self.bulk_insert_with_mode(entities, true)
+    }
+
+    fn bulk_insert_with_mode(
         &self,
         mut entities: Vec<UnifiedEntity>,
+        preserve_sequence: bool,
     ) -> Result<Vec<EntityId>, SegmentError> {
         // Reject the complete cold batch before publishing any of it.
         if self.has_backing() {
@@ -1158,7 +1479,11 @@ impl SegmentManager {
         let segment_arc = self.get_or_create_growing();
         let mut segment = segment_arc.write();
         // Single call to GrowingSegment.bulk_insert (one lock, no bloom/cross-refs)
-        let ids = segment.bulk_insert(entities)?;
+        let ids = if preserve_sequence {
+            segment.bulk_insert_preserving_sequence(entities)?
+        } else {
+            segment.bulk_insert(entities)?
+        };
 
         // Skip entity-segment mapping for bulk inserts (saves ~56 bytes/entity).
         // The get() method scans growing+sealed segments directly.
@@ -1257,7 +1582,7 @@ impl SegmentManager {
                 sealed.len() + usize::from(growing.is_some())
             };
             let bytes = count.saturating_mul(std::mem::size_of::<(
-                Arc<RwLock<GrowingSegment>>,
+                Arc<ShardedRwLock<GrowingSegment>>,
                 GraphIndexCursor,
             )>());
             admit(bytes.saturating_sub(admitted))?;
@@ -1469,7 +1794,7 @@ impl SegmentManager {
         None
     }
 
-    fn find_sealed_segment_arc(&self, id: EntityId) -> Option<Arc<RwLock<GrowingSegment>>> {
+    fn find_sealed_segment_arc(&self, id: EntityId) -> Option<Arc<ShardedRwLock<GrowingSegment>>> {
         let sealed = self.sealed.read();
         sealed
             .iter()
@@ -2095,7 +2420,7 @@ impl SegmentManager {
 
     /// Number of entities carrying a valid absolute or relative TTL deadline.
     pub fn scheduled_metadata_expiry_count(&self) -> usize {
-        self.metadata_expiry.read().scheduled_count()
+        self.metadata_expiry.scheduled_count()
     }
 
     pub fn metadata_expiry_entries(&self) -> Vec<(u64, EntityId)> {
@@ -2123,7 +2448,7 @@ impl SegmentManager {
     }
 
     pub fn remove_metadata_expiry_batch(&self, entity_ids: &[EntityId]) {
-        if entity_ids.is_empty() || self.metadata_expiry.read().scheduled_count() == 0 {
+        if entity_ids.is_empty() || self.metadata_expiry.scheduled_count() == 0 {
             return;
         }
         let mut expiry = self.metadata_expiry.write();
@@ -2620,7 +2945,7 @@ impl SegmentManager {
             }
             sealed.iter().chain(growing.iter()).cloned().collect()
         };
-        let scan = |segments: &[Arc<RwLock<GrowingSegment>>]| {
+        let scan = |segments: &[Arc<ShardedRwLock<GrowingSegment>>]| {
             let mut counts = CountScan::default();
             for segment in segments {
                 let segment = segment.read();
@@ -3811,7 +4136,7 @@ impl SegmentManager {
         })
     }
 
-    fn sealed_segment(&self, id: SegmentId) -> Option<Arc<RwLock<GrowingSegment>>> {
+    fn sealed_segment(&self, id: SegmentId) -> Option<Arc<ShardedRwLock<GrowingSegment>>> {
         let sealed = self.sealed.read();
         sealed
             .iter()
@@ -3935,7 +4260,7 @@ impl SegmentManager {
         }
         let merged_bytes = run.merged.resident_bytes();
         run.merged.attach_count(&self.sealed_row_count);
-        let merged_arc = Arc::new(RwLock::new(run.merged));
+        let merged_arc = Arc::new(ShardedRwLock::new(run.merged));
 
         {
             let mut retired = self.retired.write();

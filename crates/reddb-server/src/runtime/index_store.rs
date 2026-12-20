@@ -2471,6 +2471,11 @@ pub struct RegisteredIndex {
 }
 
 impl RegisteredIndex {
+    #[inline]
+    pub(crate) fn is_hash(&self) -> bool {
+        matches!(self.method, IndexMethodKind::Hash)
+    }
+
     fn is_cron_on(&self, table: &str, column: &str) -> bool {
         self.collection == table
             && self.method == IndexMethodKind::Cron
@@ -2585,6 +2590,9 @@ pub struct IndexStore {
     /// Collections whose physical candidate artifacts are not authoritative.
     /// Reconciled from the catalog lifecycle outside query hot paths.
     non_queryable_collections: RwLock<HashSet<String>>,
+    /// Lock-free count of `non_queryable_collections` so point lookups skip the
+    /// `RwLock::read()` entirely when all collections are queryable (`M-14`).
+    non_queryable_count: AtomicUsize,
     lifecycle_transition: Mutex<()>,
     // Keep identities stable across DROP/recreate, including queued writers.
     // The memory sampler never takes a topology lock.
@@ -2748,7 +2756,7 @@ const INSERT_PUBLICATION_WAIT: std::time::Duration = std::time::Duration::from_m
 const UNSCOPED_MUTATION: &str = "\0unscoped";
 
 #[derive(Default)]
-struct CollectionMutationState {
+pub(crate) struct CollectionMutationState {
     active: AtomicUsize,
     generation: AtomicU64,
     /// Lock-free count of in-flight insert publications (`inserting.len()`),
@@ -2760,6 +2768,23 @@ struct CollectionMutationState {
     /// Condition variable signaled when an insert publication completes so
     /// `await_insert_publications` wakes in microseconds instead of sleeping.
     inserting_cv: parking_lot::Condvar,
+}
+
+impl CollectionMutationState {
+    #[inline]
+    pub(crate) fn is_active(&self) -> bool {
+        self.active.load(Ordering::SeqCst) != 0
+    }
+
+    #[inline]
+    pub(crate) fn has_pending_inserts(&self) -> bool {
+        self.inserting_count.load(Ordering::Acquire) != 0
+    }
+
+    #[inline]
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
 }
 
 impl Drop for IndexedMutationGuard<'_> {
@@ -2798,6 +2823,7 @@ impl IndexStore {
             has_paged_btrees: std::sync::atomic::AtomicBool::new(false),
             registry: RwLock::new(HashMap::new()),
             non_queryable_collections: RwLock::new(HashSet::new()),
+            non_queryable_count: AtomicUsize::new(0),
             lifecycle_transition: Mutex::new(()),
             topology: RwLock::new(HashMap::new()),
             indexed_mutations_active: AtomicUsize::new(0),
@@ -2822,6 +2848,7 @@ impl IndexStore {
         self.has_paged_btrees.store(false, Ordering::Release);
         self.registry.write().clear();
         self.non_queryable_collections.write().clear();
+        self.non_queryable_count.store(0, Ordering::Release);
         self.topology.write().clear();
         self.collection_mutations.write().clear();
     }
@@ -3016,7 +3043,25 @@ impl IndexStore {
         self.indexed_mutation_generation.load(Ordering::SeqCst)
     }
 
+    /// Pre-resolve `(collection_state, unscoped_state)` `Arc` handles once per
+    /// cached plan so hot point reads never touch `collection_mutations.read()` (`M-14`).
+    pub(crate) fn collection_mutation_handles(
+        &self,
+        collection: &str,
+    ) -> (
+        std::sync::Arc<CollectionMutationState>,
+        std::sync::Arc<CollectionMutationState>,
+    ) {
+        (
+            self.collection_mutation_state(collection),
+            self.collection_mutation_state(UNSCOPED_MUTATION),
+        )
+    }
+
     pub(crate) fn collection_indexes_queryable(&self, collection: &str) -> bool {
+        if self.non_queryable_count.load(Ordering::Acquire) == 0 {
+            return true;
+        }
         !self.non_queryable_collections.read().contains(collection)
     }
 
@@ -3025,9 +3070,9 @@ impl IndexStore {
     }
 
     pub(crate) fn mark_collection_non_queryable(&self, collection: &str) {
-        self.non_queryable_collections
-            .write()
-            .insert(collection.to_string());
+        let mut set = self.non_queryable_collections.write();
+        set.insert(collection.to_string());
+        self.non_queryable_count.store(set.len(), Ordering::Release);
     }
 
     pub(crate) fn replace_non_queryable_collections(
@@ -3040,6 +3085,8 @@ impl IndexStore {
             return false;
         }
         *current = next;
+        self.non_queryable_count
+            .store(current.len(), Ordering::Release);
         true
     }
 

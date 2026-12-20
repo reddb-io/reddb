@@ -616,6 +616,12 @@ impl RedDBRuntime {
                 fast_point_lookup_cache: parking_lot::RwLock::new(HashMap::new()),
                 fast_range_limit_cache: parking_lot::RwLock::new(HashMap::new()),
                 fast_param_insert_cache: parking_lot::RwLock::new(HashMap::new()),
+                fast_param_update_cache: parking_lot::RwLock::new(HashMap::new()),
+                runtime_cache_id: {
+                    static NEXT_RUNTIME_CACHE_ID: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(1);
+                    NEXT_RUNTIME_CACHE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                },
                 result_blob_cache,
                 result_cache_format_lock: parking_lot::Mutex::new(()),
                 result_blob_promotion: parking_lot::Mutex::new(()),
@@ -649,6 +655,7 @@ impl RedDBRuntime {
                 config_registry: Arc::new(crate::auth::registry::ConfigRegistry::new()),
                 ec_worker: crate::ec::worker::EcWorker::new(),
                 auth_store: parking_lot::RwLock::new(None),
+                auth_store_present: std::sync::atomic::AtomicBool::new(false),
                 oauth_validator: parking_lot::RwLock::new(None),
                 #[cfg(not(target_family = "wasm"))]
                 browser_token_authority: parking_lot::RwLock::new(None),
@@ -686,6 +693,7 @@ impl RedDBRuntime {
                 }),
                 rls_policies: parking_lot::RwLock::new(HashMap::new()),
                 rls_enabled_tables: parking_lot::RwLock::new(HashSet::new()),
+                rls_enabled_count: std::sync::atomic::AtomicUsize::new(0),
                 rls_requires_policy: parking_lot::RwLock::new(HashSet::new()),
                 foreign_tables: Arc::new(crate::storage::fdw::ForeignTableRegistry::with_builtins()),
                 pending_tombstones: parking_lot::RwLock::new(HashMap::new()),
@@ -1955,6 +1963,9 @@ impl RedDBRuntime {
     pub fn set_auth_store(&self, store: Arc<crate::auth::store::AuthStore>) {
         *store.credential_registry.write() = self.persistent_credential_registry();
         *self.inner.auth_store.write() = Some(store);
+        self.inner
+            .auth_store_present
+            .store(true, std::sync::atomic::Ordering::Release);
         // Layer `red.config` over the environment-only settings the store
         // was built with.
         self.reload_login_settings();

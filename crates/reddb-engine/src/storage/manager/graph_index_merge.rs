@@ -7,7 +7,7 @@ use std::collections::BinaryHeap;
 // Bound each source/key read-ahead independently of its incident degree.
 const GRAPH_MERGE_BATCH_SIZE: usize = 32;
 
-type GraphSource = (usize, Arc<RwLock<GrowingSegment>>);
+type GraphSource = (usize, Arc<ShardedRwLock<GrowingSegment>>);
 type GraphHead = Reverse<(EntityId, usize, usize)>;
 
 struct GraphIndexMergeStream {

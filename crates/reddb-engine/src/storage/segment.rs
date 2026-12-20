@@ -576,6 +576,17 @@ pub(super) struct SealedRowCount {
     pub(super) xid_range: Option<(u64, u64)>,
 }
 
+/// Contiguous ID range appended into `GrowingSegment::flat_entities` when
+/// parallel multi-row batch inserts arrive slightly out of ID-reservation order.
+#[derive(Clone, Copy, Debug)]
+struct FlatIdRun {
+    base_entity_id: u64,
+    flat_offset: usize,
+    len: usize,
+}
+
+const FLAT_ID_RUNS_MAX: usize = 256;
+
 /// Growing segment implementation (in-memory, writable)
 pub struct GrowingSegment {
     /// Segment ID
@@ -600,8 +611,15 @@ pub struct GrowingSegment {
     /// Compact 32-byte SoA visibility/bloom headers mirroring `flat_entities`
     /// in strict lockstep (2 headers per 64 B L1 cache line, 2048 rows = 64 KiB L2).
     flat_headers: Vec<FlatRowHeader>,
-    /// Base entity ID for flat_entities (flat_entities[0].id == base_entity_id)
+    /// Base entity ID for the primary contiguous prefix of `flat_entities`.
     base_entity_id: u64,
+    /// Length of the primary contiguous prefix starting at `base_entity_id`.
+    flat_main_len: usize,
+    /// Additional sorted contiguous ID runs appended to `flat_entities` when
+    /// parallel multi-row batch writers commit out of ID-reservation order (M-14).
+    flat_runs: Vec<FlatIdRun>,
+    /// Index inside `flat_runs` of the run currently ending at `flat_entities.len()`.
+    flat_tail_run_idx: Option<usize>,
     /// Whether flat storage is active (bulk insert mode)
     use_flat: bool,
     /// Deleted entity IDs (tombstones)
@@ -951,6 +969,9 @@ impl GrowingSegment {
             flat_entities: Vec::new(),
             flat_headers: Vec::new(),
             base_entity_id: 0,
+            flat_main_len: 0,
+            flat_runs: Vec::new(),
+            flat_tail_run_idx: None,
             use_flat: false,
             deleted: HashMap::new(),
             metadata: MetadataStorage::new(),
@@ -993,6 +1014,13 @@ impl GrowingSegment {
     /// Get next sequence number
     fn next_sequence(&self) -> u64 {
         self.sequence.fetch_add(1, Ordering::SeqCst)
+    }
+
+    /// Atomically reserve a contiguous range of `n` sequence numbers so
+    /// parallel multi-row batch writers can pre-assign `sequence_id` and
+    /// pre-serialize WAL records outside segment and publication locks (M-14).
+    pub fn reserve_sequence_range(&self, n: u64) -> u64 {
+        self.sequence.fetch_add(n, Ordering::Relaxed)
     }
 
     pub fn set_track_checkpoint_mutations(&mut self, enabled: bool) {
@@ -1066,28 +1094,50 @@ impl GrowingSegment {
                 * (std::mem::size_of::<(EntityId, u64)>() + 16)
     }
 
+    /// Resolve `id` to its index in `flat_entities`, covering both the primary
+    /// sequential run (`base_entity_id..base_entity_id + flat_main_len`) and
+    /// any out-of-order contiguous batch runs in `flat_runs`.
+    #[inline]
+    fn flat_index(&self, id: EntityId) -> Option<usize> {
+        if !self.use_flat {
+            return None;
+        }
+        let raw = id.raw();
+        if raw >= self.base_entity_id {
+            let off = (raw - self.base_entity_id) as usize;
+            let main_len = if self.flat_runs.is_empty() {
+                self.flat_entities.len()
+            } else {
+                self.flat_main_len
+            };
+            if off < main_len && self.flat_entities[off].id == id {
+                return Some(off);
+            }
+        }
+        if !self.flat_runs.is_empty() {
+            let pos = self.flat_runs.partition_point(|r| r.base_entity_id <= raw);
+            if pos > 0 {
+                let run = self.flat_runs[pos - 1];
+                let off = (raw - run.base_entity_id) as usize;
+                if off < run.len {
+                    let idx = run.flat_offset + off;
+                    if self.flat_entities.get(idx).is_some_and(|e| e.id == id) {
+                        return Some(idx);
+                    }
+                }
+            }
+        }
+        None
+    }
+
     fn has_live_entity(&self, id: EntityId) -> bool {
         if self.deleted.contains_key(&id) {
             return false;
         }
-        if self.use_flat {
-            let raw = id.raw();
-            if raw >= self.base_entity_id {
-                let idx = (raw - self.base_entity_id) as usize;
-                if self
-                    .flat_entities
-                    .get(idx)
-                    .is_some_and(|entity| entity.id == id)
-                {
-                    return true;
-                }
-            }
-            // Same fallback as `get()` — entities added via `insert()`
-            // after flat mode was initialized live only in the HashMap.
-            self.entities.contains_key(&id)
-        } else {
-            self.entities.contains_key(&id)
+        if self.flat_index(id).is_some() {
+            return true;
         }
+        self.entities.contains_key(&id)
     }
 
     fn update_existing_entity_in_place(
@@ -1141,43 +1191,25 @@ impl GrowingSegment {
         } else {
             self.row_count.unavailable = true;
         }
-        if self.use_flat {
-            let raw = entity.id.raw();
-            if raw >= self.base_entity_id {
-                let idx = (raw - self.base_entity_id) as usize;
-                if let Some(slot) = self
-                    .flat_entities
-                    .get_mut(idx)
-                    .filter(|slot| slot.id == entity.id)
-                {
-                    let snapshot = UpdateIndexSnapshot::from_entity(slot);
-                    let old_bytes = Self::estimate_entity_size(slot);
-                    slot.clone_from(entity);
-                    if let Some(hdr) = self.flat_headers.get_mut(idx) {
-                        *hdr = FlatRowHeader::from_entity(slot);
-                    }
-                    self.replace_entity_memory(old_bytes, Self::estimate_entity_size(entity));
-                    return Ok(snapshot);
-                }
+        if let Some(idx) = self.flat_index(entity.id) {
+            let slot = &mut self.flat_entities[idx];
+            let snapshot = UpdateIndexSnapshot::from_entity(slot);
+            let old_bytes = Self::estimate_entity_size(slot);
+            slot.clone_from(entity);
+            if let Some(hdr) = self.flat_headers.get_mut(idx) {
+                *hdr = FlatRowHeader::from_entity(slot);
             }
-            let Some(slot) = self.entities.get_mut(&entity.id) else {
-                return Err(SegmentError::NotFound(entity.id));
-            };
-            let snapshot = UpdateIndexSnapshot::from_entity(slot);
-            let old_bytes = Self::estimate_entity_size(slot);
-            slot.clone_from(entity);
             self.replace_entity_memory(old_bytes, Self::estimate_entity_size(entity));
-            Ok(snapshot)
-        } else {
-            let Some(slot) = self.entities.get_mut(&entity.id) else {
-                return Err(SegmentError::NotFound(entity.id));
-            };
-            let snapshot = UpdateIndexSnapshot::from_entity(slot);
-            let old_bytes = Self::estimate_entity_size(slot);
-            slot.clone_from(entity);
-            self.replace_entity_memory(old_bytes, Self::estimate_entity_size(entity));
-            Ok(snapshot)
+            return Ok(snapshot);
         }
+        let Some(slot) = self.entities.get_mut(&entity.id) else {
+            return Err(SegmentError::NotFound(entity.id));
+        };
+        let snapshot = UpdateIndexSnapshot::from_entity(slot);
+        let old_bytes = Self::estimate_entity_size(slot);
+        slot.clone_from(entity);
+        self.replace_entity_memory(old_bytes, Self::estimate_entity_size(entity));
+        Ok(snapshot)
     }
 
     fn apply_hot_update_with_metadata(
@@ -1253,19 +1285,9 @@ impl GrowingSegment {
             return None;
         }
         let mut flat_idx: Option<usize> = None;
-        let slot: &mut UnifiedEntity = if self.use_flat {
-            let raw = id.raw();
-            if raw >= self.base_entity_id {
-                let idx = (raw - self.base_entity_id) as usize;
-                if let Some(s) = self.flat_entities.get_mut(idx).filter(|s| s.id == id) {
-                    flat_idx = Some(idx);
-                    s
-                } else {
-                    self.entities.get_mut(&id)?
-                }
-            } else {
-                self.entities.get_mut(&id)?
-            }
+        let slot: &mut UnifiedEntity = if let Some(idx) = self.flat_index(id) {
+            flat_idx = Some(idx);
+            &mut self.flat_entities[idx]
         } else {
             self.entities.get_mut(&id)?
         };
@@ -1305,19 +1327,9 @@ impl GrowingSegment {
             return false;
         }
         let mut flat_idx: Option<usize> = None;
-        let slot: Option<&mut UnifiedEntity> = if self.use_flat {
-            let raw = id.raw();
-            if raw >= self.base_entity_id {
-                let idx = (raw - self.base_entity_id) as usize;
-                if let Some(s) = self.flat_entities.get_mut(idx).filter(|s| s.id == id) {
-                    flat_idx = Some(idx);
-                    Some(s)
-                } else {
-                    self.entities.get_mut(&id)
-                }
-            } else {
-                self.entities.get_mut(&id)
-            }
+        let slot: Option<&mut UnifiedEntity> = if let Some(idx) = self.flat_index(id) {
+            flat_idx = Some(idx);
+            Some(&mut self.flat_entities[idx])
         } else {
             self.entities.get_mut(&id)
         };
@@ -1474,15 +1486,7 @@ impl GrowingSegment {
         let mut deleted_ids = Vec::with_capacity(ids.len());
         if self.use_flat {
             for &id in ids {
-                let raw = id.raw();
-                if raw < self.base_entity_id {
-                    if self.remove_hashmap_entity_deferred(id) {
-                        deleted_ids.push(id);
-                    }
-                    continue;
-                }
-                let idx = (raw - self.base_entity_id) as usize;
-                if idx < self.flat_entities.len() && self.flat_entities[idx].id == id {
+                if let Some(idx) = self.flat_index(id) {
                     if self.tombstone_flat_entity_deferred(idx, id) {
                         deleted_ids.push(id);
                     }
@@ -1919,14 +1923,7 @@ impl GrowingSegment {
     fn index_entity(&mut self, entity: &UnifiedEntity, in_hash_map: bool) {
         // Low-level callers can reuse a flat slot or a tombstone. Their ID
         // then hides multiple physical bodies from the ordinary iterator.
-        if self.deleted.contains_key(&entity.id)
-            || self.use_flat
-                && entity
-                    .id
-                    .raw()
-                    .checked_sub(self.base_entity_id)
-                    .is_some_and(|offset| offset < self.flat_entities.len() as u64)
-        {
+        if self.deleted.contains_key(&entity.id) || self.flat_index(entity.id).is_some() {
             self.row_count.unavailable = true;
         }
         self.row_count.add(entity);
@@ -2415,10 +2412,7 @@ impl GrowingSegment {
             return None;
         }
         let first = ids[0].raw();
-        if first < self.base_entity_id {
-            return None;
-        }
-        let start = (first - self.base_entity_id) as usize;
+        let start = self.flat_index(ids[0])?;
         let end = start.checked_add(ids.len())?;
         let slice = self.flat_entities.get(start..end)?;
         // Spot-check first/last and verify monotonicity of ids + stored slice.
@@ -2449,6 +2443,25 @@ impl GrowingSegment {
     pub fn bulk_insert(
         &mut self,
         entities: Vec<UnifiedEntity>,
+    ) -> Result<Vec<EntityId>, SegmentError> {
+        self.bulk_insert_inner(entities, false)
+    }
+
+    /// Variant of [`Self::bulk_insert`] that preserves caller-reserved
+    /// `sequence_id` values (pre-assigned via `reserve_sequence_range` so WAL
+    /// records can be serialized in parallel outside locks) and advances the
+    /// segment's sequence watermark past them (M-14).
+    pub fn bulk_insert_preserving_sequence(
+        &mut self,
+        entities: Vec<UnifiedEntity>,
+    ) -> Result<Vec<EntityId>, SegmentError> {
+        self.bulk_insert_inner(entities, true)
+    }
+
+    fn bulk_insert_inner(
+        &mut self,
+        entities: Vec<UnifiedEntity>,
+        preserve_sequence: bool,
     ) -> Result<Vec<EntityId>, SegmentError> {
         if !self.state.is_writable() {
             return Err(SegmentError::NotWritable);
@@ -2549,7 +2562,15 @@ impl GrowingSegment {
 
         let now = current_unix_secs();
 
-        let base_seq = self.sequence.fetch_add(n as u64, Ordering::Relaxed);
+        let base_seq = if preserve_sequence {
+            if let Some(max_seq) = entities.iter().map(|e| e.sequence_id).max() {
+                self.sequence
+                    .fetch_max(max_seq.saturating_add(1), Ordering::Relaxed);
+            }
+            0
+        } else {
+            self.sequence.fetch_add(n as u64, Ordering::Relaxed)
+        };
 
         let mut ids = Vec::with_capacity(n);
 
@@ -2557,6 +2578,9 @@ impl GrowingSegment {
         if self.flat_entities.is_empty() && self.entities.is_empty() {
             // First bulk insert: initialize flat storage
             self.base_entity_id = entities.first().map(|e| e.id.raw()).unwrap_or(0);
+            self.flat_main_len = 0;
+            self.flat_runs.clear();
+            self.flat_tail_run_idx = None;
             self.use_flat = true;
         }
 
@@ -2576,9 +2600,97 @@ impl GrowingSegment {
         let mut batch_bytes: usize = 0;
 
         if self.use_flat {
-            self.reserve_flat_entities(n);
+            // Check whether the entire batch forms a contiguous ID range that can
+            // append directly into `flat_entities` either on the primary run, by
+            // extending the tail run, or as a new sorted `FlatIdRun` (keeps parallel
+            // multi-row batch inserts 100% in flat SoA storage without wedging).
+            let batch_first = entities[0].id.raw();
+            let batch_end = batch_first.checked_add(n as u64);
+            let batch_contiguous = batch_end.is_some()
+                && entities
+                    .windows(2)
+                    .all(|w| w[1].id.raw() == w[0].id.raw().wrapping_add(1));
+            enum FlatBatchPlan {
+                PrimaryAppend,
+                ExtendTailRun(usize),
+                InsertNewRun(usize),
+                PerEntityFallback,
+            }
+            let flat_plan = if batch_contiguous {
+                let end_id = batch_end.expect("checked above");
+                if self.flat_runs.is_empty()
+                    && batch_first == self.base_entity_id + self.flat_entities.len() as u64
+                {
+                    FlatBatchPlan::PrimaryAppend
+                } else {
+                    let main_end = self
+                        .base_entity_id
+                        .saturating_add(self.flat_main_len as u64);
+                    let overlaps_main = self.flat_main_len > 0
+                        && batch_first < main_end
+                        && end_id > self.base_entity_id;
+                    if overlaps_main {
+                        FlatBatchPlan::PerEntityFallback
+                    } else if let Some(tail_idx) = self.flat_tail_run_idx {
+                        let tail = self.flat_runs[tail_idx];
+                        let tail_contiguous = tail.flat_offset + tail.len
+                            == self.flat_entities.len()
+                            && tail.base_entity_id.saturating_add(tail.len as u64) == batch_first;
+                        let clear_of_next = tail_idx + 1 == self.flat_runs.len()
+                            || end_id <= self.flat_runs[tail_idx + 1].base_entity_id;
+                        if tail_contiguous && clear_of_next {
+                            FlatBatchPlan::ExtendTailRun(tail_idx)
+                        } else if self.flat_runs.len() < FLAT_ID_RUNS_MAX {
+                            let pos = self
+                                .flat_runs
+                                .partition_point(|r| r.base_entity_id < batch_first);
+                            let clear_prev = pos == 0
+                                || self.flat_runs[pos - 1]
+                                    .base_entity_id
+                                    .saturating_add(self.flat_runs[pos - 1].len as u64)
+                                    <= batch_first;
+                            let clear_next = pos == self.flat_runs.len()
+                                || end_id <= self.flat_runs[pos].base_entity_id;
+                            if clear_prev && clear_next {
+                                FlatBatchPlan::InsertNewRun(pos)
+                            } else {
+                                FlatBatchPlan::PerEntityFallback
+                            }
+                        } else {
+                            FlatBatchPlan::PerEntityFallback
+                        }
+                    } else if self.flat_runs.len() < FLAT_ID_RUNS_MAX {
+                        let pos = self
+                            .flat_runs
+                            .partition_point(|r| r.base_entity_id < batch_first);
+                        let clear_prev = pos == 0
+                            || self.flat_runs[pos - 1]
+                                .base_entity_id
+                                .saturating_add(self.flat_runs[pos - 1].len as u64)
+                                <= batch_first;
+                        let clear_next = pos == self.flat_runs.len()
+                            || end_id <= self.flat_runs[pos].base_entity_id;
+                        if clear_prev && clear_next {
+                            FlatBatchPlan::InsertNewRun(pos)
+                        } else {
+                            FlatBatchPlan::PerEntityFallback
+                        }
+                    } else {
+                        FlatBatchPlan::PerEntityFallback
+                    }
+                }
+            } else {
+                FlatBatchPlan::PerEntityFallback
+            };
+            let direct_flat_append = !matches!(flat_plan, FlatBatchPlan::PerEntityFallback);
+            let run_flat_offset = self.flat_entities.len();
+            if direct_flat_append {
+                self.reserve_flat_entities(n);
+            }
             for (i, mut entity) in entities.into_iter().enumerate() {
-                entity.sequence_id = base_seq + i as u64;
+                if !preserve_sequence {
+                    entity.sequence_id = base_seq + i as u64;
+                }
                 let id = entity.id;
                 ids.push(id);
                 batch_bytes += Self::estimate_entity_size(&entity);
@@ -2610,35 +2722,52 @@ impl GrowingSegment {
                         }
                     }
                 }
-                // Position-based `flat_entities` access in `get(id)`
-                // assumes IDs are contiguous starting at
-                // `base_entity_id`. When IDs ARE contiguous (the bulk
-                // ingest hot path) this saves a HashMap probe per
-                // lookup. But the global ID counter can jump between
-                // bulk calls — CREATE INDEX, catalog DDL, even other
-                // collections in the same store reserve IDs from the
-                // same allocator. If we blindly `push` a gap entity
-                // its actual position in the Vec no longer matches
-                // `id - base`, and `flat_entities[id - base].id == id`
-                // fails — the entity becomes invisible to `get(id)`.
-                //
-                // Route gap entities into the HashMap fallback
-                // (`self.entities`). `get(id)` already falls through
-                // there when the flat probe misses.
-                let expected = self.base_entity_id + self.flat_entities.len() as u64;
-                if id.raw() == expected {
-                    if self.entities.contains_key(&id) {
+                if direct_flat_append {
+                    if !self.entities.is_empty() && self.entities.contains_key(&id) {
                         self.row_count.unavailable = true;
                     }
                     self.flat_headers.push(FlatRowHeader::from_entity(&entity));
                     self.flat_entities.push(entity);
                 } else {
-                    if (self.base_entity_id..expected).contains(&id.raw()) {
-                        self.row_count.unavailable = true;
+                    let expected = self.base_entity_id + self.flat_entities.len() as u64;
+                    if self.flat_runs.is_empty() && id.raw() == expected {
+                        if self.entities.contains_key(&id) {
+                            self.row_count.unavailable = true;
+                        }
+                        self.flat_headers.push(FlatRowHeader::from_entity(&entity));
+                        self.flat_entities.push(entity);
+                        self.flat_main_len = self.flat_entities.len();
+                    } else {
+                        if self.flat_index(id).is_some() {
+                            self.row_count.unavailable = true;
+                        }
+                        self.hash_scan_ids.push(id);
+                        self.entities.insert(id, entity);
                     }
-                    self.hash_scan_ids.push(id);
-                    self.entities.insert(id, entity);
                 }
+            }
+            match flat_plan {
+                FlatBatchPlan::PrimaryAppend => {
+                    self.flat_main_len = self.flat_entities.len();
+                }
+                FlatBatchPlan::ExtendTailRun(tail_idx) => {
+                    self.flat_runs[tail_idx].len += n;
+                }
+                FlatBatchPlan::InsertNewRun(pos) => {
+                    if self.flat_runs.is_empty() {
+                        self.flat_main_len = run_flat_offset;
+                    }
+                    self.flat_runs.insert(
+                        pos,
+                        FlatIdRun {
+                            base_entity_id: batch_first,
+                            flat_offset: run_flat_offset,
+                            len: n,
+                        },
+                    );
+                    self.flat_tail_run_idx = Some(pos);
+                }
+                FlatBatchPlan::PerEntityFallback => {}
             }
         } else {
             // Fallback to HashMap for non-sequential inserts
@@ -2646,7 +2775,9 @@ impl GrowingSegment {
             self.hash_scan_ids.reserve(n);
             let mut pairs = Vec::with_capacity(n);
             for (i, mut entity) in entities.into_iter().enumerate() {
-                entity.sequence_id = base_seq + i as u64;
+                if !preserve_sequence {
+                    entity.sequence_id = base_seq + i as u64;
+                }
                 let id = entity.id;
                 ids.push(id);
                 batch_bytes += Self::estimate_entity_size(&entity);
@@ -2733,16 +2864,9 @@ impl GrowingSegment {
     /// Delete from this segment regardless of its seal state.
     /// Used to mutate sealed segments when DELETE touches bulk-inserted entities.
     pub fn force_delete(&mut self, id: EntityId) -> bool {
-        if self.use_flat {
-            let raw = id.raw();
-            if raw >= self.base_entity_id {
-                let idx = (raw - self.base_entity_id) as usize;
-                if idx < self.flat_entities.len() && self.flat_entities[idx].id == id {
-                    self.tombstone_flat_entity(idx, id);
-                    return true;
-                }
-            }
-            return self.remove_hashmap_entity(id);
+        if let Some(idx) = self.flat_index(id) {
+            self.tombstone_flat_entity(idx, id);
+            return true;
         }
 
         self.remove_hashmap_entity(id)
@@ -2783,6 +2907,9 @@ impl GrowingSegment {
                     .all(|w| w[1].id.raw() == w[0].id.raw().wrapping_add(1));
             if contiguous {
                 self.base_entity_id = live[0].id.raw();
+                self.flat_main_len = live.len();
+                self.flat_runs.clear();
+                self.flat_tail_run_idx = None;
                 self.use_flat = true;
                 live.shrink_to_fit();
                 self.flat_headers = live.iter().map(FlatRowHeader::from_entity).collect();
@@ -2791,6 +2918,9 @@ impl GrowingSegment {
                     .store(self.flat_entities.len(), Ordering::Release);
             } else {
                 self.base_entity_id = 0;
+                self.flat_main_len = 0;
+                self.flat_runs.clear();
+                self.flat_tail_run_idx = None;
                 self.use_flat = false;
                 self.published_flat_len.store(0, Ordering::Release);
                 if !live.is_empty() {
@@ -2922,23 +3052,10 @@ impl UnifiedSegment for GrowingSegment {
         if self.deleted.contains_key(&id) {
             return None;
         }
-        if self.use_flat {
-            let raw = id.raw();
-            if raw >= self.base_entity_id {
-                let idx = (raw - self.base_entity_id) as usize;
-                if let Some(entity) = self.flat_entities.get(idx).filter(|e| e.id == id) {
-                    return Some(entity);
-                }
-            }
-            // Fall through: once flat mode is initialized by a bulk_insert,
-            // subsequent per-row `insert()` calls still write into the
-            // HashMap (see the impl below) so reads must check both. Without
-            // this fallback, a post-bulk single-row insert silently
-            // disappears from `get()` / `query_all()`.
-            self.entities.get(&id)
-        } else {
-            self.entities.get(&id)
+        if let Some(idx) = self.flat_index(id) {
+            return Some(&self.flat_entities[idx]);
         }
+        self.entities.get(&id)
     }
 
     fn get_mut(&mut self, id: EntityId) -> Option<&mut UnifiedEntity> {
@@ -2959,25 +3076,10 @@ impl UnifiedSegment for GrowingSegment {
         // The caller can replace the kind through this reference. Conservatively
         // disable both graph pruning passes until a new segment is rebuilt.
         self.graph_kind_mask = GraphEntityKind::Node.mask() | GraphEntityKind::Edge.mask();
-        if self.use_flat {
-            let raw = id.raw();
-            if raw >= self.base_entity_id {
-                let idx = (raw - self.base_entity_id) as usize;
-                if self
-                    .flat_entities
-                    .get(idx)
-                    .map(|e| e.id == id)
-                    .unwrap_or(false)
-                {
-                    return self.flat_entities.get_mut(idx);
-                }
-            }
-            // Fall through to HashMap for entities inserted via
-            // per-row `insert()` after flat mode was activated.
-            self.entities.get_mut(&id)
-        } else {
-            self.entities.get_mut(&id)
+        if let Some(idx) = self.flat_index(id) {
+            return self.flat_entities.get_mut(idx);
         }
+        self.entities.get_mut(&id)
     }
 
     fn insert(&mut self, mut entity: UnifiedEntity) -> Result<EntityId, SegmentError> {
@@ -2994,29 +3096,26 @@ impl UnifiedSegment for GrowingSegment {
         // If `id` occupies a flat-mode slot, distinguish a live duplicate from
         // a previously tombstoned slot being re-inserted (e.g. range snapshot
         // restore or replication catch-up after local eviction).
-        if self.use_flat && id.raw() >= self.base_entity_id {
-            let idx = (id.raw() - self.base_entity_id) as usize;
-            if idx < self.flat_entities.len() && self.flat_entities[idx].id == id {
-                if !was_deleted {
-                    return Err(SegmentError::AlreadyExists(id));
-                }
-                self.deleted.remove(&id);
-                self.invalidate_unique_key_lookup();
-                self.mark_checkpoint_entity_dirty(id);
-                entity.sequence_id = self.next_sequence();
-                let old_size = Self::estimate_entity_size(&self.flat_entities[idx]);
-                let new_size = Self::estimate_entity_size(&entity);
-                self.dead_entity_bytes = self.dead_entity_bytes.saturating_sub(old_size as u64);
-                self.dead_resident_count = self.dead_resident_count.saturating_sub(1);
-                self.replace_entity_memory(old_size, new_size);
-                self.index_entity(&entity, false);
-                self.update_col_zones_from_entity(&entity);
-                self.flat_headers[idx] = FlatRowHeader::from_entity(&entity);
-                self.flat_entities[idx] = entity;
-                self.publish_count();
-                self.last_write_at = current_unix_secs();
-                return Ok(id);
+        if let Some(idx) = self.flat_index(id) {
+            if !was_deleted {
+                return Err(SegmentError::AlreadyExists(id));
             }
+            self.deleted.remove(&id);
+            self.invalidate_unique_key_lookup();
+            self.mark_checkpoint_entity_dirty(id);
+            entity.sequence_id = self.next_sequence();
+            let old_size = Self::estimate_entity_size(&self.flat_entities[idx]);
+            let new_size = Self::estimate_entity_size(&entity);
+            self.dead_entity_bytes = self.dead_entity_bytes.saturating_sub(old_size as u64);
+            self.dead_resident_count = self.dead_resident_count.saturating_sub(1);
+            self.replace_entity_memory(old_size, new_size);
+            self.index_entity(&entity, false);
+            self.update_col_zones_from_entity(&entity);
+            self.flat_headers[idx] = FlatRowHeader::from_entity(&entity);
+            self.flat_entities[idx] = entity;
+            self.publish_count();
+            self.last_write_at = current_unix_secs();
+            return Ok(id);
         }
 
         if was_deleted {
@@ -3035,9 +3134,32 @@ impl UnifiedSegment for GrowingSegment {
         // Append sequential single-row inserts directly into `flat_entities`
         // once flat mode is active, avoiding `self.entities` HashMap overhead
         // for post-bulk OLTP inserts and MVCC update versions.
-        let append_flat = self.use_flat
+        let append_primary = self.use_flat
+            && self.flat_runs.is_empty()
             && entity.id.raw() == self.base_entity_id + self.flat_entities.len() as u64
             && !self.deleted.contains_key(&entity.id);
+        let append_tail_run =
+            if !append_primary && self.use_flat && !self.deleted.contains_key(&entity.id) {
+                self.flat_tail_run_idx.filter(|&tail_idx| {
+                    let tail = self.flat_runs[tail_idx];
+                    let raw = entity.id.raw();
+                    let tail_end = tail.base_entity_id.saturating_add(tail.len as u64);
+                    let main_end = self
+                        .base_entity_id
+                        .saturating_add(self.flat_main_len as u64);
+                    let clear_main =
+                        self.flat_main_len == 0 || raw < self.base_entity_id || raw >= main_end;
+                    let clear_next = tail_idx + 1 == self.flat_runs.len()
+                        || raw < self.flat_runs[tail_idx + 1].base_entity_id;
+                    tail.flat_offset + tail.len == self.flat_entities.len()
+                        && raw == tail_end
+                        && clear_main
+                        && clear_next
+                })
+            } else {
+                None
+            };
+        let append_flat = append_primary || append_tail_run.is_some();
 
         // Index the entity
         self.index_entity(&entity, !append_flat);
@@ -3050,6 +3172,11 @@ impl UnifiedSegment for GrowingSegment {
             self.reserve_flat_entities(1);
             self.flat_headers.push(FlatRowHeader::from_entity(&entity));
             self.flat_entities.push(entity);
+            if append_primary {
+                self.flat_main_len = self.flat_entities.len();
+            } else if let Some(tail_idx) = append_tail_run {
+                self.flat_runs[tail_idx].len += 1;
+            }
             self.published_flat_len
                 .store(self.flat_entities.len(), Ordering::Release);
         } else {
@@ -3094,16 +3221,9 @@ impl UnifiedSegment for GrowingSegment {
         }
 
         // For flat storage, use tombstone (don't remove from Vec to keep indices valid)
-        if self.use_flat {
-            let raw = id.raw();
-            if raw >= self.base_entity_id {
-                let idx = (raw - self.base_entity_id) as usize;
-                if idx < self.flat_entities.len() && self.flat_entities[idx].id == id {
-                    self.tombstone_flat_entity(idx, id);
-                    return Ok(true);
-                }
-            }
-            return Ok(self.remove_hashmap_entity(id));
+        if let Some(idx) = self.flat_index(id) {
+            self.tombstone_flat_entity(idx, id);
+            return Ok(true);
         }
 
         Ok(self.remove_hashmap_entity(id))

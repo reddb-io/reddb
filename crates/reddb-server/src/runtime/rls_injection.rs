@@ -52,7 +52,13 @@ pub(crate) fn rls_policy_filter_for_kind(
 ) -> Option<reddb_rql::ast::Filter> {
     use reddb_rql::ast::Filter;
 
-    if !runtime.inner.rls_enabled_tables.read().contains(table) {
+    if runtime
+        .inner
+        .rls_enabled_count
+        .load(std::sync::atomic::Ordering::Acquire)
+        == 0
+        || !runtime.inner.rls_enabled_tables.read().contains(table)
+    {
         return None;
     }
     let role = current_auth_identity().map(|(_, role)| role);
@@ -74,6 +80,14 @@ pub(crate) fn rls_policy_filter_for_kind(
 /// shortcut so DML paths can gate the AND-combine work without reaching
 /// into `runtime.inner.rls_enabled_tables` directly.
 pub(crate) fn rls_is_enabled(runtime: &RedDBRuntime, table: &str) -> bool {
+    if runtime
+        .inner
+        .rls_enabled_count
+        .load(std::sync::atomic::Ordering::Acquire)
+        == 0
+    {
+        return false;
+    }
     runtime.inner.rls_enabled_tables.read().contains(table)
 }
 
@@ -510,6 +524,14 @@ impl RedDBRuntime {
 
     /// Is Row-Level Security enabled for this table? (Phase 2.5 PG parity)
     pub fn is_rls_enabled(&self, table: &str) -> bool {
+        if self
+            .inner
+            .rls_enabled_count
+            .load(std::sync::atomic::Ordering::Acquire)
+            == 0
+        {
+            return false;
+        }
         self.inner.rls_enabled_tables.read().contains(table)
     }
 

@@ -1519,10 +1519,13 @@ impl RedDBRuntime {
                         &format!("rls.enabled.{}", query.name),
                         &crate::serde_json::Value::Bool(true),
                     )?;
-                    self.inner
-                        .rls_enabled_tables
-                        .write()
-                        .insert(query.name.clone());
+                    {
+                        let mut tables = self.inner.rls_enabled_tables.write();
+                        tables.insert(query.name.clone());
+                        self.inner
+                            .rls_enabled_count
+                            .store(tables.len(), std::sync::atomic::Ordering::Release);
+                    }
                     self.invalidate_plan_cache();
                     messages.push(format!("row level security enabled on '{}'", query.name));
                     self.invalidate_result_cache();
@@ -1537,7 +1540,13 @@ impl RedDBRuntime {
                         &format!("rls.enabled.{}", query.name),
                         &crate::serde_json::Value::Null,
                     )?;
-                    self.inner.rls_enabled_tables.write().remove(&query.name);
+                    {
+                        let mut tables = self.inner.rls_enabled_tables.write();
+                        tables.remove(&query.name);
+                        self.inner
+                            .rls_enabled_count
+                            .store(tables.len(), std::sync::atomic::Ordering::Release);
+                    }
                     self.invalidate_plan_cache();
                     messages.push(format!("row level security disabled on '{}'", query.name));
                     self.invalidate_result_cache();
@@ -3997,6 +4006,9 @@ mod tests {
     fn wire_auth_store(rt: &RedDBRuntime) -> Arc<AuthStore> {
         let store = Arc::new(AuthStore::new(AuthConfig::default()));
         *rt.inner.auth_store.write() = Some(store.clone());
+        rt.inner
+            .auth_store_present
+            .store(true, std::sync::atomic::Ordering::Release);
         store
     }
 

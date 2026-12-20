@@ -1315,6 +1315,10 @@ struct RuntimeInner {
         parking_lot::RwLock<HashMap<String, impl_fast_path::FastRangeLimitCacheEntry>>,
     fast_param_insert_cache:
         parking_lot::RwLock<HashMap<String, impl_fast_path::FastParamInsertCacheEntry>>,
+    fast_param_update_cache:
+        parking_lot::RwLock<HashMap<String, impl_fast_path::FastParamUpdateCacheEntry>>,
+    /// Monotonic runtime instance ID for ABA-free thread-local fast-path plan caches (`M-14`).
+    runtime_cache_id: u64,
     result_blob_cache: crate::storage::cache::BlobCache,
     result_cache_format_lock: parking_lot::Mutex<()>,
     // Serializes L2 promotion with result publication and invalidation,
@@ -1368,6 +1372,9 @@ struct RuntimeInner {
     /// because the AES key lives in the vault KV under the
     /// `red.secret.aes_key` entry.
     auth_store: parking_lot::RwLock<Option<Arc<crate::auth::store::AuthStore>>>,
+    /// Lock-free flag indicating whether `auth_store` is `Some(...)` so
+    /// `--no-auth` hot paths skip `auth_store.read()` completely (`M-14`).
+    auth_store_present: std::sync::atomic::AtomicBool,
     /// Optional OAuth/OIDC JWT validator. Wired by server boot when
     /// the operator configures issuer + JWKS via env / CLI. HTTP and
     /// wire transports read this on every bearer-token request and,
@@ -1427,6 +1434,9 @@ struct RuntimeInner {
     rls_policies:
         parking_lot::RwLock<HashMap<(String, String), Arc<reddb_rql::ast::CreatePolicyQuery>>>,
     rls_enabled_tables: parking_lot::RwLock<HashSet<String>>,
+    /// Lock-free count of `rls_enabled_tables` so hot read/write paths skip
+    /// `rls_enabled_tables.read()` completely when no table uses RLS (`M-14`).
+    rls_enabled_count: std::sync::atomic::AtomicUsize,
     // A dropped or not-yet-restored application policy must not grant tenant-wide access.
     rls_requires_policy: parking_lot::RwLock<HashSet<String>>,
     /// Foreign Data Wrapper registry (Phase 3.2 PG parity).

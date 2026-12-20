@@ -756,6 +756,7 @@ impl RedDBRuntime {
         self.inner.fast_point_lookup_cache.write().clear();
         self.inner.fast_range_limit_cache.write().clear();
         self.inner.fast_param_insert_cache.write().clear();
+        self.inner.fast_param_update_cache.write().clear();
         {
             let mut blob_entries = self.inner.result_blob_entries.write();
             blob_entries.0.clear();
@@ -793,6 +794,9 @@ impl RedDBRuntime {
         self.inner.tenant_tables.write().clear();
         self.inner.rls_policies.write().clear();
         self.inner.rls_enabled_tables.write().clear();
+        self.inner
+            .rls_enabled_count
+            .store(0, std::sync::atomic::Ordering::Release);
         self.inner.rls_requires_policy.write().clear();
         *self.inner.schema_vocabulary.write() =
             crate::runtime::schema_vocabulary::SchemaVocabulary::new();

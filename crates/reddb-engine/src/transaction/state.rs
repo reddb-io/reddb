@@ -6,6 +6,7 @@
 //! behind this interface.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use parking_lot::RwLock;
@@ -43,7 +44,12 @@ pub struct RollbackToSavepoint {
 pub struct TransactionState {
     snapshot_manager: Arc<SnapshotManager>,
     contexts: RwLock<HashMap<u64, TxnContext>>,
+    /// Lock-free count of active explicit transactions (`contexts.len()`) so
+    /// autocommit queries skip `contexts.read()` on every statement (`M-14`).
+    contexts_count: AtomicUsize,
     local_tenants: RwLock<HashMap<u64, Option<String>>>,
+    /// Lock-free count of `local_tenants.len()` (`M-14`).
+    local_tenants_count: AtomicUsize,
 }
 
 impl TransactionState {
@@ -51,7 +57,9 @@ impl TransactionState {
         Self {
             snapshot_manager: Arc::new(SnapshotManager::new()),
             contexts: RwLock::new(HashMap::new()),
+            contexts_count: AtomicUsize::new(0),
             local_tenants: RwLock::new(HashMap::new()),
+            local_tenants_count: AtomicUsize::new(0),
         }
     }
 
@@ -78,11 +86,16 @@ impl TransactionState {
             savepoints: Vec::new(),
             released_sub_xids: Vec::new(),
         };
-        self.contexts.write().insert(connection_id, context);
+        let mut contexts = self.contexts.write();
+        contexts.insert(connection_id, context);
+        self.contexts_count.store(contexts.len(), Ordering::Release);
         xid
     }
 
     pub fn characteristics(&self, connection_id: u64) -> Option<(IsolationLevel, bool)> {
+        if self.contexts_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         self.contexts
             .read()
             .get(&connection_id)
@@ -94,8 +107,22 @@ impl TransactionState {
         connection_id: u64,
         prepare: impl FnOnce(&TxnContext) -> Result<Publication, E>,
     ) -> Result<Option<TxnContext>, E> {
-        self.local_tenants.write().remove(&connection_id);
-        let Some(context) = self.contexts.write().remove(&connection_id) else {
+        {
+            let mut tenants = self.local_tenants.write();
+            if tenants.remove(&connection_id).is_some() {
+                self.local_tenants_count
+                    .store(tenants.len(), Ordering::Release);
+            }
+        }
+        let context = {
+            let mut contexts = self.contexts.write();
+            let removed = contexts.remove(&connection_id);
+            if removed.is_some() {
+                self.contexts_count.store(contexts.len(), Ordering::Release);
+            }
+            removed
+        };
+        let Some(context) = context else {
             return Ok(None);
         };
 
@@ -120,8 +147,21 @@ impl TransactionState {
     }
 
     pub fn rollback(&self, connection_id: u64) -> Option<TxnContext> {
-        self.local_tenants.write().remove(&connection_id);
-        let context = self.contexts.write().remove(&connection_id)?;
+        {
+            let mut tenants = self.local_tenants.write();
+            if tenants.remove(&connection_id).is_some() {
+                self.local_tenants_count
+                    .store(tenants.len(), Ordering::Release);
+            }
+        }
+        let context = {
+            let mut contexts = self.contexts.write();
+            let removed = contexts.remove(&connection_id);
+            if removed.is_some() {
+                self.contexts_count.store(contexts.len(), Ordering::Release);
+            }
+            removed
+        }?;
         self.rollback_context(&context);
         Some(context)
     }
@@ -256,10 +296,21 @@ impl TransactionState {
     }
 
     pub fn context(&self, connection_id: u64) -> Option<TxnContext> {
+        if self.contexts_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         self.contexts.read().get(&connection_id).cloned()
     }
 
+    #[inline]
+    pub fn has_active_transactions(&self) -> bool {
+        self.contexts_count.load(Ordering::Acquire) != 0
+    }
+
     pub fn in_transaction(&self, connection_id: u64) -> bool {
+        if self.contexts_count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
         self.contexts.read().contains_key(&connection_id)
     }
 
@@ -301,10 +352,16 @@ impl TransactionState {
     }
 
     pub fn set_local_tenant(&self, connection_id: u64, tenant: Option<String>) {
-        self.local_tenants.write().insert(connection_id, tenant);
+        let mut tenants = self.local_tenants.write();
+        tenants.insert(connection_id, tenant);
+        self.local_tenants_count
+            .store(tenants.len(), Ordering::Release);
     }
 
     pub fn local_tenant(&self, connection_id: u64) -> Option<Option<String>> {
+        if self.local_tenants_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         self.local_tenants.read().get(&connection_id).cloned()
     }
 

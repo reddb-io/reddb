@@ -559,12 +559,18 @@ impl RedDBRuntime {
                 if let Some(result) = self.try_fast_literal_batch_insert(query) {
                     return result;
                 }
+                if let Some(result) = self.try_fast_literal_point_update(query) {
+                    return result;
+                }
             }
         }
         if let Some(result) = self.try_fast_param_indexed_lookup(query, params) {
             return result;
         }
         if let Some(result) = self.try_fast_param_insert(query, params) {
+            return result;
+        }
+        if let Some(result) = self.try_fast_param_update(query, params) {
             return result;
         }
         let parsed = self.parameterized_query_ast(query)?;
@@ -867,6 +873,9 @@ impl RedDBRuntime {
                 return result;
             }
             if let Some(result) = self.try_fast_literal_batch_insert(query) {
+                return result;
+            }
+            if let Some(result) = self.try_fast_literal_point_update(query) {
                 return result;
             }
         }

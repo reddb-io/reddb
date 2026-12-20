@@ -64,6 +64,47 @@ pub(crate) enum ClusterFastKey {
     },
 }
 
+pub(crate) struct FastParamUpdateCacheEntry {
+    epoch: u64,
+    plan: Option<Arc<FastParamUpdatePlan>>,
+}
+
+#[derive(Clone)]
+enum FastUpdateRhs {
+    Param(usize),
+    Literal(Value),
+    /// `<col> + <delta>` or `<col> - <delta>` (covers `balance = balance + 1`
+    /// and `balance = balance + $1` without AST evaluation or HashMap cloning).
+    ColAddDelta {
+        col_slot: usize,
+        delta_param: Option<usize>,
+        delta_lit: i64,
+        subtract: bool,
+    },
+}
+
+struct FastUpdateAssignment {
+    col_slot: usize,
+    col_type: Option<DataType>,
+    nullable: bool,
+    rhs: FastUpdateRhs,
+}
+
+pub(crate) struct FastParamUpdatePlan {
+    table: String,
+    ddl_epoch: u64,
+    pk_col_idx: usize,
+    pk_col_type: Option<DataType>,
+    pk_param_idx: usize,
+    expected_param_count: usize,
+    assignments: Vec<FastUpdateAssignment>,
+    expected_row_schema: Arc<Vec<String>>,
+    manager: Arc<crate::storage::SegmentManager>,
+    schema_epoch: u64,
+    pk_hash_index: Arc<crate::storage::unified::hash_index::ShardedHashIndex>,
+    pk_hash_index_gen: u64,
+}
+
 pub(crate) struct FastParamInsertPlan {
     pub(crate) table: String,
     pub(crate) table_arc: Arc<str>,
@@ -125,6 +166,100 @@ pub(super) struct FastPointLookupPlan {
     out_col_indices: Vec<usize>,
     expected_row_schema: Arc<Vec<String>>,
     limit: Option<usize>,
+    /// Direct handles cached once per DDL epoch so hot point lookups execute
+    /// with ZERO global `RwLock::read()` acquisitions (`M-14`).
+    manager: Arc<crate::storage::SegmentManager>,
+    schema_epoch: u64,
+    hash_index: Arc<crate::storage::unified::hash_index::ShardedHashIndex>,
+    hash_index_gen: u64,
+    collection_mutation: Arc<crate::runtime::index_store::CollectionMutationState>,
+    unscoped_mutation: Arc<crate::runtime::index_store::CollectionMutationState>,
+    has_explicit_retention: bool,
+}
+
+/// Lock-free 8-slot thread-local plan cache avoiding global `RwLock::read()`
+/// MESI cache-line bouncing on hot repeated SQL templates (`M-14`).
+///
+/// Stores `Weak<P>` handles keyed by monotonic `runtime_cache_id: u64` so
+/// thread-local slots NEVER retain `Arc<SegmentManager>` or pager file handles
+/// past runtime drop / plan-cache invalidation and are immune to pointer-reuse ABA.
+const TLS_PLAN_CACHE_SLOTS: usize = 8;
+
+enum TlsCachedPlan<P> {
+    Some(std::sync::Weak<P>),
+    None,
+}
+
+struct TlsPlanSlot<P> {
+    runtime_id: u64,
+    epoch: u64,
+    sql: String,
+    plan: TlsCachedPlan<P>,
+}
+
+struct TlsPlanCache<P> {
+    slots: Vec<TlsPlanSlot<P>>,
+    next_evict: usize,
+}
+
+impl<P> Default for TlsPlanCache<P> {
+    fn default() -> Self {
+        Self {
+            slots: Vec::with_capacity(TLS_PLAN_CACHE_SLOTS),
+            next_evict: 0,
+        }
+    }
+}
+
+impl<P> TlsPlanCache<P> {
+    #[inline]
+    fn get(&self, runtime_id: u64, epoch: u64, sql: &str) -> Option<Option<Arc<P>>> {
+        for slot in &self.slots {
+            if slot.runtime_id == runtime_id && slot.epoch == epoch && slot.sql == sql {
+                return match &slot.plan {
+                    TlsCachedPlan::Some(weak) => weak.upgrade().map(Some),
+                    TlsCachedPlan::None => Some(None),
+                };
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn insert(&mut self, runtime_id: u64, epoch: u64, sql: &str, plan: Option<&Arc<P>>) {
+        let cached = plan.map_or(TlsCachedPlan::None, |p| {
+            TlsCachedPlan::Some(Arc::downgrade(p))
+        });
+        for slot in &mut self.slots {
+            if slot.runtime_id == runtime_id && slot.sql == sql {
+                slot.epoch = epoch;
+                slot.plan = cached;
+                return;
+            }
+        }
+        let entry = TlsPlanSlot {
+            runtime_id,
+            epoch,
+            sql: sql.to_owned(),
+            plan: cached,
+        };
+        if self.slots.len() < TLS_PLAN_CACHE_SLOTS {
+            self.slots.push(entry);
+        } else {
+            let idx = self.next_evict % TLS_PLAN_CACHE_SLOTS;
+            self.next_evict = self.next_evict.wrapping_add(1);
+            self.slots[idx] = entry;
+        }
+    }
+}
+
+thread_local! {
+    static TLS_POINT_LOOKUP_PLANS: std::cell::RefCell<TlsPlanCache<FastPointLookupPlan>> =
+        std::cell::RefCell::new(TlsPlanCache::default());
+    static TLS_PARAM_INSERT_PLANS: std::cell::RefCell<TlsPlanCache<FastParamInsertPlan>> =
+        std::cell::RefCell::new(TlsPlanCache::default());
+    static TLS_PARAM_UPDATE_PLANS: std::cell::RefCell<TlsPlanCache<FastParamUpdatePlan>> =
+        std::cell::RefCell::new(TlsPlanCache::default());
 }
 
 pub(super) enum StackHashKey<'a> {
@@ -1038,23 +1173,39 @@ impl RedDBRuntime {
         }
         if self
             .inner
-            .auth_store
-            .read()
-            .as_ref()
-            .is_some_and(|auth| auth.iam_authorization_enabled())
+            .auth_store_present
+            .load(std::sync::atomic::Ordering::Acquire)
+            && self
+                .inner
+                .auth_store
+                .read()
+                .as_ref()
+                .is_some_and(|auth| auth.iam_authorization_enabled())
         {
             return false;
         }
         true
     }
 
+    #[inline]
+    fn runtime_cache_id(&self) -> u64 {
+        self.inner.runtime_cache_id
+    }
+
     fn resolve_fast_point_lookup_plan(&self, template: &str) -> Option<Arc<FastPointLookupPlan>> {
         let epoch = self.ddl_epoch();
+        let rt_id = self.runtime_cache_id();
+        if let Some(hit) = TLS_POINT_LOOKUP_PLANS.with(|c| c.borrow().get(rt_id, epoch, template)) {
+            return hit;
+        }
         {
             let cache = self.inner.fast_point_lookup_cache.read();
             if let Some(entry) = cache.get(template) {
                 if entry.epoch == epoch {
-                    return entry.plan.clone();
+                    let plan = entry.plan.clone();
+                    TLS_POINT_LOOKUP_PLANS
+                        .with(|c| c.borrow_mut().insert(rt_id, epoch, template, plan.as_ref()));
+                    return plan;
                 }
             }
         }
@@ -1250,6 +1401,14 @@ impl RedDBRuntime {
         let idx_store = self.index_store_ref();
         let idx = idx_store.find_hash_index_for_column(&tq.table, &filter_col)?;
         let hash_index_name: Arc<str> = Arc::from(idx.hash_lookup_name().as_ref());
+        let hash_index_gen = idx_store.hash.topology_generation();
+        let Some(hash_index) = idx_store.hash.index_handle(&tq.table, &hash_index_name) else {
+            return Some(Err(()));
+        };
+        let (collection_mutation, unscoped_mutation) =
+            idx_store.collection_mutation_handles(&tq.table);
+        let schema_epoch = manager.column_schema_epoch();
+        let has_explicit_retention = contract.retention_column.is_some();
         let is_unique_column = idx.unique
             || contract.table_def.as_ref().is_some_and(|td| {
                 (td.primary_key.len() == 1 && td.primary_key[0] == filter_col)
@@ -1323,6 +1482,13 @@ impl RedDBRuntime {
             out_col_indices,
             expected_row_schema: row_schema,
             limit: tq.limit.map(|l| l as usize),
+            manager,
+            schema_epoch,
+            hash_index,
+            hash_index_gen,
+            collection_mutation,
+            unscoped_mutation,
+            has_explicit_retention,
         })))
     }
 
@@ -1333,11 +1499,9 @@ impl RedDBRuntime {
         raw_param: &Value,
     ) -> Option<RedDBResult<RuntimeQueryResult>> {
         if self.is_rls_enabled(&plan.table)
-            || self
-                .inner
-                .db
-                .snapshot()
-                .collection_has_timed_visibility(&plan.table)
+            || plan.has_explicit_retention
+            || !plan.manager.metadata_expiry_projection_ready()
+            || plan.manager.scheduled_metadata_expiry_count() != 0
         {
             return None;
         }
@@ -1348,19 +1512,22 @@ impl RedDBRuntime {
         let coerced = coerce_point_param(raw_param, plan.filter_col_type)?;
         let key = encode_stack_hash_key(coerced.as_ref())?;
 
-        let store = self.inner.db.snapshot().store();
-        let manager = store.get_collection(&plan.table)?;
-        if let Some(current_schema) = manager.column_schema() {
-            if !Arc::ptr_eq(&current_schema, &plan.expected_row_schema)
-                && current_schema.as_slice() != plan.expected_row_schema.as_slice()
-            {
-                return None;
+        let manager = &plan.manager;
+        if manager.column_schema_epoch() != plan.schema_epoch {
+            if let Some(current_schema) = manager.column_schema() {
+                if !Arc::ptr_eq(&current_schema, &plan.expected_row_schema)
+                    && current_schema.as_slice() != plan.expected_row_schema.as_slice()
+                {
+                    return None;
+                }
             }
         }
 
         let snap_mgr = self.snapshot_manager();
-        let db_snap = self.inner.db.snapshot();
         let row_limit = plan.limit.unwrap_or(usize::MAX);
+        // `has_explicit_retention == false`, `metadata_expiry_projection_ready == true`,
+        // and `scheduled_metadata_expiry_count() == 0` above guarantee no TTL/retention
+        // expiry applies to this collection, avoiding 3x `db.snapshot()` + `contracts.read()`.
         let project_entity = |entity: &crate::storage::UnifiedEntity| -> Result<
             Option<crate::storage::query::unified::UnifiedRecord>,
             (),
@@ -1369,7 +1536,7 @@ impl RedDBRuntime {
             else {
                 return Err(());
             };
-            if !visible || !db_snap.entity_visible_at_read(&plan.table, entity) {
+            if !visible {
                 return Ok(None);
             }
             let Some(row) = entity.data.as_row() else {
@@ -1409,46 +1576,68 @@ impl RedDBRuntime {
         let max_attempts = if plan.is_unique_index { 4usize } else { 1usize };
         let mut records: Vec<crate::storage::query::unified::UnifiedRecord> = Vec::new();
         let mut scanned = 0u64;
+        let use_cached_hash = idx_store.hash.topology_generation() == plan.hash_index_gen;
 
         for attempt in 0..max_attempts {
-            let gen_before = idx_store.indexed_mutation_generation_for(&plan.table);
-
             // For non-unique indexes, a concurrent native insert may already be
             // visible in storage while its hash posting is still pending, so a
             // partial result could miss that row. For unique indexes, however,
             // finding THE visible unique row proves no other row for that key
             // can be visible at the same linearization instant — we only need
-            // to check `has_pending_insert_publications` on a unique-key MISS.
-            if !plan.is_unique_index && idx_store.has_pending_insert_publications(&plan.table) {
-                return None;
-            }
+            // to check mutation state on a unique-key MISS.
+            let gen_before = if !plan.is_unique_index {
+                if plan.collection_mutation.has_pending_inserts() {
+                    return None;
+                }
+                plan.collection_mutation
+                    .generation()
+                    .wrapping_add(plan.unscoped_mutation.generation())
+            } else if attempt > 0 {
+                plan.collection_mutation
+                    .generation()
+                    .wrapping_add(plan.unscoped_mutation.generation())
+            } else {
+                0
+            };
 
-            // Copy candidate EntityIds out under the hash-index read lock so we never
-            // nest segment locks inside hash-index locks. Stack array handles up to 4
-            // candidates (covers 99.99% of PK lookups with zero heap allocation).
-            // When the hash index is paged (after checkpoint on persistent DBs),
-            // probe via `lookup_owned` so backed tables stay on the fast path too.
+            // Copy candidate EntityIds out under the hash-index shard read lock
+            // so we never nest segment locks inside hash-index locks. Stack array
+            // handles up to 4 candidates (covers 99.99% of PK lookups with zero
+            // heap allocation). When the hash index is paged (after checkpoint
+            // on persistent DBs), probe via `lookup_owned`.
             let mut stack_ids = [crate::storage::unified::EntityId::new(0); 4];
             let mut stack_len = 0usize;
             let mut spill_ids: Option<Vec<crate::storage::unified::EntityId>> = None;
             let mut owned_candidates: Option<crate::storage::unified::hash_index::HashCandidates> =
                 None;
-            let resident_ok = idx_store
-                .hash
-                .lookup_resident_with(
-                    &plan.table,
-                    &plan.hash_index_name,
-                    key.as_bytes(),
-                    |slice| {
+            let resident_ok = if use_cached_hash {
+                plan.hash_index
+                    .lookup_resident_with(key.as_bytes(), |slice| {
                         if slice.len() <= stack_ids.len() {
                             stack_ids[..slice.len()].copy_from_slice(slice);
                             stack_len = slice.len();
                         } else {
                             spill_ids = Some(slice.to_vec());
                         }
-                    },
-                )
-                .ok()?;
+                    })
+            } else {
+                idx_store
+                    .hash
+                    .lookup_resident_with(
+                        &plan.table,
+                        &plan.hash_index_name,
+                        key.as_bytes(),
+                        |slice| {
+                            if slice.len() <= stack_ids.len() {
+                                stack_ids[..slice.len()].copy_from_slice(slice);
+                                stack_len = slice.len();
+                            } else {
+                                spill_ids = Some(slice.to_vec());
+                            }
+                        },
+                    )
+                    .ok()?
+            };
             if resident_ok.is_some() {
                 if let Some(v) = spill_ids.as_mut() {
                     if v.len() > 1 {
@@ -1535,10 +1724,15 @@ impl RedDBRuntime {
             if plan.is_unique_index && !records.is_empty() {
                 break;
             }
+            let gen_after = plan
+                .collection_mutation
+                .generation()
+                .wrapping_add(plan.unscoped_mutation.generation());
             let clean_read = snap_mgr.is_idle_for_point_read()
-                && !idx_store.has_pending_insert_publications(&plan.table)
-                && !idx_store.indexed_mutation_active_for(&plan.table)
-                && idx_store.indexed_mutation_generation_for(&plan.table) == gen_before;
+                && !plan.collection_mutation.has_pending_inserts()
+                && !plan.collection_mutation.is_active()
+                && !plan.unscoped_mutation.is_active()
+                && (plan.is_unique_index && attempt == 0 || gen_after == gen_before);
             if clean_read {
                 break;
             }
@@ -2720,6 +2914,731 @@ impl RedDBRuntime {
         self.inner.fast_point_lookup_cache.write().clear();
         self.inner.fast_range_limit_cache.write().clear();
         self.inner.fast_param_insert_cache.write().clear();
+        self.inner.fast_param_update_cache.write().clear();
+    }
+
+    /// Compiled zero-parse fast path for single-PK autocommit relational
+    /// `UPDATE <table> SET <non_indexed_cols> = <expr> WHERE <pk> = $p` (`M-14`).
+    ///
+    /// Skips per-statement RQL lexing/parsing, `compile_update_plan`, `Snapshot`
+    /// allocation, `DmlTargetScan`, and `RowPublicationQueue`, releasing
+    /// `vault_publication_lock` BEFORE `fdatasync` so concurrent updates coalesce
+    /// directly into `XLogFlushPipelined` while 75% point readers never stall.
+    pub(crate) fn try_fast_param_update(
+        &self,
+        query: &str,
+        params: &[Value],
+    ) -> Option<RedDBResult<RuntimeQueryResult>> {
+        if params.is_empty() {
+            return None;
+        }
+        let trimmed = query.trim_start();
+        if trimmed.len() < 16 || !trimmed.as_bytes()[..6].eq_ignore_ascii_case(b"UPDATE") {
+            return None;
+        }
+        if !self.fast_point_lookup_context_eligible()
+            || self.inner.transaction_state.has_active_transactions()
+            || self.primary_replication().is_some()
+            || crate::storage::UnifiedStore::deferred_store_wal_capture_active()
+            || super::execution_context::VisitorInsert::active()
+        {
+            return None;
+        }
+        #[cfg(test)]
+        if self.index_store_ref().mutation_hook.lock().is_some() {
+            return None;
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if self.cluster_coordinator().is_some()
+            && !crate::cluster::live_coordinator::in_cluster_local_exec()
+        {
+            return None;
+        }
+        if crate::runtime::query_budget::request_cancelled() {
+            return Some(Err(RedDBError::QuotaExceeded(
+                "duration:query_cancelled:request_deadline".to_string(),
+            )));
+        }
+        let plan = self.resolve_fast_param_update_plan(query)?;
+        if params.len() != plan.expected_param_count {
+            return None;
+        }
+        self.execute_fast_param_update_plan(query, &plan, params)
+    }
+
+    /// Ad-hoc SQL companion to [`Self::try_fast_param_update`] for
+    /// `UPDATE <table> SET <col> = <expr> WHERE <pk> = <integer>`.
+    pub(crate) fn try_fast_literal_point_update(
+        &self,
+        query: &str,
+    ) -> Option<RedDBResult<RuntimeQueryResult>> {
+        let trimmed = query.trim_start();
+        if trimmed.len() < 16 || !trimmed.as_bytes()[..6].eq_ignore_ascii_case(b"UPDATE") {
+            return None;
+        }
+        if !self.fast_point_lookup_context_eligible()
+            || self.inner.transaction_state.has_active_transactions()
+            || self.primary_replication().is_some()
+            || crate::storage::UnifiedStore::deferred_store_wal_capture_active()
+            || super::execution_context::VisitorInsert::active()
+        {
+            return None;
+        }
+        #[cfg(test)]
+        if self.index_store_ref().mutation_hook.lock().is_some() {
+            return None;
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if self.cluster_coordinator().is_some()
+            && !crate::cluster::live_coordinator::in_cluster_local_exec()
+        {
+            return None;
+        }
+        if crate::runtime::query_budget::request_cancelled() {
+            return Some(Err(RedDBError::QuotaExceeded(
+                "duration:query_cancelled:request_deadline".to_string(),
+            )));
+        }
+        let (template, literal_val) = split_trailing_int_eq_literal(query)?;
+        // Only intercept ad-hoc literal updates whose SET RHS is a constant
+        // arithmetic delta (`col = col +/- k`, e.g. `balance = balance + 1`),
+        // so ad-hoc statements with varying SET literals (`SET balance = 7000
+        // WHERE id = 7`) don't thrash `fast_param_update_cache` and instead
+        // share one normalized entry in `query_cache`.
+        let set_pos = template.to_ascii_uppercase().find(" SET ")?;
+        let where_pos = template.to_ascii_uppercase().rfind(" WHERE ")?;
+        let set_clause = template.get(set_pos + 5..where_pos)?;
+        if !set_clause.contains('+') && !set_clause.contains('-') {
+            return None;
+        }
+        let plan = self.resolve_fast_param_update_plan(&template)?;
+        if plan.expected_param_count != 1
+            || !plan.assignments.iter().all(|a| {
+                matches!(
+                    a.rhs,
+                    FastUpdateRhs::ColAddDelta {
+                        delta_param: None,
+                        ..
+                    }
+                )
+            })
+        {
+            return None;
+        }
+        self.execute_fast_param_update_plan(query, &plan, &[literal_val])
+    }
+
+    fn resolve_fast_param_update_plan(&self, sql: &str) -> Option<Arc<FastParamUpdatePlan>> {
+        let epoch = self.ddl_epoch();
+        let rt_id = self.runtime_cache_id();
+        if let Some(hit) = TLS_PARAM_UPDATE_PLANS.with(|c| c.borrow().get(rt_id, epoch, sql)) {
+            return hit;
+        }
+        {
+            let cache = self.inner.fast_param_update_cache.read();
+            if let Some(entry) = cache.get(sql) {
+                if entry.epoch == epoch {
+                    let plan = entry.plan.clone();
+                    TLS_PARAM_UPDATE_PLANS
+                        .with(|c| c.borrow_mut().insert(rt_id, epoch, sql, plan.as_ref()));
+                    return plan;
+                }
+            }
+        }
+        enum CompileOutcome {
+            Eligible(Arc<FastParamUpdatePlan>),
+            Ineligible,
+            RetryLater,
+        }
+        let outcome = match self.compile_fast_param_update_plan(sql, epoch) {
+            Some(Ok(plan)) => CompileOutcome::Eligible(plan),
+            Some(Err(())) => CompileOutcome::RetryLater,
+            None => CompileOutcome::Ineligible,
+        };
+        match outcome {
+            CompileOutcome::RetryLater => None,
+            CompileOutcome::Eligible(plan) => {
+                let mut cache = self.inner.fast_param_update_cache.write();
+                if cache.len() >= FAST_POINT_LOOKUP_CACHE_MAX && !cache.contains_key(sql) {
+                    cache.clear();
+                }
+                cache.insert(
+                    sql.to_string(),
+                    FastParamUpdateCacheEntry {
+                        epoch,
+                        plan: Some(Arc::clone(&plan)),
+                    },
+                );
+                TLS_PARAM_UPDATE_PLANS
+                    .with(|c| c.borrow_mut().insert(rt_id, epoch, sql, Some(&plan)));
+                Some(plan)
+            }
+            CompileOutcome::Ineligible => {
+                let mut cache = self.inner.fast_param_update_cache.write();
+                if cache.len() >= FAST_POINT_LOOKUP_CACHE_MAX && !cache.contains_key(sql) {
+                    cache.clear();
+                }
+                cache.insert(
+                    sql.to_string(),
+                    FastParamUpdateCacheEntry { epoch, plan: None },
+                );
+                TLS_PARAM_UPDATE_PLANS.with(|c| c.borrow_mut().insert(rt_id, epoch, sql, None));
+                None
+            }
+        }
+    }
+
+    fn compile_fast_param_update_plan(
+        &self,
+        sql: &str,
+        ddl_epoch: u64,
+    ) -> Option<Result<Arc<FastParamUpdatePlan>, ()>> {
+        let parsed = reddb_rql::modes::parse_multi(sql).ok()?;
+        let QueryExpr::Update(uq) = parsed else {
+            return None;
+        };
+        if uq.target != reddb_rql::ast::UpdateTarget::Rows
+            || uq.source.is_some()
+            || uq.returning.is_some()
+            || uq.claim_limit.is_some()
+            || uq.limit.is_some()
+            || !uq.order_by.is_empty()
+            || uq.ttl_ms.is_some()
+            || uq.expires_at_ms.is_some()
+            || !uq.with_metadata.is_empty()
+            || uq.assignment_exprs.is_empty()
+            || uq.table.is_empty()
+            || uq.table.starts_with("red.")
+        {
+            return None;
+        }
+        if self.inner.views.read().contains_key(&uq.table)
+            || self.inner.foreign_tables.is_foreign_table(&uq.table)
+            || self.is_rls_enabled(&uq.table)
+            || self.tenant_column(&uq.table).is_some()
+            || self
+                .collection_moderate_policy(&uq.table)
+                .is_some_and(|p| p.sync_gate)
+            || self.vcs_is_versioned(&uq.table).unwrap_or(true)
+            || self.needs_constraint_publication(&uq.table)
+        {
+            return None;
+        }
+        let db = self.inner.db.snapshot();
+        if db.collection_has_timed_visibility(&uq.table) {
+            return None;
+        }
+        let contract = db.collection_contract_arc(&uq.table)?;
+        if contract.declared_model != crate::catalog::CollectionModel::TABLE
+            || !contract.subscriptions.is_empty()
+            || contract.retention_column.is_some()
+            || contract.declared_columns.is_empty()
+        {
+            return None;
+        }
+        let table_def = contract.table_def.as_ref()?;
+        if table_def.primary_key.len() != 1
+            || contract.timestamps_enabled
+            || contract.is_ledger()
+            || table_def.constraints.iter().any(|c| {
+                matches!(
+                    c.constraint_type,
+                    reddb_types::table::ConstraintType::Check
+                        | reddb_types::table::ConstraintType::ForeignKey
+                )
+            })
+            || contract.declared_columns.iter().any(|c| {
+                c.generated.is_some()
+                    || c.check.is_some()
+                    || c.data_type.eq_ignore_ascii_case("secret")
+                    || c.data_type.eq_ignore_ascii_case("uuid")
+            })
+        {
+            return None;
+        }
+        let pk_col = &table_def.primary_key[0];
+        let Some(manager) = db.store().get_collection(&uq.table) else {
+            return Some(Err(()));
+        };
+        let Some(row_schema) = manager.column_schema() else {
+            return Some(Err(()));
+        };
+        let pk_col_idx = row_schema.iter().position(|c| c == pk_col)?;
+        let pk_col_type = contract
+            .declared_columns
+            .iter()
+            .find(|c| &c.name == pk_col)
+            .and_then(|c| {
+                DataType::from_sql_name(&c.data_type)
+                    .or_else(|| reddb_types::knowledge::resolve_type_name(&c.data_type))
+            });
+
+        // Verify WHERE is strictly `<pk_col> = $p` (or `$p = <pk_col>`).
+        let matches_table = |q: &str| q.is_empty() || q.eq_ignore_ascii_case(&uq.table);
+        let pk_param_idx: usize = match uq.where_expr.as_ref()? {
+            Expr::BinaryOp {
+                op: reddb_rql::ast::BinOp::Eq,
+                lhs,
+                rhs,
+                ..
+            } => match (lhs.as_ref(), rhs.as_ref()) {
+                (
+                    Expr::Column {
+                        field: FieldRef::TableColumn { table, column },
+                        ..
+                    },
+                    Expr::Parameter { index, .. },
+                )
+                | (
+                    Expr::Parameter { index, .. },
+                    Expr::Column {
+                        field: FieldRef::TableColumn { table, column },
+                        ..
+                    },
+                ) if matches_table(table) && column == pk_col => *index,
+                _ => return None,
+            },
+            _ => return None,
+        };
+
+        let idx_store = self.index_store_ref();
+        let pk_idx = idx_store.find_hash_index_for_column(&uq.table, pk_col)?;
+        if !pk_idx.is_hash() {
+            return None;
+        }
+        // Only bypass full index maintenance if NO other index (e.g. a secondary
+        // B-tree index) also indexes the PK column or any non-PK column would
+        // require entity-ID replacement when the MVCC physical row ID changes.
+        let all_table_indices = idx_store.list_indices(&uq.table);
+        if all_table_indices.len() != 1 || all_table_indices[0].name != pk_idx.name {
+            return None;
+        }
+        let pk_hash_name = pk_idx.hash_lookup_name();
+        let pk_hash_index_gen = idx_store.hash.topology_generation();
+        let Some(pk_hash_index) = idx_store
+            .hash
+            .index_handle(&uq.table, pk_hash_name.as_ref())
+        else {
+            return Some(Err(()));
+        };
+        let indexed_cols = idx_store.indexed_columns_set_with_parents(&uq.table);
+        let unique_rules = reddb_engine::catalog::enforcement::resolved_uniqueness_rules(&contract);
+
+        let mut max_param_seen = pk_param_idx + 1;
+        let mut assignments = Vec::with_capacity(uq.assignment_exprs.len());
+        for (idx, (col_name, expr)) in uq.assignment_exprs.iter().enumerate() {
+            if uq
+                .compound_assignment_ops
+                .get(idx)
+                .and_then(|o| o.as_ref())
+                .is_some()
+            {
+                return None;
+            }
+            if col_name == pk_col
+                || indexed_cols.contains(col_name.as_str())
+                || unique_rules
+                    .iter()
+                    .any(|r| r.columns.iter().any(|c| c == col_name))
+            {
+                return None;
+            }
+            let col_slot = row_schema.iter().position(|c| c == col_name)?;
+            let col_meta = contract
+                .declared_columns
+                .iter()
+                .find(|c| &c.name == col_name)?;
+            let col_type = DataType::from_sql_name(&col_meta.data_type)
+                .or_else(|| reddb_types::knowledge::resolve_type_name(&col_meta.data_type));
+            let rhs = match expr {
+                Expr::Parameter { index, .. } => {
+                    max_param_seen = max_param_seen.max(index.checked_add(1)?);
+                    FastUpdateRhs::Param(*index)
+                }
+                Expr::Literal { value, .. } => FastUpdateRhs::Literal(value.clone()),
+                Expr::BinaryOp { op, lhs, rhs, .. }
+                    if matches!(op, reddb_rql::ast::BinOp::Add | reddb_rql::ast::BinOp::Sub) =>
+                {
+                    let subtract = matches!(op, reddb_rql::ast::BinOp::Sub);
+                    let Expr::Column {
+                        field: FieldRef::TableColumn { table, column },
+                        ..
+                    } = lhs.as_ref()
+                    else {
+                        return None;
+                    };
+                    if !matches_table(table) {
+                        return None;
+                    }
+                    let src_slot = row_schema.iter().position(|c| c == column)?;
+                    match rhs.as_ref() {
+                        Expr::Literal {
+                            value: Value::Integer(d),
+                            ..
+                        } => FastUpdateRhs::ColAddDelta {
+                            col_slot: src_slot,
+                            delta_param: None,
+                            delta_lit: *d,
+                            subtract,
+                        },
+                        Expr::Literal {
+                            value: Value::BigInt(d),
+                            ..
+                        } => FastUpdateRhs::ColAddDelta {
+                            col_slot: src_slot,
+                            delta_param: None,
+                            delta_lit: *d,
+                            subtract,
+                        },
+                        Expr::Parameter { index, .. } => {
+                            max_param_seen = max_param_seen.max(index.checked_add(1)?);
+                            FastUpdateRhs::ColAddDelta {
+                                col_slot: src_slot,
+                                delta_param: Some(*index),
+                                delta_lit: 0,
+                                subtract,
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            };
+            assignments.push(FastUpdateAssignment {
+                col_slot,
+                col_type,
+                nullable: !col_meta.not_null,
+                rhs,
+            });
+        }
+
+        Some(Ok(Arc::new(FastParamUpdatePlan {
+            table: uq.table,
+            ddl_epoch,
+            pk_col_idx,
+            pk_col_type,
+            pk_param_idx,
+            expected_param_count: max_param_seen,
+            assignments,
+            expected_row_schema: row_schema,
+            schema_epoch: manager.column_schema_epoch(),
+            manager,
+            pk_hash_index,
+            pk_hash_index_gen,
+        })))
+    }
+
+    fn execute_fast_param_update_plan(
+        &self,
+        query: &str,
+        plan: &FastParamUpdatePlan,
+        params: &[Value],
+    ) -> Option<RedDBResult<RuntimeQueryResult>> {
+        if self.ddl_epoch() != plan.ddl_epoch
+            || self.is_rls_enabled(&plan.table)
+            || !plan.manager.metadata_expiry_projection_ready()
+            || plan.manager.scheduled_metadata_expiry_count() != 0
+            || plan.manager.column_schema_epoch() != plan.schema_epoch
+            || !self.inner.pending_claim_locks.read().is_empty()
+        {
+            return None;
+        }
+        let idx_store = self.index_store_ref();
+        if !idx_store.collection_indexes_queryable(&plan.table)
+            || idx_store.hash.topology_generation() != plan.pk_hash_index_gen
+        {
+            return None;
+        }
+        if let Err(err) = crate::runtime::collection_contract::CollectionContractGate::check(
+            self,
+            &plan.table,
+            crate::runtime::collection_contract::MutationKind::Update,
+        ) {
+            return Some(Err(err));
+        }
+        if let Err(err) = self.checkpoint_before_statement() {
+            return Some(Err(err));
+        }
+        let raw_pk = params.get(plan.pk_param_idx)?;
+        let coerced_pk = coerce_point_param(raw_pk, plan.pk_col_type)?;
+        let pk_key = encode_stack_hash_key(coerced_pk.as_ref())?;
+
+        let constraint_lock =
+            crate::application::collection_contract_enforcer::row_constraint_lock_for_manager(
+                &plan.manager,
+            );
+        let _point_guard = constraint_lock.lock_for_point_update()?;
+        let topology_lock = idx_store.collection_topology_lock(&plan.table);
+        let topology_guard = topology_lock.read();
+        if self.ddl_epoch() != plan.ddl_epoch
+            || idx_store.hash.topology_generation() != plan.pk_hash_index_gen
+        {
+            return None;
+        }
+
+        // Probe the cached PK hash index shard directly (zero global lock on
+        // both in-memory indexes and pre-checkpoint persistent overlays, with
+        // seamless unfenced fallback to `lookup_owned_direct` after checkpoint).
+        enum PkCandidates {
+            Stack([crate::storage::unified::EntityId; 4], usize),
+            Owned(crate::storage::unified::hash_index::HashCandidates),
+        }
+        impl PkCandidates {
+            #[inline]
+            fn as_slice(&self) -> &[crate::storage::unified::EntityId] {
+                match self {
+                    Self::Stack(arr, len) => &arr[..*len],
+                    Self::Owned(c) => c,
+                }
+            }
+        }
+        let probe_pk = || -> Option<PkCandidates> {
+            let mut stack_ids = [crate::storage::unified::EntityId::new(0); 4];
+            let mut stack_len = 0usize;
+            let mut overflowed = false;
+            if plan
+                .pk_hash_index
+                .lookup_resident_with(pk_key.as_bytes(), |slice| {
+                    if slice.len() <= stack_ids.len() {
+                        stack_ids[..slice.len()].copy_from_slice(slice);
+                        stack_len = slice.len();
+                    } else {
+                        overflowed = true;
+                    }
+                })
+                .is_some()
+                && !overflowed
+            {
+                return Some(PkCandidates::Stack(stack_ids, stack_len));
+            }
+            let owned = plan
+                .pk_hash_index
+                .lookup_owned_direct(pk_key.as_bytes())
+                .ok()?;
+            Some(PkCandidates::Owned(owned))
+        };
+
+        let first_cands = probe_pk()?;
+        if first_cands.as_slice().is_empty() {
+            return None;
+        }
+
+        // Resolve logical_id for per-row RMW serialization.
+        let mut target_logical: Option<crate::storage::unified::EntityId> = None;
+        let snap_mgr = self.snapshot_manager();
+        for &cand_id in first_cands.as_slice() {
+            let check = |e: &crate::storage::UnifiedEntity| {
+                if snap_mgr.try_autocommit_point_visible(e.xmin, e.xmax) == Some(true) {
+                    Some(e.logical_id())
+                } else {
+                    None
+                }
+            };
+            let found = match plan.manager.get_with(cand_id, check) {
+                Some(lid) => lid,
+                None => plan
+                    .manager
+                    .try_get(cand_id, usize::MAX)
+                    .ok()
+                    .flatten()
+                    .and_then(|e| check(&e)),
+            };
+            if let Some(lid) = found {
+                target_logical = Some(lid);
+                break;
+            }
+        }
+        let logical_id = target_logical?;
+        let rmw_lock = self.inner.rmw_locks.lock_row(&plan.table, logical_id);
+        let _rmw_guard = rmw_lock.lock();
+
+        // Re-read the live physical head under the per-row RMW lock so
+        // concurrent same-PK updates are strictly serialized (copy candidate IDs
+        // out first so segment read locks never nest inside hash shard locks).
+        let live_cands = probe_pk()?;
+        if live_cands.as_slice().is_empty() {
+            return None;
+        }
+        let mut live_id = None;
+        for &id in live_cands.as_slice() {
+            let is_live = |e: &crate::storage::UnifiedEntity| {
+                e.logical_id() == logical_id && e.xmax == 0 && e.branch_version().is_none()
+            };
+            let matched = match plan.manager.get_with(id, is_live) {
+                Some(ok) => ok,
+                None => plan
+                    .manager
+                    .try_get(id, usize::MAX)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|e| is_live(&e)),
+            };
+            if matched {
+                live_id = Some(id);
+                break;
+            }
+        }
+        let old_id = live_id?;
+        let store = self.inner.db.snapshot().store();
+
+        let build_versions = |entity: &crate::storage::UnifiedEntity| -> Option<_> {
+            if entity.xmax != 0 || entity.branch_version().is_some() {
+                return None;
+            }
+            let row = entity.data.as_row()?;
+            let filter_val = row_col_val(row, &plan.expected_row_schema, plan.pk_col_idx)?;
+            if !crate::runtime::join_filter::compare_runtime_values(
+                filter_val,
+                coerced_pk.as_ref(),
+                CompareOp::Eq,
+            ) {
+                return None;
+            }
+            let mut next = entity.clone();
+            let next_row = match &mut next.data {
+                EntityData::Row(r) => r,
+                _ => return None,
+            };
+            if let Some(mut named) = next_row.named.take() {
+                if named.len() != plan.expected_row_schema.len()
+                    || plan
+                        .expected_row_schema
+                        .iter()
+                        .any(|c| !named.contains_key(c))
+                {
+                    return None;
+                }
+                next_row.columns = plan
+                    .expected_row_schema
+                    .iter()
+                    .map(|c| named.remove(c).expect("validated schema column"))
+                    .collect();
+                next_row.schema = Some(Arc::clone(&plan.expected_row_schema));
+            } else if next_row.columns.len() != plan.expected_row_schema.len() {
+                return None;
+            }
+            for assign in &plan.assignments {
+                let computed = match &assign.rhs {
+                    FastUpdateRhs::Param(pi) => {
+                        let raw = params.get(*pi)?;
+                        coerce_point_param(raw, assign.col_type)?.into_owned()
+                    }
+                    FastUpdateRhs::Literal(v) => {
+                        coerce_point_param(v, assign.col_type)?.into_owned()
+                    }
+                    FastUpdateRhs::ColAddDelta {
+                        col_slot,
+                        delta_param,
+                        delta_lit,
+                        subtract,
+                    } => {
+                        let delta: i64 = match delta_param {
+                            Some(pi) => match params.get(*pi)? {
+                                Value::Integer(d) => *d,
+                                Value::BigInt(d) => *d,
+                                _ => return None,
+                            },
+                            None => *delta_lit,
+                        };
+                        let signed_delta = if *subtract {
+                            delta.checked_neg()?
+                        } else {
+                            delta
+                        };
+                        match row_col_val(row, &plan.expected_row_schema, *col_slot)? {
+                            Value::BigInt(v) => Value::BigInt(v.checked_add(signed_delta)?),
+                            Value::Integer(v) => Value::Integer(v.checked_add(signed_delta)?),
+                            _ => return None,
+                        }
+                    }
+                };
+                if matches!(computed, Value::Null) && !assign.nullable {
+                    return None;
+                }
+                *next_row.columns.get_mut(assign.col_slot)? = computed;
+            }
+            Some((entity.clone(), next))
+        };
+        let (mut old_version, mut new_version) = match plan.manager.get_with(old_id, build_versions)
+        {
+            Some(pair) => pair?,
+            None => {
+                let cold = plan.manager.try_get(old_id, usize::MAX).ok().flatten()?;
+                build_versions(&cold)?
+            }
+        };
+
+        let xid = snap_mgr.begin_in(&plan.table);
+        let new_id = store.next_entity_id();
+        old_version.set_xmax(xid);
+        new_version.id = new_id;
+        new_version.set_xmin(xid);
+        new_version.set_xmax(0);
+        new_version.set_logical_id(logical_id);
+
+        // Install into SegmentManager & enqueue into WAL under `vault_publication_lock`,
+        // then IMMEDIATELY drop `vault_publication_lock` BEFORE waiting on `fdatasync`
+        // so concurrent writers coalesce into `XLogFlushPipelined` (`M-14`).
+        let persist_res = {
+            let publication = store.vault_publication_lock.lock();
+            match store.install_versioned_table_row_update_enqueued(
+                &plan.table,
+                old_version,
+                new_version,
+                None,
+            ) {
+                Ok(Some((mut pending, actions))) => {
+                    drop(publication);
+                    store.complete_grouped_actions(&mut pending, &actions)
+                }
+                Ok(None) => Ok(()),
+                Err(error) => Err(error),
+            }
+        };
+        if let Err(error) = persist_res {
+            let _ = self.revive_versioned_update(
+                &plan.table,
+                old_id,
+                new_id,
+                xid,
+                0,
+                topology_lock.read_recursive(),
+            );
+            return Some(Err(RedDBError::Internal(error.to_string())));
+        }
+
+        // Hold `begin_indexed_mutation` ONLY across the ~0.5us publish-new ->
+        // commit -> retire-old sequence (never across the 500us fdatasync!).
+        // Inserting `new_id` BEFORE `snap_mgr.commit(xid)` and removing `old_id`
+        // AFTER guarantees readers never observe an empty candidate window.
+        {
+            let _idx_mut = idx_store.begin_indexed_mutation(&plan.table);
+            let _ = plan
+                .pk_hash_index
+                .insert_for_update(pk_key.as_bytes(), new_id);
+            snap_mgr.commit(xid);
+            plan.pk_hash_index
+                .remove_for_update(pk_key.as_bytes(), old_id);
+        }
+        drop(topology_guard);
+
+        if let Err(err) = self.cdc_emit_with_replaced_id(
+            crate::replication::cdc::ChangeOperation::Update,
+            &plan.table,
+            new_id.raw(),
+            "row",
+            Some(old_id),
+        ) {
+            return Some(Err(err));
+        }
+        self.note_table_write_with_ranges(&plan.table, true);
+
+        Some(Ok(RuntimeQueryResult::dml_result(
+            query.to_string(),
+            1,
+            "update",
+            "runtime-dml-fast",
+        )))
     }
 
     /// Compiled zero-parse fast path for parameterized single-row relational
@@ -2962,11 +3881,18 @@ impl RedDBRuntime {
 
     fn resolve_fast_param_insert_plan(&self, sql: &str) -> Option<Arc<FastParamInsertPlan>> {
         let epoch = self.ddl_epoch();
+        let rt_id = self.runtime_cache_id();
+        if let Some(hit) = TLS_PARAM_INSERT_PLANS.with(|c| c.borrow().get(rt_id, epoch, sql)) {
+            return hit;
+        }
         {
             let cache = self.inner.fast_param_insert_cache.read();
             if let Some(entry) = cache.get(sql) {
                 if entry.epoch == epoch {
-                    return entry.plan.clone();
+                    let plan = entry.plan.clone();
+                    TLS_PARAM_INSERT_PLANS
+                        .with(|c| c.borrow_mut().insert(rt_id, epoch, sql, plan.as_ref()));
+                    return plan;
                 }
             }
         }
@@ -3132,19 +4058,11 @@ impl RedDBRuntime {
                 .iter()
                 .rposition(|c| c == &rules[0].columns[0]);
             let pocket = unique_indexes[0].hash_lookup_name();
-            if let Some(col_slot) = col_slot {
-                if !idx_store.hash.is_paged(&insert.table, &pocket) {
-                    Some(SinglePkStripePlan {
-                        col_slot,
-                        rule: rules.into_iter().next().expect("single rule"),
-                        pk_hash_pocket: pocket.into_owned(),
-                    })
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
+            col_slot.map(|col_slot| SinglePkStripePlan {
+                col_slot,
+                rule: rules.into_iter().next().expect("single rule"),
+                pk_hash_pocket: pocket.into_owned(),
+            })
         } else {
             None
         };
@@ -4878,7 +5796,7 @@ mod tests {
                             .spawn(move || {
                                 barrier_c.wait();
                                 let mut i = r_idx as i64;
-                                while !stop_c.load(Ordering::Relaxed) {
+                                while !stop_c.load(std::sync::atomic::Ordering::Relaxed) {
                                     let target_id = i % 200;
                                     let res = rt_c
                                         .execute_query_with_params(
@@ -5065,6 +5983,492 @@ mod tests {
             rt.try_fast_point_select_inline("SELECT id, COUNT(*) FROM kv_pts GROUP BY id", &[])
                 .is_none(),
             "GROUP BY scans must return None from inline point select"
+        );
+    }
+
+    #[test]
+    fn m14_fast_param_update_mixed_oltp_concurrent_readers_and_writers_are_exact() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let path = dir.path().join("m14_mixed_oltp.rdb");
+                let options = crate::RedDBOptions::persistent(&path)
+                    .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
+                const ROWS: i64 = 64;
+                const WRITERS: usize = 8;
+                const UPDATES_PER_WRITER: usize = 25;
+                const READERS: usize = 8;
+
+                {
+                    let rt = std::sync::Arc::new(
+                        RedDBRuntime::with_options(options.clone()).expect("open"),
+                    );
+                    rt.execute_query(
+                        "CREATE TABLE accounts (id BIGINT PRIMARY KEY, tenant TEXT NOT NULL, balance BIGINT NOT NULL)",
+                    )
+                    .expect("create");
+                    for id in 0..ROWS {
+                        rt.execute_query_with_params(
+                            "INSERT INTO accounts (id, tenant, balance) VALUES ($1, $2, $3)",
+                            &[
+                                Value::Integer(id),
+                                Value::Text(format!("t{}", id % 8).into()),
+                                Value::Integer(1_000),
+                            ],
+                        )
+                        .expect("seed");
+                    }
+
+                    // Verify both parameterized and literal single-PK updates hit `runtime-dml-fast`.
+                    assert!(
+                        rt.resolve_fast_param_update_plan(
+                            "UPDATE accounts SET balance = balance + $1 WHERE id = $2"
+                        )
+                        .is_some(),
+                        "FastParamUpdatePlan must compile for accounts"
+                    );
+                    let param_probe = rt
+                        .execute_query_with_params(
+                            "UPDATE accounts SET balance = balance + $1 WHERE id = $2",
+                            &[Value::Integer(1), Value::Integer(0)],
+                        )
+                        .expect("param fast update");
+                    assert_eq!(param_probe.engine, "runtime-dml-fast");
+                    assert_eq!(param_probe.affected_rows, 1);
+
+                    let lit_probe = rt
+                        .execute_query("UPDATE accounts SET balance = balance + 1 WHERE id = 1")
+                        .expect("literal fast update");
+                    assert_eq!(lit_probe.engine, "runtime-dml-fast");
+                    assert_eq!(lit_probe.affected_rows, 1);
+
+                    let stop_readers = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let reads_done = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    let barrier = std::sync::Arc::new(std::sync::Barrier::new(WRITERS + READERS));
+
+                    let mut reader_handles = Vec::with_capacity(READERS);
+                    for r in 0..READERS {
+                        let rt_c = std::sync::Arc::clone(&rt);
+                        let stop_c = std::sync::Arc::clone(&stop_readers);
+                        let done_c = std::sync::Arc::clone(&reads_done);
+                        let barrier_c = std::sync::Arc::clone(&barrier);
+                        reader_handles.push(
+                            std::thread::Builder::new()
+                                .stack_size(8 * 1024 * 1024)
+                                .spawn(move || {
+                                    barrier_c.wait();
+                                    let mut i = r as i64;
+                                    while !stop_c.load(std::sync::atomic::Ordering::Relaxed) {
+                                        let id = i % ROWS;
+                                        let res = rt_c
+                                            .execute_query_with_params(
+                                                "SELECT id, tenant, balance FROM accounts WHERE id = $1",
+                                                &[Value::Integer(id)],
+                                            )
+                                            .expect("concurrent point read");
+                                        assert_eq!(
+                                            res.result.records.len(),
+                                            1,
+                                            "row id={id} vanished during concurrent fast updates"
+                                        );
+                                        match res.result.records[0].get("balance") {
+                                            Some(Value::BigInt(b) | Value::Integer(b)) => {
+                                                assert!(
+                                                    *b >= 1_000,
+                                                    "corrupt balance {b} for id={id}"
+                                                );
+                                            }
+                                            other => panic!("unexpected balance {other:?}"),
+                                        }
+                                        done_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        i += 1;
+                                    }
+                                })
+                                .expect("spawn reader"),
+                        );
+                    }
+
+                    let mut writer_handles = Vec::with_capacity(WRITERS);
+                    for w in 0..WRITERS {
+                        let rt_c = std::sync::Arc::clone(&rt);
+                        let barrier_c = std::sync::Arc::clone(&barrier);
+                        writer_handles.push(
+                            std::thread::Builder::new()
+                                .stack_size(8 * 1024 * 1024)
+                                .spawn(move || {
+                                    barrier_c.wait();
+                                    for step in 0..UPDATES_PER_WRITER {
+                                        // Mix colliding hot keys (`step % 8`) and spread keys (`(w*8 + step) % ROWS`).
+                                        let id = if step % 2 == 0 {
+                                            (step as i64) % 8
+                                        } else {
+                                            ((w * 8 + step) as i64) % ROWS
+                                        };
+                                        if w % 2 == 0 {
+                                            let res = rt_c
+                                                .execute_query_with_params(
+                                                    "UPDATE accounts SET balance = balance + $1 WHERE id = $2",
+                                                    &[Value::Integer(1), Value::Integer(id)],
+                                                )
+                                                .expect("concurrent param update");
+                                            assert_eq!(res.affected_rows, 1);
+                                        } else {
+                                            let res = rt_c
+                                                .execute_query(&format!(
+                                                    "UPDATE accounts SET balance = balance + 1 WHERE id = {id}"
+                                                ))
+                                                .expect("concurrent literal update");
+                                            assert_eq!(res.affected_rows, 1);
+                                        }
+                                    }
+                                })
+                                .expect("spawn writer"),
+                        );
+                    }
+
+                    for h in writer_handles {
+                        h.join().expect("writer");
+                    }
+                    stop_readers.store(true, std::sync::atomic::Ordering::Relaxed);
+                    for h in reader_handles {
+                        h.join().expect("reader");
+                    }
+                    assert!(reads_done.load(std::sync::atomic::Ordering::Relaxed) > 0);
+
+                    let expected_sum =
+                        ROWS * 1_000 + 2 + (WRITERS * UPDATES_PER_WRITER) as i64;
+                    let sum_res = rt
+                        .execute_query("SELECT SUM(balance) AS total FROM accounts")
+                        .expect("sum");
+                    let total = match sum_res.result.records[0].get("total") {
+                        Some(Value::BigInt(v) | Value::Integer(v)) => *v,
+                        Some(Value::Float(v)) => *v as i64,
+                        other => panic!("unexpected SUM(balance): {other:?}"),
+                    };
+                    assert_eq!(total, expected_sum, "lost update detected under concurrency");
+
+                    // Checkpoint mid-lifecycle and verify FastParamUpdatePlan +
+                    // FastPointLookupPlan continue working on post-checkpoint
+                    // paged hash indexes as well!
+                    rt.checkpoint().expect("checkpoint");
+                    let post_ckpt = rt
+                        .execute_query_with_params(
+                            "UPDATE accounts SET balance = balance + $1 WHERE id = $2",
+                            &[Value::Integer(10), Value::Integer(5)],
+                        )
+                        .expect("post-checkpoint fast update");
+                    assert_eq!(post_ckpt.engine, "runtime-dml-fast");
+                    assert_eq!(post_ckpt.affected_rows, 1);
+                    let read_after = rt
+                        .execute_query_with_params(
+                            "SELECT id, balance FROM accounts WHERE id = $1",
+                            &[Value::Integer(5)],
+                        )
+                        .expect("post-checkpoint point read");
+                    assert_eq!(read_after.result.records.len(), 1);
+                }
+
+                // Cold reopen durability verification.
+                let reopened = RedDBRuntime::with_options(options).expect("reopen");
+                let expected_sum = ROWS * 1_000 + 2 + (WRITERS * UPDATES_PER_WRITER) as i64 + 10;
+                let sum_res = reopened
+                    .execute_query("SELECT SUM(balance) AS total FROM accounts")
+                    .expect("reopen sum");
+                let total = match sum_res.result.records[0].get("total") {
+                    Some(Value::BigInt(v) | Value::Integer(v)) => *v,
+                    Some(Value::Float(v)) => *v as i64,
+                    other => panic!("unexpected reopen SUM(balance): {other:?}"),
+                };
+                assert_eq!(total, expected_sum, "durable sum mismatch after reopen");
+            })
+            .expect("spawn m14 mixed oltp test")
+            .join()
+            .expect("m14 mixed oltp thread");
+    }
+
+    #[test]
+    fn m14_parallel_multi_row_batch_insert_enforces_pk_uniqueness_and_durability() {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let path = dir.path().join("m14_parallel_batch.rdb");
+                let options = crate::RedDBOptions::persistent(&path)
+                    .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
+                const THREADS: usize = 8;
+                const BATCHES_PER_THREAD: usize = 4;
+                const BATCH_SIZE: usize = 50;
+                const EXPECTED_UNIQUE: i64 = (THREADS * BATCHES_PER_THREAD * BATCH_SIZE) as i64;
+
+                {
+                    let rt = std::sync::Arc::new(
+                        RedDBRuntime::with_options(options.clone()).expect("open"),
+                    );
+                    rt.execute_query(
+                        "CREATE TABLE events (id BIGINT PRIMARY KEY, tenant TEXT NOT NULL, amount BIGINT NOT NULL)",
+                    )
+                    .expect("create");
+
+                    // 8 threads inserting 4x50-row batches in parallel (exercises lock-free
+                    // normalization, WAL pre-serialization, and `FlatIdRun` out-of-order runs).
+                    let barrier = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+                    let mut handles = Vec::with_capacity(THREADS);
+                    for t in 0..THREADS {
+                        let rt_c = std::sync::Arc::clone(&rt);
+                        let barrier_c = std::sync::Arc::clone(&barrier);
+                        handles.push(
+                            std::thread::Builder::new()
+                                .stack_size(8 * 1024 * 1024)
+                                .spawn(move || {
+                                    barrier_c.wait();
+                                    for b in 0..BATCHES_PER_THREAD {
+                                        let base = ((t * BATCHES_PER_THREAD + b) * BATCH_SIZE) as i64;
+                                        if b % 2 == 0 {
+                                            let mut tuples = Vec::with_capacity(BATCH_SIZE);
+                                            for i in 0..BATCH_SIZE as i64 {
+                                                let id = base + i;
+                                                tuples.push(format!(
+                                                    "({id}, 't{}', {})",
+                                                    id % 10,
+                                                    id * 3
+                                                ));
+                                            }
+                                            let sql = format!(
+                                                "INSERT INTO events (id, tenant, amount) VALUES {}",
+                                                tuples.join(", ")
+                                            );
+                                            let res = rt_c.execute_query(&sql).expect("literal batch");
+                                            assert_eq!(res.affected_rows, BATCH_SIZE as u64);
+                                        } else {
+                                            let mut placeholders = Vec::with_capacity(BATCH_SIZE);
+                                            let mut params = Vec::with_capacity(BATCH_SIZE * 3);
+                                            for i in 0..BATCH_SIZE as i64 {
+                                                let id = base + i;
+                                                let p = (i as usize) * 3;
+                                                placeholders.push(format!(
+                                                    "(${}, ${}, ${})",
+                                                    p + 1,
+                                                    p + 2,
+                                                    p + 3
+                                                ));
+                                                params.push(Value::Integer(id));
+                                                params.push(Value::Text(format!("t{}", id % 10).into()));
+                                                params.push(Value::Integer(id * 3));
+                                            }
+                                            let sql = format!(
+                                                "INSERT INTO events (id, tenant, amount) VALUES {}",
+                                                placeholders.join(", ")
+                                            );
+                                            let res = rt_c
+                                                .execute_query_with_params(&sql, &params)
+                                                .expect("param batch");
+                                            assert_eq!(res.affected_rows, BATCH_SIZE as u64);
+                                        }
+                                    }
+                                })
+                                .expect("spawn batch worker"),
+                        );
+                    }
+                    for h in handles {
+                        h.join().expect("batch worker");
+                    }
+
+                    // Intra-batch duplicate PK must fail cleanly without leaking any row.
+                    assert!(
+                        rt.execute_query(
+                            "INSERT INTO events (id, tenant, amount) VALUES (90001, 't1', 10), (90001, 't2', 20)"
+                        )
+                        .is_err(),
+                        "intra-batch duplicate PK must fail"
+                    );
+                    let leak = rt
+                        .execute_query("SELECT id FROM events WHERE id = 90001")
+                        .expect("check leak");
+                    assert_eq!(leak.result.records.len(), 0);
+
+                    // Cross-batch duplicate PK against existing committed rows must fail cleanly.
+                    assert!(
+                        rt.execute_query(
+                            "INSERT INTO events (id, tenant, amount) VALUES (90002, 't1', 10), (0, 't0', 99)"
+                        )
+                        .is_err(),
+                        "duplicate PK against committed row must fail"
+                    );
+                    let leak2 = rt
+                        .execute_query("SELECT id FROM events WHERE id = 90002")
+                        .expect("check leak2");
+                    assert_eq!(leak2.result.records.len(), 0);
+
+                    // 4 threads racing on the exact same 50-row PK batch: exactly 1 succeeds!
+                    let race_barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+                    let wins = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    let mut race_handles = Vec::with_capacity(4);
+                    for _ in 0..4 {
+                        let rt_c = std::sync::Arc::clone(&rt);
+                        let b_c = std::sync::Arc::clone(&race_barrier);
+                        let w_c = std::sync::Arc::clone(&wins);
+                        race_handles.push(
+                            std::thread::Builder::new()
+                                .stack_size(8 * 1024 * 1024)
+                                .spawn(move || {
+                                    let tuples: Vec<String> = (50_000..50_050_i64)
+                                        .map(|id| format!("({id}, 'race', {id})"))
+                                        .collect();
+                                    let sql = format!(
+                                        "INSERT INTO events (id, tenant, amount) VALUES {}",
+                                        tuples.join(", ")
+                                    );
+                                    b_c.wait();
+                                    if rt_c.execute_query(&sql).is_ok() {
+                                        w_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    }
+                                })
+                                .expect("spawn race"),
+                        );
+                    }
+                    for h in race_handles {
+                        h.join().expect("race thread");
+                    }
+                    assert_eq!(
+                        wins.load(std::sync::atomic::Ordering::Relaxed),
+                        1,
+                        "exactly 1 competing duplicate batch must win"
+                    );
+
+                    rt.checkpoint().expect("checkpoint after parallel batches");
+                    let cnt = rt
+                        .execute_query("SELECT COUNT(*) AS cnt FROM events")
+                        .expect("count");
+                    assert_eq!(
+                        cnt.result.records[0].get("cnt"),
+                        Some(&Value::Integer(EXPECTED_UNIQUE + 50))
+                    );
+                    // Spot-check point reads across every worker's range.
+                    for id in (0..EXPECTED_UNIQUE).step_by(17) {
+                        let res = rt
+                            .execute_query_with_params(
+                                "SELECT id, amount FROM events WHERE id = $1",
+                                &[Value::Integer(id)],
+                            )
+                            .expect("point read");
+                        assert_eq!(res.result.records.len(), 1, "missing batch row id={id}");
+                        assert_eq!(
+                            res.result.records[0].get("amount"),
+                            Some(&Value::BigInt(id * 3))
+                        );
+                    }
+                }
+
+                // Cold reopen verifies full WAL + checkpoint durability.
+                let reopened = RedDBRuntime::with_options(options).expect("reopen");
+                let cnt = reopened
+                    .execute_query("SELECT COUNT(*) AS cnt FROM events")
+                    .expect("reopen count");
+                assert_eq!(
+                    cnt.result.records[0].get("cnt"),
+                    Some(&Value::Integer(EXPECTED_UNIQUE + 50))
+                );
+                let gb = reopened
+                    .execute_query("SELECT tenant, COUNT(*) AS c FROM events GROUP BY tenant")
+                    .expect("reopen group by");
+                assert_eq!(gb.result.records.len(), 11); // t0..t9 + 'race'
+            })
+            .expect("spawn m14 parallel batch test")
+            .join()
+            .expect("m14 parallel batch thread");
+    }
+
+    #[test]
+    fn m14_fast_param_update_fallbacks_preserve_semantics() {
+        let rt = RedDBRuntime::in_memory().expect("in-memory");
+        rt.execute_query(
+            "CREATE TABLE acct (id BIGINT PRIMARY KEY, tenant TEXT NOT NULL, balance BIGINT NOT NULL)",
+        )
+        .expect("create");
+        rt.execute_query("CREATE INDEX idx_acct_tenant ON acct (tenant)")
+            .expect("create secondary index");
+        rt.execute_query("INSERT INTO acct (id, tenant, balance) VALUES (1, 'alpha', 100)")
+            .expect("seed");
+
+        // 1. Updating a secondary-indexed column must fall back and keep index coherent.
+        let upd_idx = rt
+            .execute_query_with_params(
+                "UPDATE acct SET tenant = $1 WHERE id = $2",
+                &[Value::Text("beta".into()), Value::Integer(1)],
+            )
+            .expect("indexed col update");
+        assert_eq!(upd_idx.affected_rows, 1);
+        let by_old = rt
+            .execute_query("SELECT id FROM acct WHERE tenant = 'alpha'")
+            .expect("old tenant lookup");
+        assert_eq!(by_old.result.records.len(), 0);
+        let by_new = rt
+            .execute_query("SELECT id FROM acct WHERE tenant = 'beta'")
+            .expect("new tenant lookup");
+        assert_eq!(by_new.result.records.len(), 1);
+
+        // 2. Explicit BEGIN / UPDATE / ROLLBACK must roll back cleanly.
+        rt.execute_query("BEGIN").expect("begin");
+        rt.execute_query_with_params(
+            "UPDATE acct SET balance = balance + $1 WHERE id = $2",
+            &[Value::Integer(500), Value::Integer(1)],
+        )
+        .expect("tx update");
+        rt.execute_query("ROLLBACK").expect("rollback");
+        let after_rb = rt
+            .execute_query_with_params(
+                "SELECT balance FROM acct WHERE id = $1",
+                &[Value::Integer(1)],
+            )
+            .expect("after rollback");
+        assert_eq!(
+            after_rb.result.records[0].get("balance"),
+            Some(&Value::BigInt(100))
+        );
+
+        // 3. NOT NULL violation must return error (fallback catches constraint).
+        assert!(
+            rt.execute_query_with_params(
+                "UPDATE acct SET balance = $1 WHERE id = $2",
+                &[Value::Null, Value::Integer(1)],
+            )
+            .is_err(),
+            "NOT NULL violation must fail"
+        );
+
+        // 4. RETURNING clause must fall back and return updated row.
+        let ret = rt
+            .execute_query_with_params(
+                "UPDATE acct SET balance = balance + $1 WHERE id = $2 RETURNING id, balance",
+                &[Value::Integer(25), Value::Integer(1)],
+            )
+            .expect("returning update");
+        assert_eq!(ret.result.records.len(), 1);
+        assert_eq!(
+            ret.result.records[0].get("balance"),
+            Some(&Value::BigInt(125))
+        );
+
+        // 5. Non-indexed fast update after DDL epoch bump still works cleanly.
+        rt.execute_query("ALTER TABLE acct ADD COLUMN note TEXT")
+            .expect("alter table");
+        let after_ddl = rt
+            .execute_query_with_params(
+                "UPDATE acct SET balance = balance - $1 WHERE id = $2",
+                &[Value::Integer(5), Value::Integer(1)],
+            )
+            .expect("post-ddl update");
+        assert_eq!(after_ddl.affected_rows, 1);
+        let final_row = rt
+            .execute_query_with_params(
+                "SELECT balance FROM acct WHERE id = $1",
+                &[Value::Integer(1)],
+            )
+            .expect("final read");
+        assert_eq!(
+            final_row.result.records[0].get("balance"),
+            Some(&Value::BigInt(120))
         );
     }
 }
