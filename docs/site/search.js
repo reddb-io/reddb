@@ -9,16 +9,26 @@ function stylesheet(href, integrity) {
   return link
 }
 
-function localSearch() {
-  document.head.append(stylesheet(new URL('pagefind/pagefind-component-ui.css', root)))
-  const config = document.createElement('pagefind-config')
-  config.setAttribute('bundle-path', new URL('pagefind/', root).pathname)
-  config.setAttribute('base-url', root.pathname)
-  const trigger = document.createElement('pagefind-modal-trigger')
-  trigger.setAttribute('placeholder', 'Search')
-  document.body.append(config, document.createElement('pagefind-modal'))
-  slot.replaceChildren(trigger)
-  return import('./pagefind/pagefind-component-ui.js')
+// Pagefind is shared with WebMCP. Load it only after the first typed query.
+async function searchSections(query, signal) {
+  const api = await import('./pagefind/pagefind.js')
+  await api.options({ baseUrl: root.pathname })
+  const { results } = await api.search(query)
+  signal.throwIfAborted()
+  const records = await Promise.all(results.slice(0, 12).map(hit => hit.data()))
+  return records.map(({ url, meta, excerpt }) => {
+    // The palette renders plain text. Strip Pagefind's emphasis and the repeated heading.
+    const text = excerpt.replace(/<\/?mark>/g, '').replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&amp;', '&')
+    const detail = text.startsWith(meta.title + '.') ? text.slice(meta.title.length + 1).trim() : text
+    const description = detail.length > 105 ? detail.slice(0, 105).replace(/\s+\S*$/, '') + '\u2026' : detail
+    return { id: url.slice(root.pathname.length), label: meta.title, description }
+  })
+}
+
+async function localSearch() {
+  const { mountSearch } = await import('./browser/docs-ui.js')
+  slot.replaceChildren()
+  mountSearch(slot, searchSections)
 }
 
 function loadAsset(element) {

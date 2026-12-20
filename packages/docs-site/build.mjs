@@ -277,7 +277,7 @@ const lab = 'types/flight-fares/'
 const worker = 'fare-api-worker.js'
 const template = await readFile(resolve(output, lab, worker), 'utf8')
 const assets = ['docs.css', 'appearance.css', 'workspace.js', 'search.js', 'webmcp.js',
-  'pagefind/pagefind-component-ui.js', 'pagefind/pagefind-component-ui.css']
+  'search-headings.json']
 for (const [source, prefix] of [
   [resolve(repo, 'packages/browser-example/dist'), 'browser/'],
   [resolve(docs, 'site/vendor/design-system'), 'vendor/design-system/'],

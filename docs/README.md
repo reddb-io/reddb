@@ -62,7 +62,9 @@ Open `http://127.0.0.1:8000/`. Each stable [release](../.github/workflows/releas
 
 ## Section search
 
-Pagefind builds one record per published heading under `guide/`, `types/`, `algorithms/`, `reference/`, `engine/` and `deployment/`. The directed path reference links into the lab with the example inputs in the URL. The lab creates its four-airport graph in a fresh unnamed Wasm database on each run. Every build includes the static index, so local previews and GitHub Pages work without a search account. Article navigation, the route exercise, the playground and the archive are outside the index.
+Click **Search docs** or press **Ctrl+K**, **Cmd+K** or **/**. The design system's CommandPalette shows common destinations before you type. Use the arrow keys to change the selection, Enter to open it or Escape to close search. The playground and interactive labs have direct shortcuts.
+
+Pagefind builds one record per published heading under `guide/`, `types/`, `algorithms/`, `reference/`, `engine/` and `deployment/`. By default, the browser loads this static index on the first query. Search runs locally without a search account or a RedDB database. If full-text search fails or returns no matches, the palette can match section headings from the same build's `search-headings.json`, including minor spelling errors. The archive, playground and interactive lab routes stay outside the full-text index.
 
 ### WebMCP tools
 

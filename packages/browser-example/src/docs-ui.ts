@@ -9,6 +9,7 @@ import { listenRest } from './local-rest'
 import DocsNativeValues from './DocsNativeValues.svelte'
 import type { Result } from './docs-graph'
 import DocsNavigation from './DocsNavigation.svelte'
+import DocsSearch from './DocsSearch.svelte'
 import inverseLogo from '../../../vendor/ds/kits/base/src/marks/reddb-horizontal-inverse.svg?url'
 import QuickPreferences from './QuickPreferences.svelte'
 import styles from './docs-tools.css?inline'
@@ -123,6 +124,10 @@ if (restLab) {
       return connect()
     },
   } })
+}
+
+export function mountSearch(target: HTMLElement, lookup: ComponentProps<typeof DocsSearch>['lookup']) {
+  mount(DocsSearch, { target, props: { lookup } })
 }
 
 const preferences = document.querySelector('#docs-preferences')
