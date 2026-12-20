@@ -3281,12 +3281,13 @@ impl RedDBRuntime {
         use reddb_types::Value;
         use std::sync::Arc;
 
+        let is_primary = self.primary_replication().is_some();
         if rows.len() <= 1
             || collection.starts_with("red.")
             || self.needs_constraint_publication(collection)
             || self.current_xid().is_some()
-            || self.primary_replication().is_some()
             || crate::storage::UnifiedStore::deferred_store_wal_capture_active()
+            || (is_primary && (!self.can_fuse_autocommit_primary_insert() || rows.len() > 256))
         {
             return Ok(ParallelColumnarBatchResult::Fallback(rows));
         }
@@ -3648,13 +3649,20 @@ impl RedDBRuntime {
         } else {
             None
         };
+        let primary_entity_bytes = is_primary.then(|| {
+            let fv = store.format_version();
+            entities
+                .iter()
+                .map(|e| crate::storage::UnifiedStore::serialize_entity(e, fv))
+                .collect::<Vec<_>>()
+        });
 
         // ── PHASE 2: MICRO-CRITICAL SECTION (~20 µs) ────────────────────────
         let constraint_lock =
             crate::application::collection_contract_enforcer::row_constraint_lock_for_manager(
                 &manager,
             );
-        let (ids, pending_wal) = {
+        let (ids, pending_wal, staged_primary) = {
             let _constraint_guard = constraint_lock.lock();
             let topology_lock = idx_store.collection_topology_lock(collection);
             let _topology_guard = topology_lock.read();
@@ -3666,7 +3674,8 @@ impl RedDBRuntime {
                     collection,
                     column_names,
                     store.config().auto_index_id,
-                );
+                )
+                || (is_primary && !self.can_fuse_autocommit_primary_insert());
             if drifted || pk_hash_index.any_key_present_packed(&pk_buf, &pk_ranges) {
                 let recovered: Vec<Vec<Value>> = entities
                     .into_iter()
@@ -3679,9 +3688,52 @@ impl RedDBRuntime {
             }
 
             let _publication = idx_store.begin_insert_publication(collection, writer_xid);
-            let (ids, pending_wal) = store
-                .bulk_insert_preserialized_enqueued(collection, &manager, entities, pre_serialized)
-                .map_err(|e| crate::RedDBError::Internal(format!("{e:?}")))?;
+            let (ids, pending_wal, staged_primary) = if is_primary {
+                // M-07 Part 6B: hold `vault_publication_lock` continuously across
+                // staging + `RBO1`/`RCB1` outbox enqueue so user rows and their
+                // replication outbox fuse into ONE atomic `.rdb` WAL `TxCommitBatch`
+                // and drop all locks BEFORE awaiting the single coalesced `fdatasync`.
+                let _pub_guard = store.vault_publication_lock.lock();
+                let (ids, row_action) = store
+                    .bulk_insert_preserialized_staged(
+                        collection,
+                        &manager,
+                        entities,
+                        pre_serialized,
+                    )
+                    .map_err(|e| crate::RedDBError::Internal(format!("{e:?}")))?;
+                match self.enqueue_autocommit_primary_batch_outbox_with_actions(
+                    collection,
+                    &ids,
+                    "row",
+                    primary_entity_bytes.expect("primary bytes pre-serialized"),
+                    row_action,
+                ) {
+                    Ok((cdc_lsns, staged)) => (ids, None, Some((cdc_lsns, staged))),
+                    Err(err) => {
+                        for id in &ids {
+                            let _ = store.apply_replayed_action(
+                                &crate::storage::unified::store::StoreWalAction::DeleteEntityRecord {
+                                    collection: collection.to_string(),
+                                    entity_id: id.raw(),
+                                },
+                                true,
+                            );
+                        }
+                        return Err(err);
+                    }
+                }
+            } else {
+                let (ids, pending_wal) = store
+                    .bulk_insert_preserialized_enqueued(
+                        collection,
+                        &manager,
+                        entities,
+                        pre_serialized,
+                    )
+                    .map_err(|e| crate::RedDBError::Internal(format!("{e:?}")))?;
+                (ids, pending_wal, None)
+            };
 
             let index_res: RedDBResult<()> = if pk_only {
                 pk_hash_index
@@ -3698,6 +3750,9 @@ impl RedDBRuntime {
                     .map_err(crate::RedDBError::Internal)
             };
             if let Err(err) = index_res {
+                if let Some((_, staged)) = staged_primary {
+                    self.abort_staged_primary_outbox(staged, "secondary index insert failed");
+                }
                 let _pub_guard = store.vault_publication_lock.lock();
                 for id in &ids {
                     let _ = store.apply_replayed_action(
@@ -3710,10 +3765,49 @@ impl RedDBRuntime {
                 }
                 return Err(err);
             }
-            (ids, pending_wal)
+            (ids, pending_wal, staged_primary)
         };
 
         // ── PHASE 3: LOCK-FREE FDATASYNC + CDC + RESULT CACHE ───────────────
+        if let Some((cdc_lsns, staged)) = staged_primary {
+            self.complete_staged_primary_outbox_with_rollback(staged, || {
+                {
+                    let _pub_guard = store.vault_publication_lock.lock();
+                    for id in &ids {
+                        let _ = store.apply_replayed_action(
+                            &crate::storage::unified::store::StoreWalAction::DeleteEntityRecord {
+                                collection: collection.to_string(),
+                                entity_id: id.raw(),
+                            },
+                            true,
+                        );
+                    }
+                }
+                if pk_only {
+                    pk_hash_index.remove_packed_batch(&pk_buf, &pk_ranges, &ids);
+                } else {
+                    for (&id, row_vals) in ids.iter().zip(extra_indexed_rows.iter()) {
+                        let fields: Vec<(String, Value)> = extra_indexed_schema
+                            .iter()
+                            .cloned()
+                            .zip(row_vals.iter().cloned())
+                            .collect();
+                        let _ = idx_store.index_entity_delete(collection, id, &fields);
+                    }
+                }
+            })?;
+            if !hypertable_timestamps.is_empty() {
+                let registry = db.hypertables();
+                for ts_ns in hypertable_timestamps {
+                    let _ = registry.route(collection, ts_ns);
+                }
+            }
+            self.invalidate_result_cache();
+            if !suppress_events {
+                self.emit_insert_events_for_collection(collection, &ids, &cdc_lsns)?;
+            }
+            return Ok(ParallelColumnarBatchResult::Inserted(ids.len()));
+        }
         if let Some((pending, actions)) = pending_wal {
             if let Err(err) =
                 store.complete_preserialized_batch_commit(collection, &ids, pending, actions)
