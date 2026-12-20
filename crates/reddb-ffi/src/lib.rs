@@ -1,26 +1,63 @@
 //! Stable C ABI for embedding the RedDB engine in language drivers.
 //!
-//! The ABI deliberately exposes the same JSON-RPC session used by the native
-//! Node addon and `red rpc --stdio`. Language packages own URI parsing and
-//! typed result conversion; engine semantics stay in one Rust implementation.
+//! ABI version 1 exposes the canonical JSON-RPC session used by the native
+//! language drivers and `red rpc --stdio` (`reddb_open`, `reddb_call`,
+//! `reddb_invoke`, `reddb_close`, `reddb_string_free`) plus additive direct
+//! binary prepared-statement entry points (`reddb_exec`, `reddb_prepare`,
+//! `reddb_stmt_*`) for high-throughput, zero-JSON embedded access.
+//!
+//! Stateless autocommit operations on a shared `reddb_handle` execute
+//! concurrently across caller threads without a single-worker bottleneck,
+//! scaling linearly across cores for point reads and feeding RedDB's concurrent
+//! WAL group-commit leader election for writes. Foreign callers with tiny
+//! stacks (such as 256 KiB goroutines) transparently dispatch onto a lazy
+//! per-handle pool of 8 MiB worker threads.
 
+mod json_rpc;
+mod prepared;
+#[cfg(not(target_family = "wasm"))]
+mod stack;
+
+use std::collections::HashMap;
 use std::ffi::{c_char, c_int, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::Path;
 use std::ptr;
-#[cfg(not(target_family = "wasm"))]
-use std::sync::mpsc::{sync_channel, SyncSender};
-use std::sync::{Arc, Mutex};
-#[cfg(not(target_family = "wasm"))]
-use std::thread::{self, JoinHandle};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use reddb_server::api::RedDBOptions;
 use reddb_server::json::{self, Map as JsonMap, Value as JsonValue};
 use reddb_server::rpc_stdio::EmbeddedRpcSession;
+use reddb_server::runtime::mvcc::{current_connection_id, set_current_connection_id};
+use reddb_server::runtime::query_request::{
+    ParamValue, PreparedId, PreparedRegistry, QueryRequest, QueryRequestExecutor,
+};
 use reddb_server::RedDBRuntime;
+use reddb_types::Value;
+
+pub use prepared::{
+    reddb_prepare, reddb_stmt_affected_rows, reddb_stmt_bind_blob, reddb_stmt_bind_bool,
+    reddb_stmt_bind_double, reddb_stmt_bind_int64, reddb_stmt_bind_null, reddb_stmt_bind_text,
+    reddb_stmt_bind_uint64, reddb_stmt_clear_bindings, reddb_stmt_column_blob,
+    reddb_stmt_column_bool, reddb_stmt_column_count, reddb_stmt_column_double,
+    reddb_stmt_column_int64, reddb_stmt_column_name, reddb_stmt_column_text,
+    reddb_stmt_column_type, reddb_stmt_column_uint64, reddb_stmt_finalize, reddb_stmt_param_count,
+    reddb_stmt_reset, reddb_stmt_step, ReddbStmt, ReddbValueType, REDDB_DONE, REDDB_ROW,
+};
+
+use json_rpc::{
+    error_rpc_response, ok_rpc_response, sql_has_user_placeholder, sql_is_definitely_read_only,
+    sql_is_session_scoped, statement_type_may_mutate, tagged_summary_json,
+};
 
 const ABI_VERSION: u32 = 1;
-#[cfg(not(target_family = "wasm"))]
-const EMBEDDED_WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
+const MAX_POOLED_RPC_SESSIONS: usize = 32;
+
+/// Distinct connection-id range for handle-scoped SQL transactions (`BEGIN`..
+/// `COMMIT`) so FFI handles never collide with `rpc_stdio` (`1_000_000..`) or
+/// PGWire/gRPC pools.
+static FFI_SQL_TX_CONN_ID: AtomicU64 = AtomicU64::new(2_000_000);
 
 #[repr(i32)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -32,100 +69,241 @@ pub enum ReddbStatus {
     InternalError = 4,
 }
 
-struct SessionState {
-    session: EmbeddedRpcSession,
-    runtime: Arc<RedDBRuntime>,
+#[derive(Clone)]
+struct RpcPreparedMeta {
+    sql: String,
+    parameter_count: usize,
+    uses_user_placeholders: bool,
+    ddl_epoch: u64,
+    session_scoped_sql: bool,
 }
 
-#[cfg(not(target_family = "wasm"))]
-enum WorkerCommand {
-    Call {
-        request: String,
-        reply: SyncSender<CallReply>,
-    },
-    Shutdown {
-        reply: SyncSender<Result<(), String>>,
-    },
-}
-
-#[cfg(not(target_family = "wasm"))]
-struct CallReply {
-    response: Result<String, String>,
-    closed: bool,
-}
-
-#[cfg(not(target_family = "wasm"))]
-struct Worker {
-    sender: SyncSender<WorkerCommand>,
-    join: Option<JoinHandle<()>>,
-}
-
-#[repr(C)]
-pub struct ReddbHandle {
+pub(crate) struct OpenEngine {
+    pub(crate) runtime: Arc<RedDBRuntime>,
+    pub(crate) prepared: Arc<PreparedRegistry>,
+    rpc_prepared: RwLock<HashMap<u64, RpcPreparedMeta>>,
+    primary_session: Mutex<EmbeddedRpcSession>,
+    session_pool: Mutex<Vec<EmbeddedRpcSession>>,
+    sql_tx_lock: Mutex<()>,
+    sql_tx_conn_id: u64,
+    sql_tx_active: AtomicBool,
+    rpc_tx_active: AtomicBool,
+    is_persistent: bool,
+    needs_checkpoint: AtomicBool,
+    closed: AtomicBool,
     #[cfg(not(target_family = "wasm"))]
-    worker: Mutex<Option<Worker>>,
-    #[cfg(target_family = "wasm")]
-    session: Mutex<Option<SessionState>>,
+    pub(crate) stack_pool: stack::SmallStackPool,
 }
 
-#[cfg(not(target_family = "wasm"))]
-impl ReddbHandle {
-    fn shutdown(&self) -> Result<(), String> {
-        let mut slot = self
-            .worker
-            .lock()
-            .map_err(|_| "embedded session lock is poisoned".to_string())?;
-        let Some(mut worker) = slot.take() else {
-            return Ok(());
-        };
-        drop(slot);
+struct ConnIdGuard {
+    previous: u64,
+}
 
-        let (reply_tx, reply_rx) = sync_channel(0);
-        if worker
-            .sender
-            .send(WorkerCommand::Shutdown { reply: reply_tx })
-            .is_err()
-        {
-            join_worker(&mut worker)?;
-            return Err("embedded worker stopped before shutdown".to_string());
+impl ConnIdGuard {
+    fn install(conn_id: u64) -> Self {
+        let previous = current_connection_id();
+        set_current_connection_id(conn_id);
+        Self { previous }
+    }
+}
+
+impl Drop for ConnIdGuard {
+    fn drop(&mut self) {
+        set_current_connection_id(self.previous);
+    }
+}
+
+impl OpenEngine {
+    fn open(path: Option<&str>) -> Result<Self, String> {
+        let is_persistent = matches!(path, Some(p) if p != "tmp://");
+        let existed_before_open = match path {
+            Some(p) if p != "tmp://" => Path::new(p).exists(),
+            _ => false,
+        };
+        let runtime = match path {
+            Some("tmp://") => RedDBRuntime::with_options(RedDBOptions::temporary())
+                .map_err(|error| error.to_string())?,
+            Some(path) => {
+                let options = RedDBOptions::embedded_single_file(path)
+                    .map_err(|error| format!("open {path}: {error}"))?;
+                // A browser worker is the sole writer. Strict uses the same WAL
+                // and syncs it inline without spawning a group-commit thread.
+                #[cfg(target_os = "wasi")]
+                let options =
+                    options.with_durability_mode(reddb_server::api::DurabilityMode::Strict);
+                RedDBRuntime::with_options(options)
+                    .map_err(|error| format!("open {path}: {error}"))?
+            }
+            None => RedDBRuntime::memory_only().map_err(|error| error.to_string())?,
+        };
+        let has_pending_wal = is_persistent
+            && runtime
+                .db()
+                .embedded_pending_wal_records()
+                .is_some_and(|pending| pending > 0);
+        let initial_dirty = is_persistent && (!existed_before_open || has_pending_wal);
+        let runtime = Arc::new(runtime);
+        let primary_session = EmbeddedRpcSession::new(Arc::clone(&runtime));
+        Ok(Self {
+            runtime,
+            prepared: Arc::new(PreparedRegistry::new()),
+            rpc_prepared: RwLock::new(HashMap::new()),
+            primary_session: Mutex::new(primary_session),
+            session_pool: Mutex::new(Vec::new()),
+            sql_tx_lock: Mutex::new(()),
+            sql_tx_conn_id: FFI_SQL_TX_CONN_ID.fetch_add(1, Ordering::Relaxed),
+            sql_tx_active: AtomicBool::new(false),
+            rpc_tx_active: AtomicBool::new(false),
+            is_persistent,
+            needs_checkpoint: AtomicBool::new(initial_dirty),
+            closed: AtomicBool::new(false),
+            #[cfg(not(target_family = "wasm"))]
+            stack_pool: stack::SmallStackPool::new(),
+        })
+    }
+
+    #[inline]
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn sql_tx_active(&self) -> bool {
+        self.sql_tx_active.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn rpc_tx_active(&self) -> bool {
+        self.rpc_tx_active.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn mark_dirty(&self) {
+        if self.is_persistent && !self.needs_checkpoint.load(Ordering::Relaxed) {
+            self.needs_checkpoint.store(true, Ordering::Release);
         }
-        let result = reply_rx
-            .recv()
-            .map_err(|_| "embedded worker stopped during shutdown".to_string())?;
-        join_worker(&mut worker)?;
+    }
+
+    /// Execute a closure serialized on this handle's SQL transaction connection
+    /// ID, refreshing `sql_tx_active` from `runtime.current_xid()`.
+    pub(crate) fn with_sql_tx_connection<R>(
+        &self,
+        operation: impl FnOnce() -> Result<R, (ReddbStatus, String)>,
+    ) -> Result<R, (ReddbStatus, String)> {
+        let _guard = self.sql_tx_lock.lock().map_err(|_| {
+            (
+                ReddbStatus::InternalError,
+                "embedded transaction lock is poisoned".to_string(),
+            )
+        })?;
+        let _conn_guard = ConnIdGuard::install(self.sql_tx_conn_id);
+        let result = operation();
+        let active = self.runtime.current_xid().is_some();
+        self.sql_tx_active.store(active, Ordering::Release);
+        result
+    }
+
+    fn take_pooled_session(&self) -> EmbeddedRpcSession {
+        if let Ok(mut pool) = self.session_pool.lock() {
+            if let Some(session) = pool.pop() {
+                return session;
+            }
+        }
+        EmbeddedRpcSession::new(Arc::clone(&self.runtime))
+    }
+
+    fn return_pooled_session(&self, session: EmbeddedRpcSession) {
+        if let Ok(mut pool) = self.session_pool.lock() {
+            if pool.len() < MAX_POOLED_RPC_SESSIONS {
+                pool.push(session);
+            }
+        }
+    }
+
+    fn shutdown(&self) -> Result<(), String> {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        if self.sql_tx_active.swap(false, Ordering::AcqRel) {
+            if let Ok(_lock) = self.sql_tx_lock.lock() {
+                let _conn_guard = ConnIdGuard::install(self.sql_tx_conn_id);
+                if self.runtime.current_xid().is_some() {
+                    let _ = self.runtime.execute_query("ROLLBACK");
+                }
+            }
+        }
+        if let Ok(mut pool) = self.session_pool.lock() {
+            pool.clear();
+        }
+        let result = if self.is_persistent && self.needs_checkpoint.swap(false, Ordering::AcqRel) {
+            let runtime = Arc::clone(&self.runtime);
+            #[cfg(not(target_family = "wasm"))]
+            let ckpt_result = stack::run_with_lifecycle_stack(move || {
+                runtime
+                    .checkpoint()
+                    .map_err(|error| format!("checkpoint embedded database: {error}"))
+            })?;
+            #[cfg(target_family = "wasm")]
+            let ckpt_result = runtime
+                .checkpoint()
+                .map_err(|error| format!("checkpoint embedded database: {error}"));
+            if ckpt_result.is_ok() {
+                self.runtime.db().mark_embedded_snapshot_clean_for_close();
+            }
+            ckpt_result
+        } else {
+            if self.is_persistent {
+                self.runtime.db().mark_embedded_snapshot_clean_for_close();
+            }
+            Ok(())
+        };
+        #[cfg(not(target_family = "wasm"))]
+        self.stack_pool.shutdown();
         result
     }
 }
 
-// The browser already owns a dedicated Worker. Dispatch on its thread so that
-// connection-local transactions and shutdown use the same native session.
-#[cfg(target_family = "wasm")]
-impl ReddbHandle {
-    fn shutdown(&self) -> Result<(), String> {
-        let mut state = self
-            .session
-            .lock()
-            .map_err(|_| "embedded session lock is poisoned".to_owned())?;
-        shutdown_locked(&mut state)
-    }
+#[repr(C)]
+pub struct ReddbHandle {
+    engine: RwLock<Option<Arc<OpenEngine>>>,
 }
 
-#[cfg(target_family = "wasm")]
-fn call_session(handle: &ReddbHandle, request: &str) -> Result<String, (ReddbStatus, String)> {
-    let mut slot = handle.session.lock().map_err(|_| {
-        (
-            ReddbStatus::InternalError,
-            "embedded session lock is poisoned".into(),
-        )
-    })?;
-    let state = slot
-        .as_mut()
-        .ok_or_else(|| (ReddbStatus::CallError, "embedded database is closed".into()))?;
-    let (response, closed) = state.session.handle(request);
-    if closed {
-        shutdown_locked(&mut slot).map_err(|error| (ReddbStatus::CallError, error))?;
+impl ReddbHandle {
+    pub(crate) fn get_engine(&self) -> Result<Arc<OpenEngine>, (ReddbStatus, String)> {
+        let slot = self.engine.read().map_err(|_| {
+            (
+                ReddbStatus::InternalError,
+                "embedded session lock is poisoned".to_string(),
+            )
+        })?;
+        let engine = slot.as_ref().ok_or_else(|| {
+            (
+                ReddbStatus::CallError,
+                "embedded database is closed".to_string(),
+            )
+        })?;
+        if engine.is_closed() {
+            return Err((
+                ReddbStatus::CallError,
+                "embedded database is closed".to_string(),
+            ));
+        }
+        Ok(Arc::clone(engine))
     }
-    Ok(response)
+
+    fn shutdown(&self) -> Result<(), String> {
+        let engine = {
+            let mut slot = self
+                .engine
+                .write()
+                .map_err(|_| "embedded session lock is poisoned".to_string())?;
+            slot.take()
+        };
+        match engine {
+            Some(engine) => engine.shutdown(),
+            None => Ok(()),
+        }
+    }
 }
 
 impl Drop for ReddbHandle {
@@ -134,137 +312,25 @@ impl Drop for ReddbHandle {
     }
 }
 
-fn open_session(path: Option<&str>) -> Result<SessionState, String> {
-    let runtime = match path {
-        Some("tmp://") => RedDBRuntime::with_options(RedDBOptions::temporary())
-            .map_err(|error| error.to_string())?,
-        Some(path) => {
-            let options = RedDBOptions::embedded_single_file(path)
-                .map_err(|error| format!("open {path}: {error}"))?;
-            // A browser worker is the sole writer. Strict uses the same WAL
-            // and syncs it inline without spawning a group-commit thread.
-            #[cfg(target_os = "wasi")]
-            let options = options.with_durability_mode(reddb_server::api::DurabilityMode::Strict);
-            RedDBRuntime::with_options(options).map_err(|error| format!("open {path}: {error}"))?
-        }
-        None => RedDBRuntime::memory_only().map_err(|error| error.to_string())?,
-    };
-    let runtime = Arc::new(runtime);
-    Ok(SessionState {
-        session: EmbeddedRpcSession::new(Arc::clone(&runtime)),
-        runtime,
-    })
-}
-
-#[cfg(not(target_family = "wasm"))]
-fn spawn_worker(path: Option<String>) -> Result<Worker, String> {
-    let (sender, receiver) = sync_channel(0);
-    let (ready_tx, ready_rx) = sync_channel(0);
-    let join = thread::Builder::new()
-        .name("reddb-ffi".to_string())
-        .stack_size(EMBEDDED_WORKER_STACK_BYTES)
-        .spawn(move || {
-            let mut state = match open_session(path.as_deref()) {
-                Ok(state) => {
-                    if ready_tx.send(Ok(())).is_err() {
-                        return;
-                    }
-                    Some(state)
-                }
-                Err(error) => {
-                    let _ = ready_tx.send(Err(error));
-                    return;
-                }
-            };
-
-            while let Ok(command) = receiver.recv() {
-                match command {
-                    WorkerCommand::Call { request, reply } => {
-                        let Some(current) = state.as_mut() else {
-                            let _ = reply.send(CallReply {
-                                response: Err("embedded database is closed".to_string()),
-                                closed: true,
-                            });
-                            break;
-                        };
-                        let (response, closed) = current.session.handle(&request);
-                        let response = if closed {
-                            shutdown_locked(&mut state).map(|_| response)
-                        } else {
-                            Ok(response)
-                        };
-                        let _ = reply.send(CallReply { response, closed });
-                        if closed {
-                            break;
-                        }
-                    }
-                    WorkerCommand::Shutdown { reply } => {
-                        let result = shutdown_locked(&mut state);
-                        let _ = reply.send(result);
-                        break;
-                    }
-                }
-            }
-            let _ = shutdown_locked(&mut state);
-        })
-        .map_err(|error| format!("start embedded worker: {error}"))?;
-
-    match ready_rx.recv() {
-        Ok(Ok(())) => Ok(Worker {
-            sender,
-            join: Some(join),
-        }),
-        Ok(Err(error)) => {
-            let _ = join.join();
-            Err(error)
-        }
-        Err(_) => {
-            let _ = join.join();
-            Err("embedded worker stopped during startup".to_string())
-        }
-    }
-}
-
-#[cfg(not(target_family = "wasm"))]
-fn join_worker(worker: &mut Worker) -> Result<(), String> {
-    let Some(join) = worker.join.take() else {
-        return Ok(());
-    };
-    join.join()
-        .map_err(|_| "panic inside the embedded RedDB worker".to_string())
-}
-
-fn shutdown_locked(state: &mut Option<SessionState>) -> Result<(), String> {
-    let Some(SessionState { session, runtime }) = state.take() else {
-        return Ok(());
-    };
-    // An open transaction belongs to the session and must be discarded before
-    // the runtime checkpoints committed state.
-    drop(session);
-    runtime
-        .checkpoint()
-        .map_err(|error| format!("checkpoint embedded database: {error}"))
-}
-
-fn write_error(out_error: *mut *mut c_char, message: impl AsRef<str>) {
+pub(crate) fn write_error(out_error: *mut *mut c_char, message: impl AsRef<str>) {
     if out_error.is_null() {
         return;
     }
-    let sanitized = message.as_ref().replace('\0', "�");
+    let sanitized = message.as_ref().replace('\0', "");
     let value = CString::new(sanitized).expect("NUL bytes were replaced");
     // SAFETY: the caller supplied a non-null output slot. Ownership of the
     // allocation is transferred and documented in `reddb.h`.
     unsafe { ptr::write(out_error, value.into_raw()) };
 }
 
-fn clear_output<T>(output: *mut *mut T) {
+pub(crate) fn clear_output<T>(output: *mut *mut T) {
     if !output.is_null() {
         // SAFETY: the caller supplied a non-null output slot.
         unsafe { ptr::write(output, ptr::null_mut()) };
     }
 }
 
-fn ffi_status(
+pub(crate) fn ffi_status(
     out_error: *mut *mut c_char,
     operation: impl FnOnce() -> Result<(), (ReddbStatus, String)>,
 ) -> ReddbStatus {
@@ -282,49 +348,6 @@ fn ffi_status(
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
-fn call_session(handle: &ReddbHandle, request: &str) -> Result<String, (ReddbStatus, String)> {
-    let mut slot = handle.worker.lock().map_err(|_| {
-        (
-            ReddbStatus::InternalError,
-            "embedded session lock is poisoned".to_string(),
-        )
-    })?;
-    let worker = slot.as_mut().ok_or_else(|| {
-        (
-            ReddbStatus::CallError,
-            "embedded database is closed".to_string(),
-        )
-    })?;
-    let (reply_tx, reply_rx) = sync_channel(0);
-    worker
-        .sender
-        .send(WorkerCommand::Call {
-            request: request.to_string(),
-            reply: reply_tx,
-        })
-        .map_err(|_| {
-            (
-                ReddbStatus::InternalError,
-                "embedded worker stopped before the call".to_string(),
-            )
-        })?;
-    let reply = reply_rx.recv().map_err(|_| {
-        (
-            ReddbStatus::InternalError,
-            "embedded worker stopped during the call".to_string(),
-        )
-    })?;
-    if reply.closed {
-        let mut worker = slot.take().expect("worker exists while handling a call");
-        drop(slot);
-        join_worker(&mut worker).map_err(|error| (ReddbStatus::InternalError, error))?;
-    }
-    reply
-        .response
-        .map_err(|error| (ReddbStatus::CallError, error))
-}
-
 fn write_string_output(
     output: *mut *mut c_char,
     value: String,
@@ -339,6 +362,353 @@ fn write_string_output(
     unsafe { ptr::write(output, value.into_raw()) };
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Concurrent JSON-RPC Dispatch (`reddb_call` / `reddb_invoke`)
+// ---------------------------------------------------------------------------
+
+fn dispatch_rpc_call(handle: &ReddbHandle, request: &str) -> Result<String, (ReddbStatus, String)> {
+    let engine = handle.get_engine()?;
+    #[cfg(not(target_family = "wasm"))]
+    if !stack::has_sufficient_stack(stack::MIN_QUERY_INLINE_STACK_BYTES) {
+        let engine_cloned = Arc::clone(&engine);
+        let request_owned = request.to_string();
+        let (response, closed) = engine
+            .stack_pool
+            .run(stack::MIN_QUERY_INLINE_STACK_BYTES, move || {
+                dispatch_rpc_on_engine(&engine_cloned, &request_owned)
+            })
+            .map_err(|err| (ReddbStatus::InternalError, err))??;
+        if closed {
+            handle
+                .shutdown()
+                .map_err(|error| (ReddbStatus::CallError, error))?;
+        }
+        return Ok(response);
+    }
+
+    let (response, closed) = dispatch_rpc_on_engine(&engine, request)?;
+    if closed {
+        handle
+            .shutdown()
+            .map_err(|error| (ReddbStatus::CallError, error))?;
+    }
+    Ok(response)
+}
+
+fn dispatch_rpc_on_engine(
+    engine: &Arc<OpenEngine>,
+    request: &str,
+) -> Result<(String, bool), (ReddbStatus, String)> {
+    let parsed = match json::from_str::<JsonValue>(request) {
+        Ok(value) => value,
+        Err(_) => {
+            // Preserve exact canonical PARSE_ERROR envelope from `rpc_stdio`.
+            return run_on_primary_session(engine, request, true);
+        }
+    };
+    let id = parsed.get("id").cloned().unwrap_or(JsonValue::Null);
+    let Some(method) = parsed.get("method").and_then(JsonValue::as_str) else {
+        return run_on_primary_session(engine, request, false);
+    };
+    let params = parsed.get("params");
+
+    match method {
+        "prepare" => Ok((handle_rpc_prepare(engine, &id, params), false)),
+        "execute_prepared" => Ok((handle_rpc_execute_prepared(engine, &id, params), false)),
+        "version" | "health" => run_on_pooled_session(engine, request, false),
+        "get" => run_on_pooled_session(engine, request, false),
+        "query" => dispatch_rpc_query(engine, request, params),
+        "insert" | "bulk_insert" | "delete" => {
+            if engine.rpc_tx_active() {
+                run_on_primary_session(engine, request, true)
+            } else {
+                run_on_pooled_session(engine, request, true)
+            }
+        }
+        "checkpoint" => {
+            let out = run_on_primary_session(engine, request, false)?;
+            if !out.0.contains("\"error\"") {
+                engine.needs_checkpoint.store(false, Ordering::Release);
+            }
+            Ok(out)
+        }
+        "tx.begin" => {
+            let out = run_on_primary_session(engine, request, false)?;
+            if !out.0.contains("\"error\"") {
+                engine.rpc_tx_active.store(true, Ordering::Release);
+            }
+            Ok(out)
+        }
+        "tx.commit" => {
+            let out = run_on_primary_session(engine, request, true)?;
+            if !out.0.contains("\"error\"") {
+                engine.rpc_tx_active.store(false, Ordering::Release);
+            }
+            Ok(out)
+        }
+        "tx.rollback" => {
+            let out = run_on_primary_session(engine, request, false)?;
+            if !out.0.contains("\"error\"") {
+                engine.rpc_tx_active.store(false, Ordering::Release);
+            }
+            Ok(out)
+        }
+        "close" => run_on_primary_session(engine, request, false),
+        "query.open" | "query.next" | "query.close" => {
+            run_on_primary_session(engine, request, false)
+        }
+        _ => run_on_primary_session(engine, request, true),
+    }
+}
+
+fn dispatch_rpc_query(
+    engine: &Arc<OpenEngine>,
+    request: &str,
+    params: Option<&JsonValue>,
+) -> Result<(String, bool), (ReddbStatus, String)> {
+    let sql = params
+        .and_then(|p| p.get("sql"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    let may_mutate = !sql_is_definitely_read_only(sql);
+    let session_scoped = sql_is_session_scoped(sql);
+
+    if engine.rpc_tx_active() {
+        return run_on_primary_session(engine, request, may_mutate);
+    }
+    if session_scoped || engine.sql_tx_active() {
+        let mut session = engine.take_pooled_session();
+        let response = engine.with_sql_tx_connection(|| {
+            // Execute SQL directly on the handle's shared SQL transaction
+            // connection ID when `query` carries no special `result_format`
+            // or ASK routing so `reddb_call("BEGIN")` interoperates with
+            // `reddb_exec` / `reddb_stmt_step`.
+            let parsed_req = json::from_str::<JsonValue>(request).ok();
+            let id = parsed_req
+                .as_ref()
+                .and_then(|v| v.get("id"))
+                .cloned()
+                .unwrap_or(JsonValue::Null);
+            let result_format = params
+                .and_then(|p| p.get("result_format"))
+                .and_then(JsonValue::as_str);
+            if result_format.is_none() && !sql.trim_start().to_ascii_uppercase().starts_with("ASK")
+            {
+                let bind_values = match decode_optional_params(params, "params") {
+                    Ok(v) => v,
+                    Err(msg) => return Ok(error_rpc_response(&id, "INVALID_PARAMS", &msg)),
+                };
+                let qr = QueryRequestExecutor::new(&engine.runtime, &engine.prepared)
+                    .execute(QueryRequest::sql(sql, bind_values));
+                return Ok(match qr {
+                    Ok(owned) => {
+                        if statement_type_may_mutate(owned.statement_type) {
+                            engine.mark_dirty();
+                        }
+                        ok_rpc_response(&id, tagged_summary_json(&owned))
+                    }
+                    Err(err) => {
+                        let code =
+                            if matches!(err, reddb_server::api::RedDBError::Validation { .. }) {
+                                "INVALID_PARAMS"
+                            } else {
+                                "QUERY_ERROR"
+                            };
+                        error_rpc_response(&id, code, &err.to_string())
+                    }
+                });
+            }
+            let (resp, _closed) = session.handle(request);
+            if may_mutate {
+                engine.mark_dirty();
+            }
+            Ok(resp)
+        })?;
+        engine.return_pooled_session(session);
+        return Ok((response, false));
+    }
+
+    run_on_pooled_session(engine, request, may_mutate)
+}
+
+fn handle_rpc_prepare(engine: &OpenEngine, id: &JsonValue, params: Option<&JsonValue>) -> String {
+    let Some(sql) = params
+        .and_then(|p| p.get("sql"))
+        .and_then(JsonValue::as_str)
+    else {
+        return error_rpc_response(id, "INVALID_PARAMS", "missing 'sql' string");
+    };
+    let uses_user_placeholders = sql_has_user_placeholder(sql);
+    let prepared = if uses_user_placeholders {
+        engine.prepared.prepare(&engine.runtime, sql)
+    } else {
+        engine
+            .prepared
+            .prepare_auto_parameterized(&engine.runtime, sql)
+    };
+    let prepared = match prepared {
+        Ok(p) => p,
+        Err(error) => return error_rpc_response(id, "QUERY_ERROR", &error.to_string()),
+    };
+    let raw_id = prepared.id.into_raw();
+    let ddl_epoch = engine
+        .prepared
+        .ddl_epoch(prepared.id)
+        .unwrap_or_else(|| engine.runtime.ddl_epoch());
+    if let Ok(mut table) = engine.rpc_prepared.write() {
+        table.insert(
+            raw_id,
+            RpcPreparedMeta {
+                sql: sql.to_string(),
+                parameter_count: prepared.parameter_count,
+                uses_user_placeholders,
+                ddl_epoch,
+                session_scoped_sql: sql_is_session_scoped(sql),
+            },
+        );
+    }
+    let mut out = JsonMap::new();
+    out.insert("prepared_id".to_string(), JsonValue::Number(raw_id as f64));
+    out.insert(
+        "parameter_count".to_string(),
+        JsonValue::Number(prepared.parameter_count as f64),
+    );
+    ok_rpc_response(id, JsonValue::Object(out))
+}
+
+fn handle_rpc_execute_prepared(
+    engine: &OpenEngine,
+    id: &JsonValue,
+    params: Option<&JsonValue>,
+) -> String {
+    let Some(raw_id) = params
+        .and_then(|p| p.get("prepared_id"))
+        .and_then(JsonValue::as_f64)
+        .filter(|n| n.is_finite() && *n >= 0.0)
+        .map(|n| {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                n as u64
+            }
+        })
+    else {
+        return error_rpc_response(id, "INVALID_PARAMS", "missing 'prepared_id'");
+    };
+    let binds = match decode_optional_params(params, "binds") {
+        Ok(v) => v,
+        Err(msg) => return error_rpc_response(id, "INVALID_PARAMS", &msg),
+    };
+    let meta = engine
+        .rpc_prepared
+        .read()
+        .ok()
+        .and_then(|table| table.get(&raw_id).cloned());
+    let Some(meta) = meta else {
+        return error_rpc_response(id, "QUERY_ERROR", "prepared statement not found or expired");
+    };
+    if meta.ddl_epoch != engine.runtime.ddl_epoch() {
+        return error_rpc_response(id, "QUERY_ERROR", "prepared_needs_replan");
+    }
+
+    enum RpcPreparedResult {
+        Direct(Box<reddb_server::runtime::RuntimeQueryResult>),
+        Owned(reddb_server::runtime::OwnedQueryResult),
+    }
+
+    let run = || {
+        if meta.uses_user_placeholders && binds.len() == meta.parameter_count {
+            let values: Vec<Value> = binds.into_iter().map(Value::from).collect();
+            engine
+                .runtime
+                .execute_query_with_params(&meta.sql, &values)
+                .map(|r| RpcPreparedResult::Direct(Box::new(r)))
+        } else {
+            QueryRequestExecutor::new(&engine.runtime, &engine.prepared)
+                .execute(QueryRequest::prepared(PreparedId::from_raw(raw_id), binds))
+                .map(RpcPreparedResult::Owned)
+        }
+    };
+
+    let qr = if meta.session_scoped_sql || engine.sql_tx_active() {
+        match engine.with_sql_tx_connection(|| Ok(run())) {
+            Ok(res) => res,
+            Err((_, msg)) => return error_rpc_response(id, "INTERNAL_ERROR", &msg),
+        }
+    } else {
+        run()
+    };
+
+    match qr {
+        Ok(result) => {
+            let result_ref: &reddb_server::runtime::RuntimeQueryResult = match &result {
+                RpcPreparedResult::Direct(r) => r.as_ref(),
+                RpcPreparedResult::Owned(r) => r,
+            };
+            if statement_type_may_mutate(result_ref.statement_type) {
+                engine.mark_dirty();
+            }
+            ok_rpc_response(id, tagged_summary_json(result_ref))
+        }
+        Err(error) => {
+            let code = if matches!(error, reddb_server::api::RedDBError::Validation { .. }) {
+                "INVALID_PARAMS"
+            } else {
+                "QUERY_ERROR"
+            };
+            error_rpc_response(id, code, &error.to_string())
+        }
+    }
+}
+
+fn decode_optional_params(
+    params: Option<&JsonValue>,
+    field: &str,
+) -> Result<Vec<ParamValue>, String> {
+    let Some(raw) = params.and_then(|p| p.get(field)) else {
+        return Ok(Vec::new());
+    };
+    let arr = raw
+        .as_array()
+        .ok_or_else(|| format!("'{field}' must be an array"))?;
+    arr.iter().map(ParamValue::decode_json).collect()
+}
+
+fn run_on_pooled_session(
+    engine: &OpenEngine,
+    request: &str,
+    may_mutate: bool,
+) -> Result<(String, bool), (ReddbStatus, String)> {
+    let mut session = engine.take_pooled_session();
+    let (response, closed) = session.handle(request);
+    engine.return_pooled_session(session);
+    if may_mutate && !response.contains("\"error\"") {
+        engine.mark_dirty();
+    }
+    Ok((response, closed))
+}
+
+fn run_on_primary_session(
+    engine: &OpenEngine,
+    request: &str,
+    may_mutate: bool,
+) -> Result<(String, bool), (ReddbStatus, String)> {
+    let mut session = engine.primary_session.lock().map_err(|_| {
+        (
+            ReddbStatus::InternalError,
+            "embedded session lock is poisoned".to_string(),
+        )
+    })?;
+    let (response, closed) = session.handle(request);
+    if may_mutate && !response.contains("\"error\"") {
+        engine.mark_dirty();
+    }
+    Ok((response, closed))
+}
+
+// ---------------------------------------------------------------------------
+// ABI v1 + Additive Direct-Exec C Exports
+// ---------------------------------------------------------------------------
 
 /// Return the version of the C ABI implemented by this library.
 #[no_mangle]
@@ -378,24 +748,21 @@ pub unsafe extern "C" fn reddb_open(
                     "database path must be valid UTF-8".to_string(),
                 )
             })?;
-            (!value.is_empty()).then_some(value)
+            (!value.is_empty()).then_some(value.to_owned())
         };
 
         #[cfg(not(target_family = "wasm"))]
-        let handle = {
-            let worker = spawn_worker(path.map(str::to_owned))
-                .map_err(|error| (ReddbStatus::OpenError, error))?;
-            Box::new(ReddbHandle {
-                worker: Mutex::new(Some(worker)),
-            })
-        };
+        let engine = stack::run_with_lifecycle_stack(move || OpenEngine::open(path.as_deref()))
+            .map_err(|error| (ReddbStatus::OpenError, error))?
+            .map_err(|error| (ReddbStatus::OpenError, error))?;
+
         #[cfg(target_family = "wasm")]
-        let handle = {
-            let state = open_session(path).map_err(|error| (ReddbStatus::OpenError, error))?;
-            Box::new(ReddbHandle {
-                session: Mutex::new(Some(state)),
-            })
-        };
+        let engine =
+            OpenEngine::open(path.as_deref()).map_err(|error| (ReddbStatus::OpenError, error))?;
+
+        let handle = Box::new(ReddbHandle {
+            engine: RwLock::new(Some(Arc::new(engine))),
+        });
         // SAFETY: `out_handle` was checked above. Ownership transfers to the
         // caller until exactly one `reddb_close`.
         unsafe { ptr::write(out_handle, Box::into_raw(handle)) };
@@ -433,7 +800,7 @@ pub unsafe extern "C" fn reddb_call(
                 "request must be valid UTF-8".to_string(),
             )
         })?;
-        let response = call_session(handle, request)?;
+        let response = dispatch_rpc_call(handle, request)?;
         write_string_output(out_response, response)
     }) as c_int
 }
@@ -497,7 +864,7 @@ pub unsafe extern "C" fn reddb_invoke(
         request.insert("id".to_string(), JsonValue::Integer(1));
         request.insert("method".to_string(), JsonValue::String(method.to_string()));
         request.insert("params".to_string(), params);
-        let response = call_session(handle, &JsonValue::Object(request).to_string_compact())?;
+        let response = dispatch_rpc_call(handle, &JsonValue::Object(request).to_string_compact())?;
         let envelope = json::from_str::<JsonValue>(&response).map_err(|error| {
             (
                 ReddbStatus::InternalError,
@@ -519,7 +886,83 @@ pub unsafe extern "C" fn reddb_invoke(
     }) as c_int
 }
 
-/// Checkpoint, close, and free a handle.
+/// Execute one SQL statement directly without JSON-RPC framing or result
+/// serialization.
+///
+/// # Safety
+///
+/// `handle` must be live; `sql` must be NUL-terminated UTF-8;
+/// `out_affected_rows` and `out_error` may be NULL or writable.
+#[no_mangle]
+pub unsafe extern "C" fn reddb_exec(
+    handle: *mut ReddbHandle,
+    sql: *const c_char,
+    out_affected_rows: *mut u64,
+    out_error: *mut *mut c_char,
+) -> c_int {
+    if !out_affected_rows.is_null() {
+        // SAFETY: caller supplied writable `out_affected_rows`.
+        unsafe { ptr::write(out_affected_rows, 0) };
+    }
+    ffi_status(out_error, || {
+        if handle.is_null() || sql.is_null() {
+            return Err((
+                ReddbStatus::InvalidArgument,
+                "handle and sql must not be NULL".to_string(),
+            ));
+        }
+        // SAFETY: guaranteed by this function's C contract.
+        let handle = unsafe { &*handle };
+        // SAFETY: guaranteed by this function's C contract.
+        let sql = unsafe { CStr::from_ptr(sql) }.to_str().map_err(|_| {
+            (
+                ReddbStatus::InvalidArgument,
+                "sql must be valid UTF-8".to_string(),
+            )
+        })?;
+        let engine = handle.get_engine()?;
+        let exec_core = |eng: &OpenEngine, query: &str| -> Result<u64, (ReddbStatus, String)> {
+            let run = || {
+                eng.runtime
+                    .execute_query(query)
+                    .map_err(|error| (ReddbStatus::CallError, error.to_string()))
+            };
+            let qr = if sql_is_session_scoped(query) || eng.sql_tx_active() {
+                eng.with_sql_tx_connection(run)?
+            } else {
+                run()?
+            };
+            if statement_type_may_mutate(qr.statement_type) {
+                eng.mark_dirty();
+            }
+            Ok(qr.affected_rows)
+        };
+
+        #[cfg(not(target_family = "wasm"))]
+        let affected = if !stack::has_sufficient_stack(stack::MIN_QUERY_INLINE_STACK_BYTES) {
+            let engine_cloned = Arc::clone(&engine);
+            let sql_owned = sql.to_string();
+            engine
+                .stack_pool
+                .run(stack::MIN_QUERY_INLINE_STACK_BYTES, move || {
+                    exec_core(&engine_cloned, &sql_owned)
+                })
+                .map_err(|err| (ReddbStatus::InternalError, err))??
+        } else {
+            exec_core(&engine, sql)?
+        };
+        #[cfg(target_family = "wasm")]
+        let affected = exec_core(&engine, sql)?;
+
+        if !out_affected_rows.is_null() {
+            // SAFETY: caller supplied writable `out_affected_rows`.
+            unsafe { ptr::write(out_affected_rows, affected) };
+        }
+        Ok(())
+    }) as c_int
+}
+
+/// Checkpoint (when dirty), close, and free a handle.
 ///
 /// # Safety
 ///
@@ -563,6 +1006,7 @@ pub unsafe extern "C" fn reddb_string_free(value: *mut c_char) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::thread;
 
     unsafe fn call(handle: *mut ReddbHandle, request: &str) -> String {
         let request = CString::new(request).expect("request has no NUL byte");
@@ -591,6 +1035,27 @@ mod tests {
         };
         assert_eq!(status, ReddbStatus::Ok as c_int, "{}", take(error));
         take(result)
+    }
+
+    unsafe fn exec_sql(handle: *mut ReddbHandle, sql: &str) -> u64 {
+        let sql = CString::new(sql).expect("sql has no NUL byte");
+        let mut affected = 0u64;
+        let mut error = ptr::null_mut();
+        // SAFETY: test owns a live handle and valid pointers.
+        let status = unsafe { reddb_exec(handle, sql.as_ptr(), &mut affected, &mut error) };
+        assert_eq!(status, ReddbStatus::Ok as c_int, "{}", take(error));
+        affected
+    }
+
+    unsafe fn prepare_sql(handle: *mut ReddbHandle, sql: &str) -> *mut ReddbStmt {
+        let sql = CString::new(sql).expect("sql has no NUL byte");
+        let mut stmt = ptr::null_mut();
+        let mut error = ptr::null_mut();
+        // SAFETY: test owns a live handle and valid pointers.
+        let status = unsafe { reddb_prepare(handle, sql.as_ptr(), &mut stmt, &mut error) };
+        assert_eq!(status, ReddbStatus::Ok as c_int, "{}", take(error));
+        assert!(!stmt.is_null());
+        stmt
     }
 
     fn take(value: *mut c_char) -> String {
@@ -746,5 +1211,497 @@ mod tests {
             .map(|entry| entry.expect("directory entry").path())
             .collect::<Vec<_>>();
         assert_eq!(artifacts, [path]);
+    }
+
+    #[test]
+    fn binary_prepared_statement_round_trips_all_types_and_transactions() {
+        // SAFETY: test respects every C ABI lifetime and ownership rule.
+        unsafe {
+            let handle = open(None);
+            exec_sql(
+                handle,
+                "CREATE TABLE typed_rows (id INTEGER PRIMARY KEY, ok BOOLEAN, score DOUBLE, label TEXT, raw BLOB)",
+            );
+
+            let st_ins = prepare_sql(
+                handle,
+                "INSERT INTO typed_rows (id, ok, score, label, raw) VALUES ($1, $2, $3, $4, $5)",
+            );
+            assert_eq!(reddb_stmt_param_count(st_ins), 5);
+
+            // Execute inside an explicit SQL transaction via reddb_exec + reddb_stmt_step.
+            exec_sql(handle, "BEGIN");
+            let label = "hello-binary";
+            let blob = [0xDEu8, 0xAD, 0xBE, 0xEF];
+            assert_eq!(
+                reddb_stmt_bind_int64(st_ins, 1, 42),
+                ReddbStatus::Ok as c_int
+            );
+            assert_eq!(reddb_stmt_bind_bool(st_ins, 2, 1), ReddbStatus::Ok as c_int);
+            assert_eq!(
+                reddb_stmt_bind_double(st_ins, 3, 3.25),
+                ReddbStatus::Ok as c_int
+            );
+            assert_eq!(
+                reddb_stmt_bind_text(st_ins, 4, label.as_ptr().cast(), label.len()),
+                ReddbStatus::Ok as c_int
+            );
+            assert_eq!(
+                reddb_stmt_bind_blob(st_ins, 5, blob.as_ptr(), blob.len()),
+                ReddbStatus::Ok as c_int
+            );
+            let mut err = ptr::null_mut();
+            assert_eq!(
+                reddb_stmt_step(st_ins, &mut err),
+                REDDB_DONE,
+                "{}",
+                take(err)
+            );
+            assert_eq!(reddb_stmt_affected_rows(st_ins), 1);
+
+            // Second row with NULL blob + NUL-terminated text (`SIZE_MAX`).
+            assert_eq!(reddb_stmt_reset(st_ins), ReddbStatus::Ok as c_int);
+            assert_eq!(reddb_stmt_clear_bindings(st_ins), ReddbStatus::Ok as c_int);
+            let label2 = CString::new("second-row").expect("cstring");
+            assert_eq!(
+                reddb_stmt_bind_int64(st_ins, 1, 99),
+                ReddbStatus::Ok as c_int
+            );
+            assert_eq!(reddb_stmt_bind_bool(st_ins, 2, 0), ReddbStatus::Ok as c_int);
+            assert_eq!(
+                reddb_stmt_bind_double(st_ins, 3, -1.5),
+                ReddbStatus::Ok as c_int
+            );
+            assert_eq!(
+                reddb_stmt_bind_text(st_ins, 4, label2.as_ptr(), usize::MAX),
+                ReddbStatus::Ok as c_int
+            );
+            assert_eq!(reddb_stmt_bind_null(st_ins, 5), ReddbStatus::Ok as c_int);
+            assert_eq!(
+                reddb_stmt_step(st_ins, &mut err),
+                REDDB_DONE,
+                "{}",
+                take(err)
+            );
+            exec_sql(handle, "COMMIT");
+            reddb_stmt_finalize(st_ins);
+
+            // Query back via binary prepared SELECT.
+            let st_sel = prepare_sql(
+                handle,
+                "SELECT id, ok, score, label, raw FROM typed_rows WHERE id = $1",
+            );
+            assert_eq!(reddb_stmt_param_count(st_sel), 1);
+            assert_eq!(
+                reddb_stmt_bind_int64(st_sel, 1, 42),
+                ReddbStatus::Ok as c_int
+            );
+            assert_eq!(
+                reddb_stmt_step(st_sel, &mut err),
+                REDDB_ROW,
+                "{}",
+                take(err)
+            );
+            assert_eq!(reddb_stmt_column_count(st_sel), 5);
+            assert_eq!(
+                reddb_stmt_column_type(st_sel, 0),
+                ReddbValueType::Int64 as c_int
+            );
+            assert_eq!(reddb_stmt_column_int64(st_sel, 0), 42);
+            assert_eq!(reddb_stmt_column_bool(st_sel, 1), 1);
+            assert!((reddb_stmt_column_double(st_sel, 2) - 3.25).abs() < 1e-9);
+            let mut text_len = 0usize;
+            let text_ptr = reddb_stmt_column_text(st_sel, 3, &mut text_len);
+            assert!(!text_ptr.is_null());
+            let borrowed_text =
+                std::str::from_utf8(std::slice::from_raw_parts(text_ptr.cast::<u8>(), text_len))
+                    .expect("utf8");
+            assert_eq!(borrowed_text, "hello-binary");
+            let mut blob_len = 0usize;
+            let blob_ptr = reddb_stmt_column_blob(st_sel, 4, &mut blob_len);
+            assert!(!blob_ptr.is_null());
+            assert_eq!(std::slice::from_raw_parts(blob_ptr, blob_len), &blob);
+            assert_eq!(
+                reddb_stmt_step(st_sel, &mut err),
+                REDDB_DONE,
+                "{}",
+                take(err)
+            );
+
+            // Re-execute after reset on row 99 (NULL blob).
+            assert_eq!(reddb_stmt_reset(st_sel), ReddbStatus::Ok as c_int);
+            assert_eq!(
+                reddb_stmt_bind_int64(st_sel, 1, 99),
+                ReddbStatus::Ok as c_int
+            );
+            assert_eq!(
+                reddb_stmt_step(st_sel, &mut err),
+                REDDB_ROW,
+                "{}",
+                take(err)
+            );
+            assert_eq!(reddb_stmt_column_int64(st_sel, 0), 99);
+            assert_eq!(reddb_stmt_column_bool(st_sel, 1), 0);
+            assert_eq!(
+                reddb_stmt_column_type(st_sel, 4),
+                ReddbValueType::Null as c_int
+            );
+            assert!(reddb_stmt_column_blob(st_sel, 4, &mut blob_len).is_null());
+            assert_eq!(blob_len, 0);
+            reddb_stmt_finalize(st_sel);
+
+            close(handle);
+        }
+    }
+
+    #[test]
+    fn concurrent_threads_share_one_handle_for_binary_prepared_and_rpc_calls() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("concurrent.rdb");
+        let path_text = path.to_string_lossy().into_owned();
+
+        // SAFETY: handle stays alive until all worker threads have joined.
+        unsafe {
+            let handle = open(Some(&path_text));
+            exec_sql(
+                handle,
+                "CREATE TABLE conc_bench (id INTEGER PRIMARY KEY, val INTEGER, payload TEXT)",
+            );
+
+            // 8 concurrent writers using distinct ReddbStmt handles on ONE shared ReddbHandle!
+            let handle_addr = handle as usize;
+            let writers: Vec<_> = (0..8usize)
+                .map(|tid| {
+                    thread::spawn(move || {
+                        let h = handle_addr as *mut ReddbHandle;
+                        let st = prepare_sql(
+                            h,
+                            "INSERT INTO conc_bench (id, val, payload) VALUES ($1, $2, $3)",
+                        );
+                        let payload = format!("worker-{tid}-payload");
+                        for i in 0..25i64 {
+                            let id = (tid as i64) * 100 + i + 1;
+                            assert_eq!(reddb_stmt_reset(st), ReddbStatus::Ok as c_int);
+                            assert_eq!(reddb_stmt_bind_int64(st, 1, id), ReddbStatus::Ok as c_int);
+                            assert_eq!(
+                                reddb_stmt_bind_int64(st, 2, id * 3),
+                                ReddbStatus::Ok as c_int
+                            );
+                            assert_eq!(
+                                reddb_stmt_bind_text(st, 3, payload.as_ptr().cast(), payload.len()),
+                                ReddbStatus::Ok as c_int
+                            );
+                            let mut err = ptr::null_mut();
+                            assert_eq!(reddb_stmt_step(st, &mut err), REDDB_DONE, "{}", take(err));
+                        }
+                        reddb_stmt_finalize(st);
+                    })
+                })
+                .collect();
+            for w in writers {
+                w.join().expect("writer thread");
+            }
+
+            // Prepare one RPC statement on main thread and read concurrently from 4 RPC + 4 binary threads!
+            let prep_resp = call(
+                handle,
+                r#"{"jsonrpc":"2.0","id":1,"method":"prepare","params":{"sql":"SELECT id, val, payload FROM conc_bench WHERE id = $1"}}"#,
+            );
+            let prep_json = json::from_str::<JsonValue>(&prep_resp).expect("valid prepare json");
+            let rpc_prep_id = prep_json
+                .get("result")
+                .and_then(|r| r.get("prepared_id"))
+                .and_then(JsonValue::as_f64)
+                .map(|n| {
+                    #[allow(clippy::cast_possible_truncation)]
+                    {
+                        n as u64
+                    }
+                })
+                .expect("prepared_id present");
+            assert!(rpc_prep_id >= 1, "{prep_resp}");
+
+            let readers: Vec<_> = (0..8usize)
+                .map(|tid| {
+                    thread::spawn(move || {
+                        let h = handle_addr as *mut ReddbHandle;
+                        if tid < 4 {
+                            let st = prepare_sql(
+                                h,
+                                "SELECT id, val, payload FROM conc_bench WHERE id = $1",
+                            );
+                            for i in 0..25i64 {
+                                let id = (tid as i64) * 100 + i + 1;
+                                assert_eq!(reddb_stmt_reset(st), ReddbStatus::Ok as c_int);
+                                assert_eq!(
+                                    reddb_stmt_bind_int64(st, 1, id),
+                                    ReddbStatus::Ok as c_int
+                                );
+                                let mut err = ptr::null_mut();
+                                assert_eq!(
+                                    reddb_stmt_step(st, &mut err),
+                                    REDDB_ROW,
+                                    "{}",
+                                    take(err)
+                                );
+                                assert_eq!(reddb_stmt_column_int64(st, 0), id);
+                                assert_eq!(reddb_stmt_column_int64(st, 1), id * 3);
+                            }
+                            reddb_stmt_finalize(st);
+                        } else {
+                            for i in 0..25i64 {
+                                let id = (tid as i64) * 100 + i + 1;
+                                let req = format!(
+                                    r#"{{"jsonrpc":"2.0","id":1,"method":"execute_prepared","params":{{"prepared_id":{rpc_prep_id},"binds":[{id}]}}}}"#
+                                );
+                                let resp = call(h, &req);
+                                assert!(resp.contains(&format!("worker-{tid}-payload")), "{resp}");
+                            }
+                        }
+                    })
+                })
+                .collect();
+            for r in readers {
+                r.join().expect("reader thread");
+            }
+
+            // Verify total count via binary prepared SELECT COUNT(*).
+            let st_cnt = prepare_sql(handle, "SELECT COUNT(*) AS n FROM conc_bench");
+            let mut err = ptr::null_mut();
+            assert_eq!(
+                reddb_stmt_step(st_cnt, &mut err),
+                REDDB_ROW,
+                "{}",
+                take(err)
+            );
+            assert_eq!(reddb_stmt_column_int64(st_cnt, 0), 200);
+            reddb_stmt_finalize(st_cnt);
+
+            close(handle);
+        }
+    }
+
+    #[test]
+    fn clean_readonly_reopen_leaves_file_untouched_and_preserves_data() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("clean-reopen.rdb");
+        let path_text = path.to_string_lossy().into_owned();
+
+        // SAFETY: test respects every C ABI ownership contract.
+        unsafe {
+            let h1 = open(Some(&path_text));
+            exec_sql(
+                h1,
+                "CREATE TABLE ro_check (id INTEGER PRIMARY KEY, name TEXT)",
+            );
+            exec_sql(h1, "INSERT INTO ro_check (id, name) VALUES (1, 'alpha')");
+            close(h1);
+
+            let bytes_after_write = std::fs::read(&path).expect("read .rdb");
+
+            // Pure read-only open + query + close must NOT rewrite or dirty the .rdb file!
+            let h2 = open(Some(&path_text));
+            let st = prepare_sql(h2, "SELECT COUNT(*) AS n FROM ro_check");
+            let mut err = ptr::null_mut();
+            assert_eq!(reddb_stmt_step(st, &mut err), REDDB_ROW, "{}", take(err));
+            assert_eq!(reddb_stmt_column_int64(st, 0), 1);
+            reddb_stmt_finalize(st);
+            close(h2);
+
+            let bytes_after_ro = std::fs::read(&path).expect("read .rdb after ro");
+            assert_eq!(
+                bytes_after_ro, bytes_after_write,
+                "pure read-only open+query+close must not dirty or rewrite an already-checkpointed .rdb"
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_small_stack_callers_execute_in_parallel_without_overflow() {
+        // SAFETY: handle outlives all spawned 256 KiB worker threads.
+        unsafe {
+            let handle = open(None);
+            exec_sql(
+                handle,
+                "CREATE TABLE tiny_stack (id INTEGER PRIMARY KEY, label TEXT)",
+            );
+            for i in 1..=20i64 {
+                exec_sql(
+                    handle,
+                    &format!("INSERT INTO tiny_stack (id, label) VALUES ({i}, 'row-{i}')"),
+                );
+            }
+            let handle_addr = handle as usize;
+            let threads: Vec<_> = (0..4usize)
+                .map(|tid| {
+                    thread::Builder::new()
+                        .name(format!("tiny-{tid}"))
+                        .stack_size(256 * 1024)
+                        .spawn(move || {
+                            let h = handle_addr as *mut ReddbHandle;
+                            let st =
+                                prepare_sql(h, "SELECT id, label FROM tiny_stack WHERE id = $1");
+                            for k in 1..=20i64 {
+                                assert_eq!(reddb_stmt_reset(st), ReddbStatus::Ok as c_int);
+                                assert_eq!(
+                                    reddb_stmt_bind_int64(st, 1, k),
+                                    ReddbStatus::Ok as c_int
+                                );
+                                let mut err = ptr::null_mut();
+                                assert_eq!(
+                                    reddb_stmt_step(st, &mut err),
+                                    REDDB_ROW,
+                                    "{}",
+                                    take(err)
+                                );
+                                assert_eq!(reddb_stmt_column_int64(st, 0), k);
+                            }
+                            reddb_stmt_finalize(st);
+                            let res = invoke(
+                                h,
+                                "query",
+                                r#"{"sql":"SELECT COUNT(*) AS n FROM tiny_stack"}"#,
+                            );
+                            assert!(res.contains("20"), "{res}");
+                        })
+                        .expect("spawn tiny-stack worker")
+                })
+                .collect();
+            for t in threads {
+                t.join().expect("tiny-stack worker completes");
+            }
+            close(handle);
+        }
+    }
+
+    #[test]
+    fn rpc_transactions_cursors_close_and_ddl_reprepare_stay_intact() {
+        // SAFETY: test owns every handle and statement pointer cleanly.
+        unsafe {
+            let handle = open(None);
+            exec_sql(
+                handle,
+                "CREATE TABLE tx_cur (id INTEGER PRIMARY KEY, grp INTEGER, v INTEGER)",
+            );
+
+            // RPC tx.begin + insert + tx.rollback leaves table empty.
+            let _ = invoke(handle, "tx.begin", "{}");
+            let _ = invoke(
+                handle,
+                "insert",
+                r#"{"collection":"tx_cur","payload":{"id":1,"grp":1,"v":10}}"#,
+            );
+            let _ = invoke(handle, "tx.rollback", "{}");
+
+            // RPC tx.begin + insert + tx.commit persists rows.
+            let _ = invoke(handle, "tx.begin", "{}");
+            let _ = invoke(
+                handle,
+                "insert",
+                r#"{"collection":"tx_cur","payload":{"id":1,"grp":1,"v":10}}"#,
+            );
+            let _ = invoke(
+                handle,
+                "insert",
+                r#"{"collection":"tx_cur","payload":{"id":2,"grp":1,"v":20}}"#,
+            );
+            let _ = invoke(
+                handle,
+                "insert",
+                r#"{"collection":"tx_cur","payload":{"id":3,"grp":2,"v":30}}"#,
+            );
+            let _ = invoke(handle, "tx.commit", "{}");
+
+            // Streaming cursor open/next/close works cleanly.
+            let opened = invoke(
+                handle,
+                "query.open",
+                r#"{"sql":"SELECT id FROM tx_cur ORDER BY id"}"#,
+            );
+            let opened_json = json::from_str::<JsonValue>(&opened).expect("json");
+            #[allow(clippy::cast_possible_truncation)]
+            let cid = opened_json["cursor_id"].as_f64().expect("cursor_id") as u64;
+            let page1 = invoke(
+                handle,
+                "query.next",
+                &format!(r#"{{"cursor_id":{cid},"batch_size":2}}"#),
+            );
+            assert!(page1.contains(r#""done":false"#), "{page1}");
+            let _ = invoke(handle, "query.close", &format!(r#"{{"cursor_id":{cid}}}"#));
+
+            // Binary prepared multi-row GROUP BY + transparent DDL epoch re-prepare.
+            let st_grp = prepare_sql(
+                handle,
+                "SELECT grp, COUNT(*) AS n, SUM(v) AS total FROM tx_cur GROUP BY grp ORDER BY grp",
+            );
+            let mut err = ptr::null_mut();
+            assert_eq!(
+                reddb_stmt_step(st_grp, &mut err),
+                REDDB_ROW,
+                "{}",
+                take(err)
+            );
+            assert_eq!(reddb_stmt_column_int64(st_grp, 0), 1);
+            assert_eq!(reddb_stmt_column_int64(st_grp, 1), 2);
+            assert_eq!(reddb_stmt_column_int64(st_grp, 2), 30);
+            assert_eq!(
+                reddb_stmt_step(st_grp, &mut err),
+                REDDB_ROW,
+                "{}",
+                take(err)
+            );
+            assert_eq!(reddb_stmt_column_int64(st_grp, 0), 2);
+            assert_eq!(reddb_stmt_column_int64(st_grp, 1), 1);
+            assert_eq!(reddb_stmt_column_int64(st_grp, 2), 30);
+            assert_eq!(
+                reddb_stmt_step(st_grp, &mut err),
+                REDDB_DONE,
+                "{}",
+                take(err)
+            );
+
+            // Advance DDL epoch and re-step without error (transparent re-prepare).
+            exec_sql(handle, "CREATE TABLE other_tbl (x INTEGER)");
+            assert_eq!(reddb_stmt_reset(st_grp), ReddbStatus::Ok as c_int);
+            assert_eq!(
+                reddb_stmt_step(st_grp, &mut err),
+                REDDB_ROW,
+                "{}",
+                take(err)
+            );
+            assert_eq!(reddb_stmt_column_int64(st_grp, 0), 1);
+
+            // Auto-parameterized literal prepared query.
+            let st_auto = prepare_sql(handle, "SELECT v FROM tx_cur WHERE id = 1");
+            assert_eq!(reddb_stmt_param_count(st_auto), 1);
+            assert_eq!(
+                reddb_stmt_bind_int64(st_auto, 1, 3),
+                ReddbStatus::Ok as c_int
+            );
+            assert_eq!(
+                reddb_stmt_step(st_auto, &mut err),
+                REDDB_ROW,
+                "{}",
+                take(err)
+            );
+            assert_eq!(reddb_stmt_column_int64(st_auto, 0), 30);
+
+            // RPC "close" cleanly closes engine; stepping statement afterwards returns CallError (no UB).
+            let closed = call(
+                handle,
+                r#"{"jsonrpc":"2.0","id":9,"method":"close","params":{}}"#,
+            );
+            assert!(closed.contains("__close__"), "{closed}");
+            assert_eq!(reddb_stmt_reset(st_auto), ReddbStatus::Ok as c_int);
+            assert_eq!(
+                reddb_stmt_step(st_auto, &mut err),
+                ReddbStatus::CallError as c_int
+            );
+            assert!(take(err).contains("closed"));
+
+            reddb_stmt_finalize(st_auto);
+            reddb_stmt_finalize(st_grp);
+            close(handle);
+        }
     }
 }

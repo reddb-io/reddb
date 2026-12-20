@@ -1103,33 +1103,43 @@ impl RedDBRuntime {
         // Save system info and seed default config to red.config in ONE atomic
         // WAL batch instead of ~105 separate synchronous WAL fsyncs on boot.
         {
-            let sys = SystemInfo::collect();
             let store = runtime.inner.db.snapshot().store();
+            let config_already_seeded = store
+                .get_collection("red.config")
+                .map(|m| m.query_all(|_| true).len())
+                .unwrap_or(0)
+                > 10;
+            // Already-bootstrapped embedded single-file reopens already carry
+            // persisted `system.*` metadata; skipping per-open `started_at`/
+            // `pid` rewrites prevents read-only embedded sessions from dirtying
+            // the embedded WAL with zero user mutations.
+            let write_system_info = !embedded_single_file
+                || !config_already_seeded
+                || store.try_get_config("system.os").ok().flatten().is_none();
             let _ = store.with_non_data_publication(|| {
                 store.with_batched_config_seed(|| {
-                    store.set_config_tree(
-                        "system",
-                        &crate::serde_json::json!({
-                            "pid": sys.pid,
-                            "cpu_cores": sys.cpu_cores,
-                            "total_memory_bytes": sys.total_memory_bytes,
-                            "available_memory_bytes": sys.available_memory_bytes,
-                            "os": sys.os,
-                            "arch": sys.arch,
-                            "hostname": sys.hostname,
-                            "started_at": SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_millis() as u64
-                        }),
-                    );
+                    if write_system_info {
+                        let sys = SystemInfo::collect();
+                        store.set_config_tree(
+                            "system",
+                            &crate::serde_json::json!({
+                                "pid": sys.pid,
+                                "cpu_cores": sys.cpu_cores,
+                                "total_memory_bytes": sys.total_memory_bytes,
+                                "available_memory_bytes": sys.available_memory_bytes,
+                                "os": sys.os,
+                                "arch": sys.arch,
+                                "hostname": sys.hostname,
+                                "started_at": SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .unwrap_or_default()
+                                    .as_millis() as u64
+                            }),
+                        );
+                    }
 
                 // Seed defaults on first boot (only if red.config is empty or missing defaults)
-                if store
-                    .get_collection("red.config")
-                    .map(|m| m.query_all(|_| true).len())
-                    .unwrap_or(0)
-                    <= 10
+                if !config_already_seeded
                 {
                     store.set_config_tree("ai", &crate::json!({
                         "default": crate::json!({
@@ -1281,8 +1291,42 @@ impl RedDBRuntime {
 
                 // Seed the active storage profile BEFORE `heal_critical_keys`
                 // so serverless boots never write embedded defaults only to
-                // delete & rewrite 5 keys on the very next line.
-                seed_storage_deploy_config(store.as_ref(), options.storage_profile);
+                // delete & rewrite 5 keys on the very next line. Skip writing
+                // when the persisted `storage.deploy.*` keys already match the
+                // active selection so clean reopens append zero WAL records.
+                let deploy_matches = {
+                    let sel = options.storage_profile;
+                    let str_eq = |key: &str, expected: &str| {
+                        matches!(
+                            store.try_get_config(key).ok().flatten(),
+                            Some(reddb_types::Value::Text(ref v)) if v.as_ref() == expected
+                        )
+                    };
+                    let int_eq = |key: &str, expected: u64| {
+                        matches!(
+                            store.try_get_config(key).ok().flatten(),
+                            Some(reddb_types::Value::UnsignedInteger(v)) if v == expected
+                        ) || matches!(
+                            store.try_get_config(key).ok().flatten(),
+                            Some(reddb_types::Value::Integer(v)) if u64::try_from(v).ok() == Some(expected)
+                        )
+                    };
+                    let bool_eq = |key: &str, expected: bool| {
+                        matches!(
+                            store.try_get_config(key).ok().flatten(),
+                            Some(reddb_types::Value::Boolean(v)) if v == expected
+                        )
+                    };
+                    str_eq("storage.deploy.profile", sel.deploy_profile.as_str())
+                        && str_eq("storage.deploy.packaging", sel.packaging.as_str())
+                        && str_eq("storage.deploy.preset", sel.preset_name())
+                        && int_eq("storage.deploy.replica_count", u64::from(sel.replica_count))
+                        && bool_eq("storage.deploy.managed_backup", sel.managed_backup)
+                        && bool_eq("storage.deploy.wal_retention", sel.wal_retention)
+                };
+                if !deploy_matches {
+                    seed_storage_deploy_config(store.as_ref(), options.storage_profile);
+                }
                 crate::runtime::config_matrix::heal_critical_keys(store.as_ref());
 
                 // Config file overlay — mounted `/etc/reddb/config.json`
@@ -1330,28 +1374,36 @@ impl RedDBRuntime {
                 let _ = store.get_or_create_collection(*name);
             }
             // Seed VCS config namespace with sensible defaults on first
-            // boot, matching the pattern used by ai / storage.
-            let _ = store.with_batched_config_seed(|| {
-                store.set_config_tree(
-                    crate::application::vcs_collections::CONFIG_NAMESPACE,
-                    &crate::json!({
-                        "default_branch": "main",
-                        "author": crate::json!({
-                            "name": "reddb",
-                            "email": "reddb@localhost"
+            // boot only (matching ai / storage) so reopens neither clobber
+            // user VCS config overrides nor dirty the WAL on read-only opens.
+            let vcs_seeded = store
+                .try_get_config("vcs.default_branch")
+                .ok()
+                .flatten()
+                .is_some();
+            if !vcs_seeded {
+                let _ = store.with_batched_config_seed(|| {
+                    store.set_config_tree(
+                        crate::application::vcs_collections::CONFIG_NAMESPACE,
+                        &crate::json!({
+                            "default_branch": "main",
+                            "author": crate::json!({
+                                "name": "reddb",
+                                "email": "reddb@localhost"
+                            }),
+                            "protected_branches": crate::json!(["main"]),
+                            "closure": crate::json!({
+                                "enabled": true,
+                                "lazy": true
+                            }),
+                            "merge": crate::json!({
+                                "default_strategy": "auto",
+                                "fast_forward": true
+                            })
                         }),
-                        "protected_branches": crate::json!(["main"]),
-                        "closure": crate::json!({
-                            "enabled": true,
-                            "lazy": true
-                        }),
-                        "merge": crate::json!({
-                            "default_strategy": "auto",
-                            "fast_forward": true
-                        })
-                    }),
-                )
-            });
+                    )
+                });
+            }
         }
 
         // Migrations — create the `red.migration.definitions` / `red.migration.dependencies`

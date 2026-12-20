@@ -1,6 +1,7 @@
 #ifndef REDDB_H
 #define REDDB_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #if defined(_WIN32) && !defined(REDDB_STATIC)
@@ -18,8 +19,13 @@ extern "C" {
 #endif
 
 typedef struct reddb_handle reddb_handle;
+typedef struct reddb_stmt reddb_stmt;
 
 #define REDDB_ABI_VERSION 1u
+
+/* Step return codes for reddb_stmt_step (additive alongside reddb_status). */
+#define REDDB_ROW 100
+#define REDDB_DONE 101
 
 typedef enum reddb_status {
     REDDB_OK = 0,
@@ -28,6 +34,16 @@ typedef enum reddb_status {
     REDDB_CALL_ERROR = 3,
     REDDB_INTERNAL_ERROR = 4
 } reddb_status;
+
+typedef enum reddb_value_type {
+    REDDB_TYPE_NULL = 0,
+    REDDB_TYPE_BOOL = 1,
+    REDDB_TYPE_INT64 = 2,
+    REDDB_TYPE_UINT64 = 3,
+    REDDB_TYPE_FLOAT64 = 4,
+    REDDB_TYPE_TEXT = 5,
+    REDDB_TYPE_BLOB = 6
+} reddb_value_type;
 
 /* Returns REDDB_ABI_VERSION for a compatible library. */
 REDDB_API uint32_t reddb_abi_version(void);
@@ -48,8 +64,11 @@ REDDB_API reddb_status reddb_open(
 );
 
 /*
- * Execute one JSON-RPC 2.0 request against the embedded session. Calls on one
- * handle are serialized. The response and error outputs use
+ * Execute one JSON-RPC 2.0 request against the embedded session. Stateless
+ * autocommit requests (`query`, `prepare`, `execute_prepared`, `insert`,
+ * `bulk_insert`, `get`, `delete`, `version`, `health`) execute concurrently
+ * across caller threads; stateful transaction and cursor requests are
+ * serialized on the session. The response and error outputs use
  * reddb_string_free. A successful "close" RPC checkpoints and closes the
  * engine, but the handle itself must still be released with reddb_close.
  */
@@ -76,9 +95,127 @@ REDDB_API reddb_status reddb_invoke(
 );
 
 /*
- * Checkpoint, close, and release a handle. The handle is invalid after this
- * call even when checkpointing reports an error. Callers must ensure no other
- * thread is using the handle concurrently.
+ * Execute one SQL statement directly without JSON-RPC framing or result
+ * serialization (ideal for DDL, DML, BEGIN/COMMIT/ROLLBACK, and batch writes).
+ * out_affected_rows and out_error may be NULL. Concurrent autocommit calls on
+ * one handle execute in parallel across cores.
+ */
+REDDB_API reddb_status reddb_exec(
+    reddb_handle *handle,
+    const char *sql,
+    uint64_t *out_affected_rows,
+    char **out_error
+);
+
+/*
+ * Prepare a parameterized SQL statement (`$1..$N`, `?`, `?1..`, or zero
+ * parameters) for repeated binary execution without JSON parsing/formatting.
+ *
+ * Each reddb_stmt owns its own parameter bindings and result cursor, so
+ * multiple threads may hold separate reddb_stmt instances against one shared
+ * reddb_handle and execute concurrently across cores. Every statement must be
+ * released with reddb_stmt_finalize before reddb_close.
+ */
+REDDB_API reddb_status reddb_prepare(
+    reddb_handle *handle,
+    const char *sql,
+    reddb_stmt **out_stmt,
+    char **out_error
+);
+
+/* Number of positional bind parameters expected by stmt (0 when none). */
+REDDB_API uint32_t reddb_stmt_param_count(const reddb_stmt *stmt);
+
+/* Reset row cursor so stmt can be rebound and stepped again (retains bindings). */
+REDDB_API reddb_status reddb_stmt_reset(reddb_stmt *stmt);
+
+/* Clear all bound parameter values back to NULL. */
+REDDB_API reddb_status reddb_stmt_clear_bindings(reddb_stmt *stmt);
+
+/* Typed parameter binders (1-based index, matching $1..$N and SQLite). */
+REDDB_API reddb_status reddb_stmt_bind_null(reddb_stmt *stmt, uint32_t index);
+REDDB_API reddb_status reddb_stmt_bind_bool(reddb_stmt *stmt, uint32_t index, int32_t value);
+REDDB_API reddb_status reddb_stmt_bind_int64(reddb_stmt *stmt, uint32_t index, int64_t value);
+REDDB_API reddb_status reddb_stmt_bind_uint64(reddb_stmt *stmt, uint32_t index, uint64_t value);
+REDDB_API reddb_status reddb_stmt_bind_double(reddb_stmt *stmt, uint32_t index, double value);
+
+/*
+ * Bind UTF-8 text. If len == (size_t)-1, utf8 is treated as NUL-terminated.
+ * Passing utf8 == NULL with len == 0 binds an empty string.
+ */
+REDDB_API reddb_status reddb_stmt_bind_text(
+    reddb_stmt *stmt,
+    uint32_t index,
+    const char *utf8,
+    size_t len
+);
+
+/* Bind raw binary bytes. Passing bytes == NULL with len == 0 binds an empty blob. */
+REDDB_API reddb_status reddb_stmt_bind_blob(
+    reddb_stmt *stmt,
+    uint32_t index,
+    const uint8_t *bytes,
+    size_t len
+);
+
+/*
+ * Execute (on first step after prepare/reset) or advance to the next row.
+ * Returns REDDB_ROW (100) when a row is ready, REDDB_DONE (101) when finished,
+ * or a reddb_status error code (1..4) with optional *out_error.
+ */
+REDDB_API int32_t reddb_stmt_step(reddb_stmt *stmt, char **out_error);
+
+/* Affected row count from the most recent execution of stmt. */
+REDDB_API uint64_t reddb_stmt_affected_rows(const reddb_stmt *stmt);
+
+/* Column accessors for the current row (0-based col_index, valid while REDDB_ROW). */
+REDDB_API uint32_t reddb_stmt_column_count(const reddb_stmt *stmt);
+
+/*
+ * Borrow column name bytes (NOT guaranteed NUL-terminated; length in *out_len).
+ * Pointer stays valid until the next reddb_stmt_step / reset / finalize.
+ */
+REDDB_API const char *reddb_stmt_column_name(
+    const reddb_stmt *stmt,
+    uint32_t col_index,
+    size_t *out_len
+);
+
+REDDB_API reddb_value_type reddb_stmt_column_type(const reddb_stmt *stmt, uint32_t col_index);
+REDDB_API int32_t reddb_stmt_column_bool(const reddb_stmt *stmt, uint32_t col_index);
+REDDB_API int64_t reddb_stmt_column_int64(const reddb_stmt *stmt, uint32_t col_index);
+REDDB_API uint64_t reddb_stmt_column_uint64(const reddb_stmt *stmt, uint32_t col_index);
+REDDB_API double reddb_stmt_column_double(const reddb_stmt *stmt, uint32_t col_index);
+
+/*
+ * Borrow UTF-8 bytes directly from the current row without copying or
+ * allocating (NOT guaranteed NUL-terminated; exact byte length in *out_len).
+ * Pointer stays valid until the next reddb_stmt_step / reset / finalize.
+ * Returns NULL when the column is NULL or out of range.
+ */
+REDDB_API const char *reddb_stmt_column_text(
+    const reddb_stmt *stmt,
+    uint32_t col_index,
+    size_t *out_len
+);
+
+/*
+ * Borrow raw bytes directly from a BLOB/JSON/UUID/TEXT column without copying.
+ * Pointer stays valid until the next reddb_stmt_step / reset / finalize.
+ */
+REDDB_API const uint8_t *reddb_stmt_column_blob(
+    const reddb_stmt *stmt,
+    uint32_t col_index,
+    size_t *out_len
+);
+
+/* Destroy a prepared statement. NULL is safe. */
+REDDB_API void reddb_stmt_finalize(reddb_stmt *stmt);
+
+/*
+ * Checkpoint (when dirty), close, and release a handle. The handle is invalid
+ * after this call even when checkpointing reports an error. Callers must ensure
+ * no other thread is using the handle concurrently.
  */
 REDDB_API reddb_status reddb_close(reddb_handle *handle, char **out_error);
 

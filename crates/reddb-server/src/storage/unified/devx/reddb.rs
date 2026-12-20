@@ -156,6 +156,11 @@ pub struct RedDB {
     /// as long as it is open. Declared before `_ephemeral_cleanup` so it is
     /// released before an ephemeral store's directory is removed.
     _embedded_writer_lock: Option<reddb_file::EmbeddedRdbWriterLock>,
+    /// Set by embedded callers (such as `reddb-ffi`) right before drop when the
+    /// on-disk single-file `.rdb` snapshot is already clean (either immediately
+    /// after an explicit `checkpoint()` or on a read-only session with zero
+    /// pending WAL records), avoiding a duplicate full snapshot rewrite+fsync.
+    skip_embedded_drop_snapshot: std::sync::atomic::AtomicBool,
     _ephemeral_cleanup: Option<EphemeralDataPathCleanup>,
 }
 
@@ -261,6 +266,16 @@ fn ephemeral_data_artifacts(data_path: &Path) -> Vec<PathBuf> {
     paths
 }
 
+impl RedDB {
+    /// Mark the on-disk embedded single-file `.rdb` snapshot as already clean
+    /// right before close/drop so `Drop` skips a redundant full snapshot
+    /// rewrite and `fsync`.
+    pub fn mark_embedded_snapshot_clean_for_close(&self) {
+        self.skip_embedded_drop_snapshot
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 impl Drop for RedDB {
     fn drop(&mut self) {
         if self.options.storage_profile.deploy_profile == crate::storage::DeployProfile::Embedded
@@ -268,6 +283,9 @@ impl Drop for RedDB {
                 == crate::storage::StoragePackaging::SingleFile
             && !self.paged_mode
             && !self.options.read_only
+            && !self
+                .skip_embedded_drop_snapshot
+                .load(std::sync::atomic::Ordering::Acquire)
         {
             if let Some(path) = &self.path {
                 let _vault_guard = self.store.vault_publication_lock.lock();

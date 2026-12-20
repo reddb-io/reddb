@@ -2957,6 +2957,7 @@ name = "reddb-io-ffi"
 version = "1.28.28"
 dependencies = [
  "reddb-io-server",
+ "reddb-io-types",
  "tempfile",
 ]
 
