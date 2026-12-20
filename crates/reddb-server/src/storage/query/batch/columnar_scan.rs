@@ -28,10 +28,41 @@
 use std::sync::Arc;
 
 use super::column_batch::{ColumnBatch, ColumnKind, ColumnVector, Field, Schema};
+use super::operators::filter::{evaluate_selection_vector, Predicate};
+use super::operators::top_k::{
+    best_first_block_order, ChunkZoneMap, TopKHeap, TopKSpec, TopKStats,
+};
 use crate::storage::unified::column_block::{
     read_column_block_projected_typed, ColumnBlockError, ProjectedColumnData,
 };
 use reddb_types::types::DataType;
+
+/// Telemetry returned by Polars-style lazy columnar decoding (`M-17` Pillar 1),
+/// tracking how many non-predicate payload columns and empty blocks avoided
+/// codec decompression entirely.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LazyScanStats {
+    pub blocks_scanned: usize,
+    pub blocks_pruned_empty: usize,
+    pub predicate_columns_decoded: usize,
+    pub payload_columns_decoded: usize,
+    pub payload_columns_skipped: usize,
+    pub rows_scanned: usize,
+    pub rows_surviving: usize,
+}
+
+impl LazyScanStats {
+    #[inline]
+    pub fn merge(&mut self, other: Self) {
+        self.blocks_scanned += other.blocks_scanned;
+        self.blocks_pruned_empty += other.blocks_pruned_empty;
+        self.predicate_columns_decoded += other.predicate_columns_decoded;
+        self.payload_columns_decoded += other.payload_columns_decoded;
+        self.payload_columns_skipped += other.payload_columns_skipped;
+        self.rows_scanned += other.rows_scanned;
+        self.rows_surviving += other.rows_surviving;
+    }
+}
 
 /// Failures decoding a columnar chunk into a [`ColumnBatch`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -255,6 +286,310 @@ pub fn column_batch_from_block(
     Ok(ColumnBatch::new(schema, columns))
 }
 
+/// Polars-style lazy columnar decoding / late materialization (`M-17` Pillar 1).
+///
+/// Decodes **only** the `RDCC` columns referenced by `predicate` first, builds
+/// a compact [`super::operators::filter::SelectionVector`], and:
+/// - if **zero** rows survive, immediately returns an empty [`ColumnBatch`]
+///   with the full projected schema **without decompressing any non-predicate
+///   payload columns**;
+/// - otherwise decodes the remaining projected payload columns and compacts
+///   every column down to the surviving row indices in exact `projection` order.
+///
+/// When `predicate` is `None` or references every projected column, falls back
+/// seamlessly to a single-pass decode + filter.
+pub fn column_batch_from_block_lazy(
+    bytes: &[u8],
+    projection: &[u32],
+    predicate: Option<&Predicate>,
+) -> Result<(ColumnBatch, LazyScanStats), ColumnarScanError> {
+    let frame = reddb_file::decode_column_block_frame(bytes).map_err(ColumnBlockError::from)?;
+    let row_count = frame.row_count as usize;
+
+    // Validate every requested column id and build full output schema from the
+    // directory alone — zero stream decompression yet.
+    let mut fields = Vec::with_capacity(projection.len());
+    for &id in projection {
+        let dir = frame
+            .columns
+            .iter()
+            .find(|c| c.column_id == id)
+            .ok_or(ColumnarScanError::MissingColumn(id))?;
+        let kind = kind_for_logical_type(dir.logical_type)
+            .ok_or(ColumnarScanError::UnsupportedLogicalType(dir.logical_type))?;
+        if matches!(kind, ColumnKind::Bool | ColumnKind::Text) {
+            return Err(ColumnarScanError::UnsupportedLogicalType(dir.logical_type));
+        }
+        fields.push(Field {
+            name: format!("col_{id}"),
+            kind,
+            nullable: false,
+        });
+    }
+    let full_schema = Arc::new(Schema::new(fields));
+
+    let Some(pred) = predicate else {
+        let batch = column_batch_from_block(bytes, projection)?;
+        let len = batch.len();
+        return Ok((
+            batch,
+            LazyScanStats {
+                blocks_scanned: 1,
+                blocks_pruned_empty: 0,
+                predicate_columns_decoded: 0,
+                payload_columns_decoded: projection.len(),
+                payload_columns_skipped: 0,
+                rows_scanned: len,
+                rows_surviving: len,
+            },
+        ));
+    };
+
+    if matches!(pred, Predicate::All) {
+        let batch = column_batch_from_block(bytes, projection)?;
+        let len = batch.len();
+        return Ok((
+            batch,
+            LazyScanStats {
+                blocks_scanned: 1,
+                blocks_pruned_empty: 0,
+                predicate_columns_decoded: 0,
+                payload_columns_decoded: projection.len(),
+                payload_columns_skipped: 0,
+                rows_scanned: len,
+                rows_surviving: len,
+            },
+        ));
+    }
+
+    let pred_pos: Vec<usize> = pred
+        .referenced_columns()
+        .into_iter()
+        .filter(|&idx| idx < projection.len())
+        .collect();
+
+    // If predicate references out-of-range column or covers every projected column,
+    // decode once and evaluate directly.
+    if pred_pos.len() != pred.referenced_columns().len() || pred_pos.len() == projection.len() {
+        let full = column_batch_from_block(bytes, projection)?;
+        let sel = evaluate_selection_vector(&full, 0..full.len(), pred);
+        let surviving = sel.len();
+        let out = if surviving == full.len() {
+            full
+        } else if surviving == 0 {
+            ColumnBatch::empty(full_schema)
+        } else {
+            full.take(&sel.to_usize_indices())
+        };
+        return Ok((
+            out,
+            LazyScanStats {
+                blocks_scanned: 1,
+                blocks_pruned_empty: usize::from(surviving == 0),
+                predicate_columns_decoded: projection.len(),
+                payload_columns_decoded: 0,
+                payload_columns_skipped: 0,
+                rows_scanned: row_count,
+                rows_surviving: surviving,
+            },
+        ));
+    }
+
+    // Phase 1: Decode ONLY predicate-referenced column IDs.
+    let mut pred_col_ids: Vec<u32> = Vec::with_capacity(pred_pos.len());
+    let mut mapping: Vec<Option<usize>> = vec![None; projection.len()];
+    for &pos in &pred_pos {
+        let cid = projection[pos];
+        let sub_idx = if let Some(existing) = pred_col_ids.iter().position(|&id| id == cid) {
+            existing
+        } else {
+            let next = pred_col_ids.len();
+            pred_col_ids.push(cid);
+            next
+        };
+        mapping[pos] = Some(sub_idx);
+    }
+
+    let pred_batch = column_batch_from_block(bytes, &pred_col_ids)?;
+    let remapped_pred = pred
+        .remap_columns(&mapping)
+        .expect("all predicate columns mapped");
+
+    // Phase 2: Evaluate compact SelectionVector on predicate-only batch.
+    let sel = evaluate_selection_vector(&pred_batch, 0..pred_batch.len(), &remapped_pred);
+    let payload_positions: Vec<usize> = (0..projection.len())
+        .filter(|pos| mapping[*pos].is_none())
+        .collect();
+
+    // Phase 3a: 0 surviving rows -> skip decompressing ALL payload columns!
+    if sel.is_empty() {
+        return Ok((
+            ColumnBatch::empty(full_schema),
+            LazyScanStats {
+                blocks_scanned: 1,
+                blocks_pruned_empty: 1,
+                predicate_columns_decoded: pred_col_ids.len(),
+                payload_columns_decoded: 0,
+                payload_columns_skipped: payload_positions.len(),
+                rows_scanned: row_count,
+                rows_surviving: 0,
+            },
+        ));
+    }
+
+    // Phase 3b: Late materialization — decode only the non-predicate payload
+    // columns and compact onto surviving indices.
+    let mut payload_col_ids: Vec<u32> = Vec::with_capacity(payload_positions.len());
+    let mut payload_map: Vec<Option<usize>> = vec![None; projection.len()];
+    for &pos in &payload_positions {
+        let cid = projection[pos];
+        let sub_idx = if let Some(existing) = payload_col_ids.iter().position(|&id| id == cid) {
+            existing
+        } else {
+            let next = payload_col_ids.len();
+            payload_col_ids.push(cid);
+            next
+        };
+        payload_map[pos] = Some(sub_idx);
+    }
+
+    let payload_batch = column_batch_from_block(bytes, &payload_col_ids)?;
+    let all_survive = sel.len() == pred_batch.len();
+    let keep_indices = if all_survive {
+        Vec::new()
+    } else {
+        sel.to_usize_indices()
+    };
+
+    let mut out_columns = Vec::with_capacity(projection.len());
+    for pos in 0..projection.len() {
+        let src_vec = if let Some(sub_idx) = mapping[pos] {
+            &pred_batch.columns[sub_idx]
+        } else {
+            let sub_idx = payload_map[pos].expect("payload column mapped");
+            &payload_batch.columns[sub_idx]
+        };
+        if all_survive {
+            out_columns.push(src_vec.clone());
+        } else {
+            out_columns.push(src_vec.take_indices(&keep_indices));
+        }
+    }
+
+    Ok((
+        ColumnBatch::new(full_schema, out_columns),
+        LazyScanStats {
+            blocks_scanned: 1,
+            blocks_pruned_empty: 0,
+            predicate_columns_decoded: pred_col_ids.len(),
+            payload_columns_decoded: payload_col_ids.len(),
+            payload_columns_skipped: 0,
+            rows_scanned: row_count,
+            rows_surviving: sel.len(),
+        },
+    ))
+}
+
+/// Extract a [`ChunkZoneMap`] for `column_id` directly from an `RDCC` block's
+/// `GranuleIndex` header without decompressing any column stream.
+fn rdcc_block_zone_map(
+    bytes: &[u8],
+    column_id: u32,
+) -> Result<Option<ChunkZoneMap>, ColumnarScanError> {
+    let frame = reddb_file::decode_column_block_frame(bytes).map_err(ColumnBlockError::from)?;
+    let Some(col) = frame.columns.iter().find(|c| c.column_id == column_id) else {
+        return Err(ColumnarScanError::MissingColumn(column_id));
+    };
+    let Some(gi_bytes) = col.granule_index.filter(|b| !b.is_empty()) else {
+        return Ok(None);
+    };
+    let gi = reddb_file::decode_column_block_granule_index_blob(gi_bytes)
+        .map_err(ColumnBlockError::from)?;
+    Ok(ChunkZoneMap::from_rdcc_granule_index(
+        col.logical_type,
+        frame.row_count as usize,
+        &gi,
+    ))
+}
+
+/// Execute exact Top-K (`ORDER BY ... LIMIT [OFFSET]`) directly across sealed
+/// `RDCC` columnar blocks (`M-17` Pillars 1 + 3):
+///
+/// 1. Reads **only** each block's `GranuleIndex` zone-map header on the leading
+///    `ORDER BY` column (zero stream decompression).
+/// 2. Ranks blocks best-first so the global Top-K threshold tightens immediately.
+/// 3. **Occludes dominated `RDCC` blocks without decompressing them at all.**
+/// 4. Applies Polars-style lazy decoding ([`column_batch_from_block_lazy`]) to
+///    surviving blocks when a `WHERE` predicate is present.
+pub fn columnar_top_k_blocks(
+    blocks: &[&[u8]],
+    projection: &[u32],
+    predicate: Option<&Predicate>,
+    spec: &TopKSpec,
+) -> Result<(ColumnBatch, TopKStats, LazyScanStats), ColumnarScanError> {
+    if blocks.is_empty() || spec.limit == 0 || spec.order_by.is_empty() {
+        return Ok((
+            ColumnBatch::empty(Arc::new(Schema::new(Vec::new()))),
+            TopKStats::default(),
+            LazyScanStats::default(),
+        ));
+    }
+
+    let lead_key = spec.order_by[0];
+    let lead_col_id = *projection
+        .get(lead_key.column)
+        .ok_or(ColumnarScanError::MissingColumn(lead_key.column as u32))?;
+
+    // Extract schema from block 0 directory (zero stream decompression).
+    let first_frame =
+        reddb_file::decode_column_block_frame(blocks[0]).map_err(ColumnBlockError::from)?;
+    let mut fields = Vec::with_capacity(projection.len());
+    for &id in projection {
+        let dir = first_frame
+            .columns
+            .iter()
+            .find(|c| c.column_id == id)
+            .ok_or(ColumnarScanError::MissingColumn(id))?;
+        let kind = kind_for_logical_type(dir.logical_type)
+            .ok_or(ColumnarScanError::UnsupportedLogicalType(dir.logical_type))?;
+        if matches!(kind, ColumnKind::Bool | ColumnKind::Text) {
+            return Err(ColumnarScanError::UnsupportedLogicalType(dir.logical_type));
+        }
+        fields.push(Field {
+            name: format!("col_{id}"),
+            kind,
+            nullable: false,
+        });
+    }
+    let schema = Arc::new(Schema::new(fields));
+
+    let mut zones: Vec<Option<ChunkZoneMap>> = Vec::with_capacity(blocks.len());
+    for &bytes in blocks {
+        zones.push(rdcc_block_zone_map(bytes, lead_col_id)?);
+    }
+
+    let order = best_first_block_order(&zones, &lead_key);
+    let mut heap = TopKHeap::new(spec);
+    let mut lazy_stats = LazyScanStats::default();
+
+    for block_idx in order {
+        if let Some(zone) = &zones[block_idx] {
+            if heap.can_occlude(zone) {
+                heap.record_occluded();
+                continue;
+            }
+        }
+        let (batch, block_lazy) =
+            column_batch_from_block_lazy(blocks[block_idx], projection, predicate)?;
+        lazy_stats.merge(block_lazy);
+        // Predicate was already applied during lazy decode -> pass None here.
+        heap.push_chunk(&batch, block_idx, 0..batch.len(), None);
+    }
+
+    let (result_batch, top_k_stats) = heap.finish(schema);
+    Ok((result_batch, top_k_stats, lazy_stats))
+}
+
 /// Decode and aggregate multiple sealed `RDCC` columnar blocks in parallel
 /// using Umbra/DuckDB-style work-stealing morsels (`M-14` Pillar 5).
 ///
@@ -284,7 +619,6 @@ pub fn morsel_scan_and_aggregate_blocks(
     use super::operators::aggregate::{
         aggregate_morsel_into, finalize_group_map, GroupKeyPart, PartialAggregateState,
     };
-    use super::operators::filter::evaluate_predicate_range;
     use super::parallel::{
         merge_partial_group_maps, morsel_parallel_aggregate, MorselAggregateStats,
     };
@@ -302,33 +636,35 @@ pub fn morsel_scan_and_aggregate_blocks(
     }
 
     if blocks.len() == 1 {
-        let batch = column_batch_from_block(blocks[0], projection)?;
-        return Ok(morsel_parallel_aggregate(
+        let (batch, lazy) = column_batch_from_block_lazy(blocks[0], projection, predicate)?;
+        let (rows, mut stats) = morsel_parallel_aggregate(
             std::slice::from_ref(&batch),
             group_columns,
             specs,
-            predicate,
+            None,
             None,
             plan,
-        ));
+        );
+        stats.total_rows = lazy.rows_scanned;
+        return Ok((rows, stats));
     }
 
     if cfg!(target_family = "wasm") || plan.workers <= 1 {
         let mut local: IndexMap<Vec<GroupKeyPart>, Vec<PartialAggregateState>> = IndexMap::new();
         let mut total_rows = 0usize;
         for &bytes in blocks {
-            let batch = column_batch_from_block(bytes, projection)?;
-            let len = batch.len();
-            total_rows += len;
-            let mask = predicate.map(|pred| evaluate_predicate_range(&batch, 0..len, pred));
-            aggregate_morsel_into(
-                &batch,
-                0..len,
-                mask.as_deref(),
-                group_columns,
-                specs,
-                &mut local,
-            );
+            let (batch, lazy) = column_batch_from_block_lazy(bytes, projection, predicate)?;
+            total_rows += lazy.rows_scanned;
+            if !batch.is_empty() {
+                aggregate_morsel_into(
+                    &batch,
+                    0..batch.len(),
+                    None,
+                    group_columns,
+                    specs,
+                    &mut local,
+                );
+            }
         }
         return Ok((
             finalize_group_map(local, specs),
@@ -361,19 +697,19 @@ pub fn morsel_scan_and_aggregate_blocks(
                         if idx >= blocks.len() {
                             break;
                         }
-                        let batch = column_batch_from_block(blocks[idx], projection)?;
-                        let len = batch.len();
-                        total_rows_ref.fetch_add(len, Ordering::Relaxed);
-                        let mask =
-                            predicate.map(|pred| evaluate_predicate_range(&batch, 0..len, pred));
-                        aggregate_morsel_into(
-                            &batch,
-                            0..len,
-                            mask.as_deref(),
-                            group_columns,
-                            specs,
-                            &mut local,
-                        );
+                        let (batch, lazy) =
+                            column_batch_from_block_lazy(blocks[idx], projection, predicate)?;
+                        total_rows_ref.fetch_add(lazy.rows_scanned, Ordering::Relaxed);
+                        if !batch.is_empty() {
+                            aggregate_morsel_into(
+                                &batch,
+                                0..batch.len(),
+                                None,
+                                group_columns,
+                                specs,
+                                &mut local,
+                            );
+                        }
                     }
                     Ok(local)
                 }));
@@ -609,6 +945,96 @@ mod tests {
                 assert_eq!(sr.count, pr.count);
                 assert_eq!(sr.value.to_bits(), pr.value.to_bits());
             }
+        }
+    }
+
+    #[test]
+    fn lazy_decoding_skips_payload_columns_on_empty_blocks_and_matches_eager() {
+        use super::super::operators::filter::{batch_filter, Literal};
+
+        let block = sealed_columnar_chunk(1_024);
+        let projection = [COLUMNAR_TS_COLUMN_ID, COLUMNAR_VALUE_COLUMN_ID];
+
+        // 1. Predicate rejects every row on column 0 (timestamp) -> payload
+        //    column 1 (value) is NEVER decoded!
+        let empty_pred = Predicate::Lt {
+            column: 0,
+            value: Literal::Int64(1_000),
+        };
+        let (empty_batch, empty_stats) =
+            column_batch_from_block_lazy(&block, &projection, Some(&empty_pred))
+                .expect("lazy scan empty");
+        assert!(empty_batch.is_empty());
+        assert_eq!(empty_batch.schema.len(), 2);
+        assert_eq!(empty_stats.blocks_pruned_empty, 1);
+        assert_eq!(empty_stats.predicate_columns_decoded, 1);
+        assert_eq!(empty_stats.payload_columns_decoded, 0);
+        assert_eq!(empty_stats.payload_columns_skipped, 1);
+        assert_eq!(empty_stats.rows_scanned, 1_024);
+        assert_eq!(empty_stats.rows_surviving, 0);
+
+        // 2. Selective predicate on column 1 -> late materializes column 0 only
+        //    for surviving rows and matches eager `batch_filter` bit-for-bit!
+        let selective_pred = Predicate::GtEq {
+            column: 1,
+            value: Literal::Float64(96.25),
+        };
+        let (lazy_batch, lazy_stats) =
+            column_batch_from_block_lazy(&block, &projection, Some(&selective_pred))
+                .expect("lazy scan selective");
+        let eager_full = column_batch_from_block(&block, &projection).expect("eager decode");
+        let eager_filtered = batch_filter(&eager_full, &selective_pred);
+        assert_eq!(lazy_batch.len(), eager_filtered.len());
+        assert_eq!(lazy_stats.rows_surviving, eager_filtered.len());
+        assert_eq!(lazy_stats.predicate_columns_decoded, 1);
+        assert_eq!(lazy_stats.payload_columns_decoded, 1);
+        for row in 0..lazy_batch.len() {
+            assert_eq!(lazy_batch.value(row, 0), eager_filtered.value(row, 0));
+            assert_eq!(lazy_batch.value(row, 1), eager_filtered.value(row, 1));
+        }
+    }
+
+    #[test]
+    fn columnar_top_k_blocks_occludes_dominated_rdcc_blocks_without_decoding() {
+        use super::super::operators::top_k::{batch_top_k_with_zones, SortKeySpec};
+
+        // Seal 10 RDCC blocks with disjoint timestamp bands in scrambled order.
+        let band_order: [u64; 10] = [5, 8, 1, 9, 0, 7, 3, 6, 2, 4];
+        let mut owned_blocks = Vec::new();
+        for &band in &band_order {
+            let mut chunk = TimeSeriesChunk::with_max_points("cpu", Default::default(), 2_048);
+            for i in 0..2_048u64 {
+                let ts = 1_700_000_000_000 + (band * 10_000 + i) * 1_000;
+                assert!(chunk.append(ts, (band as f64) * 10.0 + (i % 7) as f64));
+            }
+            owned_blocks.push(chunk.seal_columnar(band, 1).expect("seal block"));
+        }
+        let block_refs: Vec<&[u8]> = owned_blocks.iter().map(Vec::as_slice).collect();
+        let projection = [COLUMNAR_TS_COLUMN_ID, COLUMNAR_VALUE_COLUMN_ID];
+
+        let spec = TopKSpec::new(vec![SortKeySpec::desc(0)], 15);
+        let (actual, topk_stats, lazy_stats) =
+            columnar_top_k_blocks(&block_refs, &projection, None, &spec)
+                .expect("columnar top-k ok");
+        assert_eq!(topk_stats.chunks_total, 10);
+        assert_eq!(
+            topk_stats.chunks_occluded, 9,
+            "9 of 10 RDCC blocks must be occluded via GranuleIndex without decompressing!"
+        );
+        assert_eq!(topk_stats.chunks_scanned, 1);
+        assert_eq!(lazy_stats.blocks_scanned, 1);
+        assert_eq!(actual.len(), 15);
+
+        // Cross-check bit-for-bit against eager decode + batch_top_k_with_zones.
+        let eager_batches: Vec<ColumnBatch> = block_refs
+            .iter()
+            .map(|b| column_batch_from_block(b, &projection).unwrap())
+            .collect();
+        let (expected, _) = batch_top_k_with_zones(&eager_batches, None, None, &spec);
+        assert_eq!(actual.len(), expected.len());
+        for row in 0..expected.len() {
+            assert_eq!(actual.value(row, 0), expected.value(row, 0));
+            assert_eq!(actual.value(row, 1), expected.value(row, 1));
         }
     }
 }

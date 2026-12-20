@@ -283,14 +283,13 @@ fn normalize_kick_window(ceiling_bytes: u64, kick_window_bytes: u64) -> u64 {
     if ceiling_bytes == 0 || kick_window_bytes == 0 {
         return 0;
     }
-    let clamped = if ceiling_bytes < MIN_KICK_WINDOW_BYTES {
+    if ceiling_bytes < MIN_KICK_WINDOW_BYTES {
         kick_window_bytes.min(ceiling_bytes).max(1)
     } else {
         kick_window_bytes
             .clamp(MIN_KICK_WINDOW_BYTES, MAX_KICK_WINDOW_BYTES)
             .min(ceiling_bytes)
-    };
-    clamped
+    }
 }
 
 #[cfg(target_os = "linux")]
