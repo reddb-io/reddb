@@ -3242,6 +3242,162 @@ fn try_execute_parallel_single_col_numeric_aggs(
         if budget_active {
             crate::runtime::function_budget::charge(0)?;
         }
+
+        // Stage 2 Elastic Journal-Repaired Narrow SQL Projection (`M-14`):
+        // On repeated unfiltered backed GROUP BY queries when elastic memory is
+        // enabled (`> 256 MiB`, non-Serverless, no RLS/masking/TTL/branch/tx-writes),
+        // scans clean `64 B` cache-line rows out of shared `64 KiB` `ElasticTile`
+        // slabs (parallel exact-`i128` fold when `>= 16k` rows on multi-core, or
+        // tight linear serial scan) without touching `backing.source`, B-tree
+        // leaves, or `RER2` decoding. Any miss, first observation, or pressure
+        // freeze falls straight through to the exact projected reader below.
+        if numeric_slots <= crate::storage::elastic_projection::MAX_ELASTIC_AGG_SLOTS {
+            if let Some(rt) = db.runtime.get().and_then(|weak| weak.upgrade()) {
+                if !rt.is_rls_enabled(table_name) {
+                    let proj_cache = std::sync::Arc::clone(&rt.inner.memory_accounting)
+                        .elastic_sql_projections();
+                    let req = crate::storage::elastic_projection::ElasticProjectionRequest {
+                        collection: table_name,
+                        group_col_name: group_accessor.name.as_str(),
+                        group_col_idx: group_accessor.schema_idx.map(usize::from),
+                        agg_col_names: &agg_col_names[..numeric_slots],
+                        agg_col_indices: &agg_col_indices[..numeric_slots],
+                        schema_fingerprint: crate::storage::elastic_projection::schema_fingerprint(
+                            schema_cols.as_deref().map(|cols| cols.as_slice()),
+                        ),
+                        ddl_epoch: rt.ddl_epoch(),
+                    };
+                    let mut elastic_table = FastSingleGroupTable::new(
+                        manager.count().min(max_groups).min(1024),
+                        numeric_slots,
+                        max_groups,
+                        hasher.clone(),
+                    );
+                    let mut elastic_bail = false;
+                    let mut elastic_scanned = 0u32;
+                    match proj_cache.try_execute_backed_agg(
+                        &manager,
+                        snapshot.as_ref(),
+                        &req,
+                        morsel_plan.workers,
+                        !budget_active,
+                        max_groups,
+                        &cancel,
+                        |row| {
+                            if budget_active {
+                                crate::runtime::function_budget::charge(1)?;
+                            }
+                            if cancel.is_active() && (elastic_scanned & 255) == 0 {
+                                cancel.check()?;
+                            }
+                            elastic_scanned = elastic_scanned.wrapping_add(1);
+                            if !elastic_table.update_borrowed_group(
+                                row.group_value,
+                                &row.agg_f64,
+                                numeric_slots,
+                            )? {
+                                elastic_bail = true;
+                                return Ok(false);
+                            }
+                            Ok(true)
+                        },
+                    )? {
+                        crate::storage::elastic_projection::ElasticProjectionScanOutcome::Handled(
+                            Some(folded),
+                        ) => {
+                            let mut groups: Vec<(
+                                SingleGroupKey,
+                                crate::storage::elastic_projection::ElasticParallelIntGroupState,
+                            )> = folded
+                                .into_iter()
+                                .map(|(k, st)| {
+                                    let sk = match k {
+                                        crate::storage::elastic_projection::ElasticFoldGroupKey::Null => SingleGroupKey::Null,
+                                        crate::storage::elastic_projection::ElasticFoldGroupKey::Bool(b) => SingleGroupKey::Bool(b),
+                                        crate::storage::elastic_projection::ElasticFoldGroupKey::Int(n) => SingleGroupKey::Int(n),
+                                        crate::storage::elastic_projection::ElasticFoldGroupKey::BigInt(n) => SingleGroupKey::BigInt(n),
+                                        crate::storage::elastic_projection::ElasticFoldGroupKey::UInt(u) => SingleGroupKey::UInt(u),
+                                        crate::storage::elastic_projection::ElasticFoldGroupKey::Text(s) => SingleGroupKey::Text(s),
+                                    };
+                                    (sk, st)
+                                })
+                                .collect();
+                            if let Some((ascending, nulls_first)) = order_by {
+                                groups.sort_by(|(left, _), (right, _)| {
+                                    let ord = compare_single_group_key(left, right, nulls_first);
+                                    if ascending { ord } else { ord.reverse() }
+                                });
+                            }
+                            let mut records = Vec::with_capacity(groups.len());
+                            for (key, state) in groups {
+                                let mut group_val = Some(key.into_value());
+                                let mut values = vec![Value::Null; schema_len];
+                                for (output, &col_idx) in outputs.iter().zip(output_slots.iter()) {
+                                    values[col_idx] = match output {
+                                        FastAggOutput::Group { .. } => {
+                                            group_val.take().unwrap_or_else(|| values[col_idx].clone())
+                                        }
+                                        FastAggOutput::CountStar { .. } => {
+                                            Value::Integer(state.rows as i64)
+                                        }
+                                        FastAggOutput::Sum { slot, .. } => {
+                                            if state.counts[*slot] == 0 {
+                                                Value::Null
+                                            } else if let Ok(n) = i64::try_from(state.sums[*slot]) {
+                                                Value::Integer(n)
+                                            } else {
+                                                Value::Float(state.sums[*slot] as f64)
+                                            }
+                                        }
+                                        FastAggOutput::Avg { slot, .. } => {
+                                            let count = state.counts[*slot];
+                                            if count == 0 {
+                                                Value::Null
+                                            } else {
+                                                Value::Float(
+                                                    state.sums[*slot] as f64 / count as f64,
+                                                )
+                                            }
+                                        }
+                                    };
+                                }
+                                records.push(UnifiedRecord::with_schema(
+                                    std::sync::Arc::clone(&output_schema),
+                                    values,
+                                ));
+                            }
+                            return Ok(Some(UnifiedResult {
+                                columns: outputs
+                                    .iter()
+                                    .map(|output| output.output_name().to_string())
+                                    .collect(),
+                                records,
+                                stats: Default::default(),
+                                pre_serialized_json: None,
+                            }));
+                        }
+                        crate::storage::elastic_projection::ElasticProjectionScanOutcome::Handled(
+                            None,
+                        ) => {
+                            if budget_active {
+                                crate::runtime::function_budget::charge(0)?;
+                            }
+                            if !elastic_bail {
+                                return Ok(Some(elastic_table.into_result(
+                                    &outputs,
+                                    &output_slots,
+                                    &output_schema,
+                                    schema_len,
+                                    order_by,
+                                )));
+                            }
+                        }
+                        crate::storage::elastic_projection::ElasticProjectionScanOutcome::Fallback => {}
+                    }
+                }
+            }
+        }
+
         let mut table = FastSingleGroupTable::new(
             manager.count().min(max_groups).min(1024),
             numeric_slots,
