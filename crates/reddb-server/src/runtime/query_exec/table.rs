@@ -44,6 +44,327 @@ fn record_segment_scan_stats(stats: SegmentScanStats) {
     LAST_SEGMENT_SCAN_STATS.with(|slot| slot.set(stats));
 }
 
+#[inline]
+fn cmp_streaming_top_k_key(
+    left_val: Option<&Value>,
+    left_seq: u64,
+    right_val: Option<&Value>,
+    right_seq: u64,
+    ascending: bool,
+    nulls_first: bool,
+) -> std::cmp::Ordering {
+    let ord = reddb_engine::query::runtime::ordering::compare_runtime_optional_values(
+        &|_| None,
+        left_val,
+        right_val,
+        nulls_first,
+    );
+    let directed = if ascending { ord } else { ord.reverse() };
+    directed.then_with(|| left_seq.cmp(&right_seq))
+}
+
+struct StreamingTopKEntry {
+    key: Option<Value>,
+    seq: u64,
+    entity: UnifiedEntity,
+    ascending: bool,
+    nulls_first: bool,
+}
+
+impl PartialEq for StreamingTopKEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for StreamingTopKEntry {}
+
+impl PartialOrd for StreamingTopKEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for StreamingTopKEntry {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        cmp_streaming_top_k_key(
+            self.key.as_ref(),
+            self.seq,
+            other.key.as_ref(),
+            other.seq,
+            self.ascending,
+            self.nulls_first,
+        )
+    }
+}
+
+/// Streaming bounded-heap Top-K for unfiltered single-column `ORDER BY col ASC|DESC LIMIT k`
+/// queries (`B-51`), avoiding materializing the entire collection into `Vec<UnifiedRecord>`.
+///
+/// For paged hypertables ordered by their declared `time_column`, uses chunk metadata to
+/// narrow the initial pass via `SealedTimeFilter` (skipping LZ4 decompression of older/newer
+/// sealed blocks outside the tail/head chunks), falling back transparently to an unbounded
+/// streaming Top-K scan if visibility or cutoff verification requires more rows.
+fn try_scan_unfiltered_top_k_records(
+    db: &RedDB,
+    manager: &std::sync::Arc<crate::storage::unified::SegmentManager>,
+    query: &TableQuery,
+    table_name: &str,
+    table_alias: &str,
+    effective_projections: &[Projection],
+) -> RedDBResult<Option<Vec<UnifiedRecord>>> {
+    if query.order_by.len() != 1
+        || query.distinct
+        || !query.distinct_on.is_empty()
+        || query.sessionize.is_some()
+        || crate::runtime::function_budget::stored_function_active()
+        || crate::runtime::masking::active_table_has_masking(table_name)
+        || std::env::var_os("REDDB_DISABLE_TOPK").is_some()
+    {
+        return Ok(None);
+    }
+    let clause = &query.order_by[0];
+    if clause.expr.is_some() {
+        return Ok(None);
+    }
+    let Some(limit) = query.limit else {
+        return Ok(None);
+    };
+    let offset = query.offset.unwrap_or(0);
+    let Some(top_k) = offset
+        .checked_add(limit)
+        .and_then(|v| usize::try_from(v).ok())
+    else {
+        return Ok(None);
+    };
+    if top_k == 0 || top_k > 4096 || manager.count() <= top_k.saturating_mul(4) {
+        return Ok(None);
+    }
+    crate::runtime::materialization_limit::guard(db, "sort", top_k)?;
+    if let Some(contract) = db.collection_contract(table_name) {
+        if contract.retention_duration_ms.is_some()
+            || contract.declared_model == crate::catalog::CollectionModel::Document
+        {
+            return Ok(None);
+        }
+    }
+
+    // Do not bypass computed-alias ORDER BY resolution (`SELECT a + b AS x ... ORDER BY x`).
+    let order_col = match &clause.field {
+        FieldRef::TableColumn { table, column }
+            if table.is_empty() || table == table_name || table == table_alias =>
+        {
+            Some(column.as_str())
+        }
+        _ => None,
+    };
+    if let Some(col) = order_col {
+        let aliases_order_col = effective_projections.iter().any(|proj| match proj {
+            Projection::Alias(_, alias) => alias == col,
+            Projection::Field(_, Some(alias)) => alias == col,
+            _ => false,
+        });
+        if aliases_order_col {
+            return Ok(None);
+        }
+    }
+
+    let schema_arc = manager.column_schema();
+    let sort_kind = match schema_arc.as_deref() {
+        Some(schema) => super::filter_compiled::classify_field_with_schema(
+            &clause.field,
+            table_name,
+            table_alias,
+            schema,
+        ),
+        None => super::filter_compiled::classify_field(&clause.field, table_name, table_alias),
+    };
+    if matches!(
+        sort_kind,
+        super::filter_compiled::EntityFieldKind::DocumentPath(_)
+            | super::filter_compiled::EntityFieldKind::Unknown
+    ) {
+        return Ok(None);
+    }
+
+    let store = db.store();
+    let snapshot = crate::runtime::impl_core::capture_current_snapshot();
+    let ascending = clause.ascending;
+    let nulls_first = clause.nulls_first;
+    // In `ordering.rs`, `nulls_first` is applied before reversing for DESC:
+    // NULLs sort first in the final output iff `ascending == nulls_first`.
+    let effective_nulls_first = ascending == nulls_first;
+
+    let run_streaming_pass = |time_filter: Option<
+        reddb_engine::storage::metadata_codec::SealedTimeFilter<'_>,
+    >|
+     -> RedDBResult<Option<Vec<StreamingTopKEntry>>> {
+        let mut heap: std::collections::BinaryHeap<StreamingTopKEntry> =
+            std::collections::BinaryHeap::with_capacity(top_k.saturating_add(1));
+        let mut seq = 0u64;
+        let mut saw_secret = false;
+        crate::runtime::function_budget::try_scan_result(
+            |visit| {
+                manager.try_scan_for_each_in_time_range(
+                    snapshot.as_ref(),
+                    usize::MAX,
+                    time_filter,
+                    visit,
+                )
+            },
+            |entity| {
+                if !db.entity_visible_at_read(table_name, entity) {
+                    return Ok(true);
+                }
+                let hydrated = super::super::impl_timeseries::hydrate_timeseries_entity_ref(
+                    store.as_ref(),
+                    entity,
+                );
+                let val_cow = super::filter_compiled::resolve_kind(&sort_kind, hydrated.as_ref());
+                if matches!(val_cow.as_deref(), Some(Value::Secret(_))) {
+                    saw_secret = true;
+                    return Ok(false);
+                }
+                let row_seq = seq;
+                seq = seq.saturating_add(1);
+                let val_ref = val_cow.as_deref();
+                if heap.len() < top_k {
+                    heap.push(StreamingTopKEntry {
+                        key: val_cow.map(std::borrow::Cow::into_owned),
+                        seq: row_seq,
+                        entity: hydrated.into_owned(),
+                        ascending,
+                        nulls_first,
+                    });
+                } else if let Some(worst) = heap.peek() {
+                    if cmp_streaming_top_k_key(
+                        val_ref,
+                        row_seq,
+                        worst.key.as_ref(),
+                        worst.seq,
+                        ascending,
+                        nulls_first,
+                    ) == std::cmp::Ordering::Less
+                    {
+                        heap.pop();
+                        heap.push(StreamingTopKEntry {
+                            key: val_cow.map(std::borrow::Cow::into_owned),
+                            seq: row_seq,
+                            entity: hydrated.into_owned(),
+                            ascending,
+                            nulls_first,
+                        });
+                    }
+                }
+                Ok(true)
+            },
+        )?;
+        if saw_secret {
+            return Ok(None);
+        }
+        Ok(Some(heap.into_sorted_vec()))
+    };
+
+    // Hypertable chunk-cutoff optimization: when ordering a paged hypertable by
+    // its time column with NULLs last, probe the newest (DESC) or oldest (ASC)
+    // chunk suffix/prefix covering at least `top_k` rows via `SealedTimeFilter`
+    // so blocks outside that window skip LZ4 decompression completely.
+    let mut ordered_entries: Option<Vec<StreamingTopKEntry>> = None;
+    if manager.has_backing() && !effective_nulls_first {
+        if let (Some(col), Some(spec)) = (order_col, db.hypertables().get(table_name)) {
+            if col == spec.time_column {
+                let chunks = db.hypertables().show_chunks(table_name);
+                if chunks.len() >= 2 {
+                    if !ascending {
+                        let mut acc = 0u64;
+                        let mut cutoff: Option<u64> = None;
+                        for chunk in chunks.iter().rev() {
+                            acc = acc.saturating_add(chunk.row_count);
+                            cutoff = Some(chunk.id.start_ns);
+                            if acc >= top_k as u64 {
+                                break;
+                            }
+                        }
+                        if let Some(start_ns) = cutoff.filter(|&c| c > chunks[0].id.start_ns) {
+                            let filter = reddb_engine::storage::metadata_codec::SealedTimeFilter {
+                                column: Some(spec.time_column.as_str()),
+                                start_ns,
+                                end_ns: u64::MAX,
+                            };
+                            if let Some(entries) = run_streaming_pass(Some(filter))? {
+                                let certified = entries.len() == top_k
+                                    && entries.iter().all(|e| match &e.key {
+                                        Some(Value::Integer(n) | Value::BigInt(n)) => {
+                                            *n >= 0 && (*n as u64) >= start_ns
+                                        }
+                                        Some(Value::UnsignedInteger(u)) => *u >= start_ns,
+                                        _ => false,
+                                    });
+                                if certified {
+                                    ordered_entries = Some(entries);
+                                }
+                            } else {
+                                return Ok(None);
+                            }
+                        }
+                    } else {
+                        let mut acc = 0u64;
+                        let mut cutoff_end: Option<u64> = None;
+                        for chunk in &chunks {
+                            acc = acc.saturating_add(chunk.row_count);
+                            cutoff_end = Some(chunk.end_ns_exclusive.saturating_sub(1));
+                            if acc >= top_k as u64 {
+                                break;
+                            }
+                        }
+                        if let Some(end_ns) = cutoff_end
+                            .filter(|&c| chunks.last().is_some_and(|last| c < last.id.start_ns))
+                        {
+                            let filter = reddb_engine::storage::metadata_codec::SealedTimeFilter {
+                                column: Some(spec.time_column.as_str()),
+                                start_ns: 0,
+                                end_ns,
+                            };
+                            if let Some(entries) = run_streaming_pass(Some(filter))? {
+                                let certified = entries.len() == top_k
+                                    && entries.iter().all(|e| match &e.key {
+                                        Some(Value::Integer(n) | Value::BigInt(n)) => {
+                                            *n < 0 || (*n as u64) <= end_ns
+                                        }
+                                        Some(Value::UnsignedInteger(u)) => *u <= end_ns,
+                                        _ => false,
+                                    });
+                                if certified {
+                                    ordered_entries = Some(entries);
+                                }
+                            } else {
+                                return Ok(None);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let entries = match ordered_entries {
+        Some(entries) => entries,
+        None => match run_streaming_pass(None)? {
+            Some(entries) => entries,
+            None => return Ok(None),
+        },
+    };
+
+    let mut records = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if let Some(mut record) = runtime_table_record_from_entity(entry.entity) {
+            super::super::record_search::set_source_collection(&mut record, table_name);
+            records.push(record);
+        }
+    }
+    Ok(Some(records))
+}
+
 fn filter_records_result(
     records: Vec<UnifiedRecord>,
     mut matches: impl FnMut(&UnifiedRecord) -> RedDBResult<bool>,
@@ -2742,6 +3063,7 @@ fn execute_runtime_canonical_table_query_inner(
         // Ordered queries retain their full input for the downstream sort.
         let pushed_window = query.limit.filter(|_| query.order_by.is_empty());
         let mut borrowed_doc_records = None;
+        let mut streaming_top_k_ordered = false;
         if pushed_window.is_none() && query.sessionize.is_none() {
             if let Some(manager) = db.store().get_collection(table_name) {
                 if manager.has_backing() {
@@ -2760,6 +3082,19 @@ fn execute_runtime_canonical_table_query_inner(
                         snapshot.as_ref(),
                     )?;
                 }
+                if borrowed_doc_records.is_none() {
+                    if let Some(top_k_records) = try_scan_unfiltered_top_k_records(
+                        db,
+                        &manager,
+                        query,
+                        table_name,
+                        table_alias,
+                        &effective_projections,
+                    )? {
+                        borrowed_doc_records = Some(top_k_records);
+                        streaming_top_k_ordered = true;
+                    }
+                }
             }
         }
         let mut records = match borrowed_doc_records {
@@ -2775,7 +3110,7 @@ fn execute_runtime_canonical_table_query_inner(
             },
         };
 
-        if !query.order_by.is_empty() {
+        if !query.order_by.is_empty() && !streaming_top_k_ordered {
             // Issue #769 — cap the materialized sort buffer.
             crate::runtime::materialization_limit::guard(db, "sort", records.len())?;
             super::super::join_filter::try_sort_or_top_k_records_with_db(
