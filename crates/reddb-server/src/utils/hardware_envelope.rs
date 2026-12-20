@@ -68,8 +68,15 @@ pub struct AutoTuningPlan {
     pub checkpoint_wal_trigger_bytes: u64,
     /// Concurrent cluster snapshot applies allowed without risking OOM / disk thrash.
     pub snapshot_apply_concurrency: usize,
-    /// In-memory primary/cluster replication WAL catch-up buffer in bytes.
+    /// In-memory primary/cluster replication WAL catch-up buffer in bytes
+    /// (scales up to `10%` of RAM / `2 GiB` cap on `>= 4 GiB` servers).
     pub replication_wal_buffer_bytes: usize,
+    /// Target `PageCache` memory budget in bytes (`M-14` Pillar 4 Big-RAM
+    /// auto-scaling: `2.5%` serverless, `20%` on `< 4 GiB`, `45%` on `4–16 GiB`,
+    /// `65%` on `>= 16 GiB` — strictly bounded by cgroup `memory.max`).
+    pub page_cache_budget_bytes: u64,
+    /// Target query/L2 schema & result cache budget in bytes (`5%–15%` of RAM).
+    pub query_l2_cache_budget_bytes: u64,
     /// Parallel shard/range replication shipper concurrency.
     pub cluster_shipper_concurrency: usize,
     /// Cold-scan asynchronous lookahead distance in pages (PG 19 split read stream).
@@ -125,6 +132,44 @@ impl AutoTuningPlan {
             self.combine_distance,
             page_size,
         )
+    }
+
+    /// Resolve the live `PageCache` byte budget under `mode`:
+    /// - `Greedy`: `100%` of [`Self::page_cache_budget_bytes`] (up to `65%` of RAM)
+    /// - `Balanced`: `85%` of [`Self::page_cache_budget_bytes`]
+    /// - `Yielding`: `50%` of [`Self::page_cache_budget_bytes`] (sheds pressure cleanly)
+    pub const fn effective_page_cache_budget_bytes(
+        &self,
+        mode: crate::utils::hardware_governor::HardwareGreedMode,
+    ) -> u64 {
+        match mode {
+            crate::utils::hardware_governor::HardwareGreedMode::Greedy => {
+                self.page_cache_budget_bytes
+            }
+            crate::utils::hardware_governor::HardwareGreedMode::Balanced => {
+                (self.page_cache_budget_bytes / 100) * 85
+            }
+            crate::utils::hardware_governor::HardwareGreedMode::Yielding => {
+                self.page_cache_budget_bytes / 2
+            }
+        }
+    }
+
+    /// Convert [`Self::effective_page_cache_budget_bytes`] into a `PageCache`
+    /// slot count (`>= 1`).
+    pub const fn page_cache_capacity_pages(
+        &self,
+        mode: crate::utils::hardware_governor::HardwareGreedMode,
+    ) -> usize {
+        let page_bytes = crate::storage::memory_pools::PAGE_CACHE_PAGE_SIZE_BYTES;
+        let pages = self.effective_page_cache_budget_bytes(mode) / page_bytes;
+        if pages == 0 {
+            1
+        } else if pages > (usize::MAX as u64) {
+            usize::MAX
+        } else {
+            pages as usize
+        }
     }
 }
 
@@ -272,10 +317,24 @@ impl HardwareEnvelope {
 
         let replication_wal_buffer_bytes = if is_serverless {
             (4 * MIB) as usize
+        } else if self.memory_budget_bytes >= 4 * GIB {
+            // Big-RAM auto-scaling (`M-14` Pillar 4): up to 10% of RAM (capped at
+            // 2 GiB) so large-memory primaries/clusters serve deep WAL deltas from RAM.
+            let scaled = (self.memory_budget_bytes / 10).clamp(128 * MIB, 2 * GIB);
+            usize::try_from(scaled).unwrap_or((2 * GIB) as usize)
         } else {
             let scaled = (self.memory_budget_bytes / 32).clamp(8 * MIB, 128 * MIB);
             usize::try_from(scaled).unwrap_or((128 * MIB) as usize)
         };
+
+        let adaptive_shares = crate::storage::memory_pools::BudgetShares::resolve_adaptive(
+            self.memory_budget,
+            profile,
+        );
+        let page_cache_budget_bytes =
+            adaptive_shares.share_bytes(crate::storage::memory_pools::MemoryPool::PageCache);
+        let query_l2_cache_budget_bytes =
+            adaptive_shares.share_bytes(crate::storage::memory_pools::MemoryPool::QueryBuffers);
 
         let cluster_shipper_concurrency = if is_serverless {
             2
@@ -321,6 +380,8 @@ impl HardwareEnvelope {
             checkpoint_wal_trigger_bytes,
             snapshot_apply_concurrency,
             replication_wal_buffer_bytes,
+            page_cache_budget_bytes,
+            query_l2_cache_budget_bytes,
             cluster_shipper_concurrency,
             readahead_distance,
             combine_distance,
@@ -350,6 +411,8 @@ impl HardwareEnvelope {
                 checkpoint_wal_trigger_bytes = plan.checkpoint_wal_trigger_bytes,
                 snapshot_apply_concurrency = plan.snapshot_apply_concurrency,
                 replication_wal_buffer_bytes = plan.replication_wal_buffer_bytes,
+                page_cache_budget_bytes = plan.page_cache_budget_bytes,
+                query_l2_cache_budget_bytes = plan.query_l2_cache_budget_bytes,
                 cluster_shipper_concurrency = plan.cluster_shipper_concurrency,
                 readahead_distance = plan.readahead_distance,
                 combine_distance = plan.combine_distance,
@@ -466,7 +529,15 @@ mod tests {
         assert_eq!(plan.group_commit_window_us, 0);
         assert_eq!(plan.checkpoint_wal_trigger_bytes, 256 * MIB);
         assert_eq!(plan.snapshot_apply_concurrency, 4);
-        assert_eq!(plan.replication_wal_buffer_bytes, (128 * MIB) as usize);
+        assert_eq!(
+            plan.replication_wal_buffer_bytes,
+            ((16 * GIB) / 10) as usize
+        );
+        assert_eq!(plan.page_cache_budget_bytes, ((16 * GIB) / 10_000) * 6_500);
+        assert_eq!(
+            plan.query_l2_cache_budget_bytes,
+            ((16 * GIB) / 10_000) * 1_500
+        );
         assert_eq!(plan.cluster_shipper_concurrency, 16);
         assert_eq!(plan.readahead_distance, 24);
         assert_eq!(plan.combine_distance, 32);
@@ -527,6 +598,69 @@ mod tests {
 
         assert_eq!(plan.wal_prealloc_bytes, 4 * MIB);
         assert_eq!(plan.checkpoint_wal_trigger_bytes, 16 * MIB);
+    }
+
+    #[test]
+    fn big_ram_32_gib_and_128_gib_auto_scale_page_cache_l2_and_replication_wal() {
+        let storage = StorageHardwareProbe {
+            fs: FsProfile::from_linux_magic(0xEF53, 4096),
+            tier: StorageTier::Nvme,
+            baseline_fsync_us: 200,
+            hw_queues: 16,
+            available_disk_bytes: 500 * GIB,
+        };
+        let env32 = HardwareEnvelope::from_parts(
+            8.0,
+            CpuQuotaSource::CgroupV2,
+            16,
+            budget(32 * GIB),
+            storage.clone(),
+        );
+        let plan32 = env32.derive_tuning_plan(DeployProfile::Cluster);
+        assert_eq!(
+            plan32.page_cache_budget_bytes,
+            ((32 * GIB) / 10_000) * 6_500
+        );
+        assert_eq!(
+            plan32.query_l2_cache_budget_bytes,
+            ((32 * GIB) / 10_000) * 1_500
+        );
+        assert_eq!(plan32.replication_wal_buffer_bytes, (2 * GIB) as usize);
+        assert_eq!(
+            plan32.effective_page_cache_budget_bytes(
+                crate::utils::hardware_governor::HardwareGreedMode::Greedy
+            ),
+            plan32.page_cache_budget_bytes
+        );
+        assert_eq!(
+            plan32.effective_page_cache_budget_bytes(
+                crate::utils::hardware_governor::HardwareGreedMode::Yielding
+            ),
+            plan32.page_cache_budget_bytes / 2
+        );
+        assert!(
+            plan32.page_cache_capacity_pages(
+                crate::utils::hardware_governor::HardwareGreedMode::Greedy
+            ) > 1_000_000
+        );
+
+        let env8 = HardwareEnvelope::from_parts(
+            8.0,
+            CpuQuotaSource::CgroupV2,
+            16,
+            budget(8 * GIB),
+            storage,
+        );
+        let plan8 = env8.derive_tuning_plan(DeployProfile::Cluster);
+        assert_eq!(plan8.page_cache_budget_bytes, ((8 * GIB) / 10_000) * 4_500);
+        assert_eq!(
+            plan8.query_l2_cache_budget_bytes,
+            ((8 * GIB) / 10_000) * 1_000
+        );
+        assert_eq!(
+            plan8.replication_wal_buffer_bytes,
+            ((8 * GIB) / 10) as usize
+        );
     }
 
     #[test]
