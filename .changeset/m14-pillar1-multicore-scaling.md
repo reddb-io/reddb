@@ -1,5 +1,5 @@
 ---
-"reddb": patch
+"@reddb-io/cli": patch
 ---
 
 M-14 Pillar 1 multi-core scaling overhaul for standalone Point Reads, Mixed OLTP 75R/25W, Single Writes, and Batch 100/tx inserts:
