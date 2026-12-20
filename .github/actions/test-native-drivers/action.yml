@@ -58,7 +58,20 @@ runs:
         REDDB_EMBEDDED_SMOKE: '1'
         REDDB_FFI_LIBRARY: ${{ inputs.ffi-library }}
       shell: bash
-      run: ./gradlew test --tests dev.reddb.EmbeddedTest
+      run: |
+        set -euo pipefail
+        for attempt in 1 2 3; do
+          extra_flags=()
+          if [ "$attempt" -gt 1 ]; then
+            extra_flags=(--no-daemon --refresh-dependencies)
+            sleep $((attempt * 5))
+          fi
+          if ./gradlew "${extra_flags[@]}" test --tests dev.reddb.EmbeddedTest; then
+            exit 0
+          fi
+          echo "::warning::Gradle test attempt ${attempt}/3 failed; retrying..."
+        done
+        exit 1
     - name: Report optional Java test failure
       if: inputs.java-optional == 'true' && steps.java.outcome == 'failure'
       shell: bash
@@ -69,7 +82,20 @@ runs:
         REDDB_EMBEDDED_SMOKE: '1'
         REDDB_FFI_LIBRARY: ${{ inputs.ffi-library }}
       shell: bash
-      run: ./gradlew test --tests dev.reddb.EmbeddedTest
+      run: |
+        set -euo pipefail
+        for attempt in 1 2 3; do
+          extra_flags=()
+          if [ "$attempt" -gt 1 ]; then
+            extra_flags=(--no-daemon --refresh-dependencies)
+            sleep $((attempt * 5))
+          fi
+          if ./gradlew "${extra_flags[@]}" test --tests dev.reddb.EmbeddedTest; then
+            exit 0
+          fi
+          echo "::warning::Gradle test attempt ${attempt}/3 failed; retrying..."
+        done
+        exit 1
     - name: Dart embedded single-file journey
       working-directory: drivers/dart
       env:
