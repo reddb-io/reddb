@@ -3970,55 +3970,6 @@ pub(super) fn load_pending_entries(
         .collect())
 }
 
-pub(super) fn save_queue_pending(
-    store: &UnifiedStore,
-    queue: &str,
-    group: &str,
-    message_id: EntityId,
-    consumer: &str,
-    delivered_at_ns: u64,
-    delivery_count: u32,
-) -> RedDBResult<()> {
-    match super::queue_storage_index::subject_rows_store(
-        store,
-        "queue_pending",
-        queue,
-        Some(group),
-        Some(message_id.raw()),
-    )? {
-        Some(rows) => {
-            for (id, _) in rows {
-                let _ = super::vcs_queue::delete_metadata(store, id);
-            }
-        }
-        None => remove_meta_rows(store, |row| {
-            row_text(row, "kind").as_deref() == Some("queue_pending")
-                && row_text(row, "queue").as_deref() == Some(queue)
-                && row_text(row, "group").as_deref() == Some(group)
-                && row_u64(row, "message_id") == Some(message_id.raw())
-        }),
-    }
-
-    let mut fields = HashMap::new();
-    fields.insert("kind".to_string(), Value::text("queue_pending".to_string()));
-    fields.insert("queue".to_string(), Value::text(queue.to_string()));
-    fields.insert("group".to_string(), Value::text(group.to_string()));
-    fields.insert(
-        "message_id".to_string(),
-        Value::UnsignedInteger(message_id.raw()),
-    );
-    fields.insert("consumer".to_string(), Value::text(consumer.to_string()));
-    fields.insert(
-        "delivered_at_ns".to_string(),
-        Value::UnsignedInteger(delivered_at_ns),
-    );
-    fields.insert(
-        "delivery_count".to_string(),
-        Value::UnsignedInteger(u64::from(delivery_count)),
-    );
-    insert_meta_row(store, fields).map(|_| ())
-}
-
 pub(super) fn require_pending_entry(
     store: &UnifiedStore,
     queue: &str,
@@ -5108,8 +5059,10 @@ fn delivered_message_json(
 
 /// Slice 10 of issue #527 — render-time scan of pending entries
 /// per (queue, group) for `queue_pending_gauge` exposition. Walks
-/// `red.queue.meta` live so the gauge cannot drift from the source
-/// of truth.
+/// `red.queue.meta` across both resident and paged storage so the
+/// gauge reflects both active `queue_pending_lc` deliveries and
+/// legacy `queue_pending` rows without drifting from the source of
+/// truth.
 pub(crate) fn pending_counts_by_group(
     store: &UnifiedStore,
 ) -> std::collections::BTreeMap<(String, String), u64> {
@@ -5118,19 +5071,47 @@ pub(crate) fn pending_counts_by_group(
     let Some(manager) = store.get_collection(QUEUE_META_COLLECTION) else {
         return counts;
     };
-    for entity in manager.query_all(|entity| {
-        entity
-            .data
-            .as_row()
-            .is_some_and(|row| row_text(row, "kind").as_deref() == Some("queue_pending"))
-    }) {
-        if let Some(row) = entity.data.as_row() {
-            let queue = row_text(row, "queue");
-            let group = row_text(row, "group");
-            if let (Some(q), Some(g)) = (queue, group) {
-                *counts.entry((q, g)).or_insert(0) += 1;
+    let mut seen_pending: HashSet<(String, String, u64)> = HashSet::new();
+    let record_entity =
+        |entity: &UnifiedEntity,
+         counts: &mut std::collections::BTreeMap<(String, String), u64>,
+         seen_pending: &mut HashSet<(String, String, u64)>| {
+            if !crate::storage::unified::SegmentManager::scan_entity_visible(None, entity) {
+                return;
             }
-        }
+            let Some(row) = entity.data.as_row() else {
+                return;
+            };
+            if !matches!(
+                row_text(row, "kind").as_deref(),
+                Some("queue_pending") | Some("queue_pending_lc")
+            ) {
+                return;
+            }
+            let (Some(queue), Some(group)) = (row_text(row, "queue"), row_text(row, "group"))
+            else {
+                return;
+            };
+            if let Some(message_id) = row_u64(row, "message_id") {
+                if !seen_pending.insert((queue.clone(), group.clone(), message_id)) {
+                    return;
+                }
+            }
+            *counts.entry((queue, group)).or_insert(0) += 1;
+        };
+    if manager
+        .try_for_each_entity(usize::MAX, |entity| {
+            record_entity(entity, &mut counts, &mut seen_pending);
+            true
+        })
+        .is_err()
+    {
+        counts.clear();
+        seen_pending.clear();
+        manager.for_each_entity(|entity| {
+            record_entity(entity, &mut counts, &mut seen_pending);
+            true
+        });
     }
     counts
 }
@@ -5641,5 +5622,185 @@ mod redwire_wait_async_tests {
             started.elapsed() < Duration::from_secs(5),
             "waits must not sit out their 30s budget"
         );
+    }
+
+    fn first_message_id(result: &crate::runtime::RuntimeQueryResult) -> u64 {
+        match result.result.records[0].get("message_id") {
+            Some(Value::UnsignedInteger(id)) => *id,
+            Some(Value::Text(id)) => id.parse().expect("numeric message_id"),
+            other => panic!("unexpected message_id: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pending_counts_by_group_tracks_live_read_and_ack_lifecycle() {
+        let rt = runtime_with_queue("metrics_live_q");
+        rt.execute_query("QUEUE GROUP CREATE metrics_live_q workers")
+            .unwrap();
+        rt.execute_query("QUEUE PUSH metrics_live_q 'm1'").unwrap();
+        rt.execute_query("QUEUE PUSH metrics_live_q 'm2'").unwrap();
+
+        let store = rt.db().store();
+        assert!(pending_counts_by_group(store.as_ref()).is_empty());
+
+        let r1 = rt
+            .execute_query("QUEUE READ metrics_live_q GROUP workers CONSUMER c1 COUNT 1")
+            .unwrap();
+        let id1 = first_message_id(&r1);
+        assert_eq!(
+            pending_counts_by_group(store.as_ref())
+                .get(&("metrics_live_q".to_string(), "workers".to_string()))
+                .copied(),
+            Some(1)
+        );
+
+        let r2 = rt
+            .execute_query("QUEUE READ metrics_live_q GROUP workers CONSUMER c2 COUNT 1")
+            .unwrap();
+        let id2 = first_message_id(&r2);
+        assert_eq!(
+            pending_counts_by_group(store.as_ref())
+                .get(&("metrics_live_q".to_string(), "workers".to_string()))
+                .copied(),
+            Some(2)
+        );
+
+        rt.execute_query(&format!("QUEUE ACK metrics_live_q GROUP workers '{id1}'"))
+            .unwrap();
+        assert_eq!(
+            pending_counts_by_group(store.as_ref())
+                .get(&("metrics_live_q".to_string(), "workers".to_string()))
+                .copied(),
+            Some(1)
+        );
+
+        rt.execute_query(&format!("QUEUE ACK metrics_live_q GROUP workers '{id2}'"))
+            .unwrap();
+        assert!(pending_counts_by_group(store.as_ref()).is_empty());
+    }
+
+    #[test]
+    fn pending_counts_by_group_survives_checkpoint_and_cold_reopen_on_paged_store() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("queue_pending_paged.rdb");
+        let id1 = {
+            let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path)).unwrap();
+            rt.execute_query("CREATE QUEUE metrics_paged_q").unwrap();
+            rt.execute_query("QUEUE GROUP CREATE metrics_paged_q workers")
+                .unwrap();
+            rt.execute_query("QUEUE PUSH metrics_paged_q 'paged-job'")
+                .unwrap();
+            let read = rt
+                .execute_query("QUEUE READ metrics_paged_q GROUP workers CONSUMER c1 COUNT 1")
+                .unwrap();
+            let id = first_message_id(&read);
+            assert_eq!(
+                pending_counts_by_group(rt.db().store().as_ref())
+                    .get(&("metrics_paged_q".to_string(), "workers".to_string()))
+                    .copied(),
+                Some(1)
+            );
+            rt.checkpoint().expect("checkpoint");
+            id
+        };
+
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path)).unwrap();
+        let store = rt.db().store();
+        assert_eq!(
+            pending_counts_by_group(store.as_ref())
+                .get(&("metrics_paged_q".to_string(), "workers".to_string()))
+                .copied(),
+            Some(1),
+            "pending gauge must still see paged-out queue_pending_lc rows after cold reopen"
+        );
+
+        rt.execute_query(&format!("QUEUE ACK metrics_paged_q GROUP workers '{id1}'"))
+            .unwrap();
+        assert!(
+            pending_counts_by_group(store.as_ref()).is_empty(),
+            "pending gauge must clear after acking paged delivery"
+        );
+    }
+
+    #[test]
+    fn pending_counts_by_group_counts_legacy_rows_dedups_and_skips_tombstones() {
+        let rt = runtime_with_queue("metrics_legacy_q");
+        rt.execute_query("QUEUE GROUP CREATE metrics_legacy_q workers")
+            .unwrap();
+        rt.execute_query("QUEUE PUSH metrics_legacy_q 'live-job'")
+            .unwrap();
+        let read = rt
+            .execute_query("QUEUE READ metrics_legacy_q GROUP workers CONSUMER c1 COUNT 1")
+            .unwrap();
+        let live_id = first_message_id(&read);
+
+        let store = rt.db().store();
+        // Seed a legacy `queue_pending` row for a separate message id.
+        let mut legacy_fields = HashMap::new();
+        legacy_fields.insert("kind".to_string(), Value::text("queue_pending".to_string()));
+        legacy_fields.insert(
+            "queue".to_string(),
+            Value::text("metrics_legacy_q".to_string()),
+        );
+        legacy_fields.insert("group".to_string(), Value::text("workers".to_string()));
+        legacy_fields.insert(
+            "message_id".to_string(),
+            Value::UnsignedInteger(live_id + 100),
+        );
+        legacy_fields.insert("consumer".to_string(), Value::text("legacy-c".to_string()));
+        legacy_fields.insert("delivered_at_ns".to_string(), Value::UnsignedInteger(1));
+        legacy_fields.insert("delivery_count".to_string(), Value::UnsignedInteger(1));
+        let legacy_row_id = insert_meta_row(store.as_ref(), legacy_fields).unwrap();
+
+        // Seed a duplicate legacy `queue_pending` row for the same (queue, group, live_id).
+        let mut dup_fields = HashMap::new();
+        dup_fields.insert("kind".to_string(), Value::text("queue_pending".to_string()));
+        dup_fields.insert(
+            "queue".to_string(),
+            Value::text("metrics_legacy_q".to_string()),
+        );
+        dup_fields.insert("group".to_string(), Value::text("workers".to_string()));
+        dup_fields.insert("message_id".to_string(), Value::UnsignedInteger(live_id));
+        dup_fields.insert("consumer".to_string(), Value::text("legacy-c".to_string()));
+        dup_fields.insert("delivered_at_ns".to_string(), Value::UnsignedInteger(1));
+        dup_fields.insert("delivery_count".to_string(), Value::UnsignedInteger(1));
+        let dup_row_id = insert_meta_row(store.as_ref(), dup_fields).unwrap();
+
+        // Seed an MVCC-retired (`xmax != 0`) legacy `queue_pending` tombstone that must not count.
+        let mut dead_fields = HashMap::new();
+        dead_fields.insert("kind".to_string(), Value::text("queue_pending".to_string()));
+        dead_fields.insert(
+            "queue".to_string(),
+            Value::text("metrics_legacy_q".to_string()),
+        );
+        dead_fields.insert("group".to_string(), Value::text("workers".to_string()));
+        dead_fields.insert(
+            "message_id".to_string(),
+            Value::UnsignedInteger(live_id + 200),
+        );
+        let dead_id = insert_meta_row(store.as_ref(), dead_fields).unwrap();
+        let manager = store.get_collection(QUEUE_META_COLLECTION).unwrap();
+        let mut dead_entity = store
+            .try_get(QUEUE_META_COLLECTION, dead_id, usize::MAX)
+            .unwrap()
+            .expect("seeded tombstone");
+        dead_entity.set_xmax(99);
+        manager.update(dead_entity).unwrap();
+
+        assert_eq!(
+            pending_counts_by_group(store.as_ref())
+                .get(&("metrics_legacy_q".to_string(), "workers".to_string()))
+                .copied(),
+            Some(2),
+            "should count live queue_pending_lc + distinct legacy queue_pending, deduping overlap and skipping tombstones"
+        );
+
+        store.delete(QUEUE_META_COLLECTION, legacy_row_id).unwrap();
+        store.delete(QUEUE_META_COLLECTION, dup_row_id).unwrap();
+        rt.execute_query(&format!(
+            "QUEUE ACK metrics_legacy_q GROUP workers '{live_id}'"
+        ))
+        .unwrap();
+        assert!(pending_counts_by_group(store.as_ref()).is_empty());
     }
 }
