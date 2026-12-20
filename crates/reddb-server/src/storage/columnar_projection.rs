@@ -513,6 +513,106 @@ impl ColumnarProjection {
         Ok(out)
     }
 
+    /// Morsel-driven parallel counterpart to [`Self::analytical_scan`] (`M-14`
+    /// Pillar 5). Decodes multiple sealed/encrypted `RDCC` segments in parallel
+    /// across `plan.workers` scoped threads using an `AtomicUsize` work-stealing
+    /// cursor while preserving exact commit-LSN row order and appending the
+    /// un-materialized tail.
+    ///
+    /// Automatically stays single-threaded when `plan.workers <= 1`, when the
+    /// materialized row count is below `plan.min_parallel_rows` (or under
+    /// `HardwareGreedMode::Yielding`), when fewer than 2 segments are eligible,
+    /// or on `wasm32`.
+    pub fn morsel_analytical_scan(
+        &self,
+        collection: &AppendOnlyCollection,
+        pinned_lsn: u64,
+        plan: crate::utils::hardware_envelope::MorselExecutionPlan,
+    ) -> Result<Vec<Row>, ProjectionError> {
+        let columnar_ceiling = self.manifest.last_materialized_lsn.min(pinned_lsn);
+        let mut eligible: Vec<&StoredSegment> = Vec::new();
+        let mut tail_start = 0u64;
+        let mut materialized_rows = 0usize;
+
+        for stored in &self.segments {
+            if stored.entry.last_lsn > columnar_ceiling {
+                continue;
+            }
+            match collection.next_visible_lsn_after(tail_start, pinned_lsn) {
+                Some(next_lsn) if next_lsn == stored.entry.first_lsn => {}
+                Some(_) | None => return Ok(collection.row_scan(pinned_lsn)),
+            }
+            eligible.push(stored);
+            materialized_rows = materialized_rows.saturating_add(stored.entry.row_count as usize);
+            tail_start = tail_start.max(stored.entry.last_lsn);
+        }
+
+        if cfg!(target_family = "wasm")
+            || eligible.len() <= 1
+            || !plan.should_parallelize(materialized_rows)
+        {
+            return self.analytical_scan(collection, pinned_lsn);
+        }
+
+        #[cfg(not(target_family = "wasm"))]
+        {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            let active_workers = plan.workers.min(eligible.len()).max(1);
+            let cursor = AtomicUsize::new(0);
+            let worker_results: Vec<Result<Vec<(usize, Vec<Row>)>, ProjectionError>> =
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(active_workers);
+                    for _ in 0..active_workers {
+                        let cursor_ref = &cursor;
+                        let eligible_ref = &eligible;
+                        handles.push(scope.spawn(move || {
+                            let mut decoded_chunks = Vec::new();
+                            loop {
+                                let idx = cursor_ref.fetch_add(1, Ordering::Relaxed);
+                                if idx >= eligible_ref.len() {
+                                    break;
+                                }
+                                let mut chunk_rows =
+                                    Vec::with_capacity(eligible_ref[idx].entry.row_count as usize);
+                                self.verify_and_decode_segment(eligible_ref[idx], &mut chunk_rows)?;
+                                decoded_chunks.push((idx, chunk_rows));
+                            }
+                            Ok(decoded_chunks)
+                        }));
+                    }
+                    handles
+                        .into_iter()
+                        .map(|h| {
+                            h.join()
+                                .expect("columnar projection morsel worker panicked")
+                        })
+                        .collect()
+                });
+
+            let mut ordered: Vec<Option<Vec<Row>>> = (0..eligible.len()).map(|_| None).collect();
+            for res in worker_results {
+                for (idx, chunk) in res? {
+                    ordered[idx] = Some(chunk);
+                }
+            }
+
+            let mut out = Vec::with_capacity(materialized_rows);
+            for chunk in ordered.into_iter().flatten() {
+                out.extend(chunk);
+            }
+            for lsn_row in collection.rows_between(tail_start, pinned_lsn) {
+                out.push(lsn_row.row.clone());
+            }
+            Ok(out)
+        }
+
+        #[cfg(target_family = "wasm")]
+        {
+            self.analytical_scan(collection, pinned_lsn)
+        }
+    }
+
     /// Analytical scan with projection repair. Missing derived segment bytes
     /// or checksum/envelope/frame failures never make the query depend on a
     /// bad projection: the projection is dropped, rebuilt from the row log, and
@@ -1302,6 +1402,50 @@ mod tests {
             c.append(6, vec![Value::Integer(1)]),
             Err(ProjectionError::RowWidth { .. })
         ));
+    }
+
+    #[test]
+    fn morsel_analytical_scan_matches_row_scan_bit_for_bit_across_segments_and_tail() {
+        use crate::utils::hardware_envelope::MorselExecutionPlan;
+
+        let total = 10_000u64;
+        let collection = filled(total as i64);
+        let mut projection = ColumnarProjection::new(schema(), KEY);
+        // Materialize 9,000 rows into 9 sealed segments of 1,000 rows, leaving
+        // 1,000 rows in the un-materialized tail to exercise both paths.
+        projection
+            .emit_at_checkpoint(
+                &collection,
+                9_000,
+                TranscodeBudget {
+                    max_rows: u64::MAX,
+                    segment_rows: 1_000,
+                    size_floor_rows: 1,
+                },
+            )
+            .expect("emit segments");
+        assert_eq!(projection.manifest().segments().len(), 9);
+
+        let oracle = collection.row_scan(total);
+        let par = projection
+            .morsel_analytical_scan(
+                &collection,
+                total,
+                MorselExecutionPlan::new(4, 2_048, 8_192),
+            )
+            .expect("morsel analytical scan");
+        assert_eq!(par, oracle);
+
+        // Historical AS OF pin mid-way through sealed segments also matches exactly.
+        let as_of = 4_500u64;
+        let par_hist = projection
+            .morsel_analytical_scan(
+                &collection,
+                as_of,
+                MorselExecutionPlan::new(4, 2_048, 4_000),
+            )
+            .expect("historical morsel analytical scan");
+        assert_eq!(par_hist, collection.row_scan(as_of));
     }
 
     #[test]

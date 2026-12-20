@@ -22,6 +22,70 @@ use crate::storage::profile::DeployProfile;
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 
+/// Minimum row count before morsel-driven parallel HTAP execution activates
+/// (`M-14` Pillar 5 / `B-14`). Smaller scans stay single-threaded to avoid
+/// thread wakeups and protect OLTP p99 latency.
+pub const HTAP_MIN_PARALLEL_ROWS: usize = 8_192;
+
+/// Default L2-cache-resident morsel width (`2,048` rows × 8 B = 16 KiB/column).
+pub const HTAP_DEFAULT_MORSEL_ROWS: usize = 2_048;
+
+/// Expanded L2-cache-resident morsel width on big-RAM / high-core servers
+/// (`4,096` rows × 8 B = 32 KiB/column).
+pub const HTAP_MAX_MORSEL_ROWS: usize = 4_096;
+
+/// Upper bound on concurrent morsel HTAP workers per analytical query.
+pub const HTAP_MAX_PARALLEL_WORKERS: usize = 32;
+
+/// Resolved per-query morsel-driven HTAP execution plan coupled to
+/// [`HardwareEnvelope`] and live [`crate::utils::hardware_governor::HardwareGreedMode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MorselExecutionPlan {
+    /// Active worker count (`1` = run inline on caller thread with zero spawns).
+    pub workers: usize,
+    /// Fixed L2-resident morsel size in rows (`2,048..=4,096`).
+    pub morsel_rows: usize,
+    /// Minimum row threshold below which parallel fan-out stays disabled.
+    pub min_parallel_rows: usize,
+}
+
+impl MorselExecutionPlan {
+    /// Single-threaded inline execution plan (zero thread spawn overhead).
+    pub const fn single_threaded() -> Self {
+        Self {
+            workers: 1,
+            morsel_rows: HTAP_DEFAULT_MORSEL_ROWS,
+            min_parallel_rows: HTAP_MIN_PARALLEL_ROWS,
+        }
+    }
+
+    /// Construct a deterministic plan for tests or explicit caller overrides.
+    pub const fn new(workers: usize, morsel_rows: usize, min_parallel_rows: usize) -> Self {
+        let clamped_workers = if workers == 0 {
+            1
+        } else if workers > HTAP_MAX_PARALLEL_WORKERS {
+            HTAP_MAX_PARALLEL_WORKERS
+        } else {
+            workers
+        };
+        let clamped_morsel = if morsel_rows == 0 {
+            HTAP_DEFAULT_MORSEL_ROWS
+        } else {
+            morsel_rows
+        };
+        Self {
+            workers: clamped_workers,
+            morsel_rows: clamped_morsel,
+            min_parallel_rows,
+        }
+    }
+
+    /// Whether parallel worker fan-out should activate for `row_count`.
+    pub const fn should_parallelize(&self, row_count: usize) -> bool {
+        self.workers > 1 && row_count >= self.min_parallel_rows
+    }
+}
+
 /// Immutable snapshot of the host/container hardware envelope resolved at boot.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HardwareEnvelope {
@@ -87,6 +151,13 @@ pub struct AutoTuningPlan {
     /// Maximum contiguous pages coalesced into one `io_uring` / `preadv` /
     /// `posix_fadvise` batch (further capped at `128 KiB / page_size`).
     pub combine_distance: usize,
+    /// Maximum morsel-driven parallel HTAP workers for analytical scans and
+    /// `GROUP BY` aggregations (`1` on Serverless, `clamp(effective_vcpus, 1, 32)`
+    /// on dedicated/cluster profiles).
+    pub htap_parallel_workers: usize,
+    /// L2-cache-resident morsel width in rows (`2,048` default, `4,096` on
+    /// big-RAM `>= 8 GiB` / `>= 8 vCPU` hosts).
+    pub htap_morsel_rows: usize,
     /// Whether background maintenance threads (checkpoint, compaction, backfill) should
     /// request reduced OS CPU & I/O scheduling priority.
     pub bg_maintenance_low_priority: bool,
@@ -169,6 +240,69 @@ impl AutoTuningPlan {
             usize::MAX
         } else {
             pages as usize
+        }
+    }
+
+    /// Resolve live morsel-driven HTAP worker count for a scan of `row_count`
+    /// rows under the current [`crate::utils::hardware_governor::HardwareGreedMode`]:
+    /// - Small scans (`< 8,192` rows) or [`HardwareGreedMode::Yielding`]: returns `1`
+    ///   (single-threaded inline execution so OLTP tail latency is never disturbed).
+    /// - [`HardwareGreedMode::Balanced`] / [`HardwareGreedMode::Greedy`]: scales
+    ///   smoothly across [`Self::htap_parallel_workers`] (`1..=32` `effective_vcpus`),
+    ///   never spawning more workers than morsels.
+    pub const fn effective_htap_workers(
+        &self,
+        row_count: usize,
+        mode: crate::utils::hardware_governor::HardwareGreedMode,
+    ) -> usize {
+        if row_count < HTAP_MIN_PARALLEL_ROWS {
+            return 1;
+        }
+        match mode {
+            crate::utils::hardware_governor::HardwareGreedMode::Yielding => 1,
+            crate::utils::hardware_governor::HardwareGreedMode::Balanced
+            | crate::utils::hardware_governor::HardwareGreedMode::Greedy => {
+                let morsel = if self.htap_morsel_rows == 0 {
+                    HTAP_DEFAULT_MORSEL_ROWS
+                } else {
+                    self.htap_morsel_rows
+                };
+                let morsels = row_count.div_ceil(morsel);
+                let base = if self.htap_parallel_workers == 0 {
+                    1
+                } else if self.htap_parallel_workers > HTAP_MAX_PARALLEL_WORKERS {
+                    HTAP_MAX_PARALLEL_WORKERS
+                } else {
+                    self.htap_parallel_workers
+                };
+                if morsels < base {
+                    if morsels == 0 {
+                        1
+                    } else {
+                        morsels
+                    }
+                } else {
+                    base
+                }
+            }
+        }
+    }
+
+    /// Build a resolved [`MorselExecutionPlan`] for `row_count` under `mode`.
+    pub const fn morsel_execution_plan(
+        &self,
+        row_count: usize,
+        mode: crate::utils::hardware_governor::HardwareGreedMode,
+    ) -> MorselExecutionPlan {
+        let morsel_rows = if self.htap_morsel_rows == 0 {
+            HTAP_DEFAULT_MORSEL_ROWS
+        } else {
+            self.htap_morsel_rows
+        };
+        MorselExecutionPlan {
+            workers: self.effective_htap_workers(row_count, mode),
+            morsel_rows,
+            min_parallel_rows: HTAP_MIN_PARALLEL_ROWS,
         }
     }
 }
@@ -370,6 +504,20 @@ impl HardwareEnvelope {
             32
         };
 
+        let htap_parallel_workers = if is_serverless {
+            1
+        } else {
+            (self.effective_vcpus.floor() as usize).clamp(1, HTAP_MAX_PARALLEL_WORKERS)
+        };
+        let htap_morsel_rows = if !is_serverless
+            && self.memory_budget_bytes >= 8 * GIB
+            && htap_parallel_workers >= 8
+        {
+            HTAP_MAX_MORSEL_ROWS
+        } else {
+            HTAP_DEFAULT_MORSEL_ROWS
+        };
+
         AutoTuningPlan {
             tokio_workers,
             io_execution_workers,
@@ -385,6 +533,8 @@ impl HardwareEnvelope {
             cluster_shipper_concurrency,
             readahead_distance,
             combine_distance,
+            htap_parallel_workers,
+            htap_morsel_rows,
             bg_maintenance_low_priority: true,
         }
     }
@@ -416,6 +566,8 @@ impl HardwareEnvelope {
                 cluster_shipper_concurrency = plan.cluster_shipper_concurrency,
                 readahead_distance = plan.readahead_distance,
                 combine_distance = plan.combine_distance,
+                htap_parallel_workers = plan.htap_parallel_workers,
+                htap_morsel_rows = plan.htap_morsel_rows,
                 "hardware envelope and auto-tuning plan resolved"
             );
         });
@@ -660,6 +812,83 @@ mod tests {
         assert_eq!(
             plan8.replication_wal_buffer_bytes,
             ((8 * GIB) / 10) as usize
+        );
+    }
+
+    #[test]
+    fn htap_morsel_workers_scale_across_vcpus_and_yield_cleanly() {
+        use crate::utils::hardware_governor::HardwareGreedMode;
+
+        let storage = StorageHardwareProbe {
+            fs: FsProfile::from_linux_magic(0xEF53, 4096),
+            tier: StorageTier::Nvme,
+            baseline_fsync_us: 200,
+            hw_queues: 16,
+            available_disk_bytes: 500 * GIB,
+        };
+
+        // 64-vCPU server clamps cleanly to 32 HTAP workers with 4096-row L2 morsels.
+        let env64 = HardwareEnvelope::from_parts(
+            64.0,
+            CpuQuotaSource::Host,
+            64,
+            budget(64 * GIB),
+            storage.clone(),
+        );
+        let plan64 = env64.derive_tuning_plan(DeployProfile::Cluster);
+        assert_eq!(plan64.htap_parallel_workers, 32);
+        assert_eq!(plan64.htap_morsel_rows, HTAP_MAX_MORSEL_ROWS);
+        // Small scan (< 8,192 rows) stays single-threaded even in Greedy mode.
+        assert_eq!(
+            plan64.effective_htap_workers(HTAP_MIN_PARALLEL_ROWS - 1, HardwareGreedMode::Greedy),
+            1
+        );
+        // Yielding posture always stays single-threaded even on huge scans.
+        assert_eq!(
+            plan64.effective_htap_workers(1_000_000, HardwareGreedMode::Yielding),
+            1
+        );
+        // Large scan in Greedy/Balanced scales to full 32 workers, and caps by morsel count.
+        assert_eq!(
+            plan64.effective_htap_workers(1_000_000, HardwareGreedMode::Greedy),
+            32
+        );
+        assert_eq!(
+            plan64.effective_htap_workers(1_000_000, HardwareGreedMode::Balanced),
+            32
+        );
+        // 16,384 rows / 4,096 rows per morsel = 4 morsels -> caps workers at 4.
+        assert_eq!(
+            plan64.effective_htap_workers(16_384, HardwareGreedMode::Greedy),
+            4
+        );
+        let morsel_plan = plan64.morsel_execution_plan(200_000, HardwareGreedMode::Greedy);
+        assert_eq!(morsel_plan.workers, 32);
+        assert_eq!(morsel_plan.morsel_rows, HTAP_MAX_MORSEL_ROWS);
+        assert!(morsel_plan.should_parallelize(200_000));
+
+        // 4-vCPU container uses 4 workers and 2048-row morsels.
+        let env4 = HardwareEnvelope::from_parts(
+            4.0,
+            CpuQuotaSource::CgroupV2,
+            16,
+            budget(4 * GIB),
+            storage.clone(),
+        );
+        let plan4 = env4.derive_tuning_plan(DeployProfile::Embedded);
+        assert_eq!(plan4.htap_parallel_workers, 4);
+        assert_eq!(plan4.htap_morsel_rows, HTAP_DEFAULT_MORSEL_ROWS);
+        assert_eq!(
+            plan4.effective_htap_workers(32_768, HardwareGreedMode::Balanced),
+            4
+        );
+
+        // Serverless profile stays single-threaded for HTAP.
+        let plan_sv = env4.derive_tuning_plan(DeployProfile::Serverless);
+        assert_eq!(plan_sv.htap_parallel_workers, 1);
+        assert_eq!(
+            plan_sv.effective_htap_workers(1_000_000, HardwareGreedMode::Greedy),
+            1
         );
     }
 

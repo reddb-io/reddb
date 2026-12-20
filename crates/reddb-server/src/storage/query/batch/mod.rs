@@ -25,5 +25,16 @@ pub mod parallel;
 pub mod simd;
 
 pub use column_batch::{ColumnBatch, ColumnVector, Schema, ValueRef, BATCH_SIZE};
-pub use columnar_scan::{column_batch_from_block, ColumnarScanError};
-pub use operators::{batch_aggregate, batch_filter, batch_project, AggregateSpec, Predicate};
+pub use columnar_scan::{
+    column_batch_from_block, morsel_scan_and_aggregate_blocks, ColumnarScanError,
+};
+pub use operators::{
+    aggregate_morsel_into, batch_aggregate, batch_filter, batch_project, evaluate_predicate_range,
+    finalize_group_map, AggregateOp, AggregateResult, AggregateRow, AggregateSpec, GroupKeyPart,
+    Literal, PartialAggregateState, Predicate,
+};
+pub use parallel::{
+    build_morsel_slices, default_htap_workers, merge_partial_group_maps, morsel_parallel_aggregate,
+    morsel_parallel_aggregate_with_tuning, parallel_aggregate, parallel_sum_f64,
+    parallel_sum_f64_with, MorselAggregateStats, MorselSlice,
+};
