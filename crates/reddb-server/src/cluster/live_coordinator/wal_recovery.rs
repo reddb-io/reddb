@@ -16,8 +16,8 @@ const CACHE_BATCHES: usize = 16_384;
 // Protect a bounded tail per active range so hot ranges in a multi-collection
 // cluster cannot evict quiet ranges' position anchors during partitions.
 const MIN_PROTECTED_BATCHES_PER_RANGE: usize = 8;
-const MAX_SUFFIX: usize = 4 * 1024 * 1024;
-const MAX_RECORDS: u64 = 4096;
+const MAX_SUFFIX: usize = 16 * 1024 * 1024;
+const MAX_RECORDS: u64 = 16_384;
 
 pub(super) enum WalBase<'a> {
     Rows(&'a [ChangeRecord]),
@@ -922,9 +922,14 @@ impl LiveClusterCoordinator {
             return None;
         }
         let target = req.target_lsn;
+        let apply_timeout = if sent > 0 {
+            MIRROR_DELIVERY_TIMEOUT
+        } else {
+            timeout
+        };
         let reply = self
             .supervisor
-            .send_recover_range_wal_rpc(addr, req, timeout)
+            .send_recover_range_wal_rpc(addr, req, apply_timeout)
             .await
             .ok()?;
         (reply.applied && reply.rows == sent).then_some((sent, target))
@@ -3059,5 +3064,64 @@ mod tests {
             .execute_query("SELECT metric FROM cloud_metrics WHERE tags.env = 'prod'")
             .unwrap();
         assert_eq!(prod.result.records.len(), 500);
+    }
+
+    #[test]
+    fn recovery_wal_retains_large_burst_for_iterative_pre_cutover_delta_convergence() {
+        let mut wal = RecoveryWal::default();
+        let epoch = 2u64;
+        let term = 5u64;
+        let batch_size = 100u64;
+        let total_batches = 60u64; // 6,000 records (> legacy 4,096 cap, <= 16,384 cap)
+        for batch_idx in 0..total_batches {
+            let mut records = Vec::with_capacity(batch_size as usize);
+            for offset in 1..=batch_size {
+                let lsn = batch_idx * batch_size + offset;
+                let rec = ChangeRecord {
+                    term,
+                    lsn,
+                    timestamp: lsn,
+                    operation: ChangeOperation::Insert,
+                    collection: "logs".into(),
+                    entity_id: lsn,
+                    entity_kind: "row".into(),
+                    entity_bytes: Some(vec![1, 2, 3, 4]),
+                    metadata: None,
+                    old_key: None,
+                    publication: None,
+                    refresh_records: None,
+                    range_id: Some(3),
+                    ownership_epoch: Some(epoch),
+                };
+                records.push(rec);
+            }
+            wal.retain(&records, Arc::new(vec![0u8; 256]), false);
+        }
+
+        // Single-shot large burst extraction (6,000 records) succeeds under raised cap.
+        let full = wal
+            .delta_after("logs", 3, epoch, term, 0, 6_000)
+            .expect("6,000-record burst must remain retained during snapshot + checkpoint");
+        let full_count: u64 = full.iter().map(|(count, _)| u64::from(*count)).sum();
+        assert_eq!(full_count, 6_000);
+        assert_eq!(full.len(), 60);
+
+        // Multi-round iterative pre-cutover slices converge contiguously with zero gaps.
+        let round1 = wal
+            .delta_after("logs", 3, epoch, term, 0, 4_000)
+            .expect("round 1 pre-cutover delta");
+        let round2 = wal
+            .delta_after("logs", 3, epoch, term, 4_000, 5_900)
+            .expect("round 2 pre-cutover delta");
+        let cutover = wal
+            .delta_after("logs", 3, epoch, term, 5_900, 6_000)
+            .expect("final cutover delta");
+        let total_replayed: u64 = round1
+            .iter()
+            .chain(round2.iter())
+            .chain(cutover.iter())
+            .map(|(count, _)| u64::from(*count))
+            .sum();
+        assert_eq!(total_replayed, 6_000);
     }
 }

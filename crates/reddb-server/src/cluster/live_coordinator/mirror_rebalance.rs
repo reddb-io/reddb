@@ -462,7 +462,7 @@ impl LiveClusterCoordinator {
             &pending,
             Some((version, _)) if *version == req.expected_catalog_version
         );
-        let snapshot = match pending {
+        let (mut synced_sent, mut synced_lsn) = match pending {
             Some((version, addr)) if version == req.expected_catalog_version => {
                 // An earlier proposal timed out. Re-propose the same target
                 // without resetting a replica that is receiving live deltas.
@@ -485,6 +485,88 @@ impl LiveClusterCoordinator {
                 .await?
             }
         };
+        if !resuming_pending {
+            // Iterative pre-cutover delta convergence (outside `range_write_lock`):
+            // while the base snapshot streamed, concurrent writes may have landed on
+            // this range. Drain the bulk of `(synced_lsn..=cur_lsn]` in up to 4
+            // unlocked rounds so the final locked cutover ships only a tiny tail
+            // (<= 64 records) and never stalls writers or discards completed snapshots.
+            const PRE_CUTOVER_MAX_ROUNDS: usize = 4;
+            const PRE_CUTOVER_CONVERGENCE_LAG: u64 = 64;
+            for round in 0..PRE_CUTOVER_MAX_ROUNDS {
+                self.sync_from_supervisor_log();
+                let cur_lsn = self.local_range_applied_lsn(&req.collection, req.range_id);
+                if cur_lsn <= synced_lsn.saturating_add(PRE_CUTOVER_CONVERGENCE_LAG) {
+                    break;
+                }
+                if self.catalog.read().range(&coll, id) != Some(&range)
+                    || term != self.supervisor.current_term()
+                    || !self.supervisor.has_valid_cluster_lease()
+                    || cur_lsn < synced_lsn
+                {
+                    return Err(stale());
+                }
+                let Some(delta_batches) = self.recovery_wal.lock().delta_after(
+                    &req.collection,
+                    req.range_id,
+                    range.epoch().value(),
+                    write_term,
+                    synced_lsn,
+                    cur_lsn,
+                ) else {
+                    tracing::warn!(
+                        target: "reddb::cluster",
+                        collection = %req.collection,
+                        range_id = req.range_id,
+                        target = %target.node_id,
+                        round,
+                        synced_lsn,
+                        cur_lsn,
+                        lag = cur_lsn.saturating_sub(synced_lsn),
+                        "mirror pre-cutover WAL delta unavailable in RecoveryWal"
+                    );
+                    return Err(stale());
+                };
+                let mut round_records = 0u64;
+                let mut round_rx = None;
+                for (batch_records, fragments) in delta_batches {
+                    round_records = round_records.saturating_add(u64::from(batch_records));
+                    round_rx = self.enqueue_mirror_batch(
+                        &req.collection,
+                        req.range_id,
+                        &target.grpc_addr,
+                        write_term,
+                        range.epoch().value(),
+                        batch_records,
+                        fragments,
+                        true,
+                    );
+                }
+                let Some(rx) = round_rx else {
+                    return Err(stale());
+                };
+                match tokio::time::timeout(MIRROR_DELIVERY_TIMEOUT, rx).await {
+                    Ok(Ok(MirrorShipOutcome::Accepted)) => {
+                        synced_sent = synced_sent.saturating_add(round_records);
+                        synced_lsn = cur_lsn;
+                    }
+                    other => {
+                        tracing::warn!(
+                            target: "reddb::cluster",
+                            collection = %req.collection,
+                            range_id = req.range_id,
+                            target = %target.node_id,
+                            round,
+                            synced_lsn,
+                            cur_lsn,
+                            outcome = ?other,
+                            "mirror pre-cutover WAL delta delivery failed"
+                        );
+                        return Err(stale());
+                    }
+                }
+            }
+        }
         // Keep the per-range transfer guard through the reply. The leader
         // serializes placement commits, so another range need not wait here.
         let (synced_sent, synced_lsn, delta_rx) = {
@@ -494,27 +576,38 @@ impl LiveClusterCoordinator {
             if self.catalog.read().range(&coll, id) != Some(&range)
                 || term != self.supervisor.current_term()
                 || !self.supervisor.has_valid_cluster_lease()
-                || cur_lsn < snapshot.1
+                || cur_lsn < synced_lsn
             {
                 return Err(stale());
             }
             let mut extra_records = 0u64;
             let mut rx = None;
-            if !resuming_pending && cur_lsn > snapshot.1 {
+            if !resuming_pending && cur_lsn > synced_lsn {
                 // Concurrent live writes landed on this owner while the base
-                // snapshot streamed to `target`. Ship the exact contiguous WAL
-                // delta `(snapshot.1..=cur_lsn]` onto `target`'s ordered FIFO
-                // shipper channel while holding `lock`, and install `state.pending`
-                // atomically so `cur_lsn + 1` enters the exact same FIFO channel
-                // strictly behind the delta with zero gaps and zero livelock.
+                // snapshot and pre-cutover rounds streamed to `target`. Ship
+                // the exact contiguous WAL tail `(synced_lsn..=cur_lsn]` onto
+                // `target`'s ordered FIFO shipper channel while holding `lock`,
+                // and install `state.pending` atomically so `cur_lsn + 1` enters
+                // the exact same FIFO channel strictly behind the delta with
+                // zero gaps and zero livelock.
                 let Some(delta_batches) = self.recovery_wal.lock().delta_after(
                     &req.collection,
                     req.range_id,
                     range.epoch().value(),
                     write_term,
-                    snapshot.1,
+                    synced_lsn,
                     cur_lsn,
                 ) else {
+                    tracing::warn!(
+                        target: "reddb::cluster",
+                        collection = %req.collection,
+                        range_id = req.range_id,
+                        target = %target.node_id,
+                        synced_lsn,
+                        cur_lsn,
+                        lag = cur_lsn.saturating_sub(synced_lsn),
+                        "mirror cutover WAL delta unavailable in RecoveryWal"
+                    );
                     return Err(stale());
                 };
                 for (batch_records, fragments) in delta_batches {
@@ -535,14 +628,21 @@ impl LiveClusterCoordinator {
                 }
             }
             state.pending = Some((req.expected_catalog_version, target.grpc_addr.clone()));
-            (snapshot.0.saturating_add(extra_records), cur_lsn, rx)
+            (synced_sent.saturating_add(extra_records), cur_lsn, rx)
         };
         if let Some(rx) = delta_rx {
-            let delivered = matches!(
-                tokio::time::timeout(Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS), rx).await,
-                Ok(Ok(MirrorShipOutcome::Accepted))
-            );
+            let outcome = tokio::time::timeout(MIRROR_DELIVERY_TIMEOUT, rx).await;
+            let delivered = matches!(outcome, Ok(Ok(MirrorShipOutcome::Accepted)));
             if !delivered {
+                tracing::warn!(
+                    target: "reddb::cluster",
+                    collection = %req.collection,
+                    range_id = req.range_id,
+                    target = %target.node_id,
+                    synced_lsn,
+                    ?outcome,
+                    "mirror cutover WAL delta delivery failed"
+                );
                 let mut state = lock.lock();
                 if state.pending.as_ref().is_some_and(|(v, addr)| {
                     *v == req.expected_catalog_version && addr == &target.grpc_addr
