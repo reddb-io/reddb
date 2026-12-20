@@ -698,3 +698,160 @@ async fn b60_ambiguous_writes_are_never_auto_retried_on_connection_drop() {
         primary_task.abort();
     }
 }
+
+#[tokio::test]
+async fn b61_remote_routing_eligible_subset_and_multi_client_phase_offset() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let rcgen::CertifiedKey { cert, signing_key } =
+        rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).expect("test certificate");
+    let tls = Arc::new(
+        rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into(),
+            )
+            .expect("TLS server"),
+    );
+
+    let topology = Arc::new(RwLock::new(Topology {
+        epoch: 1,
+        primary: Endpoint {
+            addr: String::new(),
+            region: "us-east".into(),
+        },
+        replicas: Vec::new(),
+    }));
+    let (primary, primary_queries, primary_task) = start_counted_node(
+        "red",
+        "primary",
+        Arc::clone(&topology),
+        Arc::clone(&tls),
+        false,
+    )
+    .await;
+    let (r1, r1_queries, r1_task) =
+        start_counted_node("red", "r1", Arc::clone(&topology), Arc::clone(&tls), false).await;
+    let (r2, r2_queries, r2_task) =
+        start_counted_node("red", "r2", Arc::clone(&topology), Arc::clone(&tls), false).await;
+    let (r3, r3_queries, r3_task) =
+        start_counted_node("red", "r3", Arc::clone(&topology), Arc::clone(&tls), false).await;
+    {
+        let mut membership = topology.write().await;
+        membership.primary.addr = primary.clone();
+        membership.replicas.push(ReplicaInfo {
+            addr: r1.clone(),
+            region: "us-east".into(),
+            healthy: true,
+            lag_ms: 5,
+            last_applied_lsn: 100,
+            rebootstrapping: false,
+        });
+        membership.replicas.push(ReplicaInfo {
+            addr: r2.clone(),
+            region: "us-east".into(),
+            healthy: true,
+            lag_ms: 5,
+            last_applied_lsn: 100,
+            rebootstrapping: false,
+        });
+        // Healthy replica 3 lags past BoundedStaleness(50ms), so only r1 & r2 are eligible.
+        membership.replicas.push(ReplicaInfo {
+            addr: r3.clone(),
+            region: "eu-west".into(),
+            healthy: true,
+            lag_ms: 500,
+            last_applied_lsn: 80,
+            rebootstrapping: false,
+        });
+    }
+
+    let mut uri = url::Url::parse(&primary).expect("test URI");
+    uri.query_pairs_mut().append_pair("token", "test-token");
+
+    // 1. two_of_three via BoundedStaleness: must spread smoothly across r1 & r2 without
+    //    old cursor+1 burst runs (max_run == 200) or remap-to-replicas[0] skew.
+    let db = Reddb::connect(uri.as_str()).await.expect("connect red");
+    let bounded = QueryOptions::bounded_staleness(Duration::from_millis(50));
+    let mut seq = Vec::with_capacity(120);
+    for _ in 0..120 {
+        let res = db
+            .query_with_options("SELECT node FROM users", bounded.clone())
+            .await
+            .expect("bounded staleness read");
+        let node = match &res.rows[0][0].1 {
+            reddb_client::ValueOut::String(s) => s.clone(),
+            other => panic!("unexpected node value: {other:?}"),
+        };
+        assert!(
+            node == "r1" || node == "r2",
+            "excluded r3 or primary served bounded read: {node}"
+        );
+        seq.push(node);
+    }
+    assert_eq!(primary_queries.load(Ordering::SeqCst), 0);
+    assert_eq!(r3_queries.load(Ordering::SeqCst), 0);
+    let c1 = r1_queries.load(Ordering::SeqCst);
+    let c2 = r2_queries.load(Ordering::SeqCst);
+    assert_eq!(c1 + c2, 120);
+    assert!(
+        c1 >= 25 && c2 >= 25,
+        "two_of_three must balance across both eligible replicas (r1={c1}, r2={c2})"
+    );
+    let mut last = String::new();
+    let mut run = 0usize;
+    let mut max_run = 0usize;
+    for node in &seq {
+        run = if *node == last { run + 1 } else { 1 };
+        last = node.clone();
+        max_run = max_run.max(run);
+    }
+    assert!(
+        max_run <= 20,
+        "smooth routing must avoid burst runs (got max_run={max_run}, r1={c1}, r2={c2})"
+    );
+
+    // 2. zero_eligible (max_lag = 1ms < all replicas' lag_ms): cleanly falls back to primary.
+    let zero_eligible = QueryOptions::bounded_staleness(Duration::from_millis(1));
+    let res = db
+        .query_with_options("SELECT node FROM users", zero_eligible)
+        .await
+        .expect("zero_eligible fallback");
+    assert_eq!(
+        res.rows[0][0].1,
+        reddb_client::ValueOut::String("primary".into())
+    );
+    assert_eq!(primary_queries.load(Ordering::SeqCst), 1);
+    db.close().await.expect("close");
+
+    // 3. Multi-client initial phase offset: 8 independent clients connecting to [r1, r2]
+    //    must split their very first local read evenly (4:4), never 8:0 on r1.
+    {
+        let mut membership = topology.write().await;
+        membership.replicas.truncate(2);
+    }
+    let mut first_hits = [0usize; 2];
+    for _ in 0..8 {
+        let client = Reddb::connect(uri.as_str()).await.expect("connect client");
+        let res = client
+            .query_with_options("SELECT node FROM users", QueryOptions::local())
+            .await
+            .expect("first local read");
+        match &res.rows[0][0].1 {
+            reddb_client::ValueOut::String(s) if s == "r1" => first_hits[0] += 1,
+            reddb_client::ValueOut::String(s) if s == "r2" => first_hits[1] += 1,
+            other => panic!("unexpected first read node: {other:?}"),
+        }
+        client.close().await.expect("close client");
+    }
+    assert_eq!(first_hits[0] + first_hits[1], 8);
+    assert!(
+        first_hits[0] >= 2 && first_hits[1] >= 2,
+        "8 independent clients must phase-offset initial picks across both r1 & r2 (got {first_hits:?})"
+    );
+
+    primary_task.abort();
+    r1_task.abort();
+    r2_task.abort();
+    r3_task.abort();
+}

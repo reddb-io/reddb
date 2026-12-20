@@ -525,16 +525,11 @@ impl RemoteRouter {
                 }
             }
             if !replicas.is_empty() {
-                let index = state.health.pick_read_index();
-                if let Some(replica) = index
-                    .checked_sub(1)
-                    .and_then(|index| state.membership.replicas.get(index))
+                if let Some(replica_addr) = state
+                    .health
+                    .pick_read_url_where(|url| replicas.iter().any(|addr| addr == url))
                 {
-                    address = if replicas.contains(&replica.addr) {
-                        replica.addr.clone()
-                    } else {
-                        replicas[0].clone()
-                    };
+                    address = replica_addr;
                 }
             }
         }

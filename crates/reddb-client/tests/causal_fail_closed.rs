@@ -873,3 +873,125 @@ async fn b60_e_query_routed_parameterized_causal_parity_with_query_json() {
     let _ = primary_stop.send(());
     let _ = replica_stop.send(());
 }
+
+#[tokio::test]
+async fn b61_grpc_causal_preferred_region_two_of_three_and_fail_closed() {
+    let primary_state = NodeState::new("primary", true, 7, 300);
+    let r1_state = NodeState::new("r1_east", false, 7, 300);
+    let r2_state = NodeState::new("r2_east", false, 7, 300);
+    let r3_state = NodeState::new("r3_west", false, 7, 300);
+
+    let (primary_addr, primary_stop) = spawn_node(Arc::clone(&primary_state)).await;
+    let (r1_addr, r1_stop) = spawn_node(Arc::clone(&r1_state)).await;
+    let (r2_addr, r2_stop) = spawn_node(Arc::clone(&r2_state)).await;
+    let (r3_addr, r3_stop) = spawn_node(Arc::clone(&r3_state)).await;
+
+    primary_state.set_topology(&Topology {
+        epoch: 1,
+        primary: Endpoint {
+            addr: format!("grpc://{primary_addr}"),
+            region: "us-east".into(),
+        },
+        replicas: vec![
+            ReplicaInfo {
+                addr: format!("grpc://{r1_addr}"),
+                region: "us-east".into(),
+                healthy: true,
+                lag_ms: 0,
+                last_applied_lsn: 300,
+                rebootstrapping: false,
+            },
+            ReplicaInfo {
+                addr: format!("grpc://{r2_addr}"),
+                region: "us-east".into(),
+                healthy: true,
+                lag_ms: 0,
+                last_applied_lsn: 300,
+                rebootstrapping: false,
+            },
+            ReplicaInfo {
+                addr: format!("grpc://{r3_addr}"),
+                region: "eu-west".into(),
+                healthy: true,
+                lag_ms: 0,
+                last_applied_lsn: 300,
+                rebootstrapping: false,
+            },
+        ],
+    });
+
+    let db = Reddb::connect(&format!("grpc://{primary_addr}"))
+        .await
+        .expect("connect routed gRPC");
+
+    let bookmark = CausalBookmark::new(7, 300);
+    let opts = QueryOptions::causal(
+        bookmark,
+        CausalReadOptions::with_deadline(Duration::from_millis(100))
+            .prefer_region("us-east")
+            .with_fallback(CausalFallback::FailClosed),
+    );
+
+    let mut seq = Vec::with_capacity(60);
+    for _ in 0..60 {
+        let res = db
+            .query_with_options("SELECT node FROM items", opts.clone())
+            .await
+            .expect("causal read in preferred region");
+        let node = match col(&res.rows[0], "node") {
+            ValueOut::String(s) => s.clone(),
+            other => panic!("unexpected node: {other:?}"),
+        };
+        assert!(
+            node == "r1_east" || node == "r2_east",
+            "only us-east replicas should serve preferred_region causal reads: {node}"
+        );
+        seq.push(node);
+    }
+
+    assert_eq!(primary_state.plain_queries.load(Ordering::SeqCst), 0);
+    assert_eq!(primary_state.causal_queries.load(Ordering::SeqCst), 0);
+    assert_eq!(r3_state.plain_queries.load(Ordering::SeqCst), 0);
+    assert_eq!(r3_state.causal_queries.load(Ordering::SeqCst), 0);
+    assert_eq!(r1_state.plain_queries.load(Ordering::SeqCst), 0);
+    assert_eq!(r2_state.plain_queries.load(Ordering::SeqCst), 0);
+
+    let c1 = r1_state.causal_queries.load(Ordering::SeqCst);
+    let c2 = r2_state.causal_queries.load(Ordering::SeqCst);
+    assert_eq!(c1 + c2, 60);
+    assert!(
+        c1 >= 12 && c2 >= 12,
+        "two_of_three causal reads must balance across both us-east replicas (r1={c1}, r2={c2})"
+    );
+    let mut last = String::new();
+    let mut run = 0usize;
+    let mut max_run = 0usize;
+    for node in &seq {
+        run = if *node == last { run + 1 } else { 1 };
+        last = node.clone();
+        max_run = max_run.max(run);
+    }
+    assert!(
+        max_run <= 16,
+        "smooth causal routing must avoid burst runs (got max_run={max_run}, r1={c1}, r2={c2})"
+    );
+
+    // Preserve B-60 fail-closed invariant: if both us-east replicas are rebootstrapping,
+    // CausalFallback::FailClosed MUST fail closed with zero fallback to primary or plain query.
+    r1_state.rebootstrapping.store(true, Ordering::SeqCst);
+    r2_state.rebootstrapping.store(true, Ordering::SeqCst);
+    let err = db
+        .query_with_options("SELECT node FROM items", opts)
+        .await
+        .expect_err("rebootstrapping preferred replica must fail closed");
+    assert_ne!(err.code, ErrorCode::ClientClosed);
+    assert_eq!(primary_state.causal_queries.load(Ordering::SeqCst), 0);
+    assert_eq!(primary_state.plain_queries.load(Ordering::SeqCst), 0);
+    assert_eq!(r3_state.causal_queries.load(Ordering::SeqCst), 0);
+
+    db.close().await.expect("close");
+    let _ = primary_stop.send(());
+    let _ = r1_stop.send(());
+    let _ = r2_stop.send(());
+    let _ = r3_stop.send(());
+}
