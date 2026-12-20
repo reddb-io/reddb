@@ -129,6 +129,7 @@ impl ClusterCheckpointWindow {
         });
     }
 
+    #[cfg(test)]
     fn evaluate(
         pending: &mut Option<Self>,
         now: std::time::Instant,
@@ -137,6 +138,22 @@ impl ClusterCheckpointWindow {
         wal: u64,
         quiet: Option<std::time::Duration>,
         repairing: bool,
+    ) -> Option<BackgroundCheckpointSource> {
+        Self::evaluate_with_snapshot_install(
+            pending, now, threshold, rows, wal, quiet, repairing, false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_with_snapshot_install(
+        pending: &mut Option<Self>,
+        now: std::time::Instant,
+        threshold: usize,
+        rows: usize,
+        wal: u64,
+        quiet: Option<std::time::Duration>,
+        repairing: bool,
+        snapshot_installing: bool,
     ) -> Option<BackgroundCheckpointSource> {
         use std::time::Duration;
         // Leave half the byte budget for the burst following the row trigger.
@@ -169,8 +186,9 @@ impl ClusterCheckpointWindow {
         let age = now.duration_since(active.first);
         // The first heartbeat can precede the first backfill. Remember the
         // outage until this window drains, even if the age cap falls in that gap.
-        active.repair_deferred |= repairing;
-        if active.wal != wal || quiet.is_none() || repairing {
+        let effective_repairing = repairing || snapshot_installing;
+        active.repair_deferred |= effective_repairing;
+        if active.wal != wal || quiet.is_none() || effective_repairing {
             active.changed = now;
             active.wal = wal;
         }
@@ -184,25 +202,32 @@ impl ClusterCheckpointWindow {
             return Some(BackgroundCheckpointSource::LargeDelta);
         }
         // 3. Hard sparse-delta row safety ceiling (`<= 75%` of CHECKPOINT_MUTATIONS_MAX)
-        //    fires even during active repair or post-checkpoint cooldown so
-        //    publications never spill into full-table republish.
+        //    fires during normal bursts and sender-side repair so live OLTP
+        //    publications stay sparse. While a receiving node is actively
+        //    installing range snapshots (`snapshot_installing`, `B-37`), a
+        //    single range reset+install already mutates 10k-20k rows; defer
+        //    `RepairRowCap` until installs finish (or hard `WalCap` / critical
+        //    memory pressure fires) so we avoid repeated 2.5-3s full-collection
+        //    republishes mid-recovery.
         let repair_row_cap = cluster_repair_row_cap(threshold);
-        if rows >= repair_row_cap {
-            return Some(if active.repair_deferred || repairing || in_cooldown {
-                BackgroundCheckpointSource::RepairRowCap
-            } else {
-                BackgroundCheckpointSource::RowCap
-            });
+        if !snapshot_installing && rows >= repair_row_cap {
+            return Some(
+                if active.repair_deferred || effective_repairing || in_cooldown {
+                    BackgroundCheckpointSource::RepairRowCap
+                } else {
+                    BackgroundCheckpointSource::RowCap
+                },
+            );
         }
         // 4. Pace non-critical background checkpoints after a recent publication
         //    so slow multi-collection pauses cannot storm every 2.5-5 s at 3-7 MB WAL.
-        if in_cooldown {
+        if in_cooldown || snapshot_installing {
             return None;
         }
         // 5. Normal continuous-burst row cap (`4x threshold`, <= 8,192 rows) fires
         //    when not actively repairing (under repair we hold up to `repair_row_cap`).
         let normal_row_cap = cluster_normal_row_cap(threshold);
-        if !active.repair_deferred && !repairing && rows >= normal_row_cap {
+        if !active.repair_deferred && !effective_repairing && rows >= normal_row_cap {
             return Some(BackgroundCheckpointSource::RowCap);
         }
         // 6. Idle cluster quiet window.
@@ -681,6 +706,18 @@ impl crate::RedDBRuntime {
         false
     }
 
+    /// Whether this node is actively receiving/installing range snapshots (`B-37`).
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) fn cluster_snapshot_install_active(&self) -> bool {
+        self.cluster_coordinator()
+            .is_some_and(|coord| coord.snapshot_install_active())
+    }
+
+    #[cfg(target_family = "wasm")]
+    pub(super) fn cluster_snapshot_install_active(&self) -> bool {
+        false
+    }
+
     /// Run on the runtime's single maintenance worker. Enter through normal
     /// checkpoint admission, with no statement, range or publication lock held.
     pub(super) fn checkpoint_pending_delta(&self, threshold: usize) -> RedDBResult<bool> {
@@ -763,9 +800,18 @@ impl crate::RedDBRuntime {
             (source, Some(0u64), self.cluster_repair_active(), false)
         } else {
             let quiet = quiet();
-            let repairing = quiet.is_none() && self.cluster_repair_active();
-            let Some(source) = ClusterCheckpointWindow::evaluate(
-                pending, started, threshold, rows, wal, quiet, repairing,
+            let snapshot_installing = self.cluster_snapshot_install_active();
+            let repairing =
+                (quiet.is_none() && self.cluster_repair_active()) || snapshot_installing;
+            let Some(source) = ClusterCheckpointWindow::evaluate_with_snapshot_install(
+                pending,
+                started,
+                threshold,
+                rows,
+                wal,
+                quiet,
+                repairing,
+                snapshot_installing,
             ) else {
                 return Ok(false);
             };
@@ -1528,6 +1574,76 @@ mod tests {
                 false,
             ),
             Some(BackgroundCheckpointSource::RowCap)
+        );
+    }
+
+    #[test]
+    fn b37_receiver_snapshot_install_defers_repair_row_cap_until_complete_or_wal_cap() {
+        use std::time::{Duration, Instant};
+
+        let threshold = CLUSTER_DELTA_ROWS;
+        let repair_cap = cluster_repair_row_cap(threshold);
+        let t0 = Instant::now();
+        let mut pending = None;
+
+        // While a receiving node is installing range snapshots (`snapshot_installing = true`),
+        // a single range reset+install exceeding `repair_row_cap` (18,000 rows, 178 MiB WAL)
+        // MUST defer instead of storming full-collection republishes every 4 s (`B-37`).
+        assert_eq!(
+            ClusterCheckpointWindow::evaluate_with_snapshot_install(
+                &mut pending,
+                t0,
+                threshold,
+                repair_cap + 6_000,
+                178 * 1024 * 1024,
+                None,
+                true,
+                true,
+            ),
+            None
+        );
+        // Age cap also remains deferred while snapshot installs are actively progressing.
+        assert_eq!(
+            ClusterCheckpointWindow::evaluate_with_snapshot_install(
+                &mut pending,
+                t0 + Duration::from_secs(70),
+                threshold,
+                repair_cap + 6_000,
+                178 * 1024 * 1024,
+                None,
+                true,
+                true,
+            ),
+            None
+        );
+        // Hard WAL byte cap (`256 MiB`) STILL fires immediately even mid-install.
+        assert_eq!(
+            ClusterCheckpointWindow::evaluate_with_snapshot_install(
+                &mut pending,
+                t0 + Duration::from_secs(71),
+                threshold,
+                repair_cap + 6_000,
+                CLUSTER_DELTA_WAL_BYTES,
+                None,
+                true,
+                true,
+            ),
+            Some(BackgroundCheckpointSource::WalCap)
+        );
+        // The instant snapshot installation finishes (`snapshot_installing = false`),
+        // a single post-recovery checkpoint cuts immediately.
+        assert_eq!(
+            ClusterCheckpointWindow::evaluate_with_snapshot_install(
+                &mut pending,
+                t0 + Duration::from_secs(72),
+                threshold,
+                repair_cap + 6_000,
+                178 * 1024 * 1024,
+                None,
+                false,
+                false,
+            ),
+            Some(BackgroundCheckpointSource::RepairRowCap)
         );
     }
 

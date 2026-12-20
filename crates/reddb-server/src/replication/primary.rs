@@ -2524,7 +2524,7 @@ impl PrimaryReplication {
         now_ms: u128,
         persist_immediately: bool,
     ) {
-        const SLOT_PERSIST_STRIDE_LSN: u64 = 256;
+        const SLOT_PERSIST_STRIDE_LSN: u64 = 1_024;
         const SLOT_PERSIST_INTERVAL_MS: u64 = 1_000;
 
         let now_u64 = u64::try_from(now_ms).unwrap_or(u64::MAX);
