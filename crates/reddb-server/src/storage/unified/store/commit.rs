@@ -4694,9 +4694,15 @@ impl UnifiedStore {
     /// Active durability mode for this store (reflects live `SET CONFIG durability.mode`
     /// updates on paged stores, falling back to boot config for embedded/in-memory stores).
     pub fn effective_durability_mode(&self) -> DurabilityMode {
-        self.commit
-            .as_ref()
-            .map_or(self.config.durability_mode, |c| c.effective_mode())
+        if let Some(commit) = &self.commit {
+            return commit.effective_mode();
+        }
+        if let Some(session) = self.embedded_commit_session.get() {
+            if let Some(mode) = session.live_durability_mode() {
+                return mode;
+            }
+        }
+        self.config.durability_mode
     }
 
     /// Update the live store durability mode without restarting the store.
@@ -4709,6 +4715,14 @@ impl UnifiedStore {
             commit
                 .set_live_durability(mode, window_ms)
                 .map_err(StoreError::Io)?;
+        } else if let Some(path) = self.config.embedded_wal_path.as_deref() {
+            let session = self
+                .embedded_commit_session
+                .get_or_init(|| crate::storage::EmbeddedRdbArtifact::group_commit_session(path));
+            session.set_live_durability(mode, window_ms);
+            if !matches!(mode, DurabilityMode::Async) {
+                self.flush_embedded_async_buffer(path)?;
+            }
         }
         Ok(())
     }
@@ -4717,14 +4731,23 @@ impl UnifiedStore {
     pub fn set_collection_async_window_ms(&self, collection: &str, window_ms: Option<u64>) {
         if let Some(commit) = &self.commit {
             commit.set_collection_async_window_ms(collection, window_ms);
+        } else if let Some(path) = self.config.embedded_wal_path.as_deref() {
+            let session = self
+                .embedded_commit_session
+                .get_or_init(|| crate::storage::EmbeddedRdbArtifact::group_commit_session(path));
+            session
+                .set_collection_async_window_ms(Self::canonical_collection(collection), window_ms);
         }
     }
 
     /// Read a collection's active opt-in `ASYNC_WINDOW(ms)` override, if any.
     pub fn collection_async_window_ms(&self, collection: &str) -> Option<u64> {
-        self.commit
-            .as_ref()
-            .and_then(|c| c.collection_async_window_ms(collection))
+        if let Some(commit) = &self.commit {
+            return commit.collection_async_window_ms(collection);
+        }
+        self.embedded_commit_session
+            .get()
+            .and_then(|s| s.collection_async_window_ms(Self::canonical_collection(collection)))
     }
 
     /// Highest global `tx_id` (`commit_seq`) confirmed durable and gap-free
@@ -4748,7 +4771,12 @@ impl UnifiedStore {
 
     #[cfg(test)]
     pub(crate) fn wal_fsync_count(&self) -> u64 {
-        self.commit.as_ref().map_or(0, |c| c.fsync_count())
+        if let Some(commit) = &self.commit {
+            return commit.fsync_count();
+        }
+        self.embedded_commit_session
+            .get()
+            .map_or(0, |s| s.wal_flush_count())
     }
 
     #[cfg(test)]
@@ -4765,9 +4793,94 @@ impl UnifiedStore {
     pub(crate) fn sync_control_metadata(&self) -> Result<(), StoreError> {
         if let Some(commit) = &self.commit {
             commit.sync_pending().map_err(StoreError::Io)?;
+        } else if let Some(path) = self.config.embedded_wal_path.as_deref() {
+            self.flush_embedded_async_buffer(path)?;
         }
-        // Embedded appends wait for their own group-commit completion.
         Ok(())
+    }
+
+    pub(crate) fn begin_embedded_snapshot_fence(
+        &self,
+    ) -> crate::storage::embedded::EmbeddedSnapshotFence {
+        match self.embedded_commit_session.get() {
+            Some(session) => session.begin_snapshot_fence(),
+            None => crate::storage::embedded::EmbeddedSnapshotFence::none(),
+        }
+    }
+
+    pub(crate) fn embedded_async_buffered_count(&self) -> u64 {
+        self.embedded_commit_session
+            .get()
+            .map_or(0, |s| s.async_buffered_count())
+    }
+
+    fn embedded_collection_async_window_for_actions(
+        &self,
+        actions: &[StoreWalAction],
+    ) -> Option<u64> {
+        let session = self.embedded_commit_session.get()?;
+        let mut min_window: Option<u64> = None;
+        let mut has_user_action = false;
+        for action in actions {
+            let collection = match action {
+                StoreWalAction::UpsertEntityRecord { collection, .. }
+                | StoreWalAction::DeleteEntityRecord { collection, .. }
+                | StoreWalAction::BulkUpsertEntityRecords { collection, .. }
+                | StoreWalAction::BulkStampXmax { collection, .. }
+                | StoreWalAction::BulkDeleteEntityRecords { collection, .. }
+                    if !collection.starts_with("red.") =>
+                {
+                    Self::canonical_collection(collection)
+                }
+                _ => return None,
+            };
+            let ms = session.collection_async_window_ms(collection)?;
+            has_user_action = true;
+            min_window = Some(min_window.map_or(ms, |cur| cur.min(ms)));
+        }
+        has_user_action.then_some(min_window?)
+    }
+
+    fn flush_embedded_async_buffer(&self, path: &Path) -> Result<(), StoreError> {
+        let Some(session) = self.embedded_commit_session.get() else {
+            return Ok(());
+        };
+        let _publication = self.vault_publication_lock.lock();
+        let drained = session
+            .drain_async_payloads()
+            .map_err(|err| StoreError::Io(std::io::Error::other(err.to_string())))?;
+        if drained.is_empty() {
+            return Ok(());
+        }
+        self.flush_embedded_payloads_with_overflow(path, &drained, true)
+    }
+
+    fn flush_embedded_payloads_with_overflow(
+        &self,
+        path: &Path,
+        payloads: &[Vec<u8>],
+        resident_covers_actions: bool,
+    ) -> Result<(), StoreError> {
+        if payloads.is_empty() {
+            return Ok(());
+        }
+        let encoded_len = crate::storage::EmbeddedRdbArtifact::wal_payloads_encoded_len(payloads)
+            .map_err(|err| StoreError::Io(std::io::Error::other(err.to_string())))?;
+        match self.append_embedded_payloads(path, payloads) {
+            Ok(_) => Ok(()),
+            Err(crate::api::RedDBError::InvalidOperation(msg))
+                if msg.contains("embedded wal region full") =>
+            {
+                self.recover_full_embedded_wal_inner(
+                    path,
+                    payloads,
+                    encoded_len,
+                    resident_covers_actions,
+                    false,
+                )
+            }
+            Err(err) => Err(StoreError::Io(std::io::Error::other(err.to_string()))),
+        }
     }
 
     pub(crate) fn deferred_store_wal_capture_active() -> bool {
@@ -5115,22 +5228,40 @@ impl UnifiedStore {
         for action in &extra_actions {
             payloads.push(action.encode());
         }
-        let encoded_len = crate::storage::EmbeddedRdbArtifact::wal_payloads_encoded_len(&payloads)
-            .map_err(|err| StoreError::Io(std::io::Error::other(err.to_string())))?;
-        let result = match self.append_embedded_payloads(path, &payloads) {
-            Ok(_) => Ok(()),
-            Err(crate::api::RedDBError::InvalidOperation(msg))
-                if msg.contains("embedded wal region full") =>
-            {
-                self.recover_full_embedded_wal_inner(
+        let async_window_override = if self.effective_durability_mode() == DurabilityMode::Async {
+            Some(None)
+        } else {
+            self.embedded_collection_async_window_for_actions(actions)
+                .map(Some)
+        };
+        let result = if let Some(window_override) = async_window_override {
+            let session = self
+                .embedded_commit_session
+                .get_or_init(|| crate::storage::EmbeddedRdbArtifact::group_commit_session(path));
+            let encoded_len =
+                crate::storage::EmbeddedRdbArtifact::wal_payloads_encoded_len(&payloads)
+                    .map_err(|err| StoreError::Io(std::io::Error::other(err.to_string())))?;
+            match session.enqueue_async_payloads(payloads, encoded_len, window_override) {
+                Ok(None) => Ok(()),
+                Ok(Some(drained)) => self.flush_embedded_payloads_with_overflow(
                     path,
-                    &payloads,
-                    encoded_len,
+                    &drained,
                     resident_covers_actions,
-                    false,
-                )
+                ),
+                Err(err) => Err(StoreError::Io(std::io::Error::other(err.to_string()))),
             }
-            Err(err) => Err(StoreError::Io(std::io::Error::other(err.to_string()))),
+        } else {
+            if let Some(session) = self.embedded_commit_session.get() {
+                let prior = session
+                    .drain_async_payloads()
+                    .map_err(|err| StoreError::Io(std::io::Error::other(err.to_string())))?;
+                if !prior.is_empty() {
+                    let mut combined = prior;
+                    combined.extend(payloads);
+                    payloads = combined;
+                }
+            }
+            self.flush_embedded_payloads_with_overflow(path, &payloads, resident_covers_actions)
         };
         if result.is_ok() {
             if let Some(guard) = epoch_guard {
@@ -5186,6 +5317,7 @@ impl UnifiedStore {
                 .expect("WAL-full recovery follows an append attempt"),
         ));
         let started = Instant::now();
+        let snap_fence = self.begin_embedded_snapshot_fence();
         let snapshot = self.to_binary_dump_bytes()?;
         let snapshot_bytes = snapshot.len() as u64;
         let headroom = snapshot_bytes.min(EMBEDDED_WAL_HEADROOM_LIMIT);
@@ -5203,6 +5335,10 @@ impl UnifiedStore {
             path, &snapshot, capacity,
         )
         .map_err(|err| StoreError::Io(std::io::Error::other(err.to_string())))?;
+        snap_fence.commit_snapshot();
+        if let Some(session) = self.embedded_commit_session.get() {
+            session.note_physical_flush();
+        }
         fence.0 = None;
         tracing::debug!(
             target: "reddb::embedded_checkpoint",
@@ -5270,15 +5406,25 @@ impl UnifiedStore {
             return Ok(None);
         }
         if let Some(path) = self.config.embedded_wal_path.as_deref() {
+            if self
+                .embedded_collection_async_window_for_actions(actions)
+                .is_some()
+            {
+                return Ok(None);
+            }
             let session = self
                 .embedded_commit_session
                 .get_or_init(|| crate::storage::EmbeddedRdbArtifact::group_commit_session(path));
             let _publication = self.vault_publication_lock.lock();
+            let prior = session
+                .drain_async_payloads()
+                .map_err(|error| StoreError::Io(io::Error::other(error.to_string())))?;
             let mut extra_actions = Vec::new();
             let epoch_guard =
                 self.append_result_cache_epoch_action_for(actions, &mut extra_actions)?;
             let mut payloads: Vec<Vec<u8>> =
-                Vec::with_capacity(actions.len() + extra_actions.len());
+                Vec::with_capacity(prior.len() + actions.len() + extra_actions.len());
+            payloads.extend(prior);
             for action in actions {
                 payloads.push(action.encode());
             }
@@ -5357,16 +5503,27 @@ impl UnifiedStore {
             return Ok(None);
         }
         if let Some(path) = self.config.embedded_wal_path.as_deref() {
+            if self
+                .collection_async_window_ms(&prepared.collection)
+                .is_some()
+            {
+                return Ok(None);
+            }
             let session = self
                 .embedded_commit_session
                 .get_or_init(|| crate::storage::EmbeddedRdbArtifact::group_commit_session(path));
             let _publication = self.vault_publication_lock.lock();
+            let prior = session
+                .drain_async_payloads()
+                .map_err(|error| StoreError::Io(io::Error::other(error.to_string())))?;
             let mut extra_actions = Vec::new();
             let epoch_guard = self.append_result_cache_epoch_action_for_collection(
                 &prepared.collection,
                 &mut extra_actions,
             )?;
-            let mut payloads: Vec<Vec<u8>> = Vec::with_capacity(1 + extra_actions.len());
+            let mut payloads: Vec<Vec<u8>> =
+                Vec::with_capacity(prior.len() + 1 + extra_actions.len());
+            payloads.extend(prior);
             payloads.push(prepared.action_bytes().to_vec());
             for action in &extra_actions {
                 payloads.push(action.encode());
@@ -5508,22 +5665,40 @@ impl UnifiedStore {
         for action in &extra_actions {
             payloads.push(action.encode());
         }
-        let encoded_len = crate::storage::EmbeddedRdbArtifact::wal_payloads_encoded_len(&payloads)
-            .map_err(|err| StoreError::Io(std::io::Error::other(err.to_string())))?;
-        let result = match self.append_embedded_payloads(path, &payloads) {
-            Ok(_) => Ok(()),
-            Err(crate::api::RedDBError::InvalidOperation(msg))
-                if msg.contains("embedded wal region full") =>
-            {
-                self.recover_full_embedded_wal_inner(
+        let async_window_override = if self.effective_durability_mode() == DurabilityMode::Async {
+            Some(None)
+        } else {
+            self.collection_async_window_ms(&prepared.collection)
+                .map(Some)
+        };
+        let result = if let Some(window_override) = async_window_override {
+            let session = self
+                .embedded_commit_session
+                .get_or_init(|| crate::storage::EmbeddedRdbArtifact::group_commit_session(path));
+            let encoded_len =
+                crate::storage::EmbeddedRdbArtifact::wal_payloads_encoded_len(&payloads)
+                    .map_err(|err| StoreError::Io(std::io::Error::other(err.to_string())))?;
+            match session.enqueue_async_payloads(payloads, encoded_len, window_override) {
+                Ok(None) => Ok(()),
+                Ok(Some(drained)) => self.flush_embedded_payloads_with_overflow(
                     path,
-                    &payloads,
-                    encoded_len,
+                    &drained,
                     resident_covers_actions,
-                    false,
-                )
+                ),
+                Err(err) => Err(StoreError::Io(std::io::Error::other(err.to_string()))),
             }
-            Err(err) => Err(StoreError::Io(std::io::Error::other(err.to_string()))),
+        } else {
+            if let Some(session) = self.embedded_commit_session.get() {
+                let prior = session
+                    .drain_async_payloads()
+                    .map_err(|err| StoreError::Io(std::io::Error::other(err.to_string())))?;
+                if !prior.is_empty() {
+                    let mut combined = prior;
+                    combined.extend(payloads);
+                    payloads = combined;
+                }
+            }
+            self.flush_embedded_payloads_with_overflow(path, &payloads, resident_covers_actions)
         };
         if result.is_ok() {
             if let Some(guard) = epoch_guard {
@@ -10021,5 +10196,171 @@ mod bounded_wal_replay_tests {
             "concurrent sync + async_window writes must never deadlock on next_leader_cond",
         );
         worker.join().expect("driver join");
+    }
+
+    #[test]
+    fn b59_multi_row_insert_kv_commits_in_one_wal_flush_plain_and_with_ttl() {
+        use crate::application::ports::RuntimeEntityPort;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("b59_kv_batch.rdb");
+        let opts = crate::RedDBOptions::embedded_single_file(&db_path).expect("embedded options");
+        let rt = crate::RedDBRuntime::with_options(opts.clone()).expect("open embedded runtime");
+        rt.execute_query("CREATE KV bench_kv").expect("create kv");
+
+        // 1. Plain 50-row INSERT INTO bench_kv KV (key, value) VALUES (...) must
+        //    execute in 1 WAL flush instead of 50 per-row fsyncs.
+        let vals_plain: String = (0..50)
+            .map(|i| format!("('k_{i:03}', 'val_{i:03}')"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let before_plain = rt.db().store().wal_fsync_count();
+        let res = rt
+            .execute_query(&format!(
+                "INSERT INTO bench_kv KV (key, value) VALUES {vals_plain}"
+            ))
+            .expect("batch insert plain");
+        assert_eq!(res.affected_rows, 50);
+        let delta_plain = rt
+            .db()
+            .store()
+            .wal_fsync_count()
+            .saturating_sub(before_plain);
+        assert!(
+            delta_plain <= 2,
+            "50-row KV INSERT must commit in 1 WAL flush (or 1 overflow snapshot), got {delta_plain}"
+        );
+
+        // 2. 50-row KV INSERT WITH TTL + RETURNING must also commit in 1 WAL flush
+        //    and preserve every key, value, and returned row.
+        let vals_ttl: String = (0..50)
+            .map(|i| format!("('ttl_{i:03}', 'tval_{i:03}')"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let before_ttl = rt.db().store().wal_fsync_count();
+        let res_ttl = rt
+            .execute_query(&format!(
+                "INSERT INTO bench_kv KV (key, value) VALUES {vals_ttl} WITH TTL 60000 RETURNING key, value"
+            ))
+            .expect("batch insert ttl");
+        assert_eq!(res_ttl.affected_rows, 50);
+        assert_eq!(res_ttl.result.records.len(), 50);
+        let delta_ttl = rt.db().store().wal_fsync_count().saturating_sub(before_ttl);
+        assert!(
+            delta_ttl <= 2,
+            "50-row KV INSERT WITH TTL must commit in 1 WAL flush, got {delta_ttl}"
+        );
+
+        // 3. Reopen from disk without explicit checkpoint and verify all 100 keys survive.
+        drop(rt);
+        let reopened = crate::RedDBRuntime::with_options(
+            crate::RedDBOptions::embedded_single_file(&db_path).expect("reopen options"),
+        )
+        .expect("reopen embedded runtime");
+        for i in 0..50 {
+            let (v, _) = reopened
+                .get_kv("bench_kv", &format!("k_{i:03}"))
+                .expect("get plain")
+                .expect("plain key persisted");
+            assert_eq!(v, reddb_types::Value::text(format!("val_{i:03}")));
+            let (tv, _) = reopened
+                .get_kv("bench_kv", &format!("ttl_{i:03}"))
+                .expect("get ttl")
+                .expect("ttl key persisted");
+            assert_eq!(tv, reddb_types::Value::text(format!("tval_{i:03}")));
+        }
+    }
+
+    #[test]
+    fn b58_embedded_single_file_live_async_window_defers_fsyncs_and_recovers_on_reopen() {
+        use crate::application::ports::RuntimeEntityPort;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("b58_embedded_async.rdb");
+        let rt = crate::RedDBRuntime::with_options(
+            crate::RedDBOptions::embedded_single_file(&db_path).expect("embedded options"),
+        )
+        .expect("open embedded runtime");
+        rt.execute_query("CREATE KV bench_kv").expect("create kv");
+        rt.execute_query("CREATE TABLE bench_tbl (id INT PRIMARY KEY, body TEXT)")
+            .expect("create table");
+
+        // 1. Live `SET CONFIG durability.mode = 'async_window(1000)'` must flip
+        //    effective_durability_mode() on an embedded single-file store.
+        rt.execute_query("SET CONFIG durability.mode = 'async_window(1000)'")
+            .expect("set async_window");
+        assert_eq!(
+            rt.db().store().effective_durability_mode(),
+            DurabilityMode::Async
+        );
+
+        // 2. 100 single KV PUTs + 100 single table INSERTs inside the 1000ms
+        //    window must perform zero per-op WAL flushes.
+        let before = rt.db().store().wal_fsync_count();
+        for i in 0..100 {
+            rt.execute_query(&format!("KV PUT bench_kv.ak_{i:03} = 'av_{i:03}'"))
+                .expect("async kv put");
+            rt.execute_query(&format!(
+                "INSERT INTO bench_tbl (id, body) VALUES ({i}, 'row_{i:03}')"
+            ))
+            .expect("async table insert");
+        }
+        let during_window = rt.db().store().wal_fsync_count().saturating_sub(before);
+        assert!(
+            during_window <= 2,
+            "200 embedded async_window(1000) writes must not fsync per op (got {during_window})"
+        );
+
+        // 3. Tightening back to `sync` must flush every buffered write durably
+        //    before returning and restore WalDurableGrouped.
+        rt.execute_query("SET CONFIG durability.mode = 'sync'")
+            .expect("set sync");
+        assert_eq!(
+            rt.db().store().effective_durability_mode(),
+            DurabilityMode::WalDurableGrouped
+        );
+        assert!(
+            rt.db().store().wal_fsync_count() > before,
+            "tightening from async_window to sync must flush buffered writes durably"
+        );
+
+        // 4. Switch to short `async_window(40)`, write 20 more KV keys, and
+        //    verify the background timer flushes them durably within 500ms even
+        //    without any further writes or explicit checkpoint.
+        rt.execute_query("SET CONFIG durability.mode = 'async_window(40)'")
+            .expect("set short async_window");
+        let before_timer = rt.db().store().wal_fsync_count();
+        for i in 100..120 {
+            rt.execute_query(&format!("KV PUT bench_kv.ak_{i:03} = 'av_{i:03}'"))
+                .expect("timer kv put");
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while rt.db().store().wal_fsync_count() == before_timer && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            rt.db().store().wal_fsync_count() > before_timer,
+            "embedded async_window(40) timer must flush idle buffered writes"
+        );
+
+        // 5. Reopen from disk and verify every single KV key (120/120) and
+        //    table row (100/100) survived cleanly.
+        drop(rt);
+        let reopened = crate::RedDBRuntime::with_options(
+            crate::RedDBOptions::embedded_single_file(&db_path).expect("reopen options"),
+        )
+        .expect("reopen");
+        for i in 0..120 {
+            let (v, _) = reopened
+                .get_kv("bench_kv", &format!("ak_{i:03}"))
+                .expect("get kv")
+                .expect("kv key survived reopen");
+            assert_eq!(v, reddb_types::Value::text(format!("av_{i:03}")));
+        }
+        let cnt = reopened
+            .execute_query("SELECT COUNT(*) AS c FROM bench_tbl")
+            .expect("count table");
+        assert_eq!(
+            cnt.result.records[0].get("c"),
+            Some(&reddb_types::Value::Integer(100))
+        );
     }
 }

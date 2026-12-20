@@ -1969,6 +1969,46 @@ impl RedDBRuntime {
                     }
                 }));
                 inserted_count += ids.len() as u64;
+            } else if query.entity_type == InsertEntityType::Kv && effective_rows.len() > 1 {
+                let mut kv_inputs = Vec::with_capacity(effective_rows.len());
+                for row_values in &effective_rows {
+                    if row_values.len() != query.columns.len() {
+                        return Err(RedDBError::Query(format!(
+                            "INSERT column count ({}) does not match value count ({})",
+                            query.columns.len(),
+                            row_values.len()
+                        )));
+                    }
+                    let (kv_values, mut metadata) =
+                        split_insert_metadata(self, &secret_columns, &query.columns, row_values)?;
+                    merge_with_clauses(
+                        &mut metadata,
+                        query.ttl_ms,
+                        query.expires_at_ms,
+                        &query.with_metadata,
+                    );
+                    let (columns, values) = pairwise_columns_values(&kv_values);
+                    let key = find_column_value_string(&columns, &values, "key")?;
+                    let value = find_column_value(&columns, &values, "value")?;
+                    if query.returning.is_some() {
+                        returning_field_snaps.push(kv_values);
+                    }
+                    kv_inputs.push(CreateKvInput {
+                        collection: query.table.clone(),
+                        key,
+                        value,
+                        metadata,
+                    });
+                }
+                let need_entities = query.returning.is_some() || query.auto_embed.is_some();
+                let outputs = crate::runtime::kv_write::create_batch(
+                    self,
+                    &query.table,
+                    kv_inputs,
+                    need_entities,
+                )?;
+                inserted_count += outputs.len() as u64;
+                entity_outputs.extend(outputs);
             } else {
                 for row_values in &effective_rows {
                     if row_values.len() != query.columns.len() {
