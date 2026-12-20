@@ -62,6 +62,12 @@ pub(crate) struct PendingSingleRowCommit {
     pub(crate) primary_outbox:
         Option<crate::runtime::transactional_replication::PendingPrimaryOutbox>,
     pub(crate) already_durable_primary: Option<(u64, u64)>,
+    /// Present for deferred keyed replacements (`B-48`): replaced entity ID for
+    /// CDC emission on Standalone/Cluster and preimage + index snapshot for
+    /// lossless rollback if group-commit completion fails.
+    pub(crate) keyed_previous: Option<EntityId>,
+    pub(crate) keyed_rollback_before: Option<crate::storage::unified::store::StoreWalAction>,
+    pub(crate) keyed_previous_fields: Option<(EntityId, Vec<(String, Value)>)>,
 }
 
 impl MutationResult {
@@ -713,6 +719,9 @@ impl<'rt> MutationEngine<'rt> {
                         wal_actions,
                         primary_outbox: Some(outbox),
                         already_durable_primary: None,
+                        keyed_previous: None,
+                        keyed_rollback_before: None,
+                        keyed_previous_fields: None,
                     },
                     crate::runtime::transactional_replication::StagedPrimaryOutbox::AlreadyDurable {
                         cdc_lsn,
@@ -727,6 +736,9 @@ impl<'rt> MutationEngine<'rt> {
                         wal_actions: Vec::new(),
                         primary_outbox: None,
                         already_durable_primary: Some((cdc_lsn, last_lsn)),
+                        keyed_previous: None,
+                        keyed_rollback_before: None,
+                        keyed_previous_fields: None,
                     },
                 };
                 return Ok((MutationResult { ids: vec![id] }, Some(pending)));
@@ -756,6 +768,9 @@ impl<'rt> MutationEngine<'rt> {
                         wal_actions,
                         primary_outbox: None,
                         already_durable_primary: None,
+                        keyed_previous: None,
+                        keyed_rollback_before: None,
+                        keyed_previous_fields: None,
                     }),
                 ));
             }
@@ -1045,11 +1060,26 @@ impl<'rt> MutationEngine<'rt> {
         };
         let cdc_item_kind =
             self.collection_cdc_item_kind_for_fields(&collection, Some(row.fields.as_slice()));
-        let can_defer_wal = defer_wal_wait
+        let can_defer_plain_wal = defer_wal_wait
             && self.keyed_previous.is_none()
             && row.metadata.is_empty()
             && !versioned;
-        let (id, deferred_wal, staged_primary) = if can_defer_wal {
+        // `write_keyed_row_staged` runs inside `StoreWalCaptureGuard` so zero
+        // pager B-tree pages are dirtied (`dirty_page_count() == 0`). When a
+        // WAL commit coordinator or embedded WAL is active, both
+        // `WalDurableGrouped` and `Strict` modes commit atomically via
+        // `enqueue_deferred_store_wal_actions` (avoiding `flush_paged_state()`
+        // superblock/page-rewrite amplification on every KV op while still
+        // strictly fsyncing the WAL batch in `Strict` mode — `B-48`).
+        let can_defer_keyed_wal = defer_wal_wait
+            && self.keyed_previous.is_some()
+            && !versioned
+            && (self.runtime.can_fuse_autocommit_primary_insert()
+                || self.store.wal_lane_count() > 0
+                || self.store.config().embedded_wal_path.is_some());
+        let mut keyed_rollback_before: Option<crate::storage::unified::store::StoreWalAction> =
+            None;
+        let (id, deferred_wal, staged_primary) = if can_defer_plain_wal {
             if self.runtime.can_fuse_autocommit_primary_insert() {
                 let _pub_guard = self.store.vault_publication_lock.lock();
                 let (id, row_action, entity_bytes) = self
@@ -1081,6 +1111,69 @@ impl<'rt> MutationEngine<'rt> {
                     .insert_auto_enqueued(&collection, entity)
                     .map_err(|e| RedDBError::Internal(format!("{e:?}")))?;
                 (id, pending, None)
+            }
+        } else if can_defer_keyed_wal {
+            let previous = self.keyed_previous.flatten();
+            let metadata = (!row.metadata.is_empty())
+                .then(|| Metadata::with_fields(row.metadata.iter().cloned().collect()));
+            let _pub_guard = self.store.vault_publication_lock.lock();
+            if self.runtime.can_fuse_autocommit_primary_insert() {
+                let staged = self
+                    .store
+                    .write_keyed_row_staged(&collection, entity, metadata, previous)
+                    .map_err(|e| RedDBError::Internal(format!("{e:?}")))?;
+                let id = staged.id;
+                let rollback_before = staged.rollback_before;
+                match self
+                    .runtime
+                    .enqueue_autocommit_primary_keyed_outbox_with_actions(
+                        &collection,
+                        id,
+                        cdc_item_kind,
+                        staged.entity_bytes,
+                        staged.metadata_json,
+                        previous,
+                        staged.wal_actions,
+                    ) {
+                    Ok(outbox) => {
+                        keyed_rollback_before = rollback_before;
+                        (id, None, Some(outbox))
+                    }
+                    Err(err) => {
+                        let _ = self.store.rollback_staged_keyed_row(
+                            &collection,
+                            id,
+                            rollback_before.as_ref(),
+                        );
+                        return Err(err);
+                    }
+                }
+            } else {
+                let staged = self
+                    .store
+                    .write_keyed_row_staged(&collection, entity, metadata, previous)
+                    .map_err(|e| RedDBError::Internal(format!("{e:?}")))?;
+                let id = staged.id;
+                let rollback_before = staged.rollback_before;
+                let mut actions = crate::storage::unified::DeferredStoreWalActions::default();
+                for action in staged.wal_actions {
+                    actions.push(action);
+                }
+                match self.store.enqueue_deferred_store_wal_actions(actions) {
+                    Ok(Some((wal_pending, wal_actions))) => {
+                        keyed_rollback_before = rollback_before;
+                        (id, Some((wal_pending, wal_actions, None)), None)
+                    }
+                    Ok(None) => (id, None, None),
+                    Err(err) => {
+                        let _ = self.store.rollback_staged_keyed_row(
+                            &collection,
+                            id,
+                            rollback_before.as_ref(),
+                        );
+                        return Err(RedDBError::Internal(format!("{err:?}")));
+                    }
+                }
             }
         } else if let Some(previous) = self.keyed_previous {
             let metadata = (!row.metadata.is_empty())
@@ -1115,10 +1208,10 @@ impl<'rt> MutationEngine<'rt> {
 
         drop(branch_publication);
         // Secondary indexes (not handled by insert_auto)
-        if let Some((previous, fields)) = previous_fields {
+        if let Some((previous, ref fields)) = previous_fields {
             self.runtime
                 .index_store_ref()
-                .index_entity_delete(&collection, previous, &fields)
+                .index_entity_delete(&collection, previous, fields)
                 .map_err(RedDBError::Internal)?;
         }
         if let Err(err) = self
@@ -1127,6 +1220,13 @@ impl<'rt> MutationEngine<'rt> {
             .index_entity_insert(&collection, id, &row.fields)
             .map_err(RedDBError::Internal)
         {
+            if let Some((previous, ref fields)) = previous_fields {
+                let _ = self.runtime.index_store_ref().index_entity_insert(
+                    &collection,
+                    previous,
+                    fields,
+                );
+            }
             if let Some(
                 crate::runtime::transactional_replication::StagedPrimaryOutbox::PendingFsync {
                     outbox,
@@ -1142,12 +1242,10 @@ impl<'rt> MutationEngine<'rt> {
                 );
             }
             let _pub_guard = self.store.vault_publication_lock.lock();
-            let _ = self.store.apply_replayed_action(
-                &crate::storage::unified::store::StoreWalAction::DeleteEntityRecord {
-                    collection: collection.clone(),
-                    entity_id: id.raw(),
-                },
-                true,
+            let _ = self.store.rollback_staged_keyed_row(
+                &collection,
+                id,
+                keyed_rollback_before.as_ref(),
             );
             return Err(err);
         }
@@ -1172,6 +1270,9 @@ impl<'rt> MutationEngine<'rt> {
                     wal_actions,
                     primary_outbox: Some(outbox),
                     already_durable_primary: None,
+                    keyed_previous: self.keyed_previous.flatten(),
+                    keyed_rollback_before,
+                    keyed_previous_fields: previous_fields,
                 },
                 crate::runtime::transactional_replication::StagedPrimaryOutbox::AlreadyDurable {
                     cdc_lsn,
@@ -1186,6 +1287,9 @@ impl<'rt> MutationEngine<'rt> {
                     wal_actions: Vec::new(),
                     primary_outbox: None,
                     already_durable_primary: Some((cdc_lsn, last_lsn)),
+                    keyed_previous: self.keyed_previous.flatten(),
+                    keyed_rollback_before: None,
+                    keyed_previous_fields: None,
                 },
             };
             return Ok((MutationResult { ids: vec![id] }, Some(pending)));
@@ -1204,6 +1308,9 @@ impl<'rt> MutationEngine<'rt> {
                     wal_actions,
                     primary_outbox: None,
                     already_durable_primary: None,
+                    keyed_previous: self.keyed_previous.flatten(),
+                    keyed_rollback_before,
+                    keyed_previous_fields: previous_fields,
                 }),
             ));
         }
@@ -1710,6 +1817,84 @@ pub(crate) fn enforce_tenant_fields(
 }
 
 impl crate::RedDBRuntime {
+    /// Complete a deferred keyed write (`B-48`) after outer per-collection
+    /// locks (`row_constraint_lock`, `topology_lock`, `vault_publication_lock`)
+    /// have been dropped. Awaits the single coalesced `.rdb` WAL `fdatasync`,
+    /// restoring any replaced row + metadata + secondary index entry on error,
+    /// then publishes any fused Primary outbox or emits Standalone/Cluster CDC.
+    pub(crate) fn complete_pending_keyed_commit(
+        &self,
+        mut pending: PendingSingleRowCommit,
+    ) -> RedDBResult<()> {
+        let store = self.db().store();
+        if let Some(mut wal_pending) = pending.wal_pending.take() {
+            if let Err(error) =
+                store.complete_grouped_actions(&mut wal_pending, &pending.wal_actions)
+            {
+                // Canonical lock order for rollback: constraint_lock ->
+                // topology_lock -> vault_publication_lock. Keep `wal_pending`
+                // alive across rollback so embedded checkpoint FIFO fencing
+                // observes the failed ticket while staged rows are restored.
+                let constraint_lock =
+                    crate::application::collection_contract_enforcer::row_constraint_lock(
+                        self,
+                        &pending.collection,
+                    );
+                let _constraint_guard = constraint_lock.as_ref().map(|lock| lock.lock());
+                let topology_lock = self
+                    .index_store_ref()
+                    .collection_topology_lock(&pending.collection);
+                let _topology_guard = topology_lock.read();
+                {
+                    let _publication = store.vault_publication_lock.lock();
+                    let _ = self.index_store_ref().index_entity_delete(
+                        &pending.collection,
+                        pending.id,
+                        &pending.fields,
+                    );
+                    if let Some((prev_id, ref prev_fields)) = pending.keyed_previous_fields {
+                        let _ = self.index_store_ref().index_entity_insert(
+                            &pending.collection,
+                            prev_id,
+                            prev_fields,
+                        );
+                    }
+                    let _ = store.rollback_staged_keyed_row(
+                        &pending.collection,
+                        pending.id,
+                        pending.keyed_rollback_before.as_ref(),
+                    );
+                }
+                drop(_topology_guard);
+                drop(_constraint_guard);
+                if let Some(outbox) = pending.primary_outbox.take() {
+                    return self
+                        .finalize_staged_primary_outbox(outbox, Err(error))
+                        .map(|_| ());
+                }
+                return Err(RedDBError::Internal(error.to_string()));
+            }
+        }
+        let lsn = if let Some(outbox) = pending.primary_outbox.take() {
+            self.finalize_staged_primary_outbox(outbox, Ok(()))?
+        } else if let Some((cdc_lsn, last_lsn)) = pending.already_durable_primary.take() {
+            self.publish_staged_primary_outbox_already_durable(last_lsn)?;
+            cdc_lsn
+        } else {
+            self.cdc_emit_with_replaced_id(
+                crate::replication::cdc::ChangeOperation::Insert,
+                &pending.collection,
+                pending.id.raw(),
+                pending.cdc_item_kind,
+                pending.keyed_previous,
+            )?
+        };
+        if !pending.suppress_events {
+            self.emit_insert_events_for_collection(&pending.collection, &[pending.id], &[lsn])?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn emit_insert_events_for_collection(
         &self,
         collection: &str,

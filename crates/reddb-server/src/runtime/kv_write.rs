@@ -61,7 +61,7 @@ pub(super) fn create_returning_id(
             "collection contract changed during keyed replacement; retry the write".into(),
         ));
     }
-    let result = engine.apply(
+    let (result, pending) = engine.apply_with_deferred_wal(
         collection,
         vec![super::mutation::MutationRow {
             fields,
@@ -70,6 +70,9 @@ pub(super) fn create_returning_id(
             vector_links: Vec::new(),
         }],
     )?;
+    if let Some(pending) = pending {
+        runtime.complete_pending_keyed_commit(pending)?;
+    }
     Ok(result.ids[0])
 }
 

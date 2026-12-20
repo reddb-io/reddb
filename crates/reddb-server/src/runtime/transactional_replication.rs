@@ -584,7 +584,101 @@ impl RedDBRuntime {
             ownership_epoch: None,
         };
         self.capture_publication(&mut record);
+        self.enqueue_staged_single_primary_record(cdc_lsn, record, row_action.into_iter().collect())
+    }
 
+    /// Enqueue an unversioned autocommit Primary keyed write (brand-new KV
+    /// insert or atomic `[Delete(previous), Insert(entity_id)]` replacement +
+    /// optional metadata) together with its `RBO1` `Value::Blob` replication
+    /// outbox row and O(1) retired-outbox deletes as ONE atomic `TxCommitBatch`
+    /// (`B-48`).
+    ///
+    /// Caller MUST hold `store.vault_publication_lock` continuously from
+    /// `UnifiedStore::write_keyed_row_staged` through this call so no
+    /// checkpoint can observe the staged KV row without its matching outbox row.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn enqueue_autocommit_primary_keyed_outbox_with_actions(
+        &self,
+        collection: &str,
+        entity_id: EntityId,
+        entity_kind: &str,
+        entity_bytes: Vec<u8>,
+        metadata: Option<reddb_wire::replication::ChangeRecordJsonValue>,
+        replaced_id: Option<EntityId>,
+        staged_actions: Vec<StoreWalAction>,
+    ) -> RedDBResult<StagedPrimaryOutbox> {
+        let cdc_lsn = self.inner.cdc.emit(
+            ChangeOperation::Insert,
+            collection,
+            entity_id.raw(),
+            entity_kind,
+        );
+        self.invalidate_result_cache_for_table(collection);
+
+        let term = self.current_replication_term();
+        let timestamp = crate::utils::now_unix_millis();
+        let mut insert_record = ChangeRecord {
+            term,
+            lsn: cdc_lsn,
+            timestamp,
+            operation: ChangeOperation::Insert,
+            collection: collection.to_string(),
+            entity_id: entity_id.raw(),
+            entity_kind: entity_kind.to_string(),
+            entity_bytes: Some(entity_bytes),
+            metadata,
+            publication: None,
+            old_key: None,
+            refresh_records: None,
+            range_id: None,
+            ownership_epoch: None,
+        };
+        self.capture_publication(&mut insert_record);
+
+        // One source commit and one replica cursor for the entire keyed
+        // replacement. Encode both inner members in compact binary (`RCB1`) so
+        // KV overwrites avoid 2x JSON+hex bloat on Primary WAL, wire, and
+        // Replica `wal_stage.bin`.
+        let record = if let Some(previous) = replaced_id {
+            let deletion = ChangeRecord {
+                term,
+                lsn: cdc_lsn,
+                timestamp,
+                operation: ChangeOperation::Delete,
+                collection: collection.to_string(),
+                entity_id: previous.raw(),
+                entity_kind: entity_kind.to_string(),
+                entity_bytes: None,
+                metadata: None,
+                publication: None,
+                old_key: None,
+                refresh_records: None,
+                range_id: None,
+                ownership_epoch: None,
+            };
+            let mut envelope = ChangeRecord::for_refresh(
+                cdc_lsn,
+                timestamp,
+                "",
+                vec![deletion.encode_compact(), insert_record.encode_compact()],
+            )
+            .with_term(term);
+            envelope.operation = ChangeOperation::Transaction;
+            envelope.entity_kind = "transaction".into();
+            envelope
+        } else {
+            insert_record
+        };
+
+        self.enqueue_staged_single_primary_record(cdc_lsn, record, staged_actions)
+    }
+
+    fn enqueue_staged_single_primary_record(
+        &self,
+        cdc_lsn: u64,
+        mut record: ChangeRecord,
+        staged_actions: Vec<StoreWalAction>,
+    ) -> RedDBResult<StagedPrimaryOutbox> {
         let store = self.inner.db.snapshot().store();
         let _storage = store.vault_publication_lock.lock();
         let _publication = self.inner.logical_publication.lock();
@@ -678,8 +772,8 @@ impl RedDBRuntime {
             .map_err(|error| RedDBError::Internal(error.to_string()))?;
 
         let mut actions = DeferredStoreWalActions::default();
-        if let Some(row_action) = row_action {
-            actions.push(row_action);
+        for action in staged_actions {
+            actions.push(action);
         }
         actions.push(outbox_action);
         for delete_action in &retired_deletes {

@@ -1002,10 +1002,40 @@ impl LogicalChangeApplier {
             return Ok((0, None));
         };
         let position = range_fence.filter(|_| position).map(|range| range.range_id);
-        let enveloped = records.iter().any(|rec| {
-            rec.operation == ChangeOperation::Transaction || rec.operation.is_catalog_create()
+        let has_barrier_hook = {
+            #[cfg(test)]
+            {
+                self.metrics
+                    .transaction_member_barrier
+                    .lock()
+                    .expect("test barrier mutex")
+                    .is_some()
+            }
+            #[cfg(not(test))]
+            {
+                false
+            }
+        };
+        let has_catalog_envelope = records.iter().any(|rec| {
+            if rec.operation.is_catalog_create() {
+                return true;
+            }
+            if rec.operation == ChangeOperation::Transaction {
+                if rec.metadata.is_some() {
+                    return true;
+                }
+                return match rec.refresh_records.as_ref() {
+                    Some(encoded) if encoded.len() == 1 => ChangeRecord::decode(&encoded[0])
+                        .is_ok_and(|member| member.operation.is_catalog_create()),
+                    _ => false,
+                };
+            }
+            false
         });
-        if enveloped || (records.len() == 1 && position.is_none() && publish_progress.is_none()) {
+        if has_barrier_hook
+            || has_catalog_envelope
+            || (records.len() == 1 && position.is_none() && publish_progress.is_none())
+        {
             if let Some(range_id) = position {
                 // Each record below commits alone. Forget the position first,
                 // so a crash between two of them cannot leave it stale.
@@ -1115,9 +1145,35 @@ impl LogicalChangeApplier {
         let store = db.store();
         let last_rec = *to_apply.last().expect("non-empty batch");
         let last_hash = expected_hash.unwrap_or_else(|| record_payload_hash(last_rec));
-        let all_members_plain = to_apply.iter().all(|rec| {
-            rec.operation != ChangeOperation::Transaction && !rec.operation.is_catalog_create()
-        });
+        // Pre-validate and decode any plain DML `ChangeOperation::Transaction`
+        // envelopes (e.g., atomic KV replacements `[Delete(old), Insert(new)]`
+        // and multi-row `BEGIN..COMMIT` DML batches) before touching storage or
+        // WAL so an entire coalesced Stage-2 wave shares ONE `StoreWalCaptureGuard`
+        // and ONE `RRP1` stage-backed progress bookmark (`B-48`).
+        let mut decoded_txs: Vec<Option<Vec<ChangeRecord>>> = Vec::with_capacity(to_apply.len());
+        let mut all_members_plain = true;
+        for rec in &to_apply {
+            if rec.operation.is_catalog_create() {
+                all_members_plain = false;
+                decoded_txs.push(None);
+            } else if rec.operation == ChangeOperation::Transaction {
+                match Self::decode_plain_dml_transaction_members(&store, rec) {
+                    Ok(Some(members)) => decoded_txs.push(Some(members)),
+                    Ok(None) => {
+                        all_members_plain = false;
+                        decoded_txs.push(None);
+                    }
+                    Err(source) => {
+                        return Err(LogicalApplyError::Apply {
+                            lsn: rec.lsn,
+                            source,
+                        });
+                    }
+                }
+            } else {
+                decoded_txs.push(None);
+            }
+        }
         if all_members_plain {
             let runtime = db
                 .runtime
@@ -1125,8 +1181,16 @@ impl LogicalChangeApplier {
                 .and_then(crate::runtime::WeakRuntime::upgrade);
             let indexes = runtime.as_ref().map(|rt| rt.index_store_ref());
             let _publication = indexes.map(|idx| idx.begin_unscoped_indexed_mutation());
-            let mut collections: Vec<&str> =
-                to_apply.iter().map(|r| r.collection.as_str()).collect();
+            let mut collections: Vec<&str> = Vec::with_capacity(to_apply.len());
+            for (rec, tx_members) in to_apply.iter().zip(decoded_txs.iter()) {
+                if let Some(members) = tx_members {
+                    for member in members {
+                        collections.push(member.collection.as_str());
+                    }
+                } else {
+                    collections.push(rec.collection.as_str());
+                }
+            }
             collections.sort_unstable();
             collections.dedup();
             let topology: Vec<_> = indexes
@@ -1148,6 +1212,8 @@ impl LogicalChangeApplier {
                     )
                 })
                 .collect();
+            let snapshot_manager = store.snapshot_manager.get();
+            let mut tx_xids: Vec<u64> = Vec::new();
             let capture = crate::storage::unified::store::StoreWalCaptureGuard::begin(None);
             if let Some(rt) = &runtime {
                 for &coll in &collections {
@@ -1156,23 +1222,50 @@ impl LogicalChangeApplier {
             }
             let apply_res = (|| -> Result<(), LogicalApplyError> {
                 let mut ts_interner = crate::runtime::TimeseriesBatchInterner::default();
-                for rec in &to_apply {
-                    let has_idx = indexed_collections
-                        .binary_search_by_key(&rec.collection.as_str(), |(c, _)| *c)
-                        .map(|i| indexed_collections[i].1)
-                        .unwrap_or(false);
-                    Self::apply_member_inner(
-                        db,
-                        rec,
-                        &self.metrics,
-                        None,
-                        None,
-                        Some((runtime.as_ref(), has_idx, &mut ts_interner)),
-                    )
-                    .map_err(|source| LogicalApplyError::Apply {
-                        lsn: rec.lsn,
-                        source,
-                    })?;
+                for (rec, tx_members) in to_apply.iter().zip(decoded_txs.iter()) {
+                    if let Some(members) = tx_members {
+                        let tx_xid = snapshot_manager.map(|manager| manager.begin());
+                        if let Some(xid) = tx_xid {
+                            tx_xids.push(xid);
+                        }
+                        for member in members {
+                            let has_idx = indexed_collections
+                                .binary_search_by_key(&member.collection.as_str(), |(c, _)| *c)
+                                .map(|i| indexed_collections[i].1)
+                                .unwrap_or(false);
+                            Self::apply_member_inner(
+                                db,
+                                member,
+                                &self.metrics,
+                                tx_xid,
+                                None,
+                                Some((runtime.as_ref(), has_idx, &mut ts_interner)),
+                            )
+                            .map_err(|source| {
+                                LogicalApplyError::Apply {
+                                    lsn: rec.lsn,
+                                    source,
+                                }
+                            })?;
+                        }
+                    } else {
+                        let has_idx = indexed_collections
+                            .binary_search_by_key(&rec.collection.as_str(), |(c, _)| *c)
+                            .map(|i| indexed_collections[i].1)
+                            .unwrap_or(false);
+                        Self::apply_member_inner(
+                            db,
+                            rec,
+                            &self.metrics,
+                            None,
+                            None,
+                            Some((runtime.as_ref(), has_idx, &mut ts_interner)),
+                        )
+                        .map_err(|source| LogicalApplyError::Apply {
+                            lsn: rec.lsn,
+                            source,
+                        })?;
+                    }
                 }
                 if let Some(range_id) = position {
                     let cursor = last_rec.ownership_epoch.map(|epoch| RangeCursor {
@@ -1192,6 +1285,11 @@ impl LogicalChangeApplier {
             })();
             let wal_actions = capture.finish();
             if let Err(err) = apply_res {
+                if let Some(manager) = snapshot_manager {
+                    for xid in tx_xids {
+                        manager.rollback(xid);
+                    }
+                }
                 if let Some(rt) = &runtime {
                     for &coll in &collections {
                         rt.invalidate_result_cache_for_table(coll);
@@ -1200,10 +1298,22 @@ impl LogicalChangeApplier {
                 return Err(err);
             }
             if let Some(publish_progress) = publish_progress {
-                publish_progress(wal_actions).map_err(|source| LogicalApplyError::Apply {
-                    lsn: last_rec.lsn,
-                    source,
-                })?;
+                if let Err(source) = publish_progress(wal_actions) {
+                    if let Some(manager) = snapshot_manager {
+                        for xid in tx_xids {
+                            manager.rollback(xid);
+                        }
+                    }
+                    return Err(LogicalApplyError::Apply {
+                        lsn: last_rec.lsn,
+                        source,
+                    });
+                }
+                if let Some(manager) = snapshot_manager {
+                    for xid in tx_xids {
+                        manager.commit(xid);
+                    }
+                }
                 drop(_storage_publication);
                 drop(_topology);
                 drop(_publication);
@@ -1215,12 +1325,20 @@ impl LogicalChangeApplier {
                 self.publish_applied(last_rec, last_hash);
                 return Ok((to_apply.len(), None));
             }
-            let pending_wal = store
-                .enqueue_deferred_store_wal_actions(wal_actions)
-                .map_err(|error| LogicalApplyError::Apply {
-                    lsn: last_rec.lsn,
-                    source: RedDBError::Internal(error.to_string()),
-                })?;
+            let pending_wal = match store.enqueue_deferred_store_wal_actions(wal_actions) {
+                Ok(pending) => pending,
+                Err(error) => {
+                    if let Some(manager) = snapshot_manager {
+                        for xid in tx_xids {
+                            manager.rollback(xid);
+                        }
+                    }
+                    return Err(LogicalApplyError::Apply {
+                        lsn: last_rec.lsn,
+                        source: RedDBError::Internal(error.to_string()),
+                    });
+                }
+            };
             // Release `vault_publication_lock` and index topology guards before
             // awaiting the coalesced `WalDurableGrouped` fsync so concurrent
             // hot-mirror range streams and local owner writes share ONE fsync!
@@ -1228,12 +1346,23 @@ impl LogicalChangeApplier {
             drop(_topology);
             drop(_publication);
             if let Some((mut pending, fallback_actions)) = pending_wal {
-                store
-                    .complete_grouped_actions(&mut pending, &fallback_actions)
-                    .map_err(|error| LogicalApplyError::Apply {
+                if let Err(error) = store.complete_grouped_actions(&mut pending, &fallback_actions)
+                {
+                    if let Some(manager) = snapshot_manager {
+                        for xid in tx_xids {
+                            manager.rollback(xid);
+                        }
+                    }
+                    return Err(LogicalApplyError::Apply {
                         lsn: last_rec.lsn,
                         source: RedDBError::Internal(error.to_string()),
-                    })?;
+                    });
+                }
+            }
+            if let Some(manager) = snapshot_manager {
+                for xid in tx_xids {
+                    manager.commit(xid);
+                }
             }
             if let Some(rt) = &runtime {
                 for &coll in &collections {
@@ -1917,6 +2046,65 @@ impl LogicalChangeApplier {
             .records_applied_total
             .fetch_add(1, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Decode and fail-closed pre-validate a plain DML `Transaction` envelope
+    /// (`1..=65_536` members, `<= 16 MiB`, every member `Insert | Update |
+    /// Delete`). Returns `Ok(None)` for single-member catalog-create envelopes
+    /// so they stay on the barrier path.
+    fn decode_plain_dml_transaction_members(
+        store: &UnifiedStore,
+        record: &ChangeRecord,
+    ) -> RedDBResult<Option<Vec<ChangeRecord>>> {
+        let encoded = record
+            .refresh_records
+            .as_ref()
+            .ok_or_else(|| RedDBError::Internal("replication transaction has no members".into()))?;
+        if encoded.is_empty()
+            || encoded.len() > 65_536
+            || encoded.iter().map(Vec::len).sum::<usize>() > 16 * 1024 * 1024
+        {
+            return Err(RedDBError::InvalidOperation(
+                "invalid replication transaction size".into(),
+            ));
+        }
+        let members = encoded
+            .iter()
+            .map(|bytes| ChangeRecord::decode(bytes))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(RedDBError::Internal)?;
+        if let [member] = members.as_slice() {
+            if member.operation.is_catalog_create() {
+                return Ok(None);
+            }
+        }
+        for member in &members {
+            if !matches!(
+                member.operation,
+                ChangeOperation::Insert | ChangeOperation::Update | ChangeOperation::Delete
+            ) {
+                return Err(RedDBError::InvalidOperation(
+                    "unsupported replication transaction member".into(),
+                ));
+            }
+            if let Some(bytes) = &member.entity_bytes {
+                let entity = UnifiedStore::deserialize_entity(bytes, store.format_version())
+                    .map_err(|error| RedDBError::Internal(error.to_string()))?;
+                if entity.id.raw() != member.entity_id {
+                    return Err(RedDBError::Internal(
+                        "replication member identity mismatch".into(),
+                    ));
+                }
+            } else if member.operation != ChangeOperation::Delete {
+                return Err(RedDBError::Internal(
+                    "replication member missing entity".into(),
+                ));
+            }
+            if let Some(metadata) = &member.metadata {
+                metadata_from_json(&wire_json_to_server_json(metadata))?;
+            }
+        }
+        Ok(Some(members))
     }
 
     fn apply_transaction(
@@ -3306,6 +3494,164 @@ mod tests {
                 .records
                 .len(),
             64
+        );
+    }
+
+    #[test]
+    fn b48_batched_dml_transactions_coalesce_in_single_wave_and_rollback_cleanly() {
+        let replica = crate::RedDBRuntime::with_options(
+            crate::RedDBOptions::in_memory()
+                .with_replication(crate::replication::ReplicationConfig::replica(
+                    "http://127.0.0.1:1",
+                ))
+                .with_replica_loop_enabled(false),
+        )
+        .expect("replica");
+
+        let make_kv_insert = |lsn: u64, entity_id: u64, key: &str, val: &str| {
+            let mut entity = UnifiedEntity::new(
+                EntityId::new(entity_id),
+                EntityKind::TableRow {
+                    table: Arc::from("cache"),
+                    row_id: entity_id,
+                },
+                EntityData::Row(RowData::with_names(
+                    vec![Value::text(key), Value::text(val)],
+                    vec!["key".into(), "value".into()],
+                )),
+            );
+            entity.created_at = 100 + lsn;
+            entity.updated_at = 100 + lsn;
+            entity.sequence_id = lsn;
+            change_record_from_entity(
+                lsn,
+                100 + lsn,
+                ChangeOperation::Insert,
+                "cache",
+                "kv",
+                &entity,
+                replica.db().store().format_version(),
+                None,
+            )
+        };
+        let make_compact_kv_replace = |lsn: u64, old_id: u64, new_id: u64, key: &str, val: &str| {
+            let del = delete_record(lsn, "cache", old_id);
+            let ins = make_kv_insert(lsn, new_id, key, val);
+            let mut env = ChangeRecord::for_refresh(
+                lsn,
+                100 + lsn,
+                "",
+                vec![del.encode_compact(), ins.encode_compact()],
+            );
+            env.operation = ChangeOperation::Transaction;
+            env.entity_kind = "transaction".into();
+            env
+        };
+
+        // Seed `cache.alpha = 'v0'` at LSN 1 on the replica (creating collection `cache`).
+        let applier = LogicalChangeApplier::new(0);
+        let seed_id = 400u64;
+        applier
+            .apply(
+                replica.db().as_ref(),
+                &make_kv_insert(1, seed_id, "alpha", "v0"),
+                ApplyMode::Replica,
+            )
+            .expect("seed insert applies");
+        assert_eq!(
+            replica
+                .execute_query("KV GET cache.alpha")
+                .expect("read seed")
+                .result
+                .records[0]
+                .get("value"),
+            Some(&Value::text("v0"))
+        );
+
+        // Wave combines a plain Insert (LSN 2) and two compact KV replacement
+        // Transaction envelopes (LSN 3 & 4) overwriting the same key twice in
+        // ONE coalesced wave.
+        let wave = vec![
+            make_kv_insert(2, 500, "beta", "b0"),
+            make_compact_kv_replace(3, seed_id, 501, "alpha", "v1"),
+            make_compact_kv_replace(4, 501, 502, "alpha", "v2"),
+        ];
+
+        // 1. Failing `publish_progress` must roll back all transaction XIDs so
+        //    replica MVCC readers still observe `'v0'` and LSN stays at 1.
+        let mut fail_progress = |_actions: crate::storage::unified::DeferredStoreWalActions| {
+            Err(RedDBError::Internal("injected progress failure".into()))
+        };
+        let err = applier.apply_replica_batch_with_progress(
+            replica.db().as_ref(),
+            &wave,
+            None,
+            Some(&mut fail_progress as &mut ReplicaProgressPublisher<'_>),
+        );
+        assert!(err.is_err());
+        assert_eq!(applier.last_applied_lsn(), 1);
+        assert_eq!(
+            replica
+                .execute_query("KV GET cache.alpha")
+                .expect("read after rollback")
+                .result
+                .records[0]
+                .get("value"),
+            Some(&Value::text("v0")),
+            "failed wave must roll back transaction XIDs and preserve prior live value"
+        );
+
+        // 2. Retrying the exact same wave must invoke `publish_progress` ONCE
+        //    for all 3 records and converge to `alpha='v2'`, `beta='b0'`.
+        let mut publish_calls = 0usize;
+        let mut ok_progress = |actions: crate::storage::unified::DeferredStoreWalActions| {
+            publish_calls += 1;
+            replica
+                .db()
+                .store()
+                .append_deferred_store_wal_actions(actions)
+                .map_err(|e| RedDBError::Internal(e.to_string()))
+        };
+        let applied = applier
+            .apply_replica_batch_with_progress(
+                replica.db().as_ref(),
+                &wave,
+                None,
+                Some(&mut ok_progress as &mut ReplicaProgressPublisher<'_>),
+            )
+            .expect("retry wave succeeds");
+        assert_eq!(applied, 3);
+        assert_eq!(
+            publish_calls, 1,
+            "plain DML transactions must share ONE progress publication per wave"
+        );
+        assert_eq!(applier.last_applied_lsn(), 4);
+        assert_eq!(
+            replica
+                .execute_query("KV GET cache.alpha")
+                .expect("read alpha")
+                .result
+                .records[0]
+                .get("value"),
+            Some(&Value::text("v2"))
+        );
+        assert_eq!(
+            replica
+                .execute_query("KV GET cache.beta")
+                .expect("read beta")
+                .result
+                .records[0]
+                .get("value"),
+            Some(&Value::text("b0"))
+        );
+        assert_eq!(
+            replica
+                .execute_query("SELECT key, value FROM cache")
+                .expect("select live cache rows")
+                .result
+                .records
+                .len(),
+            2
         );
     }
 }
