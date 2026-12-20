@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.62.15
+
+### Patch Changes
+
+- [#3619](https://github.com/reddb-io/reddb/pull/3619) [`fbc5952`](https://github.com/reddb-io/reddb/commit/fbc595226052e79985823647ed8a6ca09e9ee979) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Bound untracked memory growth on native KV workloads under bounded disk residency (`B-46`): enforce a budget-scaled byte ceiling (and allocator-pressure retargeting) on retained KV watch payloads in `CdcBuffer`, bypass `PlanCache` for keyed KV/VAULT DSL statements and large mutations so payloads are not retained across 1,000 cached plans, shed resident `KvTagIndex` entries once a bounded KV collection is disk-backed, invoke `checkpoint_before_statement()` across fast-path and direct `KvAtomicOps` writes, and avoid redundant post-write entity clones on non-versioned KV puts.
+
+- [#3621](https://github.com/reddb-io/reddb/pull/3621) [`c7b77e9`](https://github.com/reddb-io/reddb/commit/c7b77e96d4e32b4dd74489f071ad0c98472a08b1) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Fix vector metadata reads, filtering, RLS, IVF search, and clustering after checkpoint and cold reopen on paged collections (`B-50`), and persist vector/document metadata atomically in a single WAL record during `insert_auto_with_metadata`.
+
+- [#3623](https://github.com/reddb-io/reddb/pull/3623) [`f770643`](https://github.com/reddb-io/reddb/commit/f770643dff4cb7416e978a7087086cb1818bba88) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Accelerate paged `RDOC` document scans and aggregations (`B-42`) with zero-copy borrowed leaf-batched V14 envelope parsing, single-pass last-wins field resolution, and morsel-parallel scan/aggregate execution over verified resident pages without cloning 16 KiB pages or re-serializing document bodies before predicate filtering.
+
+- [#3618](https://github.com/reddb-io/reddb/pull/3618) [`8225022`](https://github.com/reddb-io/reddb/commit/8225022dd58e8d933f3edf1ffb12cbee617e706e) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Unify the `reddb-ffi` SQL transaction connection ID and lock with `primary_session` so `BEGIN` / `ROLLBACK` / `COMMIT` transactions interoperate consistently with `sync.row.v1`, `query.open`, `tx.*`, `get`, `insert`, `reddb_exec`, and prepared statements while preserving concurrent lock-free autocommit execution.
+
+- [#3622](https://github.com/reddb-io/reddb/pull/3622) [`da870c5`](https://github.com/reddb-io/reddb/commit/da870c5cf4ab701e5b4cd01a2b559854e9cf8964) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Fuse unversioned Native KV writes (inserts, overwrites, `KV INCR`, and `KV CAS`) with their Primary replication outbox into a single `.rdb` WAL `TxCommitBatch` (dropping `vault_publication_lock` before awaiting `fdatasync`, compacting inner `[Delete, Insert]` transaction members with `RCB1` binary framing, and avoiding redundant per-op pager page flushes under `DurabilityMode::Strict` WAL-backed stores) and route non-catalog DML `ChangeOperation::Transaction` envelopes through the Replica WAL-first `wal_stage.bin` + batched Stage-2 `RRP1` progress path so KV overwrites no longer trigger per-op relay segment creation or O(N^2) manifest rewrites.
+
+- [#3617](https://github.com/reddb-io/reddb/pull/3617) [`9dd0224`](https://github.com/reddb-io/reddb/commit/9dd02245df27b7499518c4c87a6cc644bb53705a) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Re-dial replica gRPC channels with fresh DNS resolution and bounded TCP/HTTP2 keepalives on primary disconnects (`B-49`), propagate refreshed channels to `observe_volumes`, and reconcile `pending_ack_lsn` immediately upon reconnect so synchronous `1P+NR` replication recovers automatically across Kubernetes StatefulSet Pod IP rotations without restarting replicas.
+
+- [#3620](https://github.com/reddb-io/reddb/pull/3620) [`e1b84d4`](https://github.com/reddb-io/reddb/commit/e1b84d46895cfdf29fa59e77e45094d706ea0b39) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Fix `SEARCH SPATIAL BBOX`, `RADIUS`, `WITHIN POLYGON`, and `NEAREST` silently missing paged-out B-tree rows after cold reopen (`B-52`): update `scan_collection_with_candidates` to fetch selective H3 candidate IDs directly across resident overlay and paged backing in ascending `EntityId` order and stream full scans through `SegmentManager::try_for_each_entity`, and resolve document `RDOC` spatial columns in `h3_nearest_candidate_ids`.
+
 ## 1.62.14
 
 ### Patch Changes
