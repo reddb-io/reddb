@@ -3,7 +3,26 @@
 //! can leave unused pages in malloc arenas after its budget charge is released.
 use super::RedDBRuntime;
 use crate::storage::memory_pools::MemoryPool;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+
+static ALLOCATOR_TRIM_HOOK: OnceLock<fn()> = OnceLock::new();
+
+/// Register a process-global allocator trim callback (e.g. `mi_collect(true)`
+/// when the binary installs `mimalloc` as its `#[global_allocator]`).
+///
+/// Invoked under cgroup/memory pressure and after memory-pressure checkpoints
+/// so static `musl` + `mimalloc` builds return freed arena pages to the OS
+/// instead of letting unused allocator slabs trigger container OOM (`B-46b`).
+pub fn register_allocator_trim_hook(hook: fn()) {
+    let _ = ALLOCATOR_TRIM_HOOK.set(hook);
+}
+
+/// Immediately nudge the active allocator to release unused pages after a
+/// memory-pressure checkpoint freed resident segments (`B-46b`).
+pub(super) fn release_unused_pages_now(used: u64, limit: u64) {
+    release_unused_pages(used, limit);
+}
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(5);
 const PROACTIVE_CHECKPOINT_MIN_COOLDOWN: Duration = Duration::from_secs(15);
@@ -150,6 +169,7 @@ impl AllocatorPressure {
                     Ok(true) => {
                         let elapsed = started.elapsed();
                         runtime.refresh_memory_accounting();
+                        release_unused_pages(accounting.total_used_bytes(), total_budget);
                         let after_pool_bytes = accounting
                             .used_bytes(MemoryPool::SegmentArena)
                             .saturating_add(accounting.used_bytes(MemoryPool::IndexMemory));
@@ -183,6 +203,7 @@ impl AllocatorPressure {
                     Ok(true) => {
                         let elapsed = started.elapsed();
                         runtime.refresh_memory_accounting();
+                        release_unused_pages(accounting.total_used_bytes(), total_budget);
                         let after_pool_bytes = accounting
                             .used_bytes(MemoryPool::SegmentArena)
                             .saturating_add(accounting.used_bytes(MemoryPool::IndexMemory));
@@ -422,20 +443,40 @@ fn read_usage(directory: &std::path::Path) -> Option<(u64, u64)> {
     (limit > 0).then_some((used.saturating_sub(inactive), limit))
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn release_unused_pages(used: u64, limit: u64) {
-    let started = Instant::now();
-    // SAFETY: GNU malloc_trim is thread-safe, takes no pointers and releases
-    // only free allocator pages. Live storage and query allocations stay owned.
-    let released = unsafe { libc::malloc_trim(0) };
-    if released != 0 {
+    let _ = release_unused_pages_with(used, limit, ALLOCATOR_TRIM_HOOK.get().copied());
+}
+
+fn release_unused_pages_with(used: u64, limit: u64, hook: Option<fn()>) -> bool {
+    if let Some(trim) = hook {
+        let started = Instant::now();
+        trim();
         tracing::debug!(
             used,
             limit,
             elapsed_us = started.elapsed().as_micros(),
-            "returned unused allocator pages under cgroup pressure"
+            "returned unused allocator pages via registered trim hook"
         );
+        return true;
     }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        let started = Instant::now();
+        // SAFETY: GNU malloc_trim is thread-safe, takes no pointers and releases
+        // only free allocator pages. Live storage and query allocations stay owned.
+        let released = unsafe { libc::malloc_trim(0) };
+        if released != 0 {
+            tracing::debug!(
+                used,
+                limit,
+                elapsed_us = started.elapsed().as_micros(),
+                "returned unused allocator pages under cgroup pressure"
+            );
+            return true;
+        }
+    }
+    let _ = (used, limit);
+    false
 }
 
 #[cfg(target_os = "linux")]
@@ -483,9 +524,6 @@ fn cgroup_usage() -> Option<(u64, u64)> {
 fn cgroup_workingset_refault_file() -> Option<u64> {
     None
 }
-
-#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
-fn release_unused_pages(_used: u64, _limit: u64) {}
 
 #[cfg(test)]
 mod tests {
@@ -744,5 +782,18 @@ mod tests {
 
         pool.retire_tile(live_tile);
         pool.drain_all_unpinned();
+    }
+
+    #[test]
+    fn b46b_registered_allocator_trim_hook_dispatches_on_all_targets() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn test_trim() {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+        }
+
+        let before = CALLS.load(Ordering::SeqCst);
+        assert!(release_unused_pages_with(128, 256, Some(test_trim)));
+        assert_eq!(CALLS.load(Ordering::SeqCst), before + 1);
     }
 }

@@ -187,14 +187,14 @@ pub use crate::physical::{
 pub use crate::replication::{ReplicationConfig, ReplicationRole};
 pub use crate::runtime::impl_ephemeral::{EphemeralError, EphemeralTable, POSITIONAL_ALIAS};
 pub use crate::runtime::{
-    ConnectionPoolConfig, RedDBRuntime, RuntimeConnection, RuntimeFilter, RuntimeFilterValue,
-    RuntimeGraphCentralityAlgorithm, RuntimeGraphCentralityResult, RuntimeGraphCentralityScore,
-    RuntimeGraphClusteringResult, RuntimeGraphCommunity, RuntimeGraphCommunityAlgorithm,
-    RuntimeGraphCommunityResult, RuntimeGraphComponent, RuntimeGraphComponentsMode,
-    RuntimeGraphComponentsResult, RuntimeGraphCyclesResult, RuntimeGraphDegreeScore,
-    RuntimeGraphDirection, RuntimeGraphEdge, RuntimeGraphHitsResult,
-    RuntimeGraphNeighborhoodResult, RuntimeGraphNode, RuntimeGraphPath, RuntimeGraphPathAlgorithm,
-    RuntimeGraphPathResult, RuntimeGraphPattern, RuntimeGraphProjection,
+    register_allocator_trim_hook, ConnectionPoolConfig, RedDBRuntime, RuntimeConnection,
+    RuntimeFilter, RuntimeFilterValue, RuntimeGraphCentralityAlgorithm,
+    RuntimeGraphCentralityResult, RuntimeGraphCentralityScore, RuntimeGraphClusteringResult,
+    RuntimeGraphCommunity, RuntimeGraphCommunityAlgorithm, RuntimeGraphCommunityResult,
+    RuntimeGraphComponent, RuntimeGraphComponentsMode, RuntimeGraphComponentsResult,
+    RuntimeGraphCyclesResult, RuntimeGraphDegreeScore, RuntimeGraphDirection, RuntimeGraphEdge,
+    RuntimeGraphHitsResult, RuntimeGraphNeighborhoodResult, RuntimeGraphNode, RuntimeGraphPath,
+    RuntimeGraphPathAlgorithm, RuntimeGraphPathResult, RuntimeGraphPattern, RuntimeGraphProjection,
     RuntimeGraphTopologicalSortResult, RuntimeGraphTraversalResult, RuntimeGraphTraversalStrategy,
     RuntimeGraphVisit, RuntimeIvfMatch, RuntimeIvfSearchResult, RuntimeQueryResult,
     RuntimeQueryWeights, RuntimeStats, ScanCursor, ScanPage,

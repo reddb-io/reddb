@@ -5899,6 +5899,176 @@ mod tests {
             assert_eq!(tags, vec!["env:prod", "shard:s6"]);
         }
     }
+
+    #[test]
+    fn b46b_kv_gt_ram_txn_batch_insert_pages_under_memory_cap() {
+        fn incompressible_hex_8k(seed: usize) -> String {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let mut x = (seed as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD1B5_4A32_D192_ED03;
+            let mut out = String::with_capacity(8192);
+            for _ in 0..512 {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let mut v = x;
+                for _ in 0..16 {
+                    out.push(HEX[(v & 0xF) as usize] as char);
+                    v >>= 4;
+                }
+            }
+            out
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("kv_gt_ram_txn.rdb");
+        // 64 MiB budget (resident_max = 25.6 MiB, threshold = 19.2 MiB):
+        // 128 batches x 64 keys x 8 KiB = 64 MiB raw (> 2.5x resident_max, 1x full budget)
+        // Mirrors the exact BEGIN -> INSERT INTO bench_kv KV (64 x 8 KiB) -> COMMIT shape.
+        let budget = 64 * 1024 * 1024u64;
+        let mut opts = RedDBOptions::persistent(&path)
+            .with_memory_budget(budget)
+            .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
+        opts.group_commit.window_us_override = Some(0);
+        let mut runtime = RedDBRuntime::with_options(opts.clone()).expect("runtime");
+        // Stop background maintenance/pressure threads so the test proves
+        // foreground transaction-boundary (`COMMIT`/`BEGIN`) residency eviction
+        // works strictly without relying on the 5 s `AllocatorPressure` timer.
+        runtime.stop_background_tasks_for_test();
+        let store = runtime.db().store();
+        assert!(store.is_paged());
+        let resident_max = store
+            .config()
+            .resident_memory_bytes_max
+            .expect("automatic disk residency active");
+
+        runtime
+            .execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .expect("disable result cache");
+        runtime
+            .execute_query("CREATE KV IF NOT EXISTS bench_kv")
+            .expect("create kv");
+
+        let batches = 128usize;
+        let batch_size = 64usize;
+        let mut peak_segment_bytes = 0u64;
+        let mut peak_live_segment_bytes = 0u64;
+        let mut peak_total_bytes = 0u64;
+        let mut plan_cache_after_batch0 = 0usize;
+        let mut sql = String::with_capacity(batch_size * 8300 + 128);
+        for batch in 0..batches {
+            runtime.execute_query("BEGIN").expect("begin");
+            sql.clear();
+            sql.push_str("INSERT INTO bench_kv KV (key, value) VALUES ");
+            for j in 0..batch_size {
+                if j > 0 {
+                    sql.push(',');
+                }
+                let id = batch * batch_size + j + 1;
+                let val = incompressible_hex_8k(id);
+                use std::fmt::Write as _;
+                let _ = write!(&mut sql, "('g_{id:06}','{val}')");
+            }
+            runtime
+                .execute_query(&sql)
+                .unwrap_or_else(|err| panic!("batch {batch} insert failed: {err}"));
+            runtime.execute_query("COMMIT").expect("commit");
+            if batch == 0 {
+                plan_cache_after_batch0 = runtime.inner.query_cache.read().stats().size;
+            }
+
+            let live_seg = store.segment_memory_bytes();
+            let acc = runtime.memory_accounting();
+            let seg = acc.used_bytes(crate::storage::memory_pools::MemoryPool::SegmentArena);
+            let page = acc.used_bytes(crate::storage::memory_pools::MemoryPool::PageCache);
+            let total = acc.total_used_bytes();
+            peak_segment_bytes = peak_segment_bytes.max(seg);
+            peak_live_segment_bytes = peak_live_segment_bytes.max(live_seg);
+            peak_total_bytes = peak_total_bytes.max(total);
+            if (batch + 1) % 32 == 0 || batch + 1 == batches {
+                let backed = store
+                    .get_collection("bench_kv")
+                    .is_some_and(|m| m.has_backing());
+                eprintln!(
+                    "b46b batch={} keys={} backed={} live_seg_mib={:.2} seg_mib={:.2} page_mib={:.2} total_mib={:.2} resident_max_mib={:.2} plan_cache={}",
+                    batch + 1,
+                    (batch + 1) * batch_size,
+                    backed,
+                    live_seg as f64 / (1024.0 * 1024.0),
+                    seg as f64 / (1024.0 * 1024.0),
+                    page as f64 / (1024.0 * 1024.0),
+                    total as f64 / (1024.0 * 1024.0),
+                    resident_max as f64 / (1024.0 * 1024.0),
+                    runtime.inner.query_cache.read().stats().size,
+                );
+            }
+        }
+
+        let mgr = store.get_collection("bench_kv").expect("bench_kv");
+        assert!(
+            mgr.has_backing(),
+            "KV collection loaded via BEGIN/INSERT/COMMIT must page to disk before blowing SegmentArena (peak_live_segment_bytes={peak_live_segment_bytes}, peak_segment_bytes={peak_segment_bytes}, resident_max={resident_max})"
+        );
+        assert!(
+            peak_live_segment_bytes <= resident_max,
+            "live SegmentArena peak {peak_live_segment_bytes} exceeded resident_max {resident_max}"
+        );
+        assert!(
+            peak_segment_bytes <= resident_max,
+            "SegmentArena peak {peak_segment_bytes} exceeded resident_max {resident_max}"
+        );
+        assert!(
+            peak_total_bytes <= budget,
+            "total_used peak {peak_total_bytes} exceeded budget {budget}"
+        );
+        // Only the 4 tiny control statements (`SET CONFIG`, `CREATE KV`, `BEGIN`,
+        // `COMMIT`) may enter the plan cache; zero oversized bulk INSERTs may grow it.
+        let plan_cache_final = runtime.inner.query_cache.read().stats().size;
+        assert!(
+            plan_cache_final <= 4 && plan_cache_final == plan_cache_after_batch0,
+            "plan cache grew across bulk KV inserts: after_batch0={plan_cache_after_batch0}, final={plan_cache_final}"
+        );
+
+        // Verify both early (paged-out) and late (overlay/paged) keys read back
+        // intact live AND after cold reopen, with a clean pager scrub.
+        for sample_id in [1usize, 1024, 4096, batches * batch_size] {
+            let key = format!("g_{sample_id:06}");
+            let expected = Value::text(incompressible_hex_8k(sample_id));
+            let actual = runtime
+                .get_kv("bench_kv", &key)
+                .expect("live get_kv")
+                .expect("key present live")
+                .0;
+            assert_eq!(actual, expected, "live mismatch for {key}");
+        }
+
+        drop(mgr);
+        drop(store);
+        runtime.checkpoint().expect("final checkpoint");
+        runtime.graceful_shutdown(true).expect("graceful shutdown");
+        drop(runtime);
+
+        let scrub = crate::storage::compact::scrub_paged(&path).expect("scrub paged");
+        assert!(
+            scrub.trees.findings.is_empty(),
+            "scrub findings: {:?}",
+            scrub.trees.findings
+        );
+        assert!(scrub.assets_verified);
+        assert_eq!(scrub.unclassified_pages, 0);
+
+        let reopened = RedDBRuntime::with_options(opts).expect("reopen runtime");
+        for sample_id in [1usize, 1024, 4096, batches * batch_size] {
+            let key = format!("g_{sample_id:06}");
+            let expected = Value::text(incompressible_hex_8k(sample_id));
+            let actual = reopened
+                .get_kv("bench_kv", &key)
+                .expect("reopened get_kv")
+                .expect("key present after reopen")
+                .0;
+            assert_eq!(actual, expected, "reopened mismatch for {key}");
+        }
+        reopened.graceful_shutdown(true).expect("reopened shutdown");
+    }
 }
 
 /// Under bounded disk residency, once a KV collection has paged backing on
