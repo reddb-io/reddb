@@ -15,7 +15,10 @@ const STAGE_RELAY_BOOKMARK_MAGIC: &[u8; 4] = b"RRP1";
 const STAGE_RELAY_BOOKMARK_LEN: usize = 56;
 const REPLICA_STAGE_WAL_MAGIC: &[u8; 4] = b"RRW1";
 const REPLICA_STAGE_WAL_HEADER_LEN: usize = 28;
-const REPLICA_STAGE_WAL_INITIAL_PREALLOC_BYTES: u64 = 2 * 1024 * 1024;
+/// Preallocated staging ring extent (`4 MiB` — comfortably covers a full
+/// 10,000-row / ~3 MiB bulk burst without extending ext4 `i_size` or triggering
+/// journal metadata commits, while steady-state rewinds at `2 MiB`, `B-39`).
+const REPLICA_STAGE_WAL_INITIAL_PREALLOC_BYTES: u64 = 4 * 1024 * 1024;
 const REPLICA_STAGE_WAL_RESET_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Compact 56-byte immutable pointer stored in `replication.relay.pending.<id>`
@@ -101,6 +104,11 @@ impl StageRelayBookmark {
 /// frames before opening reads or promoting the replica.
 pub(super) struct ReplicaStageWal {
     file: std::fs::File,
+    /// True on Linux ext4/XFS filesystems where `O_DSYNC` FUA write-through is
+    /// safe (`FsProfile::fua_write_through_safe`), turning `seek + write_all +
+    /// fdatasync` (3 syscalls) into ONE `pwrite` (`write_all_at`) FUA syscall
+    /// for in-place overwrites within `preallocated_bytes` (`B-39`).
+    write_through: bool,
     scratch: Vec<u8>,
     write_offset: u64,
     preallocated_bytes: u64,
@@ -181,7 +189,9 @@ fn zero_fill_file_to(file: &mut std::fs::File, target_len: u64) -> std::io::Resu
         file.write_all(&ZERO_CHUNK[..to_write])?;
         remaining -= to_write as u64;
     }
-    file.sync_data()?;
+    // Persist both zero-filled extents AND updated `i_size` before switching to
+    // `O_DSYNC` in-place overwrites so ext4/XFS never needs journal commits.
+    file.sync_all()?;
     Ok(target_len)
 }
 
@@ -212,8 +222,27 @@ impl ReplicaStageWal {
             };
             (valid_end, prealloc)
         };
+        #[cfg(target_os = "linux")]
+        let (file, write_through) =
+            if reddb_file::FsProfile::probe_path(path).fua_write_through_safe {
+                use std::os::unix::fs::OpenOptionsExt;
+                match std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(libc::O_DSYNC)
+                    .open(path)
+                {
+                    Ok(wt) => (wt, true),
+                    Err(_) => (file, false),
+                }
+            } else {
+                (file, false)
+            };
+        #[cfg(not(target_os = "linux"))]
+        let write_through = false;
         Ok(Self {
             file,
+            write_through,
             scratch: Vec::with_capacity(16 * 1024),
             write_offset,
             preallocated_bytes,
@@ -221,15 +250,13 @@ impl ReplicaStageWal {
         })
     }
 
-    /// Append CRC32-framed `RRW1` records in-place and `sync_data()`.
+    /// Append CRC32-framed `RRW1` records in-place and make them durable.
     /// Returns `(batch_max_lsn, stage_start_offset, stage_end_offset)` so Stage 2
     /// can emit an O(1) 56-byte `RRP1` bookmark into these immutable bytes.
     pub(super) fn append_batch_and_sync(
         &mut self,
         records: &[(u64, u64, &[u8])],
     ) -> std::io::Result<(u64, u64, u64)> {
-        use std::io::{Seek, Write};
-
         if records.is_empty() {
             return Ok((self.max_staged_lsn, self.write_offset, self.write_offset));
         }
@@ -268,15 +295,42 @@ impl ReplicaStageWal {
         }
         let payload_written = self.scratch.len() as u64;
         // Trailing 4 zero bytes terminate recovery scans inside the preallocated ring
-        // in the same `write_all` + `sync_data` syscall.
+        // in the same `pwrite` / `write_all` syscall.
         self.scratch.extend_from_slice(&[0u8; 4]);
         let start_offset = self.write_offset;
         let end_offset = start_offset.saturating_add(payload_written);
-        self.file.seek(std::io::SeekFrom::Start(start_offset))?;
-        self.file.write_all(&self.scratch)?;
-        self.file.sync_data()?;
+        let extends_file = end_offset.saturating_add(4) > self.preallocated_bytes;
+        #[cfg(target_os = "linux")]
+        if self.write_through {
+            use std::os::unix::fs::FileExt;
+            self.file.write_all_at(&self.scratch, start_offset)?;
+            if extends_file {
+                self.file.sync_all()?;
+            }
+        } else {
+            use std::io::{Seek, Write};
+            self.file.seek(std::io::SeekFrom::Start(start_offset))?;
+            self.file.write_all(&self.scratch)?;
+            if extends_file {
+                self.file.sync_all()?;
+            } else {
+                self.file.sync_data()?;
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            use std::io::{Seek, Write};
+            let _ = self.write_through;
+            self.file.seek(std::io::SeekFrom::Start(start_offset))?;
+            self.file.write_all(&self.scratch)?;
+            if extends_file {
+                self.file.sync_all()?;
+            } else {
+                self.file.sync_data()?;
+            }
+        }
         self.write_offset = end_offset;
-        if end_offset.saturating_add(4) > self.preallocated_bytes {
+        if extends_file {
             self.preallocated_bytes = end_offset.saturating_add(4);
         }
         self.max_staged_lsn = batch_max;

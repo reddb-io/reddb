@@ -23,9 +23,36 @@
 //! durable, but the requested replica threshold was not confirmed.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+static COMMIT_WAITER_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+#[inline]
+fn commit_waiter_monotonic_ns(now: Instant) -> u64 {
+    let epoch = *COMMIT_WAITER_EPOCH.get_or_init(Instant::now);
+    now.saturating_duration_since(epoch)
+        .as_nanos()
+        .min((u64::MAX - 1) as u128) as u64
+        + 1
+}
+
+/// Hold window for concurrent synchronous-replication writer width across the
+/// short RedWire/HTTP client turnaround between Wave N's ACK wakeup and Wave
+/// N+1's arrival at Primary `.rdb` WAL (`B-39`).
+const SYNC_BURST_HOLD_NS: u64 = 15_000_000; // 15 ms
+const MAX_SYNC_COALESCE_TARGET: usize = 8;
+
+struct ActiveWaiterGuard<'a> {
+    counter: &'a AtomicUsize,
+}
+
+impl Drop for ActiveWaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 #[derive(Debug, Default)]
 struct State {
@@ -59,6 +86,18 @@ pub struct CommitWaiter {
     state: Mutex<State>,
     cond: Condvar,
     metrics: CommitWaiterMetrics,
+    /// Exact count of writer threads currently parked inside `await_acks`
+    /// (`required > 0`). Lock-free so Primary WAL group commit can observe
+    /// concurrent `ack_n` writers that have already left `WalLaneQueue` (`B-39`).
+    active_waiters: AtomicUsize,
+    /// Recent peak concurrent `ack_n` writer count (`1` when serial/idle).
+    recent_peak_writers: AtomicUsize,
+    /// Consecutive solitary Primary flushes observed with `active_waiters == 0`,
+    /// snapping back to `1` (`0 µs` linger) within 2 serial writes when a burst ends.
+    solitary_flushes: AtomicUsize,
+    /// Monotonic ns timestamp (+1 offset) until which `recent_peak_writers` stays
+    /// valid across the client turnaround gap after a coalesced ACK wakeup.
+    burst_until_ns: AtomicU64,
 }
 
 impl Default for CommitWaiter {
@@ -67,6 +106,10 @@ impl Default for CommitWaiter {
             state: Mutex::new(State::default()),
             cond: Condvar::new(),
             metrics: CommitWaiterMetrics::default(),
+            active_waiters: AtomicUsize::new(0),
+            recent_peak_writers: AtomicUsize::new(1),
+            solitary_flushes: AtomicUsize::new(0),
+            burst_until_ns: AtomicU64::new(0),
         }
     }
 }
@@ -99,14 +142,87 @@ impl CommitWaiter {
         rx
     }
 
+    /// Current number of writer threads blocked in `await_acks` (`required > 0`).
+    #[inline]
+    pub fn active_waiters(&self) -> usize {
+        self.active_waiters.load(Ordering::Acquire)
+    }
+
+    /// Compute the desired Primary `.rdb` WAL group-commit wave width (`1..=8`)
+    /// for a synchronous `1P+2R` commit (`B-39`).
+    ///
+    /// - Returns `1` (`0 µs` linger) for solitary/serial writers.
+    /// - Returns `2..=8` when concurrent `ack_n` writers are active (either
+    ///   parked in `await_acks`, staged in `pending_outbox_lsns`, or returning
+    ///   from a coalesced ACK wakeup within the 15 ms burst window).
+    pub(crate) fn sync_coalesce_target(&self, staged_writers: usize) -> usize {
+        let active = self.active_waiters.load(Ordering::Acquire);
+        let observed = active.saturating_add(staged_writers.max(1));
+        let now_ns = commit_waiter_monotonic_ns(Instant::now());
+        if observed >= 2 {
+            let clamped = observed.min(MAX_SYNC_COALESCE_TARGET);
+            let prev = self.recent_peak_writers.load(Ordering::Relaxed);
+            // Fast ramp-up on burst onset; smooth decay toward current width.
+            let next = if clamped >= prev {
+                clamped
+            } else {
+                prev.saturating_add(clamped).div_ceil(2)
+            }
+            .clamp(2, MAX_SYNC_COALESCE_TARGET);
+            self.recent_peak_writers.store(next, Ordering::Relaxed);
+            self.solitary_flushes.store(0, Ordering::Relaxed);
+            self.burst_until_ns
+                .store(now_ns.saturating_add(SYNC_BURST_HOLD_NS), Ordering::Relaxed);
+            return next;
+        }
+        let until = self.burst_until_ns.load(Ordering::Relaxed);
+        if until != 0 && now_ns <= until {
+            let peak = self.recent_peak_writers.load(Ordering::Relaxed);
+            if peak >= 2 {
+                return peak.min(MAX_SYNC_COALESCE_TARGET);
+            }
+        } else if until != 0 {
+            self.burst_until_ns.store(0, Ordering::Relaxed);
+            self.recent_peak_writers.store(1, Ordering::Relaxed);
+        }
+        1
+    }
+
+    /// Record whether a Primary `.rdb` WAL wave coalesced multiple writers or
+    /// flushed solitarily so a return to 1-writer serial mode snaps back to
+    /// `0 µs` linger within 2 solitary commits.
+    pub(crate) fn note_primary_wave_outcome(&self, coalesced_count: usize) {
+        if coalesced_count >= 2 {
+            self.solitary_flushes.store(0, Ordering::Relaxed);
+            return;
+        }
+        if self.active_waiters.load(Ordering::Acquire) == 0
+            && self.solitary_flushes.fetch_add(1, Ordering::Relaxed) + 1 >= 2
+        {
+            self.recent_peak_writers.store(1, Ordering::Relaxed);
+            self.burst_until_ns.store(0, Ordering::Relaxed);
+        }
+    }
+
     /// Replica reports it has durably persisted up to `lsn`.
     /// Idempotent: only advances forward. Wakes every waiter so they
     /// can recheck their threshold.
     pub fn record_replica_ack(&self, replica_id: &str, lsn: u64) {
+        let active_before_wake = self.active_waiters.load(Ordering::Acquire);
         let mut state = self.state.lock().expect("commit waiter mutex");
         let entry = state.durable_lsn.entry(replica_id.to_string()).or_insert(0);
         if lsn > *entry {
             *entry = lsn;
+            if active_before_wake >= 2 {
+                let clamped = active_before_wake.min(MAX_SYNC_COALESCE_TARGET);
+                let prev = self.recent_peak_writers.load(Ordering::Relaxed);
+                self.recent_peak_writers
+                    .store(prev.max(clamped), Ordering::Relaxed);
+                self.solitary_flushes.store(0, Ordering::Relaxed);
+                let now_ns = commit_waiter_monotonic_ns(Instant::now());
+                self.burst_until_ns
+                    .store(now_ns.saturating_add(SYNC_BURST_HOLD_NS), Ordering::Relaxed);
+            }
             self.cond.notify_all();
         }
     }
@@ -173,6 +289,10 @@ impl CommitWaiter {
                 .fetch_add(1, Ordering::Relaxed);
             return AwaitOutcome::NotRequired;
         }
+        self.active_waiters.fetch_add(1, Ordering::AcqRel);
+        let _active_guard = ActiveWaiterGuard {
+            counter: &self.active_waiters,
+        };
         let started = Instant::now();
         let deadline = started + timeout;
         let mut state = self.state.lock().expect("commit waiter mutex");
@@ -437,5 +557,48 @@ mod tests {
         // skips the gauge so the most recent measurement reflects
         // an actual wait.
         assert!(last_micros > 0, "last_wait_micros must be set");
+    }
+
+    #[test]
+    fn b39_sync_coalesce_target_zero_overhead_for_serial_and_tracks_concurrent_waiters() {
+        let w = Arc::new(CommitWaiter::new());
+        // Lone serial writer: 0 active waiters, 1 staged writer -> target = 1 (0 µs linger).
+        assert_eq!(w.active_waiters(), 0);
+        assert_eq!(w.sync_coalesce_target(1), 1);
+
+        // Park 4 concurrent waiters on LSN 10.
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let w_clone = Arc::clone(&w);
+            handles.push(thread::spawn(move || {
+                w_clone.await_acks(10, 1, Duration::from_secs(5))
+            }));
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while w.active_waiters() < 4 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(w.active_waiters(), 4);
+        assert!(
+            w.sync_coalesce_target(1) >= 4,
+            "concurrent ack_n waiters must lift primary wave coalesce target"
+        );
+
+        // Replica ACK wakes all 4 simultaneously; target remains >= 4 across
+        // the short client turnaround window even after active_waiters drops to 0.
+        w.record_replica_ack("r1", 10);
+        for h in handles {
+            assert_eq!(h.join().expect("waiter"), AwaitOutcome::Reached(1));
+        }
+        assert_eq!(w.active_waiters(), 0);
+        assert!(
+            w.sync_coalesce_target(1) >= 4,
+            "burst hold window must bridge ACK wakeup -> next wave arrival"
+        );
+
+        // Two consecutive solitary flushes with 0 active waiters snap right back to 1.
+        w.note_primary_wave_outcome(1);
+        w.note_primary_wave_outcome(1);
+        assert_eq!(w.sync_coalesce_target(1), 1);
     }
 }

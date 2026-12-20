@@ -3916,6 +3916,25 @@ impl StoreCommitCoordinator {
         ready: bool,
         async_override_ms: Option<u64>,
     ) -> io::Result<()> {
+        self.wait_until_durable_on_lane_with_sync_target(
+            lane_id,
+            target_lsn,
+            wal_bytes,
+            ready,
+            async_override_ms,
+            0,
+        )
+    }
+
+    fn wait_until_durable_on_lane_with_sync_target(
+        &self,
+        lane_id: usize,
+        target_lsn: u64,
+        wal_bytes: u64,
+        ready: bool,
+        async_override_ms: Option<u64>,
+        sync_coalesce_target: usize,
+    ) -> io::Result<()> {
         let lane = &self.lanes[lane_id];
         let effective_mode = if async_override_ms.is_some() {
             DurabilityMode::Async
@@ -4034,16 +4053,52 @@ impl StoreCommitCoordinator {
                     //   or 4 KiB (`target_bytes`) is staged.
                     if direct_leader_eligible && !state.flushing && !state.shutdown {
                         state.flushing = true;
-                        if !ready && !self.window.is_zero() {
+                        if !ready && (!self.window.is_zero() || sync_coalesce_target >= 2) {
                             let linger_started = Instant::now();
-                            let decision = lane.predictor.decide(
-                                linger_started,
-                                state.pending_statements,
-                                state.pending_wal_bytes,
-                                self.config.max_statements,
-                                self.config.max_wal_bytes,
-                                self.window,
-                            );
+                            let mut decision = if !self.window.is_zero() {
+                                lane.predictor.decide(
+                                    linger_started,
+                                    state.pending_statements,
+                                    state.pending_wal_bytes,
+                                    self.config.max_statements,
+                                    self.config.max_wal_bytes,
+                                    self.window,
+                                )
+                            } else {
+                                reddb_file::LingerDecision::immediate()
+                            };
+                            // B-39: Under `1P+2R` synchronous replication (`ack_n >= 1`),
+                            // `AutoTuningPlan` sets `self.window = 0` on NVMe (ideal for
+                            // Standalone), and sibling writers spend most of their cycle
+                            // parked in `CommitWaiter::await_acks` rather than inside
+                            // `WalLaneQueue`. When `sync_coalesce_target >= 2`, coalesce
+                            // up to `target` concurrent writers (or one 4 KiB sector)
+                            // with a bounded `300–600 µs` ceiling on `lane.linger_cond`
+                            // (Linux nanosecond futex), exiting immediately once target
+                            // hits and adding `0 µs` for Standalone, Cluster, 1w serial
+                            // (`<= 1`), or batches (`>= 4 KiB`).
+                            if sync_coalesce_target >= 2 {
+                                let target_statements = sync_coalesce_target
+                                    .min(self.config.max_statements.max(1))
+                                    .min(8);
+                                let target_bytes = reddb_file::DEFAULT_SECTOR_TARGET_BYTES
+                                    .min(self.config.max_wal_bytes.max(1));
+                                if state.pending_statements < target_statements
+                                    && state.pending_wal_bytes < target_bytes
+                                {
+                                    let sync_linger_us = lane
+                                        .predictor
+                                        .ewma_fsync_us()
+                                        .clamp(300, 600)
+                                        .max(self.window.as_micros().min(900) as u64);
+                                    decision.target_statements =
+                                        decision.target_statements.max(target_statements);
+                                    decision.target_bytes = decision.target_bytes.max(target_bytes);
+                                    decision.max_linger = decision
+                                        .max_linger
+                                        .max(Duration::from_micros(sync_linger_us));
+                                }
+                            }
                             if !decision.max_linger.is_zero() {
                                 state.lingering = true;
                                 state.linger_target_stmts = decision.target_statements;
@@ -4485,6 +4540,7 @@ struct PendingPagedAppend {
     target_lsn: u64,
     wal_bytes: u64,
     async_override_ms: Option<u64>,
+    sync_coalesce_target: u8,
 }
 
 enum PendingGroupedBackend {
@@ -4495,6 +4551,20 @@ enum PendingGroupedBackend {
 pub(crate) struct PendingResultCacheAppend {
     backend: PendingGroupedBackend,
     epoch_guard: Option<super::result_cache_epoch::ResultCacheEpochGuard>,
+}
+
+impl PendingResultCacheAppend {
+    /// Returns `(lane_id, wal_generation, target_lsn)` when backed by a paged
+    /// WAL lane so synchronous Primary replication can fuse sibling outboxes
+    /// that completed in the same coalesced `.rdb` WAL `fdatasync` wave (`B-39`).
+    pub(crate) fn paged_wal_coords(&self) -> Option<(usize, u64, u64)> {
+        match &self.backend {
+            PendingGroupedBackend::Paged(Some(paged)) => {
+                Some((paged.lane_id, paged.wal_generation, paged.target_lsn))
+            }
+            _ => None,
+        }
+    }
 }
 
 enum DeferredGroupedFsyncBackend {
@@ -4678,6 +4748,22 @@ impl UnifiedStore {
         take_deferred_store_wal_capture()
     }
 
+    /// Current durable LSN on a paged WAL lane when `expected_generation` still
+    /// matches the coordinator's active WAL generation (`B-39`).
+    pub(crate) fn paged_wal_durable_lsn(
+        &self,
+        lane_id: usize,
+        expected_generation: u64,
+    ) -> Option<u64> {
+        let commit = self.commit.as_ref()?;
+        let lane = commit.lanes.get(lane_id)?;
+        let state = lane.state.0.lock();
+        if commit.wal_generation.load(Ordering::Acquire) != expected_generation {
+            return None;
+        }
+        Some(state.durable_lsn)
+    }
+
     /// Split-phase variant of [`Self::append_deferred_store_wal_actions`]:
     /// checks fences and enqueues WAL bytes under `vault_publication_lock`,
     /// returning a pending group-commit handle when `WalDurableGrouped` mode
@@ -4687,6 +4773,14 @@ impl UnifiedStore {
     pub(crate) fn enqueue_deferred_store_wal_actions(
         &self,
         actions: DeferredStoreWalActions,
+    ) -> Result<Option<(PendingResultCacheAppend, Vec<StoreWalAction>)>, StoreError> {
+        self.enqueue_deferred_store_wal_actions_with_sync_target(actions, 0)
+    }
+
+    pub(crate) fn enqueue_deferred_store_wal_actions_with_sync_target(
+        &self,
+        actions: DeferredStoreWalActions,
+        sync_coalesce_target: u8,
     ) -> Result<Option<(PendingResultCacheAppend, Vec<StoreWalAction>)>, StoreError> {
         if actions.actions.is_empty() {
             return Ok(None);
@@ -4755,6 +4849,7 @@ impl UnifiedStore {
                             target_lsn,
                             wal_bytes,
                             async_override_ms,
+                            sync_coalesce_target,
                         })),
                         epoch_guard,
                     },
@@ -5197,6 +5292,7 @@ impl UnifiedStore {
                 target_lsn,
                 wal_bytes,
                 async_override_ms,
+                sync_coalesce_target: 0,
             })),
             epoch_guard,
         }))
@@ -5285,6 +5381,7 @@ impl UnifiedStore {
                 target_lsn,
                 wal_bytes,
                 async_override_ms,
+                sync_coalesce_target: 0,
             })),
             epoch_guard,
         }))
@@ -5572,6 +5669,7 @@ impl UnifiedStore {
                         target_lsn,
                         wal_bytes,
                         async_override_ms,
+                        sync_coalesce_target: _,
                     } = paged;
                     // Release `_epoch` immediately so subsequent code inside
                     // the caller's critical section can never invert
@@ -5631,13 +5729,15 @@ impl UnifiedStore {
                     target_lsn,
                     wal_bytes,
                     async_override_ms,
+                    sync_coalesce_target,
                 } = paged;
-                let wait_res = commit.wait_until_durable_on_lane(
+                let wait_res = commit.wait_until_durable_on_lane_with_sync_target(
                     lane_id,
                     target_lsn,
                     wal_bytes,
                     false,
                     async_override_ms,
+                    usize::from(sync_coalesce_target),
                 );
                 drop(_epoch);
                 wait_res.map_err(StoreError::Io)
