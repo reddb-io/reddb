@@ -309,6 +309,77 @@ fn recovery_preserves_named_system_metadata_for_bootstrap_readers() {
 }
 
 #[test]
+fn non_alphabetical_declared_schema_realigns_recovered_rows_to_declared_order() {
+    let declared = vec![
+        "id".to_string(),
+        "grp".to_string(),
+        "val".to_string(),
+        "payload".to_string(),
+    ];
+    let manager = SegmentManager::new("bench");
+    let mut originals = Vec::new();
+    for id in 1..=64u64 {
+        let mut row = UnifiedEntity::table_row(EntityId::new(id), "bench", id, vec![]);
+        row.data = EntityData::Row(RowData::with_names(
+            vec![
+                Value::Integer(id as i64),
+                Value::Integer((id % 8) as i64),
+                Value::Float(id as f64 + 0.5),
+                Value::text(format!("payload-{id}")),
+            ],
+            declared.clone(),
+        ));
+        let image = encoded(&row);
+        originals.push(image.clone());
+        manager
+            .restore_snapshot_entity(
+                read_entity_binary(&image, &mut 0, STORE_VERSION_V11).expect("decode"),
+            )
+            .expect("restore");
+    }
+    // Before declared schema is set, recovery compacted rows alphabetically (`grp`, `id`, `payload`, `val`).
+    let pre = manager.get(EntityId::new(1)).expect("row 1");
+    assert_eq!(
+        pre.data
+            .as_row()
+            .expect("row")
+            .schema
+            .as_deref()
+            .map(Vec::as_slice),
+        Some(
+            &[
+                "grp".to_string(),
+                "id".to_string(),
+                "payload".to_string(),
+                "val".to_string(),
+            ][..]
+        )
+    );
+    manager.set_column_schema_if_empty(declared.clone());
+    // Rows were already compacted from named maps during recovery (so 0 new
+    // named->columnar compactions), and `compact_recovered_rows` realigns them
+    // in place from the temporary sorted recovery schema to the declared order.
+    assert_eq!(manager.compact_recovered_rows(), 0);
+    let schema_arc = manager.column_schema().expect("declared schema");
+    for id in 1..=64u64 {
+        let entity = manager.get(EntityId::new(id)).expect("realigned row");
+        let row = entity.data.as_row().expect("row");
+        assert!(row.named.is_none());
+        assert!(row
+            .schema
+            .as_ref()
+            .is_some_and(|s| std::sync::Arc::ptr_eq(s, &schema_arc)));
+        assert_eq!(row.columns[0], Value::Integer(id as i64));
+        assert_eq!(row.columns[1], Value::Integer((id % 8) as i64));
+        assert_eq!(row.columns[2], Value::Float(id as f64 + 0.5));
+        assert_eq!(row.columns[3], Value::text(format!("payload-{id}")));
+        assert_eq!(encoded(&entity), originals[(id - 1) as usize]);
+    }
+    // Second pass is a no-op once aligned.
+    assert_eq!(manager.compact_recovered_rows(), 0);
+}
+
+#[test]
 fn recovered_documents_keep_promoted_fields_in_lean_reads() {
     use reddb_engine::query::records::{runtime_table_record_lean, runtime_table_record_lean_ref};
     let manager = SegmentManager::new("documents");

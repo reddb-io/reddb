@@ -196,33 +196,94 @@ impl RowData {
     }
 
     /// Replace a decoded named row with values in the authoritative schema's
-    /// order. Different dynamic shapes retain their named representation.
+    /// order, or realign an already-compacted recovery row whose temporary
+    /// sorted schema differs from the declared column order (`B-44`).
+    /// Different dynamic shapes retain their existing representation.
     #[cfg(feature = "full")]
     pub(crate) fn compact_with_schema(&mut self, schema: &std::sync::Arc<Vec<String>>) -> bool {
-        let Some(named) = &self.named else {
+        if let Some(named) = &self.named {
+            if named.len() != schema.len() || schema.iter().any(|name| !named.contains_key(name)) {
+                return false;
+            }
+            // Existing positional values are independently observable. Only drop
+            // their duplicate copy when the declared order agrees with them.
+            if !self.columns.is_empty()
+                && (self.columns.len() != schema.len()
+                    || schema
+                        .iter()
+                        .zip(&self.columns)
+                        .any(|(name, value)| named.get(name) != Some(value)))
+            {
+                return false;
+            }
+            let mut named = self.named.take().expect("validated named row");
+            self.columns = schema
+                .iter()
+                .map(|name| named.remove(name).expect("validated schema field"))
+                .collect();
+            self.schema = Some(std::sync::Arc::clone(schema));
+            return true;
+        }
+        let Some(existing) = &self.schema else {
             return false;
         };
-        if named.len() != schema.len() || schema.iter().any(|name| !named.contains_key(name)) {
+        if self.columns.len() != schema.len() || existing.len() != schema.len() {
             return false;
         }
-        // Existing positional values are independently observable. Only drop
-        // their duplicate copy when the declared order agrees with them.
-        if !self.columns.is_empty()
-            && (self.columns.len() != schema.len()
-                || schema
-                    .iter()
-                    .zip(&self.columns)
-                    .any(|(name, value)| named.get(name) != Some(value)))
-        {
+        if std::sync::Arc::ptr_eq(existing, schema) {
             return false;
         }
-        let mut named = self.named.take().expect("validated named row");
-        self.columns = schema
-            .iter()
-            .map(|name| named.remove(name).expect("validated schema field"))
-            .collect();
-        self.schema = Some(std::sync::Arc::clone(schema));
+        if existing.as_slice() == schema.as_slice() {
+            // Unify onto the authoritative Arc so hot readers hit O(1) `Arc::ptr_eq`
+            // without counting an already-aligned row as rewritten.
+            self.schema = Some(std::sync::Arc::clone(schema));
+            return false;
+        }
+        let Some(perm) = Self::schema_permutation(existing, schema) else {
+            return false;
+        };
+        self.realign_columns_with_permutation(schema, &perm);
         true
+    }
+
+    /// Compute `perm[dst] = src` mapping `existing` column order to `target`
+    /// column order iff both slices are bijections over the exact same unique
+    /// column names.
+    #[cfg(feature = "full")]
+    pub(crate) fn schema_permutation(existing: &[String], target: &[String]) -> Option<Vec<usize>> {
+        if existing.len() != target.len() {
+            return None;
+        }
+        let mut used = vec![false; existing.len()];
+        let mut perm = Vec::with_capacity(target.len());
+        for name in target {
+            let src = existing.iter().position(|candidate| candidate == name)?;
+            if used[src] {
+                return None;
+            }
+            used[src] = true;
+            perm.push(src);
+        }
+        Some(perm)
+    }
+
+    /// Reorder `self.columns` in place according to a validated `perm`
+    /// (`perm[dst] = src`) and attach `schema`.
+    #[cfg(feature = "full")]
+    pub(crate) fn realign_columns_with_permutation(
+        &mut self,
+        schema: &std::sync::Arc<Vec<String>>,
+        perm: &[usize],
+    ) {
+        debug_assert_eq!(self.columns.len(), perm.len());
+        debug_assert_eq!(schema.len(), perm.len());
+        let mut old = std::mem::take(&mut self.columns);
+        let mut reordered = Vec::with_capacity(perm.len());
+        for &src in perm {
+            reordered.push(std::mem::replace(&mut old[src], Value::Null));
+        }
+        self.columns = reordered;
+        self.schema = Some(std::sync::Arc::clone(schema));
     }
 
     /// Structural fallback for rows without a declared model. A table

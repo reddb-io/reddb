@@ -742,37 +742,49 @@ fn row_col_val<'a>(
     col_idx: usize,
 ) -> Option<&'a Value> {
     if row.named.is_none() {
-        if row.columns.len() != expected_schema.len()
-            || !row.schema.as_ref().is_none_or(|s| {
+        if row.columns.len() == expected_schema.len()
+            && row.schema.as_ref().is_none_or(|s| {
                 Arc::ptr_eq(s, expected_schema) || s.as_slice() == expected_schema.as_slice()
             })
         {
-            return None;
+            return row.columns.get(col_idx);
         }
-        return row.columns.get(col_idx);
+        // Fallback for compacted rows whose explicit schema order/width differs
+        // (e.g. post-ALTER prefix rows or rows compacted before DDL schema):
+        // resolve by column name without dropping back to the full SQL planner.
+        return row.get_field(&expected_schema[col_idx]);
     }
     row.get_field(&expected_schema[col_idx])
 }
 
-/// True when a named row carries any undeclared custom field not present in
+/// True when a row carries any undeclared custom field not present in
 /// `expected_schema`. Used by `SELECT *` fast paths (`B-40`) so FLEXIBLE /
 /// Dynamic rows with custom fields fall back cleanly without dropping them,
-/// while columnar resident rows (`named.is_none()`) pay a single null check
-/// and cold paged declared-only rows stay on the fast path.
+/// while columnar resident rows sharing `expected_schema` pay two pointer
+/// checks and cold paged declared-only rows stay on the fast path.
 #[inline]
 fn row_has_extra_named_fields(
     row: &crate::storage::unified::RowData,
-    expected_schema: &[String],
+    expected_schema: &Arc<Vec<String>>,
 ) -> bool {
-    let Some(named) = row.named.as_deref() else {
+    if let Some(named) = row.named.as_deref() {
+        if named.len() > expected_schema.len() {
+            return true;
+        }
+        return named
+            .keys()
+            .any(|k| !expected_schema.iter().any(|col| col == k));
+    }
+    let Some(schema) = row.schema.as_ref() else {
         return false;
     };
-    if named.len() > expected_schema.len() {
-        return true;
+    if Arc::ptr_eq(schema, expected_schema) {
+        return false;
     }
-    named
-        .keys()
-        .any(|k| !expected_schema.iter().any(|col| col == k))
+    schema.len() > expected_schema.len()
+        || schema
+            .iter()
+            .any(|k| !expected_schema.iter().any(|col| col == k))
 }
 
 #[inline]
@@ -3695,7 +3707,12 @@ impl RedDBRuntime {
                         .map(|c| named.remove(c).expect("validated schema column"))
                         .collect();
                     next_row.schema = Some(Arc::clone(&plan.expected_row_schema));
-                } else if next_row.columns.len() != plan.expected_row_schema.len() {
+                } else if next_row.columns.len() != plan.expected_row_schema.len()
+                    || !next_row.schema.as_ref().is_none_or(|s| {
+                        Arc::ptr_eq(s, &plan.expected_row_schema)
+                            || s.as_slice() == plan.expected_row_schema.as_slice()
+                    })
+                {
                     return None;
                 }
                 for assign in &plan.assignments {
@@ -7971,5 +7988,150 @@ mod tests {
             .expect("spawn m15 slice2 diff")
             .join()
             .expect("m15 slice2 diff panicked");
+    }
+
+    #[test]
+    fn b44_reopen_preserves_fast_pk_lookup_and_declared_schema_alignment() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (label, mode) in [
+            ("embedded_no_ckpt", 0u8),
+            ("embedded_with_ckpt", 1u8),
+            ("persistent_no_ckpt", 2u8),
+            ("persistent_with_ckpt", 3u8),
+            ("bounded_with_ckpt", 4u8),
+        ] {
+            let path = dir.path().join(format!("{label}.rdb"));
+            let open_opts = || -> crate::api::RedDBOptions {
+                match mode {
+                    0 | 1 => crate::api::RedDBOptions::embedded_single_file(&path).expect("opts"),
+                    2 | 3 => crate::api::RedDBOptions::persistent(&path),
+                    _ => {
+                        let mut o = crate::api::RedDBOptions::persistent(&path)
+                            .with_memory_budget(64 * 1024 * 1024);
+                        o.bounded_disk_residency = true;
+                        o
+                    }
+                }
+            };
+            let rt = RedDBRuntime::with_options(open_opts()).expect("open");
+            // Non-alphabetical column order (`id`, `grp`, `val`, `payload`):
+            // recovery compacts rows using sorted field names (`grp`, `id`,
+            // `payload`, `val`) before declared schemas are rehydrated.
+            rt.execute_query(
+                "CREATE TABLE bench (id INTEGER PRIMARY KEY, grp INTEGER, val DOUBLE, payload TEXT)",
+            )
+            .expect("create");
+            for batch in 0..20 {
+                let mut rows = Vec::with_capacity(100);
+                for j in 0..100 {
+                    let id = batch * 100 + j + 1;
+                    rows.push(format!("({id}, {}, {}.5, 'payload-{id}')", id % 32, id));
+                }
+                rt.execute_query(&format!(
+                    "INSERT INTO bench (id, grp, val, payload) VALUES {}",
+                    rows.join(", ")
+                ))
+                .expect("insert");
+            }
+            if matches!(mode, 1 | 3 | 4) {
+                rt.checkpoint().expect("checkpoint");
+            }
+            let query = "SELECT id, grp, val, payload FROM bench WHERE id = $1";
+            let verify = |phase: &str, runtime: &RedDBRuntime| -> f64 {
+                let fast = runtime.try_fast_param_indexed_lookup(query, &[Value::Integer(42)]);
+                let res = fast
+                    .unwrap_or_else(|| {
+                        panic!("B-44 regression [{label}:{phase}]: fast param PK lookup missed")
+                    })
+                    .expect("fast lookup ok");
+                assert_eq!(res.result.records.len(), 1);
+                let rec = &res.result.records[0];
+                assert_eq!(rec.get("id"), Some(&Value::Integer(42)));
+                assert_eq!(rec.get("grp"), Some(&Value::Integer(42 % 32)));
+                assert_eq!(rec.get("val"), Some(&Value::Float(42.5)));
+                assert_eq!(rec.get("payload"), Some(&Value::text("payload-42")));
+                // Also verify literal point lookup, IN lookup, and fast UPDATE after reopen.
+                let lit = runtime
+                    .try_fast_literal_indexed_lookup(
+                        "SELECT id, grp, val, payload FROM bench WHERE id = 77",
+                    )
+                    .unwrap_or_else(|| {
+                        panic!("B-44 regression [{label}:{phase}]: fast literal PK lookup missed")
+                    })
+                    .expect("literal ok");
+                assert_eq!(lit.result.records[0].get("id"), Some(&Value::Integer(77)));
+                assert_eq!(
+                    lit.result.records[0].get("grp"),
+                    Some(&Value::Integer(77 % 32))
+                );
+                let t0 = std::time::Instant::now();
+                for _ in 0..100 {
+                    let r = runtime
+                        .execute_query_with_params(query, &[Value::Integer(1)])
+                        .expect("exec");
+                    assert_eq!(r.result.records.len(), 1);
+                    assert_eq!(r.result.records[0].get("id"), Some(&Value::Integer(1)));
+                    assert_eq!(r.result.records[0].get("grp"), Some(&Value::Integer(1)));
+                }
+                let us = t0.elapsed().as_micros() as f64 / 100.0;
+                eprintln!("B44 [{label}:{phase}] us={us:.1} fast_hit=true");
+                us
+            };
+            let before_us = verify("before", &rt);
+            drop(rt);
+            let reopened = RedDBRuntime::with_options(open_opts()).expect("reopen");
+            // Verify resident recovered rows share the authoritative declared schema Arc.
+            if matches!(mode, 0 | 1 | 2) {
+                let mgr = reopened
+                    .db()
+                    .store()
+                    .get_collection("bench")
+                    .expect("bench");
+                let declared = mgr.column_schema().expect("declared schema");
+                assert_eq!(declared.as_slice(), &["id", "grp", "val", "payload"]);
+                let mut checked = 0usize;
+                mgr.for_each_entity(|entity| {
+                    if let Some(row) = entity.data.as_row() {
+                        assert!(row.named.is_none());
+                        assert!(
+                            row.schema
+                                .as_ref()
+                                .is_some_and(|s| Arc::ptr_eq(s, &declared)),
+                            "[{label}] recovered row schema must align with declared schema Arc"
+                        );
+                        checked += 1;
+                    }
+                    checked < 16
+                });
+                assert_eq!(checked, 16);
+            }
+            let after_us = verify("after", &reopened);
+            // Verify fast-path UPDATE works and preserves exact column slots after reopen.
+            let upd = reopened
+                .try_fast_param_update(
+                    "UPDATE bench SET grp = $1 WHERE id = $2",
+                    &[Value::Integer(999), Value::Integer(42)],
+                )
+                .unwrap_or_else(|| panic!("B-44 [{label}]: fast param update missed after reopen"))
+                .expect("fast update ok");
+            assert_eq!(upd.affected_rows, 1);
+            let after_upd = reopened
+                .try_fast_param_indexed_lookup(query, &[Value::Integer(42)])
+                .expect("fast hit after update")
+                .expect("ok");
+            assert_eq!(
+                after_upd.result.records[0].get("grp"),
+                Some(&Value::Integer(999))
+            );
+            assert_eq!(
+                after_upd.result.records[0].get("val"),
+                Some(&Value::Float(42.5))
+            );
+            assert_eq!(
+                after_upd.result.records[0].get("payload"),
+                Some(&Value::text("payload-42"))
+            );
+            eprintln!("B44 [{label}] before={before_us:.1}us after={after_us:.1}us");
+        }
     }
 }
