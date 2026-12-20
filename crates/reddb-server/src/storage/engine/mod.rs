@@ -48,6 +48,7 @@ pub mod turboquant;
 pub mod unified_index;
 pub mod vector_btree;
 pub mod vector_metadata;
+pub mod vector_sq8;
 pub mod vector_store;
 
 // Keep native paths and type identities while sharing the implementations.

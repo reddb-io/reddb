@@ -48,13 +48,9 @@ impl RedDBServer {
         // platforms; `scalar` is a real (no-acceleration) level, not an
         // absence of measurement, so it is still `supported`.
         let simd_level = Some(
-            match crate::storage::engine::simd_distance::simd_level() {
-                crate::storage::engine::simd_distance::SimdLevel::Scalar => "scalar",
-                crate::storage::engine::simd_distance::SimdLevel::Sse => "sse",
-                crate::storage::engine::simd_distance::SimdLevel::Avx => "avx",
-                crate::storage::engine::simd_distance::SimdLevel::AvxFma => "avx_fma",
-            }
-            .to_string(),
+            crate::storage::engine::simd_distance::simd_level()
+                .as_str()
+                .to_string(),
         );
 
         // AI providers this build can talk to + locally registered

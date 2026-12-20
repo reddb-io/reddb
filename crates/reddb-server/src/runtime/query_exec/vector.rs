@@ -234,6 +234,8 @@ pub(crate) fn runtime_vector_matches(
         };
         let mut top = VectorTopK::new(k);
         let filter = effective_vector_filter(query);
+        let prepared_query =
+            crate::storage::engine::simd_distance::PreparedQuery::new(vector, metric);
         for hit in raw {
             crate::runtime::function_budget::charge(1)?;
             stats.candidates_examined += 1;
@@ -264,13 +266,12 @@ pub(crate) fn runtime_vector_matches(
                     continue;
                 }
             }
-            // Exact re-rank against the stored full-precision vector rather
-            // than trusting the quantised approximate score.
+            // Exact re-rank against the stored full-precision vector using
+            // PreparedQuery SIMD (AVX/FMA or NEON, reusing query norm).
             let (score, distance) = match &entity.data {
                 EntityData::Vector(data) => {
                     stats.exact_distance_evaluations += 1;
-                    let raw_distance =
-                        crate::storage::engine::distance::distance(vector, &data.dense, metric);
+                    let raw_distance = prepared_query.distance(&data.dense);
                     let score = match metric {
                         DistanceMetric::Cosine => 1.0 - raw_distance,
                         DistanceMetric::InnerProduct | DistanceMetric::L2 => -raw_distance,
@@ -300,6 +301,165 @@ pub(crate) fn runtime_vector_matches(
         return Ok(top.finish());
     }
 
+    let snapshot = crate::runtime::impl_core::capture_current_snapshot();
+    let filter = effective_vector_filter(query);
+    let prepared_query = crate::storage::engine::simd_distance::PreparedQuery::new(vector, metric);
+    let k = query.k.max(1);
+    let mut top = VectorTopK::new(k);
+
+    // Exact-reranked SQ8 quantized vector cache (`M-05` / `M-19`):
+    // - 4× smaller RAM & scan bandwidth via 4-way cache-tiled `f32 × u8` SIMD
+    // - EXACT mode: mathematically provable Cauchy-Schwarz lower-bound pruning
+    //   (strict `lower_bound > worst_distance` so recall & tie-breaking stay
+    //   100% identical to full FP32 exact scan)
+    // - APPROXIMATE mode: top `k * overfetch` selection + exact FP32 rerank
+    //   (widened to full collection when RLS or metadata filter is active)
+    let snapshot_blocks_sq8 = snapshot.as_ref().is_some_and(|ctx| {
+        ctx.branch.is_some()
+            || ctx.requires_index_fallback
+            || ctx.serializable_reader.is_some()
+            || !ctx.own_xids.is_empty()
+    });
+    let sq8_eligible = crate::storage::engine::vector_sq8::vector_sq8_enabled()
+        && !snapshot_blocks_sq8
+        && !branch_view
+        && crate::runtime::impl_core::current_tenant().is_none()
+        && manager.count() >= crate::storage::engine::vector_sq8::MIN_SQ8_VECTORS;
+    let sq8_generation = sq8_eligible.then(|| {
+        let backing = if manager.has_backing() {
+            manager
+                .try_with_pinned_backing(|v| Ok((v.backing_revision(), v.total_entities())))
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        crate::storage::engine::vector_sq8::VectorCollectionGeneration {
+            dim: vector.len(),
+            count: manager.count(),
+            backing,
+            segment_revisions: manager.checkpoint_revisions(),
+        }
+    });
+
+    if let Some(ref generation) = sq8_generation {
+        if let Some(sq8_index) = db
+            .vector_sq8_cache()
+            .get_if_fresh(&query.collection, generation)
+        {
+            if let Some(mut candidates) = sq8_index.score_all(vector, metric) {
+                let threshold_max_dist = query.threshold.map(|t| match metric {
+                    DistanceMetric::L2 => t,
+                    DistanceMetric::Cosine => (1.0 - t) + 1e-6,
+                    DistanceMetric::InnerProduct => (-t) + 1e-6,
+                });
+
+                let mut pruned = 0u64;
+                let mut reranked = 0u64;
+                let is_approx = query.mode == VectorSearchMode::Approximate;
+                if is_approx {
+                    stats.access_path = "vector_sq8_approx_rerank".to_string();
+                    stats.mode_executed = "approximate".to_string();
+                    stats.index_used = true;
+                    stats.fallback_reason = None;
+                    stats.approximate_distance_evaluations = sq8_index.len() as u64;
+                    let fetch_k = if rls_enabled || filter.is_some() {
+                        candidates.len()
+                    } else {
+                        k.saturating_mul(crate::storage::engine::vector_sq8::SQ8_APPROX_OVERFETCH)
+                            .min(candidates.len())
+                    };
+                    if fetch_k > 0 && fetch_k < candidates.len() {
+                        candidates.select_nth_unstable_by(
+                            fetch_k - 1,
+                            crate::storage::engine::vector_sq8::cmp_sq8_candidate,
+                        );
+                        pruned += (candidates.len() - fetch_k) as u64;
+                        candidates.truncate(fetch_k);
+                    }
+                    candidates
+                        .sort_unstable_by(crate::storage::engine::vector_sq8::cmp_sq8_candidate);
+                } else {
+                    stats.access_path = "vector_exact_scan".to_string();
+                    stats.mode_executed = "exact".to_string();
+                    candidates
+                        .sort_unstable_by(crate::storage::engine::vector_sq8::cmp_sq8_candidate);
+                }
+
+                for cand in candidates {
+                    crate::runtime::function_budget::charge(1)?;
+                    if threshold_max_dist.is_some_and(|max_d| cand.lower_bound > max_d)
+                        || (!is_approx
+                            && top
+                                .worst_distance()
+                                .is_some_and(|worst_d| cand.lower_bound > worst_d))
+                    {
+                        pruned += 1;
+                        continue;
+                    }
+                    stats.candidates_examined += 1;
+                    let Some(entity) = db.store().get(&query.collection, cand.entity_id) else {
+                        stats.visibility_rejected += 1;
+                        continue;
+                    };
+                    if (snapshot.is_none() && entity.xmax != 0)
+                        || !crate::runtime::impl_core::entity_visible_with_context(
+                            snapshot.as_ref(),
+                            &entity,
+                        )
+                    {
+                        stats.visibility_rejected += 1;
+                        continue;
+                    }
+                    if rls_enabled
+                        && !runtime.search_entity_rls_allowed(
+                            &query.collection,
+                            &entity,
+                            &mut rls_cache,
+                        )
+                    {
+                        stats.rls_rejected += 1;
+                        continue;
+                    }
+                    if filter.as_ref().is_some_and(|filter| {
+                        !runtime_vector_entity_matches_filter(
+                            db,
+                            &query.collection,
+                            entity.id,
+                            filter,
+                        )
+                    }) {
+                        stats.metadata_rejected += 1;
+                        continue;
+                    }
+                    let EntityData::Vector(data) = &entity.data else {
+                        continue;
+                    };
+                    if data.dense.len() != vector.len() {
+                        continue;
+                    }
+                    stats.exact_distance_evaluations += 1;
+                    reranked += 1;
+                    let distance = prepared_query.distance(&data.dense);
+                    let score = match metric {
+                        DistanceMetric::Cosine => 1.0 - distance,
+                        DistanceMetric::InnerProduct | DistanceMetric::L2 => -distance,
+                    };
+                    if query.threshold.is_some_and(|threshold| match metric {
+                        DistanceMetric::L2 => distance > threshold,
+                        DistanceMetric::Cosine | DistanceMetric::InnerProduct => score < threshold,
+                    }) {
+                        continue;
+                    }
+                    top.consider(&entity, score, distance);
+                }
+                crate::storage::engine::vector_sq8::record_sq8_search_stats(pruned, reranked);
+                stats.peak_topk_entries = top.len() as u64;
+                return Ok(top.finish());
+            }
+        }
+    }
+
     stats.access_path = "vector_exact_scan".to_string();
     stats.mode_executed = "exact".to_string();
     if query.mode == VectorSearchMode::Approximate {
@@ -312,9 +472,29 @@ pub(crate) fn runtime_vector_matches(
             .to_string(),
         );
     }
-    let snapshot = crate::runtime::impl_core::capture_current_snapshot();
-    let filter = effective_vector_filter(query);
-    let mut top = VectorTopK::new(query.k.max(1));
+
+    let sq8_global_budget = if sq8_generation.is_some() {
+        crate::storage::engine::vector_sq8::default_vector_sq8_budget_bytes(
+            runtime
+                .memory_accounting()
+                .share_bytes(crate::storage::memory_pools::MemoryPool::IndexMemory),
+        )
+    } else {
+        0
+    };
+    let mut sq8_builder = sq8_generation.as_ref().and_then(|generation| {
+        let build_budget = db
+            .vector_sq8_cache()
+            .allowed_build_budget(&query.collection, sq8_global_budget);
+        (build_budget > 0).then(|| {
+            crate::storage::engine::vector_sq8::Sq8Builder::new(
+                generation.dim,
+                generation.count,
+                build_budget,
+            )
+        })
+    });
+
     let mut consider = |entity: &UnifiedEntity| {
         stats.candidates_examined += 1;
         if (snapshot.is_none() && entity.xmax != 0)
@@ -322,6 +502,16 @@ pub(crate) fn runtime_vector_matches(
         {
             stats.visibility_rejected += 1;
             return;
+        }
+        // Piggyback SQ8 quantization on all visible matching-dim vectors before
+        // query-specific RLS/metadata filtering so the cached SQ8 index stays
+        // collection-wide and complete for future queries.
+        if let EntityData::Vector(data) = &entity.data {
+            if data.dense.len() == vector.len() {
+                if let Some(builder) = sq8_builder.as_mut() {
+                    builder.push(entity.id, &data.dense);
+                }
+            }
         }
         if rls_enabled
             && !runtime.search_entity_rls_allowed(&query.collection, entity, &mut rls_cache)
@@ -342,7 +532,7 @@ pub(crate) fn runtime_vector_matches(
             return;
         }
         stats.exact_distance_evaluations += 1;
-        let distance = crate::storage::engine::distance::distance(vector, &data.dense, metric);
+        let distance = prepared_query.distance(&data.dense);
         let score = match metric {
             DistanceMetric::Cosine => 1.0 - distance,
             DistanceMetric::InnerProduct | DistanceMetric::L2 => -distance,
@@ -388,6 +578,13 @@ pub(crate) fn runtime_vector_matches(
         );
     }
     crate::runtime::function_budget::charge(0)?;
+    drop(consider);
+    if let (Some(generation), Some(builder)) = (sq8_generation, sq8_builder) {
+        if let Some(index) = builder.finish(generation) {
+            db.vector_sq8_cache()
+                .publish(&query.collection, index, sq8_global_budget);
+        }
+    }
     stats.peak_topk_entries = top.len() as u64;
     Ok(top.finish())
 }

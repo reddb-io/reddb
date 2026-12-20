@@ -120,6 +120,10 @@ pub struct RedDB {
     /// first paged Document scan so non-document workloads pay zero cost.
     pub(crate) doc_bitmap_cache:
         std::sync::OnceLock<Arc<crate::storage::doc_bitmap_cache::DocBitmapCache>>,
+    /// Exact-reranked `SQ8` quantized vector index cache — lazily initialised on
+    /// first qualifying vector similarity scan and governed by `IndexMemory`.
+    pub(crate) vector_sq8_cache:
+        std::sync::OnceLock<Arc<crate::storage::engine::vector_sq8::VectorSq8Cache>>,
     /// Continuous-aggregate engine — populated by `CA_REGISTER` and
     /// queried by `CA_REFRESH` / `CA_STATE` scalars. Same lazy shape
     /// as the other engine handles.

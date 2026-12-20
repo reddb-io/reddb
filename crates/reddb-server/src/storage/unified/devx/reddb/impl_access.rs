@@ -1646,6 +1646,47 @@ impl RedDB {
             .map_or(0, |cache| cache.shed_under_pressure(quarters))
     }
 
+    /// Lazily-initialised `SQ8` quantized vector index cache.
+    pub fn vector_sq8_cache(&self) -> &Arc<crate::storage::engine::vector_sq8::VectorSq8Cache> {
+        self.vector_sq8_cache
+            .get_or_init(|| Arc::new(crate::storage::engine::vector_sq8::VectorSq8Cache::new()))
+    }
+
+    /// Resident payload bytes retained by cached `SQ8` vector indexes without
+    /// initialising the lazy registry when unused.
+    #[inline]
+    pub fn vector_sq8_cache_bytes_in_use(&self) -> u64 {
+        self.vector_sq8_cache
+            .get()
+            .map_or(0, |cache| cache.bytes_in_use())
+    }
+
+    /// Number of collections with an active cached `SQ8` vector index without
+    /// initialising the lazy registry when unused.
+    #[inline]
+    pub fn vector_sq8_cache_entries(&self) -> u64 {
+        self.vector_sq8_cache
+            .get()
+            .map_or(0, |cache| cache.entries_count())
+    }
+
+    /// Total quantized vectors retained in `VectorSq8Cache` without
+    /// initialising the lazy registry when unused.
+    #[inline]
+    pub fn vector_sq8_cache_vectors(&self) -> u64 {
+        self.vector_sq8_cache
+            .get()
+            .map_or(0, |cache| cache.vectors_count())
+    }
+
+    /// Gracefully shed cached `SQ8` vector indexes under memory pressure without
+    /// initialising the lazy registry when unused.
+    pub fn shed_vector_sq8_cache_under_pressure(&self, quarters: u64) -> usize {
+        self.vector_sq8_cache
+            .get()
+            .map_or(0, |cache| cache.shed_under_pressure(quarters))
+    }
+
     /// Lazily-initialised continuous-aggregate engine. Populated by
     /// `CA_REGISTER` and read by `CA_REFRESH` / `CA_STATE` scalars.
     pub fn continuous_aggregates(
