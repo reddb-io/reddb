@@ -43,8 +43,13 @@ use reddb_engine::storage::entity::{
 use reddb_engine::storage::error::{StorageIntegrityError, StoreError};
 use reddb_engine::storage::manager::PinnedBackingView;
 use reddb_engine::storage::scan_metrics::CountScan;
-use reddb_rql::ast::{CompareOp, FieldRef, Filter};
+use reddb_rql::ast::{CompareOp, Expr, FieldRef, Filter};
 use reddb_types::Value;
+
+use crate::storage::geo_envelope::{
+    geo_envelope_enabled, record_envelope_probe, record_envelopes_built, record_h3_reuse,
+    record_hollow_fallback, GeoPageEnvelope, GeoQueryRegion, H3CellLeafBloom,
+};
 
 /// Environment variable disabling the Frozen RDOC Document Bitmap-Cache pilot
 /// (`1` / `true` / `yes` / `on` forces stock row scans on all Document queries).
@@ -205,6 +210,119 @@ fn value_as_exact_i64(value: &Value) -> Option<i64> {
     }
 }
 
+fn value_as_valid_h3_cell(value: &Value) -> Option<u64> {
+    let raw = match value {
+        Value::UnsignedInteger(v) => *v,
+        Value::Integer(v) | Value::BigInt(v) if *v > 0 => *v as u64,
+        _ => return None,
+    };
+    crate::geo::h3::is_valid_cell(raw).then_some(raw)
+}
+
+fn literal_expr_f64(expr: &Expr) -> Option<f64> {
+    match expr {
+        Expr::Literal {
+            value: Value::Float(v),
+            ..
+        } => Some(*v),
+        Expr::Literal {
+            value: Value::Integer(v),
+            ..
+        } => Some(*v as f64),
+        Expr::Literal {
+            value: Value::UnsignedInteger(v),
+            ..
+        } => Some(*v as f64),
+        Expr::UnaryOp {
+            op: reddb_rql::ast::UnaryOp::Neg,
+            operand,
+            ..
+        } => literal_expr_f64(operand).map(|v| -v),
+        _ => None,
+    }
+}
+
+fn flip_compare_op(op: CompareOp) -> CompareOp {
+    match op {
+        CompareOp::Eq => CompareOp::Eq,
+        CompareOp::Ne => CompareOp::Ne,
+        CompareOp::Lt => CompareOp::Gt,
+        CompareOp::Le => CompareOp::Ge,
+        CompareOp::Gt => CompareOp::Lt,
+        CompareOp::Ge => CompareOp::Le,
+    }
+}
+
+struct ParsedGeoExpr<'a> {
+    table: &'a str,
+    column: &'a str,
+    region: GeoQueryRegion,
+}
+
+fn parse_geo_compare_expr<'a>(
+    lhs: &'a Expr,
+    op: CompareOp,
+    rhs: &'a Expr,
+) -> Option<ParsedGeoExpr<'a>> {
+    parse_geo_compare_expr_ordered(lhs, op, rhs)
+        .or_else(|| parse_geo_compare_expr_ordered(rhs, flip_compare_op(op), lhs))
+}
+
+fn parse_geo_compare_expr_ordered<'a>(
+    lhs: &'a Expr,
+    op: CompareOp,
+    rhs: &'a Expr,
+) -> Option<ParsedGeoExpr<'a>> {
+    // 1. `GEO_WITHIN(col, POLYGON(...)) = TRUE`
+    if let Some(pred) = reddb_rql::ast::geo_predicate::geo_within_truth_test(lhs, op, rhs) {
+        let table = match lhs {
+            Expr::FunctionCall { args, .. } => match args.first() {
+                Some(Expr::Column {
+                    field: FieldRef::TableColumn { table, .. },
+                    ..
+                }) => table.as_str(),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let region = GeoQueryRegion::from_polygon(&pred.vertices)?;
+        return Some(ParsedGeoExpr {
+            table,
+            column: pred.column,
+            region,
+        });
+    }
+
+    // 2. `GEO_DISTANCE(col, lat, lon) < r` / `<= r` or `HAVERSINE(col, lat, lon) < r` / `<= r`
+    if !matches!(op, CompareOp::Lt | CompareOp::Le) {
+        return None;
+    }
+    let radius_km = literal_expr_f64(rhs)?;
+    if radius_km.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
+        return None;
+    }
+    let Expr::FunctionCall { name, args, .. } = lhs else {
+        return None;
+    };
+    if !(name.eq_ignore_ascii_case("GEO_DISTANCE") || name.eq_ignore_ascii_case("HAVERSINE")) {
+        return None;
+    }
+    let [Expr::Column { field, .. }, lat_expr, lon_expr] = args.as_slice() else {
+        return None;
+    };
+    let FieldRef::TableColumn { table, column } = field else {
+        return None;
+    };
+    let center_lat = literal_expr_f64(lat_expr)?;
+    let center_lon = literal_expr_f64(lon_expr)?;
+    let region = GeoQueryRegion::from_radius_km(center_lat, center_lon, radius_km)?;
+    Some(ParsedGeoExpr {
+        table: table.as_str(),
+        column: column.as_str(),
+        region,
+    })
+}
+
 /// Two-sided conservative bitmask over a 64-row word.
 ///
 /// A row bit may be set in both `yes` and `no` when the index cannot decide
@@ -338,6 +456,18 @@ pub(crate) enum BitmapExpr {
     /// Predicate that can only match when `field` exists (including explicit `Value::Null`,
     /// e.g. non-integer `!=` or `IN` containing `NULL`).
     RequiresPresent(usize),
+    /// Spatial predicate (`GEO_WITHIN` / `GEO_DISTANCE` / `HAVERSINE` / `SEARCH SPATIAL`)
+    /// pruned conservatively by a 32-byte 8-sided convex `GeoPageEnvelope`.
+    GeoWithinRegion {
+        field: usize,
+        region: GeoQueryRegion,
+    },
+    /// Equality / `IN` over already-stored H3 cell IDs pruned conservatively by a
+    /// 32-byte 256-bit `H3CellLeafBloom` without re-encoding coordinates.
+    H3CellMatch {
+        field: usize,
+        cells: Vec<u64>,
+    },
     /// Provably false predicate (e.g. empty `IN ()`, `x < NULL`).
     AlwaysFalse,
     /// Predicate the bitmap cannot constrain; conservatively survives both
@@ -348,39 +478,66 @@ pub(crate) enum BitmapExpr {
     Or(Box<BitmapExpr>, Box<BitmapExpr>),
 }
 
-/// Canonical field + numeric-plane signature used by the passive repeat/churn
-/// admission gate to match equivalent query shapes across threshold changes
-/// and reordered predicates.
+/// Canonical field + summary-tier signature used by the passive repeat/churn
+/// admission gate to match equivalent query shapes across threshold changes,
+/// moving spatial query windows, and reordered predicates.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct FieldSignature {
     pub names: Vec<String>,
     pub numeric_flags: Vec<bool>,
+    pub geo_flags: Vec<bool>,
+    pub h3_flags: Vec<bool>,
 }
 
-/// Compiled bitmap-candidate query derived from a SQL `Filter`.
+/// Compiled bitmap-candidate query derived from a SQL `Filter` or spatial search.
 #[derive(Debug, Clone)]
 pub struct DocBitmapQuery {
     pub(crate) names: Vec<String>,
     pub(crate) anchors: Vec<u64>,
     pub(crate) numeric: Vec<Option<usize>>,
+    pub(crate) geo: Vec<Option<usize>>,
+    pub(crate) h3: Vec<Option<usize>>,
     pub(crate) expr: BitmapExpr,
 }
 
 impl DocBitmapQuery {
+    /// Compile a direct spatial region query (`SEARCH SPATIAL BBOX / RADIUS /
+    /// WITHIN POLYGON`) over a single top-level document geo field.
+    pub fn for_geo_region(column: &str, region: GeoQueryRegion) -> Option<Self> {
+        if !geo_envelope_enabled() || !is_indexable_doc_field_name(column) {
+            return None;
+        }
+        Some(Self {
+            names: vec![column.to_owned()],
+            anchors: vec![field_name_bloom(column)],
+            numeric: vec![None],
+            geo: vec![Some(0)],
+            h3: vec![None],
+            expr: BitmapExpr::GeoWithinRegion { field: 0, region },
+        })
+    }
+
     /// Compile a SQL `Filter` for a `CollectionModel::Document` table into a
     /// sound candidate-pruning bitmap query. Returns `None` when the filter
     /// contains no prunable top-level document field predicates.
     pub fn compile(filter: &Filter, table_name: &str, table_alias: &str) -> Option<Self> {
         let mut raw_names: Vec<String> = Vec::new();
         let mut raw_numeric: Vec<bool> = Vec::new();
+        let mut raw_geo: Vec<bool> = Vec::new();
+        let mut raw_h3: Vec<bool> = Vec::new();
 
+        #[allow(clippy::too_many_arguments)]
         fn resolve_field_idx(
             field: &FieldRef,
             table_name: &str,
             table_alias: &str,
             names: &mut Vec<String>,
             numeric: &mut Vec<bool>,
+            geo: &mut Vec<bool>,
+            h3: &mut Vec<bool>,
             wants_numeric: bool,
+            wants_geo: bool,
+            wants_h3: bool,
         ) -> Option<usize> {
             let FieldRef::TableColumn { table, column } = field else {
                 return None;
@@ -395,6 +552,12 @@ impl DocBitmapQuery {
                 if wants_numeric {
                     numeric[pos] = true;
                 }
+                if wants_geo {
+                    geo[pos] = true;
+                }
+                if wants_h3 {
+                    h3[pos] = true;
+                }
                 return Some(pos);
             }
             if names.len() >= MAX_BITMAP_FIELDS {
@@ -402,9 +565,12 @@ impl DocBitmapQuery {
             }
             names.push(column.clone());
             numeric.push(wants_numeric);
+            geo.push(wants_geo);
+            h3.push(wants_h3);
             Some(names.len() - 1)
         }
 
+        #[allow(clippy::too_many_arguments)]
         fn compile_expr(
             filter: &Filter,
             depth: usize,
@@ -412,6 +578,8 @@ impl DocBitmapQuery {
             table_alias: &str,
             names: &mut Vec<String>,
             numeric: &mut Vec<bool>,
+            geo: &mut Vec<bool>,
+            h3: &mut Vec<bool>,
         ) -> BitmapExpr {
             if depth > 24 {
                 return BitmapExpr::Uncertain;
@@ -425,6 +593,8 @@ impl DocBitmapQuery {
                         table_alias,
                         names,
                         numeric,
+                        geo,
+                        h3,
                     )),
                     Box::new(compile_expr(
                         r,
@@ -433,6 +603,8 @@ impl DocBitmapQuery {
                         table_alias,
                         names,
                         numeric,
+                        geo,
+                        h3,
                     )),
                 ),
                 Filter::Or(l, r) => BitmapExpr::Or(
@@ -443,6 +615,8 @@ impl DocBitmapQuery {
                         table_alias,
                         names,
                         numeric,
+                        geo,
+                        h3,
                     )),
                     Box::new(compile_expr(
                         r,
@@ -451,6 +625,8 @@ impl DocBitmapQuery {
                         table_alias,
                         names,
                         numeric,
+                        geo,
+                        h3,
                     )),
                 ),
                 Filter::Not(inner) => BitmapExpr::Not(Box::new(compile_expr(
@@ -460,15 +636,39 @@ impl DocBitmapQuery {
                     table_alias,
                     names,
                     numeric,
+                    geo,
+                    h3,
                 ))),
                 Filter::IsNull(field) => {
-                    match resolve_field_idx(field, table_name, table_alias, names, numeric, false) {
+                    match resolve_field_idx(
+                        field,
+                        table_name,
+                        table_alias,
+                        names,
+                        numeric,
+                        geo,
+                        h3,
+                        false,
+                        false,
+                        false,
+                    ) {
                         Some(idx) => BitmapExpr::IsNull(idx),
                         None => BitmapExpr::Uncertain,
                     }
                 }
                 Filter::IsNotNull(field) => {
-                    match resolve_field_idx(field, table_name, table_alias, names, numeric, false) {
+                    match resolve_field_idx(
+                        field,
+                        table_name,
+                        table_alias,
+                        names,
+                        numeric,
+                        geo,
+                        h3,
+                        false,
+                        false,
+                        false,
+                    ) {
                         Some(idx) => BitmapExpr::IsNotNull(idx),
                         None => BitmapExpr::Uncertain,
                     }
@@ -485,6 +685,10 @@ impl DocBitmapQuery {
                                 table_alias,
                                 names,
                                 numeric,
+                                geo,
+                                h3,
+                                false,
+                                false,
                                 false,
                             ) {
                                 Some(idx) => BitmapExpr::EqNull(idx),
@@ -496,6 +700,10 @@ impl DocBitmapQuery {
                                 table_alias,
                                 names,
                                 numeric,
+                                geo,
+                                h3,
+                                false,
+                                false,
                                 false,
                             ) {
                                 Some(idx) => BitmapExpr::IsNotNull(idx),
@@ -506,6 +714,28 @@ impl DocBitmapQuery {
                             }
                         };
                     }
+                    if *op == CompareOp::Eq && geo_envelope_enabled() {
+                        if let Some(cell) = value_as_valid_h3_cell(value) {
+                            return match resolve_field_idx(
+                                field,
+                                table_name,
+                                table_alias,
+                                names,
+                                numeric,
+                                geo,
+                                h3,
+                                false,
+                                false,
+                                true,
+                            ) {
+                                Some(idx) => BitmapExpr::H3CellMatch {
+                                    field: idx,
+                                    cells: vec![cell],
+                                },
+                                None => BitmapExpr::Uncertain,
+                            };
+                        }
+                    }
                     if let Some(bound) = value_as_exact_i64(value) {
                         return match resolve_field_idx(
                             field,
@@ -513,7 +743,11 @@ impl DocBitmapQuery {
                             table_alias,
                             names,
                             numeric,
+                            geo,
+                            h3,
                             true,
+                            false,
+                            false,
                         ) {
                             Some(idx) => BitmapExpr::CompareInt {
                                 field: idx,
@@ -523,7 +757,18 @@ impl DocBitmapQuery {
                             None => BitmapExpr::Uncertain,
                         };
                     }
-                    match resolve_field_idx(field, table_name, table_alias, names, numeric, false) {
+                    match resolve_field_idx(
+                        field,
+                        table_name,
+                        table_alias,
+                        names,
+                        numeric,
+                        geo,
+                        h3,
+                        false,
+                        false,
+                        false,
+                    ) {
                         Some(idx) => {
                             if *op == CompareOp::Ne {
                                 BitmapExpr::RequiresPresent(idx)
@@ -550,7 +795,11 @@ impl DocBitmapQuery {
                             table_alias,
                             names,
                             numeric,
+                            geo,
+                            h3,
                             true,
+                            false,
+                            false,
                         ) {
                             Some(idx) => BitmapExpr::BetweenInt {
                                 field: idx,
@@ -560,7 +809,18 @@ impl DocBitmapQuery {
                             None => BitmapExpr::Uncertain,
                         };
                     }
-                    match resolve_field_idx(field, table_name, table_alias, names, numeric, false) {
+                    match resolve_field_idx(
+                        field,
+                        table_name,
+                        table_alias,
+                        names,
+                        numeric,
+                        geo,
+                        h3,
+                        false,
+                        false,
+                        false,
+                    ) {
                         Some(idx) => BitmapExpr::RequiresNonNull(idx),
                         None => BitmapExpr::Uncertain,
                     }
@@ -573,7 +833,39 @@ impl DocBitmapQuery {
                         return BitmapExpr::Uncertain;
                     }
                     let has_null = values.iter().any(|v| matches!(v, Value::Null));
-                    match resolve_field_idx(field, table_name, table_alias, names, numeric, false) {
+                    if !has_null && values.len() <= 512 && geo_envelope_enabled() {
+                        let cells: Option<Vec<u64>> =
+                            values.iter().map(value_as_valid_h3_cell).collect();
+                        if let Some(cells) = cells {
+                            return match resolve_field_idx(
+                                field,
+                                table_name,
+                                table_alias,
+                                names,
+                                numeric,
+                                geo,
+                                h3,
+                                false,
+                                false,
+                                true,
+                            ) {
+                                Some(idx) => BitmapExpr::H3CellMatch { field: idx, cells },
+                                None => BitmapExpr::Uncertain,
+                            };
+                        }
+                    }
+                    match resolve_field_idx(
+                        field,
+                        table_name,
+                        table_alias,
+                        names,
+                        numeric,
+                        geo,
+                        h3,
+                        false,
+                        false,
+                        false,
+                    ) {
                         Some(idx) => {
                             if has_null {
                                 BitmapExpr::RequiresPresent(idx)
@@ -588,12 +880,53 @@ impl DocBitmapQuery {
                 | Filter::StartsWith { field, .. }
                 | Filter::EndsWith { field, .. }
                 | Filter::Contains { field, .. } => {
-                    match resolve_field_idx(field, table_name, table_alias, names, numeric, false) {
+                    match resolve_field_idx(
+                        field,
+                        table_name,
+                        table_alias,
+                        names,
+                        numeric,
+                        geo,
+                        h3,
+                        false,
+                        false,
+                        false,
+                    ) {
                         Some(idx) => BitmapExpr::RequiresNonNull(idx),
                         None => BitmapExpr::Uncertain,
                     }
                 }
-                Filter::CompareFields { .. } | Filter::CompareExpr { .. } => BitmapExpr::Uncertain,
+                Filter::CompareExpr { lhs, op, rhs } => {
+                    if !geo_envelope_enabled() {
+                        return BitmapExpr::Uncertain;
+                    }
+                    let Some(parsed) = parse_geo_compare_expr(lhs, *op, rhs) else {
+                        return BitmapExpr::Uncertain;
+                    };
+                    let field_ref = FieldRef::TableColumn {
+                        table: parsed.table.to_owned(),
+                        column: parsed.column.to_owned(),
+                    };
+                    match resolve_field_idx(
+                        &field_ref,
+                        table_name,
+                        table_alias,
+                        names,
+                        numeric,
+                        geo,
+                        h3,
+                        false,
+                        true,
+                        false,
+                    ) {
+                        Some(idx) => BitmapExpr::GeoWithinRegion {
+                            field: idx,
+                            region: parsed.region,
+                        },
+                        None => BitmapExpr::Uncertain,
+                    }
+                }
+                Filter::CompareFields { .. } => BitmapExpr::Uncertain,
             }
         }
 
@@ -604,6 +937,8 @@ impl DocBitmapQuery {
             table_alias,
             &mut raw_names,
             &mut raw_numeric,
+            &mut raw_geo,
+            &mut raw_h3,
         );
         if raw_names.is_empty() || matches!(raw_expr, BitmapExpr::Uncertain) {
             return None;
@@ -632,6 +967,32 @@ impl DocBitmapQuery {
                 }
             })
             .collect();
+        let mut next_geo = 0usize;
+        let geo: Vec<Option<usize>> = order
+            .iter()
+            .map(|&old| {
+                if raw_geo[old] {
+                    let slot = next_geo;
+                    next_geo += 1;
+                    Some(slot)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut next_h3 = 0usize;
+        let h3: Vec<Option<usize>> = order
+            .iter()
+            .map(|&old| {
+                if raw_h3[old] {
+                    let slot = next_h3;
+                    next_h3 += 1;
+                    Some(slot)
+                } else {
+                    None
+                }
+            })
+            .collect();
 
         fn remap_expr(expr: BitmapExpr, remap: &[usize]) -> BitmapExpr {
             match expr {
@@ -650,6 +1011,14 @@ impl DocBitmapQuery {
                 },
                 BitmapExpr::RequiresNonNull(i) => BitmapExpr::RequiresNonNull(remap[i]),
                 BitmapExpr::RequiresPresent(i) => BitmapExpr::RequiresPresent(remap[i]),
+                BitmapExpr::GeoWithinRegion { field, region } => BitmapExpr::GeoWithinRegion {
+                    field: remap[field],
+                    region,
+                },
+                BitmapExpr::H3CellMatch { field, cells } => BitmapExpr::H3CellMatch {
+                    field: remap[field],
+                    cells,
+                },
                 BitmapExpr::AlwaysFalse => BitmapExpr::AlwaysFalse,
                 BitmapExpr::Uncertain => BitmapExpr::Uncertain,
                 BitmapExpr::Not(inner) => BitmapExpr::Not(Box::new(remap_expr(*inner, remap))),
@@ -669,6 +1038,8 @@ impl DocBitmapQuery {
             names,
             anchors,
             numeric,
+            geo,
+            h3,
             expr,
         })
     }
@@ -677,12 +1048,24 @@ impl DocBitmapQuery {
         FieldSignature {
             names: self.names.clone(),
             numeric_flags: self.numeric.iter().map(Option::is_some).collect(),
+            geo_flags: self.geo.iter().map(Option::is_some).collect(),
+            h3_flags: self.h3.iter().map(Option::is_some).collect(),
         }
     }
 
     #[inline]
     pub(crate) fn plane_count(&self) -> usize {
         self.numeric.iter().flatten().count()
+    }
+
+    #[inline]
+    pub(crate) fn geo_count(&self) -> usize {
+        self.geo.iter().flatten().count()
+    }
+
+    #[inline]
+    pub(crate) fn h3_count(&self) -> usize {
+        self.h3.iter().flatten().count()
     }
 }
 
@@ -694,10 +1077,18 @@ struct WordEvalCtx<'a> {
     exact_word: Option<&'a [FieldBits]>,
     /// Present when `level >= 3`: numeric planes slice for this 64-row word.
     plane_word: Option<&'a [NumericPlanes]>,
+    /// Present when `level >= 2` and `geo_stride > 0`: 32-byte 8-sided envelopes for this leaf.
+    geo_leaf: Option<&'a [GeoPageEnvelope]>,
+    /// Present when `level >= 2` and `h3_stride > 0`: 32-byte H3 cell Blooms for this leaf.
+    h3_leaf: Option<&'a [H3CellLeafBloom]>,
     /// Maps query field index -> index column slot.
     field_slots: [usize; MAX_BITMAP_FIELDS],
     /// Maps query field index -> index plane slot (if present).
     plane_slots: [Option<usize>; MAX_BITMAP_FIELDS],
+    /// Maps query field index -> index geo envelope slot (if present).
+    geo_slots: [Option<usize>; MAX_BITMAP_FIELDS],
+    /// Maps query field index -> index H3 Bloom slot (if present).
+    h3_slots: [Option<usize>; MAX_BITMAP_FIELDS],
 }
 
 impl WordEvalCtx<'_> {
@@ -740,6 +1131,20 @@ impl WordEvalCtx<'_> {
         let planes = self.plane_word?;
         let slot = self.plane_slots[q_idx]?;
         Some(&planes[slot])
+    }
+
+    #[inline]
+    fn geo_envelope(&self, q_idx: usize) -> Option<&GeoPageEnvelope> {
+        let envs = self.geo_leaf?;
+        let slot = self.geo_slots[q_idx]?;
+        Some(&envs[slot])
+    }
+
+    #[inline]
+    fn h3_bloom(&self, q_idx: usize) -> Option<&H3CellLeafBloom> {
+        let blooms = self.h3_leaf?;
+        let slot = self.h3_slots[q_idx]?;
+        Some(&blooms[slot])
     }
 }
 
@@ -797,6 +1202,40 @@ impl BitmapExpr {
                 },
                 None => w.possible_field_present(*i),
             },
+            Self::GeoWithinRegion { field, region } => {
+                if geo_envelope_enabled() {
+                    if let Some(env) = w.geo_envelope(*field) {
+                        if !env.intersects(region) {
+                            // Leaf envelope proves zero points intersect the query region;
+                            // `no = w.live` guarantees `NOT GEO_WITHIN(...)` stays conservative.
+                            return MaybeMask { yes: 0, no: w.live };
+                        }
+                    }
+                }
+                match w.exact_bits(*field) {
+                    Some(bits) => MaybeMask {
+                        yes: bits.nonnull & w.live,
+                        no: w.live,
+                    },
+                    None => w.possible_field_present(*field),
+                }
+            }
+            Self::H3CellMatch { field, cells } => {
+                if geo_envelope_enabled() {
+                    if let Some(bloom) = w.h3_bloom(*field) {
+                        if !bloom.may_contain_any(cells) {
+                            return MaybeMask { yes: 0, no: w.live };
+                        }
+                    }
+                }
+                match w.exact_bits(*field) {
+                    Some(bits) => MaybeMask {
+                        yes: bits.nonnull & w.live,
+                        no: w.live,
+                    },
+                    None => w.possible_field_present(*field),
+                }
+            }
             Self::CompareInt { field, op, bound } => {
                 let Some(bits) = w.exact_bits(*field) else {
                     return w.possible_field_present(*field);
@@ -881,6 +1320,10 @@ struct ResolvedQueryPlan {
     level: u8,
     field_slots: [usize; MAX_BITMAP_FIELDS],
     plane_slots: [Option<usize>; MAX_BITMAP_FIELDS],
+    geo_slots: [Option<usize>; MAX_BITMAP_FIELDS],
+    h3_slots: [Option<usize>; MAX_BITMAP_FIELDS],
+    all_geo_present: bool,
+    all_h3_present: bool,
 }
 
 /// Immutable, generation-pinned Frozen RDOC Document Bitmap Index.
@@ -891,10 +1334,16 @@ pub struct DocBitmapIndex {
     total_entities: u64,
     names: Vec<String>,
     numeric: Vec<Option<usize>>,
+    geo: Vec<Option<usize>>,
+    h3: Vec<Option<usize>>,
     pages: Vec<LeafMeta>,
     masks: Vec<FieldBits>,
     planes: Vec<NumericPlanes>,
+    geo_envelopes: Vec<GeoPageEnvelope>,
+    h3_blooms: Vec<H3CellLeafBloom>,
     plane_stride: usize,
+    geo_stride: usize,
+    h3_stride: usize,
     level: u8,
 }
 
@@ -907,6 +1356,8 @@ impl DocBitmapIndex {
         query: &DocBitmapQuery,
     ) -> Self {
         let plane_stride = query.plane_count();
+        let geo_stride = query.geo_count();
+        let h3_stride = query.h3_count();
         let initial_level = if plane_stride > 0 { 3 } else { 2 };
         Self {
             source: Arc::downgrade(source),
@@ -915,10 +1366,16 @@ impl DocBitmapIndex {
             total_entities,
             names: query.names.clone(),
             numeric: query.numeric.clone(),
+            geo: query.geo.clone(),
+            h3: query.h3.clone(),
             pages: Vec::new(),
             masks: Vec::new(),
             planes: Vec::new(),
+            geo_envelopes: Vec::new(),
+            h3_blooms: Vec::new(),
             plane_stride,
+            geo_stride,
+            h3_stride,
             level: initial_level,
         }
     }
@@ -949,7 +1406,11 @@ impl DocBitmapIndex {
                     .names
                     .iter()
                     .map(|s| s.len() + size_of::<String>())
-                    .sum::<usize>();
+                    .sum::<usize>()
+                + self.geo_envelopes.len() * size_of::<GeoPageEnvelope>()
+                + self.geo.len() * size_of::<Option<usize>>()
+                + self.h3_blooms.len() * size_of::<H3CellLeafBloom>()
+                + self.h3.len() * size_of::<Option<usize>>();
         }
         if level >= 3 {
             n += self.planes.len() * size_of::<NumericPlanes>()
@@ -974,6 +1435,16 @@ impl DocBitmapIndex {
             self.masks.shrink_to_fit();
             self.names.clear();
             self.names.shrink_to_fit();
+            self.geo_envelopes.clear();
+            self.geo_envelopes.shrink_to_fit();
+            self.geo.clear();
+            self.geo.shrink_to_fit();
+            self.geo_stride = 0;
+            self.h3_blooms.clear();
+            self.h3_blooms.shrink_to_fit();
+            self.h3.clear();
+            self.h3.shrink_to_fit();
+            self.h3_stride = 0;
             self.level = 1;
         }
         if self.level >= 1 && self.bytes_at_level(1) > budget {
@@ -984,7 +1455,8 @@ impl DocBitmapIndex {
     }
 
     /// Explicitly shed this index down to at most `max_level` (used under
-    /// memory pressure: `3 -> 2` drops planes, `2 -> 1` drops masks, `0` drops all).
+    /// memory pressure: `3 -> 2` drops planes, `2 -> 1` drops masks & leaf envelopes,
+    /// `0` drops all).
     fn shed_to_level(&self, max_level: u8) -> Option<Self> {
         if max_level == 0 || self.level == 0 {
             return None;
@@ -993,11 +1465,30 @@ impl DocBitmapIndex {
         if target == self.level {
             return None;
         }
-        let (names, masks) = if target >= 2 {
-            (self.names.clone(), self.masks.clone())
-        } else {
-            (Vec::new(), Vec::new())
-        };
+        let (names, masks, geo, geo_envelopes, geo_stride, h3, h3_blooms, h3_stride) =
+            if target >= 2 {
+                (
+                    self.names.clone(),
+                    self.masks.clone(),
+                    self.geo.clone(),
+                    self.geo_envelopes.clone(),
+                    self.geo_stride,
+                    self.h3.clone(),
+                    self.h3_blooms.clone(),
+                    self.h3_stride,
+                )
+            } else {
+                (
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    0,
+                    Vec::new(),
+                    Vec::new(),
+                    0,
+                )
+            };
         let (numeric, planes, plane_stride) = if target >= 3 {
             (self.numeric.clone(), self.planes.clone(), self.plane_stride)
         } else {
@@ -1010,10 +1501,16 @@ impl DocBitmapIndex {
             total_entities: self.total_entities,
             names,
             numeric,
+            geo,
+            h3,
             pages: self.pages.clone(),
             masks,
             planes,
+            geo_envelopes,
+            h3_blooms,
             plane_stride,
+            geo_stride,
+            h3_stride,
             level: target,
         })
     }
@@ -1040,6 +1537,18 @@ impl DocBitmapIndex {
                 self.masks.len() + words * self.names.len(),
                 FieldBits::default(),
             );
+            if self.geo_stride > 0 {
+                self.geo_envelopes.resize(
+                    self.geo_envelopes.len() + self.geo_stride,
+                    GeoPageEnvelope::empty(),
+                );
+            }
+            if self.h3_stride > 0 {
+                self.h3_blooms.resize(
+                    self.h3_blooms.len() + self.h3_stride,
+                    H3CellLeafBloom::empty(),
+                );
+            }
         }
         if self.level >= 3 {
             self.planes.resize(
@@ -1054,6 +1563,7 @@ impl DocBitmapIndex {
         if self.level == 0 {
             return;
         }
+        let leaf_idx = self.pages.len() - 1;
         let leaf = self
             .pages
             .last_mut()
@@ -1078,6 +1588,17 @@ impl DocBitmapIndex {
                     }
                 }
             }
+            if self.geo_stride > 0 {
+                if let Some(geo_idx) = self.geo.get(i).copied().flatten() {
+                    self.geo_envelopes[leaf_idx * self.geo_stride + geo_idx]
+                        .add_value(val_opt.as_ref());
+                }
+            }
+            if self.h3_stride > 0 {
+                if let Some(h3_idx) = self.h3.get(i).copied().flatten() {
+                    self.h3_blooms[leaf_idx * self.h3_stride + h3_idx].add_value(val_opt.as_ref());
+                }
+            }
         }
     }
 
@@ -1085,6 +1606,8 @@ impl DocBitmapIndex {
         self.pages.shrink_to_fit();
         self.masks.shrink_to_fit();
         self.planes.shrink_to_fit();
+        self.geo_envelopes.shrink_to_fit();
+        self.h3_blooms.shrink_to_fit();
     }
 
     #[inline]
@@ -1104,15 +1627,23 @@ impl DocBitmapIndex {
     fn resolve_query(&self, query: &DocBitmapQuery) -> ResolvedQueryPlan {
         let mut field_slots = [0usize; MAX_BITMAP_FIELDS];
         let mut plane_slots = [None; MAX_BITMAP_FIELDS];
+        let mut geo_slots = [None; MAX_BITMAP_FIELDS];
+        let mut h3_slots = [None; MAX_BITMAP_FIELDS];
         if self.level < 2 {
             return ResolvedQueryPlan {
                 level: self.level.min(1),
                 field_slots,
                 plane_slots,
+                geo_slots,
+                h3_slots,
+                all_geo_present: query.geo_count() == 0,
+                all_h3_present: query.h3_count() == 0,
             };
         }
         let mut all_fields_present = true;
         let mut all_numeric_present = self.level >= 3 && self.plane_stride > 0;
+        let mut all_geo_present = true;
+        let mut all_h3_present = true;
         for (qi, name) in query.names.iter().enumerate() {
             match self.names.iter().position(|existing| existing == name) {
                 Some(idx_col) => {
@@ -1124,9 +1655,25 @@ impl DocBitmapIndex {
                             all_numeric_present = false;
                         }
                     }
+                    if query.geo[qi].is_some() {
+                        if let Some(geo_slot) = self.geo.get(idx_col).copied().flatten() {
+                            geo_slots[qi] = Some(geo_slot);
+                        } else {
+                            all_geo_present = false;
+                        }
+                    }
+                    if query.h3[qi].is_some() {
+                        if let Some(h3_slot) = self.h3.get(idx_col).copied().flatten() {
+                            h3_slots[qi] = Some(h3_slot);
+                        } else {
+                            all_h3_present = false;
+                        }
+                    }
                 }
                 None => {
                     all_fields_present = false;
+                    all_geo_present = false;
+                    all_h3_present = false;
                     break;
                 }
             }
@@ -1142,22 +1689,29 @@ impl DocBitmapIndex {
             level,
             field_slots,
             plane_slots,
+            geo_slots,
+            h3_slots,
+            all_geo_present,
+            all_h3_present,
         }
     }
 
     /// Returns `true` when this index covers `query` at the richest tier
-    /// applicable to `query` (exact masks, plus numeric planes if requested).
+    /// applicable to `query` (exact masks, plus numeric planes, 8-sided geo
+    /// envelopes, and stored H3 leaf Blooms if requested).
     pub(crate) fn covers(&self, query: &DocBitmapQuery) -> bool {
         let plan = self.resolve_query(query);
-        if query.plane_count() > 0 {
+        let base_ok = if query.plane_count() > 0 {
             plan.level >= 3
         } else {
             plan.level >= 2
-        }
+        };
+        base_ok && plan.all_geo_present && plan.all_h3_present
     }
 
     fn evaluate_word(
         &self,
+        leaf_idx: usize,
         leaf: &LeafMeta,
         slot_offset: usize,
         plan: &ResolvedQueryPlan,
@@ -1170,14 +1724,23 @@ impl DocBitmapIndex {
         let plane_word = (plan.level >= 3 && self.plane_stride > 0).then(|| {
             &self.planes[word_idx * self.plane_stride..(word_idx + 1) * self.plane_stride]
         });
+        let geo_leaf = (plan.level >= 2 && self.geo_stride > 0).then(|| {
+            &self.geo_envelopes[leaf_idx * self.geo_stride..(leaf_idx + 1) * self.geo_stride]
+        });
+        let h3_leaf = (plan.level >= 2 && self.h3_stride > 0)
+            .then(|| &self.h3_blooms[leaf_idx * self.h3_stride..(leaf_idx + 1) * self.h3_stride]);
         let ctx = WordEvalCtx {
             live: live_word_mask(leaf.slots - slot_offset),
             union: leaf.union,
             query,
             exact_word,
             plane_word,
+            geo_leaf,
+            h3_leaf,
             field_slots: plan.field_slots,
             plane_slots: plan.plane_slots,
+            geo_slots: plan.geo_slots,
+            h3_slots: plan.h3_slots,
         };
         query.expr.eval_mask(&ctx).yes
     }
@@ -1198,11 +1761,11 @@ impl DocBitmapIndex {
         let mut eligible = 0usize;
         #[cfg(test)]
         let mut empty_leaves = 0usize;
-        for leaf in &self.pages {
+        for (leaf_idx, leaf) in self.pages.iter().enumerate() {
             let word_start = words.len();
             let mut count = 0usize;
             for off in (0..leaf.slots).step_by(64) {
-                let m = self.evaluate_word(leaf, off, &plan, query);
+                let m = self.evaluate_word(leaf_idx, leaf, off, &plan, query);
                 count += m.count_ones() as usize;
                 words.push(m);
             }
@@ -1562,6 +2125,11 @@ impl DocBitmapCache {
             return;
         }
 
+        let envelopes_built = if index.level() >= 2 && index.geo_stride > 0 {
+            (index.pages.len() * index.geo_stride) as u64
+        } else {
+            0
+        };
         let slot = guard.slots.entry(collection.to_owned()).or_default();
         slot.last_backing_revision = index.backing_revision;
         slot.index = Some(Arc::new(index));
@@ -1570,6 +2138,7 @@ impl DocBitmapCache {
         slot.churn_strikes = 0;
         self.recompute_counters_locked(&guard);
         DOC_BITMAP_LEARNS_TOTAL.fetch_add(1, Ordering::Relaxed);
+        record_envelopes_built(envelopes_built);
     }
 }
 
@@ -1674,27 +2243,74 @@ pub fn default_doc_bitmap_budget_bytes(index_pool_share_bytes: u64) -> usize {
         .min(DEFAULT_GLOBAL_BUDGET_BYTES)
 }
 
-/// High-level entry point for SQL `SELECT` and aggregate scans over paged
-/// `CollectionModel::Document` collections.
-///
-/// Enforces all pilot eligibility guards (rollback switch, paged backing,
-/// `CollectionModel::Document`, non-serializable snapshot, no active tenant or
-/// RLS policy, prunable top-level document filter, and `MemoryPool::IndexMemory`
-/// budget) before delegating to [`SegmentManager::try_with_pinned_backing`].
+/// Visit only the sorted `candidate_ids` from a pinned backing view (checking
+/// resident overlay first, then seeking the immutable base), preserving strict
+/// ascending `EntityId` order and MVCC snapshot visibility.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn try_scan_document_collection_with_bitmap(
+fn visit_sorted_candidate_ids(
+    view: &PinnedBackingView<'_>,
+    candidate_ids: &[EntityId],
+    snapshot: Option<&reddb_engine::transaction::read::SnapshotContext>,
+    limit_bytes: usize,
+    mut observed: Option<&mut CountScan>,
+    mut visit: impl FnMut(&UnifiedEntity) -> bool,
+) -> Result<(), StoreError> {
+    let source = view.source();
+    let effective_limit = limit_bytes.min(view.read_bytes_max());
+    for &id in candidate_ids {
+        if let Some(keep) = view.visit_resident(id, effective_limit, |entity| {
+            if let Some(ref mut counters) = observed {
+                counters.resident += 1;
+            }
+            !crate::storage::unified::SegmentManager::scan_entity_visible(snapshot, entity)
+                || visit(entity)
+        })? {
+            if !keep {
+                break;
+            }
+            continue;
+        }
+        if view.is_removed(id) {
+            continue;
+        }
+        let Some(mut cursor) = source.cursor_from_id(id.raw()) else {
+            continue;
+        };
+        if cursor.peek_id()? != Some(id) {
+            continue;
+        }
+        let Some(record) = cursor.next_record(effective_limit)? else {
+            continue;
+        };
+        let entity = view.decode_base_record(&record, effective_limit)?;
+        if let Some(ref mut counters) = observed {
+            counters.decoded += 1;
+        }
+        if crate::storage::unified::SegmentManager::scan_entity_visible(snapshot, &entity)
+            && !visit(&entity)
+        {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// High-level entry point for `SEARCH SPATIAL BBOX / RADIUS / WITHIN POLYGON`
+/// on paged `CollectionModel::Document` collections when no H3 index is present,
+/// reusing the same Lazy 32-Byte 8-Sided Convex Geo Page-Envelope cache.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_scan_document_collection_with_geo_region(
     db: &crate::storage::unified::RedDB,
     manager: &crate::storage::unified::SegmentManager,
     table_name: &str,
-    table_alias: &str,
-    filter: &Filter,
+    column: &str,
+    region: GeoQueryRegion,
     snapshot: Option<&reddb_engine::transaction::read::SnapshotContext>,
     limit_bytes: usize,
     allow_learn: bool,
-    observed: Option<&mut CountScan>,
     mut visit: impl FnMut(&UnifiedEntity) -> bool,
 ) -> Result<DocBitmapScanOutcome, StoreError> {
-    if !doc_bitmap_cache_enabled() || !manager.has_backing() {
+    if !doc_bitmap_cache_enabled() || !geo_envelope_enabled() || !manager.has_backing() {
         return Ok(DocBitmapScanOutcome::FallbackToRowScan);
     }
     if snapshot.is_some_and(|ctx| ctx.serializable_reader.is_some()) {
@@ -1720,6 +2336,116 @@ pub(crate) fn try_scan_document_collection_with_bitmap(
     } else {
         DEFAULT_GLOBAL_BUDGET_BYTES
     };
+    let Some(query) = DocBitmapQuery::for_geo_region(column, region) else {
+        return Ok(DocBitmapScanOutcome::FallbackToRowScan);
+    };
+    let cache = db.doc_bitmap_cache();
+    let outcome = manager.try_with_pinned_backing(|view| {
+        try_scan_pinned_document_backing(
+            cache,
+            table_name,
+            view,
+            &query,
+            limit_bytes,
+            allow_learn,
+            global_budget,
+            None,
+            |entity| {
+                !crate::storage::unified::SegmentManager::scan_entity_visible(snapshot, entity)
+                    || visit(entity)
+            },
+        )
+    })?;
+    Ok(outcome.unwrap_or(DocBitmapScanOutcome::FallbackToRowScan))
+}
+
+/// High-level entry point for SQL `SELECT` and aggregate scans over paged
+/// `CollectionModel::Document` collections.
+///
+/// Enforces all pilot eligibility guards (rollback switch, paged backing,
+/// `CollectionModel::Document`, non-serializable snapshot, no active tenant or
+/// RLS policy, prunable top-level document filter, and `MemoryPool::IndexMemory`
+/// budget) before delegating to [`SegmentManager::try_with_pinned_backing`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_scan_document_collection_with_bitmap(
+    db: &crate::storage::unified::RedDB,
+    manager: &crate::storage::unified::SegmentManager,
+    table_name: &str,
+    table_alias: &str,
+    filter: &Filter,
+    snapshot: Option<&reddb_engine::transaction::read::SnapshotContext>,
+    limit_bytes: usize,
+    allow_learn: bool,
+    mut observed: Option<&mut CountScan>,
+    mut visit: impl FnMut(&UnifiedEntity) -> bool,
+) -> Result<DocBitmapScanOutcome, StoreError> {
+    if !doc_bitmap_cache_enabled() || !manager.has_backing() {
+        return Ok(DocBitmapScanOutcome::FallbackToRowScan);
+    }
+    if snapshot.is_some_and(|ctx| ctx.serializable_reader.is_some()) {
+        return Ok(DocBitmapScanOutcome::FallbackToRowScan);
+    }
+    if crate::runtime::impl_core::current_tenant().is_some() {
+        return Ok(DocBitmapScanOutcome::FallbackToRowScan);
+    }
+    let is_document = db
+        .collection_contract(table_name)
+        .is_some_and(|c| c.declared_model == crate::catalog::CollectionModel::Document);
+    if !is_document {
+        return Ok(DocBitmapScanOutcome::FallbackToRowScan);
+    }
+    let runtime = db.runtime.get().and_then(|w| w.upgrade());
+    let global_budget = if let Some(ref rt) = runtime {
+        if rt.has_rls_enabled(table_name) {
+            return Ok(DocBitmapScanOutcome::FallbackToRowScan);
+        }
+        default_doc_bitmap_budget_bytes(
+            rt.memory_accounting()
+                .share_bytes(crate::storage::memory_pools::MemoryPool::IndexMemory),
+        )
+    } else {
+        DEFAULT_GLOBAL_BUDGET_BYTES
+    };
+
+    // Existing-H3 Index Reuse: when the user already created an H3 secondary
+    // index on the spatial column and MVCC permits index lookup, reuse those
+    // pre-indexed H3 cells directly (covers Document aggregates too without
+    // recomputing H3 per row or building duplicate summaries).
+    if geo_envelope_enabled()
+        && !crate::runtime::impl_core::current_snapshot_requires_index_fallback()
+    {
+        if let Some(ref rt) = runtime {
+            if let Some(candidate_ids) =
+                rt.existing_h3_filter_candidate_ids(table_name, table_alias, filter)
+            {
+                let mut used_h3 = false;
+                let _ = manager.try_with_pinned_backing(|view| {
+                    let total = view.total_entities() as usize;
+                    if total >= MIN_DOC_BITMAP_ROWS as usize
+                        && candidate_ids.len().saturating_mul(4) < total.saturating_mul(3)
+                    {
+                        visit_sorted_candidate_ids(
+                            view,
+                            &candidate_ids,
+                            snapshot,
+                            limit_bytes,
+                            observed.as_deref_mut(),
+                            &mut visit,
+                        )?;
+                        let skipped = total.saturating_sub(candidate_ids.len()) as u64;
+                        record_h3_reuse(0);
+                        record_query_hit(0, skipped);
+                        used_h3 = true;
+                    }
+                    Ok(())
+                })?;
+                if used_h3 {
+                    return Ok(DocBitmapScanOutcome::Handled);
+                }
+            }
+        }
+    }
+
     let Some(query) = DocBitmapQuery::compile(filter, table_name, table_alias) else {
         return Ok(DocBitmapScanOutcome::FallbackToRowScan);
     };
@@ -1811,16 +2537,27 @@ pub fn try_scan_pinned_document_backing(
                 covered,
                 candidates.eligible,
             );
-            // Dense-scan guard: fall back to stock sequential scan when >= 75%
-            // of physical base rows survive candidate pruning.
+            // Dense-scan / hollow-ring guard: fall back gracefully to stock
+            // sequential scan when >= 75% of physical base rows survive.
             if candidates.eligible.saturating_mul(4) >= (total_entities as usize).saturating_mul(3)
             {
                 DOC_BITMAP_DENSE_FALLBACKS_TOTAL.fetch_add(1, Ordering::Relaxed);
+                if query.geo_count() > 0 && geo_envelope_enabled() {
+                    record_hollow_fallback();
+                }
                 return Ok(DocBitmapScanOutcome::FallbackToRowScan);
             }
             let (pages_skipped, rows_skipped) =
                 execute_probe_scan(view, &index, &candidates, effective_limit, observed, visit)?;
             record_query_hit(pages_skipped, rows_skipped);
+            if geo_envelope_enabled() {
+                if query.geo_count() > 0 {
+                    record_envelope_probe(pages_skipped, rows_skipped);
+                }
+                if query.h3_count() > 0 {
+                    record_h3_reuse(pages_skipped);
+                }
+            }
             Ok(DocBitmapScanOutcome::Handled)
         }
     }
@@ -2604,8 +3341,12 @@ mod tests {
                             query: &query,
                             exact_word: Some(&exact),
                             plane_word: Some(std::slice::from_ref(&planes)),
+                            geo_leaf: None,
+                            h3_leaf: None,
                             field_slots,
                             plane_slots,
+                            geo_slots: [None; MAX_BITMAP_FIELDS],
+                            h3_slots: [None; MAX_BITMAP_FIELDS],
                         };
                         let m = query.expr.eval_mask(&ctx);
                         let truth = (0..live_slots).fold(0u64, |acc, i| {
@@ -3133,6 +3874,176 @@ mod tests {
             let snap_post = doc_bitmap_cache_stats_snapshot();
             assert_eq!(snap_post.hits_total, snap_pre.hits_total);
             assert_eq!(snap_post.learns_total, snap_pre.learns_total);
+        }
+    }
+
+    #[test]
+    fn runtime_e2e_lazy_geo_envelope_prunes_clusters_reuses_h3_and_handles_hollow_rings() {
+        use crate::api::RedDBOptions;
+        use crate::runtime::RedDBRuntime;
+        use crate::storage::geo_envelope::{
+            geo_envelope_override_lock, geo_envelope_stats_snapshot, ScopedGeoEnvelopeOverride,
+        };
+
+        let _doc_lock = doc_bitmap_override_lock();
+        let _geo_lock = geo_envelope_override_lock();
+        let dir = tempfile::tempdir().expect("geo envelope e2e tempdir");
+        let db_path = dir.path().join("geo-envelope-e2e.rdb");
+        let opts = RedDBOptions::persistent(&db_path)
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_bounded_disk_residency(true)
+            .with_auto_checkpoint(0);
+
+        let sp_nw = (-23.40_f64, -46.80_f64);
+        let sp_se = (-23.70_f64, -46.45_f64);
+        let sp_ne = (-23.42_f64, -46.47_f64);
+        let cell_nw = crate::geo::h3::lat_lng_to_cell(sp_nw.0, sp_nw.1, 7);
+        let cell_se = crate::geo::h3::lat_lng_to_cell(sp_se.0, sp_se.1, 7);
+        let cell_ne = crate::geo::h3::lat_lng_to_cell(sp_ne.0, sp_ne.1, 7);
+        let pad = "p".repeat(320);
+
+        {
+            let seed = RedDBRuntime::with_options(opts.clone()).expect("seed runtime");
+            seed.execute_query("CREATE DOCUMENT places")
+                .expect("create places");
+            for i in 0..360usize {
+                let ((lat, lon), h3_cell) = if i < 170 {
+                    (sp_nw, cell_nw)
+                } else if i < 340 {
+                    (sp_se, cell_se)
+                } else {
+                    (sp_ne, cell_ne)
+                };
+                let body = format!(
+                    r#"{{"loc":{{"lat":{lat},"lon":{lon}}},"h3_r7":{h3_cell},"pad":"{pad}_{i}"}}"#
+                );
+                seed.execute_query(&format!("INSERT INTO places DOCUMENT VALUES ({body})"))
+                    .expect("insert place");
+            }
+            seed.checkpoint().expect("checkpoint places");
+        }
+
+        let rt = RedDBRuntime::with_options(opts).expect("reopen places");
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .expect("disable result cache");
+
+        let count_query = |sql: &str| -> i64 {
+            let res = rt.execute_query(sql).expect(sql);
+            match res.result.records.first().and_then(|r| r.get("n")) {
+                Some(Value::Integer(n)) => *n,
+                other => panic!("unexpected count for `{sql}`: {other:?}"),
+            }
+        };
+
+        let poly_ne_sql = "SELECT COUNT(*) AS n FROM places WHERE GEO_WITHIN(loc, POLYGON((-23.44 -46.49), (-23.41 -46.49), (-23.41 -46.46), (-23.44 -46.46)))";
+        let before = geo_envelope_stats_snapshot();
+        // 1st query: passive repeat gate; 2nd: lazy learn (32 B/leaf 8-sided envelopes); 3rd: pruned probe!
+        for _ in 0..3 {
+            assert_eq!(count_query(poly_ne_sql), 20);
+        }
+        let after_poly = geo_envelope_stats_snapshot();
+        assert!(
+            after_poly.envelopes_built_total > before.envelopes_built_total,
+            "expected lazy 8-sided envelopes built"
+        );
+        assert!(
+            after_poly.probes_total > before.probes_total,
+            "expected spatial probe count to increment"
+        );
+        assert!(
+            after_poly.pages_pruned_total > before.pages_pruned_total,
+            "expected off-region leaves pruned by 8-sided convex envelope"
+        );
+        assert!(
+            after_poly.rows_pruned_total > before.rows_pruned_total,
+            "expected off-region rows skipped by 8-sided convex envelope"
+        );
+
+        // 2. Moving-window reuse: a DIFFERENT spatial query (GEO_DISTANCE radius)
+        //    reuses the exact same cached 8-sided envelope with ZERO rebuild!
+        let learns_before_move = doc_bitmap_cache_stats_snapshot().learns_total;
+        let pruned_before_move = after_poly.pages_pruned_total;
+        assert_eq!(
+            count_query(
+                "SELECT COUNT(*) AS n FROM places WHERE GEO_DISTANCE(loc, -23.42, -46.47) < 2.0"
+            ),
+            20
+        );
+        assert_eq!(
+            doc_bitmap_cache_stats_snapshot().learns_total,
+            learns_before_move,
+            "moving spatial window must reuse cached 8-sided envelope without rebuilding"
+        );
+        assert!(
+            geo_envelope_stats_snapshot().pages_pruned_total > pruned_before_move,
+            "radius query must also prune non-intersecting leaves"
+        );
+
+        // 3. SEARCH SPATIAL BBOX and WITHIN POLYGON on paged Document without H3 index
+        //    also reuse the cached 8-sided envelope and return exact 20 hits!
+        let pruned_before_search = geo_envelope_stats_snapshot().pages_pruned_total;
+        let bbox_res = rt
+            .execute_query(
+                "SEARCH SPATIAL BBOX -23.44 -46.49 -23.41 -46.46 COLLECTION places COLUMN loc LIMIT 50",
+            )
+            .expect("spatial bbox");
+        assert_eq!(bbox_res.result.records.len(), 20);
+        assert!(geo_envelope_stats_snapshot().pages_pruned_total > pruned_before_search);
+
+        // 4. Live resident overlay mutation inside a previously pruned region is NEVER missed!
+        let live_body = format!(
+            r#"{{"loc":{{"lat":{},"lon":{}}},"h3_r7":{cell_ne},"pad":"live_overlay"}}"#,
+            sp_ne.0, sp_ne.1
+        );
+        rt.execute_query(&format!("INSERT INTO places DOCUMENT VALUES ({live_body})"))
+            .expect("insert live overlay point");
+        assert_eq!(count_query(poly_ne_sql), 21);
+
+        // 5. Hollow-ring / non-selective query covering all clusters gracefully falls back.
+        let before_hollow = geo_envelope_stats_snapshot().hollow_fallbacks_total;
+        let all_box_sql = "SELECT COUNT(*) AS n FROM places WHERE GEO_WITHIN(loc, POLYGON((-24.0 -47.0), (-23.0 -47.0), (-23.0 -46.0), (-24.0 -46.0)))";
+        assert_eq!(count_query(all_box_sql), 361);
+        assert!(
+            geo_envelope_stats_snapshot().hollow_fallbacks_total > before_hollow,
+            "non-selective spatial scan must increment hollow_fallbacks_total"
+        );
+
+        // 6. Existing-H3 Reuse on already-stored H3 cell column (`WHERE h3_r7 = <cell>`).
+        let before_h3 = geo_envelope_stats_snapshot();
+        let h3_sql = format!("SELECT COUNT(*) AS n FROM places WHERE h3_r7 = {cell_ne}");
+        for _ in 0..3 {
+            assert_eq!(count_query(&h3_sql), 21);
+        }
+        let after_h3 = geo_envelope_stats_snapshot();
+        assert!(
+            after_h3.h3_reuses_total > before_h3.h3_reuses_total,
+            "expected stored H3 cell column Bloom reuse"
+        );
+        assert!(
+            after_h3.h3_pages_pruned_total > before_h3.h3_pages_pruned_total,
+            "expected non-matching leaves skipped via stored H3 cell Bloom"
+        );
+
+        // 7. Existing-H3 Reuse via pre-existing `IndexStore` H3 index on Document aggregate!
+        rt.execute_query("CREATE INDEX idx_places_h3 ON places (loc) USING H3 (7)")
+            .expect("create H3 index");
+        let before_idx_h3 = geo_envelope_stats_snapshot().h3_reuses_total;
+        assert_eq!(count_query(poly_ne_sql), 21);
+        assert!(
+            geo_envelope_stats_snapshot().h3_reuses_total > before_idx_h3,
+            "Document aggregate with existing H3 index must reuse IndexStore H3 cover"
+        );
+
+        // 8. Independent rollback switch (`REDDB_DISABLE_GEO_ENVELOPE=1`) disables geo & H3 reuse cleanly.
+        {
+            let _off = ScopedGeoEnvelopeOverride::force(false);
+            let pre_off = geo_envelope_stats_snapshot();
+            assert!(!pre_off.enabled);
+            assert_eq!(count_query(poly_ne_sql), 21);
+            assert_eq!(count_query(&h3_sql), 21);
+            let post_off = geo_envelope_stats_snapshot();
+            assert_eq!(post_off.probes_total, pre_off.probes_total);
+            assert_eq!(post_off.h3_reuses_total, pre_off.h3_reuses_total);
         }
     }
 }

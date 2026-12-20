@@ -891,8 +891,23 @@ impl RedDBRuntime {
                     *center_lon,
                     *radius_km,
                 );
-                let store = self.inner.db.snapshot().store();
-                let entities = scan_collection_with_candidates(&store, collection, &h3_candidates);
+                let db = self.inner.db.snapshot();
+                let store = db.store();
+                let geo_region = h3_candidates.is_none().then(|| {
+                    crate::storage::geo_envelope::GeoQueryRegion::from_radius_km(
+                        *center_lat,
+                        *center_lon,
+                        *radius_km,
+                    )
+                });
+                let entities = scan_collection_with_geo_fallback(
+                    &db,
+                    &store,
+                    collection,
+                    column,
+                    &h3_candidates,
+                    geo_region.flatten(),
+                );
 
                 let mut hits: Vec<(u64, f64)> = Vec::new();
                 let mut geo_values_seen = 0usize;
@@ -961,8 +976,21 @@ impl RedDBRuntime {
                 let h3_candidates = self.h3_bbox_candidate_ids(
                     collection, column, *min_lat, *min_lon, *max_lat, *max_lon,
                 );
-                let store = self.inner.db.snapshot().store();
-                let entities = scan_collection_with_candidates(&store, collection, &h3_candidates);
+                let db = self.inner.db.snapshot();
+                let store = db.store();
+                let geo_region = h3_candidates.is_none().then(|| {
+                    crate::storage::geo_envelope::GeoQueryRegion::from_bbox(
+                        *min_lat, *min_lon, *max_lat, *max_lon,
+                    )
+                });
+                let entities = scan_collection_with_geo_fallback(
+                    &db,
+                    &store,
+                    collection,
+                    column,
+                    &h3_candidates,
+                    geo_region.flatten(),
+                );
 
                 let mut result = UnifiedResult::with_columns(vec!["entity_id".into()]);
                 let mut count = 0;
@@ -1017,8 +1045,19 @@ impl RedDBRuntime {
                     ));
                 }
                 let h3_candidates = self.h3_polygon_candidate_ids(collection, column, vertices);
-                let store = self.inner.db.snapshot().store();
-                let entities = scan_collection_with_candidates(&store, collection, &h3_candidates);
+                let db = self.inner.db.snapshot();
+                let store = db.store();
+                let geo_region = h3_candidates
+                    .is_none()
+                    .then(|| crate::storage::geo_envelope::GeoQueryRegion::from_polygon(vertices));
+                let entities = scan_collection_with_geo_fallback(
+                    &db,
+                    &store,
+                    collection,
+                    column,
+                    &h3_candidates,
+                    geo_region.flatten(),
+                );
 
                 let mut result = UnifiedResult::with_columns(vec!["entity_id".into()]);
                 let mut count = 0;
@@ -1405,6 +1444,44 @@ fn scan_collection_with_candidates(
     }
 }
 
+/// Like [`scan_collection_with_candidates`], falling back to the Lazy 32-Byte
+/// 8-Sided Convex Geo Page-Envelope cache on paged `CollectionModel::Document`
+/// collections when no H3 secondary index is registered (`candidates.is_none()`).
+fn scan_collection_with_geo_fallback(
+    db: &crate::storage::unified::RedDB,
+    store: &std::sync::Arc<crate::storage::unified::store::UnifiedStore>,
+    collection: &str,
+    column: &str,
+    candidates: &Option<std::collections::HashSet<u64>>,
+    region: Option<crate::storage::geo_envelope::GeoQueryRegion>,
+) -> Vec<UnifiedEntity> {
+    if candidates.is_none() {
+        if let (Some(region), Some(manager)) = (region, store.get_collection(collection)) {
+            let snapshot = crate::runtime::impl_core::capture_current_snapshot();
+            let mut out = Vec::new();
+            if let Ok(crate::storage::doc_bitmap_cache::DocBitmapScanOutcome::Handled) =
+                crate::storage::doc_bitmap_cache::try_scan_document_collection_with_geo_region(
+                    db,
+                    &manager,
+                    collection,
+                    column,
+                    region,
+                    snapshot.as_ref(),
+                    usize::MAX,
+                    true,
+                    |entity| {
+                        out.push(entity.clone());
+                        true
+                    },
+                )
+            {
+                return out;
+            }
+        }
+    }
+    scan_collection_with_candidates(store, collection, candidates)
+}
+
 /// Cells covering a disk of `radius_km` around `(lat, lon)` at `resolution`.
 ///
 /// Sizes the kRing as `ceil(radius_km / edge_km) + 1`: one grid step spans
@@ -1506,6 +1583,170 @@ impl RedDBRuntime {
             .method
         {
             super::index_store::IndexMethodKind::H3 { resolution } => Some(resolution),
+            _ => None,
+        }
+    }
+
+    /// Reuse an already-maintained `IndexMethodKind::H3` secondary index for
+    /// positive spatial `Filter` predicates (`GEO_WITHIN` / `GEO_DISTANCE` /
+    /// `HAVERSINE`, including `AND` conjunctions) on Document scans/aggregates
+    /// without re-encoding coordinates. Returns sorted, deduplicated candidate
+    /// `EntityId`s when an existing H3 index covers the predicate.
+    pub(crate) fn existing_h3_filter_candidate_ids(
+        &self,
+        table_name: &str,
+        table_alias: &str,
+        filter: &reddb_rql::ast::Filter,
+    ) -> Option<Vec<EntityId>> {
+        use reddb_rql::ast::{CompareOp, Expr, FieldRef, Filter};
+
+        if !self
+            .inner
+            .index_store
+            .collection_indexes_queryable(table_name)
+        {
+            return None;
+        }
+
+        fn literal_f64(expr: &Expr) -> Option<f64> {
+            match expr {
+                Expr::Literal {
+                    value: Value::Float(v),
+                    ..
+                } => Some(*v),
+                Expr::Literal {
+                    value: Value::Integer(v),
+                    ..
+                } => Some(*v as f64),
+                Expr::Literal {
+                    value: Value::UnsignedInteger(v),
+                    ..
+                } => Some(*v as f64),
+                Expr::UnaryOp {
+                    op: reddb_rql::ast::UnaryOp::Neg,
+                    operand,
+                    ..
+                } => literal_f64(operand).map(|v| -v),
+                _ => None,
+            }
+        }
+
+        fn flip_op(op: CompareOp) -> CompareOp {
+            match op {
+                CompareOp::Eq => CompareOp::Eq,
+                CompareOp::Ne => CompareOp::Ne,
+                CompareOp::Lt => CompareOp::Gt,
+                CompareOp::Le => CompareOp::Ge,
+                CompareOp::Gt => CompareOp::Lt,
+                CompareOp::Ge => CompareOp::Le,
+            }
+        }
+
+        fn compare_candidates(
+            rt: &RedDBRuntime,
+            lhs: &Expr,
+            op: CompareOp,
+            rhs: &Expr,
+            table_name: &str,
+            table_alias: &str,
+        ) -> Option<Vec<EntityId>> {
+            let (column, cells): (&str, Vec<u64>) = if let Some(pred) =
+                reddb_rql::ast::geo_predicate::geo_within_truth_test(lhs, op, rhs)
+            {
+                let col_table = match lhs {
+                    Expr::FunctionCall { args, .. } => match args.first() {
+                        Some(Expr::Column {
+                            field: FieldRef::TableColumn { table, .. },
+                            ..
+                        }) => table.as_str(),
+                        _ => return None,
+                    },
+                    _ => return None,
+                };
+                if !col_table.is_empty() && col_table != table_name && col_table != table_alias {
+                    return None;
+                }
+                let resolution = rt.h3_index_resolution(table_name, pred.column)?;
+                let cells = crate::geo::h3::polygon_to_cover_cells(
+                    &pred.vertices,
+                    resolution,
+                    crate::geo::h3::MAX_POLYGON_COVER_CELLS,
+                )?;
+                (pred.column, cells)
+            } else {
+                if !matches!(op, CompareOp::Lt | CompareOp::Le) {
+                    return None;
+                }
+                let radius_km = literal_f64(rhs)?;
+                if radius_km.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
+                    return None;
+                }
+                let Expr::FunctionCall { name, args, .. } = lhs else {
+                    return None;
+                };
+                if !(name.eq_ignore_ascii_case("GEO_DISTANCE")
+                    || name.eq_ignore_ascii_case("HAVERSINE"))
+                {
+                    return None;
+                }
+                let [Expr::Column { field, .. }, lat_expr, lon_expr] = args.as_slice() else {
+                    return None;
+                };
+                let FieldRef::TableColumn { table, column } = field else {
+                    return None;
+                };
+                if !table.is_empty() && table != table_name && table != table_alias {
+                    return None;
+                }
+                let resolution = rt.h3_index_resolution(table_name, column)?;
+                let cells = h3_cover_cells(
+                    literal_f64(lat_expr)?,
+                    literal_f64(lon_expr)?,
+                    radius_km,
+                    resolution,
+                );
+                (column.as_str(), cells)
+            };
+            if cells.is_empty() {
+                return None;
+            }
+            let keys: Vec<_> = cells
+                .iter()
+                .filter_map(|c| reddb_types::value_to_canonical_key(&Value::UnsignedInteger(*c)))
+                .collect();
+            if keys.is_empty() {
+                return None;
+            }
+            let mut ids = rt.inner.index_store.sorted.in_lookup_limited(
+                table_name,
+                column,
+                &keys,
+                usize::MAX,
+            )?;
+            ids.sort_unstable();
+            ids.dedup();
+            Some(ids)
+        }
+
+        match filter {
+            Filter::CompareExpr { lhs, op, rhs } => {
+                compare_candidates(self, lhs, *op, rhs, table_name, table_alias).or_else(|| {
+                    compare_candidates(self, rhs, flip_op(*op), lhs, table_name, table_alias)
+                })
+            }
+            Filter::And(left, right) => {
+                let l = self.existing_h3_filter_candidate_ids(table_name, table_alias, left);
+                let r = self.existing_h3_filter_candidate_ids(table_name, table_alias, right);
+                match (l, r) {
+                    (Some(mut a), Some(b)) => {
+                        let set: std::collections::HashSet<EntityId> = b.into_iter().collect();
+                        a.retain(|id| set.contains(id));
+                        Some(a)
+                    }
+                    (Some(ids), None) | (None, Some(ids)) => Some(ids),
+                    (None, None) => None,
+                }
+            }
             _ => None,
         }
     }
