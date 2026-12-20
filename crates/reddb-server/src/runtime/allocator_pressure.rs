@@ -243,6 +243,12 @@ impl AllocatorPressure {
         if doc_bitmap_freed > 0 {
             accounting.record_pressure_reclamation(doc_bitmap_freed as u64);
         }
+        // Gracefully shed cached SQ8 quantized vector indexes under pressure:
+        // quarters 3 -> 50% LRU trim; 2 -> 25% LRU trim; <= 1 -> evict to 0 B.
+        let vector_sq8_freed = db.shed_vector_sq8_cache_under_pressure(quarters);
+        if vector_sq8_freed > 0 {
+            accounting.record_pressure_reclamation(vector_sq8_freed as u64);
+        }
 
         let cache = runtime.result_blob_cache();
         cache.retarget_l1(

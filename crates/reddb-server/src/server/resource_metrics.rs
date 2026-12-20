@@ -1265,6 +1265,90 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         dbm.evictions_total
     );
 
+    let vsq = crate::storage::engine::vector_sq8::vector_sq8_stats_snapshot();
+    let vsq_bytes = runtime.db().vector_sq8_cache_bytes_in_use();
+    let vsq_entries = runtime.db().vector_sq8_cache_entries();
+    let vsq_vectors = runtime.db().vector_sq8_cache_vectors();
+    let _ = writeln!(
+        body,
+        "# HELP reddb_vector_simd_kernel_info Active runtime SIMD distance kernel (avx_fma, avx, sse, neon, or scalar)."
+    );
+    let _ = writeln!(body, "# TYPE reddb_vector_simd_kernel_info gauge");
+    let _ = writeln!(
+        body,
+        "reddb_vector_simd_kernel_info{{kernel=\"{}\"}} 1",
+        vsq.simd_kernel
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_vector_sq8_enabled Whether the exact-reranked SQ8 vector cache is enabled (1) or disabled via REDDB_DISABLE_VECTOR_SQ8 (0)."
+    );
+    let _ = writeln!(body, "# TYPE reddb_vector_sq8_enabled gauge");
+    let _ = writeln!(body, "reddb_vector_sq8_enabled {}", u8::from(vsq.enabled));
+    let _ = writeln!(
+        body,
+        "# HELP reddb_vector_sq8_bytes Resident payload bytes retained by cached SQ8 vector indexes charged to IndexMemory."
+    );
+    let _ = writeln!(body, "# TYPE reddb_vector_sq8_bytes gauge");
+    let _ = writeln!(body, "reddb_vector_sq8_bytes {vsq_bytes}");
+    let _ = writeln!(
+        body,
+        "# HELP reddb_vector_sq8_entries Number of vector collections with an active cached SQ8 index."
+    );
+    let _ = writeln!(body, "# TYPE reddb_vector_sq8_entries gauge");
+    let _ = writeln!(body, "reddb_vector_sq8_entries {vsq_entries}");
+    let _ = writeln!(
+        body,
+        "# HELP reddb_vector_sq8_vectors Total quantized vectors currently retained in VectorSq8Cache."
+    );
+    let _ = writeln!(body, "# TYPE reddb_vector_sq8_vectors gauge");
+    let _ = writeln!(body, "reddb_vector_sq8_vectors {vsq_vectors}");
+    let _ = writeln!(
+        body,
+        "# HELP reddb_vector_sq8_builds_total Cumulative SQ8 vector index builds published."
+    );
+    let _ = writeln!(body, "# TYPE reddb_vector_sq8_builds_total counter");
+    let _ = writeln!(body, "reddb_vector_sq8_builds_total {}", vsq.builds_total);
+    let _ = writeln!(
+        body,
+        "# HELP reddb_vector_sq8_hits_total Cumulative vector similarity searches served through the cached 4-way tiled SQ8 kernel."
+    );
+    let _ = writeln!(body, "# TYPE reddb_vector_sq8_hits_total counter");
+    let _ = writeln!(body, "reddb_vector_sq8_hits_total {}", vsq.hits_total);
+    let _ = writeln!(
+        body,
+        "# HELP reddb_vector_sq8_candidates_pruned_total Cumulative candidates skipped via SQ8 Cauchy-Schwarz exact lower bounds or approximate overfetch."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_vector_sq8_candidates_pruned_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_vector_sq8_candidates_pruned_total {}",
+        vsq.candidates_pruned_total
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_vector_sq8_exact_reranks_total Cumulative surviving candidates exact-reranked against full FP32 vectors."
+    );
+    let _ = writeln!(body, "# TYPE reddb_vector_sq8_exact_reranks_total counter");
+    let _ = writeln!(
+        body,
+        "reddb_vector_sq8_exact_reranks_total {}",
+        vsq.exact_reranks_total
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_vector_sq8_evictions_total Cumulative SQ8 vector index evictions due to mutations, LRU budget, or memory pressure."
+    );
+    let _ = writeln!(body, "# TYPE reddb_vector_sq8_evictions_total counter");
+    let _ = writeln!(
+        body,
+        "reddb_vector_sq8_evictions_total {}",
+        vsq.evictions_total
+    );
+
     let shield = runtime.execution_admission().shield_snapshot();
     let _ = writeln!(
         body,
@@ -1991,5 +2075,83 @@ mod tests {
         assert_eq!(parse_prometheus_u64(&after, "reddb_doc_bitmap_bytes"), 0);
         assert_eq!(parse_prometheus_u64(&after, "reddb_doc_bitmap_entries"), 0);
         assert!(parse_prometheus_u64(&after, "reddb_doc_bitmap_evictions_total") > 0);
+    }
+
+    #[test]
+    fn runtime_exports_vector_sq8_and_simd_live_metrics() {
+        let _lock = crate::storage::engine::vector_sq8::vector_sq8_override_lock();
+        let runtime = RedDBRuntime::with_options(
+            RedDBOptions::in_memory().with_memory_budget(64 * 1024 * 1024),
+        )
+        .expect("runtime");
+        runtime
+            .execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .expect("disable result cache");
+        runtime
+            .execute_query("CREATE VECTOR vec_metrics DIM 32 METRIC cosine")
+            .expect("create vector collection");
+
+        for i in 0..80usize {
+            let vals: Vec<String> = (0..32)
+                .map(|d| format!("{:.4}", (((i * 17 + d * 13) % 41) as f32) / 20.0 - 1.0))
+                .collect();
+            runtime
+                .execute_query(&format!(
+                    "INSERT INTO vec_metrics VECTOR (embedding, content) VALUES ([{}], 'v_{i}')",
+                    vals.join(", ")
+                ))
+                .expect("insert vector");
+        }
+
+        let qvals: Vec<String> = (0..32)
+            .map(|d| format!("{:.4}", (((7 * 17 + d * 13) % 41) as f32) / 20.0 - 1.0))
+            .collect();
+        let search_sql = format!(
+            "VECTOR SEARCH vec_metrics SIMILAR TO [{}] LIMIT 5",
+            qvals.join(", ")
+        );
+        // 1st query builds SQ8 inline; 2nd query hits 4-way tiled SQ8 + exact-bound pruning!
+        for _ in 0..2 {
+            let res = runtime.execute_query(&search_sql).expect("vector search");
+            assert_eq!(res.result.records.len(), 5);
+        }
+
+        let mut metrics = String::new();
+        render_resource_metrics(&mut metrics, &runtime);
+        let expected_kernel = format!(
+            "reddb_vector_simd_kernel_info{{kernel=\"{}\"}} 1",
+            crate::storage::engine::simd_distance::simd_level().as_str()
+        );
+        assert!(
+            metrics.contains(&expected_kernel),
+            "expected `{expected_kernel}` in /metrics:\n{metrics}"
+        );
+        assert_eq!(
+            parse_prometheus_u64(&metrics, "reddb_vector_sq8_enabled"),
+            1
+        );
+        assert!(parse_prometheus_u64(&metrics, "reddb_vector_sq8_bytes") > 0);
+        assert_eq!(
+            parse_prometheus_u64(&metrics, "reddb_vector_sq8_entries"),
+            1
+        );
+        assert_eq!(
+            parse_prometheus_u64(&metrics, "reddb_vector_sq8_vectors"),
+            80
+        );
+        assert!(parse_prometheus_u64(&metrics, "reddb_vector_sq8_builds_total") > 0);
+        assert!(parse_prometheus_u64(&metrics, "reddb_vector_sq8_hits_total") > 0);
+        assert!(parse_prometheus_u64(&metrics, "reddb_vector_sq8_candidates_pruned_total") > 0);
+        assert!(parse_prometheus_u64(&metrics, "reddb_vector_sq8_exact_reranks_total") > 0);
+
+        // Pressure shed drops SQ8 retained bytes cleanly to 0 on /metrics.
+        let freed = runtime.db().shed_vector_sq8_cache_under_pressure(1);
+        assert!(freed > 0);
+        let mut after = String::new();
+        render_resource_metrics(&mut after, &runtime);
+        assert_eq!(parse_prometheus_u64(&after, "reddb_vector_sq8_bytes"), 0);
+        assert_eq!(parse_prometheus_u64(&after, "reddb_vector_sq8_entries"), 0);
+        assert_eq!(parse_prometheus_u64(&after, "reddb_vector_sq8_vectors"), 0);
+        assert!(parse_prometheus_u64(&after, "reddb_vector_sq8_evictions_total") > 0);
     }
 }

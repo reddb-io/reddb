@@ -58,6 +58,7 @@ impl RedDBRuntime {
         mix(&mut h, store.wal_buffer_bytes_in_use());
         mix(&mut h, self.db().hypertables().clock_proof_bytes_in_use());
         mix(&mut h, self.db().doc_bitmap_cache_bytes_in_use());
+        mix(&mut h, self.db().vector_sq8_cache_bytes_in_use());
         // Never emit 0 so 0 remains the "never refreshed" sentinel.
         if h == 0 {
             1
@@ -93,7 +94,8 @@ impl RedDBRuntime {
             self.index_store_ref()
                 .memory_bytes()
                 .saturating_add(self.db().hypertables().clock_proof_bytes_in_use())
-                .saturating_add(self.db().doc_bitmap_cache_bytes_in_use()),
+                .saturating_add(self.db().doc_bitmap_cache_bytes_in_use())
+                .saturating_add(self.db().vector_sq8_cache_bytes_in_use()),
         );
         // Paged stores keep a resident group-commit writer and queue; embedded
         // single-file stores append WAL payloads synchronously to the artifact

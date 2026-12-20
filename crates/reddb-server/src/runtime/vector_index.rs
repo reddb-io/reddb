@@ -75,6 +75,15 @@ impl VectorTopK {
         self.entries.len()
     }
 
+    /// Distance of the worst retained entry once the heap is full (`len == limit`).
+    /// Used by exact-bound `SQ8` pruning (`lower_bound > worst_distance`).
+    #[inline]
+    pub(crate) fn worst_distance(&self) -> Option<f32> {
+        (self.limit > 0 && self.entries.len() == self.limit)
+            .then(|| self.entries.peek().map(|entry| entry.0.distance))
+            .flatten()
+    }
+
     pub(crate) fn finish(self) -> Vec<SimilarResult> {
         self.entries
             .into_sorted_vec()
