@@ -202,6 +202,65 @@ pub const DEFAULT_CACHE_CAPACITY: usize = 100_000;
 /// Minimum cache capacity
 pub const MIN_CACHE_CAPACITY: usize = 1;
 
+/// Independent rollback switch (`v1.62.12`) for the SIEVE staggered 2-admission
+/// refault hand-rewind guard. Defaults to enabled (`false`); setting
+/// `REDDB_DISABLE_SIEVE_REFAULT_REWIND=1|true|yes|on` reverts to stock SIEVE
+/// eviction without refault sampling.
+pub const DISABLE_SIEVE_REFAULT_REWIND_ENV: &str = "REDDB_DISABLE_SIEVE_REFAULT_REWIND";
+
+#[inline]
+fn parse_refault_rewind_disabled_flag(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+/// Returns `true` when `REDDB_DISABLE_SIEVE_REFAULT_REWIND` is set to a truthy
+/// value (`1`, `true`, `yes`, `on`).
+pub fn sieve_refault_rewind_disabled() -> bool {
+    std::env::var(DISABLE_SIEVE_REFAULT_REWIND_ENV)
+        .map(|raw| parse_refault_rewind_disabled_flag(&raw))
+        .unwrap_or(false)
+}
+
+/// Advisory per-shard SIEVE hand + staggered 2-admission refault window
+/// (`v1.62.12`), stored strictly inside the existing `hand` mutex so the
+/// lock-free hit path performs ZERO writes.
+///
+/// Tracks two recently admitted page IDs (`sample_a` captured at window start,
+/// `sample_b` staggered halfway through at `countdown == effective_cap / 2`)
+/// across a jittered eviction lifetime (`effective_cap + jitter`). If an
+/// incoming miss matches either sample before `countdown` expires, the hand is
+/// trapped in a suffix behind a stale cleared prefix and rewinds to `0`.
+/// One-pass cold scans never refault, preserving SIEVE's scan resistance.
+#[derive(Debug, Default, Clone, Copy)]
+struct EvictionHand {
+    pos: usize,
+    sample_a: u32,
+    sample_b: u32,
+    countdown: usize,
+}
+
+impl EvictionHand {
+    #[inline]
+    fn clear_samples(&mut self) {
+        self.countdown = 0;
+    }
+
+    #[inline]
+    fn invalidate_page(&mut self, page_id: u32) {
+        if self.countdown > 0 && (self.sample_a == page_id || self.sample_b == page_id) {
+            self.countdown = 0;
+        }
+    }
+
+    #[inline]
+    fn reset_all(&mut self) {
+        *self = Self::default();
+    }
+}
+
 /// Lock-protected cache entry.
 ///
 /// Per ADR 0033 (`page-cache-lock-free-hit`), the SIEVE `visited` bit
@@ -541,6 +600,10 @@ pub struct CacheStats {
     pub evictions: u64,
     /// Number of dirty page writebacks
     pub writebacks: u64,
+    /// Number of times SIEVE's eviction hand rewound to 0 on refault detection.
+    pub hand_rewinds: u64,
+    /// Number of incoming misses matching a staggered recent-admission sample.
+    pub refault_rewind_hits: u64,
 }
 
 impl CacheStats {
@@ -593,6 +656,8 @@ struct AtomicCacheStats {
     stripes: [StatStripe; STAT_STRIPES],
     evictions: AtomicU64,
     writebacks: AtomicU64,
+    hand_rewinds: AtomicU64,
+    refault_rewind_hits: AtomicU64,
 }
 
 impl Default for AtomicCacheStats {
@@ -601,6 +666,8 @@ impl Default for AtomicCacheStats {
             stripes: std::array::from_fn(|_| StatStripe::default()),
             evictions: AtomicU64::new(0),
             writebacks: AtomicU64::new(0),
+            hand_rewinds: AtomicU64::new(0),
+            refault_rewind_hits: AtomicU64::new(0),
         }
     }
 }
@@ -632,6 +699,8 @@ impl AtomicCacheStats {
             misses,
             evictions: self.evictions.load(Ordering::Relaxed),
             writebacks: self.writebacks.load(Ordering::Relaxed),
+            hand_rewinds: self.hand_rewinds.load(Ordering::Relaxed),
+            refault_rewind_hits: self.refault_rewind_hits.load(Ordering::Relaxed),
         }
     }
 
@@ -642,6 +711,8 @@ impl AtomicCacheStats {
         }
         self.evictions.store(0, Ordering::Relaxed);
         self.writebacks.store(0, Ordering::Relaxed);
+        self.hand_rewinds.store(0, Ordering::Relaxed);
+        self.refault_rewind_hits.store(0, Ordering::Relaxed);
     }
 }
 
@@ -669,8 +740,10 @@ pub struct PageCacheShard {
     meta: ShardMeta,
     /// Free slots
     free_slots: Mutex<Vec<usize>>,
-    /// SIEVE eviction hand position
-    hand: Mutex<usize>,
+    /// SIEVE eviction hand position + staggered 2-admission refault advisory state
+    hand: Mutex<EvictionHand>,
+    /// Feature/rollback switch for staggered refault hand rewind (`v1.62.12`)
+    refault_rewind_enabled: AtomicBool,
     /// Lock-free cache statistics
     stats: AtomicCacheStats,
     /// Dirty images this shard has given up to its caller. Counted before the
@@ -693,10 +766,32 @@ impl PageCacheShard {
             meta: ShardMeta::new(capacity),
             target: AtomicUsize::new(capacity),
             free_slots: Mutex::new(Vec::new()),
-            hand: Mutex::new(0),
+            hand: Mutex::new(EvictionHand::default()),
+            refault_rewind_enabled: AtomicBool::new(!sieve_refault_rewind_disabled()),
             stats: AtomicCacheStats::default(),
             dirty_evictions: AtomicU64::new(0),
         }
+    }
+
+    /// Builder knob to explicitly enable or disable the staggered 2-admission
+    /// SIEVE refault hand-rewind guard (for deterministic A/B replay).
+    pub fn with_refault_rewind(self, enabled: bool) -> Self {
+        self.set_refault_rewind_enabled(enabled);
+        self
+    }
+
+    /// Returns `true` when staggered 2-admission refault hand rewind is enabled.
+    #[inline]
+    pub fn refault_rewind_enabled(&self) -> bool {
+        self.refault_rewind_enabled.load(Ordering::Relaxed)
+    }
+
+    /// Toggle staggered 2-admission refault hand rewind live and clear any
+    /// in-flight sample window so transitions begin cleanly.
+    pub fn set_refault_rewind_enabled(&self, enabled: bool) {
+        self.refault_rewind_enabled
+            .store(enabled, Ordering::Relaxed);
+        cache_lock(&self.hand).clear_samples();
     }
 
     /// Create a page cache with default capacity
@@ -836,9 +931,10 @@ impl PageCacheShard {
             if let Some(pos) = fifo.iter().position(|&id| id == page_id) {
                 fifo.remove(pos);
                 let mut hand = cache_lock(&self.hand);
-                if pos < *hand && *hand > 0 {
-                    *hand -= 1;
+                if pos < hand.pos && hand.pos > 0 {
+                    hand.pos -= 1;
                 }
+                hand.invalidate_page(page_id);
             }
         }
         {
@@ -859,7 +955,7 @@ impl PageCacheShard {
     /// May trigger eviction if cache is full.
     /// Returns the evicted page (if dirty) that needs to be written back.
     pub fn insert(&self, page_id: u32, page: Page) -> Option<Page> {
-        self.insert_inner(page_id, page, false, true)
+        self.insert_inner(page_id, page, false, true, true)
     }
 
     fn insert_inner(
@@ -868,6 +964,7 @@ impl PageCacheShard {
         page: Page,
         dirty: bool,
         replace_existing: bool,
+        train_refault: bool,
     ) -> Option<Page> {
         let _structure = cache_lock(&self.structure);
         // Check if already in cache
@@ -900,7 +997,7 @@ impl PageCacheShard {
         let current_len = self.len();
         if current_len >= self.target.load(Ordering::Relaxed) {
             // Need to evict first (no locks held)
-            evicted = self.evict(None);
+            evicted = self.evict(None, train_refault.then_some(page_id));
         }
 
         // Find or create a slot
@@ -952,7 +1049,7 @@ impl PageCacheShard {
 
     /// Publish a changed image and its dirty state for pager writes.
     pub fn insert_dirty(&self, page_id: u32, page: Page) -> Option<Page> {
-        let evicted = self.insert_inner(page_id, page, true, true);
+        let evicted = self.insert_inner(page_id, page, true, true, true);
         #[cfg(test)]
         tests::after_insert_publish();
         evicted
@@ -960,14 +1057,28 @@ impl PageCacheShard {
 
     /// Complete a disk read without replacing an image installed meanwhile.
     pub fn insert_if_absent(&self, page_id: u32, page: Page) -> Option<Page> {
-        self.insert_inner(page_id, page, false, false)
+        self.insert_inner(page_id, page, false, false, true)
+    }
+
+    /// Internal bulk-ring insertion path that deliberately does NOT train or
+    /// trigger SIEVE refault hand rewinds (keeps bulk scan traffic isolated).
+    fn insert_if_absent_bulk(&self, page_id: u32, page: Page) -> Option<Page> {
+        self.insert_inner(page_id, page, false, false, false)
+    }
+
+    fn insert_dirty_bulk(&self, page_id: u32, page: Page) -> Option<Page> {
+        let evicted = self.insert_inner(page_id, page, true, true, false);
+        #[cfg(test)]
+        tests::after_insert_publish();
+        evicted
     }
 
     /// Evict a page using SIEVE algorithm
     ///
     /// Returns the evicted page if it was dirty.
-    /// Maintenance passes a remaining probe budget and cannot write back.
-    fn evict(&self, mut clean_probes: Option<&mut usize>) -> Option<Page> {
+    /// Maintenance passes a remaining probe budget and cannot write back
+    /// (`incoming = None` so maintenance never trains the refault signal).
+    fn evict(&self, mut clean_probes: Option<&mut usize>, incoming: Option<u32>) -> Option<Page> {
         let mut fifo = cache_lock(&self.fifo);
         let mut hand = cache_lock(&self.hand);
 
@@ -976,6 +1087,23 @@ impl PageCacheShard {
         }
 
         let fifo_len = fifo.len();
+        let refault_enabled = self.refault_rewind_enabled.load(Ordering::Relaxed);
+        if refault_enabled {
+            if let Some(incoming_id) = incoming {
+                if hand.countdown > 0
+                    && (hand.sample_a == incoming_id || hand.sample_b == incoming_id)
+                {
+                    self.stats
+                        .refault_rewind_hits
+                        .fetch_add(1, Ordering::Relaxed);
+                    if hand.pos > 0 && hand.pos < fifo_len {
+                        hand.pos = 0;
+                        self.stats.hand_rewinds.fetch_add(1, Ordering::Relaxed);
+                    }
+                    hand.countdown = 0;
+                }
+            }
+        }
         let mut attempts = 0;
 
         // Sweep from hand position
@@ -986,8 +1114,8 @@ impl PageCacheShard {
             }
 
             // Wrap around
-            if *hand >= fifo_len {
-                *hand = 0;
+            if hand.pos >= fifo_len {
+                hand.pos = 0;
             }
 
             if let Some(left) = clean_probes.as_deref_mut() {
@@ -996,7 +1124,7 @@ impl PageCacheShard {
                 }
                 *left -= 1;
             }
-            let page_id = fifo[*hand];
+            let page_id = fifo[hand.pos];
             attempts += 1;
 
             // Get entry slot
@@ -1006,7 +1134,7 @@ impl PageCacheShard {
                     Some(&s) => s,
                     None => {
                         // Page was removed, skip
-                        *hand += 1;
+                        hand.pos += 1;
                         continue;
                     }
                 }
@@ -1031,7 +1159,7 @@ impl PageCacheShard {
                         }
                     }
                     None => {
-                        *hand += 1;
+                        hand.pos += 1;
                         continue;
                     }
                 }
@@ -1041,7 +1169,7 @@ impl PageCacheShard {
                 // Clear visited bit lock-free (no entries write lock
                 // needed — `visited` is no longer part of `CacheEntry`).
                 self.meta.clear_visited(slot);
-                *hand += 1;
+                hand.pos += 1;
                 continue;
             }
 
@@ -1054,13 +1182,13 @@ impl PageCacheShard {
             let (evicted_page, dirty) = {
                 let mut entries = cache_write(&self.entries);
                 let Some(entry) = entries.get(slot).and_then(|e| e.as_ref()) else {
-                    *hand += 1;
+                    hand.pos += 1;
                     continue;
                 };
                 // A pin or write may have arrived after candidate selection.
                 // Revalidate while taking the exact image, in release builds too.
                 if entry.pin_count > 0 || (clean_probes.is_some() && entry.dirty) {
-                    *hand += 1;
+                    hand.pos += 1;
                     continue;
                 }
                 assert_eq!(
@@ -1084,8 +1212,30 @@ impl PageCacheShard {
                 index.remove(&page_id);
             }
 
-            // Remove from FIFO
-            fifo.remove(*hand);
+            // Remove from FIFO and update staggered 2-admission refault window.
+            fifo.remove(hand.pos);
+            if refault_enabled {
+                if let Some(incoming_id) = incoming {
+                    let effective_cap = self.target.load(Ordering::Relaxed).max(1);
+                    if hand.countdown == 0 {
+                        let jitter_span = (effective_cap / 8).min(4096);
+                        let jitter = if jitter_span > 0 {
+                            (((incoming_id.wrapping_mul(0x9e37_79b1) >> 24) as usize) * jitter_span)
+                                >> 8
+                        } else {
+                            0
+                        };
+                        hand.sample_a = incoming_id;
+                        hand.sample_b = incoming_id;
+                        hand.countdown = effective_cap.saturating_add(jitter).max(2);
+                    } else {
+                        if hand.countdown == effective_cap / 2 {
+                            hand.sample_b = incoming_id;
+                        }
+                        hand.countdown -= 1;
+                    }
+                }
+            }
 
             // Add slot to free list
             {
@@ -1202,10 +1352,18 @@ impl PageCacheShard {
         // Release the metadata slot.
         self.meta.vacate(slot);
 
-        // Remove from FIFO
+        // Remove from FIFO and invalidate any matching refault sample so
+        // explicit removals / page reuse cannot trigger spurious hand rewinds.
         {
             let mut fifo = cache_lock(&self.fifo);
-            fifo.retain(|&id| id != page_id);
+            let mut hand = cache_lock(&self.hand);
+            if let Some(pos) = fifo.iter().position(|&id| id == page_id) {
+                fifo.remove(pos);
+                if pos < hand.pos && hand.pos > 0 {
+                    hand.pos -= 1;
+                }
+            }
+            hand.invalidate_page(page_id);
         }
 
         // Add slot to free list
@@ -1338,7 +1496,7 @@ impl PageCacheShard {
         fifo.clear();
         free_slots.clear();
         self.meta.reset();
-        *cache_lock(&self.hand) = 0;
+        cache_lock(&self.hand).reset_all();
     }
 
     /// Check if a page is in cache
@@ -1437,6 +1595,28 @@ impl PageCache {
         Self::new(DEFAULT_CACHE_CAPACITY)
     }
 
+    /// Builder knob to enable or disable staggered 2-admission refault hand
+    /// rewind across all shards (for deterministic A/B replay).
+    pub fn with_refault_rewind(self, enabled: bool) -> Self {
+        self.set_refault_rewind_enabled(enabled);
+        self
+    }
+
+    /// Returns `true` when staggered 2-admission refault hand rewind is enabled.
+    #[inline]
+    pub fn refault_rewind_enabled(&self) -> bool {
+        self.shards
+            .first()
+            .is_some_and(PageCacheShard::refault_rewind_enabled)
+    }
+
+    /// Toggle staggered 2-admission refault hand rewind across all shards.
+    pub fn set_refault_rewind_enabled(&self, enabled: bool) {
+        for shard in self.shards.iter() {
+            shard.set_refault_rewind_enabled(enabled);
+        }
+    }
+
     /// Number of independent 128-byte-aligned shards backing this cache.
     #[inline]
     pub fn shard_count(&self) -> usize {
@@ -1471,9 +1651,10 @@ impl PageCache {
             let target = wanted.min(shard.capacity);
             shard.target.store(target, Ordering::Relaxed);
             let _structure = cache_lock(&shard.structure);
+            cache_lock(&shard.hand).clear_samples();
             let mut probes = 128;
             while probes > 0 && shard.len() > target {
-                shard.evict(Some(&mut probes));
+                shard.evict(Some(&mut probes), None);
             }
         }
     }
@@ -1493,6 +1674,8 @@ impl PageCache {
             agg.misses += cs.misses;
             agg.evictions += cs.evictions;
             agg.writebacks += cs.writebacks;
+            agg.hand_rewinds += cs.hand_rewinds;
+            agg.refault_rewind_hits += cs.refault_rewind_hits;
         }
         agg
     }
@@ -1557,7 +1740,7 @@ impl PageCache {
                 RingEvictOutcome::Absent => {}
             }
         }
-        let evicted = self.shard_for(page_id).insert_if_absent(page_id, page);
+        let evicted = self.shard_for(page_id).insert_if_absent_bulk(page_id, page);
         if ctx.max_pages > 0 {
             ctx.ring.push_back(page_id);
         }
@@ -1602,7 +1785,7 @@ impl PageCache {
                 RingEvictOutcome::Absent => {}
             }
         }
-        if let Some(dirty_page) = self.shard_for(page_id).insert_dirty(page_id, page) {
+        if let Some(dirty_page) = self.shard_for(page_id).insert_dirty_bulk(page_id, page) {
             dirty_victims.push(dirty_page);
         }
         if ctx.max_pages > 0 {
@@ -2914,5 +3097,297 @@ mod tests {
                 "cap={cap} BulkWrite ring must never drop dirty pages"
             );
         }
+    }
+
+    fn run_shard_trace(enabled: bool, touch_prefix: u32, keys: &[u32]) -> (usize, CacheStats) {
+        let shard = PageCacheShard::new(64).with_refault_rewind(enabled);
+        for k in 1..=64 {
+            assert!(shard.insert(k, make_page(k)).is_none());
+        }
+        for k in 1..=touch_prefix {
+            assert!(shard.get(k).is_some());
+        }
+        shard.reset_stats();
+        let mut hits = 0usize;
+        for &k in keys {
+            if shard.get(k).is_some() {
+                hits += 1;
+            } else {
+                assert!(shard.insert(k, make_page(k)).is_none());
+            }
+        }
+        (hits, shard.stats())
+    }
+
+    #[test]
+    fn sieve_staggered_refault_rewind_recovers_working_set_shift_on_shard_and_public_cache() {
+        // 1. Exact 64-entry shard working-set shift: 1..=48 touched once, then
+        //    100 laps over 65..=96 (3,200 requests, half of shard capacity).
+        let shift_keys: Vec<u32> = (65..=96).cycle().take(3_200).collect();
+
+        // Rollback switch disabled (stock SIEVE): hand stalls in suffix -> 0/3,200 hits.
+        let (stock_hits, stock_stats) = run_shard_trace(false, 48, &shift_keys);
+        assert_eq!(
+            stock_hits, 0,
+            "stock SIEVE (refault rewind disabled) must reproduce the 0/3,200 stall"
+        );
+        assert_eq!(stock_stats.hand_rewinds, 0);
+        assert_eq!(stock_stats.refault_rewind_hits, 0);
+
+        // Staggered 2-admission refault rewind enabled: recovers >= 3,000/3,200 hits.
+        let (stagger_hits, stagger_stats) = run_shard_trace(true, 48, &shift_keys);
+        assert!(
+            stagger_hits >= 3_000,
+            "staggered 2-admission refault rewind must recover >= 3,000/3,200 hits (got {stagger_hits})"
+        );
+        assert!(
+            stagger_stats.hand_rewinds > 0,
+            "working-set shift recovery must record nonzero hand_rewinds"
+        );
+        assert!(
+            stagger_stats.refault_rewind_hits >= stagger_stats.hand_rewinds,
+            "refault_rewind_hits ({}) must be >= hand_rewinds ({})",
+            stagger_stats.refault_rewind_hits,
+            stagger_stats.hand_rewinds
+        );
+
+        // 2. Public PageCache wrapper (8,192 slots / 128 shards -> 64 slots/shard),
+        //    keys spaced by 128 all hash to the same shard.
+        let run_public_shift = |enabled: bool| -> (usize, CacheStats) {
+            let cache = PageCache::new(8_192).with_refault_rewind(enabled);
+            assert_eq!(cache.shard_count(), 128);
+            assert_eq!(cache.refault_rewind_enabled(), enabled);
+            for i in 1..=64_u32 {
+                let k = i * 128 + 1;
+                assert!(cache.insert(k, make_page(k)).is_none());
+            }
+            for i in 1..=48_u32 {
+                assert!(cache.get(i * 128 + 1).is_some());
+            }
+            cache.reset_stats();
+            let mut hits = 0usize;
+            for _ in 0..100 {
+                for i in 65..=96_u32 {
+                    let k = i * 128 + 1;
+                    if cache.get(k).is_some() {
+                        hits += 1;
+                    } else {
+                        assert!(cache.insert(k, make_page(k)).is_none());
+                    }
+                }
+            }
+            (hits, cache.stats())
+        };
+
+        let (pub_stock_hits, pub_stock_stats) = run_public_shift(false);
+        assert_eq!(pub_stock_hits, 0);
+        assert_eq!(pub_stock_stats.hand_rewinds, 0);
+
+        let (pub_stagger_hits, pub_stagger_stats) = run_public_shift(true);
+        assert!(
+            pub_stagger_hits >= 3_000,
+            "public PageCache staggered rewind must recover >= 3,000/3,200 hits (got {pub_stagger_hits})"
+        );
+        assert!(pub_stagger_stats.hand_rewinds > 0);
+        assert!(pub_stagger_stats.refault_rewind_hits > 0);
+
+        // 3. Zero-hit stall sweep across all critical prefix lengths.
+        let short_shift: Vec<u32> = (65..=96).cycle().take(320).collect();
+        for touch in [0, 16, 32, 33, 48, 56, 63, 64] {
+            let (hits, _) = run_shard_trace(true, touch, &short_shift);
+            assert!(
+                hits >= 250,
+                "prefix touch={touch} must not stall under staggered rewind (got {hits}/320)"
+            );
+        }
+    }
+
+    #[test]
+    fn sieve_staggered_refault_preserves_scan_resistance_and_bulk_ring_isolation() {
+        // 1. Scan-resistance control: 48 hot pages alternating with 64 rounds of
+        //    128 fresh one-pass cold scan pages (11,264 requests, 3,072 hot reads).
+        let mut keys = Vec::with_capacity(64 * (48 + 128));
+        for round in 0..64_u32 {
+            keys.extend(1..=48);
+            keys.extend((65 + 128 * round)..(65 + 128 * (round + 1)));
+        }
+        let (stagger_hits, stagger_stats) = run_shard_trace(true, 48, &keys);
+        assert_eq!(
+            stagger_hits, 3_072,
+            "all 3,072/3,072 hot hits must survive cold scans (no CLOCK scan-resistance loss)"
+        );
+        assert_eq!(
+            stagger_stats.hand_rewinds, 0,
+            "one-pass cold scans must never trigger false refault hand rewinds"
+        );
+        assert_eq!(stagger_stats.refault_rewind_hits, 0);
+
+        // 2. BufferAccessStrategy::BulkRead ring isolation: even if a bulk scan
+        //    re-reads pages in a small cycle, bulk inserts never train or trigger
+        //    SIEVE refault hand rewinds.
+        let cache = PageCache::new(64).with_refault_rewind(true);
+        for hot in 0..48_u32 {
+            assert!(cache.insert(hot, make_page(hot)).is_none());
+            assert!(cache.get(hot).is_some());
+        }
+        cache.reset_stats();
+        let mut ring = RingBufferContext::new(BufferAccessStrategy::BulkRead);
+        for _ in 0..4 {
+            for cold in 1_000..1_096_u32 {
+                if cache.get_with_strategy(cold, &mut ring).is_none() {
+                    let _ = cache.insert_if_absent_with_strategy(cold, make_page(cold), &mut ring);
+                }
+            }
+        }
+        let bulk_stats = cache.stats();
+        assert_eq!(
+            bulk_stats.hand_rewinds, 0,
+            "BulkRead ring traffic must never train or trigger refault hand rewinds"
+        );
+        assert_eq!(bulk_stats.refault_rewind_hits, 0);
+    }
+
+    #[test]
+    fn sieve_staggered_refault_defeats_period_65_noise_alias_and_invalidation_rules() {
+        // 1. Period-65 (and neighboring 63..=67) one-off noise at both ends of
+        //    the sample period: jittered lifetime + staggered 2nd sample prevents
+        //    fixed-period blind spots while stock stalls at 0/2,048.
+        for period in [63_u32, 64, 65, 66, 67] {
+            let keys: Vec<u32> = (0..2_048_u32)
+                .map(|i| {
+                    if i % period == 0 || i % period == period - 1 {
+                        10_000 + i
+                    } else {
+                        65 + (i % 32)
+                    }
+                })
+                .collect();
+            let (stock_hits, _) = run_shard_trace(false, 63, &keys);
+            assert_eq!(
+                stock_hits, 0,
+                "stock SIEVE stalls on period={period} noise trace"
+            );
+            let (stagger_hits, stagger_stats) = run_shard_trace(true, 63, &keys);
+            assert!(
+                stagger_hits >= 1_700,
+                "staggered jittered rewind must defeat period={period} noise alias (got {stagger_hits}/2048)"
+            );
+            assert!(stagger_stats.hand_rewinds > 0);
+        }
+
+        // 2. Rollback env parser semantics.
+        for truthy in ["1", "true", "TRUE", "yes", "On", " 1 "] {
+            assert!(parse_refault_rewind_disabled_flag(truthy));
+        }
+        for falsy in ["", "0", "false", "no", "off"] {
+            assert!(!parse_refault_rewind_disabled_flag(falsy));
+        }
+
+        // 3. Explicit remove / retarget / clear invalidate sampled page IDs so
+        //    reused or explicitly invalidated pages never trigger false rewinds.
+        let shard = PageCacheShard::new(8).with_refault_rewind(true);
+        for k in 1..=8_u32 {
+            assert!(shard.insert(k, make_page(k)).is_none());
+        }
+        // Trigger first eviction with incoming=100 -> captures sample_a=100.
+        assert!(shard.insert(100, make_page(100)).is_none());
+        assert!(cache_lock(&shard.hand).countdown > 0);
+        // Explicit removal of sampled page 100 invalidates the sample window.
+        assert!(shard.remove(100).is_some());
+        assert_eq!(cache_lock(&shard.hand).countdown, 0);
+
+        // Retarget clears sample windows and maintenance never trains refaults.
+        let cache = PageCache::new(16).with_refault_rewind(true);
+        for k in 0..24_u32 {
+            let _ = cache.insert(k, make_page(k));
+        }
+        cache.retarget(8);
+        for s in cache.shards.iter() {
+            assert_eq!(cache_lock(&s.hand).countdown, 0);
+        }
+        cache.clear();
+        for s in cache.shards.iter() {
+            let h = *cache_lock(&s.hand);
+            assert_eq!((h.pos, h.countdown), (0, 0));
+        }
+    }
+
+    #[test]
+    fn sieve_staggered_refault_conserves_dirty_pages_and_pins_over_6000_ops() {
+        use std::collections::HashSet;
+
+        fn next_rng(state: &mut u64) -> u32 {
+            *state ^= *state << 13;
+            *state ^= *state >> 7;
+            *state ^= *state << 17;
+            (*state >> 10) as u32
+        }
+
+        let shard = PageCacheShard::new(64).with_refault_rewind(true);
+        let mut pending_dirty = HashSet::new();
+        let mut seed = 0x422_177_u64;
+
+        for k in 1..=64_u32 {
+            let mut p = make_page(k);
+            p.set_lsn(k as u64 + 731);
+            assert!(shard.insert_dirty(k, p).is_none());
+            pending_dirty.insert(k);
+            if k <= 8 {
+                assert!(shard.pin(k));
+            }
+        }
+
+        for step in 0..6_000_u32 {
+            let k = 9 + (next_rng(&mut seed) % 190);
+            if let Some(p) = shard.get(k) {
+                assert_eq!(p.page_id(), k);
+                assert_eq!(p.lsn(), k as u64 + 731);
+            } else {
+                let dirty = next_rng(&mut seed).is_multiple_of(3);
+                let mut p = make_page(k);
+                p.set_lsn(k as u64 + 731);
+                let evicted = if dirty {
+                    shard.insert_dirty(k, p)
+                } else {
+                    shard.insert(k, p)
+                };
+                if let Some(ev) = evicted {
+                    assert_eq!(ev.lsn(), ev.page_id() as u64 + 731);
+                    assert!(
+                        ev.page_id() > 8,
+                        "pinned page {} must never be evicted under refault rewind",
+                        ev.page_id()
+                    );
+                    assert!(
+                        pending_dirty.remove(&ev.page_id()),
+                        "evicted dirty page {} must be tracked",
+                        ev.page_id()
+                    );
+                }
+                if dirty {
+                    assert!(pending_dirty.insert(k));
+                }
+            }
+            if step % 71 == 0 {
+                for pinned_id in 1..=8_u32 {
+                    assert!(shard.contains(pinned_id));
+                }
+            }
+        }
+
+        for pinned_id in 1..=8_u32 {
+            assert!(shard.unpin(pinned_id));
+            let p = shard.get(pinned_id).expect("pinned page remains resident");
+            assert_eq!(p.lsn(), pinned_id as u64 + 731);
+        }
+
+        let flushed = shard.flush_dirty();
+        assert_eq!(flushed.len(), pending_dirty.len());
+        for (id, p) in flushed {
+            assert_eq!(p.page_id(), id);
+            assert_eq!(p.lsn(), id as u64 + 731);
+            assert!(pending_dirty.remove(&id));
+        }
+        assert!(pending_dirty.is_empty());
     }
 }
