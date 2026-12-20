@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.62.16
+
+### Patch Changes
+
+- [#3626](https://github.com/reddb-io/reddb/pull/3626) [`ad943fa`](https://github.com/reddb-io/reddb/commit/ad943fa495703a04105644944ed199278cddb74f) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Stage volume-only initial paged table publication off-lock via a coalesced background worker with bounded multi-pass catch-up and structured publication/staging telemetry (`M-14` Stage 1), eliminating foreground `vault_publication_lock` stalls when large tables cross initial disk publication.
+
+- [#3625](https://github.com/reddb-io/reddb/pull/3625) [`8f103c3`](https://github.com/reddb-io/reddb/commit/8f103c3dfe6fe2bf23eac3a07f280db99f5f643a) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Extend contended Native KV counter coalescing (`kv_counter_queue`, `B-47`) to paged `OperationalDirectory` WAL stores, TTL-less `KV INCR`, arbitrary `INCR BY n` / `DECR` deltas, and `DurabilityMode::Strict` WAL-backed commits (while guarding pre-checkpoint paged `read_keyed` via the `counter_generation` seqlock, avoiding empty metadata WAL records, and keeping replicated / 3N Cluster writes on their per-key lineage path).
+
+- [#3627](https://github.com/reddb-io/reddb/pull/3627) [`8bd6240`](https://github.com/reddb-io/reddb/commit/8bd6240ba7579891d22bc6f8f2675ad7fa242c85) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Enable sealed-prefix `SqlProjection` and constant-multiplicity multi-device `ClockScheduleProof` across checkpoint and cold reopen (`B-51`), eliminate per-row `UnifiedRecord` secret-scan materialization on untyped/hypertable `GROUP BY` queries, and add hypertable chunk-guided streaming Top-K for unfiltered single-column `ORDER BY ... LIMIT` queries.
+
+- [#3632](https://github.com/reddb-io/reddb/pull/3632) [`839e9e6`](https://github.com/reddb-io/reddb/commit/839e9e609142cb135996146a0cd9ce902b495bb5) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Fix P0 `B-55` AB-BA deadlock on `1P+1R` / `1P+2R` primary DDL (`CREATE KV` / `CREATE TABLE`): switch `reddb-primary-proj`'s `flush_slots_bg()` to non-blocking `vault_publication_lock.try_lock()` and `slots.try_read()` (leaving `slots_dirty = true` when contended) and reply to `ProjectionMsg::Flush` before running opportunistic slot persistence, eliminating lock-order inversion against foreground callers holding `vault_publication_lock` while awaiting `drain_async_projections` / `sync_durable_projections`.
+
+- [#3628](https://github.com/reddb-io/reddb/pull/3628) [`ba33e38`](https://github.com/reddb-io/reddb/commit/ba33e389cd596533b254eb77a80ef9f7f3bb0d60) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Fix `queue_pending_gauge` Prometheus metrics exposition (`pending_counts_by_group`) to scan both `queue_pending_lc` and legacy `queue_pending` rows across resident and paged `red.queue.meta` storage, deduplicate overlapping message entries, skip MVCC tombstones, remove the unused `save_queue_pending` writer, and strictly assert live/paged `READ -> 1 -> ACK -> 0` transitions in queue lifecycle telemetry tests.
+
 ## 1.62.15
 
 ### Patch Changes
