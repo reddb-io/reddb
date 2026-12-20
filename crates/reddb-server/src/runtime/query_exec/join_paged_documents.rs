@@ -44,7 +44,10 @@ pub(super) fn try_inputs(
             !matches!(table.source, None | Some(TableSource::Name(_)))
                 || table.as_of.is_some()
                 || !child.children.is_empty()
-                || !matches!(child.operator.as_str(), "table_scan" | "index_seek")
+                || !matches!(
+                    child.operator.as_str(),
+                    "table_scan" | "index_seek" | "index_skip_scan"
+                )
                 || runtime.is_rls_enabled(&table.table)
         })
     {

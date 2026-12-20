@@ -373,36 +373,167 @@ fn successor(mut key: Vec<u8>) -> Option<Vec<u8>> {
     Some(key)
 }
 
-/// The bytes of the first `values` values of an ordered key, for the families
-/// an equality prefix or a range of [`Range::for_index`] admits. `None` for
-/// any other family, or a key shorter than those values.
+/// Advance past one NUL-escaped byte sequence (`0x00 0xFF` = literal NUL,
+/// `0x00 0x00` = terminator) produced by `ordered_secondary_key::encode_ordered_key`.
+fn skip_escaped_ordered_bytes(key: &[u8], at: &mut usize) -> Option<()> {
+    loop {
+        let byte = *key.get(*at)?;
+        *at += 1;
+        if byte == 0 {
+            match *key.get(*at)? {
+                0 => {
+                    *at += 1;
+                    return Some(());
+                }
+                255 => *at += 1,
+                _ => return None,
+            }
+        }
+    }
+}
+
+/// The bytes of the first `values` values of an ordered key across all 47
+/// durable `CanonicalKeyFamily` tags (`0..=46`). Returns `None` for
+/// `SCAN_REQUIRED` (`255`), unknown tags, or a truncated key.
 fn encoded_prefix_len(key: &[u8], values: usize) -> Option<usize> {
-    let mut at = 0;
+    let mut at = 0usize;
     for _ in 0..values {
         let family = *key.get(at)?;
         at += 1;
         match family {
             0 => {}
-            2..=4 => at += 8,
-            6 => loop {
-                let byte = *key.get(at)?;
-                at += 1;
-                if byte == 0 {
-                    // NUL is escaped as 0, 255; 0, 0 ends the text.
-                    match *key.get(at)? {
-                        0 => {
-                            at += 1;
-                            break;
-                        }
-                        255 => at += 1,
-                        _ => return None,
-                    }
-                }
-            },
+            1 => at = at.checked_add(1)?,
+            2 | 3 | 4 | 5 | 8 | 9 | 21 | 22 | 24 | 25 | 26 | 27 | 28 | 31 | 32 | 33 | 34 | 35
+            | 45 => at = at.checked_add(8)?,
+            23 => at = at.checked_add(5)?,
+            6 | 7 | 10 | 11 | 12 | 13 | 14 | 15 | 18 | 19 | 20 | 29 | 30 | 36 | 37 | 38 | 39
+            | 40 | 41 | 44 | 46 => skip_escaped_ordered_bytes(key, &mut at)?,
+            16 | 17 | 43 => {
+                skip_escaped_ordered_bytes(key, &mut at)?;
+                at = at.checked_add(8)?;
+            }
+            42 => {
+                skip_escaped_ordered_bytes(key, &mut at)?;
+                skip_escaped_ordered_bytes(key, &mut at)?;
+            }
             _ => return None,
         }
     }
     (at <= key.len()).then_some(at)
+}
+
+/// Family-scoped variant of [`bounds_below`] for skip-scan inner/outer bounds:
+/// clamps an unbounded lower bound to `[prefix, family]` (so NULLs with family
+/// tag `0` are skipped in O(log N)) and an unbounded upper bound to
+/// `Excluded([prefix, family + 1])`.
+fn bounds_below_typed(
+    prefix: &[u8],
+    range: &Range,
+    has_suffix: bool,
+) -> Option<(Bound<Vec<u8>>, Bound<Vec<u8>>)> {
+    let family = range
+        .families
+        .first()
+        .map(|scope| scope.family)
+        .unwrap_or(ANY_NON_NULL_FAMILY);
+    let with_prefix = |key: &Vec<u8>| -> Option<Vec<u8>> {
+        if prefix.len() + key.len() > SECONDARY_KEY_BYTES_MAX {
+            return None;
+        }
+        let mut joined = prefix.to_vec();
+        joined.extend_from_slice(key);
+        Some(joined)
+    };
+    let with_tag = |tag: u8| -> Option<Vec<u8>> {
+        if prefix.len() + 1 > SECONDARY_KEY_BYTES_MAX {
+            return None;
+        }
+        let mut joined = prefix.to_vec();
+        joined.push(tag);
+        Some(joined)
+    };
+    let lower = match &range.lower {
+        Included(key) => Included(with_prefix(key)?),
+        Excluded(key) => Excluded(with_prefix(key)?),
+        Unbounded if family != ANY_NON_NULL_FAMILY => Included(with_tag(family)?),
+        Unbounded if !prefix.is_empty() => Included(prefix.to_vec()),
+        Unbounded => Unbounded,
+    };
+    let upper = match &range.upper {
+        Included(key) if has_suffix => successor(with_prefix(key)?)
+            .map(Excluded)
+            .unwrap_or(Unbounded),
+        Included(key) => Included(with_prefix(key)?),
+        Excluded(key) => Excluded(with_prefix(key)?),
+        Unbounded if family != ANY_NON_NULL_FAMILY && family < u8::MAX => {
+            Excluded(with_tag(family + 1)?)
+        }
+        Unbounded => successor(prefix.to_vec())
+            .map(Excluded)
+            .unwrap_or(Unbounded),
+    };
+    Some((lower, upper))
+}
+
+/// Returns `true` if any live posting (published tree merged with overlay) under
+/// `prefix` carries a non-NULL family tag distinct from `family`.
+/// Family tag `0` (`Null`) is deliberately ignored so nullable columns remain
+/// eligible for skip scan without false mixed-family aborts.
+fn has_mixed_non_null_family_under(
+    index: &crate::storage::unified::store::secondary_index::SecondaryIndexRead,
+    overlay: &OverlayBtree,
+    prefix: &[u8],
+    family: u8,
+) -> Result<bool, StoreError> {
+    if family == ANY_NON_NULL_FAMILY || family == 0 {
+        return Ok(false);
+    }
+    if prefix.len() + 1 > SECONDARY_KEY_BYTES_MAX {
+        return Ok(true);
+    }
+    let prefix_end = successor(prefix.to_vec());
+    let group_upper = prefix_end.map(Excluded).unwrap_or(Unbounded);
+
+    if family > 1 {
+        let mut non_null_start = prefix.to_vec();
+        non_null_start.push(1);
+        let mut family_start = prefix.to_vec();
+        family_start.push(family);
+        let mut found = false;
+        for_each_merged_posting(
+            index,
+            overlay,
+            Included(non_null_start.as_slice()),
+            Excluded(family_start.as_slice()),
+            |_, _| {
+                found = true;
+                Ok(false)
+            },
+        )?;
+        if found {
+            return Ok(true);
+        }
+    }
+
+    if family < u8::MAX {
+        let mut family_end = prefix.to_vec();
+        family_end.push(family + 1);
+        let mut found = false;
+        for_each_merged_posting(
+            index,
+            overlay,
+            Included(family_end.as_slice()),
+            as_slices(&group_upper),
+            |_, _| {
+                found = true;
+                Ok(false)
+            },
+        )?;
+        if found {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// `range`, a range over one column, below `prefix`: the keys that begin
@@ -804,6 +935,238 @@ impl Range {
         };
         above && below
     }
+}
+
+/// PG 18/19 B-Tree Skip Scan plan over a fixed-arity composite [`RuntimeBtreeIndex`].
+///
+/// Handles queries that omit one or more leading/intermediate columns of a
+/// composite index (e.g. `(a, b)` with `WHERE b = ?` or `WHERE b BETWEEN ? AND ?`,
+/// `(a, b)` with `WHERE a BETWEEN ? AND ? AND b = ?`, `(a, b)` with
+/// `WHERE a IN (...) AND b = ?`, or `(a, b, c)` with `WHERE a = ? AND c = ?`).
+struct SkipRange {
+    /// Non-NULL family checks for exact leading prefix columns and any
+    /// constrained skipped column.
+    prefix_families: Vec<ScopedFamily>,
+    /// Outer key segments to hop across for distinct `columns[..seek_col]` prefixes.
+    outer_segments: Vec<(Bound<Vec<u8>>, Bound<Vec<u8>>)>,
+    /// Names of skipped leading/intermediate columns (for `EXPLAIN`).
+    skipped_columns: Vec<String>,
+    /// Index of the trailing/inner column being sought under each distinct prefix.
+    seek_col: usize,
+    /// One or more ranges on `columns[seek_col]` (single `=`/`IS NULL`/range, or
+    /// sorted deduped equality ranges for `IN (...)`).
+    seek_ranges: Vec<Range>,
+    /// Whether `columns[seek_col]` needs non-NULL mixed-family verification.
+    seek_require_family: bool,
+    /// True when more columns follow `seek_col` in the composite index key.
+    seek_has_suffix: bool,
+}
+
+impl SkipRange {
+    fn equality_range(key: Vec<u8>) -> Range {
+        let family = key[0];
+        Range {
+            lower: Included(key.clone()),
+            upper: Included(key),
+            families: vec![ScopedFamily {
+                prefix: Vec::new(),
+                family,
+            }],
+            matched_columns: 1,
+            order_start: 0,
+            range_column: false,
+        }
+    }
+
+    fn extract_in_keys(column: &str, leaves: &[&Filter]) -> Option<(u8, Vec<Vec<u8>>)> {
+        for leaf in leaves {
+            if !matches!(leaf, Filter::In { .. } | Filter::Or(..)) {
+                continue;
+            }
+            let Some((
+                FieldRef::TableColumn {
+                    column: candidate, ..
+                },
+                values,
+            )) = equality_disjunction(leaf)
+            else {
+                continue;
+            };
+            if candidate != column || values.is_empty() {
+                continue;
+            }
+            let mut family = None;
+            let mut keys = Vec::with_capacity(values.len());
+            let mut valid = true;
+            for value in &values {
+                let Some(encoded) = encode_bound(value) else {
+                    valid = false;
+                    break;
+                };
+                if !matches!(encoded[0], 2 | 3 | 4 | 6) {
+                    valid = false;
+                    break;
+                }
+                match family {
+                    None => family = Some(encoded[0]),
+                    Some(expected) if expected != encoded[0] => {
+                        valid = false;
+                        break;
+                    }
+                    _ => {}
+                }
+                keys.push(encoded);
+            }
+            if valid {
+                if let Some(fam) = family {
+                    keys.sort_unstable();
+                    keys.dedup();
+                    return Some((fam, keys));
+                }
+            }
+        }
+        None
+    }
+
+    fn for_index(columns: &[String], filter: &Filter) -> Option<Self> {
+        if columns.len() < 2 {
+            return None;
+        }
+        let leaves = conjuncts(filter)?;
+
+        // Match any leading exact-equality / IS NULL prefix `0..fixed_cols`.
+        let mut fixed_prefix = Vec::new();
+        let mut prefix_families = Vec::new();
+        let mut fixed_cols = 0usize;
+        for column in columns {
+            let Some((key, require_homogeneous_family)) = leaves
+                .iter()
+                .find_map(|leaf| exact_prefix_bound(column, leaf))
+            else {
+                break;
+            };
+            if fixed_prefix.len() + key.len() > SECONDARY_KEY_BYTES_MAX {
+                return None;
+            }
+            if require_homogeneous_family {
+                prefix_families.push(ScopedFamily {
+                    prefix: fixed_prefix.clone(),
+                    family: key[0],
+                });
+            }
+            fixed_prefix.extend_from_slice(&key);
+            fixed_cols += 1;
+        }
+
+        // Need at least one skipped column at `fixed_cols` and one seekable
+        // column strictly after it (`seek_col > fixed_cols`).
+        if fixed_cols + 1 >= columns.len() {
+            return None;
+        }
+
+        // Optional constraint on the first skipped column (`columns[fixed_cols]`):
+        // e.g. `a BETWEEN 1 AND 5 AND b = 42` or `a IN ('us', 'eu') AND b = 42`.
+        let skip_col_name = &columns[fixed_cols];
+        let skip_col_range = leaves
+            .iter()
+            .filter_map(|leaf| {
+                let (col, range) = Range::from_filter(leaf)?;
+                (col == skip_col_name && range.families[0].family != ANY_NON_NULL_FAMILY)
+                    .then_some(range)
+            })
+            .reduce(Range::narrowed_by);
+        let skip_in_keys = if skip_col_range.is_none() {
+            Self::extract_in_keys(skip_col_name, &leaves)
+        } else {
+            None
+        };
+
+        // Locate the earliest column after `fixed_cols` with a selective predicate.
+        let mut chosen_seek: Option<(usize, Vec<Range>, bool)> = None;
+        for (col_idx, seek_col_name) in columns.iter().enumerate().skip(fixed_cols + 1) {
+            if let Some((key, require_family)) = leaves
+                .iter()
+                .find_map(|leaf| exact_prefix_bound(seek_col_name, leaf))
+            {
+                chosen_seek = Some((col_idx, vec![Self::equality_range(key)], require_family));
+                break;
+            }
+            let narrowed_range = leaves
+                .iter()
+                .filter_map(|leaf| {
+                    let (col, range) = Range::from_filter(leaf)?;
+                    (col == seek_col_name && range.families[0].family != ANY_NON_NULL_FAMILY)
+                        .then_some(range)
+                })
+                .reduce(Range::narrowed_by);
+            if let Some(range) = narrowed_range {
+                chosen_seek = Some((col_idx, vec![range], true));
+                break;
+            }
+            if let Some((_, keys)) = Self::extract_in_keys(seek_col_name, &leaves) {
+                let ranges = keys.into_iter().map(Self::equality_range).collect();
+                chosen_seek = Some((col_idx, ranges, true));
+                break;
+            }
+        }
+        let (seek_col, seek_ranges, seek_require_family) = chosen_seek?;
+
+        // Build outer prefix segments covering all candidate prefixes up to `seek_col`.
+        let outer_segments = if let Some(sr) = skip_col_range {
+            let fam = sr.families[0].family;
+            prefix_families.push(ScopedFamily {
+                prefix: fixed_prefix.clone(),
+                family: fam,
+            });
+            vec![bounds_below_typed(&fixed_prefix, &sr, true)?]
+        } else if let Some((in_fam, keys)) = skip_in_keys {
+            prefix_families.push(ScopedFamily {
+                prefix: fixed_prefix.clone(),
+                family: in_fam,
+            });
+            let mut segments = Vec::with_capacity(keys.len());
+            for key in keys {
+                if fixed_prefix.len() + key.len() > SECONDARY_KEY_BYTES_MAX {
+                    return None;
+                }
+                let mut joined = fixed_prefix.clone();
+                joined.extend_from_slice(&key);
+                let upper = successor(joined.clone()).map(Excluded).unwrap_or(Unbounded);
+                segments.push((Included(joined), upper));
+            }
+            segments
+        } else if fixed_prefix.is_empty() {
+            vec![(Unbounded, Excluded(vec![SCAN_REQUIRED]))]
+        } else {
+            let upper = successor(fixed_prefix.clone())
+                .map(Excluded)
+                .unwrap_or(Unbounded);
+            vec![(Included(fixed_prefix), upper)]
+        };
+
+        let skipped_columns = columns[fixed_cols..seek_col].to_vec();
+        let seek_has_suffix = seek_col + 1 < columns.len();
+        Some(Self {
+            prefix_families,
+            outer_segments,
+            skipped_columns,
+            seek_col,
+            seek_ranges,
+            seek_require_family,
+            seek_has_suffix,
+        })
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static LAST_PAGED_SKIP_SCAN_STATS: std::cell::Cell<Option<super::index_store::SkipScanStats>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_last_paged_skip_scan_stats() -> Option<super::index_store::SkipScanStats> {
+    LAST_PAGED_SKIP_SCAN_STATS.with(|slot| slot.replace(None))
 }
 
 impl RuntimeBtreeIndex {
@@ -1559,6 +1922,296 @@ impl RuntimeBtreeIndex {
         }
         Ok(Some(HashCandidates::owned(ids, Box::new(output))))
     }
+
+    fn effective_skip_jump_limit(rows: usize) -> usize {
+        let base = super::index_store::DEFAULT_SKIP_SCAN_MAX_PREFIX_JUMPS;
+        if rows >= 64 {
+            base.min((rows / 2).max(16))
+        } else {
+            base
+        }
+    }
+
+    /// Execute a PG 18/19 B-Tree Skip Scan across a durable paged composite
+    /// index with full memory admission, publication fencing, and cost guardrails.
+    fn skip_scan_lookup(&self, skip: &SkipRange) -> crate::RedDBResult<Option<HashCandidates>> {
+        if skip.seek_ranges.iter().all(|r| !r.admits_a_key()) {
+            return Ok(Some(HashCandidates::owned(Vec::new(), Box::new(()))));
+        }
+        let inner = self
+            .runtime
+            .upgrade()
+            .ok_or_else(|| crate::RedDBError::Internal("BTREE runtime closed".into()))?;
+        let runtime = RedDBRuntime {
+            inner,
+            background_tasks: None,
+        };
+        let ceiling = usize::try_from(runtime.memory_accounting().budget().resolved_bytes / 16)
+            .unwrap_or(usize::MAX)
+            .max(1);
+        let mut limit = ceiling.min(64 * 1024);
+        loop {
+            match self.skip_scan_with_limit(&runtime, skip, limit) {
+                Err(StoreError::ReadLimitExceeded { required_bytes, .. })
+                    if limit < ceiling && required_bytes <= ceiling =>
+                {
+                    limit = limit.saturating_mul(2).max(required_bytes).min(ceiling);
+                }
+                result => return result.map_err(crate::RedDBError::from),
+            }
+        }
+    }
+
+    fn skip_scan_with_limit(
+        &self,
+        runtime: &RedDBRuntime,
+        skip: &SkipRange,
+        limit: usize,
+    ) -> Result<Option<HashCandidates>, StoreError> {
+        let store = runtime.db().store();
+        let manager = store
+            .get_collection(&self.collection)
+            .ok_or_else(|| StoreError::CollectionNotFound(self.collection.clone()))?;
+        let (_scratch, read_bytes_max) = runtime
+            .reserve_index_scan_with_limit(&manager, limit)
+            .map_err(|error| StoreError::Serialization(error.to_string()))?;
+        let output = runtime
+            .try_reserve_query_buffer(read_bytes_max)
+            .ok_or_else(|| {
+                StoreError::Serialization("BTREE candidates exceed shared memory budget".into())
+            })?;
+        let ids_max = read_bytes_max / std::mem::size_of::<EntityId>();
+        let mut ids = Vec::new();
+        ids.try_reserve_exact(ids_max)
+            .map_err(|error| StoreError::Serialization(error.to_string()))?;
+
+        let _publication = store.vault_publication_lock.lock();
+        let Some(index) = store.secondary_index(&self.collection, &self.name, &self.identity)
+        else {
+            return Ok(None);
+        };
+        let overlay = self.overlay.read();
+        if !overlay.scan_required.is_empty() {
+            return Ok(None);
+        }
+        let mut key = [0u8; SECONDARY_KEY_BYTES_MAX];
+        // Fail closed if any unrepresentable key marker exists in the published tree.
+        if index
+            .ordered_range(Included(&[SCAN_REQUIRED][..]), Unbounded)?
+            .next_posting(&mut key)?
+            .is_some()
+        {
+            return Ok(None);
+        }
+        for scope in &skip.prefix_families {
+            if has_mixed_non_null_family_under(&index, &overlay, &scope.prefix, scope.family)? {
+                return Ok(None);
+            }
+        }
+
+        let rows = manager.count();
+        let max_jumps = Self::effective_skip_jump_limit(rows);
+        let candidates_max = (rows / RANGE_SELECTIVITY).max(RANGE_CANDIDATES_MIN);
+        let mut stats = super::index_store::SkipScanStats::default();
+        let seek_family = skip.seek_ranges[0].families[0].family;
+
+        for (seg_lower, seg_upper) in &skip.outer_segments {
+            if !admits_a_key(as_slices(seg_lower), as_slices(seg_upper)) {
+                continue;
+            }
+            let mut cursor = seg_lower.clone();
+            loop {
+                let mut next_key = None;
+                for_each_merged_posting(
+                    &index,
+                    &overlay,
+                    as_slices(&cursor),
+                    as_slices(seg_upper),
+                    |posting, _| {
+                        next_key = Some(posting.to_vec());
+                        Ok(false)
+                    },
+                )?;
+                let Some(next_key) = next_key else {
+                    break;
+                };
+                let Some(prefix_len) = encoded_prefix_len(&next_key, skip.seek_col) else {
+                    return Ok(None);
+                };
+                let cur_prefix = next_key[..prefix_len].to_vec();
+                stats.prefix_jumps += 1;
+                stats.keys_visited += 1;
+                if stats.prefix_jumps > max_jumps {
+                    #[cfg(test)]
+                    LAST_PAGED_SKIP_SCAN_STATS.with(|slot| slot.set(Some(stats)));
+                    return Ok(None);
+                }
+
+                if skip.seek_require_family
+                    && has_mixed_non_null_family_under(&index, &overlay, &cur_prefix, seek_family)?
+                {
+                    return Ok(None);
+                }
+
+                for sr in &skip.seek_ranges {
+                    if !sr.admits_a_key() {
+                        continue;
+                    }
+                    let Some((inner_lower, inner_upper)) =
+                        bounds_below_typed(&cur_prefix, sr, skip.seek_has_suffix)
+                    else {
+                        return Ok(None);
+                    };
+                    let mut refused = false;
+                    for_each_merged_posting(
+                        &index,
+                        &overlay,
+                        as_slices(&inner_lower),
+                        as_slices(&inner_upper),
+                        |posting, entity_id| {
+                            stats.keys_visited += 1;
+                            if ids.len() >= candidates_max {
+                                refused = true;
+                                return Ok(false);
+                            }
+                            let Some(entity) = manager.try_get(entity_id, read_bytes_max)? else {
+                                refused = true;
+                                return Ok(false);
+                            };
+                            let required_bytes =
+                                crate::storage::unified::memory_size::entity_bytes(&entity);
+                            if required_bytes > read_bytes_max {
+                                return Err(StoreError::ReadLimitExceeded {
+                                    required_bytes,
+                                    limit_bytes: read_bytes_max,
+                                });
+                            }
+                            let current = self.projection.project(&entity, &mut key)?;
+                            if (matches!(entity.kind, EntityKind::TableRow { .. })
+                                && entity.xmax != 0)
+                                || current.map(|length| &key[..length]) != Some(posting)
+                            {
+                                refused = true;
+                                return Ok(false);
+                            }
+                            if ids.len() == ids_max {
+                                return Err(StoreError::ReadLimitExceeded {
+                                    required_bytes: read_bytes_max
+                                        .saturating_add(std::mem::size_of::<EntityId>()),
+                                    limit_bytes: read_bytes_max,
+                                });
+                            }
+                            ids.push(entity_id);
+                            Ok(true)
+                        },
+                    )?;
+                    if refused {
+                        #[cfg(test)]
+                        LAST_PAGED_SKIP_SCAN_STATS.with(|slot| slot.set(Some(stats)));
+                        return Ok(None);
+                    }
+                }
+
+                match successor(cur_prefix) {
+                    Some(after) => cursor = Included(after),
+                    None => break,
+                }
+            }
+        }
+
+        ids.sort_unstable();
+        ids.dedup();
+        #[cfg(test)]
+        {
+            stats.matched_ids = ids.len();
+            LAST_PAGED_SKIP_SCAN_STATS.with(|slot| slot.set(Some(stats)));
+        }
+        Ok(Some(HashCandidates::owned(ids, Box::new(output))))
+    }
+
+    /// Bounded cardinality probe used by `EXPLAIN` to confirm a durable paged
+    /// composite B-tree passes the skip-scan prefix-jump guardrail.
+    fn skip_scan_is_viable(&self, skip: &SkipRange) -> bool {
+        let Some(inner) = self.runtime.upgrade() else {
+            return false;
+        };
+        let runtime = RedDBRuntime {
+            inner,
+            background_tasks: None,
+        };
+        let store = runtime.db().store();
+        let Some(manager) = store.get_collection(&self.collection) else {
+            return false;
+        };
+        let rows = manager.count();
+        let max_jumps = Self::effective_skip_jump_limit(rows);
+
+        let _publication = store.vault_publication_lock.lock();
+        let Some(index) = store.secondary_index(&self.collection, &self.name, &self.identity)
+        else {
+            return false;
+        };
+        let overlay = self.overlay.read();
+        if !overlay.scan_required.is_empty() {
+            return false;
+        }
+        let mut key = [0u8; SECONDARY_KEY_BYTES_MAX];
+        if index
+            .ordered_range(Included(&[SCAN_REQUIRED][..]), Unbounded)
+            .and_then(|mut c| c.next_posting(&mut key))
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return false;
+        }
+        for scope in &skip.prefix_families {
+            if has_mixed_non_null_family_under(&index, &overlay, &scope.prefix, scope.family)
+                .unwrap_or(true)
+            {
+                return false;
+            }
+        }
+
+        let mut jumps = 0usize;
+        for (seg_lower, seg_upper) in &skip.outer_segments {
+            if !admits_a_key(as_slices(seg_lower), as_slices(seg_upper)) {
+                continue;
+            }
+            let mut cursor = seg_lower.clone();
+            loop {
+                let mut next_key = None;
+                let res = for_each_merged_posting(
+                    &index,
+                    &overlay,
+                    as_slices(&cursor),
+                    as_slices(seg_upper),
+                    |posting, _| {
+                        next_key = Some(posting.to_vec());
+                        Ok(false)
+                    },
+                );
+                if res.is_err() {
+                    return false;
+                }
+                let Some(next_key) = next_key else {
+                    break;
+                };
+                let Some(prefix_len) = encoded_prefix_len(&next_key, skip.seek_col) else {
+                    return false;
+                };
+                jumps += 1;
+                if jumps > max_jumps {
+                    return false;
+                }
+                match successor(next_key[..prefix_len].to_vec()) {
+                    Some(after) => cursor = Included(after),
+                    None => break,
+                }
+            }
+        }
+        true
+    }
 }
 
 /// Values of an IN list read through an index one by one.
@@ -1719,6 +2372,15 @@ impl IndexStore {
         Ok(())
     }
 
+    pub(crate) fn has_paged_btree_for_columns(&self, collection: &str, columns: &[String]) -> bool {
+        if !self.has_paged_btrees.load(Ordering::Acquire) {
+            return false;
+        }
+        self.paged_btrees.read().values().any(|provider| {
+            provider.collection == collection && provider.projection.columns == columns
+        })
+    }
+
     pub(crate) fn paged_btree_lookup(
         &self,
         collection: &str,
@@ -1736,7 +2398,111 @@ impl IndexStore {
                 None => break,
             }
         }
-        self.paged_btree_in_lookup(collection, filter)
+        if let Some(ids) = self.paged_btree_in_lookup(collection, filter)? {
+            return Ok(Some(ids));
+        }
+        self.paged_btree_skip_scan(collection, filter)
+    }
+
+    fn paged_btree_skip_scan_choices(
+        &self,
+        collection: &str,
+        filter: &Filter,
+    ) -> Vec<(Arc<RuntimeBtreeIndex>, SkipRange)> {
+        let providers: Vec<Arc<RuntimeBtreeIndex>> = self
+            .paged_btrees
+            .read()
+            .values()
+            .filter(|provider| provider.collection == collection)
+            .cloned()
+            .collect();
+        let single_col_btrees: std::collections::HashSet<&str> = providers
+            .iter()
+            .filter(|p| p.projection.columns.len() == 1)
+            .map(|p| p.projection.columns[0].as_str())
+            .collect();
+
+        let mut choices: Vec<(Arc<RuntimeBtreeIndex>, SkipRange)> = providers
+            .iter()
+            .filter_map(|provider| {
+                let skip = SkipRange::for_index(&provider.projection.columns, filter)?;
+                let seek_col_name = &provider.projection.columns[skip.seek_col];
+                // Never preempt an O(1) direct hash index on the seek column for
+                // equality/IN lookups.
+                let is_eq_seek = skip.seek_ranges.iter().all(|r| !r.range_column);
+                if is_eq_seek
+                    && self
+                        .find_hash_index_for_column(collection, seek_col_name)
+                        .is_some()
+                {
+                    return None;
+                }
+                // Do not duplicate an unconstrained single-column B-tree lookup
+                // that already ran ahead of skip scan.
+                if skip.prefix_families.is_empty()
+                    && single_col_btrees.contains(seek_col_name.as_str())
+                {
+                    return None;
+                }
+                Some((Arc::clone(provider), skip))
+            })
+            .collect();
+
+        choices.sort_by(|(left, ls), (right, rs)| {
+            ls.skipped_columns
+                .len()
+                .cmp(&rs.skipped_columns.len())
+                .then_with(|| rs.prefix_families.len().cmp(&ls.prefix_families.len()))
+                .then_with(|| {
+                    ls.seek_ranges[0]
+                        .range_column
+                        .cmp(&rs.seek_ranges[0].range_column)
+                })
+                .then_with(|| left.name.cmp(&right.name))
+        });
+        choices
+    }
+
+    fn paged_btree_skip_scan(
+        &self,
+        collection: &str,
+        filter: &Filter,
+    ) -> crate::RedDBResult<Option<HashCandidates>> {
+        if self.paged_btrees.read().is_empty() {
+            return Ok(None);
+        }
+        for (provider, skip) in self.paged_btree_skip_scan_choices(collection, filter) {
+            if let Some(candidates) = provider.skip_scan_lookup(&skip)? {
+                return Ok(Some(candidates));
+            }
+        }
+        Ok(None)
+    }
+
+    /// `EXPLAIN` helper: returns `Some(Ok((index_name, skipped_columns, seek_column)))`
+    /// when a durable paged composite B-tree has a viable skip scan for `filter`,
+    /// `Some(Err(()))` when one or more composite B-trees matched the skip-scan
+    /// shape but were rejected by the prefix-cardinality guardrail, and `None`
+    /// when no paged composite B-tree applies.
+    pub(crate) fn paged_btree_skip_scan_hint(
+        &self,
+        collection: &str,
+        filter: &Filter,
+    ) -> Option<Result<(String, Vec<String>, String), ()>> {
+        if self.paged_btrees.read().is_empty() {
+            return None;
+        }
+        let choices = self.paged_btree_skip_scan_choices(collection, filter);
+        if choices.is_empty() {
+            return None;
+        }
+        for (provider, skip) in choices {
+            if provider.skip_scan_is_viable(&skip) {
+                let seek_col = provider.projection.columns[skip.seek_col].clone();
+                return Some(Ok((provider.name.clone(), skip.skipped_columns, seek_col)));
+            }
+        }
+        Some(Err(()))
     }
 
     /// `column IN (v, …)` or `column = v OR column = w …`, a conjunct of
@@ -1962,7 +2728,10 @@ impl IndexStore {
                 None => break,
             }
         }
-        Ok((self.paged_btree_in_lookup(collection, filter)?, false))
+        if let Some(ids) = self.paged_btree_in_lookup(collection, filter)? {
+            return Ok((Some(ids), false));
+        }
+        Ok((self.paged_btree_skip_scan(collection, filter)?, false))
     }
 }
 
@@ -2039,6 +2808,11 @@ impl RedDBRuntime {
                 generation: AtomicU64::new(0),
             }),
         );
+        if index.columns.len() >= 2 {
+            prepared
+                .sorted
+                .drop_composite(&index.collection, &index.columns);
+        }
         prepared.has_paged_btrees.store(true, Ordering::Release);
         Ok(())
     }
@@ -4106,6 +4880,372 @@ mod tests {
         assert_eq!(
             result.result.records[0].get("id"),
             Some(&Value::Integer(80))
+        );
+    }
+
+    fn find_explain_node<'a>(
+        node: &'a crate::storage::query::planner::CanonicalLogicalNode,
+        op: &str,
+    ) -> Option<&'a crate::storage::query::planner::CanonicalLogicalNode> {
+        if node.operator == op {
+            return Some(node);
+        }
+        for child in &node.children {
+            if let Some(found) = find_explain_node(child, op) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn paged_composite_btree_skip_scan_2col_eq_between_in_nulls_never_scans_source() {
+        let directory = tempfile::tempdir().expect("paged skip scan fixture");
+        let options = RedDBOptions::persistent(directory.path().join("skip2.rdb"))
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_storage_profile(
+                crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
+            )
+            .expect("profile");
+        let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
+        seed.execute_query(
+            "CREATE TABLE events_paged (region TEXT, created_at INTEGER, id INTEGER)",
+        )
+        .expect("table");
+        seed.execute_query(
+            "CREATE INDEX idx_paged_rc ON events_paged (region, created_at) USING BTREE",
+        )
+        .expect("composite index");
+
+        // 8 text regions + NULL region x 150 rows = 1,350 rows + 9 NULL created_at rows.
+        let mut expected_100 = Vec::new();
+        let mut expected_between = Vec::new();
+        let mut expected_lt_2 = Vec::new();
+        let mut expected_r2_r4 = Vec::new();
+        let mut expected_in = Vec::new();
+        for r_idx in 0..=8i64 {
+            let region = if r_idx == 0 {
+                Value::Null
+            } else {
+                Value::text(format!("r{r_idx}"))
+            };
+            seed.execute_query_with_params(
+                "INSERT INTO events_paged (region, created_at, id) VALUES ($1, NULL, $2)",
+                &[region.clone(), Value::Integer(900_000 + r_idx)],
+            )
+            .expect("null created_at");
+            for ts in 0..150i64 {
+                let row_id = r_idx * 1000 + ts;
+                seed.execute_query_with_params(
+                    "INSERT INTO events_paged (region, created_at, id) VALUES ($1, $2, $3)",
+                    &[region.clone(), Value::Integer(ts), Value::Integer(row_id)],
+                )
+                .expect("insert");
+                if ts == 100 {
+                    expected_100.push(row_id);
+                    if (2..=4).contains(&r_idx) {
+                        expected_r2_r4.push(row_id);
+                    }
+                    if r_idx == 1 || r_idx == 6 {
+                        expected_in.push(row_id);
+                    }
+                }
+                if (50..=52).contains(&ts) {
+                    expected_between.push(row_id);
+                }
+                if ts < 2 {
+                    expected_lt_2.push(row_id);
+                }
+            }
+        }
+        expected_100.sort_unstable();
+        expected_between.sort_unstable();
+        expected_lt_2.sort_unstable();
+        expected_r2_r4.sort_unstable();
+        expected_in.sort_unstable();
+
+        seed.flush().expect("publish paged btree");
+        drop(seed);
+
+        let runtime = open(&options);
+        deny_scan_table(&runtime, "events_paged");
+
+        // 1. Trailing equality including NULL leading prefix, with NoScan enforced!
+        let _ = super::take_last_paged_skip_scan_stats();
+        assert_eq!(
+            ids(
+                &runtime,
+                "SELECT id FROM events_paged WHERE created_at = 100 ORDER BY id"
+            ),
+            expected_100
+        );
+        let stats = super::take_last_paged_skip_scan_stats().expect("paged skip scan stats");
+        assert_eq!(stats.prefix_jumps, 9);
+        assert_eq!(stats.matched_ids, 9);
+        assert!(stats.keys_visited < 40, "got {}", stats.keys_visited);
+
+        // 2. Trailing BETWEEN with NoScan enforced.
+        assert_eq!(
+            ids(
+                &runtime,
+                "SELECT id FROM events_paged WHERE created_at BETWEEN 50 AND 52 ORDER BY id"
+            ),
+            expected_between
+        );
+        let stats = super::take_last_paged_skip_scan_stats().expect("paged between stats");
+        assert_eq!(stats.prefix_jumps, 9);
+
+        // 3. Trailing `< 2` must skip NULL `created_at` without scanning source.
+        assert_eq!(
+            ids(
+                &runtime,
+                "SELECT id FROM events_paged WHERE created_at < 2 ORDER BY id"
+            ),
+            expected_lt_2
+        );
+
+        // 4. Leading range (`r2..r4` has 450 rows > candidates_max -> escalates to skip scan) + trailing eq.
+        assert_eq!(
+            ids(
+                &runtime,
+                "SELECT id FROM events_paged WHERE region BETWEEN 'r2' AND 'r4' AND created_at = 100 ORDER BY id"
+            ),
+            expected_r2_r4
+        );
+        let stats = super::take_last_paged_skip_scan_stats().expect("paged leading range stats");
+        assert_eq!(stats.prefix_jumps, 3);
+
+        // 5. Leading IN list (`r1, r6` has 300 rows > candidates_max -> escalates to skip scan) + trailing eq.
+        assert_eq!(
+            ids(
+                &runtime,
+                "SELECT id FROM events_paged WHERE region IN ('r1', 'r6') AND created_at = 100 ORDER BY id"
+            ),
+            expected_in
+        );
+        let stats = super::take_last_paged_skip_scan_stats().expect("paged leading IN stats");
+        assert_eq!(stats.prefix_jumps, 2);
+
+        // 6. EXPLAIN shows index_skip_scan on durable paged B-tree.
+        let explain = runtime
+            .explain_query("SELECT * FROM events_paged WHERE created_at = 100")
+            .expect("explain paged skip");
+        let skip_node = find_explain_node(&explain.logical_plan.root, "index_skip_scan")
+            .expect("paged EXPLAIN index_skip_scan");
+        assert_eq!(
+            skip_node.details.get("index").map(String::as_str),
+            Some("idx_paged_rc")
+        );
+        assert_eq!(
+            skip_node.details.get("skipped_columns").map(String::as_str),
+            Some("region")
+        );
+        assert_eq!(
+            skip_node.details.get("seek_column").map(String::as_str),
+            Some("created_at")
+        );
+
+        // 7. Live uncheckpointed overlay DELETE + INSERT + UPDATE merged with published tree via skip scan!
+        drop(runtime);
+        let runtime = open(&options);
+        runtime
+            .execute_query("DELETE FROM events_paged WHERE region = 'r1' AND created_at = 100")
+            .expect("commit delete");
+        runtime
+            .execute_query(
+                "INSERT INTO events_paged (region, created_at, id) VALUES ('r9', 100, 9100)",
+            )
+            .expect("commit insert");
+        runtime
+            .execute_query(
+                "UPDATE events_paged SET created_at = 100 WHERE region = 'r2' AND created_at = 101",
+            )
+            .expect("commit update");
+        expected_100.retain(|id| *id != 1100);
+        expected_100.push(9100);
+        expected_100.push(2101);
+        expected_100.sort_unstable();
+        let _ = super::take_last_paged_skip_scan_stats();
+        assert_eq!(
+            ids(
+                &runtime,
+                "SELECT id FROM events_paged WHERE created_at = 100 ORDER BY id"
+            ),
+            expected_100
+        );
+        let stats = super::take_last_paged_skip_scan_stats().expect("live overlay skip scan stats");
+        assert_eq!(
+            stats.prefix_jumps, 10,
+            "9 published prefixes + live overlay 'r9'"
+        );
+        assert_eq!(stats.matched_ids, expected_100.len());
+        assert!(stats.keys_visited < 50, "got {}", stats.keys_visited);
+
+        // 8. Rolled-back transaction never leaks through skip scan and survives flush + reopen under NoScan.
+        runtime.execute_query("BEGIN").expect("begin");
+        runtime
+            .execute_query(
+                "INSERT INTO events_paged (region, created_at, id) VALUES ('r9', 100, 99100)",
+            )
+            .expect("tx insert");
+        runtime.execute_query("ROLLBACK").expect("rollback");
+        assert_eq!(
+            ids(
+                &runtime,
+                "SELECT id FROM events_paged WHERE created_at = 100 ORDER BY id"
+            ),
+            expected_100
+        );
+        runtime.flush().expect("publish after rollback");
+        drop(runtime);
+        let runtime = open(&options);
+        deny_scan_table(&runtime, "events_paged");
+        assert_eq!(
+            ids(
+                &runtime,
+                "SELECT id FROM events_paged WHERE created_at = 100 ORDER BY id"
+            ),
+            expected_100
+        );
+    }
+
+    #[test]
+    fn paged_composite_btree_skip_scan_3col_intermediate_skip_never_scans_source() {
+        let directory = tempfile::tempdir().expect("paged 3col skip fixture");
+        let options = RedDBOptions::persistent(directory.path().join("skip3.rdb"))
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_storage_profile(
+                crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
+            )
+            .expect("profile");
+        let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
+        seed.execute_query(
+            "CREATE TABLE metrics_paged (tenant TEXT, env TEXT, ts INTEGER, id INTEGER)",
+        )
+        .expect("table");
+        seed.execute_query(
+            "CREATE INDEX idx_paged_tet ON metrics_paged (tenant, env, ts) USING BTREE",
+        )
+        .expect("3col index");
+
+        // 2 tenants x 4 envs x 150 ts = 1,200 rows (tenant='t1' has 600 rows > candidates_max=64).
+        let mut expected_eq = Vec::new();
+        let mut expected_rng = Vec::new();
+        for t in 0..2i64 {
+            for e in 0..4i64 {
+                for ts in 0..150i64 {
+                    let row_id = t * 10_000 + e * 1000 + ts;
+                    seed.execute_query_with_params(
+                        "INSERT INTO metrics_paged (tenant, env, ts, id) VALUES ($1, $2, $3, $4)",
+                        &[
+                            Value::text(format!("t{t}")),
+                            Value::text(format!("e{e}")),
+                            Value::Integer(ts),
+                            Value::Integer(row_id),
+                        ],
+                    )
+                    .expect("insert");
+                    if t == 1 && ts == 77 {
+                        expected_eq.push(row_id);
+                    }
+                    if t == 1 && (10..=11).contains(&ts) {
+                        expected_rng.push(row_id);
+                    }
+                }
+            }
+        }
+        expected_eq.sort_unstable();
+        expected_rng.sort_unstable();
+        seed.flush().expect("publish 3col");
+        drop(seed);
+
+        let runtime = open(&options);
+        deny_scan_table(&runtime, "metrics_paged");
+
+        let _ = super::take_last_paged_skip_scan_stats();
+        assert_eq!(
+            ids(
+                &runtime,
+                "SELECT id FROM metrics_paged WHERE tenant = 't1' AND ts = 77 ORDER BY id"
+            ),
+            expected_eq
+        );
+        let stats = super::take_last_paged_skip_scan_stats().expect("paged 3col eq stats");
+        assert_eq!(stats.prefix_jumps, 4);
+        assert_eq!(stats.matched_ids, 4);
+
+        assert_eq!(
+            ids(
+                &runtime,
+                "SELECT id FROM metrics_paged WHERE tenant = 't1' AND ts BETWEEN 10 AND 11 ORDER BY id"
+            ),
+            expected_rng
+        );
+        let stats = super::take_last_paged_skip_scan_stats().expect("paged 3col between stats");
+        assert_eq!(stats.prefix_jumps, 4);
+
+        let explain = runtime
+            .explain_query("SELECT * FROM metrics_paged WHERE tenant = 't1' AND ts = 77")
+            .expect("explain 3col");
+        let skip_node = find_explain_node(&explain.logical_plan.root, "index_skip_scan")
+            .expect("paged 3col EXPLAIN index_skip_scan");
+        assert_eq!(
+            skip_node.details.get("skipped_columns").map(String::as_str),
+            Some("env")
+        );
+        assert_eq!(
+            skip_node.details.get("seek_column").map(String::as_str),
+            Some("ts")
+        );
+    }
+
+    #[test]
+    fn paged_composite_btree_skip_scan_high_cardinality_falls_back_cleanly() {
+        let directory = tempfile::tempdir().expect("paged high card fixture");
+        let options = RedDBOptions::persistent(directory.path().join("skip_hc.rdb"))
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_storage_profile(
+                crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
+            )
+            .expect("profile");
+        let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
+        seed.execute_query("CREATE TABLE uuids_paged (uid TEXT, bucket INTEGER, id INTEGER)")
+            .expect("table");
+        seed.execute_query("CREATE INDEX idx_paged_ub ON uuids_paged (uid, bucket) USING BTREE")
+            .expect("idx");
+        for i in 0..600i64 {
+            seed.execute_query_with_params(
+                "INSERT INTO uuids_paged (uid, bucket, id) VALUES ($1, $2, $3)",
+                &[
+                    Value::text(format!("uid-{i:06}")),
+                    Value::Integer(i % 10),
+                    Value::Integer(i),
+                ],
+            )
+            .expect("insert");
+        }
+        seed.flush().expect("publish");
+        drop(seed);
+
+        let runtime = open(&options);
+        let explain = runtime
+            .explain_query("SELECT * FROM uuids_paged WHERE bucket = 7")
+            .expect("explain hc");
+        assert!(
+            find_explain_node(&explain.logical_plan.root, "index_skip_scan").is_none(),
+            "high-cardinality paged prefix must NOT report index_skip_scan"
+        );
+        assert!(
+            find_explain_node(&explain.logical_plan.root, "table_scan").is_some(),
+            "high-cardinality paged prefix must report table_scan"
+        );
+        assert_eq!(
+            ids(
+                &runtime,
+                "SELECT id FROM uuids_paged WHERE bucket = 7 ORDER BY id"
+            )
+            .len(),
+            60
         );
     }
 }

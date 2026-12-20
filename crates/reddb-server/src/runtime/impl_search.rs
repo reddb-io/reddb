@@ -45,6 +45,77 @@ fn mark_index_seek_under_filter(
     false
 }
 
+fn mark_table_scan_as_index_skip_scan(
+    node: &mut crate::storage::query::planner::CanonicalLogicalNode,
+    index_name: &str,
+    skipped_columns: &[String],
+    seek_column: &str,
+) -> bool {
+    mark_index_skip_scan_under_filter(node, index_name, skipped_columns, seek_column, None)
+}
+
+fn mark_index_skip_scan_under_filter(
+    node: &mut crate::storage::query::planner::CanonicalLogicalNode,
+    index_name: &str,
+    skipped_columns: &[String],
+    seek_column: &str,
+    filtered: Option<(f64, f64)>,
+) -> bool {
+    if node.operator == "table_scan" || node.operator == "index_seek" {
+        node.operator = "index_skip_scan".to_string();
+        node.details
+            .insert("index".to_string(), index_name.to_string());
+        node.details
+            .insert("skipped_columns".to_string(), skipped_columns.join(", "));
+        node.details
+            .insert("seek_column".to_string(), seek_column.to_string());
+        node.details.insert(
+            "reason".to_string(),
+            "composite B-tree index skips low-cardinality leading prefix".to_string(),
+        );
+        if let Some((rows, selectivity)) = filtered {
+            node.estimated_rows = node.estimated_rows.min(rows);
+            node.estimated_selectivity = node.estimated_selectivity.min(selectivity);
+        }
+        return true;
+    }
+    let filtered = (node.operator == "filter")
+        .then_some((node.estimated_rows, node.estimated_selectivity))
+        .or(filtered);
+    for child in &mut node.children {
+        if mark_index_skip_scan_under_filter(
+            child,
+            index_name,
+            skipped_columns,
+            seek_column,
+            filtered,
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+fn mark_rejected_skip_scan_as_table_scan(
+    node: &mut crate::storage::query::planner::CanonicalLogicalNode,
+) -> bool {
+    if node.operator == "index_seek" {
+        node.operator = "table_scan".to_string();
+        node.details.remove("index");
+        node.details.insert(
+            "reason".to_string(),
+            "composite B-tree leading prefix exceeds skip-scan cardinality guardrail".to_string(),
+        );
+        return true;
+    }
+    for child in &mut node.children {
+        if mark_rejected_skip_scan_as_table_scan(child) {
+            return true;
+        }
+    }
+    false
+}
+
 fn mark_table_scan_as_geo_h3_index_seek(
     node: &mut crate::storage::query::planner::CanonicalLogicalNode,
 ) -> bool {
@@ -313,6 +384,20 @@ impl RedDBRuntime {
             mark_table_scan_as_geo_h3_index_seek(node);
         } else if let Some(index_name) = self.table_filter_index_name(table) {
             mark_table_scan_as_index_seek(node, &index_name);
+        } else if let Some(outcome) = self.table_filter_skip_scan_hint(table) {
+            match outcome {
+                Ok((index_name, skipped_columns, seek_column)) => {
+                    mark_table_scan_as_index_skip_scan(
+                        node,
+                        &index_name,
+                        &skipped_columns,
+                        &seek_column,
+                    );
+                }
+                Err(()) => {
+                    mark_rejected_skip_scan_as_table_scan(node);
+                }
+            }
         }
         if let Some((total_chunks, kept_chunks)) = chunk_prune {
             wrap_plan_as_hypertable_chunk_prune(node, &table.table, total_chunks, kept_chunks);
@@ -371,6 +456,98 @@ impl RedDBRuntime {
                 .then_with(|| left.name.cmp(&right.name))
         });
         indices.into_iter().next().map(|index| index.name)
+    }
+
+    fn table_filter_skip_scan_hint(
+        &self,
+        table: &TableQuery,
+    ) -> Option<Result<(String, Vec<String>, String), ()>> {
+        let filter = reddb_rql::sql_lowering::effective_table_filter(table)?;
+        let mut saw_rejected = false;
+        if let Some(outcome) = self
+            .inner
+            .index_store
+            .paged_btree_skip_scan_hint(&table.table, &filter)
+        {
+            match outcome {
+                Ok(hint) => return Some(Ok(hint)),
+                Err(()) => saw_rejected = true,
+            }
+        }
+        let mut candidates: Vec<(
+            String,
+            super::query_exec::indexed_scan::CompositeSkipScanPlan,
+        )> = self
+            .inner
+            .index_store
+            .list_indices(&table.table)
+            .into_iter()
+            .filter(|index| {
+                index.method == super::index_store::IndexMethodKind::BTree
+                    && index.columns.len() >= 2
+            })
+            .filter_map(|index| {
+                let plan = super::query_exec::indexed_scan::plan_composite_skip_scan(
+                    &filter,
+                    &index.columns,
+                )?;
+                if plan.seek_is_eq
+                    && self
+                        .inner
+                        .index_store
+                        .find_hash_index_for_column(&table.table, &plan.seek_column)
+                        .is_some()
+                {
+                    return None;
+                }
+                Some((index.name, plan))
+            })
+            .collect();
+        candidates.sort_by(|(l_name, l), (r_name, r)| {
+            let l_const = l.fixed_prefix.len()
+                + usize::from(l.skip_range.is_some() || l.skip_in_keys.is_some());
+            let r_const = r.fixed_prefix.len()
+                + usize::from(r.skip_range.is_some() || r.skip_in_keys.is_some());
+            l.skipped_columns
+                .len()
+                .cmp(&r.skipped_columns.len())
+                .then_with(|| r_const.cmp(&l_const))
+                .then_with(|| (!l.seek_is_eq).cmp(&(!r.seek_is_eq)))
+                .then_with(|| l_name.cmp(r_name))
+        });
+        let has_resident_candidates = !candidates.is_empty();
+        for (index_name, plan) in candidates {
+            let viable = if let Some(in_keys) = &plan.skip_in_keys {
+                in_keys.iter().all(|k| {
+                    self.inner.index_store.sorted.composite_skip_scan_is_viable(
+                        &table.table,
+                        &plan.columns,
+                        &plan.fixed_prefix,
+                        Some((std::ops::Bound::Included(k), std::ops::Bound::Included(k))),
+                        plan.seek_col,
+                        plan.seek_family,
+                    )
+                })
+            } else {
+                let skip_bounds = plan
+                    .skip_range
+                    .as_ref()
+                    .map(|(lo, hi)| (lo.as_ref(), hi.as_ref()));
+                self.inner.index_store.sorted.composite_skip_scan_is_viable(
+                    &table.table,
+                    &plan.columns,
+                    &plan.fixed_prefix,
+                    skip_bounds,
+                    plan.seek_col,
+                    plan.seek_family,
+                )
+            };
+            if viable {
+                return Some(Ok((index_name, plan.skipped_columns, plan.seek_column)));
+            }
+            saw_rejected = true;
+        }
+        (saw_rejected || has_resident_candidates).then_some(Err(()))
     }
 
     fn table_filter_has_geo_h3_route(&self, table: &TableQuery) -> bool {
