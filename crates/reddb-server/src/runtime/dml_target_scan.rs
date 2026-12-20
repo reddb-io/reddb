@@ -241,10 +241,9 @@ impl<'a> DmlTargetScan<'a> {
         // Only retry a pure filter outside stored-function work limits if
         // publication raced the lookup. Query deadlines still cover both scans.
         let can_retry = self.filter.is_some_and(dml_filter_can_retry)
-            && compiled_filter.is_some()
+            && (compiled_filter.is_some() || matches!(self.target, Some(UpdateTarget::Documents)))
             && !super::function_budget::stored_function_active();
         let scan_required = self.target.is_none() && self.limit.is_some()
-            || matches!(self.target, Some(UpdateTarget::Documents))
             || snapshot
                 .as_ref()
                 .is_some_and(|ctx| snapshot_requires_index_fallback_for(ctx, self.table))
@@ -414,6 +413,29 @@ impl<'a> DmlTargetScan<'a> {
         filter: &Filter,
     ) -> RedDBResult<Option<crate::storage::unified::hash_index::HashCandidates>> {
         let index_store = self.runtime.index_store_ref();
+        if matches!(self.target, Some(UpdateTarget::Documents)) {
+            if document_hash_key_is_exact(filter) {
+                if let Some(ids) = query_exec::try_hash_eq_lookup(filter, self.table, index_store)?
+                {
+                    return Ok(Some(ids));
+                }
+            }
+            if let Some(ids) = index_store.paged_btree_lookup(self.table, filter)? {
+                return Ok(Some(ids));
+            }
+            if let Some(ids) =
+                query_exec::try_sorted_index_lookup(filter, self.table, index_store, None)?
+            {
+                return Ok(Some(ids));
+            }
+            // HASH-only index on a schemaless JSON numeric field: probe both
+            // exact integer and f64 encodings so `WHERE score = 10` matches
+            // both `10` and `10.0` documents without a full scan (`B-41`).
+            if let Some(ids) = self.document_numeric_hash_eq_lookup(filter, index_store)? {
+                return Ok(Some(ids));
+            }
+            return Ok(None);
+        }
         if let Some(ids) = query_exec::try_hash_eq_lookup(filter, self.table, index_store)? {
             return Ok(Some(ids));
         }
@@ -421,6 +443,69 @@ impl<'a> DmlTargetScan<'a> {
             return Ok(Some(ids));
         }
         query_exec::try_sorted_index_lookup(filter, self.table, index_store, None)
+    }
+
+    fn document_numeric_hash_eq_lookup(
+        &self,
+        filter: &Filter,
+        index_store: &super::index_store::IndexStore,
+    ) -> RedDBResult<Option<HashCandidates>> {
+        let Some((column, value)) = extract_document_numeric_eq(filter) else {
+            return Ok(None);
+        };
+        let Some(index) = index_store.find_hash_index_for_column(self.table, column) else {
+            return Ok(None);
+        };
+        let lookup_name = index.hash_lookup_name();
+        const MAX_EXACT_F64_INT: i64 = 1i64 << 53;
+        let mut keys: Vec<[u8; 8]> = Vec::with_capacity(3);
+        match *value {
+            Value::Integer(n) | Value::BigInt(n) => {
+                if n.unsigned_abs() > MAX_EXACT_F64_INT as u64 {
+                    return Ok(None);
+                }
+                keys.push(n.to_le_bytes());
+                let as_f64 = n as f64;
+                keys.push(as_f64.to_le_bytes());
+                if n == 0 {
+                    keys.push((-0.0f64).to_le_bytes());
+                }
+            }
+            Value::UnsignedInteger(u) => {
+                if u > MAX_EXACT_F64_INT as u64 {
+                    return Ok(None);
+                }
+                keys.push(u.to_le_bytes());
+                keys.push((u as f64).to_le_bytes());
+                if u == 0 {
+                    keys.push((-0.0f64).to_le_bytes());
+                }
+            }
+            Value::Float(f) if f.is_finite() => {
+                keys.push(f.to_le_bytes());
+                if f == 0.0 {
+                    keys.push((-0.0f64).to_le_bytes());
+                    keys.push(0i64.to_le_bytes());
+                } else if f.fract() == 0.0 && f.abs() <= MAX_EXACT_F64_INT as f64 {
+                    keys.push((f as i64).to_le_bytes());
+                }
+            }
+            _ => return Ok(None),
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        let mut combined: Vec<EntityId> = Vec::new();
+        for key in &keys {
+            let part = index_store
+                .hash_lookup(self.table, lookup_name.as_ref(), key)
+                .map_err(RedDBError::Internal)?;
+            combined.extend_from_slice(&part);
+        }
+        if combined.len() > 1 {
+            combined.sort_unstable();
+            combined.dedup();
+        }
+        Ok(Some(combined.into()))
     }
 
     fn try_integer_primary_key_range(
@@ -717,6 +802,46 @@ fn row_item_kind(entity: &crate::storage::UnifiedEntity) -> Option<RowItemKind> 
 
 fn row_value_is_documentish(value: &Value) -> bool {
     matches!(value, Value::Json(_) | Value::Blob(_))
+}
+
+fn document_hash_key_is_exact(filter: &Filter) -> bool {
+    match filter {
+        Filter::Compare {
+            op: CompareOp::Eq,
+            value: Value::Text(_) | Value::Boolean(_),
+            ..
+        } => true,
+        Filter::In { values, .. } => {
+            !values.is_empty()
+                && values
+                    .iter()
+                    .all(|v| matches!(v, Value::Text(_) | Value::Boolean(_)))
+        }
+        Filter::And(left, right) => {
+            document_hash_key_is_exact(left) || document_hash_key_is_exact(right)
+        }
+        _ => false,
+    }
+}
+
+fn extract_document_numeric_eq<'a>(filter: &'a Filter) -> Option<(&'a str, &'a Value)> {
+    match filter {
+        Filter::Compare {
+            field: FieldRef::TableColumn { column, .. },
+            op: CompareOp::Eq,
+            value,
+        } if matches!(
+            value,
+            Value::Integer(_) | Value::BigInt(_) | Value::UnsignedInteger(_) | Value::Float(_)
+        ) =>
+        {
+            Some((column.as_str(), value))
+        }
+        Filter::And(left, right) => {
+            extract_document_numeric_eq(left).or_else(|| extract_document_numeric_eq(right))
+        }
+        _ => None,
+    }
 }
 
 fn extract_document_entity_id_from_filter(filter: Option<&Filter>) -> Option<u64> {

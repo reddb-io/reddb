@@ -5843,4 +5843,221 @@ mod tests {
             "expected all 15 cold 'open' rows via replicated bitmap index"
         );
     }
+
+    #[test]
+    fn b41_document_collection_post_checkpoint_create_index_serves_select_range_update_and_reopen()
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("b41_docs.rdb");
+        let make_opts = || {
+            let mut opts =
+                crate::api::RedDBOptions::persistent(&path).with_memory_budget(64 * 1024 * 1024);
+            opts.bounded_disk_residency = true;
+            opts
+        };
+
+        {
+            let rt = RedDBRuntime::with_options(make_opts()).expect("open");
+            rt.execute_query("CREATE COLLECTION docs KIND document")
+                .expect("create document collection");
+
+            // Insert 2,000 JSON documents in batches of 100.
+            for batch in 0..20 {
+                let mut items = Vec::with_capacity(100);
+                for j in 0..100 {
+                    let i = batch * 100 + j;
+                    let score = i % 1000;
+                    let tier = format!("tier-{}", i % 200);
+                    items.push(format!(
+                        "({{\"doc_id\":\"doc-{i:06}\",\"score\":{score},\"meta\":{{\"tier\":\"{tier}\"}}}})"
+                    ));
+                }
+                rt.execute_query(&format!(
+                    "INSERT INTO docs DOCUMENT VALUES {}",
+                    items.join(", ")
+                ))
+                .expect("insert docs");
+            }
+            // Add one float-scored document (`10.0`) to guard cross-numeric equality on UPDATE.
+            rt.execute_query(
+                r#"INSERT INTO docs DOCUMENT VALUES ({"doc_id":"doc-float-10","score":10.0,"meta":{"tier":"tier-float"}})"#,
+            )
+            .expect("insert float doc");
+
+            // Checkpoint so every document is cold on disk (`backing_root_page > 0`).
+            rt.checkpoint().expect("checkpoint docs");
+            let store = rt.db().store();
+            let mgr = store.get_collection("docs").expect("docs manager");
+            assert!(mgr.has_backing(), "docs must be backed on disk");
+            assert!(
+                mgr.backing_root_page().unwrap_or(0) > 0,
+                "docs backing root must be published"
+            );
+
+            // Create HASH, BTREE, and dotted-path HASH indexes AFTER checkpoint
+            // with NO subsequent manual checkpoint call!
+            rt.execute_query("CREATE INDEX idx_docs_doc_id ON docs (doc_id) USING HASH")
+                .expect("create hash index");
+            rt.execute_query("CREATE INDEX idx_docs_score ON docs (score) USING BTREE")
+                .expect("create btree index");
+            rt.execute_query("CREATE INDEX idx_docs_tier ON docs (meta.tier) USING HASH")
+                .expect("create dotted hash index");
+
+            // Every secondary index tree must be immediately published & verified on disk.
+            for idx_name in ["idx_docs_doc_id", "idx_docs_score", "idx_docs_tier"] {
+                assert_eq!(
+                    store
+                        .verify_persisted_secondary_index("docs", idx_name, usize::MAX)
+                        .expect("verify secondary index"),
+                    None,
+                    "secondary index '{idx_name}' must be published immediately by CREATE INDEX"
+                );
+            }
+
+            // 1. Point equality on HASH index (`WHERE doc_id = 'doc-000420'`) — O(1) candidates.
+            let eq = rt
+                .execute_query("SELECT * FROM docs WHERE doc_id = 'doc-000420'")
+                .expect("select doc_id");
+            assert_eq!(eq.result.records.len(), 1);
+            assert_eq!(
+                eq.result.records[0].get("score"),
+                Some(&Value::Integer(420))
+            );
+            let hash_ids = rt
+                .index_store_ref()
+                .hash_lookup("docs", "idx_docs_doc_id", b"doc-000420")
+                .expect("hash lookup");
+            assert_eq!(hash_ids.len(), 1);
+
+            // 2. Range query on BTREE index (`WHERE score < 10`) — hits paged BTREE directly!
+            let range_filter = reddb_rql::ast::Filter::Compare {
+                field: reddb_rql::ast::FieldRef::column("docs", "score"),
+                op: reddb_rql::ast::CompareOp::Lt,
+                value: Value::Integer(10),
+            };
+            let btree_ids = rt
+                .index_store_ref()
+                .paged_btree_lookup("docs", &range_filter)
+                .expect("paged btree lookup")
+                .expect("score < 10 must hit published paged BTREE immediately");
+            assert_eq!(btree_ids.len(), 20);
+            let range_res = rt
+                .execute_query("SELECT * FROM docs WHERE score < 10")
+                .expect("select score < 10");
+            assert_eq!(range_res.result.records.len(), 20);
+
+            // 3. Dotted document path HASH index (`WHERE meta.tier = 'tier-7'`).
+            let tier_res = rt
+                .execute_query("SELECT * FROM docs WHERE meta.tier = 'tier-7'")
+                .expect("select meta.tier");
+            assert_eq!(tier_res.result.records.len(), 10);
+
+            // 4. UPDATE on DOCUMENT collection (`UPDATE docs SET score = 777 WHERE doc_id = 'doc-000420'`)
+            //    must use the secondary index (DmlIndexLookupStarted, NOT DmlTargetScanCandidate!).
+            let index_lookups = std::sync::Arc::new(AtomicUsize::new(0));
+            let full_scans = std::sync::Arc::new(AtomicUsize::new(0));
+            let il_c = std::sync::Arc::clone(&index_lookups);
+            let fs_c = std::sync::Arc::clone(&full_scans);
+            rt.index_store_ref()
+                .set_mutation_test_hook(Some(std::sync::Arc::new(move |col, phase| {
+                    if col != "docs" {
+                        return;
+                    }
+                    match phase {
+                        super::index_store::MutationTestPhase::DmlIndexLookupStarted => {
+                            il_c.fetch_add(1, Ordering::Relaxed);
+                        }
+                        super::index_store::MutationTestPhase::DmlTargetScanCandidate => {
+                            fs_c.fetch_add(1, Ordering::Relaxed);
+                        }
+                        _ => {}
+                    }
+                })));
+            let upd = rt
+                .execute_query("UPDATE docs SET score = 777 WHERE doc_id = 'doc-000420'")
+                .expect("update doc_id");
+            assert_eq!(upd.affected_rows, 1);
+            assert_eq!(
+                index_lookups.load(Ordering::Relaxed),
+                1,
+                "document UPDATE WHERE doc_id = ? must use secondary index"
+            );
+            assert_eq!(
+                full_scans.load(Ordering::Relaxed),
+                0,
+                "document UPDATE WHERE doc_id = ? must not fall back to a full scan"
+            );
+            // Missing string doc_id also uses index with zero full scan!
+            let miss_upd = rt
+                .execute_query("UPDATE docs SET score = 777 WHERE doc_id = 'doc-missing'")
+                .expect("update missing doc_id");
+            assert_eq!(miss_upd.affected_rows, 0);
+            assert_eq!(index_lookups.load(Ordering::Relaxed), 2);
+            assert_eq!(full_scans.load(Ordering::Relaxed), 0);
+
+            // Cross-numeric safety: UPDATE WHERE score = 10 matches both Integer(10)
+            // and Float(10.0) docs via paged BTREE with zero full scan!
+            let cross_upd = rt
+                .execute_query("UPDATE docs SET score = 1001 WHERE score = 10")
+                .expect("update cross numeric");
+            assert_eq!(
+                cross_upd.affected_rows, 3,
+                "expected 2 integer-10 docs + 1 float-10.0 doc"
+            );
+            assert_eq!(index_lookups.load(Ordering::Relaxed), 3);
+            assert_eq!(full_scans.load(Ordering::Relaxed), 0);
+            rt.index_store_ref().set_mutation_test_hook(None);
+
+            // Verify updated document is visible via both HASH (`doc_id`) and BTREE (`score = 777`).
+            let after_upd = rt
+                .execute_query("SELECT * FROM docs WHERE doc_id = 'doc-000420'")
+                .expect("select updated doc");
+            assert_eq!(after_upd.result.records.len(), 1);
+            assert_eq!(
+                after_upd.result.records[0].get("score"),
+                Some(&Value::Integer(777))
+            );
+            let by_new_score = rt
+                .execute_query("SELECT * FROM docs WHERE score = 777")
+                .expect("select new score");
+            assert_eq!(by_new_score.result.records.len(), 3); // 777, 1777, plus updated 420
+        }
+
+        // 5. Cold reopen: published secondary trees survive restart without rebuild or scan!
+        let reopened = RedDBRuntime::with_options(make_opts()).expect("reopen");
+        let store = reopened.db().store();
+        for idx_name in ["idx_docs_doc_id", "idx_docs_score", "idx_docs_tier"] {
+            assert_eq!(
+                store
+                    .verify_persisted_secondary_index("docs", idx_name, usize::MAX)
+                    .expect("verify secondary index after reopen"),
+                None,
+                "secondary index '{idx_name}' must remain valid across cold reopen"
+            );
+        }
+        let eq = reopened
+            .execute_query("SELECT * FROM docs WHERE doc_id = 'doc-000420'")
+            .expect("reopen select doc_id");
+        assert_eq!(eq.result.records.len(), 1);
+        assert_eq!(
+            eq.result.records[0].get("score"),
+            Some(&Value::Integer(777))
+        );
+        let range = reopened
+            .execute_query("SELECT * FROM docs WHERE score < 10")
+            .expect("reopen select score < 10");
+        assert_eq!(range.result.records.len(), 20);
+        let upd2 = reopened
+            .execute_query("UPDATE docs SET score = 888 WHERE doc_id = 'doc-000420'")
+            .expect("reopen update doc_id");
+        assert_eq!(upd2.affected_rows, 1);
+        let eq2 = reopened
+            .execute_query("SELECT * FROM docs WHERE doc_id = 'doc-000420'")
+            .expect("reopen select updated doc_id");
+        assert_eq!(
+            eq2.result.records[0].get("score"),
+            Some(&Value::Integer(888))
+        );
+    }
 }

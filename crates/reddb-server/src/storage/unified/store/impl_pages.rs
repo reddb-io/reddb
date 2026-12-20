@@ -1494,7 +1494,7 @@ impl UnifiedStore {
         self.flush_paged_registry_with(|| Ok(()))
     }
 
-    fn flush_paged_registry_with(
+    pub(super) fn flush_paged_registry_with(
         &self,
         change: impl FnOnce() -> Result<(), StoreError>,
     ) -> Result<(), StoreError> {
