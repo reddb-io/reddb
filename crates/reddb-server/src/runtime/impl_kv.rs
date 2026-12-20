@@ -257,6 +257,9 @@ impl<'a> KvAtomicOps<'a> {
         metadata: Vec<(String, MetadataValue)>,
     ) -> RedDBResult<(bool, crate::storage::EntityId)> {
         reject_red_config_kv(collection)?;
+        // Direct REST/gRPC/MCP/fast-path KV writes must participate in both
+        // memory-pressure and volume checkpoints before acquiring key locks (`B-46`).
+        self.runtime.checkpoint_before_statement()?;
         // PUT, INCR and CAS serialize replacement of the same physical key.
         let vault_model = model == crate::catalog::CollectionModel::VAULT;
         if vault_model {
@@ -380,16 +383,19 @@ impl<'a> KvAtomicOps<'a> {
             metadata.push(tags_metadata);
         }
 
-        let output = super::kv_write::create(
-            self.runtime,
-            crate::application::entity::CreateKvInput {
-                collection: collection.to_string(),
-                key: key.to_string(),
-                value,
-                metadata,
-            },
-            previous,
-        )?;
+        let create_input = crate::application::entity::CreateKvInput {
+            collection: collection.to_string(),
+            key: key.to_string(),
+            value,
+            metadata,
+        };
+        let (output_id, output_entity) = if versioned {
+            let output = super::kv_write::create(self.runtime, create_input, previous)?;
+            (output.id, output.entity)
+        } else {
+            let id = super::kv_write::create_returning_id(self.runtime, create_input, previous)?;
+            (id, None)
+        };
 
         // Every versioned PUT stamps the new version's xmin from ONE monotonic
         // xid (begin()/commit() or the active tx xid) — NOT the autocommit
@@ -411,7 +417,7 @@ impl<'a> KvAtomicOps<'a> {
                     xid
                 }
             };
-            if let Some(mut new_entity) = output.entity.clone() {
+            if let Some(mut new_entity) = output_entity {
                 if let Some(prior) = &prior_versioned_entity {
                     new_entity.set_logical_id(prior.logical_id());
                 }
@@ -436,18 +442,20 @@ impl<'a> KvAtomicOps<'a> {
                         crate::runtime::impl_core::current_connection_id(),
                         collection,
                         old_id,
-                        output.id,
+                        output_id,
                         version_xid,
                         previous_xmax,
                     );
                 }
             }
         }
-        if model == crate::catalog::CollectionModel::KV {
+        if model == crate::catalog::CollectionModel::KV
+            && !kv_tag_index_shed_for_backed(&self.runtime.db().store(), collection)
+        {
             self.runtime
                 .inner
                 .kv_tag_index
-                .replace(collection, key, output.id, tags);
+                .replace(collection, key, output_id, tags);
         }
 
         if model == crate::catalog::CollectionModel::KV {
@@ -463,13 +471,13 @@ impl<'a> KvAtomicOps<'a> {
                 self.runtime.inner.kv_stats.incr_deletes();
             }
             self.runtime
-                .record_kv_watch_event(op, collection, key, output.id.raw(), before, after);
+                .record_kv_watch_event(op, collection, key, output_id.raw(), before, after);
         }
 
         if model == crate::catalog::CollectionModel::KV {
             self.runtime.inner.kv_stats.incr_puts();
         }
-        Ok((!was_present, output.id))
+        Ok((!was_present, output_id))
     }
 
     /// Retrieve a KV value by key. Returns `None` when not found.
@@ -504,6 +512,7 @@ impl<'a> KvAtomicOps<'a> {
         key: &str,
     ) -> RedDBResult<bool> {
         reject_red_config_kv(collection)?;
+        self.runtime.checkpoint_before_statement()?;
         let lock = (model != CollectionModel::VAULT)
             .then(|| self.runtime.inner.rmw_locks.lock_for(collection, key));
         let _guard = lock.as_ref().map(|lock| lock.lock());
@@ -767,6 +776,7 @@ impl<'a> KvAtomicOps<'a> {
                 "VAULT INCR is not supported for sealed secrets".to_string(),
             ));
         }
+        self.runtime.checkpoint_before_statement()?;
         let rmw_lock = self.runtime.inner.rmw_locks.lock_for(collection, key);
         if model == crate::catalog::CollectionModel::KV
             && self.runtime.primary_replication().is_some()
@@ -902,15 +912,13 @@ impl<'a> KvAtomicOps<'a> {
             value: reddb_types::Value::Integer(next),
             metadata: meta_vec,
         };
-        let id = if resident_id.is_some() {
-            super::kv_write::create_returning_id(self.runtime, input, previous)?
-        } else {
-            super::kv_write::create(self.runtime, input, previous)?.id
-        };
-        self.runtime
-            .inner
-            .kv_tag_index
-            .replace(collection, key, id, &carried_tags);
+        let id = super::kv_write::create_returning_id(self.runtime, input, previous)?;
+        if !kv_tag_index_shed_for_backed(&history_store, collection) {
+            self.runtime
+                .inner
+                .kv_tag_index
+                .replace(collection, key, id, &carried_tags);
+        }
 
         self.runtime.record_kv_watch_event(
             if existing.is_some() {
@@ -1026,12 +1034,14 @@ impl<'a> KvAtomicOps<'a> {
         }
         drop(publication);
         drop(_topology);
-        self.runtime.inner.kv_tag_index.replace(
-            collection,
-            key,
-            *ids.last().expect("nonempty group"),
-            &tags,
-        );
+        if !kv_tag_index_shed_for_backed(&store, collection) {
+            self.runtime.inner.kv_tag_index.replace(
+                collection,
+                key,
+                *ids.last().expect("nonempty group"),
+                &tags,
+            );
+        }
         let mut before = existing.map(|(value, _)| value.to_json());
         for (&value, id) in values.iter().zip(ids) {
             use crate::replication::cdc::ChangeOperation;
@@ -1079,6 +1089,7 @@ impl<'a> KvAtomicOps<'a> {
                 "VAULT CAS is not supported for sealed secrets".to_string(),
             ));
         }
+        self.runtime.checkpoint_before_statement()?;
         let rmw_lock = self.runtime.inner.rmw_locks.lock_for(collection, key);
         let _rmw_guard = rmw_lock.lock();
         let history_store = self.runtime.db().store();
@@ -1143,7 +1154,7 @@ impl<'a> KvAtomicOps<'a> {
             meta_vec.push(tags_metadata);
         }
 
-        let output = super::kv_write::create(
+        let output_id = super::kv_write::create_returning_id(
             self.runtime,
             crate::application::entity::CreateKvInput {
                 collection: collection.to_string(),
@@ -1153,10 +1164,12 @@ impl<'a> KvAtomicOps<'a> {
             },
             previous,
         )?;
-        self.runtime
-            .inner
-            .kv_tag_index
-            .replace(collection, key, output.id, &carried_tags);
+        if !kv_tag_index_shed_for_backed(&history_store, collection) {
+            self.runtime
+                .inner
+                .kv_tag_index
+                .replace(collection, key, output_id, &carried_tags);
+        }
 
         self.runtime.record_kv_watch_event(
             if current.is_some() {
@@ -1166,7 +1179,7 @@ impl<'a> KvAtomicOps<'a> {
             },
             collection,
             key,
-            output.id.raw(),
+            output_id.raw(),
             current.as_ref().map(reddb_types::Value::to_json),
             Some(reddb_types::Value::to_json(&new_value)),
         );
@@ -5637,6 +5650,247 @@ mod tests {
 
         assert!(stream.poll_next().is_none());
     }
+
+    #[test]
+    fn b46_kv_gt_ram_bounded_disk_residency_overwrites_and_cold_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("kv_gt_ram.rdb");
+        let budget = 32 * 1024 * 1024u64;
+        let options = || {
+            let mut opts = RedDBOptions::persistent(&path)
+                .with_memory_budget(budget)
+                .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
+            opts.group_commit.window_us_override = Some(0);
+            opts
+        };
+
+        let payload_v1 = "v".repeat(4096);
+        let payload_v2 = "w".repeat(4096);
+        let total_keys = 10_000usize; // ~40 MiB raw > 32 MiB total budget (3x SegmentArena share)
+
+        {
+            let runtime = RedDBRuntime::with_options(options()).expect("runtime");
+            let store = runtime.db().store();
+            assert!(store.is_paged());
+            let resident_max = store
+                .config()
+                .resident_memory_bytes_max
+                .expect("automatic disk residency active");
+            let expected_cdc_cap = runtime.cdc_kv_payload_budget_bytes();
+            assert_eq!(expected_cdc_cap, 512 * 1024);
+
+            let _ = crate::storage::unified::store::take_republished_collections();
+            for i in 0..total_keys {
+                let sql = format!("KV PUT bench_kv.k{i:06} = '{payload_v1}'");
+                runtime.execute_query(&sql).expect("kv put");
+            }
+
+            // Overwrite 3,000 cold keys and delete 500 cold keys.
+            let _ = crate::storage::unified::store::take_republished_collections();
+            for i in 0..3_000usize {
+                let sql = format!("KV PUT bench_kv.k{i:06} = '{payload_v2}'");
+                runtime.execute_query(&sql).expect("kv overwrite");
+            }
+            for i in 3_000..3_500usize {
+                let sql = format!("KV DELETE bench_kv.k{i:06}");
+                runtime.execute_query(&sql).expect("kv delete");
+            }
+            // Exercise INCR and CAS on cold-backed KV collection.
+            runtime
+                .execute_query("KV PUT bench_kv.counter = 10")
+                .expect("seed counter");
+            runtime
+                .execute_query("KV INCR bench_kv.counter BY 5")
+                .expect("incr counter");
+            let cas = runtime
+                .execute_query("KV CAS bench_kv.counter EXPECT 15 SET 42")
+                .expect("cas counter");
+            assert_eq!(cas.result.records[0].get("ok"), Some(&Value::Boolean(true)));
+
+            let repub_ovr = crate::storage::unified::store::take_republished_collections();
+            assert!(
+                repub_ovr.iter().all(|entry| !entry.starts_with("bench_kv:")),
+                "cold KV overwrites/deletes must use sparse cold deltas without full republish: {repub_ovr:?}"
+            );
+
+            runtime.refresh_memory_accounting();
+            let acc = runtime.memory_accounting();
+            let seg = acc.used_bytes(crate::storage::memory_pools::MemoryPool::SegmentArena);
+            let total_used = acc.total_used_bytes();
+            let cdc_bytes = runtime.inner.cdc.kv_payload_bytes();
+            let plan_cache_size = runtime.inner.query_cache.read().stats().size;
+            let mgr = store.get_collection("bench_kv").expect("bench_kv");
+
+            assert!(mgr.has_backing(), "KV collection must page to disk");
+            assert_eq!(mgr.count(), total_keys - 500 + 1);
+            assert!(
+                seg <= resident_max,
+                "SegmentArena {seg} exceeded resident_max {resident_max}"
+            );
+            assert!(
+                total_used <= budget,
+                "total_used {total_used} exceeded budget {budget}"
+            );
+            assert!(
+                cdc_bytes <= expected_cdc_cap,
+                "CdcBuffer KV payload bytes {cdc_bytes} exceeded cap {expected_cdc_cap}"
+            );
+            assert_eq!(plan_cache_size, 0, "KV commands must not pollute PlanCache");
+
+            // Verify live reads across untouched, overwritten, deleted, and CAS keys.
+            let ops = super::KvAtomicOps::new(&runtime);
+            assert_eq!(
+                ops.get(CollectionModel::KV, "bench_kv", "k000042").unwrap(),
+                Some(Value::text(payload_v2.clone()))
+            );
+            assert_eq!(
+                ops.get(CollectionModel::KV, "bench_kv", "k003123").unwrap(),
+                None
+            );
+            assert_eq!(
+                ops.get(CollectionModel::KV, "bench_kv", "k009999").unwrap(),
+                Some(Value::text(payload_v1.clone()))
+            );
+            assert_eq!(
+                ops.get(CollectionModel::KV, "bench_kv", "counter").unwrap(),
+                Some(Value::Integer(42))
+            );
+            runtime.checkpoint().expect("final checkpoint");
+        }
+
+        // Cold reopen verification.
+        {
+            let reopened = RedDBRuntime::with_options(options()).expect("reopen");
+            let ops = super::KvAtomicOps::new(&reopened);
+            assert!(reopened
+                .db()
+                .store()
+                .get_collection("bench_kv")
+                .expect("bench_kv")
+                .has_backing());
+            assert_eq!(
+                ops.get(CollectionModel::KV, "bench_kv", "k000042").unwrap(),
+                Some(Value::text(payload_v2))
+            );
+            assert_eq!(
+                ops.get(CollectionModel::KV, "bench_kv", "k003123").unwrap(),
+                None
+            );
+            assert_eq!(
+                ops.get(CollectionModel::KV, "bench_kv", "k009999").unwrap(),
+                Some(Value::text(payload_v1))
+            );
+            assert_eq!(
+                ops.get(CollectionModel::KV, "bench_kv", "counter").unwrap(),
+                Some(Value::Integer(42))
+            );
+        }
+    }
+
+    #[test]
+    fn b46_kv_gt_ram_json_and_tags_bound_plan_cache_cdc_and_tag_index() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("kv_gt_ram_tags.rdb");
+        let budget = 32 * 1024 * 1024u64;
+        let options = || {
+            let mut opts = RedDBOptions::persistent(&path)
+                .with_memory_budget(budget)
+                .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
+            opts.group_commit.window_us_override = Some(0);
+            opts
+        };
+
+        let payload = "x".repeat(4096);
+        let expected_value = Value::text(format!("{{\"p\":\"{payload}\"}}"));
+
+        {
+            let runtime = RedDBRuntime::with_options(options()).expect("runtime");
+            for i in 0..3_200usize {
+                let shard = i % 16;
+                let sql = format!(
+                    "KV PUT tagged_kv.k{i:06} = '{{\"p\":\"{payload}\"}}' EXPIRE 10m TAGS [env:prod, shard:s{shard}]"
+                );
+                runtime.execute_query(&sql).expect("kv json+tag put");
+            }
+            let store = runtime.db().store();
+            assert!(
+                store
+                    .get_collection("tagged_kv")
+                    .expect("tagged_kv")
+                    .has_backing(),
+                "tagged KV collection must page to disk under pressure"
+            );
+            assert_eq!(
+                runtime.inner.query_cache.read().stats().size,
+                0,
+                "JSON/tagged KV PUT must not retain copies in PlanCache"
+            );
+            assert!(
+                runtime.inner.kv_tag_index.is_empty(),
+                "disk-backed bounded KV collection must shed resident kv_tag_index entries"
+            );
+            assert!(
+                runtime.inner.cdc.kv_payload_bytes() <= runtime.cdc_kv_payload_budget_bytes(),
+                "CdcBuffer KV payload bytes must stay within budget"
+            );
+
+            // Authoritative cold tag reads and tag invalidation still work via persisted metadata.
+            let ops = super::KvAtomicOps::new(&runtime);
+            let mut tags = ops.try_tags_for_key("tagged_kv", "k000005").expect("tags");
+            tags.sort();
+            assert_eq!(tags, vec!["env:prod", "shard:s5"]);
+            assert_eq!(
+                ops.get(CollectionModel::KV, "tagged_kv", "k000005")
+                    .unwrap(),
+                Some(expected_value.clone())
+            );
+            let removed = ops
+                .invalidate_tags("tagged_kv", &["shard:s5".to_string()])
+                .expect("invalidate tag");
+            assert_eq!(removed, 3_200 / 16);
+            assert_eq!(
+                ops.get(CollectionModel::KV, "tagged_kv", "k000005")
+                    .unwrap(),
+                None
+            );
+            assert_eq!(
+                ops.get(CollectionModel::KV, "tagged_kv", "k000006")
+                    .unwrap(),
+                Some(expected_value.clone())
+            );
+            runtime.checkpoint().expect("checkpoint");
+        }
+
+        // Cold reopen preserves remaining keys & authoritative metadata tags.
+        {
+            let reopened = RedDBRuntime::with_options(options()).expect("reopen");
+            let ops = super::KvAtomicOps::new(&reopened);
+            assert_eq!(
+                ops.get(CollectionModel::KV, "tagged_kv", "k000005")
+                    .unwrap(),
+                None
+            );
+            assert_eq!(
+                ops.get(CollectionModel::KV, "tagged_kv", "k000006")
+                    .unwrap(),
+                Some(expected_value)
+            );
+            let mut tags = ops.try_tags_for_key("tagged_kv", "k000006").expect("tags");
+            tags.sort();
+            assert_eq!(tags, vec!["env:prod", "shard:s6"]);
+        }
+    }
+}
+
+/// Under bounded disk residency, once a KV collection has paged backing on
+/// disk its authoritative tags are read directly from persisted entity metadata
+/// (`try_tags_for_key`, `invalidate_tags`). Skipping the resident tag mirror
+/// keeps tagged `>RAM` KV workloads from leaking unbounded keys (`B-46`).
+fn kv_tag_index_shed_for_backed(store: &crate::storage::UnifiedStore, collection: &str) -> bool {
+    store.config().resident_memory_bytes_max.is_some()
+        && store
+            .get_collection(collection)
+            .is_some_and(|manager| manager.has_backing())
 }
 
 fn vault_value_aad(collection: &str, tenant: Option<&str>) -> String {

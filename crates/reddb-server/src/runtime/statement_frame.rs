@@ -772,16 +772,23 @@ impl StatementExecutionFrame {
         //
         // Plan cache applies to SELECT, UPDATE, DELETE, and single-row INSERT
         // statements whose shape can be normalized + rebound across varying
-        // literals. Multi-row bulk INSERTs (> 2 KiB) bypass the plan cache so
-        // large VALUES payloads don't churn the LRU or burn normalization time.
-        let is_bulk_insert =
-            query.len() > 2048 && split_command_word(query).0.eq_ignore_ascii_case("INSERT");
+        // literals. Multi-row bulk INSERTs / large mutations (> 2 KiB) and
+        // keyed KV/VAULT commands (which are never shape-parameterized and
+        // carry unique per-key payloads, `B-46`) bypass the plan cache so
+        // large values cannot pin multiple copies across 1,000 LRU slots.
+        let first_word = split_command_word(query).0;
+        let is_keyed_dsl =
+            first_word.eq_ignore_ascii_case("KV") || first_word.eq_ignore_ascii_case("VAULT");
+        let is_large_mutation = query.len() > 2048
+            && (first_word.eq_ignore_ascii_case("INSERT")
+                || first_word.eq_ignore_ascii_case("UPDATE")
+                || first_word.eq_ignore_ascii_case("PUT"));
         // #1370 — volatile queries ($config / $secret resolve mutable runtime
         // state at execution time) must bypass the plan cache too. A cached
         // optimized plan drops the live `$config` resolution, so a later
         // `SET CONFIG` would be ignored and the query would serve a stale value.
         // Re-parse fresh every time so the resolver runs against current state.
-        let bypass_plan_cache = is_bulk_insert || self.has_volatile_plan;
+        let bypass_plan_cache = is_keyed_dsl || is_large_mutation || self.has_volatile_plan;
 
         // Fused normalize+extract: one byte-scan produces both the
         // cache_key AND the literal bindings. Saves a second Lexer

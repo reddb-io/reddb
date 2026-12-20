@@ -950,6 +950,9 @@ impl RedDBRuntime {
             if val_part.len() >= 2 && val_part.starts_with('\'') && val_part.ends_with('\'') {
                 let inner = &val_part[1..val_part.len() - 1];
                 if !inner.contains('\'') && !inner.contains('\\') {
+                    if let Err(err) = self.checkpoint_before_statement() {
+                        return Some(Err(err));
+                    }
                     let cmd = reddb_rql::ast::KvCommand::Put {
                         model: crate::catalog::CollectionModel::KV,
                         collection: collection.to_string(),

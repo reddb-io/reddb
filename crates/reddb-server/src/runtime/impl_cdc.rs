@@ -301,6 +301,16 @@ impl RedDBRuntime {
         Ok(lsn)
     }
 
+    /// Byte ceiling for retained [`crate::replication::cdc::KvWatchEvent`]
+    /// payloads in the CDC ring (`1/64` of the resolved process memory budget,
+    /// clamped to `256 KiB ..= 4 MiB`, `B-46`).
+    pub(crate) fn cdc_kv_payload_budget_bytes(&self) -> usize {
+        const MIN_BYTES: u64 = 256 * 1024;
+        const MAX_BYTES: u64 = crate::replication::cdc::DEFAULT_MAX_KV_PAYLOAD_BYTES as u64;
+        let scaled = (self.memory_budget().resolved_bytes / 64).clamp(MIN_BYTES, MAX_BYTES);
+        usize::try_from(scaled).unwrap_or(crate::replication::cdc::DEFAULT_MAX_KV_PAYLOAD_BYTES)
+    }
+
     pub(crate) fn cdc_emit_kv(
         &self,
         operation: crate::replication::cdc::ChangeOperation,
@@ -310,10 +320,19 @@ impl RedDBRuntime {
         before: Option<crate::json::Value>,
         after: Option<crate::json::Value>,
     ) -> u64 {
-        let lsn = self
-            .inner
+        self.inner
             .cdc
-            .emit_kv(operation, collection, key, entity_id, before, after);
+            .ensure_payload_budget(self.cdc_kv_payload_budget_bytes());
+        let has_active_watchers = self.inner.kv_stats.watch_streams_active() > 0;
+        let lsn = self.inner.cdc.emit_kv_with_watchers(
+            operation,
+            collection,
+            key,
+            entity_id,
+            before,
+            after,
+            has_active_watchers,
+        );
         self.inner.kv_stats.incr_watch_events_emitted();
         self.invalidate_result_cache_for_table(collection);
         lsn

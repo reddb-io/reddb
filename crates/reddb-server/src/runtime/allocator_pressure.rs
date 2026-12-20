@@ -254,6 +254,12 @@ impl AllocatorPressure {
         cache.retarget_l1(
             accounting.working_set_target(cache.config().l1_bytes_max() as u64) as usize,
         );
+        // Scale down retained KV watch payloads in the CDC ring under memory
+        // pressure and immediately trim excess events (`B-46`).
+        let cdc_target = accounting
+            .working_set_target(runtime.cdc_kv_payload_budget_bytes() as u64)
+            .max(64 * 1024) as usize;
+        runtime.inner.cdc.set_max_payload_bytes(cdc_target);
         let store = db.store();
         if let Some(pager) = store.pager() {
             let target = accounting.working_set_target(pager.cache_capacity() as u64);
