@@ -712,17 +712,49 @@ fn nearest_existing_dir(path: &Path) -> Option<std::path::PathBuf> {
 
 /// Measure median preallocated 4 KiB `sync_data()` latency in microseconds.
 /// Uses a temporary hidden file in `dir` that is always unlinked before return.
+///
+/// Results are cached per directory within the process (bounded to 64 entries;
+/// disable via `REDDB_DISABLE_FSYNC_PROBE_CACHE=1`) so repeated embedded opens
+/// in the same process pay zero temp-file creations and zero blocking
+/// `sync_data()` probes.
 #[cfg(not(any(target_arch = "wasm32", target_os = "espidf")))]
 fn measure_prealloc_fsync_us(dir: &Path) -> Option<u64> {
+    use std::collections::HashMap;
     use std::io::{Seek, SeekFrom, Write};
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Mutex, OnceLock};
     use std::time::Instant;
+
+    const MAX_CACHED_DIRS: usize = 64;
+
+    static CACHE_DISABLED: OnceLock<bool> = OnceLock::new();
+    let cache_enabled = !*CACHE_DISABLED.get_or_init(|| {
+        std::env::var("REDDB_DISABLE_FSYNC_PROBE_CACHE")
+            .ok()
+            .is_some_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "on" | "yes"
+                )
+            })
+    });
+
+    static FSYNC_CACHE: OnceLock<Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
+    if cache_enabled {
+        let cache = FSYNC_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(guard) = cache.lock() {
+            if let Some(&cached_us) = guard.get(dir) {
+                return Some(cached_us);
+            }
+        }
+    }
 
     static PROBE_SEQ: AtomicUsize = AtomicUsize::new(0);
     let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
     let probe_path = dir.join(format!(".reddb-hw-probe-{}-{seq}", std::process::id()));
 
-    struct Cleanup(std::path::PathBuf);
+    struct Cleanup(PathBuf);
     impl Drop for Cleanup {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
@@ -756,7 +788,18 @@ fn measure_prealloc_fsync_us(dir: &Path) -> Option<u64> {
         *slot = elapsed_us.max(1);
     }
     samples.sort_unstable();
-    Some(samples[1])
+    let median_us = samples[1];
+
+    if cache_enabled {
+        let cache = FSYNC_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() >= MAX_CACHED_DIRS && !guard.contains_key(dir) {
+                guard.clear();
+            }
+            guard.insert(dir.to_path_buf(), median_us);
+        }
+    }
+    Some(median_us)
 }
 
 #[cfg(any(target_arch = "wasm32", target_os = "espidf"))]
@@ -1014,6 +1057,11 @@ mod tests {
             leftovers.is_empty(),
             "probe must clean up temp files, found: {leftovers:?}"
         );
+        // Repeat probe on the exact same directory hits the process-local cache
+        // and returns identical latency without creating a new temp file.
+        let second = StorageHardwareProbe::probe_path(&dir.path().join("db.rdb"), true);
+        assert_eq!(second.baseline_fsync_us, probe.baseline_fsync_us);
+        assert_eq!(second.tier, probe.tier);
     }
 
     #[test]

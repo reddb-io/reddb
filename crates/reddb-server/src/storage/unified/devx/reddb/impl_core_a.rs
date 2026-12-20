@@ -1058,6 +1058,7 @@ impl RedDB {
             turbo_collections: std::sync::OnceLock::new(),
             turbo_rebuild_workers: parking_lot::Mutex::new(Vec::new()),
             _embedded_writer_lock: embedded_writer_lock,
+            skip_embedded_drop_snapshot: std::sync::atomic::AtomicBool::new(false),
             _ephemeral_cleanup: ephemeral_cleanup,
         }
         .with_initialized_metadata()

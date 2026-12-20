@@ -15,6 +15,7 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
 reddb-server = { workspace = true }
+reddb-types = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"
