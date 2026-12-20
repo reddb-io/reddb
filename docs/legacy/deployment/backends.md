@@ -1,4 +1,4 @@
-# Remote Backends (S3, R2, Turso, D1, FS, HTTP)
+# Remote Backends (S3, R2, NFS, Turso, D1, FS, HTTP)
 
 RedDB supports remote storage backends for serverless / replicated
 deployments. The backend stores snapshots, WAL segments, the unified
@@ -8,6 +8,7 @@ deployments. The backend stores snapshots, WAL segments, the unified
 
 | Backend | Feature flag | `RED_BACKEND=` | Conditional writes (CAS) |
 |---------|--------------|----------------|--------------------------|
+| Shared filesystem (NFS / EFS) | (always on) | `nfs` or `efs` | Exclusive lockfile creation under `RED_NFS_PATH` |
 | Local filesystem | (always on) | `fs` | Content-hash + exclusive `flock` |
 | S3 / R2 / Floci / DO Spaces | `backend-s3` | `s3` | ETag + `If-Match` on PUT/DELETE |
 | Generic HTTP | `backend-http` | `http` | Opt-in via `RED_HTTP_CONDITIONAL_WRITES=true` |

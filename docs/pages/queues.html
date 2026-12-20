@@ -1,0 +1,32 @@
+<h1>Queues and streaming</h1>
+<p class="lead">A fare update can be a job for one worker or an event for several teams. Use a work queue to share jobs among workers. Use fanout when pricing and alerts each need to process the same updates.</p>
+<h2 id="work">Send a batch and acknowledge a job</h2>
+<p>Run these statements on a fresh server database. A single push accepts 1 to 256 values in a batch. Each message has its own ID, so a worker can acknowledge the jobs that succeeded and leave the rest for retry.</p>
+<pre><code class="language-sql">CREATE QUEUE refresh_jobs WORK;
+QUEUE GROUP CREATE refresh_jobs workers;
+QUEUE PUSH refresh_jobs BATCH ('LIS-FCO', 'LIS-MAD');
+QUEUE READ refresh_jobs GROUP workers CONSUMER w1 COUNT 2;</code></pre>
+<p>After refreshing the fares, replace both strings below with the <code>message_id</code> values from the read. The separate <code>delivery_id</code> identifies an attempt and is invalid in this batch command.</p>
+<pre><code class="language-sql">QUEUE ACK refresh_jobs BATCH GROUP workers ('first-id', 'second-id');</code></pre>
+<h2 id="leases">Choose what survives a restart</h2>
+<p>With the default <code>LEASE_DURABILITY DURABLE</code>, the write-ahead log records claims and extensions. For short jobs that can safely run again, keep leases in memory on work queues or, from 1.62.7, on fanout queues. Pushes and acknowledgements still follow the queue's persistence policy.</p>
+<pre><code class="language-sql">ALTER QUEUE refresh_jobs SET LEASE_DURABILITY VOLATILE;</code></pre>
+<aside data-note="warning" title="Plan for redelivery"><p>A restart discards volatile leases. An unacknowledged job can return immediately, even if a worker already completed its external action. Deduplicate by a stable job key and acknowledge after the action succeeds.</p></aside>
+<h2 id="replay">Replay one fanout group</h2>
+<p>On RedDB 1.62.7 or later, create two groups, then move alerts to the end of the retained messages. Predict which routes each group will see after the next push.</p>
+<pre><code class="language-sql">CREATE QUEUE fare_updates FANOUT;
+QUEUE GROUP CREATE fare_updates pricing;
+QUEUE GROUP CREATE fare_updates alerts;
+QUEUE PUSH fare_updates BATCH ('LIS-FCO', 'LIS-MAD');
+QUEUE GROUP SEEK fare_updates alerts TO LATEST;
+QUEUE PUSH fare_updates 'MAD-FCO';
+QUEUE READ fare_updates GROUP alerts CONSUMER a1 COUNT 3;
+QUEUE READ fare_updates GROUP pricing CONSUMER p1 COUNT 3;</code></pre>
+<p>Alerts receives only <mark>MAD-FCO</mark>. Pricing receives all three routes. Replace the example ID with the <code>message_id</code> from the alerts read, acknowledge it, then rewind that group and read the first two routes.</p>
+<pre><code class="language-sql">QUEUE ACK fare_updates BATCH GROUP alerts ('alerts-id');
+QUEUE GROUP SEEK fare_updates alerts TO EARLIEST;
+QUEUE READ fare_updates GROUP alerts CONSUMER a1 COUNT 2;</code></pre>
+<p><code>SEEK</code> works only on fanout queues. Use <code>TO OFFSET 0</code> for the first retained entry or <code>TO POSITION</code> to resume at the first message at or beyond a queue position. A group cursor cannot recover messages that retention has removed. Moving it leaves other groups unchanged.</p>
+<h2 id="redwire">Bound outstanding work over RedWire</h2>
+<p>A binary client sends <code>QueuePush</code> (0x36) to publish and <code>QueueSubscribe</code> (0x34) to open a subscription. Set prefetch to the number of deliveries the worker can handle concurrently. Each <code>QueueEventPush</code> (0x2F) consumes credit. Use <code>QueueAck</code> (0x35) on the matching stream to acknowledge deliveries and replenish credit. Delivery pauses when credit runs out.</p>
+<p>From 1.62.7, a <a href="{{page:deploy-cluster}}#ownership">cluster member</a> can coordinate binary pushes, acknowledgements, subscriptions and waiting reads even when another member owns the queue. To test routing, subscribe on one member and publish on another. Verify the acknowledged job stays consumed after reconnecting.</p>

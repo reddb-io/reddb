@@ -2,7 +2,22 @@
 <p class="lead">Look up the inputs, results and execution behavior of RedDB operations.</p>
 <h2 id="table-transactions">Table transactions</h2>
 <p><a href="{{page:transactions}}">Transactions</a> explains when a change becomes visible, how to commit it, and what you can still roll back.</p>
+<h2 id="generated">Calculate a fare on read</h2>
+<p>Run this example in a fresh database. The default generates a monotonic version 7 UUID for each booking. A virtual column evaluates a pure expression when read, so the row stores the inputs and uses no extra space for the total. Use a stored column if you need to index the result.</p>
+<pre><code class="language-sql">CREATE TABLE bookings (
+  id UUID DEFAULT uuidv7() PRIMARY KEY,
+  route TEXT, cents INTEGER, seats INTEGER,
+  total INTEGER GENERATED ALWAYS AS (cents * seats) VIRTUAL
+);
+INSERT INTO bookings (route, cents, seats)
+VALUES ('LIS-FCO', 16000, 2), ('LIS-MAD', 9500, 1);
+SELECT route, total FROM bookings WHERE total &gt;= 20000;</code></pre>
+<p>Only <mark>LIS-FCO</mark> qualifies, with a total of <mark>32000</mark> cents. Change the threshold to 9000 and predict how many rows the same query will return.</p>
+<pre><code class="language-sql">EXPLAIN ANALYZE SELECT route, total FROM bookings WHERE total &gt;= 9000;</code></pre>
+<p><code>EXPLAIN ANALYZE</code> runs the query. Check <code>actual_rows</code> for two output rows, then compare <code>logical_page_reads</code> and <code>page_cache_hits</code> across runs. Cache hits depend on the storage path and prior reads.</p>
 <h2 id="graph-queries">Graph queries</h2>
 <p><a href="{{page:directed-path-edges}}">Directed path queries</a> covers the signature of <code>directed_path_edges</code>, path selection, edge identity and empty results.</p>
+<h2 id="delivery">Queue commands and response formats</h2>
+<p><a href="{{page:queues}}">Push a batch and replay a consumer group</a> or <a href="{{page:drivers}}#toon">request TOON and TOONL over HTTP and MCP</a>.</p>
 <h2 id="related">Related topics</h2>
 <ul><li><a href="{{page:collection-models}}">Collection models</a></li><li><a href="{{page:types}}#type-reference">Column types</a></li><li><a href="{{page:algorithms}}#graph-reference">Graph algorithms</a></li><li><a href="{{page:algorithms}}#vector-reference">Vector algorithms</a></li><li><a href="{{page:postgresql}}">PostgreSQL connections</a></li></ul>

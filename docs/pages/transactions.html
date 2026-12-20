@@ -20,3 +20,11 @@ SELECT cents FROM fare_quotes WHERE route = 'GIG-LHR';</code></pre>
 <p>For SQL table rows, snapshot isolation gives a transaction a stable view of committed row versions plus its own writes. If two concurrent transactions update the same row from the same snapshot, the first successful commit wins.</p>
 <aside data-note="info" title="Retry after a write conflict"><p>Open a fresh transaction, read the current fare and recalculate the change. Retrying only the final update can reuse a price that another writer has already changed.</p></aside>
 <p>The <a data-pagefind-meta="lab[href]" href="{{page:flight-fares}}#transactions">fare transaction lab</a> exercises the single-connection case with a private table in RedDB Wasm. Its three reads show the original, pending and final prices. The saved time series collection and the Blob Cache service on that page are separate and have their own operations.</p>
+<h2 id="durability">Choose when a write is acknowledged</h2>
+<p>Strict durability waits for the WAL sync before acknowledging a commit. Several writers can share one sync. For disposable data that you can rebuild, a table can opt into delayed durability.</p>
+<pre><code class="language-sql">CREATE TABLE fare_previews (id INT PRIMARY KEY, cents INT)
+WITH (durability = 'async_window(100)');</code></pre>
+<aside data-note="warning" title="A crash can lose acknowledged writes"><p>The server can acknowledge a staged write before it reaches durable storage. The window sets a flush schedule. Storage stalls can delay completion. Keep strict durability for purchases and other records you cannot reconstruct.</p></aside>
+<p>The window accepts 1 to 60,000 milliseconds. <code>everysec</code> selects 1,000 milliseconds. The buffer is bounded, so writers can block if storage falls behind. To change the runtime policy beyond a single table, set <code>REDDB_DURABILITY</code> at startup or use the following commands on an isolated test server. The second command restores strict mode.</p>
+<pre><code class="language-sql">SET CONFIG durability.mode = 'async_window(100)';
+SET CONFIG durability.mode = 'strict';</code></pre>

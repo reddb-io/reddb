@@ -15,10 +15,10 @@
 
 ## 🎯 Why RedDB?
 
-Stop running Postgres + Neo4j + Pinecone + Redis + Mongo + InfluxDB + RabbitMQ. One file. One engine. One query language. All seven models work together seamlessly.
+Stop running Postgres + Neo4j + Pinecone + Redis + Mongo + InfluxDB + RabbitMQ. One file. One engine. One query language. Use eight collection models in one database.
 
 > [!IMPORTANT]
-> **Collections:** In RedDB, a `collection` is the named logical container for data. Tables, documents, key-value, graphs, vectors, time-series, and queues are the models you layer on top. `users` can be a table, `events` can be documents, `config` can be KV — in the same collection or spread across many. Choose your model; collections unite them.
+> **Collections:** Each collection has one core model. Choose a table, document, key-value, graph, vector, time series, queue or stream. Inspect `model`, `profile` and `traits` in `red.collections`. Standalone probabilistic structures appear in `red.sketches`.
 
 ---
 
@@ -32,7 +32,7 @@ One command. RedDB searches across tables, graphs, vectors, documents, and key-v
 
 ---
 
-## 📊 7 Data Models, 1 Engine
+## 📊 8 Data Models, 1 Engine
 
 The mental model: your **model** is how you query (table, graph, vector, etc.), your **collection** is where the data lives. Mix and match freely.
 
@@ -66,6 +66,9 @@ CREATE TABLE audit_log (id BIGINT, action TEXT) APPEND ONLY
 CREATE QUEUE tasks MAX_SIZE 10000
 QUEUE PUSH tasks {"job": "process", "id": 123}
 QUEUE POP tasks
+
+-- Append-only event stream
+CREATE COLLECTION flight_events KIND stream
 ```
 
 Same file. Same engine. Same query language — everything lives in one `.rdb` file.

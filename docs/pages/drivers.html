@@ -20,3 +20,16 @@ try {
 <p>The table links each public driver to its source or installation instructions. <strong>Qualified</strong> means the driver passes the integration journey for that mode. <strong>Partial</strong> means some behavior is implemented and tested. <strong>Missing</strong> means the journey is absent for that specific driver. Connecting to one server is only part of supporting replica promotion or cluster ownership changes.</p>
 <div class="table-scroll"><table><thead><tr><th scope="col">Language</th><th scope="col">Driver</th><th scope="col">Embedded</th><th scope="col">Server + replicas</th><th scope="col">Cluster</th><th scope="col">Serverless</th></tr></thead><tbody>{{driverRows}}</tbody></table></div>
 <p>For each <strong data-emphasis="underline">partial or missing</strong> entry, the <a href="https://github.com/reddb-io/reddb/blob/main/docs/legacy/conformance/deployment-mode-matrix.json">deployment conformance matrix</a> names the tested behavior and the remaining gap. Browser Wasm and the remote-only packages above have separate contracts.</p>
+<h2 id="toon">Request TOON or TOONL from HTTP and MCP</h2>
+<p>Starting with 1.62.8, keep the JSON request body and choose a tabular response on <code>POST /query</code> or <code>POST /v1/query</code>. Try this against the <a href="{{page:deploy-server}}#primary">local primary</a> after inserting the airport row.</p>
+<pre><code>curl -i http://127.0.0.1:5000/v1/query \
+  -H 'Content-Type: application/json' -H 'Accept: text/toon' \
+  -d '{"query":"SELECT code FROM airports ORDER BY code"}'</code></pre>
+<p>For a single row, expect a counted header and one value. With <code>Accept: application/toonl</code> the header becomes <code>[]{code}:</code> and omits the count. The encoder writes rows directly from columnar results.</p>
+<pre><code>[1]{code}:
+  LIS</code></pre>
+<p>JSON remains the default. Clients can also select <code>X-RedDB-Format: toon</code> or <code>?format=toonl</code>. When caching negotiated responses, respect <code>Vary: Accept</code>.</p>
+<h3 id="mcp">Choose a format per tool call</h3>
+<p>Pass these parameters to MCP <code>tools/call</code>. The result carries formatted text inside the JSON-RPC envelope.</p>
+<pre><code>{"name":"reddb_query","arguments":{"sql":"SELECT code FROM airports","format":"toonl"}}</code></pre>
+<p>Set <code>capabilities.experimental.toon</code> to <code>"toon"</code> or <code>"toonl"</code> during initialization for a session default. HTTP clients can negotiate on <code>/mcp</code> and <code>/v1/mcp</code>. A per-call <code>format</code> of <code>json</code>, <code>toon</code> or <code>toonl</code> overrides the session choice.</p>

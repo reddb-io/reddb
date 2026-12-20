@@ -20,6 +20,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
 const MATRIX_REL = "docs/legacy/conformance/public-surface-contract-matrix.json";
@@ -91,7 +92,8 @@ export function renderBlock(matrix, { surfaces, promises, intro }) {
 
 // Replace the managed region (markers + content) if present, else append it.
 export function applyBlock(fileText, innerContent) {
-  const managed = `${BEGIN}\n${innerContent}\n${END}`;
+  const newline = fileText.includes("\r\n") ? "\r\n" : "\n";
+  const managed = [BEGIN, innerContent, END].join("\n").replaceAll("\n", newline);
   const beginIdx = fileText.indexOf(BEGIN);
   const endIdx = fileText.indexOf(END);
   if (beginIdx !== -1 && endIdx !== -1 && endIdx > beginIdx) {
@@ -100,7 +102,7 @@ export function applyBlock(fileText, innerContent) {
     return before + managed + after;
   }
   const trimmed = fileText.replace(/\s*$/, "");
-  return `${trimmed}\n\n${managed}\n`;
+  return [trimmed, "", managed, ""].join(newline);
 }
 
 // Extract the current managed region (markers + content) or null.
@@ -246,6 +248,6 @@ function main() {
   console.log("docs-matrix: OK — every public doc matches the contract matrix.");
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   main();
 }

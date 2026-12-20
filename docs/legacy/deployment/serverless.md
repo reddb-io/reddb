@@ -31,7 +31,7 @@ can see exactly where the boot budget was spent.
 
 | Variable | Purpose |
 |----------|---------|
-| `RED_BACKEND` | `s3`, `fs`, `http`, `turso`, `d1`, or `none`. See [backends.md](backends.md). |
+| `RED_BACKEND` | `s3`, `nfs` (alias `efs`), `fs`, `http`, or `none`. See [backends.md](backends.md). |
 | `RED_AUTO_RESTORE` | `true` to rebuild the local data file from the latest manifest on cold boot. |
 | `RED_BACKUP_ON_SHUTDOWN` | `true` to take a final backup on SIGTERM before exit. |
 | `RED_LEASE_REQUIRED` | `true` to demand a CAS-backed writer lease. Multi-replica deployments must set this. |
