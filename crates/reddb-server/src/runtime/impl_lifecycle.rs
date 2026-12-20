@@ -350,9 +350,10 @@ impl RedDBRuntime {
         .map_err(|err| RedDBError::InvalidConfig(err.to_string()))?;
         crate::storage::memory_budget::log_resolved_once(&memory_budget);
         // ADR 0073 §2 — divide the budget among the pools before any of them
-        // is constructed. `BudgetShares::resolve` asserts Σ(shares) ≤ budget;
-        // one boot log line per pool names its share.
-        let memory_shares = crate::storage::memory_pools::BudgetShares::resolve(
+        // is constructed. Uses Big-RAM adaptive shares (`45%`/`65%` PageCache
+        // on `>= 4 GiB`/`>= 16 GiB`) unless `REDDB_DISABLE_AUTOTUNED_PAGE_CACHE_BUDGET=1`
+        // reverts to legacy fixed `20%` shares; `< 4 GiB` and Serverless are identical.
+        let memory_shares = crate::utils::hardware_envelope::resolve_boot_memory_shares(
             memory_budget,
             options.storage_profile.deploy_profile,
         );
@@ -540,6 +541,16 @@ impl RedDBRuntime {
             &auto_tuning_plan,
             options.storage_profile.deploy_profile,
         ));
+        // Wire HardwareEnvelope's PG 19 split `readahead_distance` / `combine_distance`
+        // cold-scan config into the live native Pager before serving user queries.
+        if let Some(pager) = db.store().pager() {
+            pager.configure_read_stream(
+                auto_tuning_plan.read_stream_config(
+                    crate::storage::engine::PAGE_SIZE,
+                    hardware_governor.mode(),
+                ),
+            );
+        }
         let bg_maintenance_low_priority = auto_tuning_plan.bg_maintenance_low_priority;
         let has_persisted_result_cache = result_blob_cache.namespace_exists("runtime.result_cache")
             || result_blob_cache.namespace_exists(ASK_ANSWER_CACHE_NAMESPACE);
@@ -1458,6 +1469,12 @@ impl RedDBRuntime {
                                     posture.elastic_reserve_bp,
                                     posture.pause_elastic_borrowing,
                                 );
+                                if let Some(pager) = rt.db().store().pager() {
+                                    pager.set_readahead_ceiling(
+                                        rt.auto_tuning_plan()
+                                            .effective_readahead_distance(posture.mode),
+                                    );
+                                }
                             }
                             if !rt.hardware_governor().should_shed_background() {
                                 rt.try_reclaim_history_burst();

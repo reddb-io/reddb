@@ -158,6 +158,10 @@ pub struct Pager {
         crate::storage::encryption::EncryptionHeader,
     )>,
     read_stream: parking_lot::Mutex<reddb_file::read_stream::ReadStreamPlanner>,
+    /// Mirror of `read_stream.current_distance()` so hot OLTP cache hits pay
+    /// only a single read-only `Acquire` load when `distance == 1` (zero lock,
+    /// zero atomic RMW contention across cores).
+    read_stream_distance: std::sync::atomic::AtomicUsize,
     read_executor: Mutex<reddb_file::read_stream::ReadStreamExecutor>,
 }
 
@@ -448,6 +452,53 @@ impl WalBarrier for NativeWalBarrier {
     }
 }
 
+impl Pager {
+    /// Notify the cold-scan read stream of a buffer-pool hit using a zero-lock
+    /// fast path when lookahead distance is already at its floor (`1`).
+    #[inline]
+    pub(super) fn on_page_cache_hit(&self) {
+        if self
+            .read_stream_distance
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 1
+        {
+            self.record_read_stream_hit();
+        }
+    }
+
+    /// Read a page (cache-aware), feeding hot buffer-pool hits back to the
+    /// adaptive `ReadStreamPlanner` so warm sequential scans smoothly decay
+    /// lookahead instead of issuing redundant kernel prefetch hints.
+    pub fn read_page(&self, id: u32) -> Result<Page, PagerError> {
+        let (page, was_hit) = self.core.read_page_observed(id)?;
+        if was_hit {
+            self.on_page_cache_hit();
+        }
+        Ok(page)
+    }
+
+    /// Non-blocking [`Self::read_page`] with hot-hit read-stream decay wiring.
+    pub fn try_read_page(&self, id: u32) -> Result<Option<Page>, PagerError> {
+        let Some((page, was_hit)) = self.core.try_read_page_observed(id)? else {
+            return Ok(None);
+        };
+        if was_hit {
+            self.on_page_cache_hit();
+        }
+        Ok(Some(page))
+    }
+
+    /// Read a page without verifying checksum (for encrypted pages), wiring
+    /// hot buffer-pool hits to the adaptive read-stream decay callback.
+    pub fn read_page_no_checksum(&self, id: u32) -> Result<Page, PagerError> {
+        let (page, was_hit) = self.core.read_page_no_checksum_observed(id)?;
+        if was_hit {
+            self.on_page_cache_hit();
+        }
+        Ok(page)
+    }
+}
+
 impl std::ops::Deref for Pager {
     type Target = SharedPager<NativePagerFile, NativeWalBarrier>;
     fn deref(&self) -> &Self::Target {
@@ -457,13 +508,13 @@ impl std::ops::Deref for Pager {
 
 impl reddb_engine::storage::page_store::PageStore for Pager {
     fn read_page(&self, id: u32) -> Result<Page, PagerError> {
-        self.core.read_page(id)
+        Pager::read_page(self, id)
     }
     fn write_page(&self, id: u32, page: Page) -> Result<(), PagerError> {
         self.core.write_page(id, page)
     }
     fn try_read_page(&self, id: u32) -> Result<Option<Page>, PagerError> {
-        self.core.try_read_page(id)
+        Pager::try_read_page(self, id)
     }
     fn wait_to_retry_read(&self) {
         self.core.wait_to_retry_read()

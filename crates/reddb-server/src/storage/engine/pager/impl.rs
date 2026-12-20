@@ -142,8 +142,30 @@ fn mountinfo_unescape_path(value: &str) -> PathBuf {
 }
 
 impl Pager {
+    /// Open or create a database file with an explicit PG 19 split
+    /// `readahead_distance` / `combine_distance` cold-scan configuration.
+    pub fn open_with_read_stream<P: AsRef<Path>>(
+        path: P,
+        config: PagerConfig,
+        read_stream: reddb_file::read_stream::ReadStreamConfig,
+    ) -> Result<Self, PagerError> {
+        Self::open_inner(path, config, read_stream)
+    }
+
     /// Open or create a database file
-    pub fn open<P: AsRef<Path>>(path: P, mut config: PagerConfig) -> Result<Self, PagerError> {
+    pub fn open<P: AsRef<Path>>(path: P, config: PagerConfig) -> Result<Self, PagerError> {
+        Self::open_inner(
+            path,
+            config,
+            reddb_file::read_stream::ReadStreamConfig::new(8, 8, PAGE_SIZE),
+        )
+    }
+
+    fn open_inner<P: AsRef<Path>>(
+        path: P,
+        mut config: PagerConfig,
+        read_stream_cfg: reddb_file::read_stream::ReadStreamConfig,
+    ) -> Result<Self, PagerError> {
         let path = path.as_ref().to_path_buf();
         let exists = path.exists();
 
@@ -267,8 +289,9 @@ impl Pager {
             config,
             encryption: None,
             read_stream: parking_lot::Mutex::new(reddb_file::read_stream::ReadStreamPlanner::new(
-                reddb_file::read_stream::ReadStreamConfig::new(8, 8, PAGE_SIZE),
+                read_stream_cfg,
             )),
+            read_stream_distance: std::sync::atomic::AtomicUsize::new(1),
             read_executor: Mutex::new(reddb_file::read_stream::ReadStreamExecutor::new()),
         };
 
@@ -534,21 +557,32 @@ impl Pager {
     /// Configure PG 19 split `readahead_distance` / `combine_distance` cold-scan
     /// tuning (typically sourced from `AutoTuningPlan::read_stream_config`).
     pub fn configure_read_stream(&self, config: reddb_file::read_stream::ReadStreamConfig) {
-        self.read_stream.lock().reconfigure(config);
+        let mut planner = self.read_stream.lock();
+        planner.reconfigure(config);
+        self.read_stream_distance.store(
+            planner.current_distance(),
+            std::sync::atomic::Ordering::Release,
+        );
     }
 
     /// Dynamically adjust the live lookahead ceiling (e.g., halving under
     /// `HardwarePosture::Yielding` PSI contention) without dropping scan state.
     pub fn set_readahead_ceiling(&self, max_pages: usize) {
-        self.read_stream
-            .lock()
-            .set_max_readahead_distance(max_pages);
+        let mut planner = self.read_stream.lock();
+        planner.set_max_readahead_distance(max_pages);
+        self.read_stream_distance.store(
+            planner.current_distance(),
+            std::sync::atomic::Ordering::Release,
+        );
     }
 
     /// Record a hot buffer-pool hit so adaptive lookahead decays smoothly (`d/2`,
     /// min `1`) and avoids wasted prefetch syscalls on resident working sets.
     pub fn record_read_stream_hit(&self) {
-        self.read_stream.lock().record_hit();
+        let mut planner = self.read_stream.lock();
+        let distance = planner.record_hit();
+        self.read_stream_distance
+            .store(distance, std::sync::atomic::Ordering::Release);
     }
 
     /// Snapshot current read-stream planner state and OS batching counters.
@@ -575,7 +609,9 @@ impl Pager {
             .max(1);
         let runs = {
             let mut planner = self.read_stream.lock();
-            planner.record_miss(u64::from(page_id));
+            let distance = planner.record_miss(u64::from(page_id));
+            self.read_stream_distance
+                .store(distance, std::sync::atomic::Ordering::Release);
             planner.plan_sequential_runs(u64::from(page_id), max_pages)
         };
         if runs.is_empty() {
@@ -602,7 +638,9 @@ impl Pager {
         let pages_u64: Vec<u64> = page_ids.iter().map(|&id| u64::from(id)).collect();
         let runs = {
             let mut planner = self.read_stream.lock();
-            planner.record_miss(pages_u64[0]);
+            let distance = planner.record_miss(pages_u64[0]);
+            self.read_stream_distance
+                .store(distance, std::sync::atomic::Ordering::Release);
             planner.plan_lookahead_runs(&pages_u64)
         };
         if runs.is_empty() {
@@ -649,6 +687,10 @@ impl Pager {
             for &id in page_ids {
                 planner.record_miss(u64::from(id));
             }
+            self.read_stream_distance.store(
+                planner.current_distance(),
+                std::sync::atomic::Ordering::Release,
+            );
             planner.config()
         };
         let raw_pages = {
@@ -1549,6 +1591,91 @@ mod tests {
             // Hot buffer-pool hit decays distance smoothly.
             pager.record_read_stream_hit();
             assert!(pager.read_stream_snapshot().current_distance <= 2);
+        }
+
+        cleanup(&path);
+    }
+
+    #[test]
+    fn pager_read_stream_config_and_live_hit_decay_callback() {
+        let path = temp_db_path("read-stream-hit-decay");
+        cleanup(&path);
+
+        let mut page_ids = Vec::new();
+        {
+            let pager = Pager::open_default(&path).expect("open");
+            for i in 0..16u64 {
+                let mut page = pager.allocate_page(PageType::BTreeLeaf).expect("allocate");
+                let id = page.page_id();
+                page.content_mut()[..8].copy_from_slice(&i.to_le_bytes());
+                pager.write_page(id, page).expect("write");
+                page_ids.push(id);
+            }
+            pager.sync().expect("sync");
+        }
+
+        {
+            let cfg = reddb_file::read_stream::ReadStreamConfig::new(24, 8, PAGE_SIZE);
+            let pager = Pager::open_with_read_stream(
+                &path,
+                PagerConfig {
+                    create: false,
+                    ..Default::default()
+                },
+                cfg,
+            )
+            .expect("reopen with explicit read_stream config");
+
+            // Pager::open_with_read_stream must honor ReadStreamConfig directly at initialization.
+            let initial = pager.read_stream_snapshot();
+            assert_eq!(initial.max_readahead_distance, 24);
+            assert_eq!(initial.effective_combine_pages, 8);
+            assert_eq!(initial.current_distance, 1);
+
+            // Cold sequential prefetch hints ramp lookahead distance and record live OS backend calls.
+            for &id in &page_ids[..6] {
+                pager.prefetch_hint(id);
+            }
+            let ramped = pager.read_stream_snapshot();
+            assert!(
+                ramped.current_distance >= 8,
+                "expected ramped lookahead >= 8, got {}",
+                ramped.current_distance
+            );
+            assert!(ramped.runs_submitted > 0);
+            assert!(ramped.pages_prefetched > 0);
+            assert!(
+                ramped.io_uring_submissions > 0 || ramped.fadvise_hits > 0,
+                "expected nonzero io_uring submissions or fadvise hits"
+            );
+
+            // First read_page is a cold miss (loads into PageCache); second read_page
+            // is a hot PageCache HIT and MUST invoke the live read-stream decay callback!
+            let _ = pager.read_page(page_ids[0]).expect("cold read");
+            let before_hit_dist = pager.read_stream_snapshot().current_distance;
+            let _ = pager.read_page(page_ids[0]).expect("warm cache hit");
+            let after_hit = pager.read_stream_snapshot();
+            assert!(
+                after_hit.cache_hit_decays >= 1,
+                "warm Pager::read_page cache hit must trigger read_stream hit-decay callback"
+            );
+            assert!(
+                after_hit.current_distance < before_hit_dist,
+                "lookahead distance must decay on cache hit ({before_hit_dist} -> {})",
+                after_hit.current_distance
+            );
+
+            // Coalesced batch read exercises preadv / io_uring READ counters.
+            let pages = pager
+                .read_pages_coalesced(&page_ids[..4])
+                .expect("coalesced read");
+            assert_eq!(pages.len(), 4);
+            let final_snap = pager.read_stream_snapshot();
+            assert!(final_snap.pages_read_batched >= 4);
+            assert!(
+                final_snap.io_uring_completions > 0 || final_snap.preadv_hits > 0,
+                "expected nonzero io_uring completions or preadv hits"
+            );
         }
 
         cleanup(&path);
