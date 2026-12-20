@@ -5,7 +5,16 @@ use super::*;
 enum SparseCheckpointValue {
     Cached,
     Wal(super::checkpoint_wal::WalRowReference),
+    Verified(Vec<u8>),
     Projected(Vec<u8>),
+}
+
+/// Pre-validated, pre-serialized row produced off-lock by
+/// `prepare_sparse_cold_deltas` for consumption inside
+/// `apply_sparse_checkpoint_tree_with` without re-reading segments or WAL.
+pub(super) struct PreverifiedSparseRow {
+    pub(super) bytes: Vec<u8>,
+    pub(super) is_insert: bool,
 }
 
 /// Why the incremental checkpoint of a collection gave up, and whether a
@@ -347,6 +356,156 @@ const VOLUME_WARNING_EVERY_MS: u64 = 60_000;
 const FIRST_PUBLICATION_BUSY_BACKOFF_BASE_MS: u64 = 50;
 const FIRST_PUBLICATION_BUSY_BACKOFF_MAX_MS: u64 = 500;
 
+/// Maximum pending rows allowed before foreground writers pace briefly behind
+/// an in-flight off-lock volume delta checkpoint so concurrent multi-thread
+/// bursts (up to ~20 in-flight 100-row batches) never overrun
+/// `CHECKPOINT_MUTATIONS_MAX` into a whole-collection republish.
+pub(crate) const DELTA_HANDOFF_HEADROOM_LIMIT: usize =
+    crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX - 2_048;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct VolumeDeltaTelemetry {
+    pub handoff_enqueued: u64,
+    pub handoff_coalesced: u64,
+    pub handoff_inline_fallback: u64,
+    pub handoff_headroom_waits: u64,
+    pub completed: u64,
+    pub off_lock_prepared: u64,
+    pub off_lock_consumed: u64,
+    pub off_lock_tail_rows: u64,
+    pub off_lock_aborted: u64,
+}
+
+#[derive(Default)]
+pub(in crate::storage::unified) struct VolumeDeltaTracker {
+    in_flight: std::collections::HashSet<String>,
+    telemetry: VolumeDeltaTelemetry,
+}
+
+#[derive(Default)]
+pub(in crate::storage::unified) struct VolumeDeltaCoordinator {
+    in_flight_count: std::sync::atomic::AtomicUsize,
+    state: parking_lot::Mutex<VolumeDeltaTracker>,
+    changed: parking_lot::Condvar,
+}
+
+impl VolumeDeltaCoordinator {
+    #[inline]
+    pub(super) fn has_in_flight(&self) -> bool {
+        self.in_flight_count
+            .load(std::sync::atomic::Ordering::Acquire)
+            != 0
+    }
+
+    pub(super) fn in_flight_collections(&self) -> Vec<String> {
+        self.state.lock().in_flight.iter().cloned().collect()
+    }
+
+    pub(super) fn try_claim(&self, collection: &str) -> bool {
+        let mut state = self.state.lock();
+        if state.in_flight.contains(collection) {
+            state.telemetry.handoff_coalesced += 1;
+            return false;
+        }
+        state.in_flight.insert(collection.to_owned());
+        self.in_flight_count
+            .store(state.in_flight.len(), std::sync::atomic::Ordering::Release);
+        state.telemetry.handoff_enqueued += 1;
+        true
+    }
+
+    pub(super) fn is_in_flight(&self, collection: &str) -> bool {
+        if !self.has_in_flight() {
+            return false;
+        }
+        self.state.lock().in_flight.contains(collection)
+    }
+
+    pub(super) fn note_coalesced(&self) {
+        self.state.lock().telemetry.handoff_coalesced += 1;
+    }
+
+    pub(super) fn note_inline_fallback(&self) {
+        self.state.lock().telemetry.handoff_inline_fallback += 1;
+    }
+
+    pub(super) fn note_off_lock_prepared(&self) {
+        self.state.lock().telemetry.off_lock_prepared += 1;
+    }
+
+    pub(super) fn note_off_lock_consumed(&self, tail_rows: usize) {
+        let mut state = self.state.lock();
+        state.telemetry.off_lock_consumed += 1;
+        state.telemetry.off_lock_tail_rows = state
+            .telemetry
+            .off_lock_tail_rows
+            .saturating_add(tail_rows as u64);
+    }
+
+    pub(super) fn note_off_lock_aborted(&self) {
+        self.state.lock().telemetry.off_lock_aborted += 1;
+    }
+
+    pub(super) fn release(&self, collection: &str, completed: bool) {
+        let mut state = self.state.lock();
+        state.in_flight.remove(collection);
+        self.in_flight_count
+            .store(state.in_flight.len(), std::sync::atomic::Ordering::Release);
+        if completed {
+            state.telemetry.completed += 1;
+        }
+        self.changed.notify_all();
+    }
+
+    /// Briefly pace foreground writers when an off-lock volume delta is in
+    /// flight and pending rows approach `CHECKPOINT_MUTATIONS_MAX`.
+    pub(crate) fn wait_while_in_flight(&self, collection: &str, max_wait: std::time::Duration) {
+        let mut state = self.state.lock();
+        if !state.in_flight.contains(collection) {
+            return;
+        }
+        state.telemetry.handoff_headroom_waits += 1;
+        let deadline = std::time::Instant::now() + max_wait;
+        while state.in_flight.contains(collection) {
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
+            }
+            if self.changed.wait_for(&mut state, remaining).timed_out() {
+                break;
+            }
+        }
+    }
+
+    pub(crate) fn telemetry(&self) -> VolumeDeltaTelemetry {
+        self.state.lock().telemetry
+    }
+}
+
+/// Owned single-flight lease for an off-lock post-publication volume delta
+/// checkpoint handoff (`M-14` `c3`).
+pub(crate) struct VolumeDeltaHandoff {
+    store: Arc<UnifiedStore>,
+    pub collection: String,
+    completed: bool,
+}
+
+impl VolumeDeltaHandoff {
+    pub(crate) fn mark_completed(&mut self) {
+        self.completed = true;
+    }
+}
+
+impl Drop for VolumeDeltaHandoff {
+    fn drop(&mut self) {
+        self.store
+            .volume_deltas
+            .release(&self.collection, self.completed);
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct FirstPublicationTelemetry {
     pub asked: u64,
@@ -565,6 +724,8 @@ pub(crate) struct VolumeCheckpointTrigger<'a> {
     store: &'a UnifiedStore,
     pub collection: String,
     pub first_publication: bool,
+    pub pending_rows: usize,
+    pub headroom_critical: bool,
     started: bool,
     handed_off: bool,
 }
@@ -583,6 +744,25 @@ impl VolumeCheckpointTrigger<'_> {
             store,
             collection,
             started: false,
+        })
+    }
+
+    pub(crate) fn try_into_volume_delta_handoff(
+        mut self,
+        store: Arc<UnifiedStore>,
+    ) -> Result<VolumeDeltaHandoff, Self> {
+        if self.first_publication || self.started || self.handed_off {
+            return Err(self);
+        }
+        if !store.volume_deltas.try_claim(&self.collection) {
+            return Err(self);
+        }
+        self.handed_off = true;
+        let collection = std::mem::take(&mut self.collection);
+        Ok(VolumeDeltaHandoff {
+            store,
+            collection,
+            completed: false,
         })
     }
 
@@ -791,6 +971,8 @@ impl UnifiedStore {
                         store: self,
                         collection: name,
                         first_publication: true,
+                        pending_rows: 0,
+                        headroom_critical: false,
                         started: false,
                         handed_off: false,
                     });
@@ -802,21 +984,39 @@ impl UnifiedStore {
             } else {
                 DELTA_CHECKPOINT_ROWS
             };
+            if mutations < due as u64 {
+                return None;
+            }
+            if self.volume_deltas.is_in_flight(&name)
+                && mutations < DELTA_HANDOFF_HEADROOM_LIMIT as u64
+            {
+                self.volume_deltas.note_coalesced();
+                return None;
+            }
             // A checkpoint by volume can be taken at a later statement.
             // Taken while a scan holds the collection it cannot write a
             // delta and copies every row instead, with the writers
             // waiting on it and the scan waiting too: after a restart, a
             // COUNT of 379,000 rows and the first checkpoint did that to
             // each other for more than thirty seconds.
-            (mutations >= due as u64
-                && self
-                    .checkpoint_pending_rows(&name, &manager)
-                    .is_some_and(|rows| rows >= due)
-                && manager.backing_is_free())
-            .then(|| VolumeCheckpointTrigger {
+            let pending_rows = self
+                .checkpoint_pending_rows(&name, &manager)
+                .filter(|&rows| rows >= due)?;
+            if !manager.backing_is_free() {
+                return None;
+            }
+            let headroom_critical =
+                references_nearly_full || pending_rows >= DELTA_HANDOFF_HEADROOM_LIMIT;
+            if self.volume_deltas.is_in_flight(&name) && !headroom_critical {
+                self.volume_deltas.note_coalesced();
+                return None;
+            }
+            Some(VolumeCheckpointTrigger {
                 store: self,
                 collection: name,
                 first_publication: false,
+                pending_rows,
+                headroom_critical,
                 started: false,
                 handed_off: false,
             })
@@ -957,6 +1157,44 @@ impl UnifiedStore {
             .handoff_inline_fallback += 1;
     }
 
+    pub(crate) fn volume_delta_telemetry(&self) -> VolumeDeltaTelemetry {
+        self.volume_deltas.telemetry()
+    }
+
+    pub(crate) fn note_volume_delta_inline_fallback(&self) {
+        self.volume_deltas.note_inline_fallback();
+    }
+
+    pub(crate) fn wait_for_in_flight_volume_delta(
+        &self,
+        collection: &str,
+        max_wait: std::time::Duration,
+    ) {
+        self.volume_deltas
+            .wait_while_in_flight(collection, max_wait);
+    }
+
+    pub(crate) fn is_volume_delta_in_flight(&self, collection: &str) -> bool {
+        self.volume_deltas.is_in_flight(collection)
+    }
+
+    /// Zero-overhead fast path when no off-lock volume delta is active; while
+    /// one IS active, prevents concurrent writers (even inside `DELTA_SAMPLE_MS`)
+    /// from overrunning `CHECKPOINT_MUTATIONS_MAX` into a whole-collection copy.
+    pub(crate) fn pace_in_flight_volume_deltas(&self, max_wait: std::time::Duration) {
+        if !self.volume_deltas.has_in_flight() {
+            return;
+        }
+        for name in self.volume_deltas.in_flight_collections() {
+            let Some(manager) = self.get_collection(&name) else {
+                continue;
+            };
+            if self.checkpoint_mutations(&name, &manager) >= DELTA_HANDOFF_HEADROOM_LIMIT as u64 {
+                self.volume_deltas.wait_while_in_flight(&name, max_wait);
+            }
+        }
+    }
+
     pub(crate) fn record_publication_lock_timings(&self, wait_us: u64, hold_us: u64) {
         self.first_publications
             .lock()
@@ -1054,6 +1292,22 @@ pub(super) struct DurableRows {
 }
 
 impl DurableRows {
+    pub(super) fn has_cached_rows(&self) -> bool {
+        !self.rows.is_empty()
+    }
+
+    pub(super) fn get_cached_row(&self, collection: &str, id: EntityId) -> Option<&Vec<u8>> {
+        self.rows.get(&(collection.to_owned(), id))
+    }
+
+    pub(super) fn get_reference(
+        &self,
+        collection: &str,
+        id: EntityId,
+    ) -> Option<super::checkpoint_wal::WalRowReference> {
+        self.references.get(collection, id)
+    }
+
     pub(super) fn memory_bytes(&self) -> usize {
         self.bytes + self.references.memory_bytes()
     }
@@ -1389,10 +1643,10 @@ impl UnifiedStore {
         let skip_row_retention =
             row_refs.len() > crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX;
         let mut retained = self.checkpoint_durable_rows.write();
-        retained
+        let retained_all_refs = retained
             .references
             .remember(references, self.row_references_limit());
-        if !skip_row_retention {
+        if !skip_row_retention && !retained_all_refs {
             for row in row_refs {
                 let end = row.offset + row.length as usize;
                 if let Some(slice) = action_bytes.get(row.offset..end) {
@@ -1604,6 +1858,7 @@ impl UnifiedStore {
         previous: &CheckpointVersion,
         current: &mut CheckpointVersion,
         backing_wait: Option<std::time::Duration>,
+        prepared_delta: Option<&super::checkpoint_cold_append::PreparedSparseDelta>,
     ) -> Result<Option<Arc<BTree>>, StoreError> {
         if manager.has_backing() {
             return self.sparse_cold_row_tree(
@@ -1613,6 +1868,7 @@ impl UnifiedStore {
                 previous,
                 current,
                 backing_wait,
+                prepared_delta,
             );
         }
         // A collection with no base yet got one deferred by its previous
@@ -1651,29 +1907,66 @@ impl UnifiedStore {
         current: &mut CheckpointVersion,
         logged_removals: &std::collections::HashSet<EntityId>,
     ) -> Result<Option<Arc<BTree>>, StoreError> {
+        self.apply_sparse_checkpoint_tree_with(
+            collection,
+            manager,
+            tree,
+            previous,
+            current,
+            logged_removals,
+            None,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn apply_sparse_checkpoint_tree_with(
+        &self,
+        collection: &str,
+        manager: &Arc<SegmentManager>,
+        tree: &Arc<BTree>,
+        previous: &CheckpointVersion,
+        current: &mut CheckpointVersion,
+        logged_removals: &std::collections::HashSet<EntityId>,
+        base_max_id: Option<u64>,
+        precomputed_ids: Option<&std::collections::BTreeSet<EntityId>>,
+        mut preverified_rows: Option<&mut HashMap<EntityId, PreverifiedSparseRow>>,
+    ) -> Result<Option<Arc<BTree>>, StoreError> {
         if previous.untracked_visibility_revision != current.untracked_visibility_revision {
             return declined("untracked visibility changed");
         }
         let Some(deferred) = previous.deferred_rows.as_ref() else {
             return declined("the previous checkpoint recorded no deferred rows");
         };
-        let Some(ids) = manager.checkpoint_mutations_since(&previous.segments) else {
-            return declined("the mutation journal no longer reaches the previous checkpoint");
+        let owned_ids;
+        let ids: &std::collections::BTreeSet<EntityId> = if let Some(pre) = precomputed_ids {
+            pre
+        } else {
+            let Some(ids) = manager.checkpoint_mutations_since(&previous.segments) else {
+                return declined("the mutation journal no longer reaches the previous checkpoint");
+            };
+            let mut set: std::collections::BTreeSet<_> = ids.into_iter().collect();
+            set.extend(deferred.iter().copied());
+            set.extend(
+                previous
+                    .pending_vault
+                    .symmetric_difference(&current.pending_vault)
+                    .copied(),
+            );
+            owned_ids = set;
+            &owned_ids
         };
-        let mut ids: std::collections::BTreeSet<_> = ids.into_iter().collect();
-        ids.extend(deferred.iter().copied());
-        ids.extend(
-            previous
-                .pending_vault
-                .symmetric_difference(&current.pending_vault)
-                .copied(),
-        );
         if ids.len() > crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX {
             return declined("more changed rows than a delta takes");
         }
         let dense_rows = self.dense_checkpoint_rows(collection);
         let retained = self.checkpoint_durable_rows.read();
-        let mut upserts = Vec::new();
+        let has_cached_rows = !retained.rows.is_empty();
+        let mut wal_reader = super::checkpoint_wal::CheckpointWalReader::new(self, false);
+        let verified_budget = self.checkpoint_rows_budget();
+        let mut verified_bytes = 0_usize;
+        let mut upserts = Vec::with_capacity(ids.len());
         let mut inserts_only = true;
         // Record only the validated physical writes. Cold deletes are applied
         // by the caller and may not appear in the segment journal.
@@ -1687,17 +1980,38 @@ impl UnifiedStore {
         let mut deferred = Vec::new();
         // `ids` ascend, and so do their keys.
         let mut published = tree.sorted_probe();
-        for id in ids {
+        for &id in ids {
             // The cold path validates and applies these physical deletes with their postings.
             if logged_removals.contains(&id) {
                 continue;
             }
-            let key = id.raw().to_be_bytes().to_vec();
-            let existing = published
-                .get(&key, usize::MAX)
-                .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?;
+            if let Some(pre) = preverified_rows.as_mut().and_then(|map| map.remove(&id)) {
+                inserts_only &= pre.is_insert;
+                if let Some(delta) = &mut changes {
+                    if pre.is_insert {
+                        delta.shifted_from =
+                            Some(delta.shifted_from.map_or(id.raw(), |old| old.min(id.raw())));
+                    } else {
+                        delta.replacements.push(id.raw());
+                    }
+                }
+                upserts.push((id, SparseCheckpointValue::Verified(pre.bytes)));
+                continue;
+            }
+            let existing = if base_max_id.is_some_and(|max_id| id.raw() > max_id) {
+                None
+            } else {
+                let key = id.raw().to_be_bytes();
+                published
+                    .get(&key, usize::MAX)
+                    .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?
+            };
             let metadata = manager.get_metadata(id);
-            let cached = retained.rows.get(&(collection.to_owned(), id));
+            let cached = if has_cached_rows {
+                retained.rows.get(&(collection.to_owned(), id))
+            } else {
+                None
+            };
             let reference = retained.references.get(collection, id);
             // RER1 omits the reference vocabulary. Both plain and paged
             // writers can produce it, with different encodings of the body.
@@ -1786,17 +2100,31 @@ impl UnifiedStore {
             let alternative = projected.as_ref().filter(|_| paged_proof);
             let source =
                 if cached == Some(&raw) || alternative.is_some_and(|bytes| cached == Some(bytes)) {
-                    SparseCheckpointValue::Cached
-                } else if let (Some(commit), Some(reference)) = (&self.commit, reference) {
-                    if !commit.checkpoint_row_matches(reference, &raw)?
+                    if projected.is_none()
+                        && verified_bytes.saturating_add(raw.capacity()) <= verified_budget
+                    {
+                        verified_bytes = verified_bytes.saturating_add(raw.capacity());
+                        SparseCheckpointValue::Verified(raw)
+                    } else {
+                        SparseCheckpointValue::Cached
+                    }
+                } else if let (Some(_), Some(reference)) = (&self.commit, reference) {
+                    if !wal_reader.checkpoint_row_matches(reference, &raw)?
                         && !match alternative {
-                            Some(bytes) => commit.checkpoint_row_matches(reference, bytes)?,
+                            Some(bytes) => wal_reader.checkpoint_row_matches(reference, bytes)?,
                             None => false,
                         }
                     {
                         return declined("a changed row differs from its WAL record");
                     }
-                    SparseCheckpointValue::Wal(reference)
+                    if projected.is_none()
+                        && verified_bytes.saturating_add(raw.capacity()) <= verified_budget
+                    {
+                        verified_bytes = verified_bytes.saturating_add(raw.capacity());
+                        SparseCheckpointValue::Verified(raw)
+                    } else {
+                        SparseCheckpointValue::Wal(reference)
+                    }
                 } else {
                     return declined("a changed row has no retained WAL record");
                 };
@@ -1833,8 +2161,16 @@ impl UnifiedStore {
         let root_before = tree.root_page_id();
         let protected = self.ownership_active_epoch.load(Ordering::Acquire) != 0;
         let tree = Arc::clone(tree);
-        let apply = |items: &[(Vec<u8>, Vec<u8>)]| -> Result<(), StoreError> {
-            if protected
+        let mut apply_inline_skipped_bytes = 0_usize;
+        let apply = |items: &[(Vec<u8>, Vec<u8>)], items_bytes: usize| -> Result<(), StoreError> {
+            // `try_upsert_inline_without_splits` clones every key/value and
+            // runs a full root-to-leaf descent per row before failing if ANY
+            // leaf would split. A multi-page pure-insert batch (`>= PAGE_SIZE`)
+            // cannot fit without splitting, so jump straight to
+            // `bulk_insert_sorted` instead of wasting thousands of descents.
+            let try_inline =
+                protected && (!inserts_only || items_bytes < crate::storage::engine::PAGE_SIZE);
+            if try_inline
                 && tree
                     .try_upsert_inline_without_splits(items)
                     .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?
@@ -1876,17 +2212,18 @@ impl UnifiedStore {
             Ok(())
         };
         #[cfg(test)]
-        let apply = |items: &[(Vec<u8>, Vec<u8>)]| {
+        let apply = |items: &[(Vec<u8>, Vec<u8>)], items_bytes: usize| {
             BATCH_PAGE_READS.with(|reads| {
                 let Some(before) = reads.get() else {
-                    return apply(items);
+                    return apply(items, items_bytes);
                 };
-                let (result, work) = reddb_engine::storage::scan_metrics::capture(|| apply(items));
+                let (result, work) =
+                    reddb_engine::storage::scan_metrics::capture(|| apply(items, items_bytes));
                 reads.set(Some(before + work.logical_page_reads));
                 result
             })
         };
-        let mut batch = Vec::new();
+        let mut batch = Vec::with_capacity(upserts.len().min(4_096));
         let mut batch_bytes = 0_usize;
         for (id, source) in upserts {
             let value = match source {
@@ -1895,20 +2232,19 @@ impl UnifiedStore {
                     .get(&(collection.to_owned(), id))
                     .expect("validated retained image")
                     .clone(),
-                SparseCheckpointValue::Wal(reference) => self
-                    .commit
-                    .as_ref()
-                    .expect("validated durable WAL")
+                SparseCheckpointValue::Wal(reference) => wal_reader
                     .checkpoint_row_bytes(reference)
                     .map_err(StoreError::Io)?,
-                SparseCheckpointValue::Projected(value) => value,
+                SparseCheckpointValue::Verified(value)
+                | SparseCheckpointValue::Projected(value) => value,
             };
             let key = id.raw().to_be_bytes().to_vec();
             let bytes = key.len() + value.len();
             if !batch.is_empty()
-                && (batch_bytes.saturating_add(bytes) > 1024 * 1024 || batch.len() >= 512)
+                && (batch_bytes.saturating_add(bytes) > 4 * 1024 * 1024 || batch.len() >= 4_096)
             {
-                apply(&batch)?;
+                apply_inline_skipped_bytes += batch_bytes;
+                apply(&batch, batch_bytes)?;
                 batch.clear();
                 batch_bytes = 0;
             }
@@ -1916,8 +2252,11 @@ impl UnifiedStore {
             batch.push((key, value));
         }
         if !batch.is_empty() {
-            apply(&batch)?;
+            apply_inline_skipped_bytes += batch_bytes;
+            apply(&batch, batch_bytes)?;
         }
+        let _ = apply_inline_skipped_bytes;
+        drop(wal_reader);
         drop(retained);
         #[cfg(debug_assertions)]
         if tree.root_page_id() != root_before

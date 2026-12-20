@@ -630,6 +630,14 @@ impl crate::RedDBRuntime {
         {
             return Ok(());
         }
+        if boundary == CheckpointBoundary::Statement {
+            // Fast 1-atomic-load check: if an off-lock volume delta worker is
+            // currently preparing/applying a delta and mutations approach
+            // `CHECKPOINT_MUTATIONS_MAX`, pace every writer (bypassing
+            // `DELTA_SAMPLE_MS`) so concurrent bursts never overflow the
+            // mutation journal into a whole-collection republish.
+            store.pace_in_flight_volume_deltas(std::time::Duration::from_secs(10));
+        }
         let threshold = store
             .config()
             .resident_memory_bytes_max
@@ -650,21 +658,22 @@ impl crate::RedDBRuntime {
         if !memory && outgrowing.is_none() {
             return Ok(());
         }
-        // `M-14` Stage 1: for volume-only, eligible local first publication,
+        // `M-14` Stage 1 & `c3`: for volume-only, eligible local publications
+        // (both initial first publication and post-publication sparse deltas),
         // hand off coalesced intent to the off-lock publication worker BEFORE
         // acquiring `vault_publication_lock`. The worker runs in normal
-        // checkpoint lock order so `prepare_paced_primary` stages the initial
-        // base and indexes off-lock instead of stalling all writers.
+        // checkpoint lock order so `prepare_paced_primary` stages initial bases
+        // OR pre-verifies/pre-sorts sparse cold deltas off-lock instead of
+        // stalling foreground writers.
         // Memory-critical, WAL-limit, explicit durability, shutdown, archive,
         // remote-backend, and cluster-repair paths stay authoritative inline.
-        let eligible_off_lock_first_pub = !memory
+        let eligible_off_lock_volume = !memory
             && boundary == CheckpointBoundary::Statement
-            && outgrowing.as_ref().is_some_and(|t| t.first_publication)
             && self.reader_deferral_available()
             && store.wal_bytes() < store.reader_deferral_wal_bytes_max()
             && !self.cluster_repair_active()
             && !self.cluster_degraded_or_installing_active();
-        if eligible_off_lock_first_pub {
+        if eligible_off_lock_volume && outgrowing.as_ref().is_some_and(|t| t.first_publication) {
             if let Some(bg) = self.background_tasks.as_ref().filter(|bg| !bg.is_stopped()) {
                 if let Some(trigger) = outgrowing.take() {
                     if let Some(handoff) = trigger.into_handoff(std::sync::Arc::clone(&store)) {
@@ -683,6 +692,51 @@ impl crate::RedDBRuntime {
                 }
             } else {
                 store.note_first_publication_inline_fallback();
+            }
+        } else if eligible_off_lock_volume
+            && outgrowing.as_ref().is_some_and(|t| !t.first_publication)
+        {
+            if let Some(bg) = self.background_tasks.as_ref().filter(|bg| !bg.is_stopped()) {
+                if let Some(trigger) = outgrowing.take() {
+                    if trigger.headroom_critical
+                        && store.is_volume_delta_in_flight(&trigger.collection)
+                    {
+                        // Background worker is already preparing/applying this
+                        // collection's delta; pace briefly so concurrent bursts
+                        // never outrun `CHECKPOINT_MUTATIONS_MAX` into a full copy.
+                        let collection = trigger.collection.clone();
+                        drop(trigger);
+                        store.wait_for_in_flight_volume_delta(
+                            &collection,
+                            std::time::Duration::from_secs(10),
+                        );
+                        return Ok(());
+                    }
+                    if !trigger.headroom_critical {
+                        match trigger.try_into_volume_delta_handoff(std::sync::Arc::clone(&store)) {
+                            Ok(handoff) => match bg.enqueue_volume_delta(&self.inner, handoff) {
+                                Ok(()) => return Ok(()),
+                                Err(returned_handoff) => {
+                                    drop(returned_handoff);
+                                    store.note_volume_delta_inline_fallback();
+                                    return Ok(());
+                                }
+                            },
+                            Err(returned_trigger) => {
+                                // Already claimed concurrently — coalesced.
+                                drop(returned_trigger);
+                                return Ok(());
+                            }
+                        }
+                    }
+                    // Headroom critical with no worker in flight (e.g. WAL
+                    // references nearly full or burst jumped past limit):
+                    // keep trigger for immediate inline checkpoint.
+                    outgrowing = Some(trigger);
+                    store.note_volume_delta_inline_fallback();
+                }
+            } else {
+                store.note_volume_delta_inline_fallback();
             }
         }
         // Never wait while a caller may hold row/index locks. A competing
@@ -828,6 +882,66 @@ impl crate::RedDBRuntime {
                 final_cut_lock_hold_us_max = paced.final_cut_lock_hold_us_max,
                 last_fallback_reason = paced.last_fallback_reason.unwrap_or("none"),
                 "off-lock first publication completed"
+            );
+        }
+    }
+
+    /// Execute coalesced volume-only post-publication sparse deltas on the
+    /// background worker in normal checkpoint lock order (NO outer
+    /// `vault_publication_lock` held), allowing `prepare_paced_primary` to
+    /// pre-verify WAL images and pre-sort/probe index postings off-lock (`M-14` `c3`).
+    pub(super) fn execute_off_lock_volume_delta(
+        &self,
+        mut handoffs: Vec<crate::storage::unified::store::VolumeDeltaHandoff>,
+        stopped: &std::sync::atomic::AtomicBool,
+    ) {
+        use std::sync::atomic::Ordering;
+        if stopped.load(Ordering::Acquire) || handoffs.is_empty() {
+            return;
+        }
+        let db = self.inner.db.snapshot();
+        let store = db.store();
+        if db.options().read_only
+            || self.inner.lifecycle.phase() != super::lifecycle::Phase::Ready
+            || !store.is_paged()
+            || !self.reader_deferral_available()
+            || self.cluster_repair_active()
+            || self.cluster_degraded_or_installing_active()
+        {
+            return;
+        }
+        for handoff in &handoffs {
+            if let Some(seconds_apart) = store.note_volume_checkpoint() {
+                tracing::warn!(
+                    target: "reddb::checkpoint",
+                    collection = %handoff.collection,
+                    seconds_apart,
+                    "checkpoints by write volume are close together"
+                );
+            }
+        }
+        let started = std::time::Instant::now();
+        if let Err(error) = self.checkpoint_for_pressure(true) {
+            tracing::warn!(
+                target: "reddb::checkpoint",
+                %error,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "off-lock volume delta checkpoint failed"
+            );
+        } else {
+            for handoff in &mut handoffs {
+                handoff.mark_completed();
+            }
+            let vd = store.volume_delta_telemetry();
+            tracing::info!(
+                target: "reddb::checkpoint",
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                collections = handoffs.len(),
+                off_lock_prepared = vd.off_lock_prepared,
+                off_lock_consumed = vd.off_lock_consumed,
+                off_lock_tail_rows = vd.off_lock_tail_rows,
+                off_lock_aborted = vd.off_lock_aborted,
+                "off-lock volume delta checkpoint completed"
             );
         }
     }
@@ -2703,5 +2817,330 @@ mod tests {
             ctrl_lock_max as f64 / 1000.0,
             st1_lock_max as f64 / 1000.0,
         );
+    }
+
+    #[test]
+    fn m14_c3_published_batch_writes_showdown() {
+        let _ = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_test_writer()
+            .try_init();
+
+        fn dir_file_sizes(dir: &std::path::Path) -> Vec<(String, u64)> {
+            let mut out = Vec::new();
+            if let Ok(rd) = std::fs::read_dir(dir) {
+                for entry in rd.flatten() {
+                    if let Ok(meta) = entry.metadata() {
+                        out.push((entry.file_name().to_string_lossy().into_owned(), meta.len()));
+                    }
+                }
+            }
+            out.sort();
+            out
+        }
+
+        fn run_case(label: &str, threads: usize, batches_per_thread: usize, payload_len: usize) {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("c3.rdb");
+            let mut options = RedDBOptions::persistent(&path)
+                .with_memory_budget(4 * 1024 * 1024 * 1024)
+                .with_bounded_disk_residency(true)
+                .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
+                .with_auto_checkpoint(0);
+            options.group_commit.window_us_override = Some(0);
+            let runtime = RedDBRuntime::with_options(options.clone()).expect("runtime");
+            runtime
+                .execute_query(
+                    "CREATE TABLE accounts (id INTEGER PRIMARY KEY, tenant INTEGER, balance INTEGER, payload TEXT)",
+                )
+                .expect("create accounts");
+            runtime
+                .execute_query("CREATE INDEX idx_accounts_tenant ON accounts (tenant)")
+                .expect("create tenant index");
+
+            let pad = "x".repeat(payload_len);
+            let initial_rows = 56_000i64;
+            for chunk_start in (0..initial_rows).step_by(1000) {
+                let values = (chunk_start..chunk_start + 1000)
+                    .map(|id| format!("({id}, {}, {}, '{pad}-{id}')", id % 32, id * 10))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                runtime
+                    .execute_query(&format!(
+                        "INSERT INTO accounts (id, tenant, balance, payload) VALUES {values}"
+                    ))
+                    .expect("seed batch");
+            }
+            runtime.checkpoint().expect("initial publish checkpoint");
+            let store = runtime.db().store();
+            let manager = store.get_collection("accounts").expect("accounts");
+            assert!(
+                manager.has_backing(),
+                "accounts must be published before c3"
+            );
+            let files_before = dir_file_sizes(dir.path());
+            let fp_before = store.first_publication_telemetry();
+            let pp_before = store.paced_primary_telemetry();
+            let total_rows = threads * batches_per_thread * 100;
+
+            let started_all = std::time::Instant::now();
+            let mut handles = Vec::with_capacity(threads);
+            for t in 0..threads {
+                let rt = runtime.clone();
+                let pad_t = pad.clone();
+                handles.push(
+                    std::thread::Builder::new()
+                        .stack_size(8 * 1024 * 1024)
+                        .spawn(move || {
+                            let mut lats_us = Vec::with_capacity(batches_per_thread);
+                            for b in 0..batches_per_thread {
+                                let base = initial_rows + ((t * batches_per_thread + b) * 100) as i64;
+                                let values = (0..100i64)
+                                    .map(|j| {
+                                        let id = base + j;
+                                        format!("({id}, {}, {}, '{pad_t}-{id}')", id % 32, id * 10)
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join(",");
+                                let sql = format!(
+                                    "INSERT INTO accounts (id, tenant, balance, payload) VALUES {values}"
+                                );
+                                let t0 = std::time::Instant::now();
+                                rt.execute_query(&sql).expect("c3 batch insert");
+                                lats_us.push(t0.elapsed().as_micros() as u64);
+                            }
+                            lats_us
+                        })
+                        .expect("spawn writer"),
+                );
+            }
+            let mut all_lats = Vec::with_capacity(threads * batches_per_thread);
+            for h in handles {
+                all_lats.extend(h.join().expect("join writer"));
+            }
+            let total_us = started_all.elapsed().as_micros().max(1) as u64;
+            all_lats.sort_unstable();
+            let p50 = all_lats[all_lats.len() / 2];
+            let p95 = all_lats[(all_lats.len() * 95) / 100];
+            let p99 = all_lats[(all_lats.len() * 99) / 100];
+            let max_lat = *all_lats.last().unwrap_or(&0);
+            let rows_per_s = (total_rows as f64) / (total_us as f64 / 1_000_000.0);
+
+            let files_after = dir_file_sizes(dir.path());
+            let fp_after = store.first_publication_telemetry();
+            let pp_after = store.paced_primary_telemetry();
+            let vd_after = store.volume_delta_telemetry();
+            let rdb_before = files_before
+                .iter()
+                .find(|(n, _)| n == "c3.rdb")
+                .map_or(0, |(_, s)| *s);
+            let rdb_after = files_after
+                .iter()
+                .find(|(n, _)| n == "c3.rdb")
+                .map_or(0, |(_, s)| *s);
+            // Wait for any trailing off-lock volume delta handoff to complete
+            // before inspecting final telemetry and shutting down.
+            store.wait_for_in_flight_volume_delta("accounts", std::time::Duration::from_secs(30));
+            let vd_final = store.volume_delta_telemetry();
+            eprintln!(
+                "[c3 {label}] rows={total_rows} t={threads} elapsed_ms={:.1} rows/s={rows_per_s:.0} p50={:.2}ms p95={:.2}ms p99={:.2}ms max={:.2}ms rdb_mb={:.2}->{:.2} (+{:.2}MB) lock_hold_total_ms={:.1} lock_hold_max_ms={:.1} fp_delta=({},{}) pp_delta=({},{}) vd={vd_after:?} vd_final={vd_final:?}",
+                total_us as f64 / 1000.0,
+                p50 as f64 / 1000.0,
+                p95 as f64 / 1000.0,
+                p99 as f64 / 1000.0,
+                max_lat as f64 / 1000.0,
+                rdb_before as f64 / (1024.0 * 1024.0),
+                rdb_after as f64 / (1024.0 * 1024.0),
+                rdb_after.saturating_sub(rdb_before) as f64 / (1024.0 * 1024.0),
+                fp_after.outer_lock_hold_us_total.saturating_sub(fp_before.outer_lock_hold_us_total) as f64 / 1000.0,
+                fp_after.outer_lock_hold_us_max as f64 / 1000.0,
+                fp_after.asked - fp_before.asked,
+                fp_after.installed - fp_before.installed,
+                pp_after.staged_collections - pp_before.staged_collections,
+                pp_after.cut_accepted - pp_before.cut_accepted,
+            );
+            eprintln!("[c3 {label}] files_before={files_before:?}");
+            eprintln!("[c3 {label}] files_after ={files_after:?}");
+            if total_rows >= 28_000 {
+                assert!(
+                    vd_final.off_lock_prepared >= 1 && vd_final.off_lock_consumed >= 1,
+                    "{label}: expected off-lock sparse delta prep to be consumed without journal overflow: {vd_final:?}"
+                );
+                assert_eq!(
+                    vd_final.off_lock_aborted, 0,
+                    "{label}: unexpected off-lock sparse delta abort: {vd_final:?}"
+                );
+            }
+            drop(manager);
+            drop(store);
+            runtime.checkpoint().expect("final c3 checkpoint");
+            runtime.graceful_shutdown(true).expect("shutdown");
+            drop(runtime);
+
+            let scrub = crate::storage::compact::scrub_paged(&path).expect("scrub c3");
+            assert!(
+                scrub.trees.findings.is_empty(),
+                "{label}: scrub findings: {:?}",
+                scrub.trees.findings
+            );
+            assert!(scrub.assets_verified);
+            assert_eq!(scrub.unclassified_pages, 0);
+
+            let reopened = RedDBRuntime::with_options(options).expect("reopen c3");
+            let expected_total = initial_rows + total_rows as i64;
+            let count = reopened
+                .execute_query("SELECT COUNT(*) AS c FROM accounts")
+                .expect("count after reopen");
+            assert_eq!(
+                count.result.records[0].get("c"),
+                Some(&Value::Integer(expected_total))
+            );
+            let tenant_count = reopened
+                .execute_query("SELECT COUNT(*) AS c FROM accounts WHERE tenant = 7")
+                .expect("tenant count after reopen");
+            assert_eq!(
+                tenant_count.result.records[0].get("c"),
+                Some(&Value::Integer(expected_total / 32))
+            );
+            reopened.graceful_shutdown(true).expect("reopened shutdown");
+        }
+
+        run_case("control_below_delta_9600", 8, 12, 96);
+        run_case("c3_28k_w8", 8, 35, 96);
+        run_case("c3_40k_w16", 16, 25, 96);
+    }
+
+    #[test]
+    fn m14_c3_concurrent_update_delete_supersedes_off_lock_delta_and_edge_budget_safe() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("c3_edge.rdb");
+        // Strictly <= 512 MiB edge profile (`256 MiB` budget) verifying zero
+        // extra edge RAM bloat + exact concurrent UPDATE/DELETE superseding
+        // across off-lock sparse cold delta preparation + cold reopen parity.
+        let mut options = RedDBOptions::persistent(&path)
+            .with_memory_budget(256 * 1024 * 1024)
+            .with_bounded_disk_residency(true)
+            .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
+            .with_auto_checkpoint(0);
+        options.group_commit.window_us_override = Some(0);
+        let runtime = RedDBRuntime::with_options(options.clone()).expect("runtime");
+        runtime
+            .execute_query(
+                "CREATE TABLE items (id INTEGER PRIMARY KEY, grp INTEGER, val INTEGER, note TEXT)",
+            )
+            .expect("create items");
+        runtime
+            .execute_query("CREATE INDEX idx_items_grp ON items (grp)")
+            .expect("create grp index");
+
+        // Publish initial base above MAINTENANCE_PACED_FROM_ROWS (32,768).
+        let base_rows = 34_000i64;
+        for chunk in (0..base_rows).step_by(1000) {
+            let values = (chunk..chunk + 1000)
+                .map(|id| format!("({id}, {}, {}, 'base-{id}')", id % 16, id))
+                .collect::<Vec<_>>()
+                .join(",");
+            runtime
+                .execute_query(&format!(
+                    "INSERT INTO items (id, grp, val, note) VALUES {values}"
+                ))
+                .expect("seed base");
+        }
+        runtime.checkpoint().expect("publish base");
+
+        // Run 4 concurrent batch inserters (26,000 rows -> crosses 2 volume deltas)
+        // PLUS 1 concurrent updater/deleter mutating both base rows AND freshly
+        // inserted rows while off-lock sparse delta preparation is active!
+        let mut handles = Vec::new();
+        for t in 0..4usize {
+            let rt = runtime.clone();
+            handles.push(
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn(move || {
+                        for b in 0..65usize {
+                            let start = base_rows + ((t * 65 + b) * 100) as i64;
+                            let values = (0..100i64)
+                                .map(|j| {
+                                    let id = start + j;
+                                    format!("({id}, {}, {}, 'new-{id}')", id % 16, id)
+                                })
+                                .collect::<Vec<_>>()
+                                .join(",");
+                            rt.execute_query(&format!(
+                                "INSERT INTO items (id, grp, val, note) VALUES {values}"
+                            ))
+                            .expect("concurrent insert");
+                        }
+                    })
+                    .expect("spawn inserter"),
+            );
+        }
+        let rt_mut = runtime.clone();
+        handles.push(
+            std::thread::Builder::new()
+                .stack_size(8 * 1024 * 1024)
+                .spawn(move || {
+                    for id in 0..200i64 {
+                        rt_mut
+                            .execute_query(&format!(
+                                "UPDATE items SET grp = 99, val = val + 1000000 WHERE id = {id}"
+                            ))
+                            .expect("concurrent update base");
+                    }
+                    for id in 200..300i64 {
+                        rt_mut
+                            .execute_query(&format!("DELETE FROM items WHERE id = {id}"))
+                            .expect("concurrent delete base");
+                    }
+                })
+                .expect("spawn mutator"),
+        );
+        for h in handles {
+            h.join().expect("join worker");
+        }
+
+        let store = runtime.db().store();
+        store.wait_for_in_flight_volume_delta("items", std::time::Duration::from_secs(30));
+        let vd = store.volume_delta_telemetry();
+        assert!(
+            vd.off_lock_prepared >= 1 && vd.off_lock_consumed >= 1,
+            "edge 256 MiB budget must still run bounded off-lock sparse delta cleanly: {vd:?}"
+        );
+        drop(store);
+
+        runtime.checkpoint().expect("final edge checkpoint");
+        runtime.graceful_shutdown(true).expect("shutdown edge");
+        drop(runtime);
+
+        let scrub = crate::storage::compact::scrub_paged(&path).expect("scrub edge");
+        assert!(
+            scrub.trees.findings.is_empty(),
+            "{:?}",
+            scrub.trees.findings
+        );
+        assert!(scrub.assets_verified);
+        assert_eq!(scrub.unclassified_pages, 0);
+
+        let reopened = RedDBRuntime::with_options(options).expect("reopen edge");
+        let total = reopened
+            .execute_query("SELECT COUNT(*) AS c FROM items")
+            .expect("count items");
+        assert_eq!(
+            total.result.records[0].get("c"),
+            Some(&Value::Integer(base_rows + 26_000 - 100))
+        );
+        let updated = reopened
+            .execute_query("SELECT COUNT(*) AS c FROM items WHERE grp = 99")
+            .expect("count updated grp");
+        assert_eq!(
+            updated.result.records[0].get("c"),
+            Some(&Value::Integer(200))
+        );
+        let deleted = reopened
+            .execute_query("SELECT id FROM items WHERE id = 250")
+            .expect("check deleted id");
+        assert!(deleted.result.records.is_empty());
+        reopened.graceful_shutdown(true).expect("shutdown reopened");
     }
 }

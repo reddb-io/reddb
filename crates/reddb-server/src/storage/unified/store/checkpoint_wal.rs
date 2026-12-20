@@ -29,7 +29,7 @@ pub(super) struct WalRowReference {
 }
 
 pub(super) struct CheckpointWalRow {
-    collection: String,
+    collection: Arc<str>,
     id: EntityId,
     reference: WalRowReference,
 }
@@ -175,6 +175,7 @@ impl CheckpointWalBatch {
             });
         }
         let mut rows = Vec::with_capacity(pre_refs.len());
+        let collection_arc: Arc<str> = Arc::from(collection);
         for row in pre_refs {
             let offset = action_offset_in_wal
                 .checked_add(row.offset as u64)
@@ -182,7 +183,7 @@ impl CheckpointWalBatch {
                     std::io::Error::new(std::io::ErrorKind::InvalidInput, "WAL row offset overflow")
                 })?;
             rows.push(CheckpointWalRow {
-                collection: collection.to_owned(),
+                collection: Arc::clone(&collection_arc),
                 id: row.entity_id,
                 reference: WalRowReference {
                     generation,
@@ -283,7 +284,7 @@ impl CheckpointWalBatch {
                 return Ok(());
             }
             batch.rows.push(CheckpointWalRow {
-                collection: collection.to_owned(),
+                collection: Arc::from(collection),
                 id,
                 reference: WalRowReference {
                     generation,
@@ -322,13 +323,14 @@ impl CheckpointWalBatch {
 
 #[derive(Default)]
 pub(super) struct WalRowReferences {
-    rows: HashMap<(String, EntityId), WalRowReference>,
+    collections: HashMap<String, HashMap<EntityId, WalRowReference>>,
+    total_rows: usize,
     bytes: usize,
 }
 
 impl WalRowReferences {
     pub(super) fn row_count(&self) -> usize {
-        self.rows.len()
+        self.total_rows
     }
 
     pub(super) fn memory_bytes(&self) -> usize {
@@ -336,31 +338,58 @@ impl WalRowReferences {
     }
 
     pub(super) fn get(&self, collection: &str, id: EntityId) -> Option<WalRowReference> {
-        self.rows.get(&(collection.to_owned(), id)).copied()
+        self.collections.get(collection)?.get(&id).copied()
     }
 
-    pub(super) fn remember(&mut self, batch: CheckpointWalBatch, limit: usize) {
+    /// Record a batch of WAL row proofs. Returns `true` when every row in the
+    /// batch was retained (i.e. not incomplete and no eviction dropped rows
+    /// from the batch).
+    pub(super) fn remember(&mut self, batch: CheckpointWalBatch, limit: usize) -> bool {
         if batch.incomplete || self.bytes > limit {
             *self = Self::default();
-            return;
+            return false;
         }
+        let mut all_retained = true;
         for row in batch.rows {
-            let key = (row.collection, row.id);
-            let cost = key.0.len().saturating_add(192);
+            let cost = row.collection.len().saturating_add(192);
             if cost > limit {
-                self.rows.remove(&key);
-                self.recount();
+                if let Some(bucket) = self.collections.get_mut(row.collection.as_ref()) {
+                    if bucket.remove(&row.id).is_some() {
+                        self.total_rows = self.total_rows.saturating_sub(1);
+                        self.bytes = self.bytes.saturating_sub(cost);
+                        if bucket.is_empty() {
+                            self.collections.remove(row.collection.as_ref());
+                        }
+                    }
+                }
+                all_retained = false;
                 continue;
             }
-            if !self.rows.contains_key(&key) && self.bytes.saturating_add(cost) > limit {
-                self.rows.retain(|(name, _), _| name != &key.0);
-                self.rows.shrink_to_fit();
-                self.recount();
+            let already_present = self
+                .collections
+                .get(row.collection.as_ref())
+                .is_some_and(|bucket| bucket.contains_key(&row.id));
+            if !already_present && self.bytes.saturating_add(cost) > limit {
+                if let Some(evicted) = self.collections.remove(row.collection.as_ref()) {
+                    self.total_rows = self.total_rows.saturating_sub(evicted.len());
+                    self.bytes = self
+                        .bytes
+                        .saturating_sub(evicted.len().saturating_mul(cost));
+                }
                 if self.bytes.saturating_add(cost) > limit {
                     *self = Self::default();
                 }
+                all_retained = false;
             }
-            if let Some(existing) = self.rows.get(&key) {
+            let bucket =
+                if let Some(existing_bucket) = self.collections.get_mut(row.collection.as_ref()) {
+                    existing_bucket
+                } else {
+                    self.collections
+                        .entry(row.collection.to_string())
+                        .or_default()
+                };
+            if let Some(existing) = bucket.get(&row.id) {
                 if existing.generation > row.reference.generation
                     || (existing.generation == row.reference.generation
                         && existing.lane == row.reference.lane
@@ -369,35 +398,362 @@ impl WalRowReferences {
                     continue;
                 }
             }
-            if self.rows.insert(key, row.reference).is_none() {
+            if bucket.insert(row.id, row.reference).is_none() {
+                self.total_rows += 1;
                 self.bytes += cost;
             }
         }
+        all_retained
     }
 
     /// Recovery cut an incomplete frame off the end of the WAL, which starts
     /// a new generation. Every row remembered so far was read from a complete
     /// frame before the cut, and none of them moved.
     pub(super) fn carry_past_tail_cut(&mut self, generation: u64) {
-        for reference in self.rows.values_mut() {
-            reference.generation = generation;
+        for bucket in self.collections.values_mut() {
+            for reference in bucket.values_mut() {
+                reference.generation = generation;
+            }
         }
     }
 
     /// Keep the references of `kept` collections only.
     pub(super) fn retain_collections(&mut self, kept: &std::collections::HashSet<&str>) {
-        self.rows
-            .retain(|(name, _), _| kept.contains(name.as_str()));
-        self.rows.shrink_to_fit();
+        self.collections
+            .retain(|name, _| kept.contains(name.as_str()));
+        self.collections.shrink_to_fit();
         self.recount();
     }
 
     fn recount(&mut self) {
-        self.bytes = self
-            .rows
-            .keys()
-            .map(|(name, _)| name.len().saturating_add(192))
-            .sum();
+        let mut total_rows = 0usize;
+        let mut bytes = 0usize;
+        for (name, bucket) in &self.collections {
+            let count = bucket.len();
+            total_rows += count;
+            bytes += count.saturating_mul(name.len().saturating_add(192));
+        }
+        self.total_rows = total_rows;
+        self.bytes = bytes;
+    }
+}
+
+/// Reusable, buffered WAL reader for sparse checkpoint proof verification.
+///
+/// Opens at most one file handle per active WAL lane and reads sequential
+/// `64 KiB` windows, eliminating per-row `File::open` + `seek` + `read` +
+/// `close` syscalls while preserving exact generation, durable-LSN, CRC32,
+/// and byte-for-byte equality verification.
+pub(super) struct CheckpointWalReader<'a> {
+    store: &'a UnifiedStore,
+    verify_after_read: bool,
+    lanes: [Option<OpenCheckpointWalLane>; reddb_file::MAX_WAL_LANES],
+}
+
+struct OpenCheckpointWalLane {
+    generation: u64,
+    durable_lsn: u64,
+    file: std::fs::File,
+    buf: Vec<u8>,
+    buf_start: u64,
+    buf_len: usize,
+}
+
+const CHECKPOINT_WAL_WINDOW_BYTES: usize = 64 * 1024;
+
+impl<'a> CheckpointWalReader<'a> {
+    pub(super) fn new(store: &'a UnifiedStore, verify_after_read: bool) -> Self {
+        Self {
+            store,
+            verify_after_read,
+            lanes: std::array::from_fn(|_| None),
+        }
+    }
+
+    fn lane_path(&self, lane_id: usize) -> Option<std::path::PathBuf> {
+        let commit = self.store.commit.as_ref()?;
+        let primary = commit.wal_path();
+        if lane_id == 0 {
+            Some(primary.to_path_buf())
+        } else {
+            Some(reddb_file::unified_wal_lane_path(primary, lane_id))
+        }
+    }
+
+    fn ensure_lane(
+        &mut self,
+        lane_id: usize,
+        generation: u64,
+        required_end: u64,
+    ) -> std::io::Result<Option<&mut OpenCheckpointWalLane>> {
+        if lane_id >= self.lanes.len() {
+            return Ok(None);
+        }
+        let needs_refresh = match &self.lanes[lane_id] {
+            Some(open) if open.generation == generation && required_end <= open.durable_lsn => {
+                false
+            }
+            _ => true,
+        };
+        if needs_refresh {
+            let Some(durable_lsn) = self.store.paged_wal_durable_lsn(lane_id, generation) else {
+                self.lanes[lane_id] = None;
+                return Ok(None);
+            };
+            if required_end > durable_lsn {
+                return Ok(None);
+            }
+            let same_gen = self.lanes[lane_id]
+                .as_ref()
+                .is_some_and(|open| open.generation == generation);
+            if same_gen {
+                if let Some(open) = self.lanes[lane_id].as_mut() {
+                    open.durable_lsn = durable_lsn;
+                }
+            } else {
+                let Some(path) = self.lane_path(lane_id) else {
+                    return Ok(None);
+                };
+                let file = match std::fs::File::open(&path) {
+                    Ok(file) => file,
+                    Err(err) if self.verify_after_read => {
+                        if self
+                            .store
+                            .paged_wal_durable_lsn(lane_id, generation)
+                            .is_none()
+                        {
+                            return Ok(None);
+                        }
+                        return Err(err);
+                    }
+                    Err(err) => return Err(err),
+                };
+                self.lanes[lane_id] = Some(OpenCheckpointWalLane {
+                    generation,
+                    durable_lsn,
+                    file,
+                    buf: vec![0u8; CHECKPOINT_WAL_WINDOW_BYTES],
+                    buf_start: 0,
+                    buf_len: 0,
+                });
+            }
+        }
+        Ok(self.lanes[lane_id].as_mut())
+    }
+
+    fn check_post_read_generation(&self, lane_id: usize, generation: u64, end: u64) -> bool {
+        if !self.verify_after_read {
+            return true;
+        }
+        self.store
+            .paged_wal_durable_lsn(lane_id, generation)
+            .is_some_and(|lsn| end <= lsn)
+    }
+
+    pub(super) fn checkpoint_row_matches(
+        &mut self,
+        reference: WalRowReference,
+        expected: &[u8],
+    ) -> std::io::Result<bool> {
+        use std::io::{Read, Seek, SeekFrom};
+
+        let len = reference.length as usize;
+        if expected.len() != len {
+            return Ok(false);
+        }
+        let end = reference
+            .offset
+            .checked_add(u64::from(reference.length))
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "WAL proof offset overflow")
+            })?;
+        let lane_id = reference.lane as usize;
+        let verify_after_read = self.verify_after_read;
+
+        if len <= CHECKPOINT_WAL_WINDOW_BYTES {
+            let (checksum_ok, bytes_match, truncated) = {
+                let Some(open) = self.ensure_lane(lane_id, reference.generation, end)? else {
+                    return Ok(false);
+                };
+                let window_end = open.buf_start.saturating_add(open.buf_len as u64);
+                let in_window =
+                    open.buf_len > 0 && reference.offset >= open.buf_start && end <= window_end;
+                let mut truncated = false;
+                if !in_window {
+                    let available = open.durable_lsn.saturating_sub(reference.offset);
+                    let to_read = (available.min(CHECKPOINT_WAL_WINDOW_BYTES as u64)) as usize;
+                    if to_read < len {
+                        return Ok(false);
+                    }
+                    open.file.seek(SeekFrom::Start(reference.offset))?;
+                    match open.file.read_exact(&mut open.buf[..to_read]) {
+                        Ok(()) => {
+                            open.buf_start = reference.offset;
+                            open.buf_len = to_read;
+                        }
+                        Err(err)
+                            if verify_after_read
+                                && err.kind() == std::io::ErrorKind::UnexpectedEof =>
+                        {
+                            open.buf_len = 0;
+                            truncated = true;
+                        }
+                        Err(err) => {
+                            open.buf_len = 0;
+                            return Err(err);
+                        }
+                    }
+                }
+                if truncated {
+                    (false, false, true)
+                } else {
+                    let rel = (reference.offset - open.buf_start) as usize;
+                    let slice = &open.buf[rel..rel + len];
+                    let checksum_ok = crc32fast::hash(slice) == reference.checksum;
+                    let bytes_match = checksum_ok && slice == expected;
+                    (checksum_ok, bytes_match, false)
+                }
+            };
+            if truncated {
+                if !self.check_post_read_generation(lane_id, reference.generation, end) {
+                    self.lanes[lane_id] = None;
+                    return Ok(false);
+                }
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "WAL record truncated while verifying checkpoint proof",
+                ));
+            }
+            if !self.check_post_read_generation(lane_id, reference.generation, end) {
+                self.lanes[lane_id] = None;
+                return Ok(false);
+            }
+            if !checksum_ok {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "checkpoint WAL proof checksum mismatch",
+                ));
+            }
+            return Ok(bytes_match);
+        }
+
+        // Streaming path for records larger than 64 KiB using the already-open file handle.
+        let (checksum_ok, bytes_match, truncated) = {
+            let Some(open) = self.ensure_lane(lane_id, reference.generation, end)? else {
+                return Ok(false);
+            };
+            open.file.seek(SeekFrom::Start(reference.offset))?;
+            let mut buffer = [0u8; 16 * 1024];
+            let mut checksum = crc32fast::Hasher::new();
+            let mut remaining = len;
+            let mut position = 0usize;
+            let mut matches = true;
+            let mut truncated = false;
+            while remaining != 0 {
+                let chunk_len = remaining.min(buffer.len());
+                let chunk = &mut buffer[..chunk_len];
+                match open.file.read_exact(chunk) {
+                    Ok(()) => {}
+                    Err(err)
+                        if verify_after_read && err.kind() == std::io::ErrorKind::UnexpectedEof =>
+                    {
+                        truncated = true;
+                        break;
+                    }
+                    Err(err) => return Err(err),
+                }
+                checksum.update(chunk);
+                matches &= chunk == &expected[position..position + chunk_len];
+                position += chunk_len;
+                remaining -= chunk_len;
+            }
+            if truncated {
+                (false, false, true)
+            } else {
+                (checksum.finalize() == reference.checksum, matches, false)
+            }
+        };
+        if truncated {
+            if !self.check_post_read_generation(lane_id, reference.generation, end) {
+                self.lanes[lane_id] = None;
+                return Ok(false);
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "WAL record truncated while verifying large checkpoint proof",
+            ));
+        }
+        if !self.check_post_read_generation(lane_id, reference.generation, end) {
+            self.lanes[lane_id] = None;
+            return Ok(false);
+        }
+        if !checksum_ok {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "checkpoint WAL proof checksum mismatch",
+            ));
+        }
+        Ok(bytes_match)
+    }
+
+    pub(super) fn checkpoint_row_bytes(
+        &mut self,
+        reference: WalRowReference,
+    ) -> std::io::Result<Vec<u8>> {
+        use std::io::{Read, Seek, SeekFrom};
+
+        let len = reference.length as usize;
+        let end = reference
+            .offset
+            .checked_add(u64::from(reference.length))
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "WAL proof offset overflow")
+            })?;
+        let lane_id = reference.lane as usize;
+        let Some(open) = self.ensure_lane(lane_id, reference.generation, end)? else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "checkpoint WAL reference changed during projection",
+            ));
+        };
+        if len <= CHECKPOINT_WAL_WINDOW_BYTES {
+            let window_end = open.buf_start.saturating_add(open.buf_len as u64);
+            let in_window =
+                open.buf_len > 0 && reference.offset >= open.buf_start && end <= window_end;
+            if !in_window {
+                let available = open.durable_lsn.saturating_sub(reference.offset);
+                let to_read = (available.min(CHECKPOINT_WAL_WINDOW_BYTES as u64)) as usize;
+                if to_read < len {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "checkpoint WAL reference changed during projection",
+                    ));
+                }
+                open.file.seek(SeekFrom::Start(reference.offset))?;
+                open.file.read_exact(&mut open.buf[..to_read])?;
+                open.buf_start = reference.offset;
+                open.buf_len = to_read;
+            }
+            let rel = (reference.offset - open.buf_start) as usize;
+            let slice = &open.buf[rel..rel + len];
+            if crc32fast::hash(slice) != reference.checksum {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "checkpoint WAL proof checksum mismatch",
+                ));
+            }
+            return Ok(slice.to_vec());
+        }
+        open.file.seek(SeekFrom::Start(reference.offset))?;
+        let mut bytes = vec![0u8; len];
+        open.file.read_exact(&mut bytes)?;
+        if crc32fast::hash(&bytes) != reference.checksum {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "checkpoint WAL proof checksum mismatch",
+            ));
+        }
+        Ok(bytes)
     }
 }
 
@@ -700,7 +1056,7 @@ mod tests {
 
             fn remember(&mut self, batch: CheckpointWalBatch) {
                 for row in batch.rows {
-                    let key = (row.collection, row.id);
+                    let key = (row.collection.to_string(), row.id);
                     if let Some(existing) = self.rows.get(&key) {
                         match self.mode {
                             BuggyRememberMode::ReversedOrdering => {
@@ -1079,7 +1435,7 @@ mod tests {
                         let ref_a = batch_a_full
                             .rows
                             .iter()
-                            .find(|r| r.collection == "rows" && r.id == target_id)
+                            .find(|r| r.collection.as_ref() == "rows" && r.id == target_id)
                             .expect("rows ref A")
                             .reference;
 
@@ -1531,5 +1887,177 @@ mod tests {
                 assert_eq!(fast.reference.plain_record, legacy.reference.plain_record);
             }
         }
+    }
+
+    #[test]
+    fn checkpoint_wal_reader_handles_sequential_window_rotation_oversized_and_crc_mismatch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("wal_reader.rdb");
+        let config = UnifiedStoreConfig {
+            durability_mode: crate::api::DurabilityMode::WalDurableGrouped,
+            wal_lanes: Some(2),
+            ..UnifiedStoreConfig::default()
+        };
+        let store = UnifiedStore::open_with_config(&path, config).expect("open store");
+        store.create_collection("rows").expect("create rows");
+        let commit = store.commit.as_ref().expect("commit coordinator");
+
+        // 1. Append >128 KiB of incompressible records (spanning multiple 64 KiB
+        //    reader windows) plus one oversized record (> 64 KiB) to test both
+        //    sliding-window and direct-stream paths.
+        let mut prng: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_ascii = |len: usize| -> String {
+            let mut out = String::with_capacity(len);
+            for _ in 0..len {
+                prng ^= prng << 13;
+                prng ^= prng >> 7;
+                prng ^= prng << 17;
+                out.push((b'!' + (prng % 90) as u8) as char);
+            }
+            out
+        };
+        let mut expected_rows: Vec<(WalRowReference, Vec<u8>)> = Vec::new();
+        for id in 1..=360u64 {
+            let mut entity = UnifiedEntity::table_row(EntityId::new(id), "rows", id, vec![]);
+            entity.data = EntityData::Row(RowData::with_names(
+                vec![
+                    Value::Integer(id as i64),
+                    Value::Text(Arc::from(format!("payload-{id:04}-{}", next_ascii(440)))),
+                ],
+                vec!["id".into(), "body".into()],
+            ));
+            let record =
+                UnifiedStore::serialize_entity_record(&entity, None, store.format_version());
+            let batch = commit
+                .append_checkpoint_actions(&[StoreWalAction::UpsertEntityRecord {
+                    collection: "rows".into(),
+                    record: record.clone(),
+                }])
+                .expect("append row");
+            expected_rows.push((batch.rows[0].reference, record));
+        }
+        assert!(
+            expected_rows
+                .iter()
+                .map(|(r, _)| r.offset)
+                .max()
+                .unwrap_or(0)
+                > CHECKPOINT_WAL_WINDOW_BYTES as u64,
+            "expected multi-window WAL span > 64 KiB"
+        );
+
+        // Oversized record (> CHECKPOINT_WAL_WINDOW_BYTES = 64 KiB).
+        let big_payload = next_ascii(90_000);
+        let mut big_entity = UnifiedEntity::table_row(EntityId::new(999), "rows", 999, vec![]);
+        big_entity.data = EntityData::Row(RowData::with_names(
+            vec![Value::Integer(999), Value::Text(Arc::from(big_payload))],
+            vec!["id".into(), "body".into()],
+        ));
+        let big_record =
+            UnifiedStore::serialize_entity_record(&big_entity, None, store.format_version());
+        assert!(
+            big_record.len() > CHECKPOINT_WAL_WINDOW_BYTES,
+            "expected oversized record > 64 KiB, got {} bytes",
+            big_record.len()
+        );
+        let big_batch = commit
+            .append_checkpoint_actions(&[StoreWalAction::UpsertEntityRecord {
+                collection: "rows".into(),
+                record: big_record.clone(),
+            }])
+            .expect("append big row");
+        let big_ref = big_batch.rows[0].reference;
+        commit.force_sync().expect("force sync");
+
+        // Verify both in-lock (`verify_after_read=false`) and off-lock (`true`) readers:
+        // sequential, reverse/out-of-order, oversized, wrong bytes, and bad CRC.
+        for verify_after_read in [false, true] {
+            let mut reader = CheckpointWalReader::new(&store, verify_after_read);
+            for (reference, bytes) in &expected_rows {
+                assert!(
+                    reader
+                        .checkpoint_row_matches(*reference, bytes)
+                        .expect("sequential match"),
+                    "sequential match failed (verify_after_read={verify_after_read})"
+                );
+            }
+            for (reference, bytes) in expected_rows.iter().rev().take(64) {
+                assert!(
+                    reader
+                        .checkpoint_row_matches(*reference, bytes)
+                        .expect("reverse match"),
+                    "reverse match failed"
+                );
+                assert_eq!(
+                    reader
+                        .checkpoint_row_bytes(*reference)
+                        .expect("checkpoint_row_bytes"),
+                    *bytes
+                );
+            }
+            assert!(reader
+                .checkpoint_row_matches(big_ref, &big_record)
+                .expect("oversized match"));
+            assert_eq!(
+                reader
+                    .checkpoint_row_bytes(big_ref)
+                    .expect("oversized bytes"),
+                big_record
+            );
+
+            // Mutated expected bytes must return Ok(false) (not panic/accept).
+            let mut wrong = expected_rows[0].1.clone();
+            wrong[0] ^= 0xff;
+            assert!(!reader
+                .checkpoint_row_matches(expected_rows[0].0, &wrong)
+                .expect("mismatch returns Ok(false)"));
+
+            // Corrupt checksum in reference must fail closed with InvalidData.
+            let mut bad_crc = expected_rows[0].0;
+            bad_crc.checksum ^= 0xdead_beef;
+            let err = reader
+                .checkpoint_row_matches(bad_crc, &expected_rows[0].1)
+                .expect_err("bad checksum must error");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        }
+
+        // 2. Truncate / rotate WAL generation and verify reader rejects stale
+        //    generation cleanly AND re-opens the rotated WAL for new generation!
+        let mut reader = CheckpointWalReader::new(&store, true);
+        assert!(reader
+            .checkpoint_row_matches(expected_rows[0].0, &expected_rows[0].1)
+            .expect("pre-rotation match"));
+        commit.truncate().expect("rotate WAL generation");
+        assert!(
+            !reader
+                .checkpoint_row_matches(expected_rows[0].0, &expected_rows[0].1)
+                .expect("stale generation returns Ok(false)"),
+            "reader must reject stale WAL generation after rotation"
+        );
+
+        // Append fresh row in the new generation and verify the SAME reader
+        // transparently re-opens the rotated WAL file and matches it.
+        let mut fresh_entity = UnifiedEntity::table_row(EntityId::new(1001), "rows", 1001, vec![]);
+        fresh_entity.data = EntityData::Row(RowData::with_names(
+            vec![Value::Integer(1001), Value::Text(Arc::from("after-rotate"))],
+            vec!["id".into(), "body".into()],
+        ));
+        let fresh_record =
+            UnifiedStore::serialize_entity_record(&fresh_entity, None, store.format_version());
+        let fresh_batch = commit
+            .append_checkpoint_actions(&[StoreWalAction::UpsertEntityRecord {
+                collection: "rows".into(),
+                record: fresh_record.clone(),
+            }])
+            .expect("append post-rotation row");
+        commit.force_sync().expect("sync post-rotation row");
+        let fresh_ref = fresh_batch.rows[0].reference;
+        assert!(fresh_ref.generation > expected_rows[0].0.generation);
+        assert!(
+            reader
+                .checkpoint_row_matches(fresh_ref, &fresh_record)
+                .expect("post-rotation match"),
+            "reader must re-open WAL cleanly after generation rotation"
+        );
     }
 }

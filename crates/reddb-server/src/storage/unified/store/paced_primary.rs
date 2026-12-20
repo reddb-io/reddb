@@ -136,11 +136,19 @@ pub(super) struct PreparedCollection {
 
 pub(crate) struct PreparedPrimary {
     collections: HashMap<String, PreparedCollection>,
+    sparse_deltas: HashMap<String, super::super::checkpoint_cold_append::PreparedSparseDelta>,
 }
 
 impl PreparedPrimary {
     pub(super) fn get(&self, collection: &str) -> Option<&PreparedCollection> {
         self.collections.get(collection)
+    }
+
+    pub(super) fn sparse_delta(
+        &self,
+        collection: &str,
+    ) -> Option<&super::super::checkpoint_cold_append::PreparedSparseDelta> {
+        self.sparse_deltas.get(collection)
     }
 }
 
@@ -602,7 +610,7 @@ impl PreparedCollection {
 
         // Validate posting plan against staged index trees BEFORE mutating any
         // tree; any discrepancy cleanly falls back to `checkpoint_key_indices`.
-        if can_reuse_key_index && !postings.changes.is_empty() && !postings.matches_its_trees()? {
+        if can_reuse_key_index && !postings.is_empty() && !postings.matches_its_trees()? {
             can_reuse_key_index = false;
         }
 
@@ -638,7 +646,7 @@ impl PreparedCollection {
         }
 
         let key_index = if can_reuse_key_index {
-            if !postings.changes.is_empty() {
+            if !postings.is_empty() {
                 let _ = postings.apply(false)?;
             }
             self.key_index
@@ -1007,10 +1015,7 @@ impl PreparedCollection {
                 return Ok(false);
             }
 
-            if can_reuse_key_index
-                && !postings.changes.is_empty()
-                && !postings.matches_its_trees()?
-            {
+            if can_reuse_key_index && !postings.is_empty() && !postings.matches_its_trees()? {
                 can_reuse_key_index = false;
             }
 
@@ -1020,7 +1025,7 @@ impl PreparedCollection {
             // Apply staged index postings in lockstep (or drop stale staged
             // indexes so final checkpoint rebuilds them cleanly if mismatch).
             if can_reuse_key_index {
-                if !postings.changes.is_empty() {
+                if !postings.is_empty() {
                     store.apply_staged_postings_catchup(postings)?;
                 }
             } else {
@@ -1117,7 +1122,13 @@ impl UnifiedStore {
 
         // Phase 1 (T0): brief metadata-only snapshot under `vault_publication_lock`.
         // Zero row iteration and zero serialization while holding the fence.
-        let (candidates, t0_excluded, t0_pending_vault, t0_untracked_visibility_revision) = {
+        let (
+            candidates,
+            sparse_delta_candidates,
+            t0_excluded,
+            t0_pending_vault,
+            t0_untracked_visibility_revision,
+        ) = {
             let _publication = self.vault_publication_lock.lock();
             let capabilities = pager
                 .header()
@@ -1145,6 +1156,7 @@ impl UnifiedStore {
             let mut names = self.list_collections();
             names.sort_unstable();
             let mut chosen = Vec::new();
+            let mut sparse_candidates = Vec::new();
             for name in names {
                 let Some(manager) = self.get_collection(&name) else {
                     continue;
@@ -1164,13 +1176,20 @@ impl UnifiedStore {
                     .map_or(&[][..], |v| v.segments.as_slice());
                 // Copying a collection in durable batches is the expensive way
                 // to publish it. Leave to the incremental checkpoint every
-                // delta it is certain to have the means to apply; anything else
-                // is staged off-lock so publishing it does not stall writers.
+                // delta it is certain to have the means to apply — while still
+                // pre-verifying and pre-sorting eligible cold deltas off-lock
+                // (`M-14` `c3`) so the final publication fence only applies
+                // validated images and sorted postings.
                 let reason = match manager.checkpoint_mutations_since(before) {
                     None => "the mutation journal no longer reaches the previous checkpoint",
                     Some(ids) if ids.len() <= CHECKPOINT_BATCH_ROWS => continue,
                     Some(ids) => match self.delta_not_ready(&name, &manager, &ids) {
-                        None => continue,
+                        None => {
+                            if manager.has_backing() {
+                                sparse_candidates.push((name, manager));
+                            }
+                            continue;
+                        }
                         Some(reason) => reason,
                     },
                 };
@@ -1224,13 +1243,19 @@ impl UnifiedStore {
                     _staging_first_pub_guard: staging_first_pub_guard,
                 });
             }
-            (chosen, excluded, pending, untracked_visibility_revision)
+            (
+                chosen,
+                sparse_candidates,
+                excluded,
+                pending,
+                untracked_visibility_revision,
+            )
         };
 
-        if candidates.is_empty() {
+        if candidates.is_empty() && sparse_delta_candidates.is_empty() {
             return Ok(None);
         }
-        {
+        if !candidates.is_empty() {
             let mut t = self.paced_primary_telemetry.lock();
             t.eligible = t.eligible.saturating_add(candidates.len() as u64);
         }
@@ -1256,11 +1281,21 @@ impl UnifiedStore {
             }
         }
 
-        if prepared_collections.is_empty() {
+        // Phase 2b (`M-14` `c3`): pre-verify WAL images and pre-sort/probe
+        // index postings off-lock for eligible published sparse deltas.
+        let mut prepared_sparse_deltas = HashMap::with_capacity(sparse_delta_candidates.len());
+        for (name, manager) in sparse_delta_candidates {
+            if let Some(delta) = self.prepare_sparse_cold_delta(&name, &manager, budget)? {
+                prepared_sparse_deltas.insert(name, delta);
+            }
+        }
+
+        if prepared_collections.is_empty() && prepared_sparse_deltas.is_empty() {
             Ok(None)
         } else {
             Ok(Some(PreparedPrimary {
                 collections: prepared_collections,
+                sparse_deltas: prepared_sparse_deltas,
             }))
         }
     }
@@ -1968,15 +2003,10 @@ impl UnifiedStore {
     }
 
     fn apply_staged_postings_catchup(&self, postings: PostingPlan<'_>) -> Result<(), StoreError> {
-        if postings.changes.is_empty() {
+        if postings.is_empty() {
             return Ok(());
         }
-        let mut touched: Vec<Arc<BTree>> = Vec::new();
-        for (tree, _, _) in &postings.changes {
-            if !touched.iter().any(|existing| Arc::ptr_eq(existing, tree)) {
-                touched.push(Arc::clone(tree));
-            }
-        }
+        let touched: Vec<Arc<BTree>> = postings.trees().into_iter().map(Arc::clone).collect();
         let _publication = self.vault_publication_lock.lock();
         let pager = self.pager.as_ref().expect("paged checkpoint");
         let _ownership = pager.lock_ownership_mutations();

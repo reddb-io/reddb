@@ -1735,6 +1735,7 @@ impl UnifiedStore {
             volume_checkpoint_ms: std::sync::atomic::AtomicU64::new(0),
             volume_warned_ms: std::sync::atomic::AtomicU64::new(0),
             first_publications: Arc::new(parking_lot::Mutex::default()),
+            volume_deltas: Arc::new(super::checkpoint_delta::VolumeDeltaCoordinator::default()),
             paced_primary_telemetry: parking_lot::Mutex::default(),
             checkpoint_durable_rows: RwLock::new(super::checkpoint_delta::DurableRows::default()),
             reader_deferrals: super::checkpoint_delta::ReaderDeferrals::default(),
@@ -2001,6 +2002,7 @@ impl UnifiedStore {
             volume_checkpoint_ms: std::sync::atomic::AtomicU64::new(0),
             volume_warned_ms: std::sync::atomic::AtomicU64::new(0),
             first_publications: Arc::new(parking_lot::Mutex::default()),
+            volume_deltas: Arc::new(super::checkpoint_delta::VolumeDeltaCoordinator::default()),
             paced_primary_telemetry: parking_lot::Mutex::default(),
             checkpoint_durable_rows: RwLock::new(super::checkpoint_delta::DurableRows::default()),
             reader_deferrals: super::checkpoint_delta::ReaderDeferrals::default(),
@@ -2148,6 +2150,7 @@ impl UnifiedStore {
                                 tree,
                                 previous,
                                 &mut current,
+                                None,
                                 None,
                             )?;
                         }
@@ -3769,6 +3772,7 @@ impl UnifiedStore {
                     && previous.manager.ptr_eq(&version.manager)
                     && previous.format_version == version.format_version
                 {
+                    let prepared_delta = prepared.and_then(|p| p.sparse_delta(name));
                     let mut sparse = self.sparse_checkpoint_tree(
                         name,
                         manager,
@@ -3776,6 +3780,7 @@ impl UnifiedStore {
                         previous,
                         &mut version,
                         backing_wait(),
+                        prepared_delta,
                     )?;
                     // A reader that left between the delta's wait and the
                     // question why it gave up leaves the delta possible now.
@@ -3792,6 +3797,7 @@ impl UnifiedStore {
                                     previous,
                                     &mut version,
                                     backing_wait(),
+                                    prepared_delta,
                                 )?;
                             } else {
                                 super::checkpoint_delta::refuse(declined);
