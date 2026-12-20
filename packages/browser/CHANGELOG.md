@@ -1,5 +1,11 @@
 # @reddb-io/browser
 
+## 1.62.14
+
+### Patch Changes
+
+- [#3607](https://github.com/reddb-io/reddb/pull/3607) [`b0c9bc9`](https://github.com/reddb-io/reddb/commit/b0c9bc9e6561471d5b478b2c65be4f7c7adee634) Thanks [@filipeforattini](https://github.com/filipeforattini)! - Restore the WebAssembly build by checking the hash index posting list size against the target platform layout.
+
 ## 1.62.13
 
 ## 1.62.12
