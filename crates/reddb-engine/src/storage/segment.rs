@@ -1060,9 +1060,10 @@ impl GrowingSegment {
         }
         self.checkpoint_latest_mutations
             .insert(id, self.checkpoint_revision);
-        if self.checkpoint_mutations.len() == 2 * CHECKPOINT_MUTATIONS_MAX {
+        if self.checkpoint_mutations.len() >= 2 * CHECKPOINT_MUTATIONS_MAX - 1 {
             // Stale duplicate entries do not spend the distinct-ID budget.
-            // Compact at most once per bound's worth of further mutations.
+            // Compact before reaching `2 * CHECKPOINT_MUTATIONS_MAX` so the
+            // ring buffer never doubles past `2 * CHECKPOINT_MUTATIONS_MAX`.
             self.checkpoint_mutations.retain(|(revision, previous)| {
                 self.checkpoint_latest_mutations.get(previous) == Some(revision)
             });
@@ -3719,7 +3720,16 @@ mod tests {
             "recent baselines must retain a complete proof"
         );
         assert!(segment.checkpoint_mutations_since(now + 1).is_none());
-        assert!(segment.checkpoint_tracking_bytes() <= 1024 * 1024);
+        // Worst-case memory scales linearly with `CHECKPOINT_MUTATIONS_MAX`:
+        // `<= 2 * MAX` VecDeque entries (16 B) plus a power-of-two HashMap
+        // table (`< 2 * MAX` slots * 32 B) = `<= 96 B` per distinct dirty ID
+        // (`1.5 MiB` at `CHECKPOINT_MUTATIONS_MAX = 16_384`).
+        let bound_bytes = CHECKPOINT_MUTATIONS_MAX * 96;
+        assert!(
+            segment.checkpoint_tracking_bytes() <= bound_bytes,
+            "checkpoint_tracking_bytes {} exceeded bound {bound_bytes}",
+            segment.checkpoint_tracking_bytes()
+        );
     }
 
     #[test]

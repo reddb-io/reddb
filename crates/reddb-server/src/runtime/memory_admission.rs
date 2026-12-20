@@ -642,7 +642,7 @@ impl crate::RedDBRuntime {
                 >= threshold
         });
         // By volume too: see `collection_outgrowing_its_delta`.
-        let outgrowing = if memory || boundary == CheckpointBoundary::Growth {
+        let mut outgrowing = if memory || boundary == CheckpointBoundary::Growth {
             None
         } else {
             store.collection_outgrowing_its_delta()
@@ -652,15 +652,20 @@ impl crate::RedDBRuntime {
         }
         // Never wait while a caller may hold row/index locks. A competing
         // publisher can complete first; ordinary admission remains authoritative.
+        // If `outgrowing` is a first-publication trigger, dropping it without
+        // `mark_started()` records bounded busy backoff instead of a 30s lockout.
         let Some(_publication) = store.vault_publication_lock.try_lock() else {
             return Ok(());
         };
-        match (&outgrowing, threshold) {
-            (Some(collection), _) => {
+        if let Some(trigger) = outgrowing.as_mut() {
+            trigger.mark_started();
+        }
+        match (outgrowing.as_ref(), threshold) {
+            (Some(trigger), _) => {
                 if let Some(seconds_apart) = store.note_volume_checkpoint() {
                     tracing::warn!(
                         target: "reddb::checkpoint",
-                        collection = %collection,
+                        collection = %trigger.collection,
                         seconds_apart,
                         "checkpoints by write volume are close together"
                     );
@@ -2178,5 +2183,100 @@ mod tests {
         let _reservation = runtime
             .admit_non_evictable_growth(MemoryPool::SegmentArena, "small growth", 1)
             .expect("small growth still fits after reclamation");
+    }
+
+    #[test]
+    fn b35c_first_publication_try_lock_miss_recovers_after_backoff_without_30s_stall() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut options = RedDBOptions::persistent(dir.path().join("first_pub_hysteresis.rdb"))
+            .with_memory_budget(256 * 1024 * 1024)
+            .with_bounded_disk_residency(true)
+            .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
+        options.group_commit.window_us_override = Some(0);
+        let runtime = RedDBRuntime::with_options(options).expect("runtime");
+        runtime
+            .execute_query("CREATE TABLE big_unbacked (id INTEGER PRIMARY KEY, v INTEGER)")
+            .expect("create table");
+        let store = runtime.db().store();
+        let manager = store.get_collection("big_unbacked").expect("collection");
+
+        // Populate just past `MAINTENANCE_PACED_FROM_ROWS` (32_768) directly in
+        // memory so the collection is eligible for first publication with no base.
+        let rows = 33_000u64;
+        let schema = manager.column_schema();
+        let mut batch = Vec::with_capacity(rows as usize);
+        for i in 1..=rows {
+            let mut entity = UnifiedEntity::new(
+                crate::storage::EntityId::new(1000 + i),
+                crate::storage::EntityKind::TableRow {
+                    table: std::sync::Arc::from("big_unbacked"),
+                    row_id: i,
+                },
+                crate::storage::EntityData::Row(crate::storage::RowData {
+                    columns: vec![Value::Integer(i as i64), Value::Integer((i % 97) as i64)],
+                    named: None,
+                    schema: schema.clone(),
+                }),
+            );
+            entity.xmin = 1;
+            entity.set_logical_id(entity.id);
+            batch.push(entity);
+        }
+        manager.bulk_insert(batch).expect("seed unbacked rows");
+        assert!(
+            !manager.has_backing(),
+            "collection must start without paged backing"
+        );
+
+        // Hold `vault_publication_lock` from a peer thread so `try_lock()` inside
+        // `checkpoint_before_statement` misses on the very first trigger.
+        let hold_store = std::sync::Arc::clone(&store);
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _guard = hold_store.vault_publication_lock.lock();
+            locked_tx.send(()).expect("signal locked");
+            release_rx.recv().expect("wait release");
+        });
+        locked_rx.recv().expect("holder acquired lock");
+
+        runtime
+            .checkpoint_before_statement()
+            .expect("contended check returns Ok");
+        let after_busy = store.first_publication_telemetry();
+        assert_eq!(after_busy.asked, 1);
+        assert_eq!(after_busy.busy, 1);
+        assert_eq!(after_busy.installed, 0);
+        assert!(!manager.has_backing());
+
+        // Immediate retry inside the 50 ms hysteresis window must NOT hot-spin.
+        std::thread::sleep(std::time::Duration::from_millis(8));
+        runtime
+            .checkpoint_before_statement()
+            .expect("backoff suppresses immediate retry");
+        let during_backoff = store.first_publication_telemetry();
+        assert_eq!(
+            during_backoff.asked, 1,
+            "must not spin during busy backoff window"
+        );
+        assert_eq!(during_backoff.busy, 1);
+
+        // Release `vault_publication_lock`, wait past the 50 ms backoff, and verify
+        // first publication installs cleanly (instead of waiting 30 seconds!).
+        release_tx.send(()).expect("release holder");
+        holder.join().expect("join holder");
+        std::thread::sleep(std::time::Duration::from_millis(65));
+
+        runtime
+            .checkpoint_before_statement()
+            .expect("post-backoff first publication");
+        let after_install = store.first_publication_telemetry();
+        assert_eq!(after_install.asked, 2);
+        assert_eq!(after_install.busy, 1);
+        assert_eq!(after_install.installed, 1);
+        assert!(
+            manager.has_backing(),
+            "first publication must install backing after bounded backoff instead of 30s stall"
+        );
     }
 }

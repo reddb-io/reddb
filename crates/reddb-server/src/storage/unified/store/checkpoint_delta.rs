@@ -340,6 +340,170 @@ const ROW_REFERENCES_FLOOR_BYTES: usize =
 /// at most one a minute.
 const VOLUME_CHECKPOINT_WARNING_MS: u64 = 30_000;
 const VOLUME_WARNING_EVERY_MS: u64 = 60_000;
+/// Exponential retry backoff when a first-publication volume checkpoint misses
+/// `vault_publication_lock.try_lock()`: starts at 50 ms and caps at 500 ms so
+/// concurrent writers never spin hot yet never stay locked out for 30 s on a
+/// single contended tick (`B-35c`).
+const FIRST_PUBLICATION_BUSY_BACKOFF_BASE_MS: u64 = 50;
+const FIRST_PUBLICATION_BUSY_BACKOFF_MAX_MS: u64 = 500;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct FirstPublicationTelemetry {
+    pub asked: u64,
+    pub busy: u64,
+    pub installed: u64,
+}
+
+#[derive(Debug, Default)]
+struct FirstPublicationState {
+    attempts: u8,
+    last_attempt_ms: u64,
+    busy_misses: u32,
+    next_retry_after_ms: u64,
+    in_flight: bool,
+}
+
+#[derive(Debug, Default)]
+pub(in crate::storage::unified) struct FirstPublicationTracker {
+    collections: HashMap<String, FirstPublicationState>,
+    telemetry: FirstPublicationTelemetry,
+}
+
+impl FirstPublicationTracker {
+    fn busy_backoff_ms(busy_misses: u32) -> u64 {
+        let shift = busy_misses.saturating_sub(1).min(4);
+        FIRST_PUBLICATION_BUSY_BACKOFF_BASE_MS
+            .saturating_mul(1u64 << shift)
+            .min(FIRST_PUBLICATION_BUSY_BACKOFF_MAX_MS)
+    }
+
+    /// Claim a single-flight first-publication slot if the collection is
+    /// eligible at `now_ms` (neither at its 2-attempt / 30 s cap, nor already
+    /// in flight, nor inside a busy-lock hysteresis backoff window).
+    fn try_claim(&mut self, collection: &str, now_ms: u64) -> Option<(u8, u32)> {
+        let state = self.collections.entry(collection.to_owned()).or_default();
+        if state.in_flight
+            || state.attempts >= 2
+            || (state.attempts > 0
+                && now_ms.saturating_sub(state.last_attempt_ms) < VOLUME_CHECKPOINT_WARNING_MS)
+            || now_ms < state.next_retry_after_ms
+        {
+            return None;
+        }
+        state.in_flight = true;
+        self.telemetry.asked += 1;
+        Some((state.attempts, state.busy_misses))
+    }
+
+    /// Release an unstarted claim after `vault_publication_lock.try_lock()`
+    /// returned `None`: does NOT consume one of the 2 real checkpoint attempts
+    /// and schedules bounded exponential retry hysteresis.
+    fn note_busy(&mut self, collection: &str, now_ms: u64) -> (u32, u64) {
+        let state = self.collections.entry(collection.to_owned()).or_default();
+        state.in_flight = false;
+        state.busy_misses = state.busy_misses.saturating_add(1);
+        let backoff_ms = Self::busy_backoff_ms(state.busy_misses);
+        state.next_retry_after_ms = now_ms.saturating_add(backoff_ms);
+        self.telemetry.busy += 1;
+        (state.busy_misses, backoff_ms)
+    }
+
+    /// Record that `vault_publication_lock` was acquired and the real
+    /// first-publication checkpoint attempt is now executing.
+    fn note_started(&mut self, collection: &str, now_ms: u64) -> u8 {
+        let state = self.collections.entry(collection.to_owned()).or_default();
+        state.attempts = state.attempts.saturating_add(1);
+        state.last_attempt_ms = now_ms;
+        state.busy_misses = 0;
+        state.next_retry_after_ms = 0;
+        state.attempts
+    }
+
+    /// Release the in-flight claim after the checkpoint finishes (or unwinds).
+    fn note_finished(&mut self, collection: &str, installed: bool) -> FirstPublicationTelemetry {
+        if let Some(state) = self.collections.get_mut(collection) {
+            state.in_flight = false;
+        }
+        if installed {
+            self.telemetry.installed += 1;
+        }
+        self.telemetry
+    }
+}
+
+/// RAII trigger returned by [`UnifiedStore::collection_outgrowing_its_delta`].
+///
+/// For first-publication triggers, ensures single-flight accounting cannot leak
+/// on early returns or panics: dropping without [`Self::mark_started`] records
+/// a `busy` backoff miss without consuming the 2-attempt / 30 s budget;
+/// dropping after [`Self::mark_started`] clears `in_flight` and records whether
+/// paged backing was installed.
+pub(crate) struct VolumeCheckpointTrigger<'a> {
+    store: &'a UnifiedStore,
+    pub collection: String,
+    pub first_publication: bool,
+    started: bool,
+}
+
+impl VolumeCheckpointTrigger<'_> {
+    pub(crate) fn mark_started(&mut self) {
+        if !self.first_publication || self.started {
+            return;
+        }
+        self.started = true;
+        let now = crate::utils::now_unix_millis();
+        let attempt = self
+            .store
+            .first_publications
+            .lock()
+            .note_started(&self.collection, now);
+        tracing::debug!(
+            collection = %self.collection,
+            attempt,
+            "first_publication_started: acquired vault_publication_lock for initial paged backing"
+        );
+    }
+}
+
+impl Drop for VolumeCheckpointTrigger<'_> {
+    fn drop(&mut self) {
+        if !self.first_publication {
+            return;
+        }
+        if !self.started {
+            let now = crate::utils::now_unix_millis();
+            let (busy_misses, retry_in_ms) = self
+                .store
+                .first_publications
+                .lock()
+                .note_busy(&self.collection, now);
+            tracing::debug!(
+                collection = %self.collection,
+                busy_misses,
+                retry_in_ms,
+                "first_publication_busy: vault_publication_lock held, backing off without 30s lockout"
+            );
+            return;
+        }
+        let installed = self
+            .store
+            .get_collection(&self.collection)
+            .is_some_and(|manager| manager.backing_root_page().unwrap_or(0) != 0);
+        let telemetry = self
+            .store
+            .first_publications
+            .lock()
+            .note_finished(&self.collection, installed);
+        tracing::debug!(
+            collection = %self.collection,
+            installed,
+            asked = telemetry.asked,
+            busy = telemetry.busy,
+            installed_total = telemetry.installed,
+            "first_publication_finished"
+        );
+    }
+}
 
 pub(in crate::storage::unified) struct MaintenanceSpend {
     since: std::time::Instant,
@@ -420,7 +584,7 @@ impl UnifiedStore {
     /// due in PostgreSQL (`max_wal_size`): taken while the delta still fits,
     /// it costs the changed rows instead of the table. Smaller collections are
     /// left alone; copying one costs about what a full delta does.
-    pub(crate) fn collection_outgrowing_its_delta(&self) -> Option<String> {
+    pub(crate) fn collection_outgrowing_its_delta(&self) -> Option<VolumeCheckpointTrigger<'_>> {
         use std::sync::atomic::Ordering;
         self.pager.as_ref()?;
         let now = crate::utils::now_unix_millis();
@@ -465,40 +629,50 @@ impl UnifiedStore {
             })
             .map(|(name, _)| name.clone())
             .collect();
-        large
-            .into_iter()
-            .find(|(name, manager)| {
-                if recently_deferred.contains(name.as_str()) {
-                    return false;
-                }
-                // A table no checkpoint has published has no delta to
-                // outgrow, and its first checkpoint writes all of it: 358,000
-                // rows loaded in 19 seconds held every writer for 13.6.
-                if self.config.resident_memory_bytes_max.is_some()
-                    && manager.backing_root_page().unwrap_or(0) == 0
-                {
-                    return self.first_publication_due(name, now);
-                }
-                // Mutations first: cheap, and an upper bound on the rows.
-                let mutations = self.checkpoint_mutations(name, manager);
-                let due = if references_nearly_full {
-                    super::impl_pages::CHECKPOINT_BATCH_ROWS
-                } else {
-                    DELTA_CHECKPOINT_ROWS
-                };
-                // A checkpoint by volume can be taken at a later statement.
-                // Taken while a scan holds the collection it cannot write a
-                // delta and copies every row instead, with the writers
-                // waiting on it and the scan waiting too: after a restart, a
-                // COUNT of 379,000 rows and the first checkpoint did that to
-                // each other for more than thirty seconds.
-                mutations >= due as u64
-                    && self
-                        .checkpoint_pending_rows(name, manager)
-                        .is_some_and(|rows| rows >= due)
-                    && manager.backing_is_free()
+        large.into_iter().find_map(|(name, manager)| {
+            if recently_deferred.contains(name.as_str()) {
+                return None;
+            }
+            // A table no checkpoint has published has no delta to
+            // outgrow, and its first checkpoint writes all of it: 358,000
+            // rows loaded in 19 seconds held every writer for 13.6.
+            if self.config.resident_memory_bytes_max.is_some()
+                && manager.backing_root_page().unwrap_or(0) == 0
+            {
+                return self
+                    .first_publication_due(&name, now)
+                    .then(|| VolumeCheckpointTrigger {
+                        store: self,
+                        collection: name,
+                        first_publication: true,
+                        started: false,
+                    });
+            }
+            // Mutations first: cheap, and an upper bound on the rows.
+            let mutations = self.checkpoint_mutations(&name, &manager);
+            let due = if references_nearly_full {
+                super::impl_pages::CHECKPOINT_BATCH_ROWS
+            } else {
+                DELTA_CHECKPOINT_ROWS
+            };
+            // A checkpoint by volume can be taken at a later statement.
+            // Taken while a scan holds the collection it cannot write a
+            // delta and copies every row instead, with the writers
+            // waiting on it and the scan waiting too: after a restart, a
+            // COUNT of 379,000 rows and the first checkpoint did that to
+            // each other for more than thirty seconds.
+            (mutations >= due as u64
+                && self
+                    .checkpoint_pending_rows(&name, &manager)
+                    .is_some_and(|rows| rows >= due)
+                && manager.backing_is_free())
+            .then(|| VolumeCheckpointTrigger {
+                store: self,
+                collection: name,
+                first_publication: false,
+                started: false,
             })
-            .map(|(name, _)| name)
+        })
     }
 
     /// Wait, before a checkpoint holds any writer, for the scans of the large
@@ -588,23 +762,28 @@ impl UnifiedStore {
     }
 
     /// Whether to ask for the first publication of a large collection with
-    /// no rows on disk. Twice at most, half a minute apart: the second covers
-    /// a checkpoint that could not be taken, and a collection that a
-    /// checkpoint leaves without a base must not ask before every statement.
+    /// no rows on disk. Twice at most for actual executed checkpoints, half a
+    /// minute apart; a `vault_publication_lock.try_lock()` miss backs off with
+    /// bounded exponential hysteresis (`50..=500 ms`) instead of burning an
+    /// attempt and suppressing publication for 30 s.
     fn first_publication_due(&self, collection: &str, now: u64) -> bool {
-        let mut asked = self.first_publications.lock();
-        let (times, last) = asked.entry(collection.to_owned()).or_insert((0, 0));
-        if *times >= 2 || (*times > 0 && now.saturating_sub(*last) < VOLUME_CHECKPOINT_WARNING_MS) {
+        let Some((prior_attempts, prior_busy)) =
+            self.first_publications.lock().try_claim(collection, now)
+        else {
             return false;
-        }
-        *times += 1;
-        *last = now;
+        };
         tracing::debug!(
             collection,
-            attempt = *times,
-            "first_publication_due: requesting initial paged backing publication"
+            prior_attempts,
+            prior_busy,
+            "first_publication_due: claiming initial paged backing publication"
         );
         true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn first_publication_telemetry(&self) -> FirstPublicationTelemetry {
+        self.first_publications.lock().telemetry
     }
 
     /// Mutations a collection's segments recorded since its last checkpoint.
@@ -1708,5 +1887,60 @@ mod tests {
             Some(&expected)
         );
         assert!(retained.memory_bytes() <= limit);
+    }
+
+    #[test]
+    fn first_publication_tracker_busy_backoff_hysteresis_and_attempt_cap() {
+        let mut tracker = FirstPublicationTracker::default();
+        let t0 = 1_000_000u64;
+
+        // First claim succeeds and blocks concurrent callers while in_flight.
+        assert_eq!(tracker.try_claim("accounts", t0), Some((0, 0)));
+        assert_eq!(tracker.try_claim("accounts", t0), None);
+        assert_eq!(tracker.telemetry.asked, 1);
+
+        // Busy misses use bounded exponential backoff: 50, 100, 200, 400, 500, 500 ms
+        // and NEVER consume the 2-attempt / 30 s checkpoint execution cap.
+        let expected_backoffs = [50u64, 100, 200, 400, 500, 500];
+        let mut now = t0;
+        for (idx, &expected) in expected_backoffs.iter().enumerate() {
+            let (misses, backoff) = tracker.note_busy("accounts", now);
+            assert_eq!(misses, (idx + 1) as u32);
+            assert_eq!(backoff, expected);
+            // Inside the backoff window, no hot spin retries are permitted.
+            assert_eq!(tracker.try_claim("accounts", now), None);
+            assert_eq!(tracker.try_claim("accounts", now + expected - 1), None);
+            // Once backoff expires, exactly one retry claim is granted.
+            now += expected;
+            assert_eq!(
+                tracker.try_claim("accounts", now),
+                Some((0, (idx + 1) as u32))
+            );
+        }
+        assert_eq!(tracker.telemetry.busy, expected_backoffs.len() as u64);
+
+        // Starting a real attempt consumes attempt #1 and clears busy backoff.
+        assert_eq!(tracker.note_started("accounts", now), 1);
+        let after_first = tracker.note_finished("accounts", false);
+        assert_eq!(after_first.installed, 0);
+
+        // If the real checkpoint left the table unbacked, the 30 s cooldown
+        // still applies before attempt #2.
+        assert_eq!(tracker.try_claim("accounts", now + 500), None);
+        assert_eq!(
+            tracker.try_claim("accounts", now + VOLUME_CHECKPOINT_WARNING_MS - 1),
+            None
+        );
+        let t2 = now + VOLUME_CHECKPOINT_WARNING_MS;
+        assert_eq!(tracker.try_claim("accounts", t2), Some((1, 0)));
+        assert_eq!(tracker.note_started("accounts", t2), 2);
+        let after_second = tracker.note_finished("accounts", true);
+        assert_eq!(after_second.installed, 1);
+
+        // After 2 completed attempts, never asks again even after 30 s.
+        assert_eq!(
+            tracker.try_claim("accounts", t2 + VOLUME_CHECKPOINT_WARNING_MS * 2),
+            None
+        );
     }
 }
