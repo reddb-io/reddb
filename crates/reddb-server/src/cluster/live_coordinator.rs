@@ -6538,7 +6538,50 @@ impl LiveClusterCoordinator {
                                 Ok(None) => {
                                     return Err(RedDBError::Query(OWNER_UNAVAILABLE.into()))
                                 }
-                                result => result,
+                                Ok(Some(res)) => {
+                                    if let Some(QueryExpr::QueueCommand(cmd)) = parsed_expr.as_ref()
+                                    {
+                                        let notify_target = match cmd {
+                                            reddb_rql::ast::QueueCommand::Nack {
+                                                queue, ..
+                                            } => Some((queue.as_str(), true)),
+                                            reddb_rql::ast::QueueCommand::Push {
+                                                queue, ..
+                                            }
+                                            | reddb_rql::ast::QueueCommand::PushBatch {
+                                                queue,
+                                                ..
+                                            }
+                                            | reddb_rql::ast::QueueCommand::GroupSeek {
+                                                queue,
+                                                ..
+                                            } => Some((queue.as_str(), false)),
+                                            reddb_rql::ast::QueueCommand::Move {
+                                                destination,
+                                                ..
+                                            } => Some((destination.as_str(), false)),
+                                            _ => None,
+                                        };
+                                        if let Some((queue, always_notify)) = notify_target {
+                                            let is_local_mirror = !always_notify
+                                                && self
+                                                    .catalog
+                                                    .read()
+                                                    .range(&coll_id, hint.range_id())
+                                                    .is_some_and(|r| {
+                                                        r.role_of(&self.local_identity)
+                                                            != RangeRole::NoCopy
+                                                    });
+                                            if always_notify || !is_local_mirror {
+                                                runtime
+                                                    .queue_wait_registry()
+                                                    .notify_queue_all_scopes(queue);
+                                            }
+                                        }
+                                    }
+                                    Ok(Some(res))
+                                }
+                                Err(err) => Err(err),
                             }
                         }
                         RouteDecision::Redirect { hint, reason } => Err(RedDBError::MovedRedirect(
@@ -9917,6 +9960,7 @@ impl LiveClusterCoordinator {
             }
         }
 
+        let mut woke_queue_waiters = false;
         loop {
             // Drain ALL contiguous ready records into one durable WAL batch so
             // multi-row batches and coalesced writers pay ONE group-commit fsync!
@@ -9941,13 +9985,15 @@ impl LiveClusterCoordinator {
                 {
                     Ok(_) => {
                         for rec in &ready_batch {
-                            if needs_replicated_aux_sync(&rec.entity_kind) {
-                                runtime.sync_replicated_aux_state(
+                            if needs_replicated_aux_sync(&rec.entity_kind)
+                                && runtime.sync_replicated_aux_state(
                                     &rec.collection,
                                     rec.entity_id,
                                     &rec.entity_kind,
                                     rec.operation,
-                                );
+                                )
+                            {
+                                woke_queue_waiters = true;
                             }
                         }
                         if req.ownership_epoch > state.last_epoch {
@@ -10028,6 +10074,11 @@ impl LiveClusterCoordinator {
             epoch_seen,
         );
         drop(state);
+        if woke_queue_waiters {
+            runtime
+                .queue_wait_registry()
+                .notify_queue_all_scopes(&req.collection);
+        }
         if req.is_range_snapshot {
             let mut counters = self.range_lsn_counters.lock();
             let entry = counters.entry((req.collection, req.range_id)).or_insert(0);
@@ -10205,6 +10256,7 @@ impl LiveClusterCoordinator {
             member_seqs: Vec<(usize, u64)>,
             ready_batch: Vec<ChangeRecord>,
             pending_publish: Option<PendingRangeAppliedPublish>,
+            wake_queue: bool,
         }
 
         let db = runtime.db();
@@ -10365,14 +10417,17 @@ impl LiveClusterCoordinator {
                         .apply_range_batch_staged(&db, &ready_batch, &authority)
                     {
                         Ok((_, pending_publish)) => {
+                            let mut wake_queue = false;
                             for rec in &ready_batch {
-                                if needs_replicated_aux_sync(&rec.entity_kind) {
-                                    runtime.sync_replicated_aux_state(
+                                if needs_replicated_aux_sync(&rec.entity_kind)
+                                    && runtime.sync_replicated_aux_state(
                                         &rec.collection,
                                         rec.entity_id,
                                         &rec.entity_kind,
                                         rec.operation,
-                                    );
+                                    )
+                                {
+                                    wake_queue = true;
                                 }
                             }
                             staged_groups.push(StagedMirrorGroup {
@@ -10386,6 +10441,7 @@ impl LiveClusterCoordinator {
                                 member_seqs: group.member_seqs,
                                 ready_batch,
                                 pending_publish,
+                                wake_queue,
                             });
                             #[cfg(test)]
                             match self.sim_arrive(deterministic_sim::Point::MirrorStaged) {
@@ -10527,6 +10583,11 @@ impl LiveClusterCoordinator {
                                 epoch_seen,
                             );
                             drop(group.state);
+                            if group.wake_queue {
+                                runtime
+                                    .queue_wait_registry()
+                                    .notify_queue_all_scopes(&group.collection);
+                            }
                             for (idx, seq) in group.member_seqs {
                                 acks[idx] = Some(ClusterRangeStreamAck {
                                     seq,
@@ -10624,10 +10685,23 @@ impl LiveClusterCoordinator {
         };
         let _guard = LocalExecGuard::enter();
         match runtime.execute_query_with_params(&req.sql, &[]) {
-            Ok(_) => ClusterDdlSyncReply {
-                ok: true,
-                error: String::new(),
-            },
+            Ok(_) => {
+                if !req.collection.is_empty()
+                    && req
+                        .sql
+                        .trim_start()
+                        .to_ascii_uppercase()
+                        .starts_with("QUEUE GROUP SEEK ")
+                {
+                    runtime
+                        .queue_wait_registry()
+                        .notify_queue_all_scopes(&req.collection);
+                }
+                ClusterDdlSyncReply {
+                    ok: true,
+                    error: String::new(),
+                }
+            }
             Err(err) => {
                 let msg = err.to_string();
                 let lower = msg.to_ascii_lowercase();
