@@ -14,14 +14,486 @@ use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ExecutionAdmissionError {
+pub enum ExecutionAdmissionError {
     QueueFull,
     Closed,
+}
+
+/// Point-in-time telemetry snapshot for [`TransactionAdmissionGate`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TransactionAdmissionSnapshot {
+    pub active: usize,
+    pub active_max: usize,
+    pub queued: usize,
+    pub queued_max: usize,
+    pub admin_active: usize,
+    pub admin_reserve: usize,
+    pub admitted_total: u64,
+    pub rejected_total: u64,
+}
+
+/// Point-in-time telemetry snapshot for [`PreAuthAdmission`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PreAuthAdmissionSnapshot {
+    pub active: usize,
+    pub active_max: usize,
+    pub queued: usize,
+    pub queued_max: usize,
+    pub admitted_total: u64,
+    pub shed_total: u64,
+}
+
+/// Combined Wave 5F-C admission shield snapshot exported to `/metrics`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AdmissionShieldSnapshot {
+    pub transaction: TransactionAdmissionSnapshot,
+    pub pre_auth: PreAuthAdmissionSnapshot,
+}
+
+struct TxnGateInner {
+    active_max: usize,
+    queued_max: usize,
+    admin_reserve: usize,
+    state: Mutex<TxnGateState>,
+}
+
+#[derive(Default)]
+struct TxnGateState {
+    active: usize,
+    admin_active: usize,
+    next_id: u64,
+    waiting: VecDeque<TxnWaiter>,
+    admitted_total: u64,
+    rejected_total: u64,
+}
+
+struct TxnWaiter {
+    id: u64,
+    started: Instant,
+    tx: oneshot::Sender<TransactionPermit>,
+}
+
+/// FIFO transaction-grain admission gate (`Wave 5F-C`).
+///
+/// Acquires one permit at transaction start (*before* MVCC snapshot or row/table
+/// lock acquisition) and holds it until commit/rollback/disconnect so active
+/// transactions can never deadlock behind newly arriving transactions waiting
+/// on their locks. Dedicated `admin_reserve` slots guarantee health probes,
+/// supervisors, and emergency operator queries bypass saturated tenant queues.
+#[derive(Clone)]
+pub struct TransactionAdmissionGate {
+    inner: Arc<TxnGateInner>,
+}
+
+impl std::fmt::Debug for TransactionAdmissionGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let snap = self.snapshot();
+        f.debug_struct("TransactionAdmissionGate")
+            .field("active", &snap.active)
+            .field("active_max", &snap.active_max)
+            .field("queued", &snap.queued)
+            .field("queued_max", &snap.queued_max)
+            .field("admin_active", &snap.admin_active)
+            .field("admin_reserve", &snap.admin_reserve)
+            .finish()
+    }
+}
+
+/// Held for the full lifetime of an admitted transaction (from `BEGIN` before
+/// snapshot/locks until `COMMIT`/`ROLLBACK`/disconnect).
+#[derive(Debug)]
+pub struct TransactionPermit {
+    gate: TransactionAdmissionGate,
+    admin_bypass: bool,
+    wait: Duration,
+}
+
+impl TransactionPermit {
+    /// Time spent waiting in the FIFO admission queue before admission.
+    #[inline]
+    pub fn wait(&self) -> Duration {
+        self.wait
+    }
+
+    /// Whether this permit was granted from the reserved admin/health bypass pool.
+    #[inline]
+    pub fn is_admin_bypass(&self) -> bool {
+        self.admin_bypass
+    }
+}
+
+impl Drop for TransactionPermit {
+    fn drop(&mut self) {
+        let mut state = self.gate.inner.state.lock();
+        if self.admin_bypass {
+            state.admin_active = state.admin_active.saturating_sub(1);
+            return;
+        }
+        state.active = state.active.saturating_sub(1);
+        self.gate.wake_next_fifo(state);
+    }
+}
+
+struct TxnWaiterGuard {
+    gate: TransactionAdmissionGate,
+    id: Option<u64>,
+}
+
+impl TxnWaiterGuard {
+    fn disarm(&mut self) {
+        self.id = None;
+    }
+}
+
+impl Drop for TxnWaiterGuard {
+    fn drop(&mut self) {
+        let Some(id) = self.id.take() else {
+            return;
+        };
+        let mut state = self.gate.inner.state.lock();
+        if let Some(pos) = state.waiting.iter().position(|w| w.id == id) {
+            let removed = state.waiting.remove(pos);
+            drop(state);
+            drop(removed);
+        }
+    }
+}
+
+impl TransactionAdmissionGate {
+    /// Construct a transaction-grain gate with explicit tenant active/queue
+    /// bounds and a dedicated admin/health bypass reserve.
+    pub fn new(active_max: usize, queued_max: usize, admin_reserve: usize) -> Self {
+        Self {
+            inner: Arc::new(TxnGateInner {
+                active_max: active_max.max(1),
+                queued_max,
+                admin_reserve: admin_reserve.max(1),
+                state: Mutex::default(),
+            }),
+        }
+    }
+
+    /// Auto-size transaction-grain concurrency & admin bypass from
+    /// [`crate::utils::AutoTuningPlan`] (`HardwareEnvelope`).
+    pub(crate) fn from_tuning_plan(plan: &crate::utils::AutoTuningPlan) -> Self {
+        let active_max = plan.io_execution_workers.clamp(8, 128);
+        let queued_max = plan.http_max_handlers.saturating_mul(2).clamp(32, 1024);
+        let admin_reserve = (plan.tokio_workers / 2).clamp(2, 8);
+        Self::new(active_max, queued_max, admin_reserve)
+    }
+
+    /// Non-blocking attempt to acquire a tenant transaction permit.
+    pub fn try_acquire(&self) -> Option<TransactionPermit> {
+        let mut state = self.inner.state.lock();
+        if state.active >= self.inner.active_max || !state.waiting.is_empty() {
+            return None;
+        }
+        state.active += 1;
+        state.admitted_total = state.admitted_total.saturating_add(1);
+        Some(TransactionPermit {
+            gate: self.clone(),
+            admin_bypass: false,
+            wait: Duration::ZERO,
+        })
+    }
+
+    /// Acquire a tenant transaction permit in strict FIFO order. Rejects
+    /// immediately with [`ExecutionAdmissionError::QueueFull`] when the bounded
+    /// queue is saturated.
+    pub async fn acquire(&self) -> Result<TransactionPermit, ExecutionAdmissionError> {
+        let (rx, mut guard) = {
+            let mut state = self.inner.state.lock();
+            if state.active < self.inner.active_max && state.waiting.is_empty() {
+                state.active += 1;
+                state.admitted_total = state.admitted_total.saturating_add(1);
+                return Ok(TransactionPermit {
+                    gate: self.clone(),
+                    admin_bypass: false,
+                    wait: Duration::ZERO,
+                });
+            }
+            if state.waiting.len() >= self.inner.queued_max {
+                state.rejected_total = state.rejected_total.saturating_add(1);
+                return Err(ExecutionAdmissionError::QueueFull);
+            }
+            let id = state.next_id;
+            state.next_id = state.next_id.wrapping_add(1);
+            let (tx, rx) = oneshot::channel();
+            state.waiting.push_back(TxnWaiter {
+                id,
+                started: Instant::now(),
+                tx,
+            });
+            (
+                rx,
+                TxnWaiterGuard {
+                    gate: self.clone(),
+                    id: Some(id),
+                },
+            )
+        };
+        let res = rx.await;
+        guard.disarm();
+        res.map_err(|_| ExecutionAdmissionError::Closed)
+    }
+
+    /// Acquire a reserved admin/health bypass permit immediately without
+    /// waiting behind saturated tenant transactions.
+    pub fn try_acquire_admin_bypass(&self) -> Option<TransactionPermit> {
+        let mut state = self.inner.state.lock();
+        if state.admin_active >= self.inner.admin_reserve {
+            state.rejected_total = state.rejected_total.saturating_add(1);
+            return None;
+        }
+        state.admin_active += 1;
+        state.admitted_total = state.admitted_total.saturating_add(1);
+        Some(TransactionPermit {
+            gate: self.clone(),
+            admin_bypass: true,
+            wait: Duration::ZERO,
+        })
+    }
+
+    /// Point-in-time snapshot of transaction-grain admission pressure.
+    pub fn snapshot(&self) -> TransactionAdmissionSnapshot {
+        let state = self.inner.state.lock();
+        TransactionAdmissionSnapshot {
+            active: state.active,
+            active_max: self.inner.active_max,
+            queued: state.waiting.len(),
+            queued_max: self.inner.queued_max,
+            admin_active: state.admin_active,
+            admin_reserve: self.inner.admin_reserve,
+            admitted_total: state.admitted_total,
+            rejected_total: state.rejected_total,
+        }
+    }
+
+    fn wake_next_fifo<'a>(&'a self, mut state: parking_lot::MutexGuard<'a, TxnGateState>) {
+        while state.active < self.inner.active_max {
+            let Some(waiter) = state.waiting.pop_front() else {
+                return;
+            };
+            state.active += 1;
+            state.admitted_total = state.admitted_total.saturating_add(1);
+            let permit = TransactionPermit {
+                gate: self.clone(),
+                admin_bypass: false,
+                wait: waiter.started.elapsed(),
+            };
+            drop(state);
+            // If the waiter cancelled right as we popped it, `send` returns
+            // `Err(permit)` whose `Drop` re-runs `wake_next_fifo` cleanly.
+            if waiter.tx.send(permit).is_ok() {
+                return;
+            }
+            state = self.inner.state.lock();
+        }
+    }
+}
+
+struct PreAuthInner {
+    active_max: usize,
+    queued_max: usize,
+    state: Mutex<PreAuthState>,
+}
+
+#[derive(Default)]
+struct PreAuthState {
+    active: usize,
+    next_id: u64,
+    waiting: VecDeque<PreAuthWaiter>,
+    admitted_total: u64,
+    shed_total: u64,
+}
+
+struct PreAuthWaiter {
+    id: u64,
+    started: Instant,
+    tx: oneshot::Sender<PreAuthPermit>,
+}
+
+/// Bounded FIFO pre-auth handshake admission shield (`Wave 5F-C`).
+///
+/// Caps concurrent TLS/SCRAM/PBKDF2 handshakes and bounds the waiting queue so
+/// 1,000-connection reconnect storms shed cleanly before burning CPU and
+/// starving already-authenticated query sessions.
+#[derive(Clone)]
+pub struct PreAuthAdmission {
+    inner: Arc<PreAuthInner>,
+}
+
+impl std::fmt::Debug for PreAuthAdmission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let snap = self.snapshot();
+        f.debug_struct("PreAuthAdmission")
+            .field("active", &snap.active)
+            .field("active_max", &snap.active_max)
+            .field("queued", &snap.queued)
+            .field("queued_max", &snap.queued_max)
+            .field("shed_total", &snap.shed_total)
+            .finish()
+    }
+}
+
+/// Held during one in-flight pre-auth handshake; dropped once authentication
+/// succeeds or fails.
+#[derive(Debug)]
+pub struct PreAuthPermit {
+    admission: PreAuthAdmission,
+    wait: Duration,
+}
+
+impl PreAuthPermit {
+    /// Time spent waiting in the bounded pre-auth handshake queue.
+    #[inline]
+    pub fn wait(&self) -> Duration {
+        self.wait
+    }
+}
+
+impl Drop for PreAuthPermit {
+    fn drop(&mut self) {
+        let mut state = self.admission.inner.state.lock();
+        state.active = state.active.saturating_sub(1);
+        self.admission.wake_next_fifo(state);
+    }
+}
+
+struct PreAuthWaiterGuard {
+    admission: PreAuthAdmission,
+    id: Option<u64>,
+}
+
+impl PreAuthWaiterGuard {
+    fn disarm(&mut self) {
+        self.id = None;
+    }
+}
+
+impl Drop for PreAuthWaiterGuard {
+    fn drop(&mut self) {
+        let Some(id) = self.id.take() else {
+            return;
+        };
+        let mut state = self.admission.inner.state.lock();
+        if let Some(pos) = state.waiting.iter().position(|w| w.id == id) {
+            let removed = state.waiting.remove(pos);
+            drop(state);
+            drop(removed);
+        }
+    }
+}
+
+impl PreAuthAdmission {
+    /// Create a bounded pre-auth handshake gate.
+    pub fn new(active_max: usize, queued_max: usize) -> Self {
+        Self {
+            inner: Arc::new(PreAuthInner {
+                active_max: active_max.max(1),
+                queued_max,
+                state: Mutex::default(),
+            }),
+        }
+    }
+
+    /// Auto-size pre-auth handshake limits from [`crate::utils::AutoTuningPlan`].
+    pub(crate) fn from_tuning_plan(plan: &crate::utils::AutoTuningPlan) -> Self {
+        let active_max = plan.io_execution_workers.clamp(8, 64);
+        let queued_max = plan.io_execution_workers.saturating_mul(4).clamp(32, 256);
+        Self::new(active_max, queued_max)
+    }
+
+    /// Non-blocking attempt to acquire a pre-auth handshake slot.
+    pub fn try_acquire(&self) -> Option<PreAuthPermit> {
+        let mut state = self.inner.state.lock();
+        if state.active >= self.inner.active_max || !state.waiting.is_empty() {
+            return None;
+        }
+        state.active += 1;
+        state.admitted_total = state.admitted_total.saturating_add(1);
+        Some(PreAuthPermit {
+            admission: self.clone(),
+            wait: Duration::ZERO,
+        })
+    }
+
+    /// Acquire a pre-auth handshake slot in FIFO order, immediately shedding
+    /// excess storm arrivals with [`ExecutionAdmissionError::QueueFull`].
+    pub async fn acquire(&self) -> Result<PreAuthPermit, ExecutionAdmissionError> {
+        let (rx, mut guard) = {
+            let mut state = self.inner.state.lock();
+            if state.active < self.inner.active_max && state.waiting.is_empty() {
+                state.active += 1;
+                state.admitted_total = state.admitted_total.saturating_add(1);
+                return Ok(PreAuthPermit {
+                    admission: self.clone(),
+                    wait: Duration::ZERO,
+                });
+            }
+            if state.waiting.len() >= self.inner.queued_max {
+                state.shed_total = state.shed_total.saturating_add(1);
+                return Err(ExecutionAdmissionError::QueueFull);
+            }
+            let id = state.next_id;
+            state.next_id = state.next_id.wrapping_add(1);
+            let (tx, rx) = oneshot::channel();
+            state.waiting.push_back(PreAuthWaiter {
+                id,
+                started: Instant::now(),
+                tx,
+            });
+            (
+                rx,
+                PreAuthWaiterGuard {
+                    admission: self.clone(),
+                    id: Some(id),
+                },
+            )
+        };
+        let res = rx.await;
+        guard.disarm();
+        res.map_err(|_| ExecutionAdmissionError::Closed)
+    }
+
+    /// Point-in-time snapshot of pre-auth storm shielding.
+    pub fn snapshot(&self) -> PreAuthAdmissionSnapshot {
+        let state = self.inner.state.lock();
+        PreAuthAdmissionSnapshot {
+            active: state.active,
+            active_max: self.inner.active_max,
+            queued: state.waiting.len(),
+            queued_max: self.inner.queued_max,
+            admitted_total: state.admitted_total,
+            shed_total: state.shed_total,
+        }
+    }
+
+    fn wake_next_fifo<'a>(&'a self, mut state: parking_lot::MutexGuard<'a, PreAuthState>) {
+        while state.active < self.inner.active_max {
+            let Some(waiter) = state.waiting.pop_front() else {
+                return;
+            };
+            state.active += 1;
+            state.admitted_total = state.admitted_total.saturating_add(1);
+            let permit = PreAuthPermit {
+                admission: self.clone(),
+                wait: waiter.started.elapsed(),
+            };
+            drop(state);
+            if waiter.tx.send(permit).is_ok() {
+                return;
+            }
+            state = self.inner.state.lock();
+        }
+    }
 }
 
 struct Inner {
     active_max: usize,
     queued_max: usize,
+    txn_gate: TransactionAdmissionGate,
+    pre_auth: PreAuthAdmission,
     state: Mutex<State>,
 }
 
@@ -151,7 +623,15 @@ impl ExecutionAdmission {
     pub(crate) fn from_tuning_plan(plan: &crate::utils::AutoTuningPlan) -> Self {
         let active = plan.io_execution_workers.max(1);
         let queued = plan.http_max_handlers.saturating_sub(active);
-        Self::new(active, queued)
+        Self {
+            inner: Arc::new(Inner {
+                active_max: active,
+                queued_max: queued,
+                txn_gate: TransactionAdmissionGate::from_tuning_plan(plan),
+                pre_auth: PreAuthAdmission::from_tuning_plan(plan),
+                state: Mutex::default(),
+            }),
+        }
     }
 
     pub(crate) fn new(active_max: usize, queued_max: usize) -> Self {
@@ -159,12 +639,36 @@ impl ExecutionAdmission {
             active_max > 0,
             "execution admission active_max must be positive"
         );
+        let txn_active = active_max.max(8);
+        let txn_queued = queued_max.max(txn_active.saturating_mul(2));
+        let pre_auth_active = active_max.clamp(4, 64);
+        let pre_auth_queued = queued_max.max(pre_auth_active.saturating_mul(2));
         Self {
             inner: Arc::new(Inner {
                 active_max,
                 queued_max,
+                txn_gate: TransactionAdmissionGate::new(txn_active, txn_queued, 2),
+                pre_auth: PreAuthAdmission::new(pre_auth_active, pre_auth_queued),
                 state: Mutex::default(),
             }),
+        }
+    }
+
+    /// FIFO transaction-grain admission gate (with reserved admin/health bypass).
+    pub(crate) fn transaction_gate(&self) -> &TransactionAdmissionGate {
+        &self.inner.txn_gate
+    }
+
+    /// Bounded pre-auth handshake queue shielding live queries from reconnect storms.
+    pub(crate) fn pre_auth(&self) -> &PreAuthAdmission {
+        &self.inner.pre_auth
+    }
+
+    /// Snapshot of both transaction-grain and pre-auth admission shields.
+    pub(crate) fn shield_snapshot(&self) -> AdmissionShieldSnapshot {
+        AdmissionShieldSnapshot {
+            transaction: self.transaction_gate().snapshot(),
+            pre_auth: self.pre_auth().snapshot(),
         }
     }
 
@@ -670,5 +1174,138 @@ mod tests {
         drop(third);
         drop(fourth);
         assert_eq!(admission.active(), 0);
+    }
+
+    #[tokio::test]
+    async fn transaction_gate_enforces_fifo_and_reserves_admin_bypass_under_saturation() {
+        let gate = TransactionAdmissionGate::new(2, 2, 2);
+
+        // Saturate both tenant active slots + both tenant FIFO queue slots.
+        let t1 = gate.acquire().await.expect("txn 1");
+        let t2 = gate.acquire().await.expect("txn 2");
+        assert!(!t1.is_admin_bypass());
+
+        let g3 = gate.clone();
+        let mut t3_fut = std::pin::pin!(g3.acquire());
+        let g4 = gate.clone();
+        let mut t4_fut = std::pin::pin!(g4.acquire());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(t3_fut.as_mut().poll(&mut cx).is_pending());
+        assert!(t4_fut.as_mut().poll(&mut cx).is_pending());
+
+        // 5th tenant transaction is rejected immediately (QueueFull).
+        assert_eq!(
+            gate.acquire().await.unwrap_err(),
+            ExecutionAdmissionError::QueueFull
+        );
+        assert_eq!(gate.snapshot().rejected_total, 1);
+
+        // Admin/health bypass STILL succeeds immediately despite 100% tenant saturation!
+        let admin1 = gate
+            .try_acquire_admin_bypass()
+            .expect("admin bypass slot 1 must succeed under tenant saturation");
+        let admin2 = gate
+            .try_acquire_admin_bypass()
+            .expect("admin bypass slot 2 must succeed");
+        assert!(admin1.is_admin_bypass());
+        assert!(gate.try_acquire_admin_bypass().is_none());
+        assert_eq!(gate.snapshot().admin_active, 2);
+        drop(admin1);
+        drop(admin2);
+        assert_eq!(gate.snapshot().admin_active, 0);
+
+        // Strict FIFO release: t3 must wake before t4.
+        drop(t1);
+        assert!(t4_fut.as_mut().poll(&mut cx).is_pending());
+        let t3 = t3_fut.await.expect("txn 3 wakes first");
+        assert!(t3.wait() >= Duration::ZERO);
+        drop(t2);
+        let t4 = t4_fut.await.expect("txn 4 wakes second");
+        drop(t3);
+        drop(t4);
+
+        let snap = gate.snapshot();
+        assert_eq!((snap.active, snap.queued, snap.admin_active), (0, 0, 0));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn transaction_gate_eliminates_deadlock_under_64_concurrent_multistatement_txns() {
+        // Holding the transaction permit across multiple statements inside a
+        // transaction prevents admission-vs-lock-inversion deadlocks.
+        let gate = TransactionAdmissionGate::new(4, 128, 2);
+        let shared_row_lock = Arc::new(tokio::sync::Mutex::new(0u64));
+        let mut tasks = Vec::new();
+        for _ in 0..64 {
+            let g = gate.clone();
+            let row = Arc::clone(&shared_row_lock);
+            tasks.push(tokio::spawn(async move {
+                // Acquire transaction-grain permit BEFORE acquiring row lock.
+                let _txn_permit = g.acquire().await.expect("admitted txn");
+                let mut guard = row.lock().await;
+                *guard += 1;
+                tokio::task::yield_now().await;
+                *guard += 1;
+                drop(guard);
+            }));
+        }
+        for t in tasks {
+            t.await.expect("txn task");
+        }
+        assert_eq!(*shared_row_lock.lock().await, 128);
+        let snap = gate.snapshot();
+        assert_eq!((snap.active, snap.queued), (0, 0));
+        assert_eq!(snap.admitted_total, 64);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pre_auth_admission_caps_reconnect_storm_and_sheds_excess_cleanly() {
+        let pre_auth = PreAuthAdmission::new(4, 8);
+        let active_now = Arc::new(AtomicUsize::new(0));
+        let peak_active = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(64));
+
+        let mut tasks = Vec::new();
+        for _ in 0..64 {
+            let pa = pre_auth.clone();
+            let cur = Arc::clone(&active_now);
+            let peak = Arc::clone(&peak_active);
+            let bar = Arc::clone(&barrier);
+            tasks.push(tokio::spawn(async move {
+                bar.wait().await;
+                match pa.acquire().await {
+                    Ok(permit) => {
+                        let _ = permit.wait();
+                        let now = cur.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(now, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(8)).await;
+                        cur.fetch_sub(1, Ordering::SeqCst);
+                        drop(permit);
+                        true
+                    }
+                    Err(ExecutionAdmissionError::QueueFull) => false,
+                    Err(other) => panic!("unexpected pre-auth error: {other:?}"),
+                }
+            }));
+        }
+
+        let mut admitted = 0usize;
+        let mut shed = 0usize;
+        for t in tasks {
+            if t.await.expect("pre-auth task") {
+                admitted += 1;
+            } else {
+                shed += 1;
+            }
+        }
+        assert!(peak_active.load(Ordering::SeqCst) <= 4);
+        assert!(admitted >= 4);
+        assert!(
+            shed > 0,
+            "64-way storm over 4+8 gate must shed excess arrivals"
+        );
+        let snap = pre_auth.snapshot();
+        assert_eq!((snap.active, snap.queued), (0, 0));
+        assert_eq!(snap.shed_total as usize, shed);
+        assert_eq!(snap.admitted_total as usize, admitted);
     }
 }

@@ -2,7 +2,12 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use parking_lot::RwLock;
+#[cfg(not(target_has_atomic = "64"))]
+use portable_atomic::{AtomicU64, Ordering};
+#[cfg(target_has_atomic = "64")]
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use parking_lot::{Mutex, RwLock};
 
 use super::CollectionContract;
 
@@ -25,21 +30,45 @@ impl CacheState {
     }
 }
 
-/// Immutable reader snapshots; metadata I/O never holds the cache lock.
+/// Immutable reader snapshots with single-flight cold-start/post-DDL rebuild
+/// coalescing (`Wave 5F-C`); metadata I/O never holds the reader `RwLock`.
 #[derive(Default)]
 pub struct CollectionContractCache {
     state: RwLock<CacheState>,
+    /// Serializes concurrent cache-miss loaders so a 1,000-connection
+    /// reconnect storm builds ONE shared `Arc<ContractMap>` instead of 1,000
+    /// duplicate scans. Mutators (`invalidate`/`insert`/`remove`) only take
+    /// `state.write()`, so they never block behind an in-flight load.
+    load_lock: Mutex<()>,
+    singleflight_coalesced: AtomicU64,
 }
 
 impl CollectionContractCache {
+    /// Total concurrent cache-miss callers that coalesced onto an in-flight
+    /// rebuild and received the already-published immutable `Arc<ContractMap>`.
+    pub fn singleflight_coalesced_total(&self) -> u64 {
+        self.singleflight_coalesced.load(Ordering::Relaxed)
+    }
+
     pub fn get_or_load(
         &self,
         mut load: impl FnMut() -> Vec<CollectionContract>,
     ) -> Arc<ContractMap> {
+        if let Some(contracts) = self.state.read().contracts.as_ref() {
+            return Arc::clone(contracts);
+        }
+
+        let _build_guard = self.load_lock.lock();
+        if let Some(contracts) = self.state.read().contracts.as_ref() {
+            self.singleflight_coalesced.fetch_add(1, Ordering::Relaxed);
+            return Arc::clone(contracts);
+        }
+
         loop {
             let generation = {
                 let state = self.state.read();
                 if let Some(contracts) = &state.contracts {
+                    self.singleflight_coalesced.fetch_add(1, Ordering::Relaxed);
                     return Arc::clone(contracts);
                 }
                 state.generation

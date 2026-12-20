@@ -8,6 +8,14 @@ pub(crate) mod execution_admission;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod ingress_connection;
 pub(crate) mod overload;
+pub mod schema_l2_cache;
+
+pub use execution_admission::{
+    AdmissionShieldSnapshot, ExecutionAdmissionError, PreAuthAdmission, PreAuthAdmissionSnapshot,
+    PreAuthPermit, TransactionAdmissionGate, TransactionAdmissionSnapshot, TransactionPermit,
+};
+pub use overload::{render_pre_auth_overload_problem, render_transaction_overload_problem};
+pub use schema_l2_cache::{SchemaL2CacheStats, SharedSchemaL2Cache, DEFAULT_SCHEMA_L2_MAX_ENTRIES};
 
 /// Largest gRPC message accepted on the way in or produced on the way
 /// out. Bulk inserts ride on this, so it is generous, but it is no longer
