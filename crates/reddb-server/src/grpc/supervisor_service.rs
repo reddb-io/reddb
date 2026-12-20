@@ -320,7 +320,7 @@ impl RedDbSupervisor for GrpcSupervisorService {
                     coord_clone.handle_replicate_range_stream_batch(frames)
                 })
                 .await;
-                let (acks, deferred_retain) = match batch_res {
+                let acks = match batch_res {
                     Ok(res) => res,
                     Err(err) => {
                         let _ = ack_tx
@@ -337,12 +337,6 @@ impl RedDbSupervisor for GrpcSupervisorService {
                         send_failed = true;
                         break;
                     }
-                }
-                // Defer `retain_applied_wal` AFTER sending every durable ACK
-                // so in-memory recovery suffix cloning stays off the write ACK
-                // critical path!
-                if !deferred_retain.is_empty() {
-                    coord.retain_applied_wal_batches(deferred_retain);
                 }
                 if send_failed {
                     break;

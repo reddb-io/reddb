@@ -9896,16 +9896,19 @@ impl LiveClusterCoordinator {
     }
 
     /// Process a drained batch of pipelined `ReplicateRangeStream` frames in
-    /// one pass: merges consecutive same-range frames, applies all ready ranges
-    /// under a single `DeferredFsyncScope` so every range in the batch shares
-    /// ONE coalesced `.rdb` WAL `fdatasync`, and defers `retain_applied_wal`
-    /// until AFTER the caller sends all `ClusterRangeStreamAck`s on the wire.
+    /// one pass: merges consecutive same-range frames, enforces identical
+    /// `range_install_incomplete` / `NeedsReset` and `(state.last_epoch, state.last_term)`
+    /// fencing invariants as `handle_replicate_range_batch`, holds each range's
+    /// `mirror.state` lock in canonical `(collection, range_id)` order across
+    /// `apply_range_batch_staged` + the single coalesced `DeferredFsyncScope`
+    /// `.rdb` WAL `fdatasync` + `commit_pending_applied`, and synchronously
+    /// retains applied WAL suffixes before emitting any durable ACKs.
     pub(crate) fn handle_replicate_range_stream_batch(
         &self,
         frames: Vec<ClusterRangeStreamFrame>,
-    ) -> (Vec<ClusterRangeStreamAck>, Vec<Vec<ChangeRecord>>) {
+    ) -> Vec<ClusterRangeStreamAck> {
         if frames.is_empty() {
-            return (Vec::new(), Vec::new());
+            return Vec::new();
         }
         let _write = self.track_write();
         self.sync_from_supervisor_log();
@@ -9913,7 +9916,7 @@ impl LiveClusterCoordinator {
             Ok(rt) => rt,
             Err(err) => {
                 let msg = err.to_string();
-                let acks = frames
+                return frames
                     .into_iter()
                     .map(|f| ClusterRangeStreamAck {
                         seq: f.seq,
@@ -9923,7 +9926,6 @@ impl LiveClusterCoordinator {
                         error: msg.clone(),
                     })
                     .collect();
-                return (acks, Vec::new());
             }
         };
 
@@ -9935,7 +9937,8 @@ impl LiveClusterCoordinator {
             range_id: u64,
             term: u64,
             ownership_epoch: u64,
-            authority: RangeAuthority,
+            min_term: u64,
+            min_epoch: u64,
             member_seqs: Vec<(usize, u64)>,
             records: Vec<ChangeRecord>,
             raw_frames: Vec<(usize, ClusterRangeStreamFrame)>,
@@ -9994,12 +9997,6 @@ impl LiveClusterCoordinator {
                     }
                 };
 
-                let authority = RangeAuthority {
-                    range_id: frame.range_id,
-                    min_term,
-                    min_ownership_epoch: min_epoch.max(frame.ownership_epoch),
-                };
-
                 if let Some(existing) = groups
                     .iter_mut()
                     .rev()
@@ -10008,6 +10005,8 @@ impl LiveClusterCoordinator {
                     if existing.term == frame.term
                         && existing.ownership_epoch == frame.ownership_epoch
                     {
+                        existing.min_epoch = existing.min_epoch.max(min_epoch);
+                        existing.min_term = existing.min_term.max(min_term);
                         existing.member_seqs.push((idx, frame.seq));
                         existing.records.extend(decoded);
                         existing.raw_frames.push((idx, frame));
@@ -10023,7 +10022,8 @@ impl LiveClusterCoordinator {
                         range_id: frame.range_id,
                         term: frame.term,
                         ownership_epoch: frame.ownership_epoch,
-                        authority,
+                        min_term,
+                        min_epoch,
                         member_seqs: vec![(idx, seq)],
                         records: decoded,
                         raw_frames: vec![(idx, frame)],
@@ -10032,8 +10032,24 @@ impl LiveClusterCoordinator {
             }
         }
 
-        struct StagedMirrorGroup {
-            mirror: Arc<RangeMirror>,
+        // Sort strictly by canonical `(collection, range_id)` so holding
+        // `mirror.state` guards across the coalesced `DeferredFsyncScope`
+        // `fdatasync` is 100% deadlock-free and leaves zero unlocked window
+        // between storage staging and watermark publication.
+        groups.sort_by(|a, b| {
+            a.collection
+                .cmp(&b.collection)
+                .then_with(|| a.range_id.cmp(&b.range_id))
+        });
+
+        let mirrors: Vec<Arc<RangeMirror>> = groups
+            .iter()
+            .map(|g| self.range_mirror_state(&g.collection, g.range_id))
+            .collect();
+
+        struct StagedMirrorGroup<'a> {
+            mirror: &'a Arc<RangeMirror>,
+            state: parking_lot::MutexGuard<'a, RangeMirrorState>,
             collection: String,
             range_id: u64,
             term: u64,
@@ -10046,240 +10062,279 @@ impl LiveClusterCoordinator {
 
         let db = runtime.db();
         let store = db.store();
-        let mut staged_groups: Vec<StagedMirrorGroup> = Vec::with_capacity(groups.len());
-        let pending_fsyncs = {
-            let fsync_scope = store.begin_deferred_fsync_scope();
-            for group in groups {
-                let mirror = self.range_mirror_state(&group.collection, group.range_id);
-                let mut state = mirror.state.lock();
-                if !matches!(state.snapshot, SnapshotInstall::Idle) {
-                    drop(state);
-                    fallback_frames.extend(group.raw_frames);
-                    continue;
-                }
-                if group.ownership_epoch > state.last_epoch && state.last_epoch > 0 {
-                    state.pending.clear();
-                }
-                let mut target_lsn = 0u64;
-                let mut fenced_err: Option<String> = None;
-                let applied_before = state.applier.last_applied_lsn();
-                let mut admitted_lsns: Vec<u64> = Vec::with_capacity(group.records.len());
-                for rec in group.records {
-                    if let Err(reason) = group.authority.admit(&rec) {
-                        fenced_err =
-                            Some(format!("range authority fence rejected record: {reason:?}"));
-                        break;
+        let _local_exec = LocalExecGuard::enter();
+        {
+            let mut staged_groups: Vec<StagedMirrorGroup<'_>> = Vec::with_capacity(groups.len());
+            let pending_fsyncs = {
+                let fsync_scope = store.begin_deferred_fsync_scope();
+                for (group, mirror) in groups.into_iter().zip(mirrors.iter()) {
+                    let mut state = mirror.state.lock();
+                    // Parity with `handle_replicate_range_batch`: a returning
+                    // mirror marked incomplete on restart MUST transition to
+                    // `NeedsReset` and block live WAL until its snapshot or
+                    // WAL-resume completes — never apply live WAL onto a stale
+                    // pre-crash disk image!
+                    if matches!(state.snapshot, SnapshotInstall::Idle)
+                        && self.range_install_incomplete(&group.collection, group.range_id)
+                    {
+                        state.snapshot = SnapshotInstall::NeedsReset;
                     }
-                    target_lsn = target_lsn.max(rec.lsn);
-                    if rec.lsn > applied_before {
-                        admitted_lsns.push(rec.lsn);
-                        state.pending.insert(rec.lsn, rec);
-                    }
-                }
-                if let Some(err) = fenced_err {
-                    for lsn in admitted_lsns {
-                        state.pending.remove(&lsn);
-                    }
-                    let applied = state.applier.last_applied_lsn();
-                    drop(state);
-                    for (idx, seq) in group.member_seqs {
-                        acks[idx] = Some(ClusterRangeStreamAck {
-                            seq,
-                            accepted: false,
-                            range_applied_lsn: applied,
-                            fenced: true,
-                            error: err.clone(),
-                        });
-                    }
-                    continue;
-                }
-
-                let mut ready_batch: Vec<ChangeRecord> = Vec::new();
-                let mut cursor_lsn = applied_before;
-                while let Some((&next_lsn, _)) = state.pending.iter().next() {
-                    if next_lsn > cursor_lsn.saturating_add(1) {
-                        break;
-                    }
-                    let rec = state.pending.remove(&next_lsn).expect("checked");
-                    cursor_lsn = cursor_lsn.max(rec.lsn);
-                    ready_batch.push(rec);
-                }
-
-                if target_lsn > 0 && cursor_lsn < target_lsn {
-                    // Gap before `target_lsn`: restore ready_batch + fall back
-                    // to the full `applied_cv.wait_until` handler after fsync.
-                    for rec in ready_batch {
-                        state.pending.insert(rec.lsn, rec);
-                    }
-                    for lsn in admitted_lsns {
-                        state.pending.remove(&lsn);
-                    }
-                    drop(state);
-                    fallback_frames.extend(group.raw_frames);
-                    continue;
-                }
-
-                if ready_batch.is_empty() {
-                    let applied = state.applier.last_applied_lsn();
-                    let term_seen = state.last_term.max(group.term);
-                    let epoch_seen = state.last_epoch.max(group.ownership_epoch);
-                    drop(state);
-                    self.record_local_range_watermark(
-                        &group.collection,
-                        group.range_id,
-                        term_seen,
-                        applied,
-                        epoch_seen,
-                    );
-                    for (idx, seq) in group.member_seqs {
-                        acks[idx] = Some(ClusterRangeStreamAck {
-                            seq,
-                            accepted: true,
-                            range_applied_lsn: applied,
-                            fenced: false,
-                            error: String::new(),
-                        });
-                    }
-                    continue;
-                }
-
-                let max_rec_term = ready_batch.iter().map(|r| r.term).max().unwrap_or(0);
-                match state
-                    .applier
-                    .apply_range_batch_staged(&db, &ready_batch, &group.authority)
-                {
-                    Ok((_, pending_publish)) => {
-                        for rec in &ready_batch {
-                            if needs_replicated_aux_sync(&rec.entity_kind) {
-                                runtime.sync_replicated_aux_state(
-                                    &rec.collection,
-                                    rec.entity_id,
-                                    &rec.entity_kind,
-                                    rec.operation,
-                                );
-                            }
-                        }
+                    if !matches!(state.snapshot, SnapshotInstall::Idle) {
                         drop(state);
-                        staged_groups.push(StagedMirrorGroup {
-                            mirror,
-                            collection: group.collection,
-                            range_id: group.range_id,
-                            term: group.term,
-                            ownership_epoch: group.ownership_epoch,
-                            max_rec_term,
-                            member_seqs: group.member_seqs,
-                            ready_batch,
-                            pending_publish,
-                        });
+                        fallback_frames.extend(group.raw_frames);
+                        continue;
                     }
-                    Err(err) => {
+
+                    // Enforce per-mirror monotonic `(state.last_epoch, state.last_term)`
+                    // authority fencing identical to `handle_replicate_range_batch`.
+                    let effective_min_epoch = group.min_epoch.max(state.last_epoch);
+                    let effective_min_term = group.min_term.max(state.last_term);
+                    if group.ownership_epoch < effective_min_epoch
+                        || group.term < effective_min_term
+                    {
                         let applied = state.applier.last_applied_lsn();
-                        state.pending.extend(
-                            ready_batch
-                                .into_iter()
-                                .filter(|r| r.lsn > applied)
-                                .map(|r| (r.lsn, r)),
-                        );
                         drop(state);
-                        let fenced = matches!(
-                            err,
-                            LogicalApplyError::RangeFenced { .. }
-                                | LogicalApplyError::StaleTermFenced { .. }
+                        let err = format!(
+                            "stale stream batch (term={}, epoch={}) fenced by ({}, {}) for {}/{}",
+                            group.term,
+                            group.ownership_epoch,
+                            effective_min_term,
+                            effective_min_epoch,
+                            group.collection,
+                            group.range_id
                         );
-                        let msg = err.to_string();
                         for (idx, seq) in group.member_seqs {
                             acks[idx] = Some(ClusterRangeStreamAck {
                                 seq,
                                 accepted: false,
                                 range_applied_lsn: applied,
-                                fenced,
-                                error: msg.clone(),
+                                fenced: true,
+                                error: err.clone(),
                             });
+                        }
+                        continue;
+                    }
+                    let authority = RangeAuthority {
+                        range_id: group.range_id,
+                        min_term: effective_min_term,
+                        min_ownership_epoch: effective_min_epoch,
+                    };
+
+                    if group.ownership_epoch > state.last_epoch && state.last_epoch > 0 {
+                        state.pending.clear();
+                    }
+                    let mut target_lsn = 0u64;
+                    let mut fenced_err: Option<String> = None;
+                    let applied_before = state.applier.last_applied_lsn();
+                    let mut admitted_lsns: Vec<u64> = Vec::with_capacity(group.records.len());
+                    for rec in group.records {
+                        if let Err(reason) = authority.admit(&rec) {
+                            fenced_err =
+                                Some(format!("range authority fence rejected record: {reason:?}"));
+                            break;
+                        }
+                        target_lsn = target_lsn.max(rec.lsn);
+                        if rec.lsn > applied_before {
+                            admitted_lsns.push(rec.lsn);
+                            state.pending.insert(rec.lsn, rec);
+                        }
+                    }
+                    if let Some(err) = fenced_err {
+                        for lsn in admitted_lsns {
+                            state.pending.remove(&lsn);
+                        }
+                        let applied = state.applier.last_applied_lsn();
+                        drop(state);
+                        for (idx, seq) in group.member_seqs {
+                            acks[idx] = Some(ClusterRangeStreamAck {
+                                seq,
+                                accepted: false,
+                                range_applied_lsn: applied,
+                                fenced: true,
+                                error: err.clone(),
+                            });
+                        }
+                        continue;
+                    }
+
+                    let mut ready_batch: Vec<ChangeRecord> = Vec::new();
+                    let mut cursor_lsn = applied_before;
+                    while let Some((&next_lsn, _)) = state.pending.iter().next() {
+                        if next_lsn > cursor_lsn.saturating_add(1) {
+                            break;
+                        }
+                        let rec = state.pending.remove(&next_lsn).expect("checked");
+                        cursor_lsn = cursor_lsn.max(rec.lsn);
+                        ready_batch.push(rec);
+                    }
+
+                    if target_lsn > 0 && cursor_lsn < target_lsn {
+                        // Gap before `target_lsn`: restore ready_batch + fall back
+                        // to the full `applied_cv.wait_until` handler after fsync.
+                        for rec in ready_batch {
+                            state.pending.insert(rec.lsn, rec);
+                        }
+                        for lsn in admitted_lsns {
+                            state.pending.remove(&lsn);
+                        }
+                        drop(state);
+                        fallback_frames.extend(group.raw_frames);
+                        continue;
+                    }
+
+                    if ready_batch.is_empty() {
+                        let applied = state.applier.last_applied_lsn();
+                        let term_seen = state.last_term.max(group.term);
+                        let epoch_seen = state.last_epoch.max(group.ownership_epoch);
+                        self.record_local_range_watermark(
+                            &group.collection,
+                            group.range_id,
+                            term_seen,
+                            applied,
+                            epoch_seen,
+                        );
+                        drop(state);
+                        for (idx, seq) in group.member_seqs {
+                            acks[idx] = Some(ClusterRangeStreamAck {
+                                seq,
+                                accepted: true,
+                                range_applied_lsn: applied,
+                                fenced: false,
+                                error: String::new(),
+                            });
+                        }
+                        continue;
+                    }
+
+                    let max_rec_term = ready_batch.iter().map(|r| r.term).max().unwrap_or(0);
+                    match state
+                        .applier
+                        .apply_range_batch_staged(&db, &ready_batch, &authority)
+                    {
+                        Ok((_, pending_publish)) => {
+                            for rec in &ready_batch {
+                                if needs_replicated_aux_sync(&rec.entity_kind) {
+                                    runtime.sync_replicated_aux_state(
+                                        &rec.collection,
+                                        rec.entity_id,
+                                        &rec.entity_kind,
+                                        rec.operation,
+                                    );
+                                }
+                            }
+                            staged_groups.push(StagedMirrorGroup {
+                                mirror,
+                                state,
+                                collection: group.collection,
+                                range_id: group.range_id,
+                                term: group.term,
+                                ownership_epoch: group.ownership_epoch,
+                                max_rec_term,
+                                member_seqs: group.member_seqs,
+                                ready_batch,
+                                pending_publish,
+                            });
+                        }
+                        Err(err) => {
+                            let applied = state.applier.last_applied_lsn();
+                            state.pending.extend(
+                                ready_batch
+                                    .into_iter()
+                                    .filter(|r| r.lsn > applied)
+                                    .map(|r| (r.lsn, r)),
+                            );
+                            drop(state);
+                            let fenced = matches!(
+                                err,
+                                LogicalApplyError::RangeFenced { .. }
+                                    | LogicalApplyError::StaleTermFenced { .. }
+                            );
+                            let msg = err.to_string();
+                            for (idx, seq) in group.member_seqs {
+                                acks[idx] = Some(ClusterRangeStreamAck {
+                                    seq,
+                                    accepted: false,
+                                    range_applied_lsn: applied,
+                                    fenced,
+                                    error: msg.clone(),
+                                });
+                            }
                         }
                     }
                 }
-            }
-            fsync_scope.finish()
-        };
+                fsync_scope.finish()
+            };
 
-        let mut deferred_retain: Vec<Vec<ChangeRecord>> = Vec::with_capacity(staged_groups.len());
-        match store.complete_deferred_fsyncs(pending_fsyncs) {
-            Ok(()) => {
-                for group in staged_groups {
-                    let (applied, term_seen, epoch_seen) = {
-                        let mut state = group.mirror.state.lock();
-                        if let Some(pending_publish) = group.pending_publish {
-                            state.applier.commit_pending_applied(pending_publish);
+            match store.complete_deferred_fsyncs(pending_fsyncs) {
+                Ok(()) => {
+                    for mut group in staged_groups {
+                        if let Some(pending_publish) = group.pending_publish.take() {
+                            group.state.applier.commit_pending_applied(pending_publish);
                         }
-                        if group.ownership_epoch > state.last_epoch {
-                            state.applied_tail.clear();
+                        if group.ownership_epoch > group.state.last_epoch {
+                            group.state.applied_tail.clear();
                         }
-                        let tail_slice_start = group.ready_batch.len().saturating_sub(16);
-                        let tail_clones = group.ready_batch[tail_slice_start..].to_vec();
-                        state.remember_applied_for(
-                            tail_clones,
+                        self.retain_applied_wal(&group.ready_batch);
+                        group.state.remember_applied_for(
+                            group.ready_batch,
                             &group.collection,
                             group.range_id,
                             group.ownership_epoch,
                         );
-                        state.last_epoch = state.last_epoch.max(group.ownership_epoch);
-                        state.last_term = state.last_term.max(group.max_rec_term);
+                        group.state.last_epoch = group.state.last_epoch.max(group.ownership_epoch);
+                        group.state.last_term = group.state.last_term.max(group.max_rec_term);
                         group.mirror.applied_cv.notify_all();
-                        (
-                            state.applier.last_applied_lsn(),
-                            state.last_term.max(group.term),
-                            state.last_epoch.max(group.ownership_epoch),
-                        )
-                    };
-                    deferred_retain.push(group.ready_batch);
-                    self.record_local_range_watermark(
-                        &group.collection,
-                        group.range_id,
-                        term_seen,
-                        applied,
-                        epoch_seen,
-                    );
-                    for (idx, seq) in group.member_seqs {
-                        acks[idx] = Some(ClusterRangeStreamAck {
-                            seq,
-                            accepted: true,
-                            range_applied_lsn: applied,
-                            fenced: false,
-                            error: String::new(),
-                        });
+                        let applied = group.state.applier.last_applied_lsn();
+                        let term_seen = group.state.last_term.max(group.term);
+                        let epoch_seen = group.state.last_epoch.max(group.ownership_epoch);
+                        self.record_local_range_watermark(
+                            &group.collection,
+                            group.range_id,
+                            term_seen,
+                            applied,
+                            epoch_seen,
+                        );
+                        drop(group.state);
+                        for (idx, seq) in group.member_seqs {
+                            acks[idx] = Some(ClusterRangeStreamAck {
+                                seq,
+                                accepted: true,
+                                range_applied_lsn: applied,
+                                fenced: false,
+                                error: String::new(),
+                            });
+                        }
                     }
                 }
-            }
-            Err(err) => {
-                let msg = err.to_string();
-                for group in staged_groups {
-                    let applied = {
-                        let mut state = group.mirror.state.lock();
-                        let applied = state.applier.last_applied_lsn();
-                        state.pending.extend(
+                Err(err) => {
+                    let msg = err.to_string();
+                    for mut group in staged_groups {
+                        let applied = group.state.applier.last_applied_lsn();
+                        group.state.pending.extend(
                             group
                                 .ready_batch
                                 .into_iter()
                                 .filter(|r| r.lsn > applied)
                                 .map(|r| (r.lsn, r)),
                         );
-                        applied
-                    };
-                    for (idx, seq) in group.member_seqs {
-                        acks[idx] = Some(ClusterRangeStreamAck {
-                            seq,
-                            accepted: false,
-                            range_applied_lsn: applied,
-                            fenced: false,
-                            error: msg.clone(),
-                        });
+                        drop(group.state);
+                        for (idx, seq) in group.member_seqs {
+                            acks[idx] = Some(ClusterRangeStreamAck {
+                                seq,
+                                accepted: false,
+                                range_applied_lsn: applied,
+                                fenced: false,
+                                error: msg.clone(),
+                            });
+                        }
                     }
                 }
             }
         }
 
-        // Handle any out-of-order / concurrent-snapshot frames via the full
-        // unary path after the batched fast-path fsync completes.
+        // Handle any out-of-order / incomplete / concurrent-snapshot frames via
+        // the full unary path after the batched fast-path fsync completes and
+        // all `mirror.state` guards have been released.
         for (idx, frame) in fallback_frames {
             let seq = frame.seq;
             let reply = self.handle_replicate_range_batch(ClusterRangeBatchRequest {
@@ -10304,16 +10359,7 @@ impl LiveClusterCoordinator {
             });
         }
 
-        (acks.into_iter().flatten().collect(), deferred_retain)
-    }
-
-    /// Retain applied WAL suffixes AFTER the mirror stream has already emitted
-    /// durable ACKs on the wire, keeping `recovery_wal` bookkeeping off the
-    /// critical write ACK latency path.
-    pub(crate) fn retain_applied_wal_batches(&self, batches: Vec<Vec<ChangeRecord>>) {
-        for batch in batches {
-            self.retain_applied_wal(&batch);
-        }
+        acks.into_iter().flatten().collect()
     }
 
     /// Handle inbound `RedDbSupervisor::ReplicateRangeDdl` RPC idempotently.
@@ -17051,7 +17097,7 @@ mod tests {
         };
 
         let fsyncs_before = store.wal_fsync_count();
-        let (acks, deferred_retain) = coord.handle_replicate_range_stream_batch(vec![f1, f2, f3]);
+        let acks = coord.handle_replicate_range_stream_batch(vec![f1, f2, f3]);
         let fsyncs_after = store.wal_fsync_count();
         assert_eq!(acks.len(), 3);
         assert!(acks.iter().all(|a| a.accepted && !a.fenced));
@@ -17065,7 +17111,6 @@ mod tests {
             "expected <= 1 coalesced WAL fsync across 3 stream frames / 2 ranges (got {})",
             fsyncs_after.saturating_sub(fsyncs_before)
         );
-        coord.retain_applied_wal_batches(deferred_retain);
         assert_eq!(coord.local_range_applied_lsn("m_a", 1), 2);
         assert_eq!(coord.local_range_applied_lsn("m_b", 2), 1);
 
@@ -17079,11 +17124,57 @@ mod tests {
             owner_id: "n1".into(),
             change_records_binary: encode_change_batch_binary(&[make_rec("m_a", 1, 1, 3, 1003)]),
         };
-        let (stale_acks, _) = coord.handle_replicate_range_stream_batch(vec![stale]);
+        let stale_acks = coord.handle_replicate_range_stream_batch(vec![stale]);
         assert_eq!(stale_acks.len(), 1);
         assert!(!stale_acks[0].accepted);
         assert!(stale_acks[0].fenced);
         assert_eq!(coord.local_range_applied_lsn("m_a", 1), 2);
+
+        // Stale frame-level epoch (< state.last_epoch) must also be fenced even
+        // when local catalog has not caught up yet (P0 SIGKILL regression).
+        let stale_frame_epoch = ClusterRangeStreamFrame {
+            seq: 14,
+            collection: "m_a".into(),
+            range_id: 1,
+            term: 1,
+            ownership_epoch: 1,
+            owner_id: "n1".into(),
+            change_records_binary: encode_change_batch_binary(&[make_rec("m_a", 1, 1, 3, 1004)]),
+        };
+        let stale_epoch_acks = coord.handle_replicate_range_stream_batch(vec![stale_frame_epoch]);
+        assert_eq!(stale_epoch_acks.len(), 1);
+        assert!(!stale_epoch_acks[0].accepted);
+        assert!(stale_epoch_acks[0].fenced);
+        assert_eq!(coord.local_range_applied_lsn("m_a", 1), 2);
+
+        // Returning mirror with `range_install_incomplete == true` (while
+        // `state.snapshot == SnapshotInstall::Idle`) MUST transition to
+        // `NeedsReset` and refuse live stream WAL instead of applying on top of
+        // a stale pre-crash disk image (P0 Phase 4 SIGKILL regression).
+        coord
+            .snapshot_installs
+            .begin(None, "m_c", 3, 16_384)
+            .expect("mark incomplete install");
+        let incomplete_frame = ClusterRangeStreamFrame {
+            seq: 15,
+            collection: "m_c".into(),
+            range_id: 3,
+            term: 1,
+            ownership_epoch: 2,
+            owner_id: "n1".into(),
+            change_records_binary: encode_change_batch_binary(&[make_rec("m_c", 3, 2, 1, 3001)]),
+        };
+        let incomplete_acks = coord.handle_replicate_range_stream_batch(vec![incomplete_frame]);
+        assert_eq!(incomplete_acks.len(), 1);
+        assert!(
+            !incomplete_acks[0].accepted,
+            "incomplete restarting mirror must never accept live stream WAL before snapshot reset"
+        );
+        assert_eq!(coord.local_range_applied_lsn("m_c", 3), 0);
+        assert!(matches!(
+            coord.range_mirror_state("m_c", 3).state.lock().snapshot,
+            SnapshotInstall::NeedsReset
+        ));
 
         // Also verify full live gRPC bidirectional streaming over loopback TCP.
         sup.attach_cluster_coordinator(&coord);
