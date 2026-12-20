@@ -15,7 +15,9 @@
 #![allow(clippy::too_many_arguments)] // Relocated native host entrypoints.
 
 mod backing;
-pub use backing::{BackingRefusal, BackingReservation, CleanBackingCut, PagedEntityCursor};
+pub use backing::{
+    BackingRefusal, BackingReservation, CleanBackingCut, PagedEntityCursor, PinnedBackingView,
+};
 mod graph_index_merge;
 
 use parking_lot::RwLock;

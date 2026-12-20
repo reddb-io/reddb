@@ -1614,6 +1614,38 @@ impl RedDB {
             .get_or_init(|| Arc::new(crate::storage::timeseries::HypertableRegistry::new()))
     }
 
+    /// Lazily-initialised Frozen RDOC Document Bitmap-Cache registry.
+    pub fn doc_bitmap_cache(&self) -> &Arc<crate::storage::doc_bitmap_cache::DocBitmapCache> {
+        self.doc_bitmap_cache
+            .get_or_init(|| Arc::new(crate::storage::doc_bitmap_cache::DocBitmapCache::new()))
+    }
+
+    /// Lock-free exact byte footprint of cached document bitmaps without
+    /// initialising the lazy registry when unused.
+    #[inline]
+    pub fn doc_bitmap_cache_bytes_in_use(&self) -> u64 {
+        self.doc_bitmap_cache
+            .get()
+            .map_or(0, |cache| cache.bytes_in_use())
+    }
+
+    /// Live number of cached document bitmap entries without initialising the
+    /// lazy registry when unused.
+    #[inline]
+    pub fn doc_bitmap_cache_entries(&self) -> u64 {
+        self.doc_bitmap_cache
+            .get()
+            .map_or(0, |cache| cache.entries_count())
+    }
+
+    /// Gracefully shed document bitmap tiers under memory pressure without
+    /// initialising the lazy registry when unused.
+    pub fn shed_doc_bitmap_cache_under_pressure(&self, quarters: u64) -> usize {
+        self.doc_bitmap_cache
+            .get()
+            .map_or(0, |cache| cache.shed_under_pressure(quarters))
+    }
+
     /// Lazily-initialised continuous-aggregate engine. Populated by
     /// `CA_REGISTER` and read by `CA_REFRESH` / `CA_STATE` scalars.
     pub fn continuous_aggregates(

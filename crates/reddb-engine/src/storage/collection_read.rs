@@ -75,6 +75,12 @@ pub trait CollectionCursor {
     fn peek_id(&mut self) -> Result<Option<EntityId>, StoreError>;
     fn next_record(&mut self, limit_bytes: usize) -> Result<Option<EncodedRecord>, StoreError>;
     fn skip_record(&mut self) -> Result<bool, StoreError>;
+    /// Trusted leaf boundary `(leaf_page_id, leaf_cell_count, slot_index)` for
+    /// an immutable published cursor positioned at the next record. Returns
+    /// `Ok(None)` at EOF or for cursors without immutable leaf boundaries.
+    fn immutable_leaf_position(&mut self) -> Result<Option<(u32, usize, usize)>, StoreError> {
+        Ok(None)
+    }
 }
 
 pub type SortedRecordProbe<'a> =
@@ -299,6 +305,10 @@ impl<P: PageStore> CollectionCursor for PagedCursor<P> {
 
     fn skip_record(&mut self) -> Result<bool, StoreError> {
         self.cursor.skip_next().map_err(read_error)
+    }
+
+    fn immutable_leaf_position(&mut self) -> Result<Option<(u32, usize, usize)>, StoreError> {
+        self.cursor.immutable_leaf_position().map_err(read_error)
     }
 }
 

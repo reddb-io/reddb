@@ -236,6 +236,13 @@ impl AllocatorPressure {
         } else {
             hypertables.set_clock_proof_pressure_shed(false);
         }
+        // Gracefully step down Frozen RDOC document bitmaps under pressure:
+        // quarters 3 -> drop numeric planes; 2 -> drop exact masks (keep Page-OR);
+        // <= 1 -> evict to 0 B; 4 -> restore normal admission.
+        let doc_bitmap_freed = db.shed_doc_bitmap_cache_under_pressure(quarters);
+        if doc_bitmap_freed > 0 {
+            accounting.record_pressure_reclamation(doc_bitmap_freed as u64);
+        }
 
         let cache = runtime.result_blob_cache();
         cache.retarget_l1(

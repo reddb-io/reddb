@@ -1188,6 +1188,83 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
     let _ = writeln!(body, "# TYPE reddb_ts_clock_count_proof_bytes gauge");
     let _ = writeln!(body, "reddb_ts_clock_count_proof_bytes {tsc_proof_bytes}");
 
+    let dbm = crate::storage::doc_bitmap_cache::doc_bitmap_cache_stats_snapshot();
+    let dbm_bytes = runtime.db().doc_bitmap_cache_bytes_in_use();
+    let dbm_entries = runtime.db().doc_bitmap_cache_entries();
+    let _ = writeln!(
+        body,
+        "# HELP reddb_doc_bitmap_enabled Whether the Frozen RDOC Document Bitmap-Cache pilot is enabled (1) or disabled via REDDB_DISABLE_DOC_BITMAP_CACHE (0)."
+    );
+    let _ = writeln!(body, "# TYPE reddb_doc_bitmap_enabled gauge");
+    let _ = writeln!(body, "reddb_doc_bitmap_enabled {}", u8::from(dbm.enabled));
+    let _ = writeln!(
+        body,
+        "# HELP reddb_doc_bitmap_bytes Resident payload bytes retained by cached Frozen RDOC Document bitmaps charged to IndexMemory."
+    );
+    let _ = writeln!(body, "# TYPE reddb_doc_bitmap_bytes gauge");
+    let _ = writeln!(body, "reddb_doc_bitmap_bytes {dbm_bytes}");
+    let _ = writeln!(
+        body,
+        "# HELP reddb_doc_bitmap_entries Number of collections with an active Frozen RDOC Document bitmap index."
+    );
+    let _ = writeln!(body, "# TYPE reddb_doc_bitmap_entries gauge");
+    let _ = writeln!(body, "reddb_doc_bitmap_entries {dbm_entries}");
+    let _ = writeln!(
+        body,
+        "# HELP reddb_doc_bitmap_learns_total Cumulative Frozen RDOC Document bitmap index builds and replacements completed."
+    );
+    let _ = writeln!(body, "# TYPE reddb_doc_bitmap_learns_total counter");
+    let _ = writeln!(body, "reddb_doc_bitmap_learns_total {}", dbm.learns_total);
+    let _ = writeln!(
+        body,
+        "# HELP reddb_doc_bitmap_hits_total Cumulative Document scans served via Frozen RDOC bitmap pruning (Page-OR, exact masks, or numeric bit-slices)."
+    );
+    let _ = writeln!(body, "# TYPE reddb_doc_bitmap_hits_total counter");
+    let _ = writeln!(body, "reddb_doc_bitmap_hits_total {}", dbm.hits_total);
+    let _ = writeln!(
+        body,
+        "# HELP reddb_doc_bitmap_dense_fallbacks_total Cumulative Document scans that fell back to sequential row scan because >= 75% of base rows survived."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_doc_bitmap_dense_fallbacks_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_doc_bitmap_dense_fallbacks_total {}",
+        dbm.dense_fallbacks_total
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_doc_bitmap_pages_skipped_total Cumulative immutable B-tree leaf pages skipped without reading by Document bitmap pruning."
+    );
+    let _ = writeln!(body, "# TYPE reddb_doc_bitmap_pages_skipped_total counter");
+    let _ = writeln!(
+        body,
+        "reddb_doc_bitmap_pages_skipped_total {}",
+        dbm.pages_skipped_total
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_doc_bitmap_rows_skipped_total Cumulative base V14 document records skipped without decoding by Document bitmap pruning."
+    );
+    let _ = writeln!(body, "# TYPE reddb_doc_bitmap_rows_skipped_total counter");
+    let _ = writeln!(
+        body,
+        "reddb_doc_bitmap_rows_skipped_total {}",
+        dbm.rows_skipped_total
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_doc_bitmap_evictions_total Cumulative Document bitmap tier sheds or evictions due to stale generations, budgets, or memory pressure."
+    );
+    let _ = writeln!(body, "# TYPE reddb_doc_bitmap_evictions_total counter");
+    let _ = writeln!(
+        body,
+        "reddb_doc_bitmap_evictions_total {}",
+        dbm.evictions_total
+    );
+
     let shield = runtime.execution_admission().shield_snapshot();
     let _ = writeln!(
         body,
@@ -1847,5 +1924,72 @@ mod tests {
         assert!(
             parse_prometheus_u64(&metrics_after, "reddb_ts_clock_count_proofs_evicted_total") > 0
         );
+    }
+
+    #[test]
+    fn runtime_exports_doc_bitmap_cache_live_metrics() {
+        let dir = tempfile::tempdir().expect("doc bitmap metrics dir");
+        let db_path = dir.path().join("doc-bitmap-metrics.rdb");
+        let opts = RedDBOptions::persistent(&db_path)
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_bounded_disk_residency(true)
+            .with_auto_checkpoint(0);
+
+        {
+            let seed = RedDBRuntime::with_options(opts.clone()).expect("seed");
+            seed.execute_query("CREATE DOCUMENT docs_metrics")
+                .expect("create document");
+            for i in 0..160i64 {
+                let body = format!(r#"{{"score":{},"region":"sp"}}"#, i % 100);
+                seed.execute_query(&format!(
+                    "INSERT INTO docs_metrics DOCUMENT VALUES ({body})"
+                ))
+                .expect("insert doc");
+            }
+            seed.checkpoint().expect("checkpoint docs_metrics");
+        }
+
+        let runtime = RedDBRuntime::with_options(opts).expect("reopen");
+        runtime
+            .execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .expect("disable result cache");
+
+        // 1st query: passive repeat gate; 2nd: learn; 3rd: live bit-slice hit!
+        for _ in 0..3 {
+            let res = runtime
+                .execute_query("SELECT COUNT(*) AS n FROM docs_metrics WHERE score < 5")
+                .expect("count docs");
+            assert_eq!(
+                res.result.records[0].get("n"),
+                Some(&reddb_types::Value::Integer(10))
+            );
+        }
+
+        let mut metrics = String::new();
+        render_resource_metrics(&mut metrics, &runtime);
+        assert_eq!(
+            parse_prometheus_u64(&metrics, "reddb_doc_bitmap_enabled"),
+            1
+        );
+        assert!(
+            parse_prometheus_u64(&metrics, "reddb_doc_bitmap_bytes") > 0,
+            "expected nonzero reddb_doc_bitmap_bytes:\n{metrics}"
+        );
+        assert!(parse_prometheus_u64(&metrics, "reddb_doc_bitmap_entries") >= 1);
+        assert!(parse_prometheus_u64(&metrics, "reddb_doc_bitmap_learns_total") > 0);
+        assert!(parse_prometheus_u64(&metrics, "reddb_doc_bitmap_hits_total") > 0);
+        assert!(parse_prometheus_u64(&metrics, "reddb_doc_bitmap_rows_skipped_total") > 0);
+        assert!(metrics.contains("reddb_doc_bitmap_pages_skipped_total "));
+        assert!(metrics.contains("reddb_doc_bitmap_dense_fallbacks_total "));
+        assert!(metrics.contains("reddb_doc_bitmap_evictions_total "));
+
+        // Pressure shed drops retained bytes cleanly on /metrics.
+        let freed = runtime.db().shed_doc_bitmap_cache_under_pressure(1);
+        assert!(freed > 0);
+        let mut after = String::new();
+        render_resource_metrics(&mut after, &runtime);
+        assert_eq!(parse_prometheus_u64(&after, "reddb_doc_bitmap_bytes"), 0);
+        assert_eq!(parse_prometheus_u64(&after, "reddb_doc_bitmap_entries"), 0);
+        assert!(parse_prometheus_u64(&after, "reddb_doc_bitmap_evictions_total") > 0);
     }
 }

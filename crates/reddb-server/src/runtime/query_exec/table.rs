@@ -2319,7 +2319,8 @@ fn execute_runtime_canonical_table_query_inner(
                 Some(table_alias),
             )
         });
-        let use_parallel = !crate::runtime::function_budget::stored_function_active()
+        let use_parallel = !manager.has_backing()
+            && !crate::runtime::function_budget::stored_function_active()
             && !filter_requires_statement_context
             && explicit_limit.is_none()
             && entity_count >= crate::storage::query::executors::parallel_scan::MIN_PARALLEL_ROWS;
@@ -2425,7 +2426,30 @@ fn execute_runtime_canonical_table_query_inner(
             records = matching;
         } else {
             let scan_stats = crate::runtime::function_budget::try_scan_result(
-                |visit| {
+                |mut visit| {
+                    if time_filter.is_none() && tag_series_candidates.is_none() {
+                        if let Some(doc_filter) = residual_filter.as_ref() {
+                            if crate::storage::doc_bitmap_cache::try_scan_document_collection_with_bitmap(
+                                db,
+                                &manager,
+                                table_name,
+                                table_alias,
+                                doc_filter,
+                                snapshot.as_ref(),
+                                usize::MAX,
+                                explicit_limit.is_none(),
+                                None,
+                                &mut visit,
+                            )? == crate::storage::doc_bitmap_cache::DocBitmapScanOutcome::Handled
+                            {
+                                return Ok(SegmentScanStats {
+                                    segments_total: 1,
+                                    segments_scanned: 1,
+                                    segments_pruned: 0,
+                                });
+                            }
+                        }
+                    }
                     manager.try_scan_for_each_zoned_with_stats(
                         snapshot.as_ref(),
                         &zone_preds,
@@ -3044,7 +3068,25 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                     super::helpers::sealed_time_filter(spec, context.query, filter)
                 });
                 crate::runtime::function_budget::try_scan_result(
-            |visit| manager.try_scan_for_each_in_time_range(snapshot.as_ref(), usize::MAX, time_filter, visit),
+            |mut visit| {
+                if time_filter.is_none()
+                    && crate::storage::doc_bitmap_cache::try_scan_document_collection_with_bitmap(
+                        db,
+                        &manager,
+                        table_name,
+                        table_alias,
+                        filter,
+                        snapshot.as_ref(),
+                        usize::MAX,
+                        limit == usize::MAX,
+                        None,
+                        &mut visit,
+                    )? == crate::storage::doc_bitmap_cache::DocBitmapScanOutcome::Handled
+                {
+                    return Ok(());
+                }
+                manager.try_scan_for_each_in_time_range(snapshot.as_ref(), usize::MAX, time_filter, visit)
+            },
             |entity| {
                     if records.len() >= limit {
                         return Ok(false);

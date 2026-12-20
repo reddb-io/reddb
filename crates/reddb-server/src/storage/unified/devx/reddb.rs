@@ -116,6 +116,10 @@ pub struct RedDB {
     /// exist.
     pub(crate) hypertables:
         std::sync::OnceLock<Arc<crate::storage::timeseries::HypertableRegistry>>,
+    /// Frozen RDOC / Document Bitmap-Cache registry — lazily initialised on
+    /// first paged Document scan so non-document workloads pay zero cost.
+    pub(crate) doc_bitmap_cache:
+        std::sync::OnceLock<Arc<crate::storage::doc_bitmap_cache::DocBitmapCache>>,
     /// Continuous-aggregate engine — populated by `CA_REGISTER` and
     /// queried by `CA_REFRESH` / `CA_STATE` scalars. Same lazy shape
     /// as the other engine handles.

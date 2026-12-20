@@ -1052,6 +1052,7 @@ impl RedDB {
             ml_runtime: std::sync::OnceLock::new(),
             semantic_cache: std::sync::OnceLock::new(),
             hypertables: std::sync::OnceLock::new(),
+            doc_bitmap_cache: std::sync::OnceLock::new(),
             continuous_aggregates: std::sync::OnceLock::new(),
             turbo_collections: std::sync::OnceLock::new(),
             turbo_rebuild_workers: parking_lot::Mutex::new(Vec::new()),

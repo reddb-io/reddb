@@ -1220,7 +1220,26 @@ fn aggregate_rows(
     };
     match &indexed {
         None => crate::runtime::function_budget::try_scan_result(
-            |visit| {
+            |mut visit| {
+                if time_filter.is_none() {
+                    if let Some(doc_filter) = effective_filter.as_ref() {
+                        if crate::storage::doc_bitmap_cache::try_scan_document_collection_with_bitmap(
+                            db,
+                            &manager,
+                            table_name,
+                            table_alias,
+                            doc_filter,
+                            snapshot.as_ref(),
+                            usize::MAX,
+                            true,
+                            observed.as_mut(),
+                            &mut visit,
+                        )? == crate::storage::doc_bitmap_cache::DocBitmapScanOutcome::Handled
+                        {
+                            return Ok(());
+                        }
+                    }
+                }
                 if let Some(mut compare) = integer_equality {
                     let mut check = |entity: &crate::storage::UnifiedEntity| {
                         let matched = compare(entity);
