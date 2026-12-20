@@ -1,7 +1,9 @@
-//! Linearizable double-buffered single-flight read coalescer (`B-24`).
+//! Linearizable double-buffered single-flight read coalescer (`B-24`, `B-66`).
 //!
-//! Collapses hot-key read storms (both local range-owner reads and forwarded
-//! single-key RPCs) without sacrificing strict linearizability:
+//! Collapses hot-key read storms on remote forwarded single-key RPCs (and
+//! opt-in local coalescing when `REDDB_CLUSTER_LOCAL_READ_COALESCING=1`)
+//! without sacrificing strict linearizability, while executing cheap local
+//! range-owner reads directly by default (`B-66`):
 //!
 //! - When no wave is active for a [`SingleFlightKey`], the caller executes
 //!   immediately with zero added wait and zero result cloning.
@@ -21,8 +23,9 @@
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
 
@@ -31,6 +34,70 @@ use crate::runtime::RuntimeQueryResult;
 
 const SHARD_COUNT: usize = 64;
 const MAX_COALESCED_FOLLOWERS: usize = 256;
+const TELEMETRY_STRIPES: usize = 16;
+
+/// Environment opt-in (`REDDB_CLUSTER_LOCAL_READ_COALESCING=1|true|yes|on`) to
+/// re-enable single-flight coalescing on local eligible reads for A/B rollback.
+/// Defaults to `false` (direct local execution, `B-66`) while preserving
+/// next-wave coalescing on remote forwarded reads.
+pub(super) const LOCAL_READ_COALESCING_ENV: &str = "REDDB_CLUSTER_LOCAL_READ_COALESCING";
+
+fn parse_env_truthy(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+fn env_local_coalescing_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var(LOCAL_READ_COALESCING_ENV)
+            .map(|raw| parse_env_truthy(&raw))
+            .unwrap_or(false)
+    })
+}
+
+fn telemetry_lane_index() -> usize {
+    static NEXT_LANE: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static LANE: usize = NEXT_LANE.fetch_add(1, Ordering::Relaxed) & (TELEMETRY_STRIPES - 1);
+    }
+    LANE.with(|&lane| lane)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReadPath {
+    Local,
+    Forward,
+}
+
+/// Shadow telemetry snapshot for [`SingleFlightReadCoalescer`] (`B-66`).
+///
+/// Separates local vs remote-forward direct and coalesced counts, wave fanout,
+/// queue-wait buckets, and service-cost buckets so cluster A/B measurements can
+/// verify direct local execution gains alongside forward wave coalescing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReadCoalescerTelemetry {
+    pub local_coalescing_enabled: bool,
+    pub local_direct: u64,
+    pub local_waves_executed: u64,
+    pub local_reads_coalesced: u64,
+    pub forward_direct: u64,
+    pub forward_waves_executed: u64,
+    pub forward_reads_coalesced: u64,
+    pub wave_readers_total: u64,
+    pub max_wave_size: u64,
+    pub queue_wait_lt_100us: u64,
+    pub queue_wait_100us_to_1ms: u64,
+    pub queue_wait_ge_1ms: u64,
+    pub local_service_lt_100us: u64,
+    pub local_service_100us_to_1ms: u64,
+    pub local_service_ge_1ms: u64,
+    pub forward_service_lt_100us: u64,
+    pub forward_service_100us_to_1ms: u64,
+    pub forward_service_ge_1ms: u64,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct SingleFlightKey {
@@ -145,10 +212,80 @@ struct CachePaddedShard(Mutex<HashMap<SingleFlightKey, Arc<KeySlot>>>);
 #[repr(align(64))]
 struct CachePaddedCounter(AtomicU64);
 
+/// Per-lane cache-line-aligned counters for the hot direct local read path so
+/// concurrent readers on distinct threads never bounce a shared counter line.
+#[repr(align(64))]
+struct LocalDirectStripe {
+    local_direct: AtomicU64,
+    service_lt_100us: AtomicU64,
+    service_100us_to_1ms: AtomicU64,
+    service_ge_1ms: AtomicU64,
+}
+
+impl LocalDirectStripe {
+    fn new() -> Self {
+        Self {
+            local_direct: AtomicU64::new(0),
+            service_lt_100us: AtomicU64::new(0),
+            service_100us_to_1ms: AtomicU64::new(0),
+            service_ge_1ms: AtomicU64::new(0),
+        }
+    }
+}
+
+struct CoalescerLatencyBuckets {
+    lt_100us: CachePaddedCounter,
+    from_100us_to_1ms: CachePaddedCounter,
+    ge_1ms: CachePaddedCounter,
+}
+
+impl CoalescerLatencyBuckets {
+    fn new() -> Self {
+        Self {
+            lt_100us: CachePaddedCounter(AtomicU64::new(0)),
+            from_100us_to_1ms: CachePaddedCounter(AtomicU64::new(0)),
+            ge_1ms: CachePaddedCounter(AtomicU64::new(0)),
+        }
+    }
+
+    #[inline]
+    fn record(&self, elapsed: Duration) {
+        let micros = elapsed.as_micros();
+        if micros < 100 {
+            self.lt_100us.0.fetch_add(1, Ordering::Relaxed);
+        } else if micros < 1_000 {
+            self.from_100us_to_1ms.0.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.ge_1ms.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn snapshot(&self) -> (u64, u64, u64) {
+        (
+            self.lt_100us.0.load(Ordering::Relaxed),
+            self.from_100us_to_1ms.0.load(Ordering::Relaxed),
+            self.ge_1ms.0.load(Ordering::Relaxed),
+        )
+    }
+}
+
 pub(super) struct SingleFlightReadCoalescer {
     shards: [CachePaddedShard; SHARD_COUNT],
     waves_executed: CachePaddedCounter,
     reads_coalesced: CachePaddedCounter,
+    local_stripes: [LocalDirectStripe; TELEMETRY_STRIPES],
+    local_waves_executed: CachePaddedCounter,
+    local_reads_coalesced: CachePaddedCounter,
+    forward_direct: CachePaddedCounter,
+    forward_waves_executed: CachePaddedCounter,
+    forward_reads_coalesced: CachePaddedCounter,
+    wave_readers_total: CachePaddedCounter,
+    max_wave_size: CachePaddedCounter,
+    queue_wait: CoalescerLatencyBuckets,
+    local_coalesced_service: CoalescerLatencyBuckets,
+    forward_service: CoalescerLatencyBuckets,
+    /// `0` = inherit `REDDB_CLUSTER_LOCAL_READ_COALESCING`, `1` = direct, `2` = coalesced.
+    local_coalescing_override: AtomicU8,
 }
 
 impl Default for SingleFlightReadCoalescer {
@@ -163,7 +300,103 @@ impl SingleFlightReadCoalescer {
             shards: std::array::from_fn(|_| CachePaddedShard(Mutex::new(HashMap::new()))),
             waves_executed: CachePaddedCounter(AtomicU64::new(0)),
             reads_coalesced: CachePaddedCounter(AtomicU64::new(0)),
+            local_stripes: std::array::from_fn(|_| LocalDirectStripe::new()),
+            local_waves_executed: CachePaddedCounter(AtomicU64::new(0)),
+            local_reads_coalesced: CachePaddedCounter(AtomicU64::new(0)),
+            forward_direct: CachePaddedCounter(AtomicU64::new(0)),
+            forward_waves_executed: CachePaddedCounter(AtomicU64::new(0)),
+            forward_reads_coalesced: CachePaddedCounter(AtomicU64::new(0)),
+            wave_readers_total: CachePaddedCounter(AtomicU64::new(0)),
+            max_wave_size: CachePaddedCounter(AtomicU64::new(0)),
+            queue_wait: CoalescerLatencyBuckets::new(),
+            local_coalesced_service: CoalescerLatencyBuckets::new(),
+            forward_service: CoalescerLatencyBuckets::new(),
+            local_coalescing_override: AtomicU8::new(0),
         }
+    }
+
+    #[inline]
+    pub(super) fn local_coalescing_enabled(&self) -> bool {
+        match self.local_coalescing_override.load(Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => env_local_coalescing_enabled(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_local_coalescing_override(&self, enabled: Option<bool>) {
+        let code = match enabled {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        };
+        self.local_coalescing_override
+            .store(code, Ordering::Release);
+    }
+
+    #[inline]
+    pub(super) fn record_local_direct(&self, elapsed: Duration) {
+        let stripe = &self.local_stripes[telemetry_lane_index()];
+        stripe.local_direct.fetch_add(1, Ordering::Relaxed);
+        let micros = elapsed.as_micros();
+        if micros < 100 {
+            stripe.service_lt_100us.fetch_add(1, Ordering::Relaxed);
+        } else if micros < 1_000 {
+            stripe.service_100us_to_1ms.fetch_add(1, Ordering::Relaxed);
+        } else {
+            stripe.service_ge_1ms.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub(super) fn record_forward_direct(&self, elapsed: Duration) {
+        self.forward_direct.0.fetch_add(1, Ordering::Relaxed);
+        self.forward_service.record(elapsed);
+    }
+
+    #[inline]
+    fn record_service(&self, path: ReadPath, elapsed: Duration) {
+        match path {
+            ReadPath::Local => self.local_coalesced_service.record(elapsed),
+            ReadPath::Forward => self.forward_service.record(elapsed),
+        }
+    }
+
+    #[inline]
+    fn record_direct(&self, path: ReadPath, elapsed: Duration) {
+        match path {
+            ReadPath::Local => self.record_local_direct(elapsed),
+            ReadPath::Forward => self.record_forward_direct(elapsed),
+        }
+    }
+
+    #[inline]
+    fn record_wave_leader(&self, path: ReadPath, wave_size: u64) {
+        self.waves_executed.0.fetch_add(1, Ordering::Relaxed);
+        match path {
+            ReadPath::Local => self.local_waves_executed.0.fetch_add(1, Ordering::Relaxed),
+            ReadPath::Forward => self
+                .forward_waves_executed
+                .0
+                .fetch_add(1, Ordering::Relaxed),
+        };
+        self.wave_readers_total
+            .0
+            .fetch_add(wave_size, Ordering::Relaxed);
+        self.max_wave_size.0.fetch_max(wave_size, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn record_coalesced(&self, path: ReadPath) {
+        self.reads_coalesced.0.fetch_add(1, Ordering::Relaxed);
+        match path {
+            ReadPath::Local => self.local_reads_coalesced.0.fetch_add(1, Ordering::Relaxed),
+            ReadPath::Forward => self
+                .forward_reads_coalesced
+                .0
+                .fetch_add(1, Ordering::Relaxed),
+        };
     }
 
     pub(super) fn metrics(&self) -> (u64, u64) {
@@ -173,19 +406,97 @@ impl SingleFlightReadCoalescer {
         )
     }
 
+    pub(super) fn telemetry(&self) -> ReadCoalescerTelemetry {
+        let mut local_direct = 0u64;
+        let mut local_lt_100 = 0u64;
+        let mut local_100_to_1ms = 0u64;
+        let mut local_ge_1ms = 0u64;
+        for stripe in &self.local_stripes {
+            local_direct = local_direct.saturating_add(stripe.local_direct.load(Ordering::Relaxed));
+            local_lt_100 =
+                local_lt_100.saturating_add(stripe.service_lt_100us.load(Ordering::Relaxed));
+            local_100_to_1ms = local_100_to_1ms
+                .saturating_add(stripe.service_100us_to_1ms.load(Ordering::Relaxed));
+            local_ge_1ms =
+                local_ge_1ms.saturating_add(stripe.service_ge_1ms.load(Ordering::Relaxed));
+        }
+        let (lc_lt, lc_mid, lc_ge) = self.local_coalesced_service.snapshot();
+        let (fw_lt, fw_mid, fw_ge) = self.forward_service.snapshot();
+        let (qw_lt, qw_mid, qw_ge) = self.queue_wait.snapshot();
+        ReadCoalescerTelemetry {
+            local_coalescing_enabled: self.local_coalescing_enabled(),
+            local_direct,
+            local_waves_executed: self.local_waves_executed.0.load(Ordering::Relaxed),
+            local_reads_coalesced: self.local_reads_coalesced.0.load(Ordering::Relaxed),
+            forward_direct: self.forward_direct.0.load(Ordering::Relaxed),
+            forward_waves_executed: self.forward_waves_executed.0.load(Ordering::Relaxed),
+            forward_reads_coalesced: self.forward_reads_coalesced.0.load(Ordering::Relaxed),
+            wave_readers_total: self.wave_readers_total.0.load(Ordering::Relaxed),
+            max_wave_size: self.max_wave_size.0.load(Ordering::Relaxed),
+            queue_wait_lt_100us: qw_lt,
+            queue_wait_100us_to_1ms: qw_mid,
+            queue_wait_ge_1ms: qw_ge,
+            local_service_lt_100us: local_lt_100.saturating_add(lc_lt),
+            local_service_100us_to_1ms: local_100_to_1ms.saturating_add(lc_mid),
+            local_service_ge_1ms: local_ge_1ms.saturating_add(lc_ge),
+            forward_service_lt_100us: fw_lt,
+            forward_service_100us_to_1ms: fw_mid,
+            forward_service_ge_1ms: fw_ge,
+        }
+    }
+
     fn shard_index(key: &SingleFlightKey) -> usize {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         key.hash(&mut hasher);
         (hasher.finish() as usize) & (SHARD_COUNT - 1)
     }
 
-    /// Execute a single-key read through the double-buffered coalescer.
+    #[cfg(test)]
+    fn wait_for_next_wave_readers(&self, key: &SingleFlightKey, expected_total_waiting: usize) {
+        let shard_idx = Self::shard_index(key);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let queued = {
+                let map = self.shards[shard_idx].0.lock();
+                map.get(key).map(|slot| {
+                    let st = slot.state.lock();
+                    st.next_wave
+                        .as_ref()
+                        .map(|w| 1 + w.followers.load(Ordering::Acquire))
+                        .unwrap_or(0)
+                })
+            }
+            .unwrap_or(0);
+            if queued >= expected_total_waiting {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Execute a single-key read through the double-buffered coalescer
+    /// (defaults to [`ReadPath::Forward`] telemetry).
+    #[cfg(test)]
+    pub(super) fn execute<F>(
+        &self,
+        key: SingleFlightKey,
+        exec: F,
+    ) -> RedDBResult<Option<RuntimeQueryResult>>
+    where
+        F: FnOnce() -> RedDBResult<Option<RuntimeQueryResult>>,
+    {
+        self.execute_path(ReadPath::Forward, key, exec)
+    }
+
+    /// Execute a single-key read through the double-buffered coalescer, tagging
+    /// shadow telemetry by [`ReadPath`].
     ///
     /// Returns `Ok(Some(res))` for a completed read (either led or coalesced),
     /// `Ok(None)` when the underlying read requests a route retry, or `Err(e)`
     /// on failure.
-    pub(super) fn execute<F>(
+    pub(super) fn execute_path<F>(
         &self,
+        path: ReadPath,
         key: SingleFlightKey,
         exec: F,
     ) -> RedDBResult<Option<RuntimeQueryResult>>
@@ -231,13 +542,24 @@ impl SingleFlightReadCoalescer {
         };
 
         match role {
-            Role::Bypass => exec(),
+            Role::Bypass => {
+                let started = Instant::now();
+                let res = exec();
+                self.record_direct(path, started.elapsed());
+                res
+            }
             Role::Follow(wave) => {
-                if let Some(res) = wave.wait() {
-                    self.reads_coalesced.0.fetch_add(1, Ordering::Relaxed);
+                let wait_started = Instant::now();
+                let waited = wave.wait();
+                self.queue_wait.record(wait_started.elapsed());
+                if let Some(res) = waited {
+                    self.record_coalesced(path);
                     Ok(Some(res))
                 } else {
-                    exec()
+                    let started = Instant::now();
+                    let res = exec();
+                    self.record_direct(path, started.elapsed());
+                    res
                 }
             }
             Role::LeadNow(slot) => {
@@ -248,13 +570,17 @@ impl SingleFlightReadCoalescer {
                     slot,
                     wave: None,
                 };
-                self.waves_executed.0.fetch_add(1, Ordering::Relaxed);
-                exec()
+                self.record_wave_leader(path, 1);
+                let started = Instant::now();
+                let res = exec();
+                self.record_service(path, started.elapsed());
+                res
             }
             Role::LeadNext(slot, wave) => {
                 // Wait for Wave N to finish, then seal Wave N+1 by detaching
                 // `next_wave` before starting execution so every follower in
                 // `wave` is guaranteed to have arrived prior to our MVCC read.
+                let wait_started = Instant::now();
                 {
                     let mut st = slot.state.lock();
                     while st.active {
@@ -265,6 +591,7 @@ impl SingleFlightReadCoalescer {
                         st.next_wave = None;
                     }
                 }
+                self.queue_wait.record(wait_started.elapsed());
 
                 let mut guard = ActiveLeaderGuard {
                     coalescer: self,
@@ -273,8 +600,11 @@ impl SingleFlightReadCoalescer {
                     slot,
                     wave: Some(Arc::clone(&wave)),
                 };
-                self.waves_executed.0.fetch_add(1, Ordering::Relaxed);
+                let wave_size = 1u64.saturating_add(wave.followers.load(Ordering::Acquire) as u64);
+                self.record_wave_leader(path, wave_size);
+                let started = Instant::now();
                 let result = exec();
+                self.record_service(path, started.elapsed());
                 match &result {
                     Ok(Some(res)) => {
                         if let Some(w) = guard.wave.take() {
@@ -407,8 +737,10 @@ mod tests {
             }));
         }
 
-        // Give followers a brief moment to queue onto Wave 2 behind Wave 1.
-        thread::sleep(Duration::from_millis(25));
+        // Wait until all 32 callers (1 Wave-2 leader + 31 followers) have
+        // queued onto Wave 2 behind Wave 1 before releasing Wave 1.
+        coalescer
+            .wait_for_next_wave_readers(&sample_key("SELECT v FROM accounts WHERE id = 1"), 32);
         wave1_release.wait();
 
         let r_t0 = t0.join().expect("join t0");
@@ -456,18 +788,19 @@ mod tests {
 
         // Thread 1 becomes Wave 2 leader and returns an error; Thread 2 follows
         // Wave 2 and must fall back cleanly to its own execution returning 42.
+        let key = sample_key("SELECT 1");
         let c1 = Arc::clone(&coalescer);
         let t1 = thread::spawn(move || {
             c1.execute(sample_key("SELECT 1"), || {
                 Err(RedDBError::Query("transient".into()))
             })
         });
-        thread::sleep(Duration::from_millis(15));
+        coalescer.wait_for_next_wave_readers(&key, 1);
         let c2 = Arc::clone(&coalescer);
         let t2 = thread::spawn(move || {
             c2.execute(sample_key("SELECT 1"), || Ok(Some(result_with_val(42))))
         });
-        thread::sleep(Duration::from_millis(15));
+        coalescer.wait_for_next_wave_readers(&key, 2);
         wave1_release.wait();
 
         assert!(t0.join().expect("t0").is_ok());
@@ -504,7 +837,151 @@ mod tests {
         let shard1 = &coalescer.shards[1] as *const CachePaddedShard as usize;
         let waves = &coalescer.waves_executed as *const CachePaddedCounter as usize;
         let coalesced = &coalescer.reads_coalesced as *const CachePaddedCounter as usize;
+        let stripe0 = &coalescer.local_stripes[0] as *const LocalDirectStripe as usize;
+        let stripe1 = &coalescer.local_stripes[1] as *const LocalDirectStripe as usize;
         assert!(shard1 - shard0 >= 64);
         assert!(coalesced.abs_diff(waves) >= 64);
+        assert!(std::mem::align_of::<LocalDirectStripe>() >= 64);
+        assert!(stripe1 - stripe0 >= 64);
+    }
+
+    #[test]
+    fn b66_local_direct_vs_coalesced_telemetry_and_forward_wave_coalescing() {
+        let coalescer = Arc::new(SingleFlightReadCoalescer::new());
+        // Default B-66 pilot: direct execution on local eligible reads.
+        assert!(!coalescer.local_coalescing_enabled());
+        assert!(!coalescer.telemetry().local_coalescing_enabled);
+
+        // 1. Striped direct local telemetry across 8 threads (all 3 service buckets).
+        let barrier = Arc::new(Barrier::new(8));
+        let mut workers = Vec::new();
+        for tid in 0..8usize {
+            let c = Arc::clone(&coalescer);
+            let b = Arc::clone(&barrier);
+            workers.push(thread::spawn(move || {
+                b.wait();
+                for step in 0..90usize {
+                    let dur = match (tid + step) % 3 {
+                        0 => Duration::from_micros(25),
+                        1 => Duration::from_micros(250),
+                        _ => Duration::from_millis(2),
+                    };
+                    c.record_local_direct(dur);
+                }
+            }));
+        }
+        for w in workers {
+            w.join().expect("worker");
+        }
+        let t_local = coalescer.telemetry();
+        assert_eq!(t_local.local_direct, 8 * 90);
+        assert_eq!(t_local.local_service_lt_100us, 240);
+        assert_eq!(t_local.local_service_100us_to_1ms, 240);
+        assert_eq!(t_local.local_service_ge_1ms, 240);
+        assert_eq!(t_local.local_waves_executed, 0);
+        assert_eq!(t_local.local_reads_coalesced, 0);
+        assert_eq!(t_local.forward_waves_executed, 0);
+        assert_eq!(t_local.forward_reads_coalesced, 0);
+
+        // 2. Forward path STILL coalesces next-wave bursts and populates
+        //    wave fanout, queue wait, and forward service buckets.
+        let version = Arc::new(AtomicU64::new(10));
+        let wave1_started = Arc::new(Barrier::new(2));
+        let wave1_release = Arc::new(Barrier::new(2));
+        let c0 = Arc::clone(&coalescer);
+        let v0 = Arc::clone(&version);
+        let s0 = Arc::clone(&wave1_started);
+        let r0 = Arc::clone(&wave1_release);
+        let t0 = thread::spawn(move || {
+            c0.execute_path(
+                ReadPath::Forward,
+                sample_key("SELECT v FROM accounts WHERE id = 9"),
+                || {
+                    let snap = v0.load(Ordering::SeqCst);
+                    s0.wait();
+                    thread::sleep(Duration::from_millis(5));
+                    r0.wait();
+                    Ok(Some(result_with_val(snap as i64)))
+                },
+            )
+            .expect("fwd leader ok")
+            .expect("fwd leader some")
+        });
+        wave1_started.wait();
+        version.store(11, Ordering::SeqCst);
+
+        let mut fwd_followers = Vec::new();
+        for _ in 0..16 {
+            let ci = Arc::clone(&coalescer);
+            let vi = Arc::clone(&version);
+            fwd_followers.push(thread::spawn(move || {
+                ci.execute_path(
+                    ReadPath::Forward,
+                    sample_key("SELECT v FROM accounts WHERE id = 9"),
+                    || {
+                        let snap = vi.load(Ordering::SeqCst);
+                        thread::sleep(Duration::from_millis(2));
+                        Ok(Some(result_with_val(snap as i64)))
+                    },
+                )
+                .expect("fwd follower ok")
+                .expect("fwd follower some")
+            }));
+        }
+        let fwd_key = sample_key("SELECT v FROM accounts WHERE id = 9");
+        coalescer.wait_for_next_wave_readers(&fwd_key, 16);
+        // Hold Wave 1 briefly after followers attach so queue wait crosses 1ms deterministically.
+        thread::sleep(Duration::from_millis(3));
+        wave1_release.wait();
+
+        assert_eq!(
+            t0.join().expect("t0").result.records[0].get("v"),
+            Some(&Value::Integer(10))
+        );
+        for h in fwd_followers {
+            assert_eq!(
+                h.join().expect("follower").result.records[0].get("v"),
+                Some(&Value::Integer(11))
+            );
+        }
+
+        let t_fwd = coalescer.telemetry();
+        assert!(t_fwd.forward_waves_executed >= 2 && t_fwd.forward_waves_executed <= 4);
+        assert!(t_fwd.forward_reads_coalesced >= 10);
+        assert_eq!(
+            t_fwd.forward_waves_executed + t_fwd.forward_reads_coalesced,
+            17
+        );
+        assert!(t_fwd.max_wave_size >= 8);
+        assert!(t_fwd.wave_readers_total >= 12);
+        assert!(
+            t_fwd.queue_wait_lt_100us + t_fwd.queue_wait_100us_to_1ms + t_fwd.queue_wait_ge_1ms
+                >= 12
+        );
+        assert!(t_fwd.queue_wait_ge_1ms > 0);
+        assert!(t_fwd.forward_service_ge_1ms >= 2);
+        assert_eq!(t_fwd.local_waves_executed, 0);
+        assert_eq!(t_fwd.local_reads_coalesced, 0);
+        assert_eq!(
+            coalescer.metrics(),
+            (t_fwd.forward_waves_executed, t_fwd.forward_reads_coalesced)
+        );
+
+        // 3. Explicit rollback toggle (`set_local_coalescing_override(Some(true))`)
+        //    re-enables local coalescing cleanly for A/B comparisons.
+        coalescer.set_local_coalescing_override(Some(true));
+        assert!(coalescer.local_coalescing_enabled());
+        assert!(coalescer.telemetry().local_coalescing_enabled);
+        let res = coalescer
+            .execute_path(
+                ReadPath::Local,
+                sample_key("SELECT v FROM accounts WHERE id = 99"),
+                || Ok(Some(result_with_val(99))),
+            )
+            .expect("local coalesced rollback")
+            .expect("some");
+        assert_eq!(res.result.records[0].get("v"), Some(&Value::Integer(99)));
+        let t_rb = coalescer.telemetry();
+        assert_eq!(t_rb.local_waves_executed, 1);
     }
 }
