@@ -2775,6 +2775,10 @@ impl RedDBRuntime {
             return Some(Err(err));
         }
 
+        if let Err(err) = self.checkpoint_before_statement() {
+            return Some(Err(err));
+        }
+
         let inserted_res = if plan.row_count == 1 {
             let mut row = Vec::with_capacity(plan.cells.len());
             for cell in &plan.cells {
@@ -2927,6 +2931,10 @@ impl RedDBRuntime {
             &table,
             crate::runtime::collection_contract::MutationKind::Insert,
         ) {
+            return Some(Err(err));
+        }
+
+        if let Err(err) = self.checkpoint_before_statement() {
             return Some(Err(err));
         }
 

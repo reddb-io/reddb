@@ -574,6 +574,9 @@ impl crate::RedDBRuntime {
         let waited_ms = pending
             .take()
             .map(|w| started.duration_since(w.first).as_millis() as u64);
+        if !self.hardware_governor().should_shed_background() {
+            self.try_reclaim_history_burst();
+        }
         self.checkpoint_for_pressure(true)?;
         tracing::info!(
             target: "reddb::checkpoint",

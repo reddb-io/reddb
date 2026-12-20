@@ -219,6 +219,15 @@ impl WalRowReferences {
                     *self = Self::default();
                 }
             }
+            if let Some(existing) = self.rows.get(&key) {
+                if existing.generation > row.reference.generation
+                    || (existing.generation == row.reference.generation
+                        && existing.lane == row.reference.lane
+                        && row.reference.offset < existing.offset)
+                {
+                    continue;
+                }
+            }
             if self.rows.insert(key, row.reference).is_none() {
                 self.bytes += cost;
             }

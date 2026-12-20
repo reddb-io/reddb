@@ -4299,9 +4299,6 @@ struct PendingPagedAppend {
     target_lsn: u64,
     wal_bytes: u64,
     async_override_ms: Option<u64>,
-    references: super::checkpoint_wal::CheckpointWalBatch,
-    actions: Vec<StoreWalAction>,
-    track: bool,
 }
 
 enum PendingGroupedBackend {
@@ -4327,9 +4324,6 @@ enum DeferredGroupedFsyncBackend {
         target_lsn: u64,
         wal_bytes: u64,
         async_override_ms: Option<u64>,
-        references: super::checkpoint_wal::CheckpointWalBatch,
-        actions: Vec<StoreWalAction>,
-        track: bool,
     },
 }
 
@@ -4559,6 +4553,12 @@ impl UnifiedStore {
                 ) = commit
                     .enqueue_paged_actions(&actions_vec, true)
                     .map_err(StoreError::Io)?;
+                // Record checkpoint WAL proofs immediately under
+                // `vault_publication_lock` in exact enqueue order so neither
+                // concurrent writers nor an overlapping checkpoint (which
+                // always calls `force_sync()` before reading proofs) can see
+                // stale references for an updated row (B-33).
+                self.remember_checkpoint_rows(actions_vec, references);
                 return Ok(Some((
                     PendingResultCacheAppend {
                         backend: PendingGroupedBackend::Paged(Some(PendingPagedAppend {
@@ -4569,9 +4569,6 @@ impl UnifiedStore {
                             target_lsn,
                             wal_bytes,
                             async_override_ms,
-                            references,
-                            actions: actions_vec,
-                            track: true,
                         })),
                         epoch_guard,
                     },
@@ -4997,6 +4994,14 @@ impl UnifiedStore {
             commit
                 .enqueue_paged_actions(&actions_vec, track)
                 .map_err(StoreError::Io)?;
+        // Record checkpoint WAL proofs immediately under `vault_publication_lock`
+        // in strict publication order before releasing the lock to wait on
+        // `fdatasync`. Any checkpoint runs `force_sync()` before inspecting
+        // proofs, and this prevents out-of-order overwrites or checkpoint-before-
+        // wakeup races from causing sparse checkpoint fallbacks (B-33).
+        if track {
+            self.remember_checkpoint_rows(actions_vec, references);
+        }
         Ok(Some(PendingResultCacheAppend {
             backend: PendingGroupedBackend::Paged(Some(PendingPagedAppend {
                 commit: Arc::clone(commit),
@@ -5006,9 +5011,6 @@ impl UnifiedStore {
                 target_lsn,
                 wal_bytes,
                 async_override_ms,
-                references,
-                actions: if track { actions_vec } else { Vec::new() },
-                track,
             })),
             epoch_guard,
         }))
@@ -5057,9 +5059,6 @@ impl UnifiedStore {
                     target_lsn,
                     wal_bytes,
                     async_override_ms,
-                    references,
-                    actions,
-                    track,
                 } => {
                     let lane = &commit.lanes[lane_id];
                     let _epoch = lane.queue.epoch.read();
@@ -5076,19 +5075,8 @@ impl UnifiedStore {
                             false,
                             async_override_ms,
                         );
-                        match wait_res {
-                            Ok(()) => {
-                                if track {
-                                    self.remember_checkpoint_rows(actions, references);
-                                }
-                                drop(_epoch);
-                                Ok(())
-                            }
-                            Err(error) => {
-                                drop(_epoch);
-                                Err(StoreError::Io(error))
-                            }
-                        }
+                        drop(_epoch);
+                        wait_res.map_err(StoreError::Io)
                     }
                 }
             };
@@ -5153,9 +5141,6 @@ impl UnifiedStore {
                         target_lsn,
                         wal_bytes,
                         async_override_ms,
-                        references,
-                        actions,
-                        track,
                     } = paged;
                     // Release `_epoch` immediately so subsequent code inside
                     // the caller's critical section can never invert
@@ -5168,9 +5153,6 @@ impl UnifiedStore {
                         target_lsn,
                         wal_bytes,
                         async_override_ms,
-                        references,
-                        actions,
-                        track,
                     }
                 }
             };
@@ -5218,9 +5200,6 @@ impl UnifiedStore {
                     target_lsn,
                     wal_bytes,
                     async_override_ms,
-                    references,
-                    actions,
-                    track,
                 } = paged;
                 let wait_res = commit.wait_until_durable_on_lane(
                     lane_id,
@@ -5229,19 +5208,8 @@ impl UnifiedStore {
                     false,
                     async_override_ms,
                 );
-                match wait_res {
-                    Ok(()) => {
-                        if track {
-                            self.remember_checkpoint_rows(actions, references);
-                        }
-                        drop(_epoch);
-                        Ok(())
-                    }
-                    Err(error) => {
-                        drop(_epoch);
-                        Err(StoreError::Io(error))
-                    }
-                }
+                drop(_epoch);
+                wait_res.map_err(StoreError::Io)
             }
         };
         if result.is_ok() {
