@@ -2393,7 +2393,19 @@ impl RedDBRuntime {
                 super::index_store::IndexMethodKind::Hash
                     | super::index_store::IndexMethodKind::BTree
             );
+        // Paged secondary providers (`Hash` / `BTree` when `resident_memory_bytes_max`
+        // is set) are installed by `persist_runtime_index_descriptor` and read
+        // cold rows on demand without hydrating postings into RAM. Every other
+        // index kind (`Bitmap`, `H3`, and resident `Hash`/`BTree` on unbounded
+        // paged stores) stays strictly in-memory, so post-checkpoint `CREATE INDEX`
+        // must walk both paged-disk base rows and the resident overlay.
+        let uses_paged_provider = store.config().resident_memory_bytes_max.is_some()
+            && (matches!(method_kind, super::index_store::IndexMethodKind::Hash)
+                || (matches!(method_kind, super::index_store::IndexMethodKind::BTree)
+                    && !query.columns.is_empty()));
+        let backfill_from_backing = manager.has_backing() && !uses_paged_provider;
         let can_stream = !query.unique
+            && !backfill_from_backing
             && !query.columns.is_empty()
             && query.columns.len() <= 2
             && query.columns.iter().all(|c| !c.contains('.'))
@@ -2492,9 +2504,7 @@ impl RedDBRuntime {
         let own_xids = self.own_transaction_xids();
         let mut entity_fields: Vec<(crate::storage::unified::EntityId, Vec<(String, Value)>)> =
             Vec::new();
-        if matches!(method_kind, super::index_store::IndexMethodKind::H3 { .. })
-            && manager.has_backing()
-        {
+        if backfill_from_backing {
             manager
                 .try_for_each_entity(usize::MAX, |e| {
                     if filter_unique_live
@@ -2713,23 +2723,38 @@ impl RedDBRuntime {
         let Some(manager) = store.get_collection(&spec.table) else {
             return Ok(());
         };
-        let entities = manager.query_all(|_| true);
-        let entity_fields: Vec<(
-            crate::storage::unified::EntityId,
-            Vec<(String, reddb_types::Value)>,
-        )> = entities
-            .iter()
-            .map(|e| {
-                let fields = match &e.data {
+        let uses_paged_provider = store.config().resident_memory_bytes_max.is_some()
+            && (matches!(method_kind, super::index_store::IndexMethodKind::Hash)
+                || (matches!(method_kind, super::index_store::IndexMethodKind::BTree)
+                    && !spec.columns.is_empty()));
+        let backfill_from_backing = manager.has_backing() && !uses_paged_provider;
+        let project_replicated_fields =
+            |e: &crate::storage::UnifiedEntity| -> Vec<(String, reddb_types::Value)> {
+                match &e.data {
                     crate::storage::EntityData::Row(row) => row
                         .iter_fields()
                         .map(|(k, v)| (k.to_string(), v.clone()))
                         .collect(),
                     _ => Vec::new(),
-                };
-                (e.id, fields)
-            })
-            .collect();
+                }
+            };
+        let mut entity_fields: Vec<(
+            crate::storage::unified::EntityId,
+            Vec<(String, reddb_types::Value)>,
+        )> = Vec::new();
+        if backfill_from_backing {
+            manager
+                .try_for_each_entity(usize::MAX, |e| {
+                    entity_fields.push((e.id, project_replicated_fields(e)));
+                    true
+                })
+                .map_err(|error| RedDBError::Internal(error.to_string()))?;
+        } else {
+            manager.for_each_entity(|e| {
+                entity_fields.push((e.id, project_replicated_fields(e)));
+                true
+            });
+        }
         self.inner
             .index_store
             .bind_uuid_columns(&spec.table, &self.db());
@@ -5461,5 +5486,89 @@ mod tests {
         assert!(reopened
             .execute_query("INSERT INTO events (id, rogue) VALUES (3, 'x')")
             .is_err());
+    }
+
+    #[test]
+    fn create_bitmap_index_after_checkpoint_backfills_cold_disk_rows_and_replicated_index() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("bitmap_cold_backfill.rdb");
+        let runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&path)
+                .with_memory_budget(64 * 1024 * 1024)
+                .with_bounded_disk_residency(true),
+        )
+        .expect("runtime");
+
+        for table in ["orders", "rep_orders"] {
+            runtime
+                .execute_query(&format!(
+                    "CREATE TABLE {table} (id INT PRIMARY KEY, status TEXT)"
+                ))
+                .expect("create table");
+            for i in 1..=30i64 {
+                let status = if i % 2 == 0 { "open" } else { "closed" };
+                runtime
+                    .execute_query(&format!(
+                        "INSERT INTO {table} (id, status) VALUES ({i}, '{status}')"
+                    ))
+                    .expect("insert");
+            }
+        }
+
+        let store = runtime.db().store();
+        store.persist().expect("checkpoint");
+        for table in ["orders", "rep_orders"] {
+            let manager = store.get_collection(table).expect("collection");
+            assert!(manager.has_backing(), "{table} must have paged backing");
+            assert!(
+                manager.query_all(|_| true).is_empty(),
+                "{table} must have zero resident rows after checkpoint"
+            );
+        }
+
+        // 1. Live CREATE INDEX ... USING BITMAP after checkpoint must index all 30 cold rows.
+        runtime
+            .execute_query("CREATE INDEX idx_orders_status ON orders (status) USING BITMAP")
+            .expect("create bitmap index");
+        // Add 2 resident overlay rows after index creation.
+        runtime
+            .execute_query("INSERT INTO orders (id, status) VALUES (31, 'open'), (32, 'closed')")
+            .expect("insert post-index rows");
+
+        let open = runtime
+            .execute_query("SELECT id FROM orders WHERE status = 'open'")
+            .expect("select open");
+        let closed = runtime
+            .execute_query("SELECT id FROM orders WHERE status = 'closed'")
+            .expect("select closed");
+        assert_eq!(
+            open.result.records.len(),
+            16,
+            "expected 15 cold + 1 live 'open' rows via bitmap index"
+        );
+        assert_eq!(
+            closed.result.records.len(),
+            16,
+            "expected 15 cold + 1 live 'closed' rows via bitmap index"
+        );
+
+        // 2. Replicated CREATE INDEX ... USING BITMAP on a checkpointed replica table.
+        runtime
+            .apply_replicated_create_index(&crate::replication::logical::ReplicatedIndexSpec {
+                name: "idx_rep_orders_status".to_string(),
+                table: "rep_orders".to_string(),
+                columns: vec!["status".to_string()],
+                method: "bitmap".to_string(),
+                unique: false,
+            })
+            .expect("apply replicated bitmap index");
+        let rep_open = runtime
+            .execute_query("SELECT id FROM rep_orders WHERE status = 'open'")
+            .expect("select replicated open");
+        assert_eq!(
+            rep_open.result.records.len(),
+            15,
+            "expected all 15 cold 'open' rows via replicated bitmap index"
+        );
     }
 }
