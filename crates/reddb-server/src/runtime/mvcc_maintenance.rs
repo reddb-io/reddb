@@ -21,30 +21,78 @@ impl RedDBRuntime {
         let Some(mut state) = self.inner.mvcc_maintenance.try_lock() else {
             return false;
         };
-        self.reclaim_history_tick(&mut state)
+        self.reclaim_history_tick_count(&mut state).is_some()
     }
 
-    fn reclaim_history_tick(&self, state: &mut MvccMaintenance) -> bool {
+    /// Background maintenance burst: advances past clean collections and drains
+    /// active dead-version backlogs (e.g. high-churn `ON CONFLICT DO UPDATE`
+    /// tables in Cluster/Serverless/Embedded deployments) within a strict
+    /// wall-clock and tick cap while honoring `maintenance_allowance` so
+    /// checkpoints remain sparse deltas (B-33).
+    pub(super) fn try_reclaim_history_burst(&self) -> usize {
+        const MAX_PRODUCTIVE_TICKS: usize = 8;
+        const MAX_EMPTY_SCANS: usize = 16;
+        const MAX_BURST_WALL: Duration = Duration::from_millis(15);
+
+        let Some(mut state) = self.inner.mvcc_maintenance.try_lock() else {
+            return 0;
+        };
+        let started = Instant::now();
+        let mut total_reclaimed = 0usize;
+        let mut productive_ticks = 0usize;
+        let mut empty_scans = 0usize;
+        loop {
+            let Some(reclaimed) = self.reclaim_history_tick_count(&mut state) else {
+                break;
+            };
+            total_reclaimed = total_reclaimed.saturating_add(reclaimed);
+            if reclaimed > 0 {
+                productive_ticks += 1;
+                if productive_ticks >= MAX_PRODUCTIVE_TICKS {
+                    break;
+                }
+            } else {
+                empty_scans += 1;
+                if empty_scans >= MAX_EMPTY_SCANS {
+                    break;
+                }
+            }
+            if started.elapsed() >= MAX_BURST_WALL
+                || self.hardware_governor().should_shed_background()
+            {
+                break;
+            }
+        }
+        total_reclaimed
+    }
+
+    fn reclaim_history_tick_count(&self, state: &mut MvccMaintenance) -> Option<usize> {
         let db = self.db();
         let options = db.options();
-        // Replicated profiles need a distributed reader/replica low-water
-        // mark before local physical history can be reclaimed automatically.
+        // PrimaryReplica needs a distributed replica low-water mark before
+        // physical history can be reclaimed automatically. Embedded, Serverless,
+        // and Cluster nodes replicate materialized logical changes and pin
+        // live backfill/query snapshots in `SnapshotManager`, so local
+        // `oldest_live_required_xid()` + VCS pins safely bound reclamation.
         if options.read_only
-            || options.storage_profile.deploy_profile != DeployProfile::Embedded
+            || !matches!(
+                options.storage_profile.deploy_profile,
+                DeployProfile::Embedded | DeployProfile::Serverless | DeployProfile::Cluster
+            )
             || self.replication_role() != crate::replication::ReplicationRole::Standalone
             || self.inner.lifecycle.phase() != super::lifecycle::Phase::Ready
             || !self.config_bool("runtime.mvcc.autovacuum.enabled", true)
         {
             state.current = None;
-            return false;
+            return None;
         }
         // A collector must not append physical GC to an unrelated, possibly
         // aborted DML event capture. The periodic worker can resume this cursor.
         if crate::storage::UnifiedStore::deferred_store_wal_capture_active() {
-            return false;
+            return None;
         }
         if state.retry_after.is_some_and(|at| Instant::now() < at) {
-            return false;
+            return None;
         }
         let store = self.inner.db.snapshot().store();
         if state
@@ -58,7 +106,7 @@ impl RedDBRuntime {
             let mut collections = store.list_collections();
             collections.sort_unstable();
             if collections.is_empty() {
-                return false;
+                return None;
             }
             let index = state.after_collection.as_ref().map_or(0, |after| {
                 collections.partition_point(|name| name <= after) % collections.len()
@@ -66,7 +114,7 @@ impl RedDBRuntime {
             state.current = store.mvcc_reclaim_cursor(collections[index].clone());
         }
         let Some(cursor) = state.current.as_mut() else {
-            return false;
+            return None;
         };
         // Native GC retains one leaf and decodes one current row at a time.
         // Charge encoded/decoded workspace before taking the publication fence.
@@ -74,18 +122,18 @@ impl RedDBRuntime {
             let Some(reservation) =
                 self.try_reserve_query_buffer(store.mvcc_reclaim_read_limit().saturating_mul(2))
             else {
-                return false;
+                return None;
             };
             Some(reservation)
         } else {
             None
         };
         let scan_budget = self
-            .config_u64("runtime.mvcc.autovacuum.scan_rows_per_tick", 4096)
-            .clamp(1, 4096) as usize;
+            .config_u64("runtime.mvcc.autovacuum.scan_rows_per_tick", 8192)
+            .clamp(1, 16384) as usize;
         let reclaim_budget = self
-            .config_u64("runtime.mvcc.autovacuum.reclaim_rows_per_tick", 256)
-            .clamp(1, 256) as usize;
+            .config_u64("runtime.mvcc.autovacuum.reclaim_rows_per_tick", 1024)
+            .clamp(1, 4096) as usize;
         let result = store.reclaim_mvcc_tick_with(
             cursor,
             &self.snapshot_manager(),
@@ -107,7 +155,7 @@ impl RedDBRuntime {
                     state.after_collection = Some(cursor.collection.clone());
                     state.current = None;
                 }
-                true
+                Some(reclaimed)
             }
             Err(error) => {
                 state.retry_after = Some(Instant::now() + Duration::from_secs(5));
@@ -120,7 +168,7 @@ impl RedDBRuntime {
                 }
                 // An unsuccessful WAL-backed batch is not recorded as progress.
                 state.current = None;
-                false
+                None
             }
         }
     }
@@ -2350,5 +2398,288 @@ mod tests {
             assert!(!runtime.try_reclaim_history_tick());
         }
         assert_eq!(physical_count(&runtime), 1);
+    }
+
+    #[test]
+    fn b33_cluster_profile_on_conflict_updates_prune_dead_mvcc_and_keep_sparse_checkpoints() {
+        std::thread::Builder::new()
+            .name("b33-cluster-mvcc-sparse".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                use crate::api::DurabilityMode;
+                use crate::storage::profile::StorageDeployPreset;
+                use crate::storage::unified::store::{
+                    take_republished_collections, RangeCursor, StoreWalCaptureGuard,
+                };
+
+                let directory = tempfile::tempdir().expect("tempdir");
+                let path = directory.path().join("b33-cluster.rdb");
+                let options = RedDBOptions::persistent(&path)
+                    .with_memory_budget(64 * 1024 * 1024)
+                    .with_durability_mode(DurabilityMode::WalDurableGrouped)
+                    .with_storage_profile(StorageDeployPreset::Cluster.selection())
+                    .expect("cluster storage profile");
+
+                let mut runtime = RedDBRuntime::with_options(options.clone()).expect("runtime");
+                drop(runtime.background_tasks.take());
+                runtime
+                    .execute_query(
+                        "CREATE TABLE kpi_registers (reg_id INTEGER PRIMARY KEY, val BIGINT, note TEXT)",
+                    )
+                    .expect("create kpi_registers");
+
+                for reg in 1..=12i64 {
+                    runtime
+                        .execute_query(&format!(
+                            "INSERT INTO kpi_registers (reg_id, val, note) VALUES ({reg}, 0, 'init')"
+                        ))
+                        .expect("seed register");
+                }
+                // Seed a range cursor row via deferred WAL capture + enqueue_deferred_store_wal_actions.
+                let store = runtime.db().store();
+                {
+                    let _pub = store.vault_publication_lock.lock();
+                    let capture = StoreWalCaptureGuard::begin(None);
+                    store
+                        .stage_range_cursor(
+                            "kpi_registers",
+                            0,
+                            Some(RangeCursor {
+                                epoch: 1,
+                                term: 1,
+                                lsn: 1,
+                                tail: None,
+                            }),
+                        )
+                        .expect("seed range cursor");
+                    let actions = capture.finish();
+                    if let Some((mut pending, raw)) = store
+                        .enqueue_deferred_store_wal_actions(actions)
+                        .expect("enqueue initial cursor")
+                    {
+                        drop(_pub);
+                        store
+                            .complete_grouped_actions(&mut pending, &raw)
+                            .expect("complete initial cursor");
+                    }
+                }
+                runtime.checkpoint().expect("baseline checkpoint");
+                let _ = take_republished_collections();
+
+                // Hammer 12 registers with 1,200 ON CONFLICT DO UPDATEs + interleaved
+                // in-place `stage_range_cursor` updates.
+                for round in 1..=100i64 {
+                    for reg in 1..=12i64 {
+                        runtime
+                            .execute_query(&format!(
+                                "INSERT INTO kpi_registers (reg_id, val, note) \
+                                 VALUES ({reg}, 1, 'r{round}') \
+                                 ON CONFLICT (reg_id) DO UPDATE SET val = val + 1, note = EXCLUDED.note"
+                            ))
+                            .expect("upsert register");
+                    }
+                    let _pub = store.vault_publication_lock.lock();
+                    let capture = StoreWalCaptureGuard::begin(None);
+                    store
+                        .stage_range_cursor(
+                            "kpi_registers",
+                            0,
+                            Some(RangeCursor {
+                                epoch: 1,
+                                term: 1,
+                                lsn: (round as u64) + 1,
+                                tail: None,
+                            }),
+                        )
+                        .expect("update range cursor");
+                    let actions = capture.finish();
+                    if let Some((mut pending, raw)) = store
+                        .enqueue_deferred_store_wal_actions(actions)
+                        .expect("enqueue cursor update")
+                    {
+                        drop(_pub);
+                        store
+                            .complete_grouped_actions(&mut pending, &raw)
+                            .expect("complete cursor update");
+                    }
+                }
+
+                // Reclaim burst in Cluster profile must shrink dead MVCC history
+                // down to the 12 live registers while preserving any active snapshot.
+                let (pinned_snap, pinned_guard) =
+                    runtime.snapshot_manager().fresh_retained_snapshot();
+                let _ = pinned_snap;
+                for reg in 1..=12i64 {
+                    runtime
+                        .execute_query(&format!(
+                            "INSERT INTO kpi_registers (reg_id, val, note) \
+                             VALUES ({reg}, 1, 'pinned') \
+                             ON CONFLICT (reg_id) DO UPDATE SET val = val + 1, note = EXCLUDED.note"
+                        ))
+                        .expect("upsert while snapshot pinned");
+                }
+                for _ in 0..8 {
+                    runtime.try_reclaim_history_burst();
+                }
+                let count_while_pinned = store
+                    .get_collection("kpi_registers")
+                    .expect("kpi_registers")
+                    .count();
+                assert!(
+                    count_while_pinned >= 24 && count_while_pinned <= 64,
+                    "expected pre-pin dead versions reclaimed while keeping 24 pinned+live rows, got {count_while_pinned}"
+                );
+
+                // Drop the pinned snapshot: remaining 12 superseded versions reclaim cleanly.
+                drop(pinned_guard);
+                for _ in 0..8 {
+                    runtime.try_reclaim_history_burst();
+                }
+                let count_after_reclaim = store
+                    .get_collection("kpi_registers")
+                    .expect("kpi_registers")
+                    .count();
+                assert_eq!(
+                    count_after_reclaim, 12,
+                    "dead MVCC versions must be pruned down to the 12 live keys in Cluster profile"
+                );
+
+                let _ = take_republished_collections();
+                runtime.checkpoint().expect("post-upsert checkpoint");
+                let republished = take_republished_collections();
+                assert!(
+                    !republished.iter().any(|entry| {
+                        entry.contains("differs from its WAL record")
+                            && (entry.starts_with("kpi_registers:")
+                                || entry.starts_with("red.cluster.range_cursor:"))
+                    }),
+                    "B-33 regression: sparse checkpoint fell back due to WAL record mismatch: {republished:?}"
+                );
+                drop(store);
+                drop(runtime);
+
+                // Verify durability after cold reopen.
+                let mut reopened = RedDBRuntime::with_options(options).expect("reopen");
+                drop(reopened.background_tasks.take());
+                let res = reopened
+                    .execute_query("SELECT COUNT(*) AS cnt, SUM(val) AS total FROM kpi_registers")
+                    .expect("select reopened");
+                assert_eq!(res.result.records.len(), 1);
+                let row = &res.result.records[0];
+                let cnt = row.get("cnt").expect("cnt");
+                let total = row.get("total").expect("total");
+                assert!(
+                    matches!(
+                        cnt,
+                        reddb_types::Value::Integer(12) | reddb_types::Value::BigInt(12)
+                    ),
+                    "expected 12 live rows after reopen, got {cnt:?}"
+                );
+                assert!(
+                    matches!(
+                        total,
+                        reddb_types::Value::Integer(1212) | reddb_types::Value::BigInt(1212)
+                    ),
+                    "expected SUM(val)=1212 (12 * 101) after reopen, got {total:?}"
+                );
+            })
+            .expect("spawn test thread")
+            .join()
+            .expect("test thread panicked");
+    }
+
+    #[test]
+    fn b33_concurrent_grouped_updates_and_checkpoints_never_mismatch_wal_records() {
+        std::thread::Builder::new()
+            .name("b33-concurrent-wal-proof".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                use crate::api::DurabilityMode;
+                use crate::storage::unified::store::take_republished_collections;
+                use std::sync::atomic::{AtomicBool, Ordering};
+                use std::sync::Arc;
+                use std::time::Duration;
+
+                let directory = tempfile::tempdir().expect("tempdir");
+                let path = directory.path().join("b33-concurrent.rdb");
+                let options = RedDBOptions::persistent(&path)
+                    .with_memory_budget(64 * 1024 * 1024)
+                    .with_bounded_disk_residency(true)
+                    .with_durability_mode(DurabilityMode::WalDurableGrouped);
+
+                let mut runtime = RedDBRuntime::with_options(options).expect("runtime");
+                drop(runtime.background_tasks.take());
+                runtime
+                    .execute_query(
+                        "CREATE TABLE kpi_hot (reg_id INTEGER PRIMARY KEY, val BIGINT)",
+                    )
+                    .expect("create kpi_hot");
+                for reg in 1..=8i64 {
+                    runtime
+                        .execute_query(&format!(
+                            "INSERT INTO kpi_hot (reg_id, val) VALUES ({reg}, 0)"
+                        ))
+                        .expect("seed");
+                }
+                runtime.checkpoint().expect("baseline checkpoint");
+                let _ = take_republished_collections();
+
+                let runtime = Arc::new(runtime);
+                let stop = Arc::new(AtomicBool::new(false));
+                let mut writers = Vec::new();
+                for worker in 0..4usize {
+                    let rt = Arc::clone(&runtime);
+                    writers.push(
+                        std::thread::Builder::new()
+                            .name(format!("b33-writer-{worker}"))
+                            .stack_size(8 * 1024 * 1024)
+                            .spawn(move || {
+                                for step in 0..40usize {
+                                    let reg = ((worker * 2 + (step % 2)) % 8) + 1;
+                                    rt.execute_query(&format!(
+                                        "INSERT INTO kpi_hot (reg_id, val) VALUES ({reg}, 1) \
+                                         ON CONFLICT (reg_id) DO UPDATE SET val = val + 1"
+                                    ))
+                                    .expect("concurrent upsert");
+                                }
+                            })
+                            .expect("spawn writer"),
+                    );
+                }
+
+                let ckpt_rt = Arc::clone(&runtime);
+                let ckpt_stop = Arc::clone(&stop);
+                let checkpointer = std::thread::Builder::new()
+                    .name("b33-checkpointer".into())
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn(move || {
+                        let mut mismatches = Vec::new();
+                        while !ckpt_stop.load(Ordering::Acquire) {
+                            let _ = take_republished_collections();
+                            ckpt_rt.checkpoint().expect("concurrent checkpoint");
+                            for entry in take_republished_collections() {
+                                if entry.contains("differs from its WAL record") {
+                                    mismatches.push(entry);
+                                }
+                            }
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        mismatches
+                    })
+                    .expect("spawn checkpointer");
+
+                for w in writers {
+                    w.join().expect("writer join");
+                }
+                stop.store(true, Ordering::Release);
+                let mismatches = checkpointer.join().expect("checkpointer join");
+                assert!(
+                    mismatches.is_empty(),
+                    "B-33 regression: concurrent grouped updates raced checkpoint WAL proofs: {mismatches:?}"
+                );
+            })
+            .expect("spawn test thread")
+            .join()
+            .expect("test thread panicked");
     }
 }

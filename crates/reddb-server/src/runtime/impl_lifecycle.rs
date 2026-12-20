@@ -1452,7 +1452,7 @@ impl RedDBRuntime {
                                 );
                             }
                             if !rt.hardware_governor().should_shed_background() {
-                                rt.try_reclaim_history_tick();
+                                rt.try_reclaim_history_burst();
                             }
                             #[cfg(not(target_family = "wasm"))]
                             if let Some(coord) = rt.cluster_coordinator() {

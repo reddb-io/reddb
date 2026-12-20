@@ -611,8 +611,9 @@ impl UnifiedStore {
                     && self.config.durability_mode == DurabilityMode::WalDurableGrouped
                     && !self.is_read_only()
             }) {
-                let track =
-                    self.config.resident_memory_bytes_max.is_some() || !durable_updates.is_empty();
+                let track = self.config.resident_memory_bytes_max.is_some()
+                    || !durable_updates.is_empty()
+                    || self.immutable_paged_base()?;
                 let epoch_guard = self.append_result_cache_epoch_action(&mut actions.actions)?;
                 let references = commit
                     .append_ready_actions(&actions.actions, track)

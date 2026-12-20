@@ -512,10 +512,13 @@ impl UnifiedStore {
                                     }),
                                 );
                                 self.resident.entity_cache.remove(existing_id.raw());
-                                manager.update_with_metadata(replacement.clone(), None)?;
+                                manager.update_with_metadata(replacement, None)?;
+                                let canonical = manager
+                                    .get(existing_id)
+                                    .ok_or(StoreError::EntityNotFound(existing_id))?;
                                 self.persist_entities_to_pager_wal_only(
                                     super::range_cursor::RANGE_CURSOR_COLLECTION,
-                                    &[replacement],
+                                    &[canonical],
                                 )?;
                                 return Ok(());
                             }
@@ -786,8 +789,11 @@ impl UnifiedStore {
                     let mut replacement = entity;
                     replacement.id = *existing_id;
                     self.resident.entity_cache.remove(existing_id.raw());
-                    manager.update_with_metadata(replacement.clone(), None)?;
-                    self.persist_entities_to_pager_wal_only(collection, &[replacement])?;
+                    manager.update_with_metadata(replacement, None)?;
+                    let canonical = manager
+                        .get(*existing_id)
+                        .ok_or(StoreError::EntityNotFound(*existing_id))?;
+                    self.persist_entities_to_pager_wal_only(collection, &[canonical])?;
                     if Self::canonical_collection(collection) == "red.config" {
                         self.config_reads.write().values.clear();
                     }
