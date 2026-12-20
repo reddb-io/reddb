@@ -4185,7 +4185,7 @@ impl IndexStore {
             });
         let has_paged =
             self.has_paged_btrees.load(Ordering::Acquire) || self.hash.has_paged_providers();
-        if has_legacy_uuid || has_paged {
+        if has_legacy_uuid {
             let materialized: Vec<(EntityId, Vec<(String, Value)>)> = ids
                 .iter()
                 .zip(rows.iter())
@@ -4199,18 +4199,10 @@ impl IndexStore {
             return self.index_entity_insert_batch(collection, &materialized);
         }
 
-        let registry = self.registry.read();
-        let relevant: Vec<&RegisteredIndex> = registry
-            .values()
-            .filter(|idx| idx.collection == collection)
-            .collect();
-        if relevant.is_empty() {
-            return Ok(());
-        }
-
         // Fall back to named-field helper only for rare >2-col, unique composite,
-        // or body-path indexes. Non-unique 2-column composite BTrees are handled
-        // directly in the columnar loop below (zero Vec<(String, Value)> copies!).
+        // or body-path non-paged indexes. Check before updating paged overlays so
+        // fallback never double-inserts into paged overlays, and drop `registry`
+        // before locking paged overlays to preserve lock ordering (`B-35a`).
         let needs_named_fallback = |idx: &RegisteredIndex| -> bool {
             if matches!(idx.method, IndexMethodKind::BTree)
                 && !idx.unique
@@ -4229,24 +4221,56 @@ impl IndexStore {
                     .is_some_and(|col| col.contains('.') || !schema.iter().any(|s| s == col))
         };
 
-        for idx in &relevant {
-            if self.index_is_paged(idx) {
-                continue;
+        let (has_non_paged_relevant, fallback_needed) = {
+            let registry = self.registry.read();
+            let mut any_non_paged = false;
+            let mut fallback = false;
+            for idx in registry.values().filter(|idx| idx.collection == collection) {
+                if self.index_is_paged(idx) {
+                    continue;
+                }
+                any_non_paged = true;
+                if needs_named_fallback(idx) {
+                    fallback = true;
+                    break;
+                }
             }
-            if needs_named_fallback(idx) {
-                let materialized: Vec<(EntityId, Vec<(String, Value)>)> = ids
-                    .iter()
-                    .zip(rows.iter())
-                    .map(|(&id, vals)| {
-                        (
-                            id,
-                            schema.iter().cloned().zip(vals.iter().cloned()).collect(),
-                        )
-                    })
-                    .collect();
-                drop(registry);
-                return self.index_entity_insert_batch(collection, &materialized);
-            }
+            (any_non_paged, fallback)
+        };
+
+        if fallback_needed {
+            let materialized: Vec<(EntityId, Vec<(String, Value)>)> = ids
+                .iter()
+                .zip(rows.iter())
+                .map(|(&id, vals)| {
+                    (
+                        id,
+                        schema.iter().cloned().zip(vals.iter().cloned()).collect(),
+                    )
+                })
+                .collect();
+            return self.index_entity_insert_batch(collection, &materialized);
+        }
+
+        if has_paged {
+            // Update paged B-tree and paged HASH overlays directly from columnar
+            // values with zero `Vec<(String, Value)>` clones (`B-35a`).
+            self.paged_btree_overlay_insert_columnar_batch(collection, ids, schema, rows)?;
+            self.hash
+                .paged_overlay_insert_columnar_batch(collection, ids, schema, rows);
+        }
+
+        if !has_non_paged_relevant {
+            return Ok(());
+        }
+
+        let registry = self.registry.read();
+        let relevant: Vec<&RegisteredIndex> = registry
+            .values()
+            .filter(|idx| idx.collection == collection)
+            .collect();
+        if relevant.is_empty() {
+            return Ok(());
         }
 
         for idx in &relevant {

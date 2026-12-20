@@ -313,8 +313,11 @@ const MAINTENANCE_ROWS_FLOOR: usize = 256;
 const MAINTENANCE_PERIOD_MAX: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
 /// Keep the ordinary trigger independent of the journal's burst capacity.
-/// One transaction can overshoot it before any checkpoint can run.
-pub(crate) const DELTA_CHECKPOINT_ROWS: usize = 4_096;
+/// Set to 75% of `CHECKPOINT_MUTATIONS_MAX` (16,384) so bulk loads amortize
+/// random-key SHA-256 secondary-index leaf rewrites and DWB flushes across 3x
+/// as many rows (`B-35a`) while leaving 4,096 rows of headroom for in-flight
+/// statements and staying well below `3/4 * ROW_REFERENCES_FLOOR_BYTES`.
+pub(crate) const DELTA_CHECKPOINT_ROWS: usize = 12_288;
 /// A collection up to this size is copied by a checkpoint in two or three
 /// seconds (30 to 50 microseconds a row): about what its deltas would hold
 /// writers for, and one stretch instead of several.

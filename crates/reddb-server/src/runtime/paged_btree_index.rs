@@ -1,6 +1,8 @@
 //! Ordered secondary pages for scalar and fixed-arity composite BTREE indexes.
 
-use super::index_store::{index_field_value, IndexMethodKind, IndexStore, RegisteredIndex};
+use super::index_store::{
+    index_field_value, index_field_value_from, IndexMethodKind, IndexStore, RegisteredIndex,
+};
 use super::{RedDBRuntime, RuntimeInner};
 use crate::storage::unified::hash_index::HashCandidates;
 use crate::storage::unified::store::secondary_index::{
@@ -66,32 +68,22 @@ impl SecondaryIndexProjector for BtreeProjection {
         let EntityData::Row(row) = &entity.data else {
             return Ok(None);
         };
-        let selected = |name: &str| {
-            name == "body"
-                || self
-                    .columns
-                    .iter()
-                    .any(|column| name == column || column.split('.').next() == Some(name))
-        };
-        let fields: Vec<_> = if let Some(named) = &row.named {
-            named
-                .iter()
-                .filter(|(name, _)| selected(name))
-                .map(|(name, value)| (name.clone(), value.clone()))
-                .collect()
-        } else if let Some(schema) = row.schema.as_ref().or(self.schema.as_ref()) {
-            schema
-                .iter()
-                .zip(&row.columns)
-                .filter(|(name, _)| selected(name))
-                .map(|(name, value)| (name.clone(), value.clone()))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let schema = row.schema.as_ref().or(self.schema.as_ref());
         let mut length = 0;
         for column in &self.columns {
-            let Some(value) = index_field_value(&fields, column) else {
+            let value = if let Some(named) = &row.named {
+                index_field_value_from(column, |name| named.get(name))
+            } else if let Some(schema) = schema {
+                index_field_value_from(column, |name| {
+                    schema
+                        .iter()
+                        .position(|candidate| candidate == name)
+                        .and_then(|position| row.columns.get(position))
+                })
+            } else {
+                None
+            };
+            let Some(value) = value else {
                 return Ok(None);
             };
             let uuid =
@@ -1220,6 +1212,77 @@ impl RuntimeBtreeIndex {
         Ok(())
     }
 
+    /// Zero-clone columnar batch insert into this paged B-tree overlay (`B-35a`).
+    /// Acquires `self.overlay.write()` once for all rows instead of per row.
+    /// Returns `Ok(false)` only for dot-path projections that require nested
+    /// field snapshots.
+    fn overlay_insert_columnar_batch(
+        &self,
+        ids: &[EntityId],
+        schema: &[String],
+        rows: &[Vec<Value>],
+    ) -> Result<bool, String> {
+        if ids.is_empty() || rows.is_empty() {
+            return Ok(true);
+        }
+        if self.projection.columns.iter().any(|c| c.contains('.')) {
+            return Ok(false);
+        }
+        let mut slots = Vec::with_capacity(self.projection.columns.len());
+        for column in &self.projection.columns {
+            let Some(pos) = schema.iter().position(|s| s == column) else {
+                // Missing column yields `project_fields -> Ok(None)`: nothing to insert.
+                return Ok(true);
+            };
+            slots.push(pos);
+        }
+        let mut encoded: Vec<(EntityId, Vec<u8>)> = Vec::with_capacity(ids.len());
+        let mut output = [0u8; SECONDARY_KEY_BYTES_MAX];
+        for (&entity_id, vals) in ids.iter().zip(rows.iter()) {
+            let mut length = 0usize;
+            let mut complete = true;
+            let mut scan_required = false;
+            for (col_idx, column) in self.projection.columns.iter().enumerate() {
+                let Some(value) = vals.get(slots[col_idx]) else {
+                    complete = false;
+                    break;
+                };
+                let uuid = super::index_store::legacy_index_uuid(
+                    &self.projection.uuid_columns,
+                    column,
+                    value,
+                );
+                let Some(key) = value_to_canonical_key(uuid.as_ref().unwrap_or(value)) else {
+                    scan_required = true;
+                    break;
+                };
+                match encode_ordered_key(&key, &mut output[length..]) {
+                    Ok(written) => length += written,
+                    Err(StoreError::ReadLimitExceeded { .. }) => {
+                        scan_required = true;
+                        break;
+                    }
+                    Err(error) => return Err(error.to_string()),
+                }
+            }
+            if !complete {
+                continue;
+            }
+            if scan_required {
+                encoded.push((entity_id, vec![SCAN_REQUIRED]));
+            } else {
+                encoded.push((entity_id, output[..length].to_vec()));
+            }
+        }
+        if !encoded.is_empty() {
+            let mut overlay = self.overlay.write();
+            for (entity_id, key) in encoded {
+                overlay.insert(key, entity_id);
+            }
+        }
+        Ok(true)
+    }
+
     fn overlay_delete(
         &self,
         entity_id: EntityId,
@@ -2323,6 +2386,51 @@ impl IndexStore {
             .collect();
         for provider in providers {
             provider.overlay_insert(entity_id, fields)?;
+        }
+        Ok(())
+    }
+
+    /// Zero-clone columnar batch insert into every paged B-tree overlay of
+    /// `collection` (`B-35a`), acquiring `paged_btrees.read()` once and each
+    /// provider's `overlay.write()` once per batch.
+    pub(crate) fn paged_btree_overlay_insert_columnar_batch(
+        &self,
+        collection: &str,
+        ids: &[EntityId],
+        schema: &[String],
+        rows: &[Vec<Value>],
+    ) -> Result<(), String> {
+        if !self.has_paged_btrees.load(Ordering::Acquire) || ids.is_empty() || rows.is_empty() {
+            return Ok(());
+        }
+        let providers: Vec<_> = self
+            .paged_btrees
+            .read()
+            .values()
+            .filter(|provider| provider.collection == collection)
+            .cloned()
+            .collect();
+        if providers.is_empty() {
+            return Ok(());
+        }
+        let mut materialized: Option<Vec<(EntityId, Vec<(String, Value)>)>> = None;
+        for provider in providers {
+            if !provider.overlay_insert_columnar_batch(ids, schema, rows)? {
+                let fallback = materialized.get_or_insert_with(|| {
+                    ids.iter()
+                        .zip(rows.iter())
+                        .map(|(&id, vals)| {
+                            (
+                                id,
+                                schema.iter().cloned().zip(vals.iter().cloned()).collect(),
+                            )
+                        })
+                        .collect()
+                });
+                for (entity_id, fields) in fallback.iter() {
+                    provider.overlay_insert(*entity_id, fields)?;
+                }
+            }
         }
         Ok(())
     }

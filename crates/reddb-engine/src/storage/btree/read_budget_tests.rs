@@ -1790,3 +1790,57 @@ fn m15_find_leaf_page_rejects_corrupt_interior_cycle() {
         .expect_err("corrupt interior cycle must be rejected");
     assert!(matches!(err, BTreeError::Corrupted(_)));
 }
+
+#[test]
+fn b35a_last_key_and_sorted_probe_has_prefix() {
+    let pages = Arc::new(PublishingPages::default());
+    let tree = BTree::new(Arc::clone(&pages));
+    assert_eq!(tree.last_key().expect("empty last_key"), None);
+
+    // Build a multi-level tree of 40-byte [32-byte digest || 8-byte entity_id] postings.
+    let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    for i in 1u64..=800 {
+        let mut key = vec![0u8; 40];
+        key[0..8].copy_from_slice(&(i * 2).to_be_bytes());
+        key[32..40].copy_from_slice(&i.to_be_bytes());
+        entries.push((key, vec![0xAB; 64]));
+    }
+    tree.bulk_insert_sorted(&entries).expect("bulk load");
+    assert!(tree_depth(&pages, &tree) >= 2);
+    assert_eq!(
+        tree.last_key().expect("multi-level last_key"),
+        Some(entries.last().unwrap().0.clone())
+    );
+
+    // Delete the highest key and confirm `last_key` reflects the new maximum.
+    assert!(tree.delete(&entries.last().unwrap().0).expect("delete max"));
+    assert_eq!(
+        tree.last_key().expect("after delete last_key"),
+        Some(entries[entries.len() - 2].0.clone())
+    );
+
+    // SortedProbe::has_prefix across present, absent, and leaf-boundary prefixes.
+    let mut probe = tree.sorted_probe();
+    for i in 1u64..=800 {
+        let mut absent = [0u8; 32];
+        absent[0..8].copy_from_slice(&(i * 2 - 1).to_be_bytes());
+        assert!(
+            !probe.has_prefix(&absent).expect("absent prefix"),
+            "odd prefix {} should not exist",
+            i * 2 - 1
+        );
+
+        let mut present = [0u8; 32];
+        present[0..8].copy_from_slice(&(i * 2).to_be_bytes());
+        let expected = i < 800;
+        assert_eq!(
+            probe.has_prefix(&present).expect("present prefix"),
+            expected,
+            "even prefix {} mismatch",
+            i * 2
+        );
+    }
+    let mut above_max = [0xFFu8; 32];
+    above_max[0] = 0xFF;
+    assert!(!probe.has_prefix(&above_max).expect("above max"));
+}

@@ -7297,4 +7297,270 @@ mod tests {
                 .expect("m18 b34 neg thread panicked");
         }
     }
+
+    #[test]
+    fn b35a_paired_virgin_published_reopened_and_scale4_volume_checkpoints() {
+        std::thread::Builder::new()
+            .name("b35a-regression".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                use crate::storage::unified::hash_index::PublishedPackedPrecheck;
+                use crate::storage::unified::store::take_republished_collections;
+                use std::sync::Arc;
+                use std::time::Instant;
+
+                struct CaseSummary {
+                    rows_per_s: f64,
+                    p50_ms: f64,
+                    ckpts: u64,
+                    republished: Vec<String>,
+                }
+
+                fn run_case(
+                    label: &str,
+                    seed_batches: usize,
+                    force_ckpt_after_seed: bool,
+                    reopen_after_ckpt: bool,
+                    total_batches: usize,
+                    workers: usize,
+                ) -> CaseSummary {
+                    let dir = tempfile::tempdir().expect("tempdir");
+                    let path = dir.path().join(format!("b35a_{label}.rdb"));
+                    let mut options = RedDBOptions::persistent(&path)
+                        .with_memory_budget(4096 * 1024 * 1024)
+                        .with_bounded_disk_residency(true)
+                        .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
+                    options.group_commit.window_us_override = Some(0);
+                    let mut rt = RedDBRuntime::with_options(options.clone()).expect("open runtime");
+                    rt.stop_background_tasks_for_test();
+                    rt.execute_query(
+                        "CREATE TABLE accounts (id INTEGER PRIMARY KEY, tenant TEXT, balance INTEGER, payload TEXT)",
+                    )
+                    .expect("create accounts");
+                    rt.execute_query("CREATE INDEX idx_accounts_tenant ON accounts (tenant)")
+                        .expect("create idx_accounts_tenant");
+
+                    let payload = "p".repeat(160);
+                    for b in 0..seed_batches {
+                        let lo = b * 100 + 1;
+                        let hi = lo + 100;
+                        let vals: Vec<String> = (lo..hi)
+                            .map(|i| {
+                                format!("({i},'t-{:02}',{},'{payload}')", i % 16, (i * 13) % 10000)
+                            })
+                            .collect();
+                        rt.execute_query(&format!(
+                            "INSERT INTO accounts (id, tenant, balance, payload) VALUES {}",
+                            vals.join(",")
+                        ))
+                        .expect("seed batch");
+                    }
+                    if force_ckpt_after_seed {
+                        rt.checkpoint().expect("forced baseline checkpoint");
+                    }
+                    if reopen_after_ckpt {
+                        drop(rt);
+                        rt = RedDBRuntime::with_options(options).expect("reopen runtime");
+                        rt.stop_background_tasks_for_test();
+                    }
+                    let _ = take_republished_collections();
+                    let ckpts_before = rt.checkpoints_completed_for_test();
+                    let store = rt.db().store();
+                    let mgr = store.get_collection("accounts").expect("accounts");
+                    let backing_before = mgr.has_backing();
+
+                    // Verify off-lock Phase-1 precheck soundness on both disjoint and
+                    // colliding keys (live published bounds + cold-reopen SortedProbe).
+                    let idx_store = rt.index_store_ref();
+                    let pk_idx = idx_store.unique_indexes("accounts");
+                    let pk_pocket = pk_idx[0].hash_lookup_name();
+                    let pk_handle = idx_store.hash.index_handle("accounts", &pk_pocket).unwrap();
+                    let disjoint_key = (999_999i64).to_le_bytes();
+                    let pre_disjoint =
+                        pk_handle.precheck_published_packed(&disjoint_key, &[(0, 8)]);
+                    assert!(
+                        matches!(pre_disjoint, PublishedPackedPrecheck::CleanAtGeneration(_)),
+                        "{label}: expected CleanAtGeneration for disjoint PK, got {pre_disjoint:?}"
+                    );
+                    assert!(
+                        !pk_handle.any_key_present_packed_with_precheck(
+                            &disjoint_key,
+                            &[(0, 8)],
+                            pre_disjoint,
+                        ),
+                        "{label}: disjoint PK must not be reported present"
+                    );
+                    let existing_key = (42i64).to_le_bytes();
+                    let pre_existing =
+                        pk_handle.precheck_published_packed(&existing_key, &[(0, 8)]);
+                    assert!(
+                        pk_handle.any_key_present_packed_with_precheck(
+                            &existing_key,
+                            &[(0, 8)],
+                            pre_existing,
+                        ),
+                        "{label}: existing PK id=42 must be reported present"
+                    );
+
+                    // Build batch SQLs outside timer.
+                    let start_id = seed_batches * 100 + 1;
+                    let mut sqls: Vec<String> = Vec::with_capacity(total_batches);
+                    for b in 0..total_batches {
+                        let lo = start_id + b * 100;
+                        let hi = lo + 100;
+                        let vals: Vec<String> = (lo..hi)
+                            .map(|i| {
+                                format!("({i},'t-{:02}',{},'{payload}')", i % 16, (i * 13) % 10000)
+                            })
+                            .collect();
+                        sqls.push(format!(
+                            "INSERT INTO accounts (id, tenant, balance, payload) VALUES {}",
+                            vals.join(",")
+                        ));
+                    }
+
+                    let rt = Arc::new(rt);
+                    let sqls = Arc::new(sqls);
+                    let started = Instant::now();
+                    let mut handles = Vec::with_capacity(workers);
+                    for w in 0..workers {
+                        let rt_c = Arc::clone(&rt);
+                        let sqls_c = Arc::clone(&sqls);
+                        handles.push(
+                            std::thread::Builder::new()
+                                .stack_size(8 * 1024 * 1024)
+                                .spawn(move || {
+                                    let mut lats = Vec::new();
+                                    let mut idx = w;
+                                    while idx < sqls_c.len() {
+                                        let st = Instant::now();
+                                        rt_c.execute_query(&sqls_c[idx]).expect("batch insert");
+                                        lats.push(st.elapsed().as_micros() as f64 / 1000.0);
+                                        idx += workers;
+                                    }
+                                    lats
+                                })
+                                .expect("spawn"),
+                        );
+                    }
+                    let mut all_lats = Vec::with_capacity(total_batches);
+                    for h in handles {
+                        all_lats.extend(h.join().expect("join"));
+                    }
+                    let elapsed = started.elapsed().as_secs_f64();
+                    all_lats.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                    let p50 = all_lats[all_lats.len() / 2];
+                    let p95 = all_lats[(all_lats.len() * 95) / 100];
+                    let max = *all_lats.last().unwrap();
+                    let ckpts = rt.checkpoints_completed_for_test() - ckpts_before;
+                    let republished: Vec<String> = take_republished_collections()
+                        .into_iter()
+                        .filter(|entry| entry.starts_with("accounts:"))
+                        .collect();
+                    let backing_after = mgr.has_backing();
+                    let rows_per_s = (total_batches * 100) as f64 / elapsed.max(0.0001);
+                    let rdb_mb = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) as f64
+                        / (1024.0 * 1024.0);
+                    eprintln!(
+                        "[B35a {label}] batches={total_batches} w={workers} rows/s={rows_per_s:.0} elapsed={elapsed:.3}s p50={p50:.2}ms p95={p95:.2}ms max={max:.2}ms | backing={backing_before}->{backing_after} ckpts={ckpts} rdb={rdb_mb:.1}MB republished={republished:?}"
+                    );
+
+                    // Verify duplicate PK colliding with the published disk base is STILL rejected!
+                    let dup_err = rt
+                        .execute_query(&format!(
+                            "INSERT INTO accounts (id, tenant, balance, payload) VALUES (42,'t-00',1,'{payload}'),(999998,'t-01',2,'{payload}')"
+                        ))
+                        .expect_err("duplicate PK against published base must fail");
+                    assert!(
+                        dup_err.to_string().to_lowercase().contains("duplicate")
+                            || dup_err.to_string().to_lowercase().contains("unique")
+                            || dup_err.to_string().to_lowercase().contains("primary key"),
+                        "{label}: unexpected duplicate error: {dup_err}"
+                    );
+
+                    // Verify exact row count, secondary-index query, and point reads.
+                    let expected_total = (seed_batches + total_batches) * 100;
+                    let count_res = rt
+                        .execute_query("SELECT COUNT(*) AS n FROM accounts")
+                        .expect("count accounts");
+                    assert_eq!(
+                        count_res.result.records[0].get("n").unwrap().display_string(),
+                        expected_total.to_string(),
+                        "{label}: total row count mismatch"
+                    );
+                    let expected_t07 = (1..=expected_total).filter(|i| i % 16 == 7).count();
+                    let tenant_res = rt
+                        .execute_query("SELECT COUNT(*) AS n FROM accounts WHERE tenant = 't-07'")
+                        .expect("count tenant");
+                    assert_eq!(
+                        tenant_res.result.records[0]
+                            .get("n")
+                            .unwrap()
+                            .display_string(),
+                        expected_t07.to_string(),
+                        "{label}: secondary index idx_accounts_tenant count mismatch"
+                    );
+                    let last_id = expected_total as i64;
+                    for check_id in [42i64, last_id] {
+                        let pt = rt
+                            .execute_query_with_params(
+                                "SELECT id, tenant FROM accounts WHERE id = $1",
+                                &[Value::Integer(check_id)],
+                            )
+                            .expect("point lookup");
+                        assert_eq!(
+                            pt.result.records.len(),
+                            1,
+                            "{label}: point lookup missing id={check_id}"
+                        );
+                    }
+
+                    CaseSummary {
+                        rows_per_s,
+                        p50_ms: p50,
+                        ckpts,
+                        republished,
+                    }
+                }
+
+                let virgin = run_case("virgin_50b_w4", 160, false, false, 50, 4);
+                let published = run_case("published_50b_w4", 160, true, false, 50, 4);
+                let reopened = run_case("reopened_50b_w4", 160, true, true, 50, 4);
+                let scale4 = run_case("scale4_32800_post_pub_240b_w8", 328, true, false, 240, 8);
+
+                // Post-publication median batch latency must not suffer the old
+                // 5x-10x backing-lookup cliff (uses a generous p50 bound to stay
+                // immune to shared CI host preemption jitter).
+                assert!(
+                    published.p50_ms <= virgin.p50_ms * 3.0 + 15.0,
+                    "post-publication batch latency cliff: published p50={:.2}ms ({:.0}/s) vs virgin p50={:.2}ms ({:.0}/s)",
+                    published.p50_ms,
+                    published.rows_per_s,
+                    virgin.p50_ms,
+                    virgin.rows_per_s
+                );
+                assert!(
+                    reopened.p50_ms <= virgin.p50_ms * 4.0 + 20.0,
+                    "cold-reopen batch latency cliff: reopened p50={:.2}ms ({:.0}/s) vs virgin p50={:.2}ms",
+                    reopened.p50_ms,
+                    reopened.rows_per_s,
+                    virgin.p50_ms
+                );
+                // Volume checkpoints across 24,000 post-pub rows must be sparse
+                // (zero full table republishes) and amortized (<= 2 checkpoints, down from 5).
+                assert!(
+                    scale4.republished.is_empty(),
+                    "scale4 post-publication load triggered full republishes: {:?}",
+                    scale4.republished
+                );
+                assert!(
+                    scale4.ckpts >= 1 && scale4.ckpts <= 2,
+                    "expected 1..=2 amortized volume checkpoints across 24k post-pub rows, got {}",
+                    scale4.ckpts
+                );
+            })
+            .expect("spawn b35a regression")
+            .join()
+            .expect("b35a regression panicked");
+    }
 }

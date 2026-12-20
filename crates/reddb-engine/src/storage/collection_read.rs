@@ -100,6 +100,12 @@ pub trait CollectionRead {
     fn sorted_record_probe(&self) -> Option<SortedRecordProbe<'_>> {
         None
     }
+    /// Highest physical entity ID stored in this immutable base, or
+    /// `Some(EntityId::new(0))` when the base is proven empty (`B-35a`).
+    /// Returns `None` when the source cannot prove an upper bound.
+    fn max_entity_id(&self) -> Option<EntityId> {
+        None
+    }
     fn cursor(&self) -> Result<Box<dyn CollectionCursor + '_>, StoreError>;
     /// Seek an immutable primary by physical ID without walking its prefix.
     fn cursor_from_id(&self, _id: u64) -> Option<Box<dyn CollectionCursor + '_>> {
@@ -205,6 +211,17 @@ impl<P: PageStore + 'static> CollectionRead for PagedCollection<P> {
                 .map(|record| record.map(|bytes| EncodedRecord { id, bytes }))
                 .map_err(read_error)
         }))
+    }
+
+    fn max_entity_id(&self) -> Option<EntityId> {
+        match self.tree.last_key() {
+            Ok(None) => Some(EntityId::new(0)),
+            Ok(Some(key)) if key.len() == 8 => {
+                let bytes: [u8; 8] = key.try_into().ok()?;
+                Some(EntityId::new(u64::from_be_bytes(bytes)))
+            }
+            _ => None,
+        }
     }
 
     fn cursor(&self) -> Result<Box<dyn CollectionCursor + '_>, StoreError> {
