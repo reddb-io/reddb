@@ -1187,12 +1187,32 @@ impl SegmentManager {
         limit_bytes: usize,
         mut project: impl FnMut(&UnifiedEntity) -> T,
     ) -> Result<Option<T>, StoreError> {
+        self.try_project_key_entity_with_metadata(
+            key,
+            snapshot,
+            versioned,
+            limit_bytes,
+            |entity, _| project(entity),
+        )
+    }
+
+    /// Like [`Self::try_project_key_entity`], preserving entity metadata across
+    /// both resident segments and backed page decodes (`B-67`) so keyed readers
+    /// enforce exact millisecond TTL without re-entering storage.
+    pub fn try_project_key_entity_with_metadata<T>(
+        &self,
+        key: &str,
+        snapshot: Option<&SnapshotContext>,
+        versioned: bool,
+        limit_bytes: usize,
+        mut project: impl FnMut(&UnifiedEntity, Option<&Metadata>) -> T,
+    ) -> Result<Option<T>, StoreError> {
         let backing = self.backing.read();
         let limit_bytes = backing
             .as_ref()
             .map_or(limit_bytes, |base| limit_bytes.min(base.read_bytes_max));
         let mut best = self
-            .project_key_entity(key, snapshot, versioned, |entity| {
+            .project_key_entity_with_metadata(key, snapshot, versioned, |entity, metadata| {
                 let required_bytes = if limit_bytes == usize::MAX {
                     0
                 } else {
@@ -1204,7 +1224,7 @@ impl SegmentManager {
                         limit_bytes,
                     })
                 } else {
-                    Ok((entity.xmin, project(entity)))
+                    Ok(((entity.xmin, entity.id.raw()), project(entity, metadata)))
                 }
             })
             .transpose()?;
@@ -1228,15 +1248,20 @@ impl SegmentManager {
             let record = cursor
                 .next_record(limit_bytes)?
                 .expect("invariant: peeked physical row exists");
-            let (mut entity, _) = record.decode_with_budget(backing.format_version, limit_bytes)?;
+            let (mut entity, metadata) =
+                record.decode_with_budget(backing.format_version, limit_bytes)?;
             self.restore_owned_row_schemas(std::iter::once(&mut entity));
             if crate::storage::segment_key_lookup::SegmentKeyLookup::key(&entity) != Some(key)
                 || (versioned && !Self::scan_entity_visible(snapshot, &entity))
             {
                 continue;
             }
-            if best.as_ref().is_none_or(|(xmin, _)| entity.xmin >= *xmin) {
-                best = Some((entity.xmin, project(&entity)));
+            let rank = (entity.xmin, entity.id.raw());
+            if best
+                .as_ref()
+                .is_none_or(|(best_rank, _)| rank >= *best_rank)
+            {
+                best = Some((rank, project(&entity, metadata.as_ref())));
             }
             if !versioned {
                 break;
@@ -2520,6 +2545,29 @@ impl SegmentManager {
         self.try_scan_for_each_in_time_range(snapshot, limit_bytes, None, callback)
     }
 
+    /// Visit every snapshot-visible entity together with its decoded metadata
+    /// across resident and paged backing without requiring re-entrant manager
+    /// lookups (`B-67`).
+    pub fn try_scan_for_each_with_metadata(
+        &self,
+        snapshot: Option<&SnapshotContext>,
+        mut callback: impl FnMut(&UnifiedEntity, Option<Metadata>) -> bool,
+    ) -> Result<(), StoreError> {
+        if let Some(cursor) = self.try_paged_cursor(snapshot.cloned(), true, None)? {
+            for record in cursor {
+                let (entity, metadata) = record?;
+                if !callback(&entity, metadata) {
+                    break;
+                }
+            }
+        } else {
+            self.for_each_entity_with_metadata(|entity, metadata| {
+                !Self::scan_entity_visible(snapshot, entity) || callback(entity, metadata)
+            });
+        }
+        Ok(())
+    }
+
     /// Reject disjoint sealed blocks before expansion. The caller still
     /// checks the exact time predicate. Serializable readers keep all reads.
     pub fn try_scan_for_each_in_time_range(
@@ -2761,12 +2809,14 @@ impl SegmentManager {
     }
 
     /// Metadata reads carry the same I/O failure contract as entity reads.
+    /// Uses `read_recursive` so callers scanning under `try_scan_for_each`
+    /// cannot deadlock against a concurrent writer waiting on `backing.write()`.
     pub fn try_get_metadata(
         &self,
         id: EntityId,
         limit_bytes: usize,
     ) -> Result<Option<Metadata>, StoreError> {
-        let backing = self.backing.read();
+        let backing = self.backing.read_recursive();
         if self.get_with(id, |_| ()).is_some() {
             return Ok(self.get_metadata(id));
         }

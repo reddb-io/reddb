@@ -90,6 +90,249 @@ impl RedDBRuntime {
     }
 
     #[cfg(not(target_family = "wasm"))]
+    fn cluster_placed_shard_column(
+        &self,
+        collection: &str,
+    ) -> Option<(Arc<crate::cluster::LiveClusterCoordinator>, String)> {
+        let coord = self.cluster_coordinator()?;
+        let coll_id = crate::cluster::CollectionId::new(collection).ok()?;
+        let placed = coord
+            .catalog_snapshot()
+            .ranges_for(&coll_id)
+            .next()
+            .is_some();
+        placed.then(|| {
+            let shard_col = coord.shard_column_for(collection);
+            (coord, shard_col)
+        })
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn collect_owned_expired_ttl_candidates(
+        &self,
+        store: &crate::storage::unified::UnifiedStore,
+        collection: &str,
+        manager: &crate::storage::SegmentManager,
+        now_ms: u64,
+        limit: usize,
+    ) -> (Vec<crate::storage::EntityId>, bool) {
+        let Some(coord) = self.cluster_coordinator() else {
+            let mut candidates = manager.expired_metadata_ids(now_ms, limit.saturating_add(1));
+            let has_more = candidates.len() > limit;
+            candidates.truncate(limit);
+            return (candidates, has_more);
+        };
+        if !coord.local_node_owns_collection_range(collection, None) {
+            return (Vec::new(), false);
+        }
+        // Filter range ownership BEFORE truncating to `limit` so non-owned
+        // hot-mirror rows with earlier deadlines can never starve owned rows (`B-67`).
+        let page_size = limit.clamp(64, 512);
+        let mut cursor = None;
+        let mut owned = Vec::with_capacity(limit.min(page_size));
+        loop {
+            let page = manager.expired_metadata_entries_after(now_ms, cursor, page_size);
+            if page.is_empty() {
+                return (owned, false);
+            }
+            cursor = page.last().copied();
+            let exhausted = page.len() < page_size;
+            let mut page_ids: Vec<crate::storage::EntityId> =
+                page.into_iter().map(|(_, id)| id).collect();
+            self.retain_owned_sweep_candidates(store, collection, &mut page_ids);
+            for id in page_ids {
+                if owned.len() < limit {
+                    owned.push(id);
+                } else {
+                    return (owned, true);
+                }
+            }
+            if exhausted {
+                return (owned, false);
+            }
+        }
+    }
+
+    #[cfg(target_family = "wasm")]
+    fn collect_owned_expired_ttl_candidates(
+        &self,
+        _store: &crate::storage::unified::UnifiedStore,
+        _collection: &str,
+        manager: &crate::storage::SegmentManager,
+        now_ms: u64,
+        limit: usize,
+    ) -> (Vec<crate::storage::EntityId>, bool) {
+        let mut candidates = manager.expired_metadata_ids(now_ms, limit.saturating_add(1));
+        let has_more = candidates.len() > limit;
+        candidates.truncate(limit);
+        (candidates, has_more)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn execute_replicated_retention_deletes(
+        &self,
+        store: &crate::storage::unified::UnifiedStore,
+        collection: &str,
+        candidates: Vec<crate::storage::EntityId>,
+        explicit_retention: bool,
+        ts_column: &str,
+        cutoff: i64,
+        now_ms: u64,
+    ) -> RedDBResult<u64> {
+        let table = quote_maintenance_identifier(collection);
+        let run_local = |ids: Vec<crate::storage::EntityId>| -> RedDBResult<u64> {
+            let res = if explicit_retention {
+                super::retention_sweeper::with_explicit_retention_delete_candidates(
+                    ids,
+                    collection,
+                    now_ms,
+                    || self.execute_query(&format!("DELETE FROM {table} WHERE rid IS NOT NULL")),
+                )?
+            } else {
+                let stmt = format!("DELETE FROM {table} WHERE {ts_column} < {cutoff}");
+                super::retention_sweeper::with_delete_candidates(
+                    ids,
+                    collection,
+                    ts_column,
+                    || self.execute_query(&stmt),
+                )?
+            };
+            Ok(res.affected_rows)
+        };
+        let Some((coord, shard_col)) = self.cluster_placed_shard_column(collection) else {
+            return run_local(candidates);
+        };
+        let (grouped, fallback) =
+            partition_sweep_candidates_by_shard_value(store, collection, &shard_col, candidates);
+        let shard_col_q = quote_maintenance_identifier(&shard_col);
+        let mut total_deleted = 0u64;
+        for (_, (shard_val, group_ids)) in grouped {
+            let stmt = if explicit_retention {
+                format!("DELETE FROM {table} WHERE {shard_col_q} = $1 AND rid IS NOT NULL")
+            } else {
+                format!("DELETE FROM {table} WHERE {shard_col_q} = $1 AND {ts_column} < {cutoff}")
+            };
+            let step = if explicit_retention {
+                super::retention_sweeper::with_explicit_retention_delete_candidates(
+                    group_ids,
+                    collection,
+                    now_ms,
+                    || {
+                        coord.intercept_query(
+                            &stmt,
+                            std::slice::from_ref(&shard_val),
+                            Some(crate::replication::CommitPolicy::Local),
+                            0,
+                            true,
+                        )
+                    },
+                )
+            } else {
+                super::retention_sweeper::with_delete_candidates(
+                    group_ids,
+                    collection,
+                    ts_column,
+                    || {
+                        coord.intercept_query(
+                            &stmt,
+                            std::slice::from_ref(&shard_val),
+                            Some(crate::replication::CommitPolicy::Local),
+                            0,
+                            true,
+                        )
+                    },
+                )
+            };
+            match step {
+                Ok(Some(res)) => total_deleted = total_deleted.saturating_add(res.affected_rows),
+                Ok(None) | Err(RedDBError::MovedRedirect(_)) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        if !fallback.is_empty() {
+            total_deleted = total_deleted.saturating_add(run_local(fallback)?);
+        }
+        Ok(total_deleted)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn execute_replicated_ttl_deletes(
+        &self,
+        store: &crate::storage::unified::UnifiedStore,
+        collection: &str,
+        candidates: Vec<crate::storage::EntityId>,
+        cascade_ids: std::collections::HashSet<crate::storage::EntityId>,
+        now_ms: u64,
+    ) -> RedDBResult<u64> {
+        let table = quote_maintenance_identifier(collection);
+        let run_local = |ids: Vec<crate::storage::EntityId>,
+                         cascades: std::collections::HashSet<crate::storage::EntityId>|
+         -> RedDBResult<u64> {
+            let statement = format!("DELETE FROM {table} WHERE rid >= 0");
+            let res = super::retention_sweeper::with_ttl_delete_candidates_and_cascades(
+                ids,
+                cascades,
+                collection,
+                now_ms,
+                || self.execute_query(&statement),
+            )?;
+            Ok(res.affected_rows)
+        };
+        let Some((coord, shard_col)) = self.cluster_placed_shard_column(collection) else {
+            return run_local(candidates, cascade_ids);
+        };
+        let (grouped, fallback) =
+            partition_sweep_candidates_by_shard_value(store, collection, &shard_col, candidates);
+        let shard_col_q = quote_maintenance_identifier(&shard_col);
+        let stmt = format!("DELETE FROM {table} WHERE {shard_col_q} = $1");
+        let mut total_deleted = 0u64;
+        for (_, (shard_val, group_ids)) in grouped {
+            let group_cascades = if cascade_ids.is_empty() {
+                std::collections::HashSet::new()
+            } else {
+                group_ids
+                    .iter()
+                    .copied()
+                    .filter(|id| cascade_ids.contains(id))
+                    .collect()
+            };
+            let step = super::retention_sweeper::with_ttl_delete_candidates_and_cascades(
+                group_ids,
+                group_cascades,
+                collection,
+                now_ms,
+                || {
+                    coord.intercept_query(
+                        &stmt,
+                        std::slice::from_ref(&shard_val),
+                        Some(crate::replication::CommitPolicy::Local),
+                        0,
+                        true,
+                    )
+                },
+            );
+            match step {
+                Ok(Some(res)) => total_deleted = total_deleted.saturating_add(res.affected_rows),
+                Ok(None) | Err(RedDBError::MovedRedirect(_)) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        if !fallback.is_empty() {
+            let fallback_cascades = if cascade_ids.is_empty() {
+                std::collections::HashSet::new()
+            } else {
+                fallback
+                    .iter()
+                    .copied()
+                    .filter(|id| cascade_ids.contains(id))
+                    .collect()
+            };
+            total_deleted = total_deleted.saturating_add(run_local(fallback, fallback_cascades)?);
+        }
+        Ok(total_deleted)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
     fn retain_owned_sweep_candidates(
         &self,
         store: &crate::storage::unified::UnifiedStore,
@@ -189,6 +432,9 @@ impl RedDBRuntime {
             if remaining == 0 {
                 continue;
             }
+            if !self.owns_collection_range_for_sweep(name) {
+                continue;
+            }
             // Marking a row removed changes it. The collection takes a share
             // of the next checkpoint's delta and the rest waits for the
             // checkpoint: see `maintenance_allowance`.
@@ -261,32 +507,51 @@ impl RedDBRuntime {
                 continue;
             }
 
-            // Quoted like the TTL sweep so system collections such as
-            // `red.control_events` bypass the virtual `red.*` rewrite.
-            let table = quote_maintenance_identifier(name);
             // When the scan read every candidate as expired, a statement that
             // removes none of them is a fault. It used to go unseen: the
             // ledger of a store kept every event.
             let submitted = candidates.len();
             let first = candidates.first().copied();
-            let result = if contract.retention_column.is_some() {
-                super::retention_sweeper::with_explicit_retention_delete_candidates(
-                    candidates,
-                    name,
-                    now_ms,
-                    || self.execute_query(&format!("DELETE FROM {table} WHERE rid IS NOT NULL")),
-                )
-            } else {
-                let stmt = format!("DELETE FROM {table} WHERE {ts_column} < {cutoff}");
-                super::retention_sweeper::with_delete_candidates(
-                    candidates,
-                    name,
-                    &ts_column,
-                    || self.execute_query(&stmt),
-                )
+            #[cfg(not(target_family = "wasm"))]
+            let result = self.execute_replicated_retention_deletes(
+                &store,
+                name,
+                candidates,
+                contract.retention_column.is_some(),
+                &ts_column,
+                cutoff,
+                now_ms,
+            );
+            #[cfg(target_family = "wasm")]
+            let result = {
+                // Quoted like the TTL sweep so system collections such as
+                // `red.control_events` bypass the virtual `red.*` rewrite.
+                let table = quote_maintenance_identifier(name);
+                if contract.retention_column.is_some() {
+                    super::retention_sweeper::with_explicit_retention_delete_candidates(
+                        candidates,
+                        name,
+                        now_ms,
+                        || {
+                            self.execute_query(&format!(
+                                "DELETE FROM {table} WHERE rid IS NOT NULL"
+                            ))
+                        },
+                    )
+                    .map(|r| r.affected_rows)
+                } else {
+                    let stmt = format!("DELETE FROM {table} WHERE {ts_column} < {cutoff}");
+                    super::retention_sweeper::with_delete_candidates(
+                        candidates,
+                        name,
+                        &ts_column,
+                        || self.execute_query(&stmt),
+                    )
+                    .map(|r| r.affected_rows)
+                }
             };
             let unremoved = match &result {
-                Ok(r) if r.affected_rows == 0 && all_expired => Some(None),
+                Ok(0) if all_expired => Some(None),
                 Ok(_) => None,
                 Err(err) => Some(Some(err.to_string())),
             };
@@ -308,7 +573,7 @@ impl RedDBRuntime {
                 }
             }
             let (deleted, pending) = match result {
-                Ok(r) => (r.affected_rows, u64::from(scanned > 0)),
+                Ok(affected_rows) => (affected_rows, u64::from(scanned > 0)),
                 Err(_) => (0, 1),
             };
             store.charge_maintenance(name, usize::try_from(deleted).unwrap_or(usize::MAX));
@@ -422,13 +687,13 @@ impl RedDBRuntime {
                     break;
                 }
             }
-            let mut candidates = manager.expired_metadata_ids(now_ms, remaining.saturating_add(1));
-            let has_more = candidates.len() > remaining;
-            candidates.truncate(remaining);
             // ADR 0087 Cluster Invariant #2: only the current range owner
-            // sweeps expired entities in cluster mode; hot mirrors wait for
-            // replicated deletes.
-            self.retain_owned_sweep_candidates(&store, collection, &mut candidates);
+            // sweeps expired entities in cluster mode; filter ownership BEFORE
+            // truncating to `remaining` so hot-mirror rows cannot starve owned
+            // rows (`B-67`).
+            let (mut candidates, has_more) = self.collect_owned_expired_ttl_candidates(
+                &store, collection, &manager, now_ms, remaining,
+            );
             if candidates.is_empty() {
                 continue;
             }
@@ -472,19 +737,31 @@ impl RedDBRuntime {
                 candidates.extend(cascade_ids.iter().copied());
             }
 
-            let statement = format!(
-                "DELETE FROM {} WHERE rid >= 0",
-                quote_maintenance_identifier(collection)
-            );
-            let result = super::retention_sweeper::with_ttl_delete_candidates_and_cascades(
+            #[cfg(not(target_family = "wasm"))]
+            let result = self.execute_replicated_ttl_deletes(
+                &store,
+                collection,
                 candidates,
                 cascade_ids,
-                collection,
                 now_ms,
-                || self.execute_query(&statement),
             );
+            #[cfg(target_family = "wasm")]
+            let result = {
+                let statement = format!(
+                    "DELETE FROM {} WHERE rid >= 0",
+                    quote_maintenance_identifier(collection)
+                );
+                super::retention_sweeper::with_ttl_delete_candidates_and_cascades(
+                    candidates,
+                    cascade_ids,
+                    collection,
+                    now_ms,
+                    || self.execute_query(&statement),
+                )
+                .map(|result| result.affected_rows)
+            };
             let (swept, pending_estimate) = match result {
-                Ok(result) => (result.affected_rows, u64::from(has_more)),
+                Ok(affected_rows) => (affected_rows, u64::from(has_more)),
                 Err(_) => (0, 1),
             };
             swept_total = swept_total.saturating_add(swept);
@@ -526,6 +803,100 @@ impl RedDBRuntime {
 
 fn quote_maintenance_identifier(identifier: &str) -> String {
     format!("\"{}\"", identifier.replace('"', "\"\""))
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn extract_sql_shard_value(
+    entity: &crate::storage::UnifiedEntity,
+    shard_col: &str,
+    collection_schema: Option<&[String]>,
+) -> Option<reddb_types::Value> {
+    if shard_col == "__reddb_document_id" {
+        return None;
+    }
+    let crate::storage::EntityData::Row(row) = &entity.data else {
+        return None;
+    };
+    let value = row
+        .named
+        .as_ref()
+        .and_then(|named| {
+            named
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(shard_col))
+                .map(|(_, v)| v)
+        })
+        .or_else(|| {
+            let schema = row
+                .schema
+                .as_deref()
+                .map(Vec::as_slice)
+                .or(collection_schema)?;
+            schema
+                .iter()
+                .position(|name| name.eq_ignore_ascii_case(shard_col))
+                .and_then(|idx| row.columns.get(idx))
+        })?;
+    match value {
+        reddb_types::Value::Text(_)
+        | reddb_types::Value::Integer(_)
+        | reddb_types::Value::BigInt(_)
+        | reddb_types::Value::UnsignedInteger(_)
+        | reddb_types::Value::Float(_)
+        | reddb_types::Value::Boolean(_)
+        | reddb_types::Value::Timestamp(_)
+        | reddb_types::Value::TimestampMs(_)
+        | reddb_types::Value::Date(_)
+        | reddb_types::Value::Duration(_) => Some(value.clone()),
+        _ => None,
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+type GroupedShardCandidates = (
+    std::collections::BTreeMap<Vec<u8>, (reddb_types::Value, Vec<crate::storage::EntityId>)>,
+    Vec<crate::storage::EntityId>,
+);
+
+#[cfg(not(target_family = "wasm"))]
+fn partition_sweep_candidates_by_shard_value(
+    store: &crate::storage::unified::UnifiedStore,
+    collection: &str,
+    shard_col: &str,
+    candidates: Vec<crate::storage::EntityId>,
+) -> GroupedShardCandidates {
+    let collection_schema = store
+        .get_collection(collection)
+        .and_then(|manager| manager.column_schema());
+    let mut grouped = std::collections::BTreeMap::<
+        Vec<u8>,
+        (reddb_types::Value, Vec<crate::storage::EntityId>),
+    >::new();
+    let mut fallback = Vec::new();
+    for id in candidates {
+        let shard_val = store
+            .try_get(collection, id, usize::MAX)
+            .ok()
+            .flatten()
+            .and_then(|entity| {
+                extract_sql_shard_value(
+                    &entity,
+                    shard_col,
+                    collection_schema.as_deref().map(Vec::as_slice),
+                )
+            });
+        if let Some(val) = shard_val {
+            let key_bytes = crate::cluster::live_coordinator::value_to_shard_key_bytes(&val);
+            grouped
+                .entry(key_bytes)
+                .or_insert_with(|| (val, Vec::new()))
+                .1
+                .push(id);
+        } else {
+            fallback.push(id);
+        }
+    }
+    (grouped, fallback)
 }
 
 #[cfg(test)]
@@ -688,5 +1059,532 @@ mod universal_ttl_tests {
             rows[0].get("payload"),
             Some(&reddb_types::Value::text("fresh"))
         );
+    }
+
+    #[test]
+    fn b67_sql_with_ttl_anchors_exact_ms_deadline_across_second_boundary() {
+        let rt = RedDBRuntime::in_memory().expect("runtime");
+        rt.execute_query("CREATE TABLE ttl_exact (id INT, note TEXT)")
+            .expect("create table");
+        let before_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        rt.execute_query("INSERT INTO ttl_exact (id, note) VALUES (1, 'ephemeral') WITH TTL 1 s")
+            .expect("insert with 1s ttl");
+        let after_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+
+        let db = rt.db();
+        let manager = db.store().get_collection("ttl_exact").expect("manager");
+        let entries = manager.metadata_expiry_entries();
+        assert_eq!(entries.len(), 1);
+        let (deadline, id) = entries[0];
+        assert!(
+            deadline >= before_ms.saturating_add(1_000)
+                && deadline <= after_ms.saturating_add(1_000),
+            "1s TTL deadline {deadline} must stay within exact-ms [{}, {}]",
+            before_ms.saturating_add(1_000),
+            after_ms.saturating_add(1_000)
+        );
+        let entity = manager.get(id).expect("entity");
+        assert!(
+            !db.try_entity_expired_at("ttl_exact", &entity, before_ms.saturating_add(500))
+                .expect("check 500ms"),
+            "1s TTL must never expire at 500 ms"
+        );
+        assert!(
+            db.try_entity_expired_at("ttl_exact", &entity, after_ms.saturating_add(1_000))
+                .expect("check 1000ms"),
+            "1s TTL must be expired once 1000 ms has elapsed"
+        );
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn b67_owned_ttl_sweep_is_not_starved_by_earlier_mirror_deadlines() {
+        use crate::application::ports::RuntimeEntityPort;
+        use crate::cluster::{
+            ClusterCatalogEvent, ClusterConfig, ClusterPeerInfo, LiveClusterCoordinator,
+            WireRangeOwnership, PRODUCTION_HASH_SLOT_COUNT,
+        };
+        use crate::replication::supervisor::{SupervisorConfig, SupervisorMode, SupervisorNode};
+        use crate::replication::FailoverProfile;
+        use reddb_file::{DurableControlPlaneKind, FileControlPlaneLog};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("starvation.rdb");
+        let cp_path = dir.path().join("control_plane.log");
+        let tokio_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio");
+        let rt = RedDBRuntime::with_options(crate::RedDBOptions::persistent(&db_path))
+            .expect("open runtime");
+        let peers = vec![
+            ClusterPeerInfo::data(
+                "node-1",
+                "http://127.0.0.1:19401",
+                "http://127.0.0.1:19501",
+                "",
+            ),
+            ClusterPeerInfo::data(
+                "node-2",
+                "http://127.0.0.1:19402",
+                "http://127.0.0.1:19502",
+                "",
+            ),
+        ];
+        let sup_peers: Vec<_> = peers
+            .iter()
+            .map(ClusterPeerInfo::to_supervisor_peer)
+            .collect();
+        let sup_cfg = SupervisorConfig::from_failover_profile(
+            "node-1",
+            "http://127.0.0.1:19401",
+            sup_peers,
+            FailoverProfile::AGGRESSIVE,
+        )
+        .with_mode(SupervisorMode::ShardedCluster);
+        let supervisor = SupervisorNode::new_data(rt.clone(), sup_cfg);
+        let cluster_cfg = ClusterConfig::new(
+            "b67-starvation-cluster",
+            "node-1",
+            "http://127.0.0.1:19401",
+            "http://127.0.0.1:19501",
+            "",
+            peers,
+        )
+        .with_replication_factor(2)
+        .with_ranges_per_collection(2);
+        let coordinator = LiveClusterCoordinator::new(cluster_cfg, Arc::clone(&supervisor));
+        coordinator
+            .attach_runtime(rt.clone(), tokio_rt.handle().clone())
+            .expect("attach coordinator");
+
+        rt.execute_query("CREATE KV starve_kv").expect("create kv");
+        let split = PRODUCTION_HASH_SLOT_COUNT / 2;
+        let cp_log = FileControlPlaneLog::new(&cp_path);
+        let payload = serde_json::to_vec(&ClusterCatalogEvent::EstablishCollection {
+            collection: "starve_kv".to_string(),
+            shard_column: "key".to_string(),
+            shard_key_mode: "hash".to_string(),
+            ranges: vec![
+                // Range 1: owned by node-2, node-1 is hot mirror.
+                WireRangeOwnership {
+                    collection: "starve_kv".to_string(),
+                    range_id: 1,
+                    slot_start: 0,
+                    slot_end: split,
+                    owner_id: "node-2".to_string(),
+                    hot_mirror_replicas: vec!["node-1".to_string()],
+                    replication_factor: 2,
+                    ownership_epoch: 1,
+                    catalog_version: 1,
+                    shard_key_mode: "hash".to_string(),
+                },
+                // Range 2: owned by node-1, node-2 is hot mirror.
+                WireRangeOwnership {
+                    collection: "starve_kv".to_string(),
+                    range_id: 2,
+                    slot_start: split,
+                    slot_end: PRODUCTION_HASH_SLOT_COUNT,
+                    owner_id: "node-1".to_string(),
+                    hot_mirror_replicas: vec!["node-2".to_string()],
+                    replication_factor: 2,
+                    ownership_epoch: 1,
+                    catalog_version: 1,
+                    shard_key_mode: "hash".to_string(),
+                },
+            ],
+            time_bucket_ns: None,
+        })
+        .expect("serialize event");
+        let entry = cp_log
+            .append(1, DurableControlPlaneKind::OwnershipTransition, payload)
+            .expect("append");
+        cp_log.commit_entry(&entry).expect("commit");
+        coordinator.sync_from_control_log(&cp_log);
+
+        // Seed 80 mirror-owned keys with earlier deadlines (t=1_000..1_080) and
+        // 5 locally-owned keys with later deadlines (t=2_000..2_005).
+        let mut mirror_keys = Vec::new();
+        let mut owned_keys = Vec::new();
+        for idx in 0..400 {
+            let key = format!("k_{idx:04}");
+            let slot = crate::cluster::hash_shard_key_to_slot(key.as_bytes()).value();
+            if slot < split && mirror_keys.len() < 80 {
+                mirror_keys.push(key);
+            } else if slot >= split && owned_keys.len() < 5 {
+                owned_keys.push(key);
+            }
+            if mirror_keys.len() == 80 && owned_keys.len() == 5 {
+                break;
+            }
+        }
+        assert_eq!(mirror_keys.len(), 80);
+        assert_eq!(owned_keys.len(), 5);
+
+        let store = rt.db().store();
+        for (i, key) in mirror_keys.iter().enumerate() {
+            rt.execute_query(&format!("KV PUT starve_kv.{key} = 'm'"))
+                .expect("seed mirror key");
+            let (_, id) = rt
+                .get_kv("starve_kv", key)
+                .expect("get mirror key")
+                .expect("mirror key exists");
+            let mut meta = crate::storage::unified::Metadata::new();
+            meta.set(
+                "_expires_at",
+                crate::storage::unified::MetadataValue::Timestamp(1_000 + i as u64),
+            );
+            store.set_metadata("starve_kv", id, meta).expect("set meta");
+        }
+        for (i, key) in owned_keys.iter().enumerate() {
+            rt.execute_query(&format!("KV PUT starve_kv.{key} = 'o'"))
+                .expect("seed owned key");
+            let (_, id) = rt
+                .get_kv("starve_kv", key)
+                .expect("get owned key")
+                .expect("owned key exists");
+            let mut meta = crate::storage::unified::Metadata::new();
+            meta.set(
+                "_expires_at",
+                crate::storage::unified::MetadataValue::Timestamp(2_000 + i as u64),
+            );
+            store.set_metadata("starve_kv", id, meta).expect("set meta");
+        }
+
+        // Single tick with batch_size = 8 (far smaller than the 80 preceding mirror rows)
+        // must sweep all 5 owned rows without being starved by mirror deadlines, while
+        // leaving all 80 mirror rows physically untouched.
+        let swept = rt.sweep_individual_ttl_tick_at(8, 5_000);
+        assert_eq!(swept, 5, "all 5 owned rows must be swept in one tick");
+        let manager = store.get_collection("starve_kv").expect("manager");
+        let visible_remaining = manager.scan(None, |_| true).len();
+        assert_eq!(
+            visible_remaining, 80,
+            "all 80 hot-mirror rows must remain untouched until their owner replicates deletes"
+        );
+        supervisor.stop();
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn b67_three_node_cluster_replicated_ttl_sweep_clears_all_mirrors_and_persists_across_restart()
+    {
+        use crate::application::ports::RuntimeEntityPort;
+        use crate::auth::{AuthConfig, AuthStore};
+        use crate::cluster::{
+            ClusterCatalogEvent, ClusterConfig, ClusterPeerInfo, LiveClusterCoordinator,
+            WireRangeOwnership, PRODUCTION_HASH_SLOT_COUNT,
+        };
+        use crate::grpc::{GrpcServerOptions, RedDBGrpcServer};
+        use crate::replication::supervisor::{
+            SupervisorConfig, SupervisorMode, SupervisorNode, SupervisorPeer,
+        };
+        use crate::replication::{CommitPolicy, FailoverProfile};
+        use reddb_file::{DurableControlPlaneKind, FileControlPlaneLog};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let node_ids = ["n1", "n2", "n3"];
+        let db_paths: Vec<_> = (0..3)
+            .map(|i| dir.path().join(format!("{}.rdb", node_ids[i])))
+            .collect();
+
+        // Run the live 3-node gRPC cluster in a dedicated Tokio runtime so
+        // `shutdown_timeout` terminates every detached Tonic HTTP/2 connection
+        // and mirror-shipper task cleanly before cold `.rdb` reopen on Windows.
+        let cluster_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .expect("cluster tokio runtime");
+        cluster_rt.block_on(async {
+            let mut listeners = Vec::new();
+            let mut addrs = Vec::new();
+            for _ in 0..3 {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+                addrs.push(listener.local_addr().expect("addr").to_string());
+                listeners.push(listener);
+            }
+            let urls: Vec<String> = addrs.iter().map(|a| format!("http://{a}")).collect();
+            let all_cluster_peers: Vec<ClusterPeerInfo> = (0..3)
+                .map(|i| ClusterPeerInfo::data(node_ids[i], &urls[i], "", ""))
+                .collect();
+            let all_sup_peers: Vec<SupervisorPeer> = (0..3)
+                .map(|i| SupervisorPeer::data(node_ids[i], &urls[i]))
+                .collect();
+
+            let cp_path = dir.path().join("control_plane.log");
+            let n_ranges: u16 = 6;
+            let stride = PRODUCTION_HASH_SLOT_COUNT / n_ranges;
+            let mut ranges = Vec::new();
+            for idx in 0..n_ranges {
+                let slot_start = idx * stride;
+                let slot_end = if idx + 1 == n_ranges {
+                    PRODUCTION_HASH_SLOT_COUNT
+                } else {
+                    (idx + 1) * stride
+                };
+                let owner_idx = (idx as usize) % 3;
+                let r1 = (owner_idx + 1) % 3;
+                let r2 = (owner_idx + 2) % 3;
+                ranges.push(WireRangeOwnership {
+                    collection: "bench_kv".to_string(),
+                    range_id: u64::from(idx) + 1,
+                    slot_start,
+                    slot_end,
+                    owner_id: node_ids[owner_idx].to_string(),
+                    hot_mirror_replicas: vec![node_ids[r1].to_string(), node_ids[r2].to_string()],
+                    replication_factor: 3,
+                    ownership_epoch: 1,
+                    catalog_version: 1,
+                    shard_key_mode: "hash".to_string(),
+                });
+            }
+            let cp_log = FileControlPlaneLog::new(&cp_path);
+            let payload = serde_json::to_vec(&ClusterCatalogEvent::EstablishCollection {
+                collection: "bench_kv".to_string(),
+                shard_column: "key".to_string(),
+                shard_key_mode: "hash".to_string(),
+                ranges,
+                time_bucket_ns: None,
+            })
+            .expect("serialize catalog");
+            let cp_entry = cp_log
+                .append(1, DurableControlPlaneKind::OwnershipTransition, payload)
+                .expect("append catalog");
+            cp_log.commit_entry(&cp_entry).expect("commit catalog");
+
+            let mut runtimes = Vec::new();
+            let mut coords = Vec::new();
+            let mut supervisors = Vec::new();
+            let mut servers = Vec::new();
+
+            for (i, listener) in listeners.into_iter().enumerate() {
+                let mut rt = RedDBRuntime::with_options(
+                    crate::RedDBOptions::persistent(&db_paths[i])
+                        .with_storage_profile(crate::StorageDeployPreset::Cluster.selection())
+                        .expect("cluster preset"),
+                )
+                .expect("persistent runtime");
+                // Keep background sweepers off so this test controls exact sweep timing.
+                rt.stop_background_tasks_for_test();
+                let sup_cfg = SupervisorConfig::from_failover_profile(
+                    node_ids[i],
+                    &urls[i],
+                    all_sup_peers.clone(),
+                    FailoverProfile::AGGRESSIVE,
+                )
+                .with_mode(SupervisorMode::ShardedCluster);
+                let sup = SupervisorNode::new_data(rt.clone(), sup_cfg);
+                let mut cfg = ClusterConfig::new(
+                    "b67-3n-ttl-cluster",
+                    node_ids[i],
+                    &urls[i],
+                    "",
+                    "",
+                    all_cluster_peers.clone(),
+                );
+                cfg.default_commit_policy = CommitPolicy::Quorum;
+                let coord = LiveClusterCoordinator::new(cfg, Arc::clone(&sup));
+                coord
+                    .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
+                    .expect("attach coordinator");
+                coord.sync_from_control_log(&cp_log);
+                rt.execute_query("CREATE KV bench_kv").expect("create kv");
+
+                let server = RedDBGrpcServer::with_options(
+                    rt.clone(),
+                    GrpcServerOptions {
+                        bind_addr: addrs[i].clone(),
+                        tls: None,
+                    },
+                    Arc::new(AuthStore::new(AuthConfig {
+                        require_auth: false,
+                        ..AuthConfig::default()
+                    })),
+                )
+                .with_supervisor(Arc::clone(&sup));
+                let task = tokio::spawn(async move {
+                    let _ = server.serve_on(listener).await;
+                });
+                runtimes.push(rt);
+                coords.push(coord);
+                supervisors.push(sup);
+                servers.push(task);
+            }
+
+            // Write 30 TTL keys (EXPIRE 2s) + 1 permanent key (`ttl_z`) via cluster ingress
+            // under CommitPolicy::Quorum across all 3 owners / 6 RF=3 ranges.
+            let coord0 = Arc::clone(&coords[0]);
+            tokio::task::spawn_blocking(move || {
+                for i in 0..30usize {
+                    let sql = format!("KV PUT bench_kv.ttl_{i:02} = 'v_{i}' EXPIRE 2s");
+                    coord0
+                        .intercept_query(&sql, &[], Some(CommitPolicy::Quorum), 0, false)
+                        .expect("quorum ttl put");
+                }
+                coord0
+                    .intercept_query(
+                        "KV PUT bench_kv.ttl_z = 'keep'",
+                        &[],
+                        Some(CommitPolicy::Quorum),
+                        0,
+                        false,
+                    )
+                    .expect("quorum permanent put");
+            })
+            .await
+            .expect("seed cluster ttl");
+
+            // Wait briefly for all 3 RF=3 replicas to hold all 31 rows.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let counts: Vec<usize> = runtimes
+                    .iter()
+                    .map(|rt| {
+                        rt.db()
+                            .store()
+                            .get_collection("bench_kv")
+                            .map_or(0, |m| m.count())
+                    })
+                    .collect();
+                if counts == vec![31, 31, 31] {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "expected 31 replicated rows on all 3 nodes before sweep, got {counts:?}"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+
+            // Sweep at future clock (now + 10s) on each node. Each owner sweeps ONLY its
+            // owned ranges and replicates ChangeOperation::Delete to both hot mirrors!
+            let future_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+                + 10_000;
+            let mut total_swept = 0u64;
+            for rt in &runtimes {
+                let rt_clone = rt.clone();
+                let swept = tokio::task::spawn_blocking(move || {
+                    rt_clone.sweep_individual_ttl_tick_at(256, future_ms)
+                })
+                .await
+                .expect("sweep join");
+                total_swept += swept;
+            }
+            assert_eq!(
+                total_swept, 30,
+                "exactly 30 owned expired rows must be swept across the 3 range owners"
+            );
+
+            // Wait for hot-mirror shippers to deliver all replicated deletes to every node.
+            let converge_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let visible_counts: Vec<usize> = runtimes
+                    .iter()
+                    .map(|rt| {
+                        rt.db()
+                            .store()
+                            .get_collection("bench_kv")
+                            .map_or(0, |m| m.scan(None, |_| true).len())
+                    })
+                    .collect();
+                if visible_counts == vec![1, 1, 1] {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < converge_deadline,
+                    "hot mirrors must reclaim all 30 expired rows via replicated deletes; remaining visible counts={visible_counts:?}"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+
+            for task in servers {
+                task.abort();
+                let _ = task.await;
+            }
+            for sup in &supervisors {
+                sup.stop();
+            }
+            for rt in &runtimes {
+                rt.checkpoint().expect("checkpoint");
+                rt.graceful_shutdown(true).expect("shutdown");
+                rt.detach_cluster_coordinator();
+            }
+            drop(coords);
+            drop(supervisors);
+            drop(runtimes);
+        });
+        cluster_rt.shutdown_timeout(std::time::Duration::from_secs(2));
+
+        // Reopen all 3 `.rdb` files directly from disk and prove 0 expired rows
+        // survive across restart on every node and every read surface.
+        for (i, path) in db_paths.iter().enumerate() {
+            let reopened = RedDBRuntime::with_options(
+                crate::RedDBOptions::persistent(path)
+                    .with_storage_profile(crate::StorageDeployPreset::Cluster.selection())
+                    .expect("reopen cluster preset"),
+            )
+            .unwrap_or_else(|err| panic!("reopen runtime {}: {err}", node_ids[i]));
+            let manager = reopened
+                .db()
+                .store()
+                .get_collection("bench_kv")
+                .expect("bench_kv exists");
+            let visible_count = manager.scan(None, |_| true).len();
+            assert_eq!(
+                visible_count, 1,
+                "node {} must have exactly 1 live row (`ttl_z`) after restart, got {visible_count}",
+                node_ids[i]
+            );
+            assert_eq!(
+                manager.scheduled_metadata_expiry_count(),
+                0,
+                "node {} must have 0 scheduled TTL expiries after restart",
+                node_ids[i]
+            );
+            let list = reopened
+                .execute_query("KV LIST bench_kv PREFIX ttl_")
+                .expect("post-restart kv list")
+                .result
+                .records;
+            assert_eq!(
+                list.len(),
+                1,
+                "node {} post-restart KV LIST must return only ttl_z",
+                node_ids[i]
+            );
+            assert_eq!(list[0].get("key"), Some(&reddb_types::Value::text("ttl_z")));
+            let sql_rows = reopened
+                .execute_query("SELECT key, value FROM bench_kv ORDER BY key")
+                .expect("post-restart sql select")
+                .result
+                .records;
+            assert_eq!(
+                sql_rows.len(),
+                1,
+                "node {} post-restart SQL SELECT must return only ttl_z",
+                node_ids[i]
+            );
+            assert_eq!(
+                sql_rows[0].get("key"),
+                Some(&reddb_types::Value::text("ttl_z"))
+            );
+            assert_eq!(
+                reopened
+                    .get_kv("bench_kv", "ttl_00")
+                    .expect("post-restart kv get"),
+                None
+            );
+            reopened.graceful_shutdown(true).expect("reopen shutdown");
+        }
     }
 }

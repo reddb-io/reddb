@@ -48,13 +48,26 @@ pub(super) fn split_insert_metadata(
     Ok((fields, metadata))
 }
 
+#[inline]
+fn current_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64)
+        .unwrap_or(0)
+}
+
 /// Merge structured WITH TTL, WITH EXPIRES AT, and WITH METADATA clauses into metadata entries.
+///
+/// Anchors a single authoritative millisecond `_expires_at` deadline at write
+/// time so relative `WITH TTL` clauses never suffer whole-second `created_at`
+/// truncation while preserving `_ttl_ms` for renewal and introspection (`B-67`).
 pub(super) fn merge_with_clauses(
     metadata: &mut Vec<(String, MetadataValue)>,
     ttl_ms: Option<u64>,
     expires_at_ms: Option<u64>,
     with_metadata: &[(String, Value)],
 ) {
+    let ttl_deadline_ms = ttl_ms.map(|ms| current_unix_ms().saturating_add(ms));
     if let Some(ms) = ttl_ms {
         metadata.push((
             "_ttl_ms".to_string(),
@@ -65,7 +78,12 @@ pub(super) fn merge_with_clauses(
             },
         ));
     }
-    if let Some(ms) = expires_at_ms {
+    let effective_expires_at = match (ttl_deadline_ms, expires_at_ms) {
+        (Some(ttl_abs), Some(explicit_abs)) => Some(ttl_abs.min(explicit_abs)),
+        (Some(deadline), None) | (None, Some(deadline)) => Some(deadline),
+        (None, None) => None,
+    };
+    if let Some(ms) = effective_expires_at {
         metadata.push(("_expires_at".to_string(), MetadataValue::Timestamp(ms)));
     }
     for (key, value) in with_metadata {
@@ -126,6 +144,7 @@ pub(super) fn apply_collection_default_ttl_metadata(
         return;
     };
 
+    let expires_at_ms = current_unix_ms().saturating_add(default_ttl_ms);
     metadata.push((
         "_ttl_ms".to_string(),
         if default_ttl_ms <= i64::MAX as u64 {
@@ -133,6 +152,10 @@ pub(super) fn apply_collection_default_ttl_metadata(
         } else {
             MetadataValue::Timestamp(default_ttl_ms)
         },
+    ));
+    metadata.push((
+        "_expires_at".to_string(),
+        MetadataValue::Timestamp(expires_at_ms),
     ));
 }
 
