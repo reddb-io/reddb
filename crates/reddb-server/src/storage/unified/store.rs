@@ -448,8 +448,9 @@ pub struct UnifiedStore {
     volume_checkpoint_ms: std::sync::atomic::AtomicU64,
     volume_warned_ms: std::sync::atomic::AtomicU64,
     /// Large collections with no rows on disk whose first publication was
-    /// asked for by volume: how many times, and when last.
-    first_publications: parking_lot::Mutex<HashMap<String, (u8, u64)>>,
+    /// asked for by volume: attempt counts, busy-lock retry hysteresis, and
+    /// `asked`/`busy`/`installed` counters.
+    first_publications: parking_lot::Mutex<checkpoint_delta::FirstPublicationTracker>,
     checkpoint_durable_rows: RwLock<checkpoint_delta::DurableRows>,
     /// Collections checkpoints left unpublished because a reader held them,
     /// and the WAL kept for them: see `checkpoint_delta::ReaderDeferrals`.
