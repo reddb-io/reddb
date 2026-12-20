@@ -581,3 +581,146 @@ fn async_projection_worker_io_failure_latches_and_recovers_in_order() {
         "failed async projection must be replayed in exact LSN order on recovery"
     );
 }
+
+#[test]
+fn b48_primary_kv_fused_outbox_survives_reopen_in_grouped_and_strict_modes() {
+    use reddb_server::api::DurabilityMode;
+    use reddb_server::replication::cdc::ChangeOperation;
+    use reddb_server::storage::profile::StorageDeployPreset;
+    use reddb_types::Value;
+
+    let directory = tempfile::tempdir().expect("tempdir");
+    let path = directory.path().join("b48_primary_kv.rdb");
+    let options = RedDBOptions::persistent(&path)
+        .with_storage_profile(StorageDeployPreset::PrimaryReplicaProductionHa.selection())
+        .expect("ha profile")
+        .with_durability_mode(DurabilityMode::WalDurableGrouped)
+        .with_replication(ReplicationConfig::primary());
+    let primary = RedDBRuntime::with_options(options.clone()).expect("open primary");
+
+    primary
+        .execute_query("CREATE KV kv_b48")
+        .expect("create kv catalog");
+
+    // Seed 10 keys with TTL metadata, then overwrite them 30 times, plus INCR & CAS.
+    for i in 0..10usize {
+        primary
+            .execute_query(&format!("KV PUT kv_b48.k{i} = 'seed-{i}' EXPIRE 600s"))
+            .expect("seed kv");
+    }
+    for round in 1..=30usize {
+        let i = round % 10;
+        primary
+            .execute_query(&format!("KV PUT kv_b48.k{i} = 'val-{round}'"))
+            .expect("overwrite kv");
+    }
+    for _ in 0..10usize {
+        primary
+            .execute_query("KV INCR kv_b48.hits")
+            .expect("kv incr");
+    }
+    primary
+        .execute_query("KV PUT kv_b48.guard = 'keep-me' EXPIRE 600s")
+        .expect("seed guard");
+    primary
+        .execute_query("KV CAS kv_b48.guard EXPECT 'keep-me' SET 'swapped'")
+        .expect("kv cas");
+
+    // Verify Strict mode also fuses cleanly on WAL-backed stores without
+    // losing data across restart.
+    primary
+        .execute_query("SET CONFIG durability.mode = 'strict'")
+        .expect("set strict");
+    primary
+        .execute_query("KV PUT kv_b48.guard = 'strict-ok'")
+        .expect("strict overwrite");
+    assert_eq!(
+        primary
+            .execute_query("KV GET kv_b48.guard")
+            .expect("read strict guard")
+            .result
+            .records[0]
+            .get("value"),
+        Some(&Value::text("strict-ok"))
+    );
+
+    // Outbox rows must be retired atomically rather than accumulating per KV op.
+    let mut outbox_rows = 0usize;
+    if let Some(manager) = primary.db().store().get_collection("red.config") {
+        let _ = manager.try_for_each_entity(
+            usize::MAX,
+            &mut |entity: &reddb_server::storage::UnifiedEntity| {
+                if let reddb_server::storage::EntityData::Row(row) = &entity.data {
+                    if row.get_field("key").and_then(|v| v.as_text())
+                        == Some("replication.transaction_outbox")
+                    {
+                        outbox_rows += 1;
+                    }
+                }
+                true
+            },
+        );
+    }
+    assert!(
+        outbox_rows <= 2,
+        "already-published KV outbox rows must be retired atomically, found {outbox_rows}"
+    );
+
+    // Verify logical WAL records decode cleanly including compact inner
+    // Transaction members for overwrites.
+    primary.flush().expect("flush projections");
+    let records = logical_records(&primary);
+    let tx_count = records
+        .iter()
+        .filter(|r| {
+            r.operation == ChangeOperation::Transaction
+                && r.metadata.is_none()
+                && r.refresh_records.as_ref().is_some_and(|inner| {
+                    inner.len() == 2
+                        && inner.iter().all(|b| {
+                            reddb_server::replication::cdc::ChangeRecord::decode(b).is_ok()
+                        })
+                })
+        })
+        .count();
+    assert!(
+        tx_count >= 40,
+        "expected >= 40 compact KV replacement Transaction records, got {tx_count}"
+    );
+
+    // Reopen Primary from disk and confirm all values & logical LSN continuity survive.
+    let head_before_drop = primary.primary_logical_head_lsn();
+    drop(primary);
+    let reopened = RedDBRuntime::with_options(options).expect("reopen primary");
+    assert_eq!(
+        reopened
+            .execute_query("KV GET kv_b48.guard")
+            .expect("guard after reopen")
+            .result
+            .records[0]
+            .get("value"),
+        Some(&Value::text("strict-ok"))
+    );
+    assert_eq!(
+        reopened
+            .execute_query("KV GET kv_b48.k0")
+            .expect("k0 after reopen")
+            .result
+            .records[0]
+            .get("value"),
+        Some(&Value::text("val-30"))
+    );
+    assert_eq!(
+        reopened
+            .execute_query("KV GET kv_b48.hits")
+            .expect("hits after reopen")
+            .result
+            .records[0]
+            .get("value"),
+        Some(&Value::Integer(10))
+    );
+    reopened
+        .execute_query("KV PUT kv_b48.after = 'reopened'")
+        .expect("post-reopen kv put");
+    assert!(reopened.primary_logical_head_lsn() > head_before_drop);
+}

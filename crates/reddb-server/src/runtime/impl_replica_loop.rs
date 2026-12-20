@@ -294,14 +294,30 @@ async fn acknowledge_replica_cursor(
 }
 
 /// Zero-allocation header peeker for `RCB1` compact binary `ChangeRecord`
-/// payloads (`M-07` Part 7). Lets Stage 1 (`walreceiver`) validate operation,
-/// term, LSN contiguity, and range-authority fence in ~15 ns/record before
-/// `wal_stage.bin` `fdatasync` + inline `WalStreamBidiAck`, moving full
-/// `ChangeRecord::decode` allocations off the pre-ACK critical path into
-/// Stage 2 (`reddb-replica-apply`).
+/// payloads (`M-07` Part 7, `B-48`). Lets Stage 1 (`walreceiver`) validate
+/// operation, term, LSN contiguity, metadata presence, and range-authority
+/// fence in ~15 ns/record before `wal_stage.bin` `fdatasync` + inline
+/// `WalStreamBidiAck`, moving full `ChangeRecord::decode` allocations off the
+/// pre-ACK critical path into Stage 2 (`reddb-replica-apply`).
 #[cfg(not(target_family = "wasm"))]
-fn peek_compact_change_header(bytes: &[u8]) -> Option<(ChangeOperation, u64, u64, Option<u64>)> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CompactChangeHeader {
+    operation: ChangeOperation,
+    term: u64,
+    lsn: u64,
+    ownership_epoch: Option<u64>,
+    /// True when `BIN_FLAG_METADATA` is set on the outer envelope.
+    /// Catalog-create `Transaction` envelopes (`create_kv`, `create_table`,
+    /// `create_tenant_table`, `create_index`) ALWAYS set `metadata`, whereas
+    /// plain DML transactions (including atomic KV replacements) have
+    /// `has_metadata == false`.
+    has_metadata: bool,
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn peek_compact_change_header(bytes: &[u8]) -> Option<CompactChangeHeader> {
     const BIN_FLAG_ENTITY_BYTES: u16 = 1 << 0;
+    const BIN_FLAG_METADATA: u16 = 1 << 1;
     const BIN_FLAG_RANGE_ID: u16 = 1 << 5;
     const BIN_FLAG_OWNERSHIP_EPOCH: u16 = 1 << 6;
     const BIN_FLAG_CUSTOM_KIND: u16 = 1 << 7;
@@ -361,7 +377,69 @@ fn peek_compact_change_header(bytes: &[u8]) -> Option<(ChangeOperation, u64, u64
             return None;
         }
     }
-    Some((op, term, lsn, ownership_epoch))
+    Some(CompactChangeHeader {
+        operation: op,
+        term,
+        lsn,
+        ownership_epoch,
+        has_metadata: (flags & BIN_FLAG_METADATA) != 0,
+    })
+}
+
+/// Returns true for plain DML records (`Insert | Update | Delete`) and
+/// non-catalog DML `Transaction` envelopes (e.g., atomic KV replacements
+/// `[Delete(old), Insert(new)]` and user `BEGIN..COMMIT` DML batches) that can
+/// safely stay on the WAL-first `wal_stage.bin` + batched Stage-2 wave path
+/// (`B-48`). Catalog-create `Transaction` envelopes stay on the barrier path.
+#[cfg(not(target_family = "wasm"))]
+fn is_plain_dml_change(change: &ChangeRecord) -> bool {
+    match change.operation {
+        ChangeOperation::Insert | ChangeOperation::Update | ChangeOperation::Delete => true,
+        ChangeOperation::Transaction => {
+            change.metadata.is_none()
+                && change.refresh_records.as_ref().is_some_and(|encoded| {
+                    !encoded.is_empty()
+                        && encoded.len() <= 65_536
+                        && encoded.iter().map(Vec::len).sum::<usize>() <= 16 * 1024 * 1024
+                        && encoded.iter().all(|raw| {
+                            ChangeRecord::decode(raw).is_ok_and(|member| {
+                                matches!(
+                                    member.operation,
+                                    ChangeOperation::Insert
+                                        | ChangeOperation::Update
+                                        | ChangeOperation::Delete
+                                )
+                            })
+                        })
+                })
+        }
+        _ => false,
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn sync_replicated_change_aux_state(runtime: &RedDBRuntime, change: &ChangeRecord) {
+    if change.operation == ChangeOperation::Transaction {
+        if let Some(encoded) = change.refresh_records.as_ref() {
+            for raw in encoded {
+                if let Ok(member) = ChangeRecord::decode(raw) {
+                    runtime.sync_replicated_aux_state(
+                        &member.collection,
+                        member.entity_id,
+                        &member.entity_kind,
+                        member.operation,
+                    );
+                }
+            }
+        }
+        return;
+    }
+    runtime.sync_replicated_aux_state(
+        &change.collection,
+        change.entity_id,
+        &change.entity_kind,
+        change.operation,
+    );
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -765,12 +843,7 @@ impl PipelinedReplicaApplier {
                         )
                         .map_err(|err| err.to_string())?;
                     for change in wave_changes {
-                        runtime.sync_replicated_aux_state(
-                            &change.collection,
-                            change.entity_id,
-                            &change.entity_kind,
-                            change.operation,
-                        );
+                        sync_replicated_change_aux_state(&runtime, change);
                     }
                     *wm_guard = final_watermark;
                     drop(wm_guard);
@@ -2199,6 +2272,239 @@ mod tests {
         task.abort();
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn b48_1p1r_native_kv_inserts_overwrites_incr_cas_stay_on_wal_first_fast_path() {
+        use crate::api::DurabilityMode;
+        use crate::auth::{AuthConfig, AuthStore};
+        use crate::replication::{CommitPolicy, ReplicationConfig};
+        use crate::storage::profile::StorageDeployPreset;
+        use crate::{GrpcServerOptions, RedDBGrpcServer};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let primary_path = dir.path().join("b48_primary.rdb");
+        let replica_path = dir.path().join("b48_replica.rdb");
+
+        let primary = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&primary_path)
+                .with_storage_profile(StorageDeployPreset::PrimaryReplicaProductionHa.selection())
+                .expect("primary profile")
+                .with_durability_mode(DurabilityMode::WalDurableGrouped)
+                .with_replication(ReplicationConfig::primary()),
+        )
+        .expect("primary");
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        let endpoint = format!("http://{address}");
+        let server = RedDBGrpcServer::with_options(
+            primary.clone(),
+            GrpcServerOptions {
+                bind_addr: address.to_string(),
+                tls: None,
+            },
+            Arc::new(AuthStore::new(AuthConfig {
+                enabled: false,
+                require_auth: false,
+                ..AuthConfig::default()
+            })),
+        );
+        let task = tokio::spawn(async move {
+            let _ = server.serve_on(listener).await;
+        });
+
+        let mut rep_cfg = ReplicationConfig::replica(endpoint.clone());
+        rep_cfg.poll_interval_ms = 20;
+        let replica = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&replica_path)
+                .with_storage_profile(StorageDeployPreset::PrimaryReplicaProductionHa.selection())
+                .expect("replica profile")
+                .with_durability_mode(DurabilityMode::WalDurableGrouped)
+                .with_replication(rep_cfg)
+                .with_replica_loop_enabled(false),
+        )
+        .expect("replica");
+        let replica_id = replica.resolve_replica_id();
+        replica.start_replica_loop(endpoint);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if !primary.primary_replica_snapshots().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("replica connected to primary");
+
+        // Exercise brand-new KV PUT inserts, 150 KV PUT overwrites
+        // (`ChangeOperation::Transaction` with compact RCB1 members), 40 KV INCR
+        // increments, 10 KV CAS swaps, and Strict-mode overwrites under sync
+        // `CommitPolicy::AckN(1)`.
+        let p_clone = primary.clone();
+        let head = tokio::task::spawn_blocking(move || {
+            p_clone
+                .execute_query("CREATE KV bench")
+                .expect("create kv catalog");
+            for k in 0..20usize {
+                p_clone
+                    .execute_query(&format!("KV PUT bench.k{k} = 'init-{k}' EXPIRE 600s"))
+                    .expect("kv insert");
+            }
+            for round in 1..=150usize {
+                let k = round % 20;
+                p_clone
+                    .execute_query(&format!("KV PUT bench.k{k} = 'round-{round}'"))
+                    .expect("kv overwrite");
+                let lsn = p_clone.primary_logical_head_lsn();
+                p_clone
+                    .enforce_commit_policy_for_policy(lsn, CommitPolicy::AckN(1))
+                    .expect("ack_n=1 kv overwrite");
+            }
+            for _ in 0..40usize {
+                p_clone
+                    .execute_query("KV INCR bench.hits")
+                    .expect("kv incr");
+            }
+            p_clone
+                .execute_query("KV PUT bench.cas_key = 'v0'")
+                .expect("seed cas");
+            for step in 0..10usize {
+                p_clone
+                    .execute_query(&format!(
+                        "KV CAS bench.cas_key EXPECT 'v{step}' SET 'v{}'",
+                        step + 1
+                    ))
+                    .expect("kv cas");
+            }
+            // Switch to `durability.mode = 'strict'` and run additional
+            // overwrites to verify zero-flush_paged_state strict WAL fusion.
+            p_clone
+                .execute_query("SET CONFIG durability.mode = 'strict'")
+                .expect("set strict");
+            for step in 1..=20usize {
+                p_clone
+                    .execute_query(&format!("KV PUT bench.strict_key = 's-{step}'"))
+                    .expect("strict kv overwrite");
+                let lsn = p_clone.primary_logical_head_lsn();
+                p_clone
+                    .enforce_commit_policy_for_policy(lsn, CommitPolicy::AckN(1))
+                    .expect("strict ack_n=1");
+            }
+            p_clone.primary_logical_head_lsn()
+        })
+        .await
+        .expect("primary kv writes");
+        assert!(head >= 240, "expected >= 240 logical LSNs, got {head}");
+
+        let r_wait = replica.clone();
+        tokio::task::spawn_blocking(move || {
+            r_wait
+                .wait_for_lsn(head, Duration::from_secs(15))
+                .expect("wait_for_lsn runtime")
+                .expect("replica must apply all KV writes");
+        })
+        .await
+        .expect("wait task");
+
+        // Verify Replica stayed on the WAL-first `wal_stage.bin` + `RRP1` fast
+        // path instead of creating 200+ individual relay segments + O(N^2)
+        // manifest rewrites.
+        let plan = replica
+            .primary_replica_file_plan()
+            .expect("replica file plan");
+        let manifest_path = plan.relay_manifest_path(&replica_id);
+        let segment_count = if manifest_path.exists() {
+            reddb_file::ReplicaRelayLogManifest::read_from_path(&manifest_path)
+                .expect("replica relay manifest")
+                .segments
+                .len()
+        } else {
+            0
+        };
+        assert!(
+            segment_count <= 8,
+            "B-48 regression: KV overwrites fell off the WAL-first fast path and created {segment_count} relay segments",
+        );
+
+        // Verify exact Primary == Replica parity for every KV key, counter, CAS,
+        // and strict overwrite.
+        for k in 0..20usize {
+            let p_val = primary
+                .execute_query(&format!("KV GET bench.k{k}"))
+                .expect("primary get");
+            let r_val = replica
+                .execute_query(&format!("KV GET bench.k{k}"))
+                .expect("replica get");
+            assert_eq!(
+                p_val.result.records[0].get("value"),
+                r_val.result.records[0].get("value"),
+                "key bench.k{k} diverged"
+            );
+        }
+        assert_eq!(
+            replica
+                .execute_query("KV GET bench.hits")
+                .expect("replica hits")
+                .result
+                .records[0]
+                .get("value"),
+            Some(&Value::Integer(40))
+        );
+        assert_eq!(
+            replica
+                .execute_query("KV GET bench.cas_key")
+                .expect("replica cas")
+                .result
+                .records[0]
+                .get("value"),
+            Some(&Value::text("v10"))
+        );
+        assert_eq!(
+            replica
+                .execute_query("KV GET bench.strict_key")
+                .expect("replica strict")
+                .result
+                .records[0]
+                .get("value"),
+            Some(&Value::text("s-20"))
+        );
+
+        // Live KV count on Replica must match Primary (23 distinct keys, zero
+        // duplicate live versions from overwritten keys).
+        let p_list = primary.execute_query("KV LIST bench").expect("p list");
+        let r_list = replica.execute_query("KV LIST bench").expect("r list");
+        assert_eq!(p_list.result.records.len(), 23);
+        assert_eq!(r_list.result.records.len(), 23);
+
+        // Hot promotion drains Stage 2 cleanly and preserves all 23 live keys.
+        let promoted = replica
+            .promote_to_primary_in_process(&replica_id, 2, head)
+            .expect("hot promote replica");
+        assert_eq!(promoted.term, 2);
+        assert_eq!(
+            replica
+                .execute_query("KV GET bench.hits")
+                .expect("post-promote hits")
+                .result
+                .records[0]
+                .get("value"),
+            Some(&Value::Integer(40))
+        );
+        assert_eq!(
+            replica
+                .execute_query("KV LIST bench")
+                .expect("post-promote list")
+                .result
+                .records
+                .len(),
+            23
+        );
+
+        task.abort();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn primary_replicates_create_table_pk_index_and_secondary_index_to_replica() {
         use crate::auth::{AuthConfig, AuthStore};
@@ -2753,6 +3059,12 @@ mod tests {
                 ownership_epoch: Some(4),
             },
             ChangeRecord::for_refresh(1003, 999999, "items", vec![vec![1, 2]]).with_term(9),
+            ChangeRecord::for_transaction(1004, 999999, vec![]).with_term(9),
+            {
+                let mut ddl = ChangeRecord::for_transaction(1005, 999999, vec![]).with_term(9);
+                ddl.metadata = Some(ChangeOperation::CreateKv.as_wire_str().into());
+                ddl
+            },
         ];
 
         for rec in &samples {
@@ -2761,7 +3073,13 @@ mod tests {
                 .expect("valid RCB1 frame must peek without allocations");
             assert_eq!(
                 peeked,
-                (rec.operation, rec.term, rec.lsn, rec.ownership_epoch)
+                CompactChangeHeader {
+                    operation: rec.operation,
+                    term: rec.term,
+                    lsn: rec.lsn,
+                    ownership_epoch: rec.ownership_epoch,
+                    has_metadata: rec.metadata.is_some(),
+                }
             );
             // Legacy JSON must return None so caller falls back to full decode.
             let legacy = rec.encode();
@@ -3957,7 +4275,7 @@ impl RedDBRuntime {
                                     let mut decoded_legacy: Option<Vec<ChangeRecord>> = None;
                                     let mut eligible = true;
                                     for (idx, record) in chunk.records.iter().enumerate() {
-                                        let (op, term, lsn, ownership_epoch) =
+                                        let (is_plain, term, lsn, ownership_epoch) =
                                             if let Some(hdr) =
                                                 peek_compact_change_header(&record.data)
                                             {
@@ -3970,7 +4288,15 @@ impl RedDBRuntime {
                                                     };
                                                     prev_decoded.push(change);
                                                 }
-                                                hdr
+                                                let plain = matches!(
+                                                    hdr.operation,
+                                                    ChangeOperation::Insert
+                                                        | ChangeOperation::Update
+                                                        | ChangeOperation::Delete
+                                                ) || (hdr.operation
+                                                    == ChangeOperation::Transaction
+                                                    && !hdr.has_metadata);
+                                                (plain, hdr.term, hdr.lsn, hdr.ownership_epoch)
                                             } else {
                                                 let Ok(change) = ChangeRecord::decode(&record.data)
                                                 else {
@@ -3994,8 +4320,9 @@ impl RedDBRuntime {
                                                     }
                                                     decoded_legacy = Some(prev);
                                                 }
+                                                let plain = is_plain_dml_change(&change);
                                                 let hdr = (
-                                                    change.operation,
+                                                    plain,
                                                     change.term,
                                                     change.lsn,
                                                     change.ownership_epoch,
@@ -4005,12 +4332,6 @@ impl RedDBRuntime {
                                                 }
                                                 hdr
                                             };
-                                        let is_plain = matches!(
-                                            op,
-                                            ChangeOperation::Insert
-                                                | ChangeOperation::Update
-                                                | ChangeOperation::Delete
-                                        );
                                         let contiguous = lsn == expected_lsn.saturating_add(1);
                                         let term_ok = term >= current_term;
                                         let auth_ok = range_authority.as_ref().is_none_or(|auth| {
@@ -4166,14 +4487,7 @@ impl RedDBRuntime {
                                     .map(|record| ChangeRecord::decode(&record.data).ok())
                                     .collect();
                                 if let Some(changes) = decoded {
-                                    let all_plain = changes.iter().all(|c| {
-                                        matches!(
-                                            c.operation,
-                                            ChangeOperation::Insert
-                                                | ChangeOperation::Update
-                                                | ChangeOperation::Delete
-                                        )
-                                    });
+                                    let all_plain = changes.iter().all(is_plain_dml_change);
                                     if all_plain {
                                         let range_authority = self
                                             .inner
@@ -4239,12 +4553,7 @@ impl RedDBRuntime {
                                             for (record, change) in
                                                 chunk.records.iter().zip(changes.iter())
                                             {
-                                                self.sync_replicated_aux_state(
-                                                    &change.collection,
-                                                    change.entity_id,
-                                                    &change.entity_kind,
-                                                    change.operation,
-                                                );
+                                                sync_replicated_change_aux_state(self, change);
                                                 replayed_wal = Some(
                                                     ReplicaReplayWatermark::including(
                                                         replayed_wal,
