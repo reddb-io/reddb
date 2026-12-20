@@ -428,9 +428,9 @@ fn try_read_wal_records_from_ram(
     since_lsn: u64,
     max_count: usize,
     max_payload_bytes: usize,
-) -> Option<Vec<(u64, Arc<[u8]>)>> {
+) -> Option<Vec<(u64, bytes::Bytes)>> {
     if primary.logical_wal_spool.is_none() {
-        return Some(primary.wal_buffer.read_since_shared_bounded(
+        return Some(primary.wal_buffer.read_since_bytes_bounded(
             since_lsn,
             max_count,
             max_payload_bytes,
@@ -441,7 +441,7 @@ fn try_read_wal_records_from_ram(
     }
     primary
         .wal_buffer
-        .read_since_shared_bounded_if_covered(since_lsn, max_count, max_payload_bytes)
+        .read_since_bytes_bounded_if_covered(since_lsn, max_count, max_payload_bytes)
 }
 
 fn read_wal_records_bounded(
@@ -449,7 +449,7 @@ fn read_wal_records_bounded(
     since_lsn: u64,
     max_count: usize,
     max_payload_bytes: usize,
-) -> Result<Vec<(u64, Arc<[u8]>)>, Status> {
+) -> Result<Vec<(u64, bytes::Bytes)>, Status> {
     if let Some(records) =
         try_read_wal_records_from_ram(primary, since_lsn, max_count, max_payload_bytes)
     {
@@ -462,13 +462,18 @@ fn read_wal_records_bounded(
             .map(|records| {
                 records
                     .into_iter()
-                    .map(|(lsn, data)| (lsn, Arc::from(data.into_boxed_slice())))
+                    .map(|(lsn, data)| {
+                        (
+                            lsn,
+                            crate::replication::primary::owned_vec_to_bounded_bytes(data),
+                        )
+                    })
                     .collect()
             });
     }
     Ok(primary
         .wal_buffer
-        .read_since_shared_bounded(since_lsn, max_count, max_payload_bytes))
+        .read_since_bytes_bounded(since_lsn, max_count, max_payload_bytes))
 }
 
 async fn read_wal_records_fast_or_blocking(
@@ -477,7 +482,7 @@ async fn read_wal_records_fast_or_blocking(
     since_lsn: u64,
     max_count: usize,
     max_payload_bytes: usize,
-) -> Result<Vec<(u64, Arc<[u8]>)>, Status> {
+) -> Result<Vec<(u64, bytes::Bytes)>, Status> {
     if let Some(records) =
         try_read_wal_records_from_ram(primary, since_lsn, max_count, max_payload_bytes)
     {
@@ -490,23 +495,36 @@ async fn read_wal_records_fast_or_blocking(
     .await?
 }
 
-fn grpc_wal_record(lsn: u64, data: Arc<[u8]>) -> GrpcWalStreamRecord {
-    GrpcWalStreamRecord {
-        lsn,
-        data: bytes::Bytes::from_owner(data),
-    }
+#[inline]
+fn grpc_wal_record(lsn: u64, data: bytes::Bytes) -> GrpcWalStreamRecord {
+    GrpcWalStreamRecord { lsn, data }
+}
+
+#[inline]
+fn grpc_wal_record_encoded_len(lsn: u64, payload_len: usize) -> usize {
+    let lsn_len = if lsn == 0 {
+        0
+    } else {
+        1 + prost::encoding::encoded_len_varint(lsn)
+    };
+    let data_len = if payload_len == 0 {
+        0
+    } else {
+        1 + prost::length_delimiter_len(payload_len) + payload_len
+    };
+    lsn_len + data_len
 }
 
 fn take_wal_stream_chunk(
     metadata: &GrpcWalStreamChunk,
-    records: &mut std::collections::VecDeque<(u64, Arc<[u8]>)>,
+    records: &mut std::collections::VecDeque<(u64, bytes::Bytes)>,
     max_chunk_bytes: usize,
 ) -> Result<GrpcWalStreamChunk, Status> {
     let mut chunk = metadata.clone();
     let mut chunk_encoded_len = chunk.encoded_len();
-    while let Some((lsn, data)) = records.front() {
-        let record = grpc_wal_record(*lsn, Arc::clone(data));
-        let record_len = record.encoded_len();
+    chunk.records.reserve(records.len().min(128));
+    while let Some(&(lsn, ref data)) = records.front() {
+        let record_len = grpc_wal_record_encoded_len(lsn, data.len());
         let next_encoded_len = chunk_encoded_len
             .saturating_add(1)
             .saturating_add(prost::length_delimiter_len(record_len))
@@ -519,8 +537,8 @@ fn take_wal_stream_chunk(
             }
             break;
         }
-        records.pop_front();
-        chunk.records.push(record);
+        let (lsn, data) = records.pop_front().expect("checked front");
+        chunk.records.push(grpc_wal_record(lsn, data));
         chunk_encoded_len = next_encoded_len;
     }
     Ok(chunk)
@@ -4991,9 +5009,192 @@ mod tests {
         let payload: Arc<[u8]> = Arc::from(vec![0x7f; 128].into_boxed_slice());
         let payload_ptr = payload.as_ptr();
 
-        let record = grpc_wal_record(1, payload);
+        let record = grpc_wal_record(1, bytes::Bytes::from_owner(payload));
 
         assert_eq!(record.data.as_ptr(), payload_ptr);
+    }
+
+    #[test]
+    fn b62_take_wal_stream_chunk_matches_prost_len_handles_oversize_and_shares_bytes() {
+        // 1. Exact prost wire length parity across all varint/length boundaries.
+        for lsn in [0u64, 1, 127, 128, 16_383, 16_384, u64::MAX] {
+            for len in [0usize, 1, 127, 128, 16_383, 16_384] {
+                let data = bytes::Bytes::from(vec![0x5au8; len]);
+                let expected = GrpcWalStreamRecord { lsn, data }.encoded_len();
+                assert_eq!(
+                    grpc_wal_record_encoded_len(lsn, len),
+                    expected,
+                    "length mismatch for lsn={lsn} len={len}"
+                );
+            }
+        }
+
+        // 2. Partial chunk boundaries, indivisible oversize rejection, and
+        //    multi-replica (1R/2R/4R) zero-copy pointer & wire-byte identity.
+        let metadata = GrpcWalStreamChunk {
+            version: 1,
+            records: Vec::new(),
+            current_lsn: 4,
+            oldest_available_lsn: Some(1),
+            partial_resync: false,
+            partial_resync_count: 0,
+            needs_rebootstrap: false,
+            invalidation_reason: None,
+            catchup: None,
+            primary_endpoints: std::collections::HashMap::new(),
+        };
+        let batch: Vec<(u64, bytes::Bytes)> = (1..=4u64)
+            .map(|lsn| {
+                let v = vec![lsn as u8; 128];
+                (
+                    lsn,
+                    crate::replication::primary::owned_vec_to_bounded_bytes(v),
+                )
+            })
+            .collect();
+        let ptrs: Vec<*const u8> = batch.iter().map(|(_, b)| b.as_ptr()).collect();
+
+        // Exact cap for 2 records splits 4 records cleanly into 2 chunks of 2.
+        let mut two_probe: std::collections::VecDeque<_> = batch[..2].iter().cloned().collect();
+        let two_chunk =
+            take_wal_stream_chunk(&metadata, &mut two_probe, usize::MAX).expect("two-record probe");
+        let two_cap = two_chunk.encoded_len();
+
+        let mut replica_wire_outputs = Vec::new();
+        for _replica in 0..4 {
+            let mut pending: std::collections::VecDeque<_> = batch.iter().cloned().collect();
+            let first = take_wal_stream_chunk(&metadata, &mut pending, two_cap)
+                .expect("first partial chunk");
+            assert_eq!(first.records.len(), 2);
+            assert_eq!(first.records[0].data.as_ptr(), ptrs[0]);
+            assert_eq!(first.records[1].data.as_ptr(), ptrs[1]);
+            assert_eq!(pending.len(), 2);
+
+            let second = take_wal_stream_chunk(&metadata, &mut pending, two_cap)
+                .expect("second partial chunk");
+            assert_eq!(second.records.len(), 2);
+            assert_eq!(second.records[0].data.as_ptr(), ptrs[2]);
+            assert_eq!(second.records[1].data.as_ptr(), ptrs[3]);
+            assert!(pending.is_empty());
+
+            replica_wire_outputs.push((first.encode_to_vec(), second.encode_to_vec()));
+        }
+        for pair in &replica_wire_outputs[1..] {
+            assert_eq!(pair, &replica_wire_outputs[0]);
+        }
+
+        // Indivisible oversize record returns ResourceExhausted without dropping it.
+        let mut oversize_pending: std::collections::VecDeque<_> =
+            batch[..1].iter().cloned().collect();
+        let err =
+            take_wal_stream_chunk(&metadata, &mut oversize_pending, metadata.encoded_len() + 4)
+                .expect_err("oversize single record must fail with resource_exhausted");
+        assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+        assert_eq!(oversize_pending.len(), 1);
+        assert_eq!(oversize_pending[0].0, 1);
+    }
+
+    #[tokio::test]
+    async fn b62_multi_replica_live_stream_shares_bytes_and_preserves_spool_catchup_and_fencing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("b62_stream.rdb");
+        let runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&db_path)
+                .with_replication(crate::replication::ReplicationConfig::primary().with_term(7)),
+        )
+        .expect("open primary");
+        let primary = runtime.primary_replication().expect("primary");
+        let service = GrpcRuntime {
+            runtime: runtime.clone(),
+            auth_store: Arc::new(AuthStore::new(crate::auth::AuthConfig::default())),
+            prepared_registry: Arc::new(PreparedRegistry::new()),
+            oauth_validator: None,
+        };
+
+        // Seed 1 record while 0 streams are active (no-stream path).
+        let mut initial = [(1u64, vec![0xa1u8; 64])];
+        primary
+            .try_append_logical_records_outbox_backed(&mut initial)
+            .expect("seed lsn 1");
+        primary.sync_durable_projections().expect("sync lsn 1");
+
+        // Stale-term handshake (term 1 < primary term 7) must be fenced cleanly.
+        let stale_err =
+            match RedDb::stream_wal_records(&service, Request::new(wal_stream_request(0))).await {
+                Ok(_) => panic!("stale term must be fenced"),
+                Err(err) => err,
+            };
+        assert_eq!(stale_err.code(), tonic::Code::FailedPrecondition);
+
+        // Open 2 concurrent streaming replicas starting at since_lsn = 0 in term 7.
+        let mut req_a = wal_stream_request(0);
+        req_a.term = 7;
+        req_a.max_count = 16;
+        req_a.replica_id = Some("r1".into());
+        req_a.await_data = true;
+        req_a.await_timeout_ms = 2_000;
+        let mut req_b = wal_stream_request(0);
+        req_b.term = 7;
+        req_b.max_count = 16;
+        req_b.replica_id = Some("r2".into());
+        req_b.await_data = true;
+        req_b.await_timeout_ms = 2_000;
+        let mut stream_a = RedDb::stream_wal_records(&service, Request::new(req_a))
+            .await
+            .expect("stream r1")
+            .into_inner();
+        let mut stream_b = RedDb::stream_wal_records(&service, Request::new(req_b))
+            .await
+            .expect("stream r2")
+            .into_inner();
+
+        let mut first_a = stream_a.next().await.expect("a1").expect("ok a1");
+        let first_b = stream_b.next().await.expect("b1").expect("ok b1");
+        // `stream_a` may emit its initial chunk before `stream_b` increments `partial_resync_count`.
+        assert!(first_a.partial_resync_count <= first_b.partial_resync_count);
+        first_a.partial_resync_count = first_b.partial_resync_count;
+        assert_eq!(first_a.encode_to_vec(), first_b.encode_to_vec());
+        assert_eq!(first_a.records.len(), 1);
+        assert_eq!(first_a.records[0].lsn, 1);
+
+        // Publish live records while 2 streams are active -> single Vec -> Bytes
+        // handoff shared across both replicas with identical pointer & wire bytes.
+        let p2 = vec![0xb2u8; 192];
+        let p2_ptr = p2.as_ptr();
+        let p3 = vec![0xc3u8; 192];
+        let p3_ptr = p3.as_ptr();
+        let mut live = [(2u64, p2), (3u64, p3)];
+        primary
+            .try_append_logical_records_outbox_backed(&mut live)
+            .expect("append live batch");
+
+        let chunk_a = stream_a.next().await.expect("a2").expect("ok a2");
+        let chunk_b = stream_b.next().await.expect("b2").expect("ok b2");
+        assert_eq!(chunk_a.encode_to_vec(), chunk_b.encode_to_vec());
+        assert_eq!(chunk_a.records.len(), 2);
+        assert_eq!(chunk_a.records[0].data.as_ptr(), p2_ptr);
+        assert_eq!(chunk_b.records[0].data.as_ptr(), p2_ptr);
+        assert_eq!(chunk_a.records[1].data.as_ptr(), p3_ptr);
+        assert_eq!(chunk_b.records[1].data.as_ptr(), p3_ptr);
+
+        // Evict RAM ring and confirm a late-joining replica catches up cleanly
+        // from the durable spool via `owned_vec_to_bounded_bytes`.
+        primary.sync_durable_projections().expect("sync spool");
+        primary.wal_buffer.prune_through(3);
+        let spooled = read_wal_records_bounded(&primary, 0, 16, usize::MAX)
+            .expect("spool catch-up after RAM eviction");
+        assert_eq!(spooled.len(), 3);
+        assert_eq!(spooled[1].1.as_ref(), &[0xb2u8; 192]);
+        assert_eq!(spooled[2].1.as_ref(), &[0xc3u8; 192]);
+
+        // Demoting the primary fences both active streams immediately.
+        primary.shutdown();
+        let fenced_a = stream_a
+            .next()
+            .await
+            .expect("fenced a")
+            .expect_err("demoted primary must fence stream a");
+        assert_eq!(fenced_a.code(), tonic::Code::FailedPrecondition);
     }
 
     #[test]
