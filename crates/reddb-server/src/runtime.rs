@@ -338,14 +338,41 @@ impl KvTagIndex {
         self.key_to_tags.write().clear();
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.key_to_tags.read().is_empty() && self.tag_to_entries.read().is_empty()
+    }
+
+    /// Evict all resident tag entries for `collection` once the collection is
+    /// backed on disk under bounded disk residency (`B-46`). Backed lookups
+    /// (`try_tags_for_key`, `invalidate_tags`) consult persisted entity metadata
+    /// directly so this resident cache must not retain unbounded keys.
+    pub(crate) fn clear_collection(&self, collection: &str) {
+        if self.is_empty() {
+            return;
+        }
+        self.key_to_tags
+            .write()
+            .retain(|(col, _), _| col != collection);
+        self.tag_to_entries
+            .write()
+            .retain(|(col, _), _| col != collection);
+    }
+
     pub(crate) fn replace(&self, collection: &str, key: &str, id: EntityId, tags: &[String]) {
+        let has_non_empty_tag = tags.iter().any(|tag| !tag.trim().is_empty());
+        if !has_non_empty_tag && self.key_to_tags.read().is_empty() {
+            return;
+        }
         let entry_key = (collection.to_string(), key.to_string());
-        let new_tags: BTreeSet<String> = tags
-            .iter()
-            .map(|tag| tag.trim())
-            .filter(|tag| !tag.is_empty())
-            .map(ToOwned::to_owned)
-            .collect();
+        let new_tags: BTreeSet<String> = if has_non_empty_tag {
+            tags.iter()
+                .map(|tag| tag.trim())
+                .filter(|tag| !tag.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
 
         let old_tags = {
             let mut key_to_tags = self.key_to_tags.write();
@@ -355,6 +382,10 @@ impl KvTagIndex {
                 key_to_tags.insert(entry_key.clone(), new_tags.clone())
             }
         };
+
+        if old_tags.is_none() && new_tags.is_empty() {
+            return;
+        }
 
         let mut tag_to_entries = self.tag_to_entries.write();
         if let Some(old_tags) = old_tags {
@@ -381,6 +412,9 @@ impl KvTagIndex {
     }
 
     pub(crate) fn remove(&self, collection: &str, key: &str) {
+        if self.key_to_tags.read().is_empty() {
+            return;
+        }
         let entry_key = (collection.to_string(), key.to_string());
         let old_tags = self.key_to_tags.write().remove(&entry_key);
         let Some(old_tags) = old_tags else {
@@ -480,6 +514,10 @@ impl KvStatsCounters {
     pub(crate) fn decr_watch_streams_active(&self) {
         self.watch_streams_active
             .fetch_sub(1, AtomicOrdering::Relaxed);
+    }
+
+    pub(crate) fn watch_streams_active(&self) -> u64 {
+        self.watch_streams_active.load(AtomicOrdering::Relaxed)
     }
 
     pub(crate) fn incr_watch_events_emitted(&self) {

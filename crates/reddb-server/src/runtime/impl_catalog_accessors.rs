@@ -306,6 +306,21 @@ impl RedDBRuntime {
         self.inner
             .checkpoint_projection_stats
             .record_checkpoint(checkpoint_lsn, started.elapsed().as_millis() as u64);
+        // Under bounded disk residency, once a collection has paged backing its
+        // authoritative KV tags live in persisted entity metadata on disk; shed
+        // its resident `kv_tag_index` mirror so tagged >RAM KV loads stay
+        // strictly bounded (`B-46`).
+        if store.config().resident_memory_bytes_max.is_some() && !self.inner.kv_tag_index.is_empty()
+        {
+            for name in store.list_collections() {
+                if store
+                    .get_collection(&name)
+                    .is_some_and(|manager| manager.has_backing())
+                {
+                    self.inner.kv_tag_index.clear_collection(&name);
+                }
+            }
+        }
         // The primary digest is available only after the data cut. Publish
         // newly verified seals once, never during open or on a cache hit.
         if self.revalidate_sealed_projections() {

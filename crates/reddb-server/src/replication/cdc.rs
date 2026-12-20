@@ -4,7 +4,7 @@
 //! Consumers poll with a cursor (LSN) to receive new events since their last position.
 
 use std::collections::{HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -201,11 +201,54 @@ struct StoredChangeEventAux {
 /// `MAX_INTERNED_CDC_STRINGS`) and packs rare `changed_columns` / `kv` fields
 /// behind a single `Option<Box<StoredChangeEventAux>>`. `poll()` materializes
 /// the public [`ChangeEvent`] shape on the cold read path.
+/// Default byte ceiling on retained [`KvWatchEvent`] payloads inside a
+/// [`CdcBuffer`]. Bounds untracked JSON copies on high-throughput KV workloads
+/// (`B-46`) while still retaining hundreds to thousands of recent KV events
+/// for `KV WATCH ... FROM LSN` resumption.
+pub const DEFAULT_MAX_KV_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
+
+fn json_value_heap_bytes(value: &JsonValue) -> usize {
+    match value {
+        JsonValue::Null | JsonValue::Bool(_) | JsonValue::Integer(_) | JsonValue::Number(_) => 0,
+        JsonValue::Decimal(s) | JsonValue::String(s) => s.capacity(),
+        JsonValue::Array(items) => {
+            let mut total = items
+                .capacity()
+                .saturating_mul(std::mem::size_of::<JsonValue>());
+            for item in items {
+                total = total.saturating_add(json_value_heap_bytes(item));
+            }
+            total
+        }
+        JsonValue::Object(map) => {
+            let mut total = map
+                .len()
+                .saturating_mul(std::mem::size_of::<(String, JsonValue)>().saturating_add(24));
+            for (k, v) in map {
+                total = total
+                    .saturating_add(k.capacity())
+                    .saturating_add(json_value_heap_bytes(v));
+            }
+            total
+        }
+    }
+}
+
+fn kv_watch_event_bytes(kv: &KvWatchEvent) -> usize {
+    std::mem::size_of::<StoredChangeEventAux>()
+        .saturating_add(std::mem::size_of::<KvWatchEvent>())
+        .saturating_add(kv.collection.capacity())
+        .saturating_add(kv.key.capacity())
+        .saturating_add(kv.before.as_ref().map_or(0, json_value_heap_bytes))
+        .saturating_add(kv.after.as_ref().map_or(0, json_value_heap_bytes))
+}
+
 struct StoredChangeEvent {
     lsn: u64,
     timestamp: u64,
     entity_id: u64,
     aux: Option<Box<StoredChangeEventAux>>,
+    kv_payload_bytes: usize,
     collection_id: u16,
     entity_kind_id: u16,
     operation: ChangeOperation,
@@ -241,6 +284,7 @@ const MAX_INTERNED_CDC_STRINGS: usize = 256;
 
 struct CdcRingState {
     events: VecDeque<StoredChangeEvent>,
+    kv_payload_bytes: usize,
     intern_vec: Vec<Arc<str>>,
     intern_map: std::collections::HashMap<Arc<str>, u16>,
 }
@@ -249,8 +293,18 @@ impl CdcRingState {
     fn new() -> Self {
         Self {
             events: VecDeque::new(),
+            kv_payload_bytes: 0,
             intern_vec: Vec::new(),
             intern_map: std::collections::HashMap::new(),
+        }
+    }
+
+    #[inline]
+    fn pop_front_event(&mut self) {
+        if let Some(evicted) = self.events.pop_front() {
+            self.kv_payload_bytes = self
+                .kv_payload_bytes
+                .saturating_sub(evicted.kv_payload_bytes);
         }
     }
 
@@ -282,16 +336,63 @@ pub struct CdcBuffer {
     next_lsn: AtomicU64,
     state: parking_lot::Mutex<CdcRingState>,
     max_size: usize,
+    max_payload_bytes: AtomicUsize,
+    payload_budget_configured: AtomicBool,
 }
 
 impl CdcBuffer {
-    /// Create a new CDC buffer with maximum capacity.
+    /// Create a new CDC buffer with maximum event capacity and the default
+    /// KV payload byte ceiling ([`DEFAULT_MAX_KV_PAYLOAD_BYTES`]).
     pub fn new(max_size: usize) -> Self {
+        Self::with_max_payload_bytes(max_size, DEFAULT_MAX_KV_PAYLOAD_BYTES)
+    }
+
+    /// Create a new CDC buffer with explicit event and KV-payload byte bounds.
+    pub fn with_max_payload_bytes(max_size: usize, max_payload_bytes: usize) -> Self {
         Self {
             next_lsn: AtomicU64::new(0),
             state: parking_lot::Mutex::new(CdcRingState::new()),
             max_size,
+            max_payload_bytes: AtomicUsize::new(max_payload_bytes),
+            payload_budget_configured: AtomicBool::new(false),
         }
+    }
+
+    /// Configure the KV payload byte ceiling lazily once from the runtime
+    /// memory budget without contending on the ring mutex on subsequent emits.
+    #[inline]
+    pub fn ensure_payload_budget(&self, max_payload_bytes: usize) {
+        if !self.payload_budget_configured.load(Ordering::Relaxed)
+            && !self.payload_budget_configured.swap(true, Ordering::AcqRel)
+        {
+            self.set_max_payload_bytes(max_payload_bytes);
+        }
+    }
+
+    /// Update the KV payload byte ceiling and immediately trim oldest events
+    /// if retained KV payloads exceed the new bound.
+    pub fn set_max_payload_bytes(&self, max_payload_bytes: usize) {
+        self.payload_budget_configured
+            .store(true, Ordering::Release);
+        self.max_payload_bytes
+            .store(max_payload_bytes, Ordering::Relaxed);
+        if max_payload_bytes == 0 {
+            return;
+        }
+        let mut state = self.state.lock();
+        while !state.events.is_empty() && state.kv_payload_bytes > max_payload_bytes {
+            state.pop_front_event();
+        }
+    }
+
+    /// Current byte footprint of retained [`KvWatchEvent`] payloads.
+    pub fn kv_payload_bytes(&self) -> usize {
+        self.state.lock().kv_payload_bytes
+    }
+
+    /// Configured maximum byte budget for retained [`KvWatchEvent`] payloads.
+    pub fn max_payload_bytes(&self) -> usize {
+        self.max_payload_bytes.load(Ordering::Relaxed)
     }
 
     /// Configured maximum number of events retained in the ring buffer.
@@ -362,13 +463,14 @@ impl CdcBuffer {
             None
         };
         if state.events.len() >= self.max_size {
-            state.events.pop_front();
+            state.pop_front_event();
         }
         state.events.push_back(StoredChangeEvent {
             lsn: event_lsn,
             timestamp,
             entity_id,
             aux,
+            kv_payload_bytes: 0,
             collection_id,
             entity_kind_id,
             operation,
@@ -429,7 +531,7 @@ impl CdcBuffer {
             .saturating_add(kept)
             .saturating_sub(self.max_size);
         for _ in 0..overflow {
-            state.events.pop_front();
+            state.pop_front_event();
         }
 
         for (idx, entity_id) in iter.enumerate().skip(skip) {
@@ -448,6 +550,7 @@ impl CdcBuffer {
                 timestamp,
                 entity_id,
                 aux,
+                kv_payload_bytes: 0,
                 collection_id,
                 entity_kind_id,
                 operation,
@@ -467,6 +570,25 @@ impl CdcBuffer {
         before: Option<JsonValue>,
         after: Option<JsonValue>,
     ) -> u64 {
+        self.emit_kv_with_watchers(operation, collection, key, entity_id, before, after, true)
+    }
+
+    /// Emit a committed logical KV event while enforcing the ring's byte
+    /// budget (`B-46`). Oldest events are evicted first; if a single event's
+    /// JSON payload exceeds the entire byte budget while no live KV watch
+    /// stream is subscribed, its `before`/`after` values are elided so one
+    /// oversized value cannot pin multi-MiB RAM in CDC indefinitely.
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_kv_with_watchers(
+        &self,
+        operation: ChangeOperation,
+        collection: &str,
+        key: &str,
+        entity_id: u64,
+        before: Option<JsonValue>,
+        after: Option<JsonValue>,
+        has_active_watchers: bool,
+    ) -> u64 {
         if self.max_size == 0 {
             return self.next_lsn.fetch_add(1, Ordering::AcqRel) + 1;
         }
@@ -484,6 +606,13 @@ impl CdcBuffer {
             committed_at: timestamp,
             dropped_event_count: 0,
         };
+        let max_payload_bytes = self.max_payload_bytes.load(Ordering::Relaxed);
+        let mut incoming_bytes = kv_watch_event_bytes(&kv);
+        if max_payload_bytes > 0 && incoming_bytes > max_payload_bytes && !has_active_watchers {
+            kv.before = None;
+            kv.after = None;
+            incoming_bytes = kv_watch_event_bytes(&kv);
+        }
 
         let mut state = self.state.lock();
         let event_lsn = self.next_lsn.fetch_add(1, Ordering::AcqRel) + 1;
@@ -496,9 +625,14 @@ impl CdcBuffer {
             Ok(id) => (id, None),
             Err(s) => (CDC_STR_OVERFLOW, Some(s)),
         };
-        if state.events.len() >= self.max_size {
-            state.events.pop_front();
+        while state.events.len() >= self.max_size
+            || (max_payload_bytes > 0
+                && !state.events.is_empty()
+                && state.kv_payload_bytes.saturating_add(incoming_bytes) > max_payload_bytes)
+        {
+            state.pop_front_event();
         }
+        state.kv_payload_bytes = state.kv_payload_bytes.saturating_add(incoming_bytes);
         state.events.push_back(StoredChangeEvent {
             lsn: event_lsn,
             timestamp,
@@ -509,6 +643,7 @@ impl CdcBuffer {
                 overflow_collection,
                 overflow_entity_kind,
             })),
+            kv_payload_bytes: incoming_bytes,
             collection_id,
             entity_kind_id,
             operation,
@@ -814,5 +949,74 @@ mod tests {
                 "ring buffer must stay strictly LSN-ordered under concurrent emitters"
             );
         }
+    }
+
+    #[test]
+    fn test_cdc_kv_payload_byte_budget_bounds_untracked_memory() {
+        let cap_bytes = 32 * 1024;
+        let buf = CdcBuffer::with_max_payload_bytes(10_000, cap_bytes);
+        let payload = "x".repeat(4096);
+        for i in 0..200u64 {
+            buf.emit_kv_with_watchers(
+                ChangeOperation::Insert,
+                "bench_kv",
+                &format!("k{i:04}"),
+                i + 1,
+                None,
+                Some(JsonValue::String(payload.clone())),
+                false,
+            );
+            assert!(
+                buf.kv_payload_bytes() <= cap_bytes,
+                "retained KV payload bytes {} must not exceed budget {cap_bytes}",
+                buf.kv_payload_bytes()
+            );
+        }
+        let retained = buf.poll(0, 10_000);
+        assert!(
+            retained.len() <= 8,
+            "only events within byte budget stay retained"
+        );
+        assert_eq!(
+            retained
+                .last()
+                .and_then(|e| e.kv.as_ref())
+                .map(|kv| kv.key.as_str()),
+            Some("k0199")
+        );
+
+        // Live shrink trims retained KV events immediately.
+        buf.set_max_payload_bytes(8 * 1024);
+        assert!(buf.kv_payload_bytes() <= 8 * 1024);
+
+        // Single oversized payload with no active watcher strips before/after
+        // while keeping key/lsn metadata; with an active watcher it is preserved.
+        let huge = "h".repeat(16 * 1024);
+        buf.emit_kv_with_watchers(
+            ChangeOperation::Insert,
+            "bench_kv",
+            "oversized_idle",
+            900,
+            None,
+            Some(JsonValue::String(huge.clone())),
+            false,
+        );
+        assert!(buf.kv_payload_bytes() <= 8 * 1024);
+        let last = buf.poll(0, 100).pop().expect("oversized event metadata");
+        let kv = last.kv.expect("kv metadata");
+        assert_eq!(kv.key, "oversized_idle");
+        assert!(kv.after.is_none());
+
+        buf.emit_kv_with_watchers(
+            ChangeOperation::Insert,
+            "bench_kv",
+            "oversized_watched",
+            901,
+            None,
+            Some(JsonValue::String(huge)),
+            true,
+        );
+        let watched = buf.poll(0, 100).pop().expect("watched oversized event");
+        assert!(watched.kv.expect("kv").after.is_some());
     }
 }
