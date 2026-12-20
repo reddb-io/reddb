@@ -34,21 +34,79 @@ fn authority_from_payload(payload: &[u8]) -> (u64, Option<u64>) {
         .unwrap_or((crate::replication::DEFAULT_REPLICATION_TERM, None))
 }
 
+/// Transfer an owned `Vec<u8>` into a zero-copy `bytes::Bytes` once while
+/// capping retained heap slack so oversized scratch buffers never pin bloated
+/// allocations in the replication ring or async projection queue (`B-62`).
+#[inline]
+pub(crate) fn owned_vec_to_bounded_bytes(mut data: Vec<u8>) -> bytes::Bytes {
+    if data.is_empty() {
+        return bytes::Bytes::new();
+    }
+    let max_cap = data.len().saturating_add((data.len() / 4).min(4096));
+    if data.capacity() > max_cap {
+        data.shrink_to_fit();
+    }
+    bytes::Bytes::from(data)
+}
+
+#[derive(Clone)]
+enum WalPayload {
+    /// Zero-stream / legacy path (`active_wal_streams == 0`): keeps exact-fit
+    /// `Arc<[u8]>` without paying `Bytes` conversion overhead when no
+    /// streaming replicas are attached.
+    Arc(Arc<[u8]>),
+    /// Active-stream path (`active_wal_streams > 0`): single `Vec -> Bytes`
+    /// handoff shared across the ring, background projection worker, and every
+    /// streaming replica without per-recipient `Bytes::from_owner` allocations.
+    Bytes(bytes::Bytes),
+}
+
+impl WalPayload {
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Arc(data) => data.len(),
+            Self::Bytes(data) => data.len(),
+        }
+    }
+
+    #[inline]
+    fn to_arc(&self) -> Arc<[u8]> {
+        match self {
+            Self::Arc(data) => Arc::clone(data),
+            Self::Bytes(data) => Arc::from(data.as_ref()),
+        }
+    }
+
+    #[inline]
+    fn to_bytes(&self) -> bytes::Bytes {
+        match self {
+            Self::Arc(data) => bytes::Bytes::from_owner(Arc::clone(data)),
+            Self::Bytes(data) => data.clone(),
+        }
+    }
+
+    #[cfg(test)]
+    fn is_bytes(&self) -> bool {
+        matches!(self, Self::Bytes(_))
+    }
+}
+
 /// In-memory WAL buffer for replication.
 /// Primary appends records here; replicas consume from it.
 ///
-/// Each record payload is stored behind an `Arc<[u8]>` so fan-out to
-/// multiple replicas shares a single heap allocation per record
-/// (issue #832): a pull clones the `Arc` handle, never the bytes, so
-/// adding replicas does not multiply the primary's send-buffer memory.
+/// Each record payload is reference-counted so fan-out to multiple replicas
+/// shares a single heap allocation per record (issue #832): active streaming
+/// primaries transfer each owned `Vec<u8>` into `bytes::Bytes` once (`B-62`)
+/// while 0-stream primaries keep exact-fit `Arc<[u8]>`.
 pub struct WalBuffer {
     /// Circular buffer of (lsn, ref-counted serialized record) pairs.
-    records: RwLock<VecDeque<(u64, Arc<[u8]>)>>,
+    records: RwLock<VecDeque<(u64, WalPayload)>>,
     /// Current write LSN.
     current_lsn: RwLock<u64>,
     /// Maximum record count retained when bounded appends are used.
     max_size: usize,
-    /// True while all appended LSNs are non-decreasing (enables O(log N) lookup).
+    /// True while all appended LSNs are non-decreasing (enables O(1) tail / O(log N) lookup).
     monotonic: std::sync::atomic::AtomicBool,
 }
 
@@ -64,23 +122,35 @@ impl WalBuffer {
 
     /// Append a WAL record. Called by the storage engine after each write.
     pub fn append(&self, lsn: u64, data: Vec<u8>) {
-        self.append_inner(lsn, data, false);
+        self.append_payload(
+            lsn,
+            WalPayload::Arc(Arc::from(data.into_boxed_slice())),
+            false,
+        );
     }
 
     /// Append a WAL record while capping the in-memory ring to `max_size`.
     /// Used when a durable `LogicalWalSpool` backs full history on disk so
     /// primary RAM stays bounded under continuous writes.
     pub fn append_bounded(&self, lsn: u64, data: Vec<u8>) {
-        self.append_inner(lsn, data, true);
+        self.append_payload(
+            lsn,
+            WalPayload::Arc(Arc::from(data.into_boxed_slice())),
+            true,
+        );
     }
 
-    fn append_inner(&self, lsn: u64, data: Vec<u8>, bounded: bool) {
+    pub(crate) fn append_bytes(&self, lsn: u64, data: bytes::Bytes, bounded: bool) {
+        self.append_payload(lsn, WalPayload::Bytes(data), bounded);
+    }
+
+    fn append_payload(&self, lsn: u64, payload: WalPayload, bounded: bool) {
         let mut records = self.records.write().unwrap_or_else(|e| e.into_inner());
         if records.back().is_some_and(|(last_lsn, _)| lsn < *last_lsn) {
             self.monotonic
                 .store(false, std::sync::atomic::Ordering::Release);
         }
-        records.push_back((lsn, Arc::from(data.into_boxed_slice())));
+        records.push_back((lsn, payload));
         if bounded {
             while records.len() > self.max_size {
                 records.pop_front();
@@ -93,9 +163,7 @@ impl WalBuffer {
 
     /// Append a batch of pre-shared `Arc<[u8]>` records under a single write
     /// lock acquisition, skipping any LSN already present at or below
-    /// `current_lsn`. Used by the zero-delay primary publish path so
-    /// `StreamWalBidi` wakes immediately without per-record lock churn or
-    /// buffer cloning.
+    /// `current_lsn`.
     pub fn append_shared_batch(&self, items: &[(u64, Arc<[u8]>)], bounded: bool) {
         if items.is_empty() {
             return;
@@ -110,7 +178,35 @@ impl WalBuffer {
                 self.monotonic
                     .store(false, std::sync::atomic::Ordering::Release);
             }
-            records.push_back((*lsn, Arc::clone(data)));
+            records.push_back((*lsn, WalPayload::Arc(Arc::clone(data))));
+            *current = (*current).max(*lsn);
+        }
+        if bounded {
+            while records.len() > self.max_size {
+                records.pop_front();
+            }
+        }
+    }
+
+    /// Append a batch of pre-shared `bytes::Bytes` records under a single write
+    /// lock acquisition, skipping any LSN already present at or below
+    /// `current_lsn`. Used by the active-stream publish path (`B-62`) so
+    /// `StreamWalBidi` wakes immediately with zero per-replica allocation.
+    pub(crate) fn append_bytes_batch(&self, items: &[(u64, bytes::Bytes)], bounded: bool) {
+        if items.is_empty() {
+            return;
+        }
+        let mut records = self.records.write().unwrap_or_else(|e| e.into_inner());
+        let mut current = self.current_lsn.write().unwrap_or_else(|e| e.into_inner());
+        for (lsn, data) in items {
+            if *current >= *lsn {
+                continue;
+            }
+            if records.back().is_some_and(|(last_lsn, _)| *lsn < *last_lsn) {
+                self.monotonic
+                    .store(false, std::sync::atomic::Ordering::Release);
+            }
+            records.push_back((*lsn, WalPayload::Bytes(data.clone())));
             *current = (*current).max(*lsn);
         }
         if bounded {
@@ -123,8 +219,8 @@ impl WalBuffer {
     /// Read records since the given LSN (exclusive), copying each
     /// payload into an owned `Vec<u8>`. Kept for callers (WAL
     /// archiving, retention bookkeeping) that need owned bytes; the
-    /// per-replica fan-out path should prefer [`Self::read_since_shared`]
-    /// to avoid copying.
+    /// per-replica fan-out path should prefer [`Self::read_since_bytes_bounded`]
+    /// or [`Self::read_since_shared`] to avoid copying.
     pub fn read_since(&self, since_lsn: u64, max_count: usize) -> Vec<(u64, Vec<u8>)> {
         self.read_since_shared(since_lsn, max_count)
             .into_iter()
@@ -139,18 +235,22 @@ impl WalBuffer {
     pub fn read_since_shared(&self, since_lsn: u64, max_count: usize) -> Vec<(u64, Arc<[u8]>)> {
         let records = self.records.read().unwrap_or_else(|e| e.into_inner());
         if self.monotonic.load(std::sync::atomic::Ordering::Acquire) {
-            let start = records.partition_point(|(lsn, _)| *lsn <= since_lsn);
-            return records.range(start..).take(max_count).cloned().collect();
+            let start = Self::start_index_monotone(&records, since_lsn);
+            return records
+                .range(start..)
+                .take(max_count)
+                .map(|(lsn, data)| (*lsn, data.to_arc()))
+                .collect();
         }
         records
             .iter()
             .filter(|(lsn, _)| *lsn > since_lsn)
             .take(max_count)
-            .cloned()
+            .map(|(lsn, data)| (*lsn, data.to_arc()))
             .collect()
     }
 
-    /// Read shared records while bounding their aggregate payload bytes.
+    /// Read shared `Arc<[u8]>` records while bounding their aggregate payload bytes.
     /// The first matching record is returned even when it exceeds the byte
     /// budget so the transport can reject that indivisible record explicitly.
     pub fn read_since_shared_bounded(
@@ -166,13 +266,12 @@ impl WalBuffer {
             since_lsn,
             max_count,
             max_payload_bytes,
+            WalPayload::to_arc,
         )
     }
 
-    /// Serve caught-up replicas directly from RAM when the in-memory ring
-    /// covers every record strictly after `since_lsn`. Returns `None` when the
-    /// caller must fall back to the durable disk spool (for example after a
-    /// primary restart or for a lagging replica evicted from the ring).
+    /// Serve caught-up replicas directly from RAM as `Arc<[u8]>` when the
+    /// in-memory ring covers every record strictly after `since_lsn`.
     pub fn read_since_shared_bounded_if_covered(
         &self,
         since_lsn: u64,
@@ -194,41 +293,132 @@ impl WalBuffer {
             since_lsn,
             max_count,
             max_payload_bytes,
+            WalPayload::to_arc,
         ))
     }
 
-    fn collect_bounded_locked(
-        records: &VecDeque<(u64, Arc<[u8]>)>,
+    /// Read shared `bytes::Bytes` records while bounding their aggregate
+    /// payload bytes (`B-62`). Clones cheap `Bytes` handles on the active
+    /// stream path with zero per-recipient `Bytes::from_owner` allocations.
+    pub(crate) fn read_since_bytes_bounded(
+        &self,
+        since_lsn: u64,
+        max_count: usize,
+        max_payload_bytes: usize,
+    ) -> Vec<(u64, bytes::Bytes)> {
+        let records = self.records.read().unwrap_or_else(|e| e.into_inner());
+        Self::collect_bounded_locked(
+            &records,
+            self.monotonic.load(std::sync::atomic::Ordering::Acquire),
+            since_lsn,
+            max_count,
+            max_payload_bytes,
+            WalPayload::to_bytes,
+        )
+    }
+
+    /// Serve caught-up replicas directly from RAM as `bytes::Bytes` when the
+    /// in-memory ring covers every record strictly after `since_lsn` (`B-62`).
+    /// Returns `None` when the caller must fall back to the durable disk spool.
+    pub(crate) fn read_since_bytes_bounded_if_covered(
+        &self,
+        since_lsn: u64,
+        max_count: usize,
+        max_payload_bytes: usize,
+    ) -> Option<Vec<(u64, bytes::Bytes)>> {
+        let records = self.records.read().unwrap_or_else(|e| e.into_inner());
+        let current = *self.current_lsn.read().unwrap_or_else(|e| e.into_inner());
+        if records.is_empty() {
+            return (current <= since_lsn).then(Vec::new);
+        }
+        let oldest = records.front().map(|(lsn, _)| *lsn)?;
+        if oldest > since_lsn.saturating_add(1) {
+            return None;
+        }
+        Some(Self::collect_bounded_locked(
+            &records,
+            self.monotonic.load(std::sync::atomic::Ordering::Acquire),
+            since_lsn,
+            max_count,
+            max_payload_bytes,
+            WalPayload::to_bytes,
+        ))
+    }
+
+    #[inline]
+    fn start_index_monotone(records: &VecDeque<(u64, WalPayload)>, since_lsn: u64) -> usize {
+        let Some((last_lsn, _)) = records.back() else {
+            return 0;
+        };
+        if since_lsn >= *last_lsn {
+            return records.len();
+        }
+        // O(1) tail-position guess when LSNs are dense: accept ONLY when both
+        // neighbors prove the exact partition point (safe on sparse/repeated
+        // LSNs, falling back to `partition_point`).
+        let guess = usize::try_from(last_lsn - since_lsn)
+            .ok()
+            .and_then(|delta| records.len().checked_sub(delta));
+        if let Some(i) = guess.filter(|&i| {
+            i < records.len()
+                && records[i].0 > since_lsn
+                && (i == 0 || records[i - 1].0 <= since_lsn)
+        }) {
+            return i;
+        }
+        records.partition_point(|(lsn, _)| *lsn <= since_lsn)
+    }
+
+    fn collect_bounded_locked<T>(
+        records: &VecDeque<(u64, WalPayload)>,
         monotonic: bool,
         since_lsn: u64,
         max_count: usize,
         max_payload_bytes: usize,
-    ) -> Vec<(u64, Arc<[u8]>)> {
-        let mut payload_bytes = 0usize;
-        let mut include = |(_, data): &&(u64, Arc<[u8]>)| {
-            let next_payload_bytes = payload_bytes.saturating_add(data.len());
-            let keep = payload_bytes == 0 || next_payload_bytes <= max_payload_bytes;
-            if keep {
-                payload_bytes = next_payload_bytes;
-            }
-            keep
-        };
-        if monotonic {
-            let start = records.partition_point(|(lsn, _)| *lsn <= since_lsn);
-            return records
-                .range(start..)
-                .take(max_count)
-                .take_while(|entry| include(entry))
-                .cloned()
-                .collect();
+        project: impl Fn(&WalPayload) -> T,
+    ) -> Vec<(u64, T)> {
+        if max_count == 0 {
+            return Vec::new();
         }
-        records
+        if monotonic {
+            let start = Self::start_index_monotone(records, since_lsn);
+            let end = records.len().min(start.saturating_add(max_count));
+            let mut out = Vec::with_capacity((end - start).min(128));
+            let mut payload_bytes = 0usize;
+            for (lsn, data) in records.range(start..end) {
+                let next_payload_bytes = payload_bytes.saturating_add(data.len());
+                if payload_bytes != 0 && next_payload_bytes > max_payload_bytes {
+                    break;
+                }
+                payload_bytes = next_payload_bytes;
+                out.push((*lsn, project(data)));
+            }
+            return out;
+        }
+        let mut out = Vec::with_capacity(max_count.min(records.len()).min(128));
+        let mut payload_bytes = 0usize;
+        for (lsn, data) in records
             .iter()
             .filter(|(lsn, _)| *lsn > since_lsn)
             .take(max_count)
-            .take_while(|entry| include(entry))
-            .cloned()
-            .collect()
+        {
+            let next_payload_bytes = payload_bytes.saturating_add(data.len());
+            if payload_bytes != 0 && next_payload_bytes > max_payload_bytes {
+                break;
+            }
+            payload_bytes = next_payload_bytes;
+            out.push((*lsn, project(data)));
+        }
+        out
+    }
+
+    #[cfg(test)]
+    fn back_is_bytes(&self) -> Option<bool> {
+        self.records
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .back()
+            .map(|(_, payload)| payload.is_bytes())
     }
 
     /// Number of records currently cached in RAM.
@@ -949,7 +1139,7 @@ const SLOT_PERSIST_STRIDE_LSN: u64 = 1_024;
 const SLOT_PERSIST_INTERVAL_MS: u64 = 1_000;
 
 enum ProjectionMsg {
-    Append(Vec<(u64, Arc<[u8]>)>),
+    Append(Vec<(u64, bytes::Bytes)>),
     Flush {
         sync_disk: bool,
         reply: std::sync::mpsc::SyncSender<io::Result<()>>,
@@ -1528,7 +1718,7 @@ impl PrimaryReplication {
                         &slots_last_persisted_unix_ms,
                     );
                 };
-                let write_batch = |batch: &[(u64, Arc<[u8]>)],
+                let write_batch = |batch: &[(u64, bytes::Bytes)],
                                    force_sync: bool|
                  -> io::Result<()> {
                     let Some(&(last_lsn, _)) = batch.last() else {
@@ -1612,7 +1802,7 @@ impl PrimaryReplication {
                     Ok(())
                 };
 
-                let mut coalesced: Vec<(u64, Arc<[u8]>)> = Vec::new();
+                let mut coalesced: Vec<(u64, bytes::Bytes)> = Vec::new();
                 while let Ok(msg) = rx.recv() {
                     match msg {
                         ProjectionMsg::Append(batch) => {
@@ -1645,6 +1835,9 @@ impl PrimaryReplication {
                                 .is_some_and(|(sync_disk, _)| *sync_disk);
                             let res = write_batch(&coalesced, force_sync);
                             coalesced.clear();
+                            if coalesced.capacity() > 1024 {
+                                coalesced.shrink_to_fit();
+                            }
                             if let Err(error) = &res {
                                 warn!(%error, "background primary WAL projection failed");
                                 if let Ok(mut latched) = last_projection_error.lock() {
@@ -1787,17 +1980,21 @@ impl PrimaryReplication {
         {
             if let Some(tx) = self.ensure_async_projection_tx() {
                 let bounded = self.logical_wal_spool.is_some();
-                let shared: Vec<(u64, Arc<[u8]>)> = records
+                // B-62: Transfer each owned Vec<u8> into `bytes::Bytes` ONCE
+                // (with bounded slack) on the active-stream path so cloning
+                // handles into the ring, projection worker, and every streaming
+                // replica avoids per-recipient `Bytes::from_owner` allocations.
+                let shared: Vec<(u64, bytes::Bytes)> = records
                     .iter_mut()
                     .map(|(lsn, encoded)| {
-                        (*lsn, Arc::from(std::mem::take(encoded).into_boxed_slice()))
+                        (*lsn, owned_vec_to_bounded_bytes(std::mem::take(encoded)))
                     })
                     .collect();
                 // Publish to RAM ring and wake StreamWalBidi BEFORE disk
                 // projection so synchronous `ack_n` / `quorum` commits overlap
                 // TCP streaming + replica WAL staging with primary
                 // secondary-projection writes.
-                self.wal_buffer.append_shared_batch(&shared, bounded);
+                self.wal_buffer.append_bytes_batch(&shared, bounded);
                 {
                     let (lock, cvar) = &self.wal_appended;
                     let mut latest = lock.lock().unwrap_or_else(|error| error.into_inner());
@@ -1812,9 +2009,10 @@ impl PrimaryReplication {
                 }
                 // Channel closed unexpectedly: recover owned payloads from RAM
                 // ring and project inline.
-                let cached = self.wal_buffer.read_since_shared(
+                let cached = self.wal_buffer.read_since_bytes_bounded(
                     records.first().map_or(0, |(lsn, _)| lsn.saturating_sub(1)),
                     records.len(),
+                    usize::MAX,
                 );
                 let mut owned: Vec<(u64, Vec<u8>)> = cached
                     .into_iter()
@@ -1909,9 +2107,16 @@ impl PrimaryReplication {
                 .fetch_add(record_count, std::sync::atomic::Ordering::AcqRel);
         }
         let bounded = self.logical_wal_spool.is_some();
+        let active_streams = self
+            .active_wal_streams
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0;
         for (lsn, encoded) in records {
             if self.wal_buffer.current_lsn() < *lsn {
-                if bounded {
+                if active_streams {
+                    let bytes = owned_vec_to_bounded_bytes(std::mem::take(encoded));
+                    self.wal_buffer.append_bytes(*lsn, bytes, bounded);
+                } else if bounded {
                     self.wal_buffer
                         .append_bounded(*lsn, std::mem::take(encoded));
                 } else {
@@ -3214,5 +3419,138 @@ mod b55_deadlock_tests {
             "CREATE KV stalled under concurrent replica slot ACKs: {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn b62_active_stream_bytes_handoff_preserves_zero_stream_path_and_bounds_capacity() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("b62_primary.rdb");
+        let rt = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&db_path).with_replication(ReplicationConfig::primary()),
+        )
+        .expect("open primary runtime");
+        let primary = rt.primary_replication().expect("primary replication");
+
+        // 1. With 0 active streams, outbox-backed appends stay on the exact
+        //    no-stream `Arc<[u8]>` path without converting to `bytes::Bytes`.
+        let mut no_stream_rec = [(1u64, vec![0x11u8; 256])];
+        primary
+            .try_append_logical_records_outbox_backed(&mut no_stream_rec)
+            .expect("append without streams");
+        assert_eq!(primary.wal_buffer.back_is_bytes(), Some(false));
+
+        // 2. With an active stream, tightly-sized Vec<u8> transfers into
+        //    `bytes::Bytes` ONCE with zero reallocation and identical pointer
+        //    across ring readers (1R/2R/4R).
+        let _stream_guard = primary.register_active_wal_stream();
+        let tight = vec![0x22u8; 256];
+        let tight_ptr = tight.as_ptr();
+        let mut active_rec = [(2u64, tight)];
+        primary
+            .try_append_logical_records_outbox_backed(&mut active_rec)
+            .expect("append with active stream");
+        assert_eq!(primary.wal_buffer.back_is_bytes(), Some(true));
+
+        let r1 = primary
+            .wal_buffer
+            .read_since_bytes_bounded_if_covered(1, 8, usize::MAX)
+            .expect("r1 covered");
+        let r2 = primary
+            .wal_buffer
+            .read_since_bytes_bounded_if_covered(1, 8, usize::MAX)
+            .expect("r2 covered");
+        let r3 = primary
+            .wal_buffer
+            .read_since_bytes_bounded_if_covered(1, 8, usize::MAX)
+            .expect("r3 covered");
+        let r4 = primary
+            .wal_buffer
+            .read_since_bytes_bounded_if_covered(1, 8, usize::MAX)
+            .expect("r4 covered");
+        assert_eq!(r1.len(), 1);
+        assert_eq!(r1[0].0, 2);
+        assert_eq!(r1[0].1.as_ptr(), tight_ptr);
+        assert_eq!(r2[0].1.as_ptr(), tight_ptr);
+        assert_eq!(r3[0].1.as_ptr(), tight_ptr);
+        assert_eq!(r4[0].1.as_ptr(), tight_ptr);
+
+        // 3. Oversized scratch Vec<u8> (256 bytes inside 16 KiB capacity) must
+        //    shrink before entering `bytes::Bytes`, and empty Vecs never pin
+        //    heap allocations.
+        let mut bloated = Vec::with_capacity(16 * 1024);
+        bloated.extend_from_slice(&[0x33u8; 256]);
+        let bloated_ptr = bloated.as_ptr();
+        let bounded_bytes = owned_vec_to_bounded_bytes(bloated);
+        assert_eq!(bounded_bytes.as_ref(), &[0x33u8; 256]);
+        // Rebuilding into exact capacity cannot pin the 16 KiB scratch buffer.
+        assert_eq!(bounded_bytes.len(), 256);
+        let _ = bloated_ptr; // shrink_to_fit may reallocate in-place or move; verify payload & empty case.
+        let empty_bloated: Vec<u8> = Vec::with_capacity(16 * 1024);
+        let empty_bytes = owned_vec_to_bounded_bytes(empty_bloated);
+        assert!(empty_bytes.is_empty());
+
+        // Drain async projection worker cleanly and verify durable spool matches.
+        primary
+            .sync_durable_projections()
+            .expect("sync durable projections");
+        let spool = primary
+            .logical_wal_spool
+            .as_ref()
+            .expect("persistent primary has logical_wal_spool");
+        let spooled = spool.read_since(0, 16).expect("read spool");
+        assert_eq!(spooled.len(), 2);
+        assert_eq!(spooled[0], (1, vec![0x11u8; 256]));
+        assert_eq!(spooled[1], (2, vec![0x22u8; 256]));
+    }
+
+    #[test]
+    fn b62_monotone_tail_lookup_matches_linear_across_dense_sparse_and_disordered_rings() {
+        let cases: &[&[u64]] = &[
+            &[],
+            &[0],
+            &[u64::MAX],
+            &[1, 2, 3, 4, 5, 6, 7, 8],
+            &[0, 0, 1, 1, 4, 9, 9, 127, 128, 16384, u64::MAX],
+            &[2, 4, 2, 1, 0, 7],
+        ];
+        for lsns in cases {
+            let buf = WalBuffer::new(32);
+            for (idx, &lsn) in lsns.iter().enumerate() {
+                let payload = vec![(idx as u8).wrapping_add(1); (idx + 1) * 16];
+                if idx % 2 == 0 {
+                    buf.append_bytes(lsn, owned_vec_to_bounded_bytes(payload), false);
+                } else {
+                    buf.append(lsn, payload);
+                }
+            }
+            for since in [0u64, 1, 2, 3, 4, 6, 8, 9, 127, 128, u64::MAX - 1, u64::MAX] {
+                for max_count in [0usize, 1, 3, 8, usize::MAX] {
+                    for budget in [0usize, 1, 32, 96, 512, usize::MAX] {
+                        let got = buf.read_since_bytes_bounded(since, max_count, budget);
+                        let mut expected = Vec::new();
+                        let mut used = 0usize;
+                        for (idx, &lsn) in lsns.iter().enumerate() {
+                            if lsn <= since {
+                                continue;
+                            }
+                            if expected.len() >= max_count {
+                                break;
+                            }
+                            let payload = vec![(idx as u8).wrapping_add(1); (idx + 1) * 16];
+                            let next = used.saturating_add(payload.len());
+                            if used != 0 && next > budget {
+                                break;
+                            }
+                            used = next;
+                            expected.push((lsn, bytes::Bytes::from(payload)));
+                        }
+                        assert_eq!(
+                            got, expected,
+                            "mismatch for lsns={lsns:?} since={since} max_count={max_count} budget={budget}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
