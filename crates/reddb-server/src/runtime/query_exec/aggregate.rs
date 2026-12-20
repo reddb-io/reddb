@@ -3068,12 +3068,101 @@ pub(super) fn resolve_htap_morsel_plan(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static FAST_SINGLE_COL_NUMERIC_AGG_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn fast_single_col_numeric_agg_hits() -> u64 {
+    FAST_SINGLE_COL_NUMERIC_AGG_HITS.with(std::cell::Cell::get)
+}
+
+#[derive(Clone, Copy)]
+struct FastOrderByClause {
+    schema_col_idx: usize,
+    ascending: bool,
+    nulls_first: bool,
+}
+
+#[derive(Clone)]
+enum FastGroupOrderBy {
+    None,
+    GroupKey { ascending: bool, nulls_first: bool },
+    Projected(Vec<FastOrderByClause>),
+}
+
+#[inline]
+fn offset_limit_window(len: usize, offset: Option<u64>, limit: Option<u64>) -> (usize, usize) {
+    let start = offset
+        .map(|off| usize::try_from(off).unwrap_or(usize::MAX))
+        .unwrap_or(0)
+        .min(len);
+    let remaining = len - start;
+    let take = limit
+        .map(|lim| usize::try_from(lim).unwrap_or(usize::MAX))
+        .unwrap_or(remaining)
+        .min(remaining);
+    (start, start + take)
+}
+
+fn trim_vec_offset_limit<T>(items: &mut Vec<T>, offset: Option<u64>, limit: Option<u64>) {
+    let (start, end) = offset_limit_window(items.len(), offset, limit);
+    if start > 0 || end < items.len() {
+        items.truncate(end);
+        if start > 0 {
+            items.drain(0..start);
+        }
+    }
+}
+
+fn sort_and_trim_fast_projected_rows(
+    rows: &mut Vec<Vec<Value>>,
+    clauses: &[FastOrderByClause],
+    offset: Option<u64>,
+    limit: Option<u64>,
+) {
+    if !clauses.is_empty() && rows.len() >= 2 {
+        rows.sort_by(|left, right| {
+            for clause in clauses {
+                let ord = reddb_engine::query::runtime::ordering::compare_runtime_optional_values(
+                    &Some,
+                    left.get(clause.schema_col_idx),
+                    right.get(clause.schema_col_idx),
+                    clause.nulls_first,
+                );
+                if ord != std::cmp::Ordering::Equal {
+                    return if clause.ascending { ord } else { ord.reverse() };
+                }
+            }
+            std::cmp::Ordering::Equal
+        });
+    }
+    trim_vec_offset_limit(rows, offset, limit);
+}
+
 fn try_execute_parallel_single_col_numeric_aggs(
     db: &RedDB,
     query: &TableQuery,
 ) -> RedDBResult<Option<UnifiedResult>> {
-    if query.limit.is_some()
-        || query.offset.is_some()
+    let result = try_execute_parallel_single_col_numeric_aggs_inner(db, query)?;
+    #[cfg(test)]
+    if result.is_some() {
+        FAST_SINGLE_COL_NUMERIC_AGG_HITS.with(|hits| hits.set(hits.get() + 1));
+    }
+    Ok(result)
+}
+
+fn try_execute_parallel_single_col_numeric_aggs_inner(
+    db: &RedDB,
+    query: &TableQuery,
+) -> RedDBResult<Option<UnifiedResult>> {
+    if query.limit_param.is_some()
+        || query.offset_param.is_some()
+        || query.distinct
+        || !query.distinct_on.is_empty()
+        || !query.grouping_sets.is_empty()
+        || query.sessionize.is_some()
         || query.filter.is_some()
         || query.where_expr.is_some()
         || query.having.is_some()
@@ -3141,9 +3230,35 @@ fn try_execute_parallel_single_col_numeric_aggs(
         return Ok(None);
     }
 
-    let order_by = match fast_group_order_by(query, &group_col) {
-        Some(order_by) => order_by,
-        None => return Ok(None),
+    // Pre-build shared columnar output schema ONCE so Stage-2 workers can
+    // materialize `UnifiedRecord::with_schema` directly in parallel when
+    // no ORDER BY is requested.
+    let mut schema_names: Vec<std::sync::Arc<str>> = Vec::with_capacity(outputs.len() + 1);
+    let mut output_slots: Vec<usize> = Vec::with_capacity(outputs.len());
+    for output in &outputs {
+        let name = output.output_name();
+        if let Some(pos) = schema_names
+            .iter()
+            .position(|existing| existing.as_ref() == name)
+        {
+            output_slots.push(pos);
+        } else {
+            output_slots.push(schema_names.len());
+            schema_names.push(std::sync::Arc::from(name));
+        }
+    }
+    let output_schema = std::sync::Arc::new(schema_names);
+    let schema_len = output_schema.len();
+
+    let Some(order_by) = fast_group_order_by(
+        query,
+        &group_col,
+        table_name,
+        table_alias,
+        &outputs,
+        &output_slots,
+    ) else {
+        return Ok(None);
     };
 
     let field = FieldRef::TableColumn {
@@ -3171,26 +3286,6 @@ fn try_execute_parallel_single_col_numeric_aggs(
         && morsel_plan.workers > 1
         && numeric_slots <= INLINE_NUMERIC_SLOTS
         && manager.count() >= RADIX_AGG_MIN_ROWS;
-
-    // Pre-build shared columnar output schema ONCE so Stage-2 workers can
-    // materialize `UnifiedRecord::with_schema` directly in parallel when
-    // no ORDER BY is requested.
-    let mut schema_names: Vec<std::sync::Arc<str>> = Vec::with_capacity(outputs.len() + 1);
-    let mut output_slots: Vec<usize> = Vec::with_capacity(outputs.len());
-    for output in &outputs {
-        let name = output.output_name();
-        if let Some(pos) = schema_names
-            .iter()
-            .position(|existing| existing.as_ref() == name)
-        {
-            output_slots.push(pos);
-        } else {
-            output_slots.push(schema_names.len());
-            schema_names.push(std::sync::Arc::from(name));
-        }
-    }
-    let output_schema = std::sync::Arc::new(schema_names);
-    let schema_len = output_schema.len();
 
     // Backed zero-allocation projected streaming fast path (`B-35c`):
     // Streams only the requested group + numeric columns straight out of pinned
@@ -3322,50 +3417,98 @@ fn try_execute_parallel_single_col_numeric_aggs(
                                     (sk, st)
                                 })
                                 .collect();
-                            if let Some((ascending, nulls_first)) = order_by {
-                                groups.sort_by(|(left, _), (right, _)| {
-                                    let ord = compare_single_group_key(left, right, nulls_first);
-                                    if ascending { ord } else { ord.reverse() }
-                                });
-                            }
-                            let mut records = Vec::with_capacity(groups.len());
-                            for (key, state) in groups {
-                                let mut group_val = Some(key.into_value());
-                                let mut values = vec![Value::Null; schema_len];
-                                for (output, &col_idx) in outputs.iter().zip(output_slots.iter()) {
-                                    values[col_idx] = match output {
-                                        FastAggOutput::Group { .. } => {
-                                            group_val.take().unwrap_or_else(|| values[col_idx].clone())
-                                        }
-                                        FastAggOutput::CountStar { .. } => {
-                                            Value::Integer(state.rows as i64)
-                                        }
-                                        FastAggOutput::Sum { slot, .. } => {
-                                            if state.counts[*slot] == 0 {
-                                                Value::Null
-                                            } else if let Ok(n) = i64::try_from(state.sums[*slot]) {
-                                                Value::Integer(n)
-                                            } else {
-                                                Value::Float(state.sums[*slot] as f64)
+                            let build_elastic_values =
+                                |key: SingleGroupKey,
+                                 state: crate::storage::elastic_projection::ElasticParallelIntGroupState| {
+                                    let mut group_val = Some(key.into_value());
+                                    let mut values = vec![Value::Null; schema_len];
+                                    for (output, &col_idx) in outputs.iter().zip(output_slots.iter())
+                                    {
+                                        values[col_idx] = match output {
+                                            FastAggOutput::Group { .. } => group_val
+                                                .take()
+                                                .unwrap_or_else(|| values[col_idx].clone()),
+                                            FastAggOutput::CountStar { .. } => {
+                                                Value::Integer(state.rows as i64)
                                             }
-                                        }
-                                        FastAggOutput::Avg { slot, .. } => {
-                                            let count = state.counts[*slot];
-                                            if count == 0 {
-                                                Value::Null
-                                            } else {
-                                                Value::Float(
-                                                    state.sums[*slot] as f64 / count as f64,
-                                                )
+                                            FastAggOutput::Sum { slot, .. } => {
+                                                if state.counts[*slot] == 0 {
+                                                    Value::Null
+                                                } else if let Ok(n) = i64::try_from(state.sums[*slot])
+                                                {
+                                                    Value::Integer(n)
+                                                } else {
+                                                    Value::Float(state.sums[*slot] as f64)
+                                                }
                                             }
-                                        }
-                                    };
+                                            FastAggOutput::Avg { slot, .. } => {
+                                                let count = state.counts[*slot];
+                                                if count == 0 {
+                                                    Value::Null
+                                                } else {
+                                                    Value::Float(
+                                                        state.sums[*slot] as f64 / count as f64,
+                                                    )
+                                                }
+                                            }
+                                        };
+                                    }
+                                    values
+                                };
+                            let records = match &order_by {
+                                FastGroupOrderBy::None => {
+                                    trim_vec_offset_limit(&mut groups, query.offset, query.limit);
+                                    groups
+                                        .into_iter()
+                                        .map(|(key, state)| {
+                                            UnifiedRecord::with_schema(
+                                                std::sync::Arc::clone(&output_schema),
+                                                build_elastic_values(key, state),
+                                            )
+                                        })
+                                        .collect()
                                 }
-                                records.push(UnifiedRecord::with_schema(
-                                    std::sync::Arc::clone(&output_schema),
-                                    values,
-                                ));
-                            }
+                                FastGroupOrderBy::GroupKey {
+                                    ascending,
+                                    nulls_first,
+                                } => {
+                                    groups.sort_by(|(left, _), (right, _)| {
+                                        let ord =
+                                            compare_single_group_key(left, right, *nulls_first);
+                                        if *ascending { ord } else { ord.reverse() }
+                                    });
+                                    trim_vec_offset_limit(&mut groups, query.offset, query.limit);
+                                    groups
+                                        .into_iter()
+                                        .map(|(key, state)| {
+                                            UnifiedRecord::with_schema(
+                                                std::sync::Arc::clone(&output_schema),
+                                                build_elastic_values(key, state),
+                                            )
+                                        })
+                                        .collect()
+                                }
+                                FastGroupOrderBy::Projected(clauses) => {
+                                    let mut rows: Vec<Vec<Value>> = groups
+                                        .into_iter()
+                                        .map(|(key, state)| build_elastic_values(key, state))
+                                        .collect();
+                                    sort_and_trim_fast_projected_rows(
+                                        &mut rows,
+                                        clauses,
+                                        query.offset,
+                                        query.limit,
+                                    );
+                                    rows.into_iter()
+                                        .map(|values| {
+                                            UnifiedRecord::with_schema(
+                                                std::sync::Arc::clone(&output_schema),
+                                                values,
+                                            )
+                                        })
+                                        .collect()
+                                }
+                            };
                             return Ok(Some(UnifiedResult {
                                 columns: outputs
                                     .iter()
@@ -3388,7 +3531,9 @@ fn try_execute_parallel_single_col_numeric_aggs(
                                     &output_slots,
                                     &output_schema,
                                     schema_len,
-                                    order_by,
+                                    &order_by,
+                                    query.offset,
+                                    query.limit,
                                 )));
                             }
                         }
@@ -3486,7 +3631,9 @@ fn try_execute_parallel_single_col_numeric_aggs(
             &output_slots,
             &output_schema,
             schema_len,
-            order_by,
+            &order_by,
+            query.offset,
+            query.limit,
         )));
     }
 
@@ -3577,7 +3724,9 @@ fn try_execute_parallel_single_col_numeric_aggs(
                         &output_slots,
                         &output_schema,
                         schema_len,
-                        order_by,
+                        &order_by,
+                        query.offset,
+                        query.limit,
                     )));
                 }
             }
@@ -3592,7 +3741,7 @@ fn try_execute_parallel_single_col_numeric_aggs(
         return Ok(None);
     }
 
-    if use_radix && order_by.is_none() {
+    if use_radix && matches!(order_by, FastGroupOrderBy::None) {
         // Maor Kern L1/L2 cache-resident 2-stage radix-partitioned aggregation
         // with parallel Stage-2 columnar output materialization:
         // Stage 1: scatter compact entries sequentially into 128 L1-sized partitions.
@@ -3776,6 +3925,7 @@ fn try_execute_parallel_single_col_numeric_aggs(
         for mut batch in part_batches {
             records.append(&mut batch);
         }
+        trim_vec_offset_limit(&mut records, query.offset, query.limit);
         return Ok(Some(UnifiedResult {
             columns: outputs
                 .iter()
@@ -4064,24 +4214,12 @@ fn try_execute_parallel_single_col_numeric_aggs(
         acc.groups.into_iter().collect()
     };
 
-    if let Some((ascending, nulls_first)) = order_by {
-        groups.sort_by(|(left, _), (right, _)| {
-            let ord = compare_single_group_key(left, right, nulls_first);
-            if ascending {
-                ord
-            } else {
-                ord.reverse()
-            }
-        });
-    }
-
     // Issue #769 — same materialization ceiling as the generic path,
     // enforced on the parallel single-column fast path before we
-    // project the per-group records.
+    // project or trim the per-group records.
     crate::runtime::materialization_limit::guard(db, "aggregation", groups.len())?;
 
-    let mut records = Vec::with_capacity(groups.len().max(1));
-    for (key, state) in groups {
+    let build_row_values = |key: SingleGroupKey, state: FastNumericGroupState| {
         let mut group_value = Some(key.into_value());
         let mut values = vec![Value::Null; schema_len];
         for (output, &col_idx) in outputs.iter().zip(output_slots.iter()) {
@@ -4107,11 +4245,58 @@ fn try_execute_parallel_single_col_numeric_aggs(
                 }
             };
         }
-        records.push(UnifiedRecord::with_schema(
-            std::sync::Arc::clone(&output_schema),
-            values,
-        ));
-    }
+        values
+    };
+
+    let records = match &order_by {
+        FastGroupOrderBy::None => {
+            trim_vec_offset_limit(&mut groups, query.offset, query.limit);
+            groups
+                .into_iter()
+                .map(|(key, state)| {
+                    UnifiedRecord::with_schema(
+                        std::sync::Arc::clone(&output_schema),
+                        build_row_values(key, state),
+                    )
+                })
+                .collect()
+        }
+        FastGroupOrderBy::GroupKey {
+            ascending,
+            nulls_first,
+        } => {
+            groups.sort_by(|(left, _), (right, _)| {
+                let ord = compare_single_group_key(left, right, *nulls_first);
+                if *ascending {
+                    ord
+                } else {
+                    ord.reverse()
+                }
+            });
+            trim_vec_offset_limit(&mut groups, query.offset, query.limit);
+            groups
+                .into_iter()
+                .map(|(key, state)| {
+                    UnifiedRecord::with_schema(
+                        std::sync::Arc::clone(&output_schema),
+                        build_row_values(key, state),
+                    )
+                })
+                .collect()
+        }
+        FastGroupOrderBy::Projected(clauses) => {
+            let mut rows: Vec<Vec<Value>> = groups
+                .into_iter()
+                .map(|(key, state)| build_row_values(key, state))
+                .collect();
+            sort_and_trim_fast_projected_rows(&mut rows, clauses, query.offset, query.limit);
+            rows.into_iter()
+                .map(|values| {
+                    UnifiedRecord::with_schema(std::sync::Arc::clone(&output_schema), values)
+                })
+                .collect()
+        }
+    };
 
     Ok(Some(UnifiedResult {
         columns: outputs
@@ -4523,24 +4708,140 @@ fn build_fast_entity_accessor(
     })
 }
 
-fn fast_group_order_by(query: &TableQuery, group_col: &str) -> Option<Option<(bool, bool)>> {
-    if query.order_by.is_empty() {
-        return Some(None);
-    }
-    if query.order_by.len() != 1 {
-        return None;
-    }
-    let clause = &query.order_by[0];
-    if let Some(expr) = &clause.expr {
-        match expr {
-            Expr::Column { field, .. } if field_ref_name(field) == group_col => {}
-            _ => return None,
+fn resolve_fast_order_clause(
+    clause: &OrderByClause,
+    group_col: &str,
+    table_name: &str,
+    table_alias: &str,
+    outputs: &[FastAggOutput],
+    output_slots: &[usize],
+) -> Option<(usize, bool)> {
+    let matches_table = |t: &str| t.is_empty() || t == table_name || t == table_alias;
+    let resolve_name = |table: &str, col: &str| -> Option<(usize, bool)> {
+        if !matches_table(table) {
+            return None;
         }
+        if table.is_empty() {
+            if let Some(idx) = outputs
+                .iter()
+                .position(|output| output.output_name() == col)
+                .or_else(|| {
+                    outputs
+                        .iter()
+                        .position(|output| output.output_name().eq_ignore_ascii_case(col))
+                })
+            {
+                return Some((
+                    output_slots[idx],
+                    matches!(outputs[idx], FastAggOutput::Group { .. }),
+                ));
+            }
+        }
+        if col == group_col {
+            if let Some(idx) = outputs
+                .iter()
+                .position(|output| matches!(output, FastAggOutput::Group { .. }))
+            {
+                return Some((output_slots[idx], true));
+            }
+        }
+        None
+    };
+
+    match &clause.expr {
+        Some(Expr::FunctionCall { name, args, .. }) => {
+            let func = base_function_name(name).to_ascii_uppercase();
+            if func == "COUNT" {
+                let is_star = args.is_empty()
+                    || matches!(
+                        args.as_slice(),
+                        [Expr::Column {
+                            field: FieldRef::TableColumn { table, column },
+                            ..
+                        }] if matches_table(table) && column == "*"
+                    );
+                if !is_star {
+                    return None;
+                }
+                let idx = outputs
+                    .iter()
+                    .position(|output| matches!(output, FastAggOutput::CountStar { .. }))?;
+                return Some((output_slots[idx], false));
+            }
+            if func == "SUM" || func == "AVG" {
+                let [Expr::Column {
+                    field: FieldRef::TableColumn { table, column },
+                    ..
+                }] = args.as_slice()
+                else {
+                    return None;
+                };
+                if !matches_table(table) {
+                    return None;
+                }
+                let idx = outputs
+                    .iter()
+                    .position(|output| match (func.as_str(), output) {
+                        ("SUM", FastAggOutput::Sum { accessor, .. }) => accessor.name == *column,
+                        ("AVG", FastAggOutput::Avg { accessor, .. }) => accessor.name == *column,
+                        _ => false,
+                    })?;
+                return Some((output_slots[idx], false));
+            }
+            None
+        }
+        Some(Expr::Column { field, .. }) => match field {
+            FieldRef::TableColumn { table, column } => resolve_name(table, column),
+            _ => None,
+        },
+        None => match &clause.field {
+            FieldRef::TableColumn { table, column } => resolve_name(table, column),
+            _ => None,
+        },
+        Some(_) => None,
     }
-    if field_ref_name(&clause.field) != group_col {
-        return None;
+}
+
+fn fast_group_order_by(
+    query: &TableQuery,
+    group_col: &str,
+    table_name: &str,
+    table_alias: &str,
+    outputs: &[FastAggOutput],
+    output_slots: &[usize],
+) -> Option<FastGroupOrderBy> {
+    if query.order_by.is_empty() {
+        return Some(FastGroupOrderBy::None);
     }
-    Some(Some((clause.ascending, clause.nulls_first)))
+    let mut resolved = Vec::with_capacity(query.order_by.len());
+    let mut single_is_group_key = false;
+    for clause in &query.order_by {
+        let (schema_col_idx, is_group_key) = resolve_fast_order_clause(
+            clause,
+            group_col,
+            table_name,
+            table_alias,
+            outputs,
+            output_slots,
+        )?;
+        if query.order_by.len() == 1 {
+            single_is_group_key = is_group_key;
+        }
+        resolved.push(FastOrderByClause {
+            schema_col_idx,
+            ascending: clause.ascending,
+            nulls_first: clause.nulls_first,
+        });
+    }
+    if resolved.len() == 1 && single_is_group_key {
+        let only = resolved[0];
+        Some(FastGroupOrderBy::GroupKey {
+            ascending: only.ascending,
+            nulls_first: only.nulls_first,
+        })
+    } else {
+        Some(FastGroupOrderBy::Projected(resolved))
+    }
 }
 
 fn compare_single_group_key(
@@ -4752,14 +5053,13 @@ impl FastSingleGroupTable {
         self.update_borrowed_group(borrowed, agg_values, agg_slot_count)
     }
 
-    fn materialize_record(
+    fn materialize_values(
         key: SingleGroupKey,
         state: FastNumericGroupState,
         outputs: &[FastAggOutput],
         output_slots: &[usize],
-        output_schema: &std::sync::Arc<Vec<std::sync::Arc<str>>>,
         schema_len: usize,
-    ) -> UnifiedRecord {
+    ) -> Vec<Value> {
         let mut group_val = Some(key.into_value());
         let mut values = vec![Value::Null; schema_len];
         for (output, &col_idx) in outputs.iter().zip(output_slots.iter()) {
@@ -4785,7 +5085,33 @@ impl FastSingleGroupTable {
                 }
             };
         }
+        values
+    }
+
+    fn materialize_record(
+        key: SingleGroupKey,
+        state: FastNumericGroupState,
+        outputs: &[FastAggOutput],
+        output_slots: &[usize],
+        output_schema: &std::sync::Arc<Vec<std::sync::Arc<str>>>,
+        schema_len: usize,
+    ) -> UnifiedRecord {
+        let values = Self::materialize_values(key, state, outputs, output_slots, schema_len);
         UnifiedRecord::with_schema(std::sync::Arc::clone(output_schema), values)
+    }
+
+    fn drain_groups(self) -> Vec<(SingleGroupKey, FastNumericGroupState)> {
+        let mut groups = Vec::with_capacity(self.len());
+        for (k, st) in self.text_groups {
+            groups.push((SingleGroupKey::Text(k), st));
+        }
+        for (k, st) in self.int_groups {
+            groups.push((SingleGroupKey::Int(k), st));
+        }
+        for (k, st) in self.other_groups {
+            groups.push((k, st));
+        }
+        groups
     }
 
     fn into_result(
@@ -4794,74 +5120,69 @@ impl FastSingleGroupTable {
         output_slots: &[usize],
         output_schema: &std::sync::Arc<Vec<std::sync::Arc<str>>>,
         schema_len: usize,
-        order_by: Option<(bool, bool)>,
+        order_by: &FastGroupOrderBy,
+        offset: Option<u64>,
+        limit: Option<u64>,
     ) -> UnifiedResult {
-        let total = self.len();
-        let records = if let Some((ascending, nulls_first)) = order_by {
-            let mut groups: Vec<(SingleGroupKey, FastNumericGroupState)> =
-                Vec::with_capacity(total);
-            for (k, st) in self.text_groups {
-                groups.push((SingleGroupKey::Text(k), st));
+        let mut groups = self.drain_groups();
+        let records = match order_by {
+            FastGroupOrderBy::None => {
+                trim_vec_offset_limit(&mut groups, offset, limit);
+                groups
+                    .into_iter()
+                    .map(|(key, state)| {
+                        Self::materialize_record(
+                            key,
+                            state,
+                            outputs,
+                            output_slots,
+                            output_schema,
+                            schema_len,
+                        )
+                    })
+                    .collect()
             }
-            for (k, st) in self.int_groups {
-                groups.push((SingleGroupKey::Int(k), st));
+            FastGroupOrderBy::GroupKey {
+                ascending,
+                nulls_first,
+            } => {
+                groups.sort_by(|(left, _), (right, _)| {
+                    let ord = compare_single_group_key(left, right, *nulls_first);
+                    if *ascending {
+                        ord
+                    } else {
+                        ord.reverse()
+                    }
+                });
+                trim_vec_offset_limit(&mut groups, offset, limit);
+                groups
+                    .into_iter()
+                    .map(|(key, state)| {
+                        Self::materialize_record(
+                            key,
+                            state,
+                            outputs,
+                            output_slots,
+                            output_schema,
+                            schema_len,
+                        )
+                    })
+                    .collect()
             }
-            for (k, st) in self.other_groups {
-                groups.push((k, st));
+            FastGroupOrderBy::Projected(clauses) => {
+                let mut rows: Vec<Vec<Value>> = groups
+                    .into_iter()
+                    .map(|(key, state)| {
+                        Self::materialize_values(key, state, outputs, output_slots, schema_len)
+                    })
+                    .collect();
+                sort_and_trim_fast_projected_rows(&mut rows, clauses, offset, limit);
+                rows.into_iter()
+                    .map(|values| {
+                        UnifiedRecord::with_schema(std::sync::Arc::clone(output_schema), values)
+                    })
+                    .collect()
             }
-            groups.sort_by(|(left, _), (right, _)| {
-                let ord = compare_single_group_key(left, right, nulls_first);
-                if ascending {
-                    ord
-                } else {
-                    ord.reverse()
-                }
-            });
-            let mut out = Vec::with_capacity(groups.len());
-            for (key, state) in groups {
-                out.push(Self::materialize_record(
-                    key,
-                    state,
-                    outputs,
-                    output_slots,
-                    output_schema,
-                    schema_len,
-                ));
-            }
-            out
-        } else {
-            let mut out = Vec::with_capacity(total);
-            for (k, st) in self.text_groups {
-                out.push(Self::materialize_record(
-                    SingleGroupKey::Text(k),
-                    st,
-                    outputs,
-                    output_slots,
-                    output_schema,
-                    schema_len,
-                ));
-            }
-            for (k, st) in self.int_groups {
-                out.push(Self::materialize_record(
-                    SingleGroupKey::Int(k),
-                    st,
-                    outputs,
-                    output_slots,
-                    output_schema,
-                    schema_len,
-                ));
-            }
-            for (k, st) in self.other_groups {
-                out.push(Self::materialize_record(
-                    k,
-                    st,
-                    outputs,
-                    output_slots,
-                    output_schema,
-                    schema_len,
-                ));
-            }
-            out
         };
         UnifiedResult {
             columns: outputs
@@ -5151,6 +5472,423 @@ mod parallel_group_by_tests {
              FROM events GROUP BY region",
         );
         assert_eq!(yielded, legacy);
+    }
+
+    #[test]
+    fn b71a_limit_offset_and_order_by_fast_path_oracle_parity() {
+        let rt = mk_runtime();
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .unwrap();
+        rt.execute_query("CREATE TABLE orders (id INT, tenant_id INT, amount INT)")
+            .unwrap();
+        // 25 distinct non-null tenants + 1 NULL tenant group + all-NULL amount group + negative amounts.
+        let mut id = 0i64;
+        // Group tenant_id = NULL with mixed amounts (50, NULL, -10 -> sum 40, avg 20.0, cnt 3)
+        for amt in [Some(50), None, Some(-10)] {
+            id += 1;
+            let amt_sql = amt.map_or("NULL".to_string(), |v| v.to_string());
+            rt.execute_query(&format!(
+                "INSERT INTO orders (id, tenant_id, amount) VALUES ({id}, NULL, {amt_sql})"
+            ))
+            .unwrap();
+        }
+        // Group tenant_id = 0 with ALL-NULL amounts (cnt 2, sum NULL, avg NULL)
+        for _ in 0..2 {
+            id += 1;
+            rt.execute_query(&format!(
+                "INSERT INTO orders (id, tenant_id, amount) VALUES ({id}, 0, NULL)"
+            ))
+            .unwrap();
+        }
+        // Group tenant_id = -5 with negative values (-30, -20 -> sum -50, avg -25.0, cnt 2)
+        for amt in [-30, -20] {
+            id += 1;
+            rt.execute_query(&format!(
+                "INSERT INTO orders (id, tenant_id, amount) VALUES ({id}, -5, {amt})"
+            ))
+            .unwrap();
+        }
+        // Groups 1..=25 with deterministic sums including intentional ties (t and t+10 share sum for some t)
+        for t in 1..=25i64 {
+            let base = if t <= 10 { (t % 5) * 100 } else { t * 17 };
+            for j in 0..3i64 {
+                id += 1;
+                let val = base + j * 10;
+                rt.execute_query(&format!(
+                    "INSERT INTO orders (id, tenant_id, amount) VALUES ({id}, {t}, {val})"
+                ))
+                .unwrap();
+            }
+        }
+
+        let extract_rows = |sql: &str, cols: &[&str]| -> Vec<Vec<Value>> {
+            let res = rt
+                .execute_query(sql)
+                .unwrap_or_else(|e| panic!("query failed `{sql}`: {e}"));
+            res.result
+                .records
+                .iter()
+                .map(|rec| {
+                    cols.iter()
+                        .map(|c| rec.get(c).cloned().unwrap_or(Value::Null))
+                        .collect()
+                })
+                .collect()
+        };
+
+        // Compare fast path (no HAVING) against reference generic path (`HAVING COUNT(*) > 0`),
+        // proving BOTH exact oracle parity AND that the fast path actually executed (hit +1)!
+        let cases: &[(&str, &str, &[&str])] = &[
+            (
+                "SELECT tenant_id, COUNT(*) AS cnt, SUM(amount) AS total, AVG(amount) AS mean \
+                 FROM orders GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 10",
+                "SELECT tenant_id, COUNT(*) AS cnt, SUM(amount) AS total, AVG(amount) AS mean \
+                 FROM orders GROUP BY tenant_id HAVING COUNT(*) > 0 ORDER BY tenant_id ASC LIMIT 10",
+                &["tenant_id", "cnt", "total", "mean"],
+            ),
+            (
+                "SELECT tenant_id, COUNT(*) AS cnt, SUM(amount) AS total, AVG(amount) AS mean \
+                 FROM orders GROUP BY tenant_id ORDER BY tenant_id DESC LIMIT 10",
+                "SELECT tenant_id, COUNT(*) AS cnt, SUM(amount) AS total, AVG(amount) AS mean \
+                 FROM orders GROUP BY tenant_id HAVING COUNT(*) > 0 ORDER BY tenant_id DESC LIMIT 10",
+                &["tenant_id", "cnt", "total", "mean"],
+            ),
+            (
+                "SELECT tenant_id AS tid, COUNT(*) AS cnt, SUM(amount) AS total \
+                 FROM orders GROUP BY tenant_id ORDER BY tid ASC LIMIT 10 OFFSET 5",
+                "SELECT tenant_id AS tid, COUNT(*) AS cnt, SUM(amount) AS total \
+                 FROM orders GROUP BY tenant_id HAVING COUNT(*) > 0 ORDER BY tid ASC LIMIT 10 OFFSET 5",
+                &["tid", "cnt", "total"],
+            ),
+            (
+                "SELECT tenant_id, COUNT(*) AS cnt, SUM(amount) AS total \
+                 FROM orders GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 0",
+                "SELECT tenant_id, COUNT(*) AS cnt, SUM(amount) AS total \
+                 FROM orders GROUP BY tenant_id HAVING COUNT(*) > 0 ORDER BY tenant_id ASC LIMIT 0",
+                &["tenant_id", "cnt", "total"],
+            ),
+            (
+                "SELECT tenant_id, COUNT(*) AS cnt, SUM(amount) AS total \
+                 FROM orders GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 1",
+                "SELECT tenant_id, COUNT(*) AS cnt, SUM(amount) AS total \
+                 FROM orders GROUP BY tenant_id HAVING COUNT(*) > 0 ORDER BY tenant_id ASC LIMIT 1",
+                &["tenant_id", "cnt", "total"],
+            ),
+            (
+                "SELECT tenant_id, COUNT(*) AS cnt, SUM(amount) AS total \
+                 FROM orders GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 10 OFFSET 99",
+                "SELECT tenant_id, COUNT(*) AS cnt, SUM(amount) AS total \
+                 FROM orders GROUP BY tenant_id HAVING COUNT(*) > 0 ORDER BY tenant_id ASC LIMIT 10 OFFSET 99",
+                &["tenant_id", "cnt", "total"],
+            ),
+            (
+                "SELECT tenant_id, COUNT(*) AS cnt, SUM(amount) AS total, AVG(amount) AS mean \
+                 FROM orders GROUP BY tenant_id ORDER BY total DESC, tenant_id ASC LIMIT 10 OFFSET 5",
+                "SELECT tenant_id, COUNT(*) AS cnt, SUM(amount) AS total, AVG(amount) AS mean \
+                 FROM orders GROUP BY tenant_id HAVING COUNT(*) > 0 ORDER BY total DESC, tenant_id ASC LIMIT 10 OFFSET 5",
+                &["tenant_id", "cnt", "total", "mean"],
+            ),
+            (
+                "SELECT tenant_id, COUNT(*) AS cnt, SUM(amount) AS total, AVG(amount) AS mean \
+                 FROM orders GROUP BY tenant_id ORDER BY SUM(amount) DESC, tenant_id ASC LIMIT 10",
+                "SELECT tenant_id, COUNT(*) AS cnt, SUM(amount) AS total, AVG(amount) AS mean \
+                 FROM orders GROUP BY tenant_id HAVING COUNT(*) > 0 ORDER BY SUM(amount) DESC, tenant_id ASC LIMIT 10",
+                &["tenant_id", "cnt", "total", "mean"],
+            ),
+            (
+                "SELECT tenant_id, COUNT(*) AS cnt, SUM(amount) AS total, AVG(amount) AS mean \
+                 FROM orders GROUP BY tenant_id ORDER BY AVG(amount) ASC, tenant_id DESC LIMIT 8 OFFSET 2",
+                "SELECT tenant_id, COUNT(*) AS cnt, SUM(amount) AS total, AVG(amount) AS mean \
+                 FROM orders GROUP BY tenant_id HAVING COUNT(*) > 0 ORDER BY AVG(amount) ASC, tenant_id DESC LIMIT 8 OFFSET 2",
+                &["tenant_id", "cnt", "total", "mean"],
+            ),
+            (
+                "SELECT tenant_id, COUNT(*) AS cnt, SUM(amount) AS total \
+                 FROM orders GROUP BY tenant_id ORDER BY COUNT(*) DESC, tenant_id ASC LIMIT 5",
+                "SELECT tenant_id, COUNT(*) AS cnt, SUM(amount) AS total \
+                 FROM orders GROUP BY tenant_id HAVING COUNT(*) > 0 ORDER BY COUNT(*) DESC, tenant_id ASC LIMIT 5",
+                &["tenant_id", "cnt", "total"],
+            ),
+        ];
+
+        for &(fast_sql, oracle_sql, cols) in cases {
+            let hits_before = super::fast_single_col_numeric_agg_hits();
+            let fast_rows = extract_rows(fast_sql, cols);
+            let hits_after = super::fast_single_col_numeric_agg_hits();
+            assert_eq!(
+                hits_after - hits_before,
+                1,
+                "expected fast path to execute for `{fast_sql}`"
+            );
+
+            let oracle_hits_before = super::fast_single_col_numeric_agg_hits();
+            let oracle_rows = extract_rows(oracle_sql, cols);
+            let oracle_hits_after = super::fast_single_col_numeric_agg_hits();
+            assert_eq!(
+                oracle_hits_after - oracle_hits_before,
+                0,
+                "HAVING negative control MUST NOT enter fast path for `{oracle_sql}`"
+            );
+
+            assert_eq!(
+                fast_rows, oracle_rows,
+                "fast path vs generic oracle mismatch for `{fast_sql}`"
+            );
+        }
+
+        // Unordered LIMIT / OFFSET also hits fast path and returns exact cardinality.
+        let hits_before = super::fast_single_col_numeric_agg_hits();
+        let unord = rt
+            .execute_query(
+                "SELECT tenant_id, COUNT(*) AS cnt FROM orders GROUP BY tenant_id LIMIT 7 OFFSET 3",
+            )
+            .expect("unordered limit/offset ok");
+        assert_eq!(super::fast_single_col_numeric_agg_hits() - hits_before, 1);
+        assert_eq!(unord.result.records.len(), 7);
+
+        let hits_before = super::fast_single_col_numeric_agg_hits();
+        let unord_zero = rt
+            .execute_query(
+                "SELECT tenant_id, COUNT(*) AS cnt FROM orders GROUP BY tenant_id LIMIT 0",
+            )
+            .expect("unordered limit 0 ok");
+        assert_eq!(super::fast_single_col_numeric_agg_hits() - hits_before, 1);
+        assert!(unord_zero.result.records.is_empty());
+
+        // Real HAVING filter negative control: returns filtered groups via generic path (0 fast hits).
+        let hits_before = super::fast_single_col_numeric_agg_hits();
+        let having_res = extract_rows(
+            "SELECT tenant_id, SUM(amount) AS total FROM orders GROUP BY tenant_id \
+             HAVING SUM(amount) < 0 ORDER BY tenant_id ASC LIMIT 5",
+            &["tenant_id", "total"],
+        );
+        assert_eq!(super::fast_single_col_numeric_agg_hits() - hits_before, 0);
+        assert_eq!(
+            having_res,
+            vec![vec![Value::Integer(-5), Value::Integer(-50)]]
+        );
+    }
+
+    #[test]
+    fn b71a_empty_all_null_overflow_and_materialization_budget_parity() {
+        // 1. Empty table with ORDER BY + LIMIT / OFFSET hits fast path cleanly.
+        let rt_empty = mk_runtime();
+        rt_empty
+            .execute_query("CREATE TABLE empty_t (tenant_id INT, amount INT)")
+            .unwrap();
+        let hits_before = super::fast_single_col_numeric_agg_hits();
+        let r = rt_empty
+            .execute_query(
+                "SELECT tenant_id, COUNT(*) AS cnt, SUM(amount) AS total \
+                 FROM empty_t GROUP BY tenant_id ORDER BY tenant_id LIMIT 10 OFFSET 2",
+            )
+            .unwrap();
+        assert_eq!(super::fast_single_col_numeric_agg_hits() - hits_before, 1);
+        assert!(r.result.records.is_empty());
+
+        // 2. All-NULL group key and signed negative / i64-overflow sums match generic oracle.
+        let rt = mk_runtime();
+        rt.execute_query("CREATE TABLE edge_t (id INT, tenant_id INT, amount BIGINT)")
+            .unwrap();
+        let half_max = i64::MAX / 2;
+        let rows = [
+            (1, "NULL", "NULL"),
+            (2, "NULL", "NULL"),
+            (3, "-100", "-4000000000000"),
+            (4, "-100", "-5000000000000"),
+            (5, "1", &half_max.to_string()),
+            (6, "1", &half_max.to_string()),
+            (7, "1", &half_max.to_string()),
+        ];
+        for (id, t, a) in rows {
+            rt.execute_query(&format!(
+                "INSERT INTO edge_t (id, tenant_id, amount) VALUES ({id}, {t}, {a})"
+            ))
+            .unwrap();
+        }
+        let fast_sql =
+            "SELECT tenant_id, COUNT(*) AS cnt, SUM(amount) AS total, AVG(amount) AS mean \
+                        FROM edge_t GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 10";
+        let oracle_sql = "SELECT tenant_id, COUNT(*) AS cnt, SUM(amount) AS total, AVG(amount) AS mean \
+                          FROM edge_t GROUP BY tenant_id HAVING COUNT(*) > 0 ORDER BY tenant_id ASC LIMIT 10";
+        let hits_before = super::fast_single_col_numeric_agg_hits();
+        let fast = rt.execute_query(fast_sql).unwrap();
+        assert_eq!(super::fast_single_col_numeric_agg_hits() - hits_before, 1);
+        let oracle = rt.execute_query(oracle_sql).unwrap();
+        assert_eq!(fast.result.records.len(), oracle.result.records.len());
+        for (f, o) in fast.result.records.iter().zip(oracle.result.records.iter()) {
+            for col in ["tenant_id", "cnt", "total", "mean"] {
+                assert_eq!(f.get(col), o.get(col), "column `{col}` mismatch");
+            }
+        }
+        // Verify overflow sum produced Float (not wrapped i64) and all-NULL group produced Null sum/avg.
+        let null_row = fast
+            .result
+            .records
+            .iter()
+            .find(|r| r.get("tenant_id") == Some(&Value::Null))
+            .expect("NULL group present");
+        assert_eq!(null_row.get("cnt"), Some(&Value::Integer(2)));
+        assert_eq!(null_row.get("total"), Some(&Value::Null));
+        assert_eq!(null_row.get("mean"), Some(&Value::Null));
+        let overflow_row = fast
+            .result
+            .records
+            .iter()
+            .find(|r| r.get("tenant_id") == Some(&Value::Integer(1)))
+            .expect("overflow group present");
+        assert!(
+            matches!(overflow_row.get("total"), Some(Value::Float(v)) if *v > i64::MAX as f64),
+            "expected Float on i64 overflow sum, got {:?}",
+            overflow_row.get("total")
+        );
+
+        // 3. Tight materialization budget STILL fails closed even with LIMIT 0 / LIMIT 2!
+        let rt_budget = mk_runtime();
+        rt_budget
+            .execute_query("CREATE TABLE budget_t (tenant_id INT, amount INT)")
+            .unwrap();
+        for t in 0..20i64 {
+            rt_budget
+                .execute_query(&format!(
+                    "INSERT INTO budget_t (tenant_id, amount) VALUES ({t}, 10)"
+                ))
+                .unwrap();
+        }
+        rt_budget
+            .execute_query("SET CONFIG stream.executor.max_materialized_rows = 5")
+            .unwrap();
+        for lim in [0, 2] {
+            let err = rt_budget
+                .execute_query(&format!(
+                    "SELECT tenant_id, COUNT(*) AS cnt, SUM(amount) AS total \
+                     FROM budget_t GROUP BY tenant_id ORDER BY tenant_id LIMIT {lim}"
+                ))
+                .expect_err("tight materialization ceiling must fail closed even with small LIMIT");
+            assert!(
+                matches!(
+                    err,
+                    crate::api::RedDBError::MaterializationLimitExceeded { .. }
+                ),
+                "expected MaterializationLimitExceeded, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn b71a_backed_checkpoint_reopen_and_elastic_projection_limit_offset_parity() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("b71a-backed.rdb");
+        {
+            let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path))
+                .expect("open persistent");
+            rt.execute_query("CREATE TABLE sales (id INT PRIMARY KEY, tenant_id INT, amount INT)")
+                .unwrap();
+            // 17,000 rows across 40 groups (+ 1 NULL group) so checkpointed B-tree leaves
+            // exercise backed projected streaming AND warm parallel elastic projection folding.
+            let mut id = 0i64;
+            for batch in 0..17i64 {
+                let mut vals = Vec::with_capacity(1000);
+                for j in 0..1000i64 {
+                    id += 1;
+                    let t_sql = if id % 250 == 0 {
+                        "NULL".to_string()
+                    } else {
+                        ((batch * 1000 + j) % 40).to_string()
+                    };
+                    let amt = ((id % 70) - 20) * 3;
+                    vals.push(format!("({id}, {t_sql}, {amt})"));
+                }
+                rt.execute_query(&format!(
+                    "INSERT INTO sales (id, tenant_id, amount) VALUES {}",
+                    vals.join(",")
+                ))
+                .unwrap();
+            }
+            rt.checkpoint().expect("checkpoint");
+        }
+
+        // Reopen persistent file (all rows now live in paged B-tree backing!).
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path))
+            .expect("reopen persistent");
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .unwrap();
+        assert!(
+            rt.db()
+                .store()
+                .get_collection("sales")
+                .expect("sales collection")
+                .has_backing(),
+            "reopened persistent collection must exercise backed fast path"
+        );
+
+        let compare = |fast_sql: &str, oracle_sql: &str| {
+            // Execute twice so the second pass also exercises any warm elastic projection path!
+            for pass in 0..2 {
+                let hits_before = super::fast_single_col_numeric_agg_hits();
+                let fast = rt
+                    .execute_query(fast_sql)
+                    .unwrap_or_else(|e| panic!("backed fast pass {pass} failed `{fast_sql}`: {e}"));
+                assert_eq!(
+                    super::fast_single_col_numeric_agg_hits() - hits_before,
+                    1,
+                    "backed fast path must handle `{fast_sql}` on pass {pass}"
+                );
+                let oracle = rt.execute_query(oracle_sql).unwrap();
+                assert_eq!(
+                    fast.result.records.len(),
+                    oracle.result.records.len(),
+                    "row count mismatch on pass {pass} for `{fast_sql}`"
+                );
+                for (f, o) in fast.result.records.iter().zip(oracle.result.records.iter()) {
+                    for col in ["tenant_id", "cnt", "total", "mean"] {
+                        assert_eq!(
+                            f.get(col),
+                            o.get(col),
+                            "backed pass {pass} col `{col}` mismatch for `{fast_sql}`"
+                        );
+                    }
+                }
+            }
+        };
+
+        compare(
+            "SELECT tenant_id, COUNT(*) AS cnt, SUM(amount) AS total, AVG(amount) AS mean \
+             FROM sales GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 10",
+            "SELECT tenant_id, COUNT(*) AS cnt, SUM(amount) AS total, AVG(amount) AS mean \
+             FROM sales GROUP BY tenant_id HAVING COUNT(*) > 0 ORDER BY tenant_id ASC LIMIT 10",
+        );
+        compare(
+            "SELECT tenant_id, COUNT(*) AS cnt, SUM(amount) AS total, AVG(amount) AS mean \
+             FROM sales GROUP BY tenant_id ORDER BY tenant_id DESC LIMIT 10 OFFSET 5",
+            "SELECT tenant_id, COUNT(*) AS cnt, SUM(amount) AS total, AVG(amount) AS mean \
+             FROM sales GROUP BY tenant_id HAVING COUNT(*) > 0 ORDER BY tenant_id DESC LIMIT 10 OFFSET 5",
+        );
+        compare(
+            "SELECT tenant_id, COUNT(*) AS cnt, SUM(amount) AS total, AVG(amount) AS mean \
+             FROM sales GROUP BY tenant_id ORDER BY SUM(amount) DESC, tenant_id ASC LIMIT 10 OFFSET 3",
+            "SELECT tenant_id, COUNT(*) AS cnt, SUM(amount) AS total, AVG(amount) AS mean \
+             FROM sales GROUP BY tenant_id HAVING COUNT(*) > 0 ORDER BY SUM(amount) DESC, tenant_id ASC LIMIT 10 OFFSET 3",
+        );
+        compare(
+            "SELECT tenant_id, COUNT(*) AS cnt, SUM(amount) AS total, AVG(amount) AS mean \
+             FROM sales GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 0",
+            "SELECT tenant_id, COUNT(*) AS cnt, SUM(amount) AS total, AVG(amount) AS mean \
+             FROM sales GROUP BY tenant_id HAVING COUNT(*) > 0 ORDER BY tenant_id ASC LIMIT 0",
+        );
+        compare(
+            "SELECT tenant_id, COUNT(*) AS cnt, SUM(amount) AS total, AVG(amount) AS mean \
+             FROM sales GROUP BY tenant_id ORDER BY tenant_id ASC LIMIT 10 OFFSET 100",
+            "SELECT tenant_id, COUNT(*) AS cnt, SUM(amount) AS total, AVG(amount) AS mean \
+             FROM sales GROUP BY tenant_id HAVING COUNT(*) > 0 ORDER BY tenant_id ASC LIMIT 10 OFFSET 100",
+        );
+        // Confirm repeated backed GROUP BY ... LIMIT queries actually warmed and hit
+        // the elastic SQL projection cache (no silent fallback to generic executor).
+        let elastic_stats = rt.inner.memory_accounting.elastic_sql_projections().stats();
+        assert!(
+            elastic_stats.hits > 0,
+            "expected elastic SQL projection hits on repeated backed GROUP BY ... LIMIT queries, got {elastic_stats:?}"
+        );
     }
 }
 
