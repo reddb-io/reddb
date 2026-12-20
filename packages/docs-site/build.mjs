@@ -32,6 +32,7 @@ const pages = [
   { path: 'lab/route-selection', file: 'route-selection', section: 'lab', title: 'Explore route selection', summary: 'Predict a directed path and test it in a private browser graph.' },
   { path: 'guide/getting-started', file: 'getting-started', section: 'introduction', title: 'Getting started', summary: 'Understand collections, choose a deployment and connect to RedDB.' },
   { path: 'guide/collection-models', file: 'collection-models', section: 'collections', title: 'Collection models', summary: 'Choose a collection model and try its native operations.' },
+  { path: 'guide/queues', file: 'queues', section: 'collections', title: 'Queues and streaming', summary: 'Batch jobs, acknowledge deliveries and replay a fanout queue.' },
   { path: 'guide/drivers', file: 'drivers', section: 'drivers', title: 'Language drivers', summary: 'Find your language binding and check its deployment coverage.' },
   { path: 'guide/postgresql', file: 'postgresql', section: 'drivers', title: 'PostgreSQL connections', summary: 'Connect with postgres://, psql and pgx. Configure verified TLS and SCRAM.' },
   { path: 'guide/embedded', file: 'deploy-embedded', section: 'deployment', title: 'Embedded', summary: 'Open RedDB in memory or in a persistent file inside your application.' },

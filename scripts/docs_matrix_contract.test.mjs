@@ -92,6 +92,13 @@ test("--check fails (drift) when a doc upgrades a status by hand", () => {
   assert.notEqual(applyBlock(tampered, inner), tampered);
 });
 
+test("regeneration preserves CRLF in Windows checkouts", () => {
+  const first = applyBlock("Notes\r\n", "one\ntwo");
+  assert.equal(first.includes("one\r\ntwo"), true);
+  assert.equal(applyBlock(first, "one\ntwo"), first);
+  assert.doesNotMatch(first, /(?<!\r)\n/);
+});
+
 test("--write is idempotent (running it again is a no-op)", () => {
   for (const { file, inner } of buildTargets(matrix)) {
     const current = read(file);

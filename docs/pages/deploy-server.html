@@ -20,3 +20,9 @@ docker stop reddb-guide</code></pre>
 red connect --query "INSERT INTO airports (code) VALUES ('LIS')" 127.0.0.1:55055
 red connect --query "SELECT code FROM airports" 127.0.0.1:55056</code></pre>
 <p>Check the follower at <code>http://127.0.0.1:5001/replication/status</code>. A replica can lag a committed write. <strong data-emphasis="underline">Read from the primary</strong> when you need to see a write immediately. In separate containers, the upstream address must resolve to the primary from the replica’s network. The repository example uses <code>http://primary:55055</code> and mounts distinct named volumes. <a href="https://github.com/reddb-io/reddb/blob/v{{serverVersion}}/examples/docker-compose.replica.yml">Primary and replica Compose topology</a>.</p>
+<h2 id="readiness">Can this replica serve a fresh read?</h2>
+<p>With the two processes above running on 1.62.7 or later, inspect the replica before routing traffic to it.</p>
+<pre><code>curl -i http://127.0.0.1:5001/health/ready
+curl http://127.0.0.1:5001/replication/status</code></pre>
+<p>In the readiness response, <code>replication.lag_lsn</code> measures the gap between the reported primary and applied log positions. A lagging replica can return HTTP 200. <code>consistent_reads_ready</code> requires zero reported lag and neither <code>resyncing</code> nor <code>halted</code>. A halted or diverged apply loop returns HTTP 503. Check <code>state</code> and <code>last_error</code> before putting the replica back in rotation.</p>
+<p>The primary can commit a single-row insert and its replication outbox entry together. The replica can acknowledge progress on the same bidirectional WAL stream. Older primaries use the fallback acknowledgement path.</p>

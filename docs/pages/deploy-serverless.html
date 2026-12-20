@@ -30,6 +30,12 @@ RED_REMOTE_KEY=serverless/demo/data.rdb
 RED_AUTO_RESTORE=true
 RED_BACKUP_ON_SHUTDOWN=true
 RED_LEASE_REQUIRED=true</code></pre>
+<h3 id="nfs">Use a shared NFS mount</h3>
+<p>For NFS or EFS, mount the same share on each potential writer. Replace the S3 backend and bucket settings above with the following pair. Keep the remote key, restore and lease settings. The server joins the mount path and key to locate the database.</p>
+<pre><code>RED_BACKEND=nfs
+RED_NFS_PATH=/mnt/efs/reddb</code></pre>
+<p>Verify that the service account can create files and the share enforces exclusive file creation for writer fencing. Repeat the cold start with a second instance and verify the original row before accepting traffic.</p>
+<h3 id="check-s3">Check the S3 Compose example</h3>
 <p>Inspect the rendered profile from a release checkout. For a running instance using that profile, the second command checks the serverless readiness gates on its published HTTP port.</p>
 <pre><code>docker compose -f examples/docker-compose.serverless.yml config
 curl http://127.0.0.1:5030/ready/serverless</code></pre>
