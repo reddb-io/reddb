@@ -1737,6 +1737,12 @@ impl WeakRuntime {
 }
 
 impl RedDBRuntime {
+    /// Returns `true` when row-level security is currently active for `table`.
+    pub(crate) fn has_rls_enabled(&self, table: &str) -> bool {
+        let enabled = self.inner.rls_enabled_tables.read();
+        !enabled.is_empty() && enabled.contains(table)
+    }
+
     /// Stop the periodic workers, for a test outside this module that takes
     /// its checkpoints itself.
     #[cfg(test)]

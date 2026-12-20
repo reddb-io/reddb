@@ -523,6 +523,25 @@ impl<P: PageStore> BTreeCursor<P> {
         Ok(Some(read_leaf_cell(&page, self.position)?.0))
     }
 
+    /// Trusted leaf boundary for an immutable published cursor positioned at the
+    /// next record: returns `(leaf_page_id, leaf_cell_count, slot_index)`.
+    /// Returns `Ok(None)` at EOF or on non-immutable cursors.
+    pub fn immutable_leaf_position(&mut self) -> BTreeResult<Option<(u32, usize, usize)>> {
+        if !self.immutable {
+            return Ok(None);
+        }
+        if !self.prepare_immutable_leaf()? {
+            return Ok(None);
+        }
+        let cells = usize::from(
+            self.immutable_leaf
+                .as_ref()
+                .expect("loaded immutable leaf")
+                .cell_count(),
+        );
+        Ok(Some((self.leaf_page_id, cells, self.position)))
+    }
+
     /// Skip a shadowed or deleted base record without reading its overflow value.
     pub fn skip_next(&mut self) -> BTreeResult<bool> {
         if self.immutable {

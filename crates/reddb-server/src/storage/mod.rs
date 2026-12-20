@@ -115,6 +115,7 @@ pub mod signed_writes;
 // under one pinned snapshot). Runtime wiring into `SegmentManager` checkpoint
 // and the query executor lands in follow-up slices.
 pub mod columnar_projection;
+pub mod doc_bitmap_cache;
 
 // Public surface re-used by the rest of the codebase.
 pub use backend::{BackendError, LocalBackend, RemoteBackend};

@@ -95,6 +95,106 @@ pub(super) struct BackingRead {
     logged_removals: HashSet<EntityId>,
 }
 
+/// Borrowed view of a collection's pinned immutable backing generation and
+/// live overlay under `self.backing.read()`.
+///
+/// Holding the backing read lock prevents in-place backing replacement while a
+/// derived accelerator (such as the Frozen RDOC Document Bitmap-Cache) learns
+/// leaf/row bitmaps or skips empty leaves while merging resident overlay rows
+/// in strict ascending `EntityId` order.
+pub struct PinnedBackingView<'a> {
+    manager: &'a SegmentManager,
+    backing: &'a BackingRead,
+}
+
+impl PinnedBackingView<'_> {
+    #[inline]
+    pub fn source(&self) -> &Arc<dyn CollectionRead + Send + Sync> {
+        &self.backing.source
+    }
+
+    #[inline]
+    pub fn root_page(&self) -> u32 {
+        self.backing.root_page
+    }
+
+    #[inline]
+    pub fn total_entities(&self) -> u64 {
+        self.backing.total_entities
+    }
+
+    #[inline]
+    pub fn format_version(&self) -> u32 {
+        self.backing.format_version
+    }
+
+    #[inline]
+    pub fn read_bytes_max(&self) -> usize {
+        self.backing.read_bytes_max
+    }
+
+    #[inline]
+    pub fn backing_revision(&self) -> u64 {
+        self.manager.backing_revision()
+    }
+
+    #[inline]
+    pub fn is_removed(&self, id: EntityId) -> bool {
+        self.backing.removed.contains(&id)
+    }
+
+    /// Sorted, deduplicated resident overlay entity IDs shadowing or augmenting
+    /// the published immutable base.
+    pub fn resident_identities(&self) -> Vec<EntityId> {
+        let mut identities = Vec::new();
+        self.manager.for_each_entity(|entity| {
+            identities.push(entity.id);
+            true
+        });
+        identities.sort_unstable();
+        identities.dedup();
+        identities
+    }
+
+    /// Visit one resident overlay row by ID under its segment read guard,
+    /// enforcing the exact same `ReadLimitExceeded` check as
+    /// `try_for_each_backed_entity`.
+    pub fn visit_resident(
+        &self,
+        id: EntityId,
+        limit_bytes: usize,
+        visit: impl FnOnce(&UnifiedEntity) -> bool,
+    ) -> Result<Option<bool>, StoreError> {
+        let effective_limit = limit_bytes.min(self.backing.read_bytes_max);
+        let result = self.manager.get_with(id, |entity| {
+            let required_bytes = crate::storage::memory_size::entity_bytes(entity);
+            if required_bytes > effective_limit {
+                return Err(StoreError::ReadLimitExceeded {
+                    required_bytes,
+                    limit_bytes: effective_limit,
+                });
+            }
+            Ok(visit(entity))
+        });
+        result.transpose()
+    }
+
+    /// Decode one physical base record with budget enforcement and restore any
+    /// collection-owned row schema, matching `try_for_each_backed_entity`.
+    pub fn decode_base_record(
+        &self,
+        record: &EncodedRecord,
+        limit_bytes: usize,
+    ) -> Result<UnifiedEntity, StoreError> {
+        let effective_limit = limit_bytes.min(self.backing.read_bytes_max);
+        let (mut entity, _) =
+            record.decode_with_budget(self.backing.format_version, effective_limit)?;
+        self.manager
+            .restore_owned_row_schemas(std::iter::once(&mut entity));
+        Ok(entity)
+    }
+}
+
 /// A cold collection with no resident changes at the checkpoint boundary.
 pub struct CleanBackingCut {
     source: Arc<dyn CollectionRead + Send + Sync>,
@@ -316,6 +416,24 @@ impl SegmentManager {
 
     pub fn has_backing(&self) -> bool {
         self.backing.read().is_some()
+    }
+
+    /// Execute `f` with a pinned immutable backing view while holding
+    /// `self.backing.read()`. Returns `Ok(None)` when the collection has no
+    /// paged backing.
+    pub fn try_with_pinned_backing<T>(
+        &self,
+        f: impl FnOnce(&PinnedBackingView<'_>) -> Result<T, StoreError>,
+    ) -> Result<Option<T>, StoreError> {
+        let guard = self.backing.read();
+        let Some(backing) = guard.as_ref() else {
+            return Ok(None);
+        };
+        let view = PinnedBackingView {
+            manager: self,
+            backing,
+        };
+        f(&view).map(Some)
     }
 
     /// Identity of the immutable base currently installed by the host.
