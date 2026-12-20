@@ -387,6 +387,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@839ed2261f110eedd370cb037b6038e074512c4e # 1.91.0
         with:
           targets: ${{ matrix.target }}
+          components: llvm-tools-preview
       - uses: ./.github/actions/install-protoc
         with:
           version: '28.3'
@@ -406,8 +407,45 @@ jobs:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
         run: |
-          cargo build --locked --release --target ${{ matrix.target }} -p reddb-io-ffi -p reddb-io
+          set -euo pipefail
+          cargo build --locked --release --target ${{ matrix.target }} -p reddb-io-ffi
           cargo build --locked --release --target ${{ matrix.target }} --bin red_client -p reddb-io-client --no-default-features
+
+          if [[ "${{ matrix.target }}" == "x86_64-unknown-linux-gnu" || "${{ matrix.target }}" == "aarch64-unknown-linux-gnu" ]]; then
+            PGO_DIR="$RUNNER_TEMP/pgo-data-${{ matrix.asset_name }}"
+            PGO_GEN_TARGET="$RUNNER_TEMP/pgo-gen-target-${{ matrix.asset_name }}"
+            rm -rf "$PGO_DIR" "$PGO_GEN_TARGET"
+            mkdir -p "$PGO_DIR"
+            LLVM_PROFDATA="$(find "$(rustc --print sysroot)/lib/rustlib" -name llvm-profdata -type f -print -quit)"
+            test -x "$LLVM_PROFDATA"
+
+            echo "=== PGO Pass 1: instrumented build (${{ matrix.target }}) ==="
+            CARGO_TARGET_DIR="$PGO_GEN_TARGET" \
+              CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold -Cprofile-generate=${PGO_DIR}" \
+              CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold -Cprofile-generate=${PGO_DIR}" \
+              cargo build --locked --release --target ${{ matrix.target }} --bin red
+
+            echo "=== PGO Clean-Room Training (${{ matrix.target }}) ==="
+            python3 scripts/ci/pgo-train.py \
+              "$PGO_GEN_TARGET/${{ matrix.target }}/release/red" \
+              --profile-dir "$PGO_DIR" \
+              --require-profraw
+
+            "$LLVM_PROFDATA" merge -o "$PGO_DIR/merged.profdata" "$PGO_DIR"/*.profraw
+            test -s "$PGO_DIR/merged.profdata"
+            rm -rf "$PGO_GEN_TARGET"
+
+            echo "=== PGO Pass 2: release-pgo (opt-level=3, fat LTO, cgu=1, profile-use) ==="
+            CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold -Cprofile-use=${PGO_DIR}/merged.profdata" \
+              CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold -Cprofile-use=${PGO_DIR}/merged.profdata" \
+              cargo build --locked --profile release-pgo --target ${{ matrix.target }} --bin red
+
+            mkdir -p "target/${{ matrix.target }}/release"
+            cp "target/${{ matrix.target }}/release-pgo/red" "target/${{ matrix.target }}/release/red"
+            rm -rf "$PGO_DIR"
+          else
+            cargo build --locked --release --target ${{ matrix.target }} -p reddb-io
+          fi
 
       - name: Strip (Linux native)
         if: matrix.target == 'x86_64-unknown-linux-gnu'
@@ -543,14 +581,23 @@ jobs:
           workspaces: |
             . -> target
 
-      - name: Build (musl, static)
+      - name: Install QEMU user emulator for ARM64 static PGO training
+        if: matrix.target == 'aarch64-unknown-linux-musl'
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends qemu-user-static
+
+      - name: Build (musl, static + Clean-Room PGO + fat LTO)
         # Keep the pinned messense musl-cross Docker images so C/C++ crypto and
         # compression crates (aws-lc-sys, ring, zstd-sys) link strictly against
         # musl without glibc leaks. Mount only registry/ and git/ into the
         # container's /root/.cargo (preserving the image's /root/.cargo/bin and
-        # /root/.cargo/config.toml cross-linker config), and chown target/ plus
-        # the mounted cache dirs afterward so Swatinem/rust-cache preserves all
-        # compiled deps across releases.
+        # /root/.cargo/config.toml cross-linker config), run PGO Pass 1 into a
+        # disposable target dir outside the cache, train cleanly on the host
+        # (natively for x86_64, via qemu-aarch64-static for aarch64), then
+        # compile Pass 2 with `--profile release-pgo` (`opt-level=3`, `lto=fat`,
+        # `codegen-units=1`, `strip=symbols`) and `-Cprofile-use`.
         env:
           MUSL_IMAGE: >-
             ${{ matrix.target == 'aarch64-unknown-linux-musl'
@@ -559,21 +606,79 @@ jobs:
         run: |
           set -euo pipefail
           CARGO_CACHE_DIR="${CARGO_HOME:-$HOME/.cargo}"
-          mkdir -p "$CARGO_CACHE_DIR/registry" "$CARGO_CACHE_DIR/git"
+          PGO_DIR="$RUNNER_TEMP/pgo-musl-${{ matrix.asset_name }}"
+          PGO_GEN_TARGET="$RUNNER_TEMP/pgo-musl-gen-${{ matrix.asset_name }}"
+          rm -rf "$PGO_DIR" "$PGO_GEN_TARGET"
+          mkdir -p "$CARGO_CACHE_DIR/registry" "$CARGO_CACHE_DIR/git" "$PGO_DIR" "$PGO_GEN_TARGET"
           cp rust-toolchain.toml "$RUNNER_TEMP/rust-toolchain.toml"
           trap 'mv -f "$RUNNER_TEMP/rust-toolchain.toml" rust-toolchain.toml 2>/dev/null || true' EXIT
           rm -f rust-toolchain.toml
+
+          echo "=== Static Pass 1: build red_client + PGO-instrumented red (${{ matrix.target }}) ==="
           docker run --rm \
             -e CARGO_BUILD_JOBS -e CARGO_INCREMENTAL \
             -v "$CARGO_CACHE_DIR/registry:/root/.cargo/registry" \
             -v "$CARGO_CACHE_DIR/git:/root/.cargo/git" \
             -v "$RUNNER_TEMP/protoc:/protoc:ro" -e PROTOC=/protoc/bin/protoc -e PROTOC_INCLUDE=/protoc/include \
+            -v "$PGO_DIR:/pgo-data" \
+            -v "$PGO_GEN_TARGET:/pgo-gen-target" \
             -v "${PWD}:/volume" -w /volume "$MUSL_IMAGE" \
             bash -lc '
               set -euo pipefail
-              cargo build --locked --release --target ${{ matrix.target }} --bin red
               cargo build --locked --release --target ${{ matrix.target }} --bin red_client -p reddb-io-client --no-default-features
+              CARGO_TARGET_DIR=/pgo-gen-target \
+                RUSTFLAGS="-C target-feature=+crt-static -Cprofile-generate=/pgo-data" \
+                cargo build --locked --release --target ${{ matrix.target }} --bin red
             '
+          sudo chown -R "$(id -u):$(id -g)" "$PGO_GEN_TARGET" "$PGO_DIR"
+
+          echo "=== Static PGO Clean-Room Training (${{ matrix.target }}) ==="
+          PGO_READY=false
+          if [[ "${{ matrix.target }}" == "x86_64-unknown-linux-musl" ]]; then
+            python3 scripts/ci/pgo-train.py \
+              "$PGO_GEN_TARGET/${{ matrix.target }}/release/red" \
+              --profile-dir "$PGO_DIR" \
+              --require-profraw
+            PGO_READY=true
+          else
+            if python3 scripts/ci/pgo-train.py \
+              "$PGO_GEN_TARGET/${{ matrix.target }}/release/red" \
+              --profile-dir "$PGO_DIR" \
+              --emulator qemu-aarch64-static \
+              --quick \
+              --require-profraw; then
+              PGO_READY=true
+            else
+              echo "::warning::ARM64 QEMU PGO training failed; falling back to release-pgo fat-LTO without profile-use"
+            fi
+          fi
+          rm -rf "$PGO_GEN_TARGET"
+
+          echo "=== Static Pass 2: release-pgo (opt-level=3, fat LTO, cgu=1, PGO=${PGO_READY}) ==="
+          docker run --rm \
+            -e CARGO_BUILD_JOBS -e CARGO_INCREMENTAL -e PGO_READY="$PGO_READY" \
+            -v "$CARGO_CACHE_DIR/registry:/root/.cargo/registry" \
+            -v "$CARGO_CACHE_DIR/git:/root/.cargo/git" \
+            -v "$RUNNER_TEMP/protoc:/protoc:ro" -e PROTOC=/protoc/bin/protoc -e PROTOC_INCLUDE=/protoc/include \
+            -v "$PGO_DIR:/pgo-data" \
+            -v "${PWD}:/volume" -w /volume "$MUSL_IMAGE" \
+            bash -lc '
+              set -euo pipefail
+              FINAL_RUSTFLAGS="-C target-feature=+crt-static"
+              if [[ "$PGO_READY" == "true" ]]; then
+                rustup component add llvm-tools-preview
+                LLVM_PROFDATA="$(find "$(rustc --print sysroot)/lib/rustlib" -name llvm-profdata -type f -print -quit)"
+                test -x "$LLVM_PROFDATA"
+                "$LLVM_PROFDATA" merge -o /pgo-data/merged.profdata /pgo-data/*.profraw
+                test -s /pgo-data/merged.profdata
+                FINAL_RUSTFLAGS="${FINAL_RUSTFLAGS} -Cprofile-use=/pgo-data/merged.profdata"
+              fi
+              RUSTFLAGS="$FINAL_RUSTFLAGS" \
+                cargo build --locked --profile release-pgo --target ${{ matrix.target }} --bin red
+              mkdir -p "target/${{ matrix.target }}/release"
+              cp "target/${{ matrix.target }}/release-pgo/red" "target/${{ matrix.target }}/release/red"
+            '
+          rm -rf "$PGO_DIR"
           sudo chown -R "$(id -u):$(id -g)" target "$CARGO_CACHE_DIR/registry" "$CARGO_CACHE_DIR/git"
 
       - name: Package assets
