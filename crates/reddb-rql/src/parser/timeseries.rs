@@ -160,6 +160,7 @@ impl<'a> Parser<'a> {
             vault_own_master_key: false,
             ai_policy: None,
             durability: None,
+            schema_mode: None,
         }))
     }
 

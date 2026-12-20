@@ -412,11 +412,21 @@ fn render_show_create_table_ddl(
         "CREATE TABLE {} ({columns})",
         render_sql_identifier(&contract.name)
     );
+    let mut with_opts = Vec::new();
     if let Some(description) = &contract.description {
-        create.push_str(&format!(
-            " WITH (DESCRIPTION = '{}')",
+        with_opts.push(format!(
+            "DESCRIPTION = '{}'",
             description.replace('\'', "''")
         ));
+    }
+    if contract.schema_mode == crate::catalog::SchemaMode::Dynamic {
+        with_opts.push("SCHEMA_MODE = 'dynamic'".to_string());
+    }
+    if !with_opts.is_empty() {
+        create.push_str(&format!(" WITH ({})", with_opts.join(", ")));
+    }
+    if contract.schema_mode == crate::catalog::SchemaMode::Strict {
+        create.push_str(" STRICT");
     }
     let mut statements = vec![create];
 

@@ -169,6 +169,23 @@ fn expand_wildcard_items(
     contract: &crate::physical::CollectionContract,
     virtual_exprs: &HashMap<String, Expr>,
 ) -> Vec<SelectItem> {
+    if !matches!(contract.schema_mode, crate::catalog::SchemaMode::Strict) {
+        // Preserve dynamic / custom fields alongside declared columns on
+        // `FLEXIBLE` (`SemiStructured`) and `Dynamic` tables: `Wildcard`
+        // projects every stored field on each row, and the trailing virtual
+        // expressions evaluate and attach every `VIRTUAL` generated column.
+        let mut items = Vec::with_capacity(1 + virtual_exprs.len());
+        items.push(SelectItem::Wildcard);
+        for column in &contract.declared_columns {
+            if let Some(expr) = virtual_exprs.get(&column.name) {
+                items.push(SelectItem::Expr {
+                    expr: expr.clone(),
+                    alias: Some(column.name.clone()),
+                });
+            }
+        }
+        return items;
+    }
     let mut items = Vec::with_capacity(contract.declared_columns.len());
     for column in &contract.declared_columns {
         if let Some(expr) = virtual_exprs.get(&column.name) {

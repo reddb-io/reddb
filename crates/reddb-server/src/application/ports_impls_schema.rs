@@ -86,6 +86,7 @@ impl RuntimeSchemaPort for RedDBRuntime {
             vault_own_master_key: false,
             ai_policy: None,
             durability: None,
+            schema_mode: None,
         };
         RedDBRuntime::execute_create_table(self, &raw_query, &query)
     }

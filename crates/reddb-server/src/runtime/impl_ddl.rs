@@ -688,6 +688,7 @@ impl RedDBRuntime {
             vault_own_master_key: false,
             ai_policy: None,
             durability: None,
+            schema_mode: None,
         };
         let result = self.execute_create_table(raw_query, &create)?;
         if is_ledger {
@@ -948,6 +949,15 @@ impl RedDBRuntime {
             let _ = store.try_set_config_tree(
                 &format!("durability.collection.{}", query.name),
                 &crate::serde_json::Value::Null,
+            );
+        }
+        if store
+            .get_collection(&query.name)
+            .is_some_and(|m| m.has_observed_extra_row_fields() || m.has_backing())
+        {
+            let _ = store.try_set_storage_metadata_value(
+                &format!("table_custom_fields.{}", query.name),
+                reddb_types::Value::Null,
             );
         }
         store
@@ -1596,6 +1606,18 @@ impl RedDBRuntime {
                         query.name
                     ));
                 }
+                AlterOperation::SetSchemaMode(mode) => {
+                    // Contract carries the authoritative `SchemaMode`.
+                    // Invalidate cached query/DML fast plans so subsequent
+                    // statements immediately observe the updated enforcement.
+                    self.invalidate_plan_cache();
+                    self.invalidate_result_cache();
+                    messages.push(format!(
+                        "schema_mode set to '{}' on '{}'",
+                        mode.as_str(),
+                        query.name
+                    ));
+                }
                 AlterOperation::SetVersioned(on) => {
                     // Opt the collection into (or out of) Git-for-Data.
                     // Persists a row in red.vcs.settings; next AS OF /
@@ -2218,6 +2240,9 @@ impl RedDBRuntime {
             .snapshot()
             .collection_contract_arc(&query.table)
         {
+            let strict_table = contract.declared_model.is_table()
+                && contract.schema_mode == crate::catalog::SchemaMode::Strict
+                && !contract.declared_columns.is_empty();
             for col in &query.columns {
                 if contract.declared_columns.iter().any(|declared| {
                     declared.name.eq_ignore_ascii_case(col)
@@ -2229,6 +2254,19 @@ impl RedDBRuntime {
                     return Err(RedDBError::Query(format!(
                         "virtual generated column '{col}' cannot be indexed directly; use STORED instead"
                     )));
+                }
+                if strict_table {
+                    let root_col = col.split('.').next().unwrap_or(col);
+                    if !contract
+                        .declared_columns
+                        .iter()
+                        .any(|declared| declared.name.eq_ignore_ascii_case(root_col))
+                    {
+                        return Err(RedDBError::Query(format!(
+                            "collection '{}' is strict and cannot index undeclared column '{col}'",
+                            query.table
+                        )));
+                    }
                 }
             }
         }
@@ -2942,6 +2980,15 @@ impl RedDBRuntime {
         }
 
         self.clear_dropped_rls_definitions(name)?;
+        if store
+            .get_collection(name)
+            .is_some_and(|m| m.has_observed_extra_row_fields() || m.has_backing())
+        {
+            let _ = store.try_set_storage_metadata_value(
+                &format!("table_custom_fields.{name}"),
+                reddb_types::Value::Null,
+            );
+        }
         store
             .drop_collection(name)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
@@ -3462,6 +3509,9 @@ fn apply_alter_operations_to_contract(
             AlterOperation::EnableTenancy { .. } | AlterOperation::DisableTenancy => {}
             AlterOperation::SetAppendOnly(on) => {
                 contract.append_only = *on;
+            }
+            AlterOperation::SetSchemaMode(mode) => {
+                contract.schema_mode = *mode;
             }
             // VCS opt-in is persisted to red.vcs.settings by the
             // executor, not the contract — nothing to do here.
@@ -4955,5 +5005,443 @@ mod tests {
             );
             assert!(!contract.description_generated, "{name}");
         }
+    }
+
+    #[test]
+    fn m05_strict_table_enforces_declared_columns_on_dml_index_and_show_create() {
+        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("runtime");
+        rt.execute_query(
+            "CREATE TABLE orders (\
+                id INT PRIMARY KEY, \
+                sku TEXT NOT NULL, \
+                amount INT CHECK (amount > 0)\
+            ) STRICT",
+        )
+        .expect("create strict table");
+
+        assert_eq!(
+            rt.db().collection_contract("orders").unwrap().schema_mode,
+            crate::catalog::SchemaMode::Strict
+        );
+        let meta = rt
+            .execute_query("SELECT schema_mode FROM red.collections WHERE name = 'orders'")
+            .expect("red.collections");
+        assert_eq!(
+            meta.result.records[0].get("schema_mode"),
+            Some(&Value::text("strict"))
+        );
+
+        let show = rt
+            .execute_query("SHOW CREATE TABLE orders")
+            .expect("show create strict");
+        let Some(Value::Text(ddl)) = show.result.records[0].get("ddl") else {
+            panic!("expected DDL text");
+        };
+        let create_stmt = ddl
+            .split(';')
+            .next()
+            .expect("CREATE TABLE statement")
+            .trim();
+        assert!(
+            create_stmt.ends_with(" STRICT"),
+            "expected STRICT suffix: {create_stmt}"
+        );
+        let reparsed = reddb_rql::parser::parse(create_stmt).expect("reparse DDL");
+        assert!(matches!(
+            reparsed.query,
+            reddb_rql::ast::QueryExpr::CreateTable(t)
+                if t.schema_mode == Some(crate::catalog::SchemaMode::Strict)
+        ));
+
+        // Undeclared column on INSERT is rejected.
+        let err = rt
+            .execute_query(
+                "INSERT INTO orders (id, sku, amount, extra) VALUES (1, 'A', 10, 'nope')",
+            )
+            .expect_err("strict table must reject undeclared INSERT column");
+        assert!(err.to_string().contains("strict"), "{err}");
+
+        // Valid single and multi-row INSERTs succeed.
+        rt.execute_query("INSERT INTO orders (id, sku, amount) VALUES (1, 'A', 10)")
+            .expect("insert 1");
+        rt.execute_query("INSERT INTO orders (id, sku, amount) VALUES (2, 'B', 20), (3, 'C', 30)")
+            .expect("batch insert");
+
+        // Undeclared column on UPDATE is rejected.
+        let err = rt
+            .execute_query("UPDATE orders SET extra = 'nope' WHERE id = 1")
+            .expect_err("strict table must reject undeclared UPDATE column");
+        assert!(err.to_string().contains("strict"), "{err}");
+
+        // Undeclared column on CREATE INDEX is rejected; declared column succeeds.
+        let err = rt
+            .execute_query("CREATE INDEX idx_orders_extra ON orders (extra)")
+            .expect_err("strict table must reject undeclared index column");
+        assert!(err.to_string().contains("strict"), "{err}");
+        rt.execute_query("CREATE INDEX idx_orders_sku ON orders (sku)")
+            .expect("declared index succeeds");
+
+        // Undeclared column in WHERE arithmetic expression remains an error.
+        let err = rt
+            .execute_query("SELECT id FROM orders WHERE missing + 1 > 1")
+            .expect_err("unknown column must fail");
+        assert!(err.to_string().contains("unknown column"), "{err}");
+
+        // ALTER TABLE SET FLEXIBLE = true unlocks custom fields + custom indexes.
+        rt.execute_query("ALTER TABLE orders SET FLEXIBLE = true")
+            .expect("alter to flexible");
+        assert_eq!(
+            rt.db().collection_contract("orders").unwrap().schema_mode,
+            crate::catalog::SchemaMode::SemiStructured
+        );
+        rt.execute_query(
+            "INSERT INTO orders (id, sku, amount, urgency) VALUES (4, 'D', 40, 'rush')",
+        )
+        .expect("flexible insert with custom field");
+        rt.execute_query("UPDATE orders SET urgency = 'standard' WHERE id = 1")
+            .expect("flexible update attaching custom field");
+        rt.execute_query("CREATE INDEX idx_orders_urgency ON orders (urgency)")
+            .expect("index on custom field");
+        let rush = rt
+            .execute_query("SELECT id FROM orders WHERE urgency = 'rush'")
+            .expect("query custom field index");
+        assert_eq!(rush.result.records.len(), 1);
+        assert_eq!(rush.result.records[0].get("id"), Some(&Value::Integer(4)));
+
+        // Switching back to STRICT blocks new undeclared writes while keeping existing rows readable.
+        rt.execute_query("ALTER TABLE orders SET STRICT = true")
+            .expect("alter back to strict");
+        assert_eq!(
+            rt.db().collection_contract("orders").unwrap().schema_mode,
+            crate::catalog::SchemaMode::Strict
+        );
+        assert!(rt
+            .execute_query(
+                "INSERT INTO orders (id, sku, amount, urgency) VALUES (5, 'E', 50, 'low')"
+            )
+            .is_err());
+        assert!(rt
+            .execute_query("UPDATE orders SET urgency = 'vip' WHERE id = 4")
+            .is_err());
+        let existing = rt
+            .execute_query("SELECT id, urgency FROM orders WHERE id = 4")
+            .expect("existing custom field remains readable");
+        assert_eq!(
+            existing.result.records[0].get("urgency"),
+            Some(&Value::text("rush"))
+        );
+    }
+
+    #[test]
+    fn m05_flexible_table_custom_fields_generated_columns_indexes_and_paged_cold_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let options = RedDBOptions::persistent(dir.path().join("flexible.rdb"));
+        let int_ids = |rt: &RedDBRuntime, sql: &str| -> Vec<i64> {
+            rt.execute_query(sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e}"))
+                .result
+                .records
+                .iter()
+                .map(|r| match r.get("id") {
+                    Some(Value::Integer(v)) => *v,
+                    other => panic!("expected integer id in {sql}, got {other:?}"),
+                })
+                .collect()
+        };
+
+        {
+            let rt = RedDBRuntime::with_options(options.clone()).expect("open");
+            rt.execute_query(
+                "CREATE TABLE products (\
+                    id INT PRIMARY KEY, \
+                    sku TEXT NOT NULL, \
+                    price INT NOT NULL CHECK (price > 0), \
+                    qty INT NOT NULL, \
+                    total INT GENERATED ALWAYS AS (price * qty) STORED, \
+                    double_total INT GENERATED ALWAYS AS (total * 2) VIRTUAL\
+                ) FLEXIBLE",
+            )
+            .expect("create flexible table");
+
+            assert_eq!(
+                rt.db().collection_contract("products").unwrap().schema_mode,
+                crate::catalog::SchemaMode::SemiStructured
+            );
+
+            // Declared constraints remain strictly enforced on FLEXIBLE tables.
+            assert!(rt
+                .execute_query("INSERT INTO products (id, price, qty) VALUES (99, 10, 1)")
+                .is_err());
+            assert!(rt
+                .execute_query(
+                    "INSERT INTO products (id, sku, price, qty, color) VALUES (99, 'BAD', 0, 1, 'red')"
+                )
+                .is_err());
+
+            // Row 1: declared columns only (fixes initial column_schema without custom fields).
+            rt.execute_query(
+                "INSERT INTO products (id, sku, price, qty) VALUES (1, 'BULB-BASE', 10, 2)",
+            )
+            .expect("insert row 1");
+            // Duplicate PK still rejected.
+            assert!(rt
+                .execute_query(
+                    "INSERT INTO products (id, sku, price, qty, color) VALUES (1, 'DUP', 10, 2, 'red')"
+                )
+                .is_err());
+
+            // Row 2: single-row insert with typed custom fields.
+            rt.execute_query(
+                "INSERT INTO products (id, sku, price, qty, color, wattage) \
+                 VALUES (2, 'BULB-LED', 25, 4, 'warm-white', 12)",
+            )
+            .expect("insert row 2");
+
+            // Rows 3 & 4: multi-row batch insert with typed custom fields.
+            rt.execute_query(
+                "INSERT INTO products (id, sku, price, qty, color, wattage) VALUES \
+                 (3, 'BULB-PRO', 30, 3, 'daylight', 18), \
+                 (4, 'BULB-MINI', 5, 6, 'warm-white', 5)",
+            )
+            .expect("batch insert rows 3-4");
+
+            // SELECT * preserves BOTH custom fields AND STORED + VIRTUAL generated columns.
+            let star = rt
+                .execute_query("SELECT * FROM products WHERE id = 2")
+                .expect("select * flexible with virtual");
+            assert_eq!(star.result.records.len(), 1);
+            assert_eq!(
+                star.result.records[0].get("color"),
+                Some(&Value::text("warm-white"))
+            );
+            assert_eq!(
+                star.result.records[0].get("wattage"),
+                Some(&Value::Integer(12))
+            );
+            assert_eq!(
+                star.result.records[0].get("total"),
+                Some(&Value::Integer(100))
+            );
+            assert_eq!(
+                star.result.records[0].get("double_total"),
+                Some(&Value::Integer(200))
+            );
+
+            // Sparse custom-field expression evaluates absent wattage on row 1 as NULL (no crash!).
+            assert_eq!(
+                int_ids(
+                    &rt,
+                    "SELECT id FROM products WHERE wattage + 2 > 12 ORDER BY id"
+                ),
+                vec![2, 3]
+            );
+            // Genuine typo still fails loudly with unknown column!
+            let typo_err = rt
+                .execute_query("SELECT id FROM products WHERE nonexistent_typo + 1 > 1")
+                .expect_err("typo must remain unknown column error");
+            assert!(
+                typo_err.to_string().contains("unknown column"),
+                "{typo_err}"
+            );
+
+            // UPDATE attaches a brand-new custom field to row 1 and updates declared qty on row 2
+            // (recomputing STORED total while preserving custom fields).
+            rt.execute_query("UPDATE products SET warranty_years = 3 WHERE id = 1")
+                .expect("update custom field on row 1");
+            rt.execute_query("UPDATE products SET qty = 5 WHERE id = 2")
+                .expect("update declared qty on row 2");
+            let updated2 = rt
+                .execute_query("SELECT * FROM products WHERE id = 2")
+                .expect("select updated row 2");
+            assert_eq!(
+                updated2.result.records[0].get("total"),
+                Some(&Value::Integer(125))
+            );
+            assert_eq!(
+                updated2.result.records[0].get("double_total"),
+                Some(&Value::Integer(250))
+            );
+            assert_eq!(
+                updated2.result.records[0].get("color"),
+                Some(&Value::text("warm-white"))
+            );
+            assert_eq!(
+                updated2.result.records[0].get("wattage"),
+                Some(&Value::Integer(12))
+            );
+
+            // Secondary indexes on custom fields (HASH + BTREE) AND STORED generated column!
+            rt.execute_query("CREATE INDEX idx_products_color ON products (color) USING HASH")
+                .expect("create hash index on custom field");
+            rt.execute_query("CREATE INDEX idx_products_wattage ON products (wattage) USING BTREE")
+                .expect("create btree index on custom field");
+            rt.execute_query("CREATE INDEX idx_products_total ON products (total) USING BTREE")
+                .expect("create btree index on stored generated column");
+
+            assert_eq!(
+                int_ids(
+                    &rt,
+                    "SELECT id FROM products WHERE color = 'warm-white' ORDER BY id"
+                ),
+                vec![2, 4]
+            );
+            assert_eq!(
+                int_ids(
+                    &rt,
+                    "SELECT id FROM products WHERE wattage >= 12 ORDER BY id"
+                ),
+                vec![2, 3]
+            );
+            assert_eq!(
+                int_ids(&rt, "SELECT id FROM products WHERE total >= 90 ORDER BY id"),
+                vec![2, 3]
+            );
+
+            // Universal cross-collection query finds a custom field absent from column_schema.
+            let universal = rt
+                .execute_query("SELECT * WHERE warranty_years = 3")
+                .expect("universal custom field query");
+            assert_eq!(universal.result.records.len(), 1);
+            assert_eq!(
+                universal.result.records[0].get("id"),
+                Some(&Value::Integer(1))
+            );
+
+            rt.checkpoint().expect("checkpoint flexible db");
+        }
+
+        // Cold reopen from paged .rdb storage — verify contract, custom fields,
+        // sparse predicates (hydrated from red.storage.metadata), virtual/stored
+        // generated columns, and custom-field indexes all survive cleanly.
+        {
+            let reopened = RedDBRuntime::with_options(options).expect("cold reopen");
+            assert_eq!(
+                reopened
+                    .db()
+                    .collection_contract("products")
+                    .unwrap()
+                    .schema_mode,
+                crate::catalog::SchemaMode::SemiStructured
+            );
+            assert_eq!(
+                int_ids(
+                    &reopened,
+                    "SELECT id FROM products WHERE wattage + 2 > 12 ORDER BY id"
+                ),
+                vec![2, 3]
+            );
+            assert_eq!(
+                int_ids(
+                    &reopened,
+                    "SELECT id FROM products WHERE warranty_years + 1 = 4 ORDER BY id"
+                ),
+                vec![1]
+            );
+            let typo_err = reopened
+                .execute_query("SELECT id FROM products WHERE nonexistent_typo + 1 > 1")
+                .expect_err("typo must still fail after cold reopen");
+            assert!(
+                typo_err.to_string().contains("unknown column"),
+                "{typo_err}"
+            );
+            assert_eq!(
+                int_ids(
+                    &reopened,
+                    "SELECT id FROM products WHERE color = 'warm-white' ORDER BY id"
+                ),
+                vec![2, 4]
+            );
+            assert_eq!(
+                int_ids(
+                    &reopened,
+                    "SELECT id FROM products WHERE total >= 90 ORDER BY id"
+                ),
+                vec![2, 3]
+            );
+            let star = reopened
+                .execute_query("SELECT * FROM products WHERE id = 2")
+                .expect("select * after cold reopen");
+            assert_eq!(star.result.records.len(), 1);
+            assert_eq!(
+                star.result.records[0].get("total"),
+                Some(&Value::Integer(125))
+            );
+            assert_eq!(
+                star.result.records[0].get("double_total"),
+                Some(&Value::Integer(250))
+            );
+            assert_eq!(
+                star.result.records[0].get("color"),
+                Some(&Value::text("warm-white"))
+            );
+            assert_eq!(
+                star.result.records[0].get("wattage"),
+                Some(&Value::Integer(12))
+            );
+        }
+    }
+
+    #[test]
+    fn m05_dynamic_table_treats_absent_fields_as_null_and_persists_mode() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let options = RedDBOptions::persistent(dir.path().join("dynamic.rdb"));
+        {
+            let rt = RedDBRuntime::with_options(options.clone()).expect("open");
+            rt.execute_query(
+                "CREATE TABLE events (id INT PRIMARY KEY) WITH (schema_mode = 'dynamic')",
+            )
+            .expect("create dynamic table");
+            assert_eq!(
+                rt.db().collection_contract("events").unwrap().schema_mode,
+                crate::catalog::SchemaMode::Dynamic
+            );
+            let show = rt
+                .execute_query("SHOW CREATE TABLE events")
+                .expect("show create dynamic");
+            let Some(Value::Text(ddl)) = show.result.records[0].get("ddl") else {
+                panic!("expected DDL text");
+            };
+            let create_stmt = ddl
+                .split(';')
+                .next()
+                .expect("CREATE TABLE statement")
+                .trim();
+            assert!(
+                create_stmt.contains("SCHEMA_MODE = 'dynamic'"),
+                "{create_stmt}"
+            );
+            let reparsed = reddb_rql::parser::parse(create_stmt).expect("reparse");
+            assert!(matches!(
+                reparsed.query,
+                reddb_rql::ast::QueryExpr::CreateTable(t)
+                    if t.schema_mode == Some(crate::catalog::SchemaMode::Dynamic)
+            ));
+
+            rt.execute_query("INSERT INTO events (id, kind, score) VALUES (1, 'click', 10)")
+                .expect("insert dynamic row 1");
+            rt.execute_query("INSERT INTO events (id) VALUES (2)")
+                .expect("insert dynamic row 2");
+            // Even an unseen field evaluates to NULL in Dynamic mode (matches Document semantics).
+            let unseen = rt
+                .execute_query("SELECT id FROM events WHERE never_written + 1 > 0")
+                .expect("dynamic unseen field evaluates to NULL");
+            assert!(unseen.result.records.is_empty());
+
+            rt.execute_query("ALTER TABLE events SET SCHEMA_MODE = 'strict'")
+                .expect("alter dynamic to strict");
+            rt.checkpoint().expect("checkpoint");
+        }
+        let reopened = RedDBRuntime::with_options(options).expect("reopen");
+        assert_eq!(
+            reopened
+                .db()
+                .collection_contract("events")
+                .unwrap()
+                .schema_mode,
+            crate::catalog::SchemaMode::Strict
+        );
+        assert!(reopened
+            .execute_query("INSERT INTO events (id, rogue) VALUES (3, 'x')")
+            .is_err());
     }
 }

@@ -22,7 +22,7 @@ mod graph_index_merge;
 
 use parking_lot::RwLock;
 use std::cell::UnsafeCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
@@ -626,6 +626,10 @@ impl UnifiedSegment for Arc<ShardedRwLock<GrowingSegment>> {
     }
 }
 
+/// Bounded cap on distinct observed custom row field names tracked per
+/// collection for semi-structured (`FLEXIBLE`) missing-field evaluation.
+const MAX_OBSERVED_EXTRA_ROW_FIELDS: usize = 4_096;
+
 /// Number of primary-key hash stripes for single-row constraint admission.
 /// Power of two so stripe selection is a single bitmask after hashing.
 pub const ROW_CONSTRAINT_STRIPES: usize = 64;
@@ -695,6 +699,21 @@ pub struct SegmentManager {
     // A bounded set of exact named-row shapes. Dynamic collections have no
     // declared schema; sharing their names must not invent a table contract.
     recovery_row_schemas: RwLock<Vec<Arc<Vec<String>>>>,
+    /// Distinct named-row fields observed outside `column_schema` (used by
+    /// `FLEXIBLE` / `SemiStructured` tables so sparse custom fields evaluate to
+    /// `NULL` on rows that omit them without masking genuine column typos).
+    extra_row_fields: RwLock<HashSet<String>>,
+    /// Lock-free gate: false on homogeneous / positional tables (zero overhead).
+    has_extra_row_fields: AtomicBool,
+    /// Set if a collection exceeds `MAX_OBSERVED_EXTRA_ROW_FIELDS` distinct custom names.
+    extra_row_fields_overflowed: AtomicBool,
+    /// One-shot flag ensuring cold paged-reopen hydration from storage metadata
+    /// runs at most once per collection open.
+    custom_fields_metadata_hydrated: AtomicBool,
+    /// Subset of undeclared custom fields already flushed to durable
+    /// `red.storage.metadata` so repeat writes of the same custom fields avoid
+    /// redundant metadata writes.
+    persisted_custom_fields: RwLock<HashSet<String>>,
     /// Statistics (slow path — not updated on every insert).
     stats: RwLock<ManagerStats>,
     /// Consolidation in flight, if any. Only `run_maintenance` touches it, so
@@ -753,6 +772,11 @@ impl SegmentManager {
             column_schema: RwLock::new(None),
             schema_epoch: CachePadded::new(AtomicU64::new(0)),
             recovery_row_schemas: RwLock::new(Vec::new()),
+            extra_row_fields: RwLock::new(HashSet::new()),
+            has_extra_row_fields: AtomicBool::new(false),
+            extra_row_fields_overflowed: AtomicBool::new(false),
+            custom_fields_metadata_hydrated: AtomicBool::new(false),
+            persisted_custom_fields: RwLock::new(HashSet::new()),
             stats: RwLock::new(ManagerStats::default()),
             consolidation: RwLock::new(None),
             events: RwLock::new(Vec::new()),
@@ -807,6 +831,206 @@ impl SegmentManager {
     #[inline]
     pub fn column_schema_epoch(&self) -> u64 {
         self.schema_epoch.load(Ordering::Acquire)
+    }
+
+    /// Record any named or non-canonical schema row field names on `entity`
+    /// into the bounded observed field set. Zero-cost no-op for non-row
+    /// entities and positional rows matching `self.column_schema` by pointer.
+    #[inline]
+    fn record_observed_row_fields(&self, entity: &UnifiedEntity) {
+        let super::entity::EntityData::Row(ref row) = entity.data else {
+            return;
+        };
+        if self.extra_row_fields_overflowed.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Some(ref named) = row.named {
+            if named.is_empty() {
+                return;
+            }
+            if self.has_extra_row_fields.load(Ordering::Acquire) {
+                let guard = self.extra_row_fields.read();
+                if named.keys().all(|key| guard.contains(key)) {
+                    return;
+                }
+            }
+            let mut guard = self.extra_row_fields.write();
+            let mut added = false;
+            for key in named.keys() {
+                if guard.contains(key) {
+                    continue;
+                }
+                if guard.len() >= MAX_OBSERVED_EXTRA_ROW_FIELDS {
+                    self.extra_row_fields_overflowed
+                        .store(true, Ordering::Release);
+                    break;
+                }
+                guard.insert(key.clone());
+                added = true;
+            }
+            if added {
+                self.has_extra_row_fields.store(true, Ordering::Release);
+            }
+        } else if let Some(ref row_schema) = row.schema {
+            if row_schema.is_empty() {
+                return;
+            }
+            // Fast path: positional row sharing the collection's primary schema Arc.
+            if self
+                .column_schema
+                .read()
+                .as_ref()
+                .is_some_and(|col_schema| Arc::ptr_eq(col_schema, row_schema))
+            {
+                return;
+            }
+            if self.has_extra_row_fields.load(Ordering::Acquire) {
+                let guard = self.extra_row_fields.read();
+                if row_schema.iter().all(|key| guard.contains(key)) {
+                    return;
+                }
+            }
+            let mut guard = self.extra_row_fields.write();
+            let mut added = false;
+            for key in row_schema.iter() {
+                if guard.contains(key) {
+                    continue;
+                }
+                if guard.len() >= MAX_OBSERVED_EXTRA_ROW_FIELDS {
+                    self.extra_row_fields_overflowed
+                        .store(true, Ordering::Release);
+                    break;
+                }
+                guard.insert(key.clone());
+                added = true;
+            }
+            if added {
+                self.has_extra_row_fields.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    /// Register custom field names (e.g. hydrated from durable config on cold
+    /// paged reopen or newly written on a `FLEXIBLE` table). Returns `true`
+    /// when at least one genuinely new field name was added.
+    pub fn register_observed_row_fields<I>(&self, names: I) -> bool
+    where
+        I: IntoIterator<Item = String>,
+    {
+        if self.extra_row_fields_overflowed.load(Ordering::Relaxed) {
+            return false;
+        }
+        let incoming: Vec<String> = names.into_iter().collect();
+        if incoming.is_empty() {
+            return false;
+        }
+        if self.has_extra_row_fields.load(Ordering::Acquire) {
+            let guard = self.extra_row_fields.read();
+            if incoming.iter().all(|name| guard.contains(name)) {
+                return false;
+            }
+        }
+        let mut guard = self.extra_row_fields.write();
+        let mut added = false;
+        for name in incoming {
+            if guard.contains(&name) {
+                continue;
+            }
+            if guard.len() >= MAX_OBSERVED_EXTRA_ROW_FIELDS {
+                self.extra_row_fields_overflowed
+                    .store(true, Ordering::Release);
+                break;
+            }
+            guard.insert(name);
+            added = true;
+        }
+        if added {
+            self.has_extra_row_fields.store(true, Ordering::Release);
+        }
+        added
+    }
+
+    /// True if `name` has been observed on any row in this collection (either
+    /// in `column_schema` or in `extra_row_fields`).
+    #[inline]
+    pub fn has_observed_row_field(&self, name: &str) -> bool {
+        if self
+            .column_schema
+            .read()
+            .as_ref()
+            .is_some_and(|schema| schema.iter().any(|col| col == name))
+        {
+            return true;
+        }
+        if self.extra_row_fields_overflowed.load(Ordering::Acquire) {
+            return true;
+        }
+        if !self.has_extra_row_fields.load(Ordering::Acquire) {
+            return false;
+        }
+        self.extra_row_fields.read().contains(name)
+    }
+
+    /// Sorted list of observed extra row fields (empty when none recorded).
+    pub fn observed_extra_row_fields(&self) -> Vec<String> {
+        if !self.has_extra_row_fields.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let mut out: Vec<String> = self.extra_row_fields.read().iter().cloned().collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// True if at least one extra row field was observed in memory.
+    #[inline]
+    pub fn has_observed_extra_row_fields(&self) -> bool {
+        self.has_extra_row_fields.load(Ordering::Acquire)
+    }
+
+    /// Claim one-shot cold-reopen hydration from `red.storage.metadata`.
+    /// Returns `true` for the first caller after open, `false` thereafter.
+    #[inline]
+    pub fn try_mark_custom_fields_hydrated(&self) -> bool {
+        !self
+            .custom_fields_metadata_hydrated
+            .swap(true, Ordering::AcqRel)
+    }
+
+    /// Record custom field names as persisted to `red.storage.metadata`.
+    /// Returns `true` when at least one name had not yet been persisted.
+    pub fn mark_custom_fields_persisted(&self, names: &[String]) -> bool {
+        if names.is_empty() {
+            return false;
+        }
+        {
+            let guard = self.persisted_custom_fields.read();
+            if names.iter().all(|name| guard.contains(name)) {
+                return false;
+            }
+        }
+        let mut guard = self.persisted_custom_fields.write();
+        let mut added = false;
+        for name in names {
+            if guard.len() >= MAX_OBSERVED_EXTRA_ROW_FIELDS {
+                break;
+            }
+            if guard.insert(name.clone()) {
+                added = true;
+            }
+        }
+        added
+    }
+
+    /// Sorted list of custom field names recorded as persisted.
+    pub fn persisted_custom_fields_snapshot(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .persisted_custom_fields
+            .read()
+            .iter()
+            .cloned()
+            .collect();
+        out.sort_unstable();
+        out
     }
 
     // Positional file records omit the shared column names. Restore them on
@@ -1213,6 +1437,7 @@ impl SegmentManager {
         let entity_id = entity.id;
         let segment_id = segment.id();
 
+        self.record_observed_row_fields(&entity);
         let version_hint = Self::live_row_version_key(&entity);
         segment.insert(entity)?;
         let mapped = map(segment
@@ -1354,6 +1579,7 @@ impl SegmentManager {
         mut entity: UnifiedEntity,
         check_duplicate: bool,
     ) -> Result<EntityId, SegmentError> {
+        self.record_observed_row_fields(&entity);
         self.restore_snapshot_row_layout(&mut entity);
         self.maybe_seal_growing()?;
         if check_duplicate && self.get_with(entity.id, |_| ()).is_some() {
@@ -1517,6 +1743,14 @@ impl SegmentManager {
                         }
                     }
                 }
+            }
+        }
+        for entity in &entities {
+            if matches!(
+                entity.data,
+                super::entity::EntityData::Row(ref row) if row.named.is_some() || row.schema.is_some()
+            ) {
+                self.record_observed_row_fields(entity);
             }
         }
 
@@ -1949,6 +2183,7 @@ impl SegmentManager {
 
     /// Update an entity
     pub fn update(&self, entity: UnifiedEntity) -> Result<(), SegmentError> {
+        self.record_observed_row_fields(&entity);
         self.materialize_backing_entity(entity.id)?;
         let entity_id = entity.id;
         let mut entity = Some(entity);
@@ -1986,6 +2221,7 @@ impl SegmentManager {
         entity: UnifiedEntity,
         metadata: Option<&Metadata>,
     ) -> Result<(), SegmentError> {
+        self.record_observed_row_fields(&entity);
         self.materialize_backing_entity(entity.id)?;
         let entity_id = entity.id;
         let deadline_ms =
@@ -2040,6 +2276,7 @@ impl SegmentManager {
         entity: UnifiedEntity,
         modified_columns: &[String],
     ) -> Result<(), SegmentError> {
+        self.record_observed_row_fields(&entity);
         self.materialize_backing_entity(entity.id)?;
         let entity_id = entity.id;
         let mut entity = Some(entity);
@@ -2082,6 +2319,7 @@ impl SegmentManager {
         modified_columns: &[String],
         metadata: Option<&Metadata>,
     ) -> Result<(), SegmentError> {
+        self.record_observed_row_fields(&entity);
         self.materialize_backing_entity(entity.id)?;
         let entity_id = entity.id;
         let deadline_ms =

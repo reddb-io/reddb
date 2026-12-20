@@ -217,6 +217,42 @@ impl CollectionModel {
     }
 }
 
+/// Schema enforcement mode for a collection contract.
+///
+/// - `Strict`: only declared columns are accepted on write and index creation;
+///   unknown columns fail loudly.
+/// - `SemiStructured` (`FLEXIBLE`): declared columns enforce full SQL types,
+///   nullability, defaults, `CHECK`, `GENERATED`, `UNIQUE`, and `PRIMARY KEY`
+///   constraints while permitting arbitrary extra typed custom fields per row.
+/// - `Dynamic`: schemaless / open fields; absent fields evaluate to `NULL`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SchemaMode {
+    Strict,
+    SemiStructured,
+    Dynamic,
+}
+
+impl SchemaMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::SemiStructured => "semi_structured",
+            Self::Dynamic => "dynamic",
+        }
+    }
+
+    /// Parse SQL DDL schema-mode spelling (`strict`, `flexible`,
+    /// `semi_structured`, `semistructured`, `dynamic`, case-insensitive).
+    pub fn from_sql_name(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "strict" => Some(Self::Strict),
+            "flexible" | "semi_structured" | "semistructured" => Some(Self::SemiStructured),
+            "dynamic" => Some(Self::Dynamic),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubscriptionOperation {
     Insert,

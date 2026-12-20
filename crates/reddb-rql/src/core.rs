@@ -2237,6 +2237,11 @@ pub struct CreateTableQuery {
     /// or `WITH (durability = ASYNC_WINDOW(250))`. `None` inherits the store's
     /// default strict ACID durability.
     pub durability: Option<String>,
+    /// Optional explicit schema enforcement mode declared via trailing
+    /// `STRICT` / `FLEXIBLE` or `WITH (strict = true|false | flexible =
+    /// true|false | schema_mode = 'strict'|'flexible'|'semi_structured'|'dynamic')`.
+    /// `None` preserves the engine default (`SchemaMode::SemiStructured`).
+    pub schema_mode: Option<reddb_types::catalog::SchemaMode>,
 }
 
 #[derive(Debug, Clone)]
@@ -2547,6 +2552,12 @@ pub enum AlterOperation {
     /// guard; setting `false` re-enables them. Existing rows are
     /// untouched either way — this is a purely declarative switch.
     SetAppendOnly(bool),
+    /// `SET FLEXIBLE = true|false`, `SET STRICT = true|false`, or
+    /// `SET SCHEMA_MODE = 'strict'|'flexible'|'semi_structured'|'dynamic'` —
+    /// switches the collection contract's `SchemaMode` for subsequent writes,
+    /// index creation, and missing-column evaluation without rewriting existing
+    /// rows.
+    SetSchemaMode(reddb_types::catalog::SchemaMode),
     /// `SET VERSIONED = true|false` — opt the table into (or out of)
     /// Git-for-Data. Enables merge / diff / AS OF semantics against
     /// this collection. Works retroactively: previously-created

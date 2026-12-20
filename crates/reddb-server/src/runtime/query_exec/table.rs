@@ -3671,11 +3671,25 @@ fn universal_collection_may_have_fields(db: &RedDB, collection: &str, fields: &[
     };
     if let Some(schema) = manager.column_schema() {
         if !schema.is_empty() {
-            return fields.iter().all(|field| {
+            let schema_matches_all = fields.iter().all(|field| {
                 schema
                     .iter()
                     .any(|column| column.eq_ignore_ascii_case(field))
             });
+            if schema_matches_all {
+                return true;
+            }
+            // For strict tables (or tables without dynamic fields), the fixed
+            // positional schema is exhaustive. For `FLEXIBLE` (`SemiStructured`)
+            // and `Dynamic` collections, individual rows may carry extra named
+            // custom fields outside `column_schema`, so fall through instead of
+            // pruning the collection prematurely.
+            if contract
+                .as_ref()
+                .is_some_and(|c| !universal_contract_may_have_dynamic_fields(c))
+            {
+                return false;
+            }
         }
     }
 
