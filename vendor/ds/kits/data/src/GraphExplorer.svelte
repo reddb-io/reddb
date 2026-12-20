@@ -5,6 +5,7 @@
     Input,
     Textarea,
     Checkbox,
+    Icon,
     Link,
     EmptyState,
     StateIllustration,
@@ -409,7 +410,7 @@
               >{/each}
           </div>
           <pre class={styles.value}>{JSON.stringify(node.data, null, 2)}</pre>
-        {:else if edge}<p>{edge.source} → {edge.target}</p>
+        {:else if edge}<p>{edge.source} <Icon icon="arrow-right" size="text" class="inline-block align-middle rtl:-scale-x-100" aria-hidden="true" /><span class="sr-only">to</span> {edge.target}</p>
           <pre class={styles.value}>{JSON.stringify(
               edge.data ?? {},
               null,

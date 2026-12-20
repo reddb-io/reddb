@@ -1,6 +1,6 @@
 // Which surface the Logo sits on when the caller does not say.
 //
-// ADR 0004's `on="light" | "dark"` names the surface behind the Mark. The
+// `on="light" | "dark"` names the surface behind the Mark. The
 // Color Scheme, not the directional Theme, is the document-level signal that
 // answers that contrast question. A local surface still uses `on` explicitly.
 

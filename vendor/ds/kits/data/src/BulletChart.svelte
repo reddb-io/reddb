@@ -1,5 +1,5 @@
 <!--
-  High-density Bullet Chart (ADR 0065).
+  High-density Bullet Chart.
   Displays actual performance, target threshold marker, and qualitative ranges
   inside a compact horizontal row suitable for dashboards or DataTable cells.
 -->

@@ -1,4 +1,4 @@
-<!-- Compact trend marks; LayerChart-powered per ADR 0013. -->
+<!-- Compact trend marks; LayerChart-powered. -->
 <script module lang="ts">
   export type { SparklineVariant } from "./chart";
   export type { ChartCurve, ChartSeries } from "./chart";

@@ -1,5 +1,6 @@
 import type { KpiPolarity } from "../kpi-card";
 import type { KpiCardContract } from "./kpicard";
+import type { KpiCardSize } from "../../kpi-card.variants";
 export interface StripMetric {
   /** Optional footer action on this metric. */
   action?: KpiCardContract["action"];
@@ -25,4 +26,6 @@ export interface MetricStripContract {
   label: string;
   /** Metrics in reading order, with stable ids. */
   items: readonly StripMetric[];
+  /** The cards' size, `xs` to `lg`, relative to Density; it also sets the gutter. Defaults to `md`. */
+  size?: KpiCardSize;
 }

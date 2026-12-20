@@ -5,7 +5,7 @@
   import { CONTROL_SIZE_CONTEXT } from "./core/control-size";
   import Icon, { type IconGlyph } from "./Icon.svelte";
   import Image, { type ImageAsset } from "./Image.svelte";
-  import LoadingIndicator from "./LoadingIndicator.svelte";
+  import LoadingSpinner from "./internal/LoadingSpinner.svelte";
   import {
     card,
     CARD_RATIO_VALUES,
@@ -32,7 +32,7 @@
     /** Hides the busy text visually while keeping it announced to assistive technology. */
     busyLabelHidden?: boolean;
     /**
-     * What the Card means: the shared tone vocabulary (ADR 0026), each on its
+     * What the Card means: the shared tone vocabulary, each on its
      * Feedback Role's surface and paired readable foreground. Defaults to
      * `neutral`.
      */
@@ -152,7 +152,7 @@
 
   <div data-card-body class={slots.body()}>
     {#if busy}
-      <LoadingIndicator
+      <LoadingSpinner
         label={busyLabel}
         labelHidden={busyLabelHidden}
         size="sm"

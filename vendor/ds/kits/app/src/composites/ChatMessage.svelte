@@ -1,4 +1,4 @@
-<!-- One authored message composed from canonical Avatar and MediaObject contracts; a conversation turn when it names its speaker and status (ADR 0059). -->
+<!-- One authored message composed from canonical Avatar and MediaObject contracts; a conversation turn when it names its speaker and status. -->
 <script lang="ts">
   import type { ChatMessageContract } from "../core/contracts/chatmessage";
   import type { Snippet } from "svelte";
@@ -7,7 +7,7 @@
   import { chatMessage } from "./chat-message.variants";
 
   interface Props extends ChatMessageContract, Omit<HTMLAttributes<HTMLElement>, keyof ChatMessageContract | "children" | "class"> {
-    /** Caller-owned message body; the caller renders markdown or code (ADR 0059). */
+    /** Caller-owned message body; the caller renders markdown or code. */
     children: Snippet;
     /** Optional caller-owned destinations and controls after the body. */
     actions?: Snippet;

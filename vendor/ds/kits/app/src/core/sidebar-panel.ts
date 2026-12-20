@@ -3,6 +3,15 @@ export function sidebarToggleIcon(expanded: boolean) {
   return expanded ? "arrow-left-from-line" : "arrow-right-from-line";
 }
 
+/**
+ * The ground a SidebarPanel sits on. In an Application region it is a working
+ * pane, on the page like the editor beside it, and only the rail is chrome; in
+ * any other region it stays on the sunken step. An explicit surface wins.
+ */
+export function sidebarPanelSurface(surface: "base" | "sunken" | undefined, theme: string | undefined): "base" | "sunken" {
+  return surface ?? (theme === "application" ? "base" : "sunken");
+}
+
 // Menu width is independent of the data pane. Keep the last expanded width
 // across collapse and let the host choose when to switch to a mobile Drawer.
 export const panelWidth = { min: 208, initial: 272, max: 400, step: 8 } as const;

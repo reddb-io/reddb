@@ -1,5 +1,5 @@
 <!--
-  Concentric Percentile Fan chart (p50 / p90 / p95 / p99) for latency and SLA telemetry (ADR 0065).
+  Concentric Percentile Fan chart (p50 / p90 / p95 / p99) for latency and SLA telemetry.
   Synchronizes crosshairs via VizSyncGroup and shows all four quantiles simultaneously in a frosted tooltip.
 -->
 <script module lang="ts">

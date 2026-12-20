@@ -1,4 +1,5 @@
 import type { SectionHeadingLevel } from "@reddb-io/design-system/base";
+import type { MarketingSectionSize } from "../models/section-size";
 
 /** Portable Banner properties shared by native adapters. */
 export interface BannerContract {
@@ -13,4 +14,9 @@ export interface BannerContract {
     dismissible?: boolean;
     /** Accessible name for the dismissal control. */
     dismissLabel?: string;
+    /**
+     * Size relative to Density: steps the card's inset, the rhythm inside it, the title and
+     * body roles and the dismissal control. Defaults to `"md"`.
+     */
+    size?: MarketingSectionSize;
 }

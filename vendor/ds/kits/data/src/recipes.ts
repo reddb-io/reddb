@@ -3,7 +3,9 @@ export * from "./chart.variants";
 export * from "./monitor.variants";
 export * from "./geo-map.variants";
 export * from "./kpi-card.variants";
+export * from "./gauge-chart.variants";
 export * from "./operational.variants";
+export * from "./event-log.variants";
 export * from "./pan-zoom.variants";
 export * from "./terminal-session.variants";
 export * from "./virtual-list.variants";
@@ -20,3 +22,4 @@ export * from "./projection-chart.variants";
 
 export * from "./dashboard-period.variants";
 export * from "./viz-frame.variants";
+export * from "./data-table.variants";

@@ -1,3 +1,4 @@
+import type { ToolbarItem } from "../../composites/command-surfaces.behavior";
 import type { CategoryFilterOption } from "../../composites/category-filter.variants";
 
 /** A named set of independent choices. */
@@ -44,6 +45,14 @@ export interface FilterPanelContract {
   clearable?: boolean;
   /** Localized reset command. */
   clearLabel?: string;
+  /** Commands beside the title, such as New or Hide menu. */
+  headerItems?: readonly ToolbarItem[];
+  /** Commands on the search line, such as Saved views. */
+  searchItems?: readonly ToolbarItem[];
+  /** Your commands in the bar at the foot of the panel. They follow the built-in ones that show, hide and clear the filters. */
+  footerItems?: readonly ToolbarItem[];
+  /** Name of the menu that holds commands that do not fit. Defaults to More. */
+  moreLabel?: string;
   /** Live result count, formatted by the caller. */
   resultLabel?: string;
   /** Allow dragging and collapsing the inline end. */
@@ -52,9 +61,13 @@ export interface FilterPanelContract {
   placement?: "below" | "replace";
   /** Controlled visibility when navigation is supplied. */
   open?: boolean;
-  /** Initial visibility with navigation. Otherwise filters are always visible. */
+  /** Initial visibility with navigation. Defaults to shown below the links and hidden when they replace them. Otherwise filters are always visible. */
   defaultOpen?: boolean;
-  /** Accessible label for the filter toggle and the contained filter region. */
+  /** Accessible verb the filter toggle uses while the filters are hidden. */
+  showLabel?: string;
+  /** Accessible verb the filter toggle uses while the filters are shown. */
+  hideLabel?: string;
+  /** Name of the filter region and its toggle. */
   filterLabel?: string;
   /** Include search or other external criteria in the toggle count. */
   activeCount?: number;

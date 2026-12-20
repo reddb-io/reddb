@@ -6,7 +6,7 @@
   import { dateRangeField } from "./date-range-field.variants";
 
   interface Props extends DateRangeFieldContract {
-    /** Called with both bounds whenever either changes (ADR 0026's value dialect). */
+    /** Called with both bounds whenever either changes. */
     onvaluechange?: (value: { start: string; end: string }) => void;
     /** Extra classes merged onto the canonical Fieldset root. */
     class?: string;

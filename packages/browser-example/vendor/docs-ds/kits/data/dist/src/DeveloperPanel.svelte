@@ -21,7 +21,7 @@
   }
   let { label = "Developer panel", desktopOnly = false, open = $bindable(false), contained = false, onopenchange, children: extraTools, contexts = [], contextContent, contextToolbar, toolbarContexts, headerActions, class: className = "" }: Props = $props();
   const panelId = $props.id();
-  // Controls inside DeveloperPanel toolbars and inspectors inherit compact `sm` sizing (ADR 0054).
+  // Controls inside DeveloperPanel toolbars and inspectors inherit compact `sm` sizing.
   setContext(CONTROL_SIZE_CONTEXT, "sm");
   let root = $state<HTMLElement>();
   let maximized = $state(false);

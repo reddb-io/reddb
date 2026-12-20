@@ -17,6 +17,8 @@ export interface DashboardFacet {
 }
 
 export interface GaugeGeometry {
+  /** The value's true position in the range. It may leave 0 to 1; `fraction` is the part drawn. */
+  readonly share: number;
   readonly fraction: number;
   readonly clampedValue: number;
   readonly tone: "success" | "warning" | "danger";
@@ -66,13 +68,15 @@ export function computeGaugeGeometry(
   const safeSpan = Math.max(1e-9, max - min);
   const clampedValue = Number.isFinite(value) ? Math.max(min, Math.min(max, value)) : min;
   const fraction = Math.max(0, Math.min(1, (clampedValue - min) / safeSpan));
+  const share = Number.isFinite(value) ? (value - min) / safeSpan : 0;
 
   let tone: "success" | "warning" | "danger" = "success";
   let semanticColor = "var(--reddb-color-feedback-success-fill)";
-  if (clampedValue >= dangerAt) {
+  // The arc stops at the range; the tone and the readout follow the value.
+  if (value >= dangerAt) {
     tone = "danger";
     semanticColor = "var(--reddb-color-feedback-danger-fill)";
-  } else if (clampedValue >= warningAt) {
+  } else if (value >= warningAt) {
     tone = "warning";
     semanticColor = "var(--reddb-color-feedback-warning-fill)";
   }
@@ -93,6 +97,7 @@ export function computeGaugeGeometry(
   }
 
   return {
+    share,
     fraction,
     clampedValue,
     tone,
@@ -104,6 +109,6 @@ export function computeGaugeGeometry(
       1 - dangerFrac > 0.01 ? describeArc(cx, cy, radius, dangerStartDeg, endDeg) : "",
     valuePath: fraction <= 0.001 ? "" : describeArc(cx, cy, radius, START_ANGLE_DEG, valueEndDeg),
     targetPoint,
-    formattedValue: formatCompactNumber(clampedValue, unit),
+    formattedValue: formatCompactNumber(value, unit),
   };
 }

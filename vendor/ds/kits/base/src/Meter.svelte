@@ -26,7 +26,7 @@
      */
     formatValue?: (value: number) => string;
     /**
-     * What the fill means: the shared tone vocabulary (ADR 0026), ink when
+     * What the fill means: the shared tone vocabulary, ink when
      * `neutral` (the default).
      */
     tone?: MeterTone;

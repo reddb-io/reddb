@@ -17,7 +17,7 @@
   let { data, label = "SequenceDiagram", description, width, height, size = "lg", selected = $bindable(""), onselectedchange, interactive = true, detailHref, class: className = "" }: Props = $props();
   function select(id: string) { selected = id; onselectedchange?.(id); }
   const sequence=$derived(sequenceData(data));
-  const rows=$derived(sequence.messages.map(m=>({...m,value:`${m.source} → ${m.target}`,description:m.kind??"call"})));
+  const rows=$derived(sequence.messages.map(m=>({...m,value:`${m.source} to ${m.target}`,description:m.kind??"call"})));
 </script>
 <Frame kind="SequenceDiagram" {label} {description} {width} {height} {size} {selected} {detailHref} rows={rows} onselect={interactive ? select : undefined} class={className} >
   {#snippet children({ width: w, height: h })}
@@ -32,7 +32,7 @@
       {/each}
       {#each sequence.messages as m,i (m.id)}
         {@const sx=(sequence.participants.findIndex(p=>p.id===m.source)+.5)*band} {@const tx=(sequence.participants.findIndex(p=>p.id===m.target)+.5)*band} {@const y=76+i*step} {@const sign=tx>=sx?1:-1}
-        <Mark id={m.id} label={`${m.label}: ${m.source} → ${m.target}`} {selected} onselect={interactive?select:undefined}>
+        <Mark id={m.id} label={`${m.label}: ${m.source} to ${m.target}`} {selected} onselect={interactive?select:undefined}>
           {#if sx===tx}<path d={`M${sx},${y} h32 v16 h-32`} fill="none" stroke={seriesColor(m.series, m.color)}/>{:else}<line x1={sx} x2={tx} y1={y} y2={y} stroke={seriesColor(m.series, m.color)} stroke-width={selected===m.id?2.5:1.5} stroke-dasharray={m.kind==="return"?"5 4":undefined}/>{/if}
           <path d={`M${tx-sign*7},${y-4} L${tx},${y} L${tx-sign*7},${y+4}`} fill={m.kind==="async"?"none":seriesColor(m.series, m.color)} stroke={seriesColor(m.series, m.color)}/>
           <text x={(sx+tx)/2+(sx===tx?38:0)} y={y-9} text-anchor={sx===tx?"start":"middle"} fill={selected===m.id?ink:mutedInk} class="text-caption">{short(m.label,Math.max(12,Math.floor(Math.abs(tx-sx)/7)))}</text>

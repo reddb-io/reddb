@@ -1,8 +1,14 @@
-import { tv } from "@reddb-io/design-system/base/recipes";
+import { tv, typeRoleMerge, type VariantProps } from "@reddb-io/design-system/base/recipes";
+import { sidebarPanelSpec } from "./sidebar-panel.spec-recipe";
 
+// The Spec (packages/catalogue/specs/app/sidebar-panel.spec.json) owns the
+// panel's insets, the heading's type and the four sizes, so GPUI draws the
+// same panel. This module adds the web-only parts: the resizable dock, the
+// edges between toolbar, body and footer, the ground and the header tools.
 export const sidebarPanel = tv({
+  extend: sidebarPanelSpec,
   slots: {
-    dock: "relative flex h-full min-h-0 w-0 max-w-full shrink-0 bg-elevation-sunken-surface text-foreground",
+    dock: "relative flex h-full min-h-0 w-0 max-w-full shrink-0 text-foreground",
     content: "grid min-h-0 min-w-0 flex-1 grid-rows-[minmax(0,1fr)]",
     // The seam takes no layout width. Only the tab and resize hit area accept input.
     edge: "pointer-events-none absolute inset-y-0 end-0 z-[var(--reddb-layer-sticky)] flex w-0 flex-col items-center pt-[var(--reddb-spatial-inset-sm)]",
@@ -20,15 +26,27 @@ export const sidebarPanel = tv({
     // Keep the original slots for consumers using a fixed left arrow.
     hideIcon: "rtl:-scale-x-100",
     showIcon: "-scale-x-100 rtl:scale-x-100",
-    root: "flex min-h-0 min-w-0 flex-col bg-elevation-sunken-surface text-foreground",
-    toolbar: "flex shrink-0 flex-wrap items-center justify-between gap-[var(--reddb-spatial-gap-sm)] border-b border-muted px-[var(--reddb-spatial-inset-sm)] py-[var(--reddb-spatial-gap-sm)]",
-    header: "flex shrink-0 min-w-0 flex-wrap items-center justify-between gap-[var(--reddb-spatial-gap-md)] px-[var(--reddb-spatial-inset-md)] py-[var(--reddb-spatial-inset-sm)]",
+    root: "min-h-0",
+    toolbar: "border-b border-muted",
+    header: "",
+    lead: "",
+    title: "m-0 wrap-break-word",
+    eyebrow: "m-0 truncate uppercase",
     actions: "ms-auto flex shrink-0 items-center gap-[var(--reddb-spatial-gap-sm)]",
-    controls: "grid shrink-0 gap-[var(--reddb-spatial-gap-md)] px-[var(--reddb-spatial-inset-md)] pb-[var(--reddb-spatial-inset-sm)]",
-    body: "min-h-0 min-w-0 flex-1 px-[var(--reddb-spatial-inset-sm)] pb-[var(--reddb-spatial-inset-sm)]",
-    footer: "shrink-0 border-t border-muted p-[var(--reddb-spatial-inset-sm)]",
+    controls: "",
+    body: "min-h-0",
+    // Four glyphs fit beside a title before the rest moves into More.
+    headerTools: "min-w-0 shrink justify-end",
+    footer: "border-t border-muted",
+    footerRow: "flex min-w-0 items-center gap-[var(--reddb-spatial-gap-md)]",
+    footerTools: "min-w-0 flex-1",
   },
   variants: {
+    /** The panel's ground (sidebarPanelSurface resolves the unset default). */
+    surface: {
+      base: { dock: "bg-elevation-base-surface", root: "bg-elevation-base-surface" },
+      sunken: { dock: "bg-elevation-sunken-surface", root: "bg-elevation-sunken-surface" },
+    },
     controlsFirst: {
       true: {
         header: "sr-only",
@@ -36,4 +54,10 @@ export const sidebarPanel = tv({
       },
     },
   },
-});
+  defaultVariants: { size: "md", surface: "sunken" },
+}, typeRoleMerge);
+
+export type SidebarPanelVariants = VariantProps<typeof sidebarPanel>;
+/** The panel's size, relative to Density: `xs`, `sm`, `md` (the default) or `lg`. */
+export type SidebarPanelSize = NonNullable<SidebarPanelVariants["size"]>;
+export const SIDEBAR_PANEL_SIZES = ["xs", "sm", "md", "lg"] as const satisfies readonly SidebarPanelSize[];

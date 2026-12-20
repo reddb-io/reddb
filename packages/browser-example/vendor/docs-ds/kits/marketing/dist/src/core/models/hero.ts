@@ -1,3 +1,4 @@
+export type { MarketingSectionSize as HeroSize } from "./section-size";
 export type HeroEyebrowStyle = "plain" | "badge";
 export type HeroMediaSpan = "full" | "half" | "third" | "balanced";
 export type HeroMediaFrame = "rounded" | "flush";

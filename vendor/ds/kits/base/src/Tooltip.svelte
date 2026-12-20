@@ -54,7 +54,7 @@
   const portal = portalAppearance(() => open);
 </script>
 
-<span {...portal.anchor} data-tooltip-root class="relative inline-flex w-[var(--reddb-composition-tooltip-width,auto)]">
+<span {...portal.anchor} data-tooltip-root class="relative inline-flex w-[var(--reddb-composition-tooltip-width,auto)] flex-[var(--reddb-composition-tooltip-flex,0_1_auto)]">
   <Bits.Provider delayDuration={0}>
     <Bits.Root bind:open delayDuration={0} disabled={Boolean(rest.disabled)}>
       <Bits.Trigger

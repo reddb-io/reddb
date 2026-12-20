@@ -61,3 +61,46 @@ import type { IconGlyph } from "@reddb-io/design-system/base";
     const held = named.some((_, start) => shown.every((word, offset) => named[start + offset] === word));
     return held ? item.label : `${face(item)}, ${item.label}`;
   }
+
+  /**
+   * Watches a labelled rail and reports whether its labels still fit. A rail
+   * shorter than its destinations shrinks their tiles; once the first tile is
+   * shorter than 3rem, where a label gives way (theme.css, `rail-tile`), the
+   * labels do not fit and the rail should draw icons alone, narrower. It tries
+   * labels again only once the rail is taller than it was when they stopped
+   * fitting, so the two layouts cannot alternate at one height. Tiny, which
+   * folds labelled tiles to icons itself, is left alone. Without
+   * ResizeObserver (a server, a test DOM) the labels stay.
+   */
+  export function observeRailLabels(rail: HTMLElement, report: (fit: boolean) => void): () => void {
+    if (typeof ResizeObserver === "undefined") return () => {};
+    let fit = true;
+    let stoppedAt = 0;
+    let frame = 0;
+    const check = (): void => {
+      const height = rail.clientHeight;
+      if (!fit) {
+        if (height <= stoppedAt) return;
+        fit = true;
+        report(true);
+        // The labelled tiles render on the next frame: measure them there.
+        frame = requestAnimationFrame(check);
+        return;
+      }
+      const tile = rail.querySelector<HTMLElement>("[data-sidebar-rail-item]");
+      // Only a labelled tile that gives height back is a size container; Tiny
+      // draws its own square icon tiles and is never judged here.
+      if (!tile || getComputedStyle(tile).containerType !== "size") return;
+      const rem = parseFloat(getComputedStyle(rail.ownerDocument.documentElement).fontSize) || 16;
+      if (tile.getBoundingClientRect().height >= 3 * rem - 0.5) return;
+      fit = false;
+      stoppedAt = height;
+      report(false);
+    };
+    const observer = new ResizeObserver(check);
+    observer.observe(rail);
+    return () => {
+      observer.disconnect();
+      cancelAnimationFrame(frame);
+    };
+  }

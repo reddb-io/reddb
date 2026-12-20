@@ -100,7 +100,7 @@
   type GraphLayout = "stress" | "force" | "radial";
 
   // Graph nodes and edges are focusable SVG; each draws the same ink focus
-  // outline every DS control does (ADR 0023), never the browser's default.
+  // outline every DS control does, never the browser's default.
   const GRAPH_FOCUS_OUTLINE =
     "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus";
 

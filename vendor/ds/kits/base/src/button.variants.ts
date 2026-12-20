@@ -5,25 +5,42 @@
 // through Theme/Color Scheme roles and spatial values through Density roles;
 // this module owns no appearance-axis selection or raw value.
 
+import { buttonSpec } from "./button.spec-recipe";
 import { tv, type VariantProps } from "./tv";
 import { QUIET_HOVER, QUIET_OPEN, QUIET_PRESSED } from "./quiet-control.variants";
 import type { Tone } from "./tone";
 import { typeRoleMerge } from "./type-roles";
 
+// The three emphases, their fill, edge and ink at rest are the Spec's
+// (button.spec.json). What each adds here is the web's: the sheen and what it
+// does under a pointer.
 const VARIANT = {
   /** The affirmative action of a view — at most one per view. */
-  primary: "reddb-sheen bg-primary text-on-primary",
+  primary: "reddb-sheen",
   /** Everything else that is still an action: outlined, not filled. */
-  secondary: "reddb-sheen border-control-edge bg-transparent text-foreground hover:border-foreground hover:bg-state-hover",
+  secondary: "reddb-sheen hover:border-foreground hover:bg-state-hover",
+  /**
+   * A compact command with a quiet body ("+ Collection", "Copy", "Save"): the
+   * faintest fill and the subtle edge at rest, the control edge and the hover
+   * fill under a pointer. The quiet default for a small Button (quiet-defaults).
+   */
+  soft: `hover:border-control-edge hover:bg-state-hover ${QUIET_PRESSED} ${QUIET_OPEN}`,
   /**
    * An action that should not compete for attention. It is the quiet-control
    * contract (quiet-control.variants.ts, wave 6A): transparent at rest, the
    * quiet fill on hover, the stronger one pressed or holding a popup open.
    */
-  ghost: `bg-transparent text-ink-muted hover:text-foreground ${QUIET_HOVER} ${QUIET_PRESSED} ${QUIET_OPEN}`,
+  ghost: `hover:text-foreground ${QUIET_HOVER} ${QUIET_PRESSED} ${QUIET_OPEN}`,
+  /**
+   * The quietest action, a bare label for dense inline actions (an xs "Copy" or
+   * "+ add"): no fill and no edge at rest or under a pointer, only a minimal
+   * inline inset. Hover and press strengthen the ink alone and the label does
+   * not move; focus keeps the ring and the hit area keeps the target floor.
+   */
+  text: "hover:text-foreground active:text-foreground aria-expanded:text-foreground hover:translate-y-0 active:scale-100",
 } as const;
 
-// What the action means (ADR 0026): the shared tone vocabulary, resolved by
+// What the action means: the shared tone vocabulary, resolved by
 // the compound variants below onto each Feedback Role's materials.
 const TONE = {
   neutral: "",
@@ -35,10 +52,17 @@ const TONE = {
 
 // A control owns a minimum rhythm, not a fixed text box: long labels and
 // enlarged text may add lines without clipping or widening their container.
+// Each size's control height, inset, type role and glyph pairing are the
+// Spec's; the web tightens the line so a wrapped label stays compact.
 const SIZE = {
-  sm: "min-h-[var(--reddb-spatial-control-height-sm)] px-[var(--reddb-spatial-inset-sm)] text-caption font-medium leading-tight [--reddb-glyph-size:var(--reddb-type-caption-glyph-size)] [--reddb-glyph-gap:var(--reddb-type-caption-glyph-gap)]",
-  md: "min-h-[var(--reddb-spatial-control-height-md)] px-[var(--reddb-spatial-inset-md)] text-label leading-tight",
-  lg: "min-h-[var(--reddb-spatial-control-height-lg)] px-[var(--reddb-spatial-inset-lg)] text-label leading-tight",
+  "3xs": "font-medium leading-tight",
+  "2xs": "font-medium leading-tight",
+  xs: "font-medium leading-tight",
+  sm: "font-medium leading-tight",
+  md: "leading-tight",
+  lg: "leading-tight",
+  xl: "leading-tight",
+  "2xl": "leading-tight",
 } as const;
 
 const BLOCK = {
@@ -49,40 +73,44 @@ const BLOCK = {
 } as const;
 
 export const button = tv({
+  // The Spec owns the row, its centring, the glyph pairing (label, or caption
+  // at the small size), the radius, the label role and the medium weight.
+  extend: buttonSpec,
   base: [
-    // The small size pairs its caption with a caption glyph. Otherwise an
-    // Icon or spinner and its gap follow the label role (ADR 0054).
-    "inline-flex items-center justify-center gap-[var(--reddb-glyph-gap)] [--reddb-glyph-size:var(--reddb-type-label-glyph-size)] [--reddb-glyph-gap:var(--reddb-type-label-glyph-gap)]",
-    "rounded-md border border-transparent",
+    // Every Button reserves its 1px edge, so one given a variant outside the
+    // vocabulary keeps its size instead of losing the edge the Spec's three
+    // variants draw.
+    "border border-transparent",
     // A label wraps between words, and inside a word only when that word alone
     // is wider than the space the Button can have (PR 655's 200% text). Unlike
     // `overflow-wrap: anywhere`, `break-word` leaves the Button's min-content at
     // its longest word, so a row that cannot fit wraps or overflows instead of
     // squeezing every label to a letter. A caller that truncates a label adds
-    // `min-w-0` to let the Button shrink (ADR 0052, wave 1).
-    "h-auto max-w-full font-medium whitespace-normal wrap-break-word",
-    // Never narrower than the target floor (ADR 0022): a glyph-only or one-digit
+    // `min-w-0` to let the Button shrink (wave 1).
+    "h-auto max-w-full whitespace-normal wrap-break-word",
+    // Never narrower than the target floor: a glyph-only or one-digit
     // Button is as tall as its control height, which a coarse pointer raises to
     // 44px, and its padding alone left it 38px wide.
     "min-w-[var(--reddb-spatial-target-min)]",
-    // Tactile geometric response (ADR 0064): animates transform & shadow on the
+    // Tactile geometric response: animates transform & shadow on the
     // compositor without ever interpolating colours, preserving AA contrast on
     // immediate state and Color Scheme switches.
     "transition-[transform,translate,scale,box-shadow] duration-[var(--reddb-motion-press-duration)] ease-[var(--reddb-easing-spring)] hover:translate-y-[var(--reddb-motion-hover-lift)] active:translate-y-0 active:scale-[var(--reddb-motion-press-scale)]",
     // No colour transition (quiet-control.variants.ts): states and a Color
     // Scheme switch land at full contrast at once.
-    // One ink focus ring for every variant and tone (ADR 0023): 2px, offset
+    // One ink focus ring for every variant and tone: 2px, offset
     // 2px, so the pixels around it are the ground and never the Button's fill.
     "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
     "disabled:pointer-events-none disabled:opacity-50",
     "aria-disabled:pointer-events-none aria-disabled:opacity-50",
   ].join(" "),
-  variants: { variant: VARIANT, tone: TONE, size: SIZE, block: BLOCK },
+  // Size comes first, so the text emphasis's minimal inset wins over each size's.
+  variants: { size: SIZE, variant: VARIANT, tone: TONE, block: BLOCK },
   // Each tone keeps the variant's hierarchy: primary fills with the role's
   // fill material under its on-fill label, secondary outlines in the role's
   // border, ghost carries only the role's ink. A danger primary is therefore a
   // filled destructive action, deeper than the accent in both Color Schemes
-  // and distinct from its secondary and ghost forms (ADR 0009, ADR 0023).
+  // and distinct from its secondary and ghost forms.
   //
   // A tone ghost keeps its role's tinted surface as its quiet fill, hovered and
   // pressed (wave 6A): the role's copy on the neutral ink fill drops to
@@ -163,30 +191,49 @@ export const button = tv({
       variant: "ghost",
       class: "text-feedback-info-foreground hover:text-feedback-info-foreground hover:bg-feedback-info-surface active:bg-feedback-info-surface",
     },
+    // A tone soft command sits on its role's surface and finds its edge on hover.
+    { tone: "danger", variant: "soft", class: "border-transparent bg-feedback-danger-surface text-feedback-danger-foreground hover:border-feedback-danger-border hover:bg-feedback-danger-surface" },
+    { tone: "success", variant: "soft", class: "border-transparent bg-feedback-success-surface text-feedback-success-foreground hover:border-feedback-success-border hover:bg-feedback-success-surface" },
+    { tone: "warning", variant: "soft", class: "border-transparent bg-feedback-warning-surface text-feedback-warning-foreground hover:border-feedback-warning-border hover:bg-feedback-warning-surface" },
+    { tone: "info", variant: "soft", class: "border-transparent bg-feedback-info-surface text-feedback-info-foreground hover:border-feedback-info-border hover:bg-feedback-info-surface" },
+    // A tone text action carries only the role's ink, hovered and pressed too.
+    { tone: "danger", variant: "text", class: "text-feedback-danger-foreground hover:text-feedback-danger-foreground active:text-feedback-danger-foreground" },
+    { tone: "success", variant: "text", class: "text-feedback-success-foreground hover:text-feedback-success-foreground active:text-feedback-success-foreground" },
+    { tone: "warning", variant: "text", class: "text-feedback-warning-foreground hover:text-feedback-warning-foreground active:text-feedback-warning-foreground" },
+    { tone: "info", variant: "text", class: "text-feedback-info-foreground hover:text-feedback-info-foreground active:text-feedback-info-foreground" },
   ],
   defaultVariants: { variant: "secondary", tone: "neutral", size: "md", block: false },
 }, typeRoleMerge);
 
 /**
  * The loading indicator, inheriting the Button variant's current colour. It
- * sits beside the label, so it takes the label's glyph size (ADR 0054), the
+ * sits beside the label, so it takes the label's glyph size, the
  * size a leading `Icon size="text"` takes: the two match at every Density
  * stop and type scale.
  */
 export const buttonSpinner = tv({
   slots: {
-    root: "shrink-0 motion-safe:animate-spin reddb-motion-loop motion-reduce:animate-pulse",
+    root: "shrink-0 motion-safe:animate-spin reddb-activity-loop motion-reduce:animate-pulse",
     track: "fill-none stroke-current opacity-25",
     head: "fill-none stroke-current",
   },
   variants: {
-    size: {
-      sm: { root: "size-[var(--reddb-glyph-size)]" },
-      md: { root: "size-[var(--reddb-glyph-size)]" },
-      lg: { root: "size-[var(--reddb-glyph-size)]" },
-    },
+    size: Object.fromEntries(Object.keys(SIZE).map(size => [size, { root: "size-[var(--reddb-glyph-size)]" }])) as Record<keyof typeof SIZE, { root: string }>,
   },
   defaultVariants: { size: "md" },
+});
+
+/**
+ * The check a `done` Button leads with, in the spinner's or icon's place. It
+ * pops in on the motion level's settle spring, overshooting a little at
+ * expressive and playful, while its stroke draws from the corner. Calm and
+ * reduced motion settle in 0ms, so the check simply appears.
+ */
+export const buttonDone = tv({
+  base: [
+    "size-[var(--reddb-glyph-size)] shrink-0",
+    "motion-safe:animate-[reddb-pop_calc(var(--reddb-motion-settle-duration)*var(--reddb-motion-tempo,1))_var(--reddb-motion-settle)_both,reddb-check-draw_calc(var(--reddb-motion-settle-duration)*var(--reddb-motion-tempo,1))_ease-out_both]",
+  ].join(" "),
 });
 
 export type ButtonVariants = VariantProps<typeof button>;

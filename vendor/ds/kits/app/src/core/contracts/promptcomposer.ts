@@ -1,4 +1,4 @@
-/** Where the composer's request stands (ADR 0059). */
+/** Where the composer's request stands. */
 export const PROMPT_COMPOSER_STATUSES = ["idle", "submitting", "streaming"] as const;
 export type PromptComposerStatus = (typeof PROMPT_COMPOSER_STATUSES)[number];
 
@@ -24,7 +24,7 @@ export interface PromptComposerSelector {
   options: readonly PromptComposerOption[];
 }
 
-/** Portable PromptComposer properties shared by native adapters (ADR 0059). */
+/** Portable PromptComposer properties shared by native adapters. */
 export interface PromptComposerContract {
   /** Accessible name of the prompt field. */
   label: string;

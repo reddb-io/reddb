@@ -1,9 +1,10 @@
 <!-- A caller-authored marketing announcement with one canonical dismissal path. -->
 <script lang="ts">
  import type {BannerContract} from "../core/contracts/banner";
-  import { Button, Card, Heading, Stack } from "@reddb-io/design-system/base";
+  import { Button, Card, Heading } from "@reddb-io/design-system/base";
   import type { Snippet } from "svelte";
   import type { HTMLAttributes } from "svelte/elements";
+  import { banner, BANNER_DISMISS_SIZE, BANNER_TITLE_ROLE } from "./banner.variants";
 
   interface Props extends Omit<Omit<HTMLAttributes<HTMLDivElement>, "children" | "class" | "title">, keyof BannerContract>, BannerContract {
     /** Called after the Banner removes itself. */
@@ -23,6 +24,7 @@
     level = 2,
     dismissible = false,
     dismissLabel = `Dismiss ${title}`,
+    size = "md",
     ondismiss,
     actions,
     class: className,
@@ -30,6 +32,7 @@
     ...rest
   }: Props = $props();
 
+  const styles = $derived(banner({ size }));
   let visible = $state(true);
 
   function dismiss(): void {
@@ -42,27 +45,28 @@
   <Card
     {...(rest as Record<string, unknown>)}
     data-banner
+    data-size={size}
     role="region"
     aria-labelledby={headingId}
-    padding="sm"
-    class={`w-full ${className ?? ""}`}
+    padding="none"
+    class={styles.root({ class: className })}
   >
-    <div class="flex items-start gap-[var(--reddb-spatial-gap-md)]">
-      <Stack gap="sm" class="min-w-0 flex-1">
+    <div data-banner-layout class={styles.layout()}>
+      <div data-banner-body class={styles.body()}>
         {#if level === "none"}
-          <p id={headingId} class="m-0 text-heading text-foreground">{title}</p>
+          <p id={headingId} data-banner-title class={styles.title()}>{title}</p>
         {:else}
-          <Heading {level} role="heading" id={headingId} class="m-0">{title}</Heading>
+          <Heading {level} role={BANNER_TITLE_ROLE[size]} id={headingId} data-banner-title class={styles.title()}>{title}</Heading>
         {/if}
-        {#if children}<div data-banner-content class="text-caption text-ink-muted">{@render children()}</div>{/if}
+        {#if children}<div data-banner-content class={styles.content()}>{@render children()}</div>{/if}
         {#if actions}
-          <div data-banner-actions class="flex flex-wrap items-center gap-[var(--reddb-spatial-gap-sm)]">
+          <div data-banner-actions class={styles.actions()}>
             {@render actions()}
           </div>
         {/if}
-      </Stack>
+      </div>
       {#if dismissible}
-        <Button variant="ghost" size="sm" aria-label={dismissLabel} onclick={dismiss}>Dismiss</Button>
+        <Button variant="ghost" size={BANNER_DISMISS_SIZE[size]} aria-label={dismissLabel} onclick={dismiss}>Dismiss</Button>
       {/if}
     </div>
   </Card>

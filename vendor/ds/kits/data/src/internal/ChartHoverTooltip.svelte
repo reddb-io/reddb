@@ -1,5 +1,5 @@
 <!--
-  Floating translucent hover tooltip shared by all Data Kit charts (ADR 0065).
+  Floating translucent hover tooltip shared by all Data Kit charts.
   Uses token-backed frosted overlay surface (`bg-elevation-overlay-surface/85 backdrop-blur-md`)
   and auto-flips at container edges so it never clips or blocks pointer events.
 -->

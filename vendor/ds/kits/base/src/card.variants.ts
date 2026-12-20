@@ -1,3 +1,4 @@
+import { cardSpec } from "./card.spec-recipe";
 import { tv, type VariantProps } from "./tv";
 import { typeRoleMerge } from "./type-roles";
 import { TONES, type Tone } from "./tone";
@@ -16,8 +17,8 @@ const RAISED = {
   true: { root: "shadow-elevation-raised motion-safe:hover:translate-y-[var(--reddb-motion-hover-lift)]" },
 } as const;
 
-// What a Card means (ADR 0026): the shared tone vocabulary, each tone on its
-// Feedback Role's tinted surface (ADR 0023) — `info` is feedback-info here as
+// What a Card means: the shared tone vocabulary, each tone on its
+// Feedback Role's tinted surface — `info` is feedback-info here as
 // on every other component, and a grey Card is `neutral`.
 const TONE = {
   neutral: {
@@ -91,7 +92,8 @@ const ORIENTATION = {
     content: "flex min-w-0 flex-1 flex-col",
   },
   horizontal: {
-    root: "",
+    // A block root: the layout inside turns to a row from `@sm`, not the Spec's column.
+    root: "block",
     layout: "flex min-w-0 flex-1 flex-col @sm/card:flex-row",
     content: "flex min-w-0 flex-1 flex-col",
   },
@@ -128,7 +130,14 @@ const MEDIA_SPAN = {
   },
 } as const;
 
+/**
+ * The Card from its Spec (surface, edge, radius, header, title, description, body
+ * and footer rhythm, padding steps), plus what only the web draws: tones, media,
+ * orientation, the raised lift and the header and footer tints. The body keeps
+ * block flow, so inline content stays one sentence.
+ */
 export const card = tv({
+  extend: cardSpec,
   slots: {
     root: "@container/card w-full overflow-hidden rounded-lg border motion-safe:transition-[transform,translate,box-shadow] duration-[var(--reddb-motion-slide-duration)] ease-[var(--reddb-easing-spring)]",
     layout: "",
@@ -138,7 +147,7 @@ export const card = tv({
     headerRow: "flex flex-wrap items-start justify-between gap-[var(--reddb-spatial-gap-md)]",
     headerMeta: "flex min-w-0 flex-1 flex-col gap-[var(--reddb-spatial-gap-sm)]",
     headerActions: "flex shrink-0 flex-wrap items-center gap-[var(--reddb-spatial-gap-sm)]",
-    // The title's glyph follows the title (ADR 0054).
+    // The title's glyph follows the title.
     titleRow: "flex items-center gap-[var(--reddb-glyph-gap)] [--reddb-glyph-size:var(--reddb-type-body-glyph-size)] [--reddb-glyph-gap:var(--reddb-type-body-glyph-gap)]",
     icon: "shrink-0",
     title: "text-heading leading-tight",
@@ -259,7 +268,7 @@ export type CardMediaRatio = NonNullable<CardVariants["ratio"]>;
 export type CardMediaSpan = NonNullable<CardVariants["span"]>;
 
 export const CARD_VARIANTS = Object.keys(VARIANT) as readonly CardVariant[];
-/** The tones a Card accepts: the shared vocabulary (ADR 0026). */
+/** The tones a Card accepts: the shared vocabulary. */
 export const CARD_TONES = TONES satisfies readonly CardTone[];
 export const CARD_PADDINGS = Object.keys(PADDING) as readonly CardPadding[];
 export const CARD_ACTIONS_ALIGNMENTS = Object.keys(

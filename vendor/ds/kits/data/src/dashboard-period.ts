@@ -151,9 +151,10 @@ export function periodForDate(date: string, mode: "Day" | "Week") {
   return { start: start.toString(), end: (mode === "Week" ? start.add({ days: 6 }) : day).toString() };
 }
 
-/** Dates chosen in the grid, independent of the browsed month. The arrow points to the inclusive end. */
-export function periodBoundsHeading(start?: string, end?: string) {
-  return start ? `${start} → ${end ?? "…"}` : undefined;
+/** Dates chosen in the grid, independent of the browsed month: the start and the inclusive end,
+ *  `…` while the end is still open. The filter joins them with an arrow it reads as "to". */
+export function periodBounds(start?: string, end?: string): readonly [string, string] | undefined {
+  return start ? [start, end ?? "…"] : undefined;
 }
 
 export function periodSummary({ value, labels, hourCycle = 24, placeholder = "Entire period" }: DashboardPeriodFilterContract) {

@@ -54,7 +54,7 @@
         <div
           data-hex-row
           role="row"
-          class="grid grid-cols-[max-content_max-content_max-content] gap-[var(--reddb-spatial-gap-lg)] px-[var(--reddb-spatial-inset-md)] whitespace-pre hover:bg-state-hover"
+          class="grid grid-cols-[max-content_max-content_max-content] gap-[var(--reddb-spatial-gap-lg)] px-[var(--reddb-spatial-inset-md)] leading-[var(--reddb-spatial-row-code)] whitespace-pre hover:bg-state-hover"
         >
           <span data-hex-offset role="cell" class="text-ink-muted">{row.offset}</span>
           <span data-hex-bytes role="cell">{row.hex}</span>

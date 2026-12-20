@@ -1,4 +1,4 @@
-// Global Composition Context recipe (ADR 0061).
+// Global Composition Context recipe.
 //
 // Containers apply `compositionRegion(...)` on their own wrapper slots to pass
 // chrome, surface, and tonal accent down through standard CSS custom property

@@ -1,10 +1,10 @@
 // The slide layouts: TitleSlide, SectionSlide, TwoColumnSlide, FigureSlide,
-// QuoteSlide and BulletsSlide (ADR 0027).
+// QuoteSlide and BulletsSlide.
 //
 // Each is a SlideFrame with its parts placed inside the safe title area. Type
-// comes only from the Theme's roles (ADR 0025): a slide title is display or
+// comes only from the Theme's roles: a slide title is display or
 // title, supporting copy heading or body, attribution and captions caption.
-// Rhythm comes from the layout tier (ADR 0024), which the SlideFrame pins to
+// Rhythm comes from the layout tier, which the SlideFrame pins to
 // the frame, so a layout keeps its proportions at every Density and scales
 // with the frame like everything else on the canvas.
 import { tv, type VariantProps } from "./tv";

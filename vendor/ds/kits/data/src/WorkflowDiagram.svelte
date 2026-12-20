@@ -10,7 +10,7 @@
 <script lang="ts">
   import { operationalView } from "./operational.variants";
 
-  import { Button, observeActivity } from "@reddb-io/design-system/base";
+  import { Button, Icon, observeActivity } from "@reddb-io/design-system/base";
   import SceneViewport from "./SceneViewport.svelte";
   import Mark from "./internal/VisualizationMark.svelte";
   import HitStroke from "./internal/HitStroke.svelte";
@@ -75,7 +75,7 @@
       aria-label={label}
       ><title>{label}</title>{#each scene.edges as channel (channel.id)}<Mark
           id={channel.id}
-          label={`${channel.label}: ${channel.source} → ${channel.target}`}
+          label={`${channel.label}: ${channel.source} to ${channel.target}`}
           selected={selected ?? undefined}
           onselect={interactive ? onselectedchange : undefined}
           >{#if interactive}<HitStroke d={channel.path} />{/if}<path
@@ -197,7 +197,7 @@
                 onclick={() => onselectedchange?.(channel.id)}
                 >{channel.label}</Button
               >{:else}<span>{channel.label}</span>{/if}
-            <span>{taskLabel(channel.source)} → {taskLabel(channel.target)}</span>
+            <span>{taskLabel(channel.source)} <Icon icon="arrow-right" size="text" class="inline-block align-middle rtl:-scale-x-100" aria-hidden="true" /><span class="sr-only">to</span> {taskLabel(channel.target)}</span>
           </li>{/each}
       </ul>{/if}
   </details>

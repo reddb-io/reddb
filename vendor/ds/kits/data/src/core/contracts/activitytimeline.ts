@@ -1,6 +1,6 @@
 import type { CollectionStateContract } from "@reddb-io/design-system/base";
 import type { ActivityTimelineRow } from "../../activity-timeline";
-/** Compact activity tracks; their state follows the shared collection contract (ADR 0056). */
+/** Compact activity tracks; their state follows the shared collection contract. */
 export interface ActivityTimelineContract extends CollectionStateContract {
   /** Accessible title for the timeline. */
   label: string;

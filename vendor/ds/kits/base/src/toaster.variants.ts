@@ -1,4 +1,4 @@
-// The Toaster's region (ADR 0056): viewport-anchored page chrome (ADR 0021)
+// The Toaster's region: viewport-anchored page chrome
 // that stacks transient Notifications. The region never takes the pointer;
 // each toast does.
 import { tv, type VariantProps } from "./tv";

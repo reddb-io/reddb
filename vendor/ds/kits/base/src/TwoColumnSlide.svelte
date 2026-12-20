@@ -1,4 +1,4 @@
-<!-- A titled slide with two equal columns of caller-owned content (ADR 0027). -->
+<!-- A titled slide with two equal columns of caller-owned content. -->
 <script lang="ts">
   import type { Snippet } from "svelte";
   import type { HTMLAttributes } from "svelte/elements";

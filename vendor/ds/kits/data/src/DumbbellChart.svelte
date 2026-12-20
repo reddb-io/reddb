@@ -1,5 +1,5 @@
 <!--
-  Connected Dumbbell comparative chart (before vs after benchmarks, migrations, A/B deltas) (ADR 0065).
+  Connected Dumbbell comparative chart (before vs after benchmarks, migrations, A/B deltas).
   Displays directional deltas, focus dimming, and frosted hover tooltips.
 -->
 <script module lang="ts">

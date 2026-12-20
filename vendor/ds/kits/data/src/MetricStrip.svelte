@@ -6,24 +6,25 @@
   import KpiCard from "./KpiCard.svelte";
   import Sparkline from "./Sparkline.svelte";
   import { uniqueEntities } from "./operational";
-  import { operationalView } from "./operational.variants";
+  import { metricStrip } from "./metric-strip.variants";
   import type { MetricStripContract } from "./core/contracts/metricstrip";
   interface Props extends MetricStripContract {
     /** Additional root classes. */
     class?: string;
   }
-  let { label, items, class: className }: Props = $props();
-  const s = operationalView();
+  let { label, items, size = "md", class: className }: Props = $props();
 </script>
 
 <div
   data-metric-strip
   role="group"
   aria-label={label}
-  class={s.metrics({ class: className })}
+  data-size={size}
+  class={metricStrip({ size, class: className })}
 >
   {#each uniqueEntities(items, "MetricStrip") as metric (metric.id)}{#if metric.values?.length}<KpiCard
         action={metric.action}
+        {size}
         label={metric.label}
         value={metric.value}
         description={metric.description}
@@ -36,6 +37,7 @@
           />{/snippet}</KpiCard
       >{:else}<KpiCard
         action={metric.action}
+        {size}
         label={metric.label}
         value={metric.value}
         description={metric.description}

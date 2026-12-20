@@ -17,7 +17,7 @@
     class: className = "" }: Props = $props();
   let viewport = $state<HTMLDivElement>();
   const model = $derived(activityTimelineModel(rows, domain));
-  // The scroll control stays; only the tracks follow the state (ADR 0056).
+  // The scroll control stays; only the tracks follow the state.
   const view = $derived(collectionView(collectionState, rows.length));
   const styles = activityTimeline();
 </script>

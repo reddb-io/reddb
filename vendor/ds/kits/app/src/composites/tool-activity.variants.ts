@@ -1,7 +1,7 @@
 import { tv } from "@reddb-io/design-system/base/recipes";
 import { typeRoleMerge } from "@reddb-io/design-system/base/recipes";
 
-/** ToolActivity: a disclosed list of an agent's steps (ADR 0059). */
+/** ToolActivity: a disclosed list of an agent's steps. */
 export const toolActivity = tv({
   slots: {
     root: "min-w-0",

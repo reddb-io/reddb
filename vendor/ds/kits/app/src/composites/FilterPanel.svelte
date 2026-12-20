@@ -4,6 +4,8 @@
   import type { FilterPanelContract } from "../core/contracts/filterpanel";
   import { filterSummary } from "../core/filter-panel";
   import { filterPanel } from "./filter-panel.variants";
+  import { filterCommands } from "../core/filter-panel";
+  import Toolbar from "./Toolbar.svelte";
   import SidebarPanel from "./SidebarPanel.svelte";
   import CategoryFilter from "./CategoryFilter.svelte";
   interface Props extends FilterPanelContract {
@@ -19,7 +21,7 @@
     footer?: Snippet;
     /** Optional destinations sharing the panel. */
     navigation?: Snippet;
-    /** Optional toggle content, such as a filter icon. */
+    /** Keep a filter toggle beside the title with this content. Omit it to use the one in the bar at the foot. */
     trigger?: Snippet;
     /** Additional header commands. */
     actions?: Snippet;
@@ -35,8 +37,9 @@
   let { title, groups, value = $bindable(), resizable = false, search, footer, onvaluechange, class: extra,
     searchLabel, placeholder, query = $bindable(), onquerychange, showActive, criteria = [], onremovecriterion,
     removeLabel = "Remove", clearable, clearLabel = "Clear filters", resultLabel, onclear,
-    navigation, trigger, actions, afterGroup, placement = "below", defaultOpen = false, open = $bindable(),
-    onopenchange, filterLabel = "Filters", grouped, activeCount }: Props = $props();
+    navigation, trigger, actions, afterGroup, placement = "below", defaultOpen = placement === "below", open = $bindable(),
+    onopenchange, filterLabel = "Filters", showLabel = "Show", hideLabel = "Hide", grouped, activeCount,
+    headerItems, searchItems = [], footerItems = [], moreLabel = "More" }: Props = $props();
   let local = $state<Record<string, string[]>>({});
   const active = $derived(value ?? local);
   let term = $state("");
@@ -69,14 +72,22 @@
   const contained = $derived(!!navigation && placement === "below");
   const s = $derived(filterPanel({ contained }));
   const id = $props.id();
+  function toggle(): void {
+    open = !shown;
+    onopenchange?.(open);
+  }
+  const tools = $derived([
+    ...filterCommands({ toggles: !!navigation && !trigger, shown, controls: id, count, clearable, filterLabel, showLabel, hideLabel, clearLabel, ontoggle: toggle, onclear: reset }),
+    ...footerItems,
+  ]);
 </script>
 
 {#snippet commands()}
-  {#if navigation}
+  {#if navigation && trigger}
     <Button data-filter-trigger size="sm" variant="ghost" class={s.toggle()} aria-label={filterLabel + (count ? " (" + count + ")" : "")}
       aria-controls={id} aria-expanded={shown} aria-pressed={shown}
-      onclick={() => { open = !shown; onopenchange?.(open); }}>
-      {#if trigger}{@render trigger()}{:else}{filterLabel}{/if}
+      onclick={toggle}>
+      {@render trigger()}
       {#if count}<span class={s.count()}>{count}</span>{/if}
     </Button>
   {/if}
@@ -86,8 +97,14 @@
   {#if searchLabel || search || summary.tags.length || criteria.length}
     <div data-filter-controls class={s.controls({ class: s.scope() })}>
       {#if searchLabel}
-        <Input type="search" aria-label={searchLabel} placeholder={placeholder ?? searchLabel}
-          value={text} onvaluechange={next => find(String(next ?? ""))} />
+        <div class={s.searchRow()}>
+          <div class={s.searchField()}>
+            <Input type="search" class={s.searchInput()} aria-label={searchLabel} placeholder={placeholder ?? searchLabel}
+              value={text} onvaluechange={next => find(String(next ?? ""))} />
+            <span class={s.searchIcon()} aria-hidden="true"><Icon icon="search" size="sm" /></span>
+          </div>
+          {#if searchItems.length}<Toolbar appearance="plain" size="sm" label={searchLabel + ": " + moreLabel} items={searchItems} {moreLabel} />{/if}
+        </div>
       {/if}
       {@render search?.()}
       {#if summary.tags.length || criteria.length}
@@ -109,24 +126,15 @@
     </div>
   {/if}
 {/snippet}
-{#snippet commandsBelow()}
-  <div class={s.controls({ class: s.scope() })}>
-    {#if resultLabel || clearable}
-      <div class={s.summary()}>
-        {#if resultLabel}<span role="status" class={s.count()}>{resultLabel}</span>{/if}
-        {#if clearable}<Button variant="ghost" disabled={!count} onclick={reset}>{clearLabel}</Button>{/if}
-      </div>
-    {/if}
-    {@render footer?.()}
-  </div>
-{/snippet}
+{#snippet below()}<div class={s.scope()}>{@render footer?.()}</div>{/snippet}
+{#snippet results()}<span role="status" class={s.count()}>{resultLabel}</span>{/snippet}
 {#snippet fields()}
   {#if navigation && (!shown || contained)}<div class={s.navigation()}>{@render navigation()}</div>{/if}
   {#if !contained && shown}{@render inputs()}{/if}
 {/snippet}
 
-<SidebarPanel title={navigation && shown && !contained ? filterLabel : title} titleHidden={!navigation && !actions}
-  {resizable} footer={footer || clearable || resultLabel ? commandsBelow : undefined} class={extra} actions={navigation || actions ? commands : undefined} controls={navigation || search || searchLabel || showActive || criteria.length ? fields : undefined}>
+<SidebarPanel title={navigation && shown && !contained ? filterLabel : title} titleHidden={!navigation && !actions && !headerItems?.length}
+  {resizable} {headerItems} footerItems={tools} {moreLabel} footerStatus={resultLabel ? results : undefined} footer={footer ? below : undefined} class={extra} actions={trigger || actions ? commands : undefined} controls={navigation || search || searchLabel || showActive || criteria.length ? fields : undefined}>
   <section {id} data-filter-groups aria-label={filterLabel} hidden={!shown} class={s.body({ class: s.scope() })}>
     {#if contained}
       <div class={s.header()}>

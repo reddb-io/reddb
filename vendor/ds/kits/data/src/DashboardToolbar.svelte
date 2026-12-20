@@ -4,9 +4,9 @@
   and TV fullscreen switch (3-way Svelte × React × GPUI parity).
 -->
 <script lang="ts">
-  import { setContext, type Snippet } from "svelte";
+  import { setContext, untrack, type Snippet } from "svelte";
   import { CONTROL_SIZE_CONTEXT, Heading, quietControl, type SectionHeadingLevel } from "@reddb-io/design-system/base";
-  import { dashboardToolbar } from "./dashboard-toolbar.variants";
+  import { dashboardToolbar, type DashboardToolbarSize } from "./dashboard-toolbar.variants";
   import type { DashboardFacet } from "./core/dashboard";
 
   export interface Props {
@@ -46,6 +46,11 @@
     onfullscreenchange?: (fullscreen: boolean) => void;
     /** Previous callback, used only when onfullscreenchange is absent. @deprecated Use `onfullscreenchange` instead. */
     ontogglefullscreen?: () => void;
+    /**
+     * The pills' and actions' size, `xs` to `lg`, relative to Density: their height, the strip's
+     * type and inset. Slotted actions inherit it as their control size. Defaults to `sm`.
+     */
+    size?: DashboardToolbarSize;
     /** Extra classes merged onto the toolbar root. */
     class?: string;
     /** Optional trailing custom actions (e.g. density switcher, export menu). */
@@ -71,13 +76,14 @@
     fullscreen = false,
     onfullscreenchange,
     ontogglefullscreen,
+    size = "sm",
     class: className = "",
     actions,
   }: Props = $props();
 
-  // Caller-supplied toolbar controls inherit compact `sm` sizing (ADR 0054).
-  setContext(CONTROL_SIZE_CONTEXT, "sm");
-  const styles = dashboardToolbar();
+  // Caller-supplied toolbar controls inherit the toolbar's size (`sm` by default).
+  setContext(CONTROL_SIZE_CONTEXT, untrack(() => size));
+  const styles = $derived(dashboardToolbar({ size }));
   const activeFilterCount = $derived(Object.values(activeFacets).filter(Boolean).length);
 
   function formatRefresh(ms: number): string {
@@ -89,6 +95,7 @@
   data-dashboard-toolbar
   data-live={live ? "" : undefined}
   data-paused={paused ? "" : undefined}
+  data-size={size}
   class={styles.root({ class: className })}
 >
   <!-- Leading identity + Live/Pause pill -->
@@ -108,7 +115,7 @@
         onclick={() => onpausedchange ? onpausedchange(!paused) : ontogglepause?.()}
         class={quietControl({
           ink: "foreground",
-          class: `${styles.live()} inline-flex shrink-0 items-center justify-center gap-[var(--reddb-spatial-gap-sm)] rounded-full border px-[var(--reddb-spatial-inset-sm)] font-code text-caption font-medium numeric ${
+          class: `${styles.live()} border ${
             paused
               ? "border-feedback-warning-border bg-feedback-warning-surface text-feedback-warning-foreground"
               : "border-feedback-success-border bg-feedback-success-surface text-feedback-success-foreground"

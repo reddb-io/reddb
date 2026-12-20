@@ -52,7 +52,7 @@
     onretry,
     class: className = "",
   }: Props = $props();
-  // The toolbar and footer stay; only the grid follows the state (ADR 0056).
+  // The toolbar and footer stay; only the grid follows the state.
   const message = $derived(errorMessage ?? "Could not load rows."),
     view = $derived(collectionView(collectionState, rows.length));
   let filters = $state<Record<string, string>>({}),

@@ -1,4 +1,4 @@
-/** Pure helpers shared by the Data Kit's LayerChart-powered charts (ADR 0013). */
+/** Pure helpers shared by the Data Kit's LayerChart-powered charts. */
 
 /** A Series Role position: the categorical hue a chart's marks are drawn in. */
 export type ChartSeries = 1 | 2 | 3 | 4 | 5 | 6;
@@ -75,7 +75,7 @@ export function observeChartRhythm(
 }
 
 // Axis gutters hold text, so they follow the type scale rather than Density:
-// tick labels are set in the caption role (ADR 0055), which is 12px in
+// tick labels are set in the caption role, which is 12px in
 // Application but 14px in Base and Marketing. A chart renders without knowing
 // its direction, so a label is budgeted at the largest caption, 0.56em per
 // character, plus a compact tick gap. Budgeting 12px let a Marketing tick

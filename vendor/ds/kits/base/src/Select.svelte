@@ -7,7 +7,8 @@
 </script>
 
 <script lang="ts">
-  import { getContext, tick, untrack } from "svelte";
+  import { getContext, setContext, tick, untrack } from "svelte";
+  import { INPUT_GROUP_CONTEXT, groupPartClass, type InputGroupContext } from "./core/input-group";
   import { CONTROL_SIZE_CONTEXT, resolveControlSize, type ControlSize } from "./core/control-size";
   import { afterFormReset } from "./core/native-controls";
   import { commitSelectValue, emptySelectOptions, focusSelectTrigger, isFirstInvalidSelect, readSelectOptions, readSelectValue, selectLabel, writeSelectValue, type SelectOption } from "./core/choices";
@@ -18,7 +19,7 @@
   import type { Snippet } from "svelte";
   import type { HTMLSelectAttributes } from "svelte/elements";
   import type { FieldControlProps } from "./core/field";
-  import { select, type SelectSize } from "./select.variants";
+  import { select, selectEmphasisClass, type SelectEmphasis, type SelectSize } from "./select.variants";
 
   interface Props extends Omit<HTMLSelectAttributes, "children" | "class" | "value" | "size" | "placeholder">,
     Pick<SearchSelectContract, "searchPlaceholder" | "emptyText"> {
@@ -36,10 +37,12 @@
     value?: HTMLSelectAttributes["value"];
     /** Initial uncontrolled native value, including arrays for multiple selection. */
     defaultValue?: HTMLSelectAttributes["value"];
-    /** Called with the newly selected value (ADR 0026's value dialect); the native `onchange` still receives the Event. */
+    /** Called with the newly selected value; the native `onchange` still receives the Event. */
     onvaluechange?: (value: string) => void;
-    /** The control height step, matching Button's `size` (default `md`). */
+    /** `xs`, `sm`, `md` (default) or `lg`, each relative to Density; `sm` to `lg` match Button's `size`. */
     size?: SelectSize | null;
+    /** `default` or `strong`: `strong` sets the chosen value in bold, for a value that is the row's subject (an HTTP method, a status). */
+    emphasis?: SelectEmphasis;
     /** The native `size` attribute: the number of visible rows. */
     htmlSize?: number;
     /** Extra classes, merged over the canonical appearance. */
@@ -59,6 +62,7 @@
     children,
     options = emptySelectOptions,
     size,
+    emphasis = "default",
     htmlSize,
     class: className,
     ...rest
@@ -148,7 +152,11 @@
   });
 
   const groupSize = getContext<ControlSize | undefined>(CONTROL_SIZE_CONTEXT);
-  const resolvedSize = $derived(resolveControlSize(size ?? undefined, groupSize));
+  // Inside an InputGroup the Select leads the row. Its own trigger is no group action.
+  const inputGroup = getContext<InputGroupContext | undefined>(INPUT_GROUP_CONTEXT);
+  setContext(INPUT_GROUP_CONTEXT, undefined);
+  const resolvedSize = $derived(inputGroup ? (size ?? inputGroup.size) : resolveControlSize(size ?? undefined, groupSize));
+  const partClass = $derived(groupPartClass(inputGroup?.addon, className));
 </script>
 
 <select
@@ -173,7 +181,7 @@
     onchange?.(event);
     onvaluechange?.(next);
   }}
-  class={enhanced ? "sr-only" : select({ size: resolvedSize, class: className })}>
+  class={enhanced ? "sr-only" : select({ size: resolvedSize, emphasis, class: partClass })}>
   {#each options as option (option.value)}
     <option value={option.value} disabled={option.disabled} selected={defaults?.has(option.value)}>{option.label}</option>
   {/each}
@@ -183,7 +191,7 @@
 {#if choices}
   {@const common = {
     label, placeholder: placeholder ?? undefined, searchPlaceholder, emptyText, options: choices, searchOptions: search, size: resolvedSize, disabled: rest.disabled ?? false,
-    required: rest.required ?? false, clearable: false, triggerClass: className, form: false as const,
+    required: rest.required ?? false, clearable: false, triggerClass: [partClass, selectEmphasisClass(emphasis)].filter(Boolean).join(" "), form: false as const,
     error: invalid ? "Choose an option." : undefined, fieldControl,
   }}
   {#if rest.multiple}

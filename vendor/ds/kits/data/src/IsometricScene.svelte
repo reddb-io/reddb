@@ -70,7 +70,7 @@
     ></SceneViewport
   >
   <!-- Interactive, each entity is also a floor-sized button: the equivalent of
-       a box drawn under the touch floor (WCAG 2.5.8, ADR 0022). -->
+       a box drawn under the touch floor (WCAG 2.5.8). -->
   <ul
     class={visual.entityList()}
     aria-label={`${label} entities`}

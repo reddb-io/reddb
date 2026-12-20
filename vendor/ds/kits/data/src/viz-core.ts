@@ -1,4 +1,4 @@
-// Renderer-agnostic Data Visualization & Graph core mirror (ADR 0065).
+// Renderer-agnostic Data Visualization & Graph core mirror.
 // Mirrors `native/viz-core` (Rust) 1:1 so Web (Svelte/React) and GPUI share
 // identical domains, nice ticks, LTTB downsampling, graph layouts, quadtree
 // hit-testing, viewport camera math, and motion policies.

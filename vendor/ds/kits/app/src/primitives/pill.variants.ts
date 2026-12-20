@@ -8,11 +8,11 @@
 // is on, a tag, a selected facet. That is why it — unlike Badge — has a size
 // axis and a dismissible affordance.
 //
-// What a Pill means is `tone`, the one semantic vocabulary (ADR 0026), and how
+// What a Pill means is `tone`, the one semantic vocabulary, and how
 // strongly it is drawn is `variant`, its emphasis axis — the same two axes, and
 // the same pairs, as the Base Badge, so a `tone="warning"` Pill and a
 // `tone="warning"` Badge are one Feedback Role. No tone fills with the Brand
-// red: red on a status is danger (ADR 0023).
+// red: red on a status is danger.
 
 import { TONES, hitArea, type Tone, typeRoleMerge } from "@reddb-io/design-system/base/recipes";
 import { tv, type VariantProps } from "@reddb-io/design-system/base/recipes";
@@ -21,7 +21,7 @@ import { tv, type VariantProps } from "@reddb-io/design-system/base/recipes";
 export const PILL_VARIANTS = ["tinted", "filled", "outline"] as const;
 export type PillVariant = (typeof PILL_VARIANTS)[number];
 
-/** The tones a Pill accepts: the shared vocabulary (ADR 0026). */
+/** The tones a Pill accepts: the shared vocabulary. */
 export const PILL_TONES = TONES;
 export type PillTone = Tone;
 
@@ -77,9 +77,8 @@ export const pill = tv({
 
 /**
  * The dismiss affordance, styled to inherit the Pill's own colour. The glyph
- * stays small, but its hit area is the target floor centred on it (`hitArea`,
- * ADR 0054): 24px under a fine pointer (WCAG 2.2 SC 2.5.8), 44px under a
- * coarse one (ADR 0022). Its rest, hover,
+ * stays small, but its hit area is the target floor centred on it (`hitArea`): 24px under a fine pointer (WCAG 2.2 SC 2.5.8), 44px under a
+ * coarse one. Its rest, hover,
  * pressed and focus states are the quiet-control contract the component wraps
  * it in (wave 6A).
  */

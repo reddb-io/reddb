@@ -1,6 +1,6 @@
 // The application Kit's public surface.
 //
-// A Kit is the unit of export routing (ADR 0002): a Product Application
+// A Kit is the unit of export routing: a Product Application
 // receives this directory as vendorable source and imports from here. What it
 // ships comes in the Taxonomy's two halves
 // (.red/contexts/component-system/CONTEXT.md): a Primitive
@@ -14,15 +14,16 @@
 // own <a>, instead of forking the component to change one tag.
 //
 // Every export below is a named one, and nothing here has a side effect, so a
-// bundler keeps only what an application actually imported — the property ADR
-// 0005 asks of the Composites' behavior base, pinned by
+// bundler keeps only what an application actually imported — the property
+// we ask of the Composites' behavior base, pinned by
 // `test/tree-shaking.test.ts` against a real build's output.
 
 import type { PurposeCategory } from "@reddb-io/design-system/base";
 
-export { default as ListRow } from "./primitives/ListRow.svelte";
+export { default as ListRow } from "./composites/ListRow.svelte";
 export { default as NavItem } from "./primitives/NavItem.svelte";
 export { default as NodeBadge } from "./primitives/NodeBadge.svelte";
+export { default as StatusBar } from "./composites/StatusBar.svelte";
 export { default as Pill } from "./primitives/Pill.svelte";
 export { default as SplitView } from "./primitives/SplitView.svelte";
 
@@ -67,7 +68,7 @@ export { default as OrderSummary } from "./composites/OrderSummary.svelte";
 export { default as ShoppingCart } from "./composites/ShoppingCart.svelte";
 export { default as SidebarNavigation } from "./composites/SidebarNavigation.svelte";
 export { default as SidebarPanel } from "./composites/SidebarPanel.svelte";
-export { sidebarPanel } from "./composites/sidebar-panel.variants";
+export { sidebarPanel, SIDEBAR_PANEL_SIZES, type SidebarPanelSize } from "./composites/sidebar-panel.variants";
 export { sidebarToggleIcon } from "./core/sidebar-panel";
 export { default as SidebarRail } from "./composites/SidebarRail.svelte";
 export { default as StoreNavigation } from "./composites/StoreNavigation.svelte";
@@ -99,9 +100,18 @@ export { default as Toolbar } from "./composites/Toolbar.svelte";
 export {
   listRow,
   LIST_ROW_SIZES,
+  LIST_ROW_VARIANTS,
   type ListRowSize,
-} from "./primitives/list-row.variants";
+  type ListRowVariant,
+} from "./composites/list-row.variants";
 export { navItem } from "./primitives/nav-item.variants";
+export {
+  statusBar,
+  STATUS_BAR_SIZES,
+  STATUS_BAR_CONTROL_SIZE,
+  type StatusBarSize,
+} from "./composites/status-bar.variants";
+export type { StatusBarContract, StatusBarItem } from "./core/contracts/statusbar";
 export {
   nodeBadge,
   NODE_STATUSES,
@@ -252,6 +262,8 @@ export {
 } from "./composites/sidebar-navigation.variants";
 export {
   sidebarRail,
+  SIDEBAR_RAIL_SIZES,
+  type SidebarRailSize,
   type SidebarRailVariants,
 } from "./composites/sidebar-rail.variants";
 export type { SidebarRailItem } from "./composites/SidebarRail.svelte";
@@ -320,7 +332,6 @@ export { type ProductListItem } from "./composites/product-list.behavior";
  * showcase renders one route per entry.
  */
 export const PRIMITIVES = [
-  "ListRow",
   "NavItem",
   "NodeBadge",
   "Pill",
@@ -334,6 +345,10 @@ export type PrimitiveName = (typeof PRIMITIVES)[number];
  * the Taxonomy's other half, kept for the same reason.
  */
 export const COMPOSITES = [
+  // ListRow draws Base Icon's chevron (PR 1085); StatusBar's readings are
+  // Base NumberTickers (PR 1204). Each composes a Base component, so each is a Composite.
+  "ListRow",
+  "StatusBar",
   "ApplicationWorkspace",
   "ApprovalPrompt",
   "OutcomeScreen",
@@ -430,6 +445,7 @@ export const COMPONENT_PURPOSES = {
   NodeBadge: "Data display",
   Pill: "Data display",
   SplitView: "Layout",
+  StatusBar: "Data display",
   ActionPanel: "Actions",
   ActivityFeed: "Data display",
   ApplicationShell: "Layout",

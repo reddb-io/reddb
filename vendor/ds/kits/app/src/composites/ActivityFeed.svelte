@@ -21,7 +21,7 @@
   let { items, label = "Activity feed", state: collectionState, errorMessage = "Could not load activity.",
     retryLabel = "Retry", refreshingLabel = "Refreshing", loadingRows = 5, onretry, class: className, "aria-busy": ariaBusy, ...rest }: Props = $props();
   const styles = $derived(activityFeed());
-  // Only the feed itself follows the state (ADR 0056).
+  // Only the feed itself follows the state.
   const view = $derived(collectionView(collectionState, items.length));
 </script>
 

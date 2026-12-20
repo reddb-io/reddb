@@ -8,7 +8,7 @@ export interface OrderSummaryLine {
 
 /**
  * Token-only arrangement around canonical Base Card and DescriptionList. The
- * lines and the total are two blocks, `layout-gap-sm` apart (ADR 0024).
+ * lines and the total are two blocks, `layout-gap-sm` apart.
  */
 export const orderSummary = tv({
   slots: {

@@ -5,6 +5,6 @@
 @import '../vendor/docs-ds/packages/theme/dist/theme-marketing.css';
 @import '../vendor/docs-ds/packages/theme/dist/scheme-light.css';
 @source '../vendor/docs-ds/kits/marketing/dist/src/composites';
-@source '../vendor/docs-ds/kits/base/dist/src/button.variants.ts';
-@source '../../../vendor/ds/kits/base/src/{container,stack,heading,text,eyebrow,card,grid-list,list}.variants.ts';
+@source '../vendor/docs-ds/kits/base/dist/src/button.{variants,spec-recipe}.ts';
+@source '../../../vendor/ds/kits/base/src/{container,stack,heading,text,eyebrow,card,grid-list,list}.{variants,spec-recipe}.ts';
 @source './DocsGuideCards.svelte';

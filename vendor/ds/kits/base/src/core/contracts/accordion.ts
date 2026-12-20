@@ -10,7 +10,7 @@ export interface AccordionContract {
      * `disabled` flag.
      */
     items: readonly AccordionItem[];
-/** Expanded item values, bindable (ADR 0026). Single mode retains at most one value. */
+/** Expanded item values, bindable. Single mode retains at most one value. */
     value?: string[];
 /**
      * Lets several sections stay open at once. When omitted, opening a section closes the previous

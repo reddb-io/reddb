@@ -1,4 +1,4 @@
-/** Where one step of an agent's work stands (ADR 0059). */
+/** Where one step of an agent's work stands. */
 export const TOOL_STEP_STATUSES = ["running", "succeeded", "failed", "cancelled"] as const;
 export type ToolStepStatus = (typeof TOOL_STEP_STATUSES)[number];
 
@@ -14,7 +14,7 @@ export interface ToolStep {
   status: ToolStepStatus;
 }
 
-/** Portable ToolActivity properties shared by native adapters (ADR 0059). */
+/** Portable ToolActivity properties shared by native adapters. */
 export interface ToolActivityContract {
   /** Caller-localised summary of the work, e.g. "Ran 4 commands, edited 2 files". */
   summary: string;

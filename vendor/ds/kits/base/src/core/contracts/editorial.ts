@@ -1,4 +1,5 @@
 import type { Tone } from "../../tone";
+import type { BuiltinIconName } from "../icon";
 
 export type HighlightVariant = "underline" | "mark" | "strong";
 
@@ -35,13 +36,15 @@ export interface CalloutContract {
   open?: boolean;
 }
 
+// Each tone's default title and its mark: a Base Icon, drawn the same on every
+// platform, where a text symbol (ⓘ, ⚠) fell back to whatever system face had it.
 export const CALLOUT_LABELS = {
-  neutral: { title: "Note", symbol: "ⓘ" },
-  success: { title: "Tip", symbol: "✓" },
-  info: { title: "Important", symbol: "ⓘ" },
-  warning: { title: "Warning", symbol: "⚠" },
-  danger: { title: "Caution", symbol: "!" },
-} as const satisfies Record<Tone, { title: string; symbol: string }>;
+  neutral: { title: "Note", icon: "info" },
+  success: { title: "Tip", icon: "check" },
+  info: { title: "Important", icon: "info" },
+  warning: { title: "Warning", icon: "triangle-alert" },
+  danger: { title: "Caution", icon: "circle-alert" },
+} as const satisfies Record<Tone, { title: string; icon: BuiltinIconName }>;
 
 export function highlightTone(variant: HighlightVariant): Tone {
   return variant === "mark" ? "warning" : variant === "strong" ? "neutral" : "info";

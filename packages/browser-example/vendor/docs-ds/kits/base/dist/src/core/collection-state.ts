@@ -1,4 +1,4 @@
-// Collections share one state contract (ADR 0056): a list, table, log or
+// Collections share one state contract: a list, table, log or
 // tree says where its data stands the same way, and keeps its header,
 // toolbar and pager while only its body changes.
 

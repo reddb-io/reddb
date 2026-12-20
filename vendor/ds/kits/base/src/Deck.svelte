@@ -1,5 +1,5 @@
 <!--
-  A named run of slides, stacked in reading order (ADR 0027). It is not a deck
+  A named run of slides, stacked in reading order. It is not a deck
   engine: keyboard navigation and speaker notes are follow-up work.
 -->
 <script lang="ts">

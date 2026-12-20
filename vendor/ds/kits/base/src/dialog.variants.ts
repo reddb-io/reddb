@@ -1,13 +1,24 @@
+import { dialogSpec } from "./dialog.spec-recipe";
 import { tv, type VariantProps } from "./tv";
+import { typeRoleMerge } from "./type-roles";
+
+/**
+ * The Dialog's parts from its Spec: the overlay surface and its `lg` rhythm, the
+ * heading group, the body and the actions at the end. The surface becomes a column
+ * only while open, so a closed `dialog` keeps the user agent's `display: none`.
+ */
+export const dialogParts = tv({ extend: dialogSpec }, typeRoleMerge);
 
 /** Token-only modal surface appearance; behavior remains in Dialog.svelte. */
 export const dialog = tv({
   base: [
-    "m-auto w-full rounded-lg border border-elevation-overlay-border bg-elevation-overlay-surface text-foreground shadow-elevation-overlay",
-    "p-[var(--reddb-spatial-inset-lg)]",
+    dialogParts().root(),
+    // The open surface is a column, on which the Spec's `lg` gap spaces its parts.
+    "open:flex open:flex-col",
+    "m-auto w-full shadow-elevation-overlay",
     "focus:outline-hidden",
     "backdrop:bg-scrim/60",
-    "motion-safe:transition-opacity motion-reduce:transition-none",
+    // Entrance and exit (presence) belong to the Tokens Layer's motion rules.
   ].join(" "),
   variants: {
     size: {

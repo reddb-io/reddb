@@ -1,9 +1,9 @@
-// The DOM half of the Toaster (ADR 0056), shared by both adapters: where the
+// The DOM half of the Toaster, shared by both adapters: where the
 // region lives, and when its timers pause.
 
 /**
  * The element the region belongs in: the topmost open modal dialog, else the
- * body. A modal `<dialog>` makes everything outside it inert (ADR 0017), so a
+ * body. A modal `<dialog>` makes everything outside it inert, so a
  * toast with an action must move inside it to stay reachable.
  */
 export function toasterHost(doc: Document = document): HTMLElement {

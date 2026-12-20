@@ -1,5 +1,5 @@
 <!--
-  Synchronized Small Multiples (Trellis) grid (ADR 0065).
+  Synchronized Small Multiples (Trellis) grid.
   Displays many comparable metrics on a shared Y scale with synchronized hover
   crosshairs across every tile and translucent hover tooltips.
 -->

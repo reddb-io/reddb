@@ -10,7 +10,7 @@ export interface SpeedDialContract {
     contentLabel: string;
 /** Actions revealed in order; each renders as a button, or as a link when it has an `href`. */
     actions?: readonly SpeedDialAction[];
-/** Whether the actions are revealed: `bind:open` (ADR 0026). */
+/** Whether the actions are revealed: `bind:open`. */
     open?: boolean;
 /** Disables the trigger, so the actions cannot be revealed. Defaults to `false`. */
     disabled?: boolean;

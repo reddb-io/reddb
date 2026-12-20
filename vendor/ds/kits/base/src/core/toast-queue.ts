@@ -1,4 +1,4 @@
-// The transient-notification queue (ADR 0056): framework-independent, so the
+// The transient-notification queue: framework-independent, so the
 // Svelte and React Toasters share one behaviour.
 //
 // - At most `max` toasts show at once; the rest wait in order and show as

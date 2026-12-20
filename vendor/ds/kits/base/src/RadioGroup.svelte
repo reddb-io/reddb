@@ -25,7 +25,7 @@
     defaultValue?: string;
     /** The native fieldset for imperative access. */
     ref?: HTMLFieldSetElement;
-    /** Called with the newly chosen value (ADR 0026's value dialect). */
+    /** Called with the newly chosen value. */
     onvaluechange?: (value: string) => void;
     /** Applies native required validation to the group. */
     required?: boolean;

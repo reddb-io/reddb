@@ -10,7 +10,7 @@
   import { timeField } from "./time-field.variants";
 
   interface Props extends TimeFieldContract {
-    /** Called with the new value whenever it changes (ADR 0026's value dialect). */
+    /** Called with the new value whenever it changes. */
     onvaluechange?: (value: string) => void;
     /** Extra classes merged onto the canonical Field root. */
     class?: string;

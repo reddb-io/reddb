@@ -1,4 +1,5 @@
 import type { SidebarRailItem } from "../sidebar-rail";
+import type { SidebarRailIndicator, SidebarRailSize } from "../../composites/sidebar-rail.variants";
 
 /** Local CSS-pixel overrides. Omitted values keep inheriting Density. */
 export interface SidebarRailSizing {
@@ -26,8 +27,14 @@ export interface SidebarRailContract extends SidebarRailSizing {
     label: string;
 /** Caller-owned actions, organizations, and optional add affordance. */
     items: readonly SidebarRailItem[];
-/** Caller-owned current identity (ADR 0026); SidebarRail never changes it. */
+/** Notices, settings, the account and other product-wide entries, drawn exactly like `items` at the foot of the rail, below a divider. They share `currentId`, the roving focus and the selection callback. */
+    footerItems?: readonly SidebarRailItem[];
+/** Caller-owned current identity; SidebarRail never changes it. */
     currentId?: string;
-/** Show the destination label below its icon or initials. The rail widens and long labels wrap; defaults to icon-only. */
+/** Rail width, tile and icon, relative to Density: `xs`, `sm`, `md` (the default) or `lg`. Each size draws its tile one control size above the rail's own. Labelled tiles keep their per-Density geometry. */
+    size?: SidebarRailSize;
+/** How the current destination is marked: `bar` (the default), the selection fill with a start bar, or `tint`, the raised ground and the glyph in the brand ink with no bar, on a tile that fills the rail less its gap each side. */
+    indicator?: SidebarRailIndicator;
+/** Show the destination label below its icon or initials. The rail widens and long labels wrap; defaults to icon-only. A rail too short for its labelled tiles draws icons alone until it is taller again; every tile keeps its accessible name and tooltip. */
     showLabels?: boolean;
 }

@@ -8,13 +8,15 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
   import type { HTMLAttributes } from "svelte/elements";
-  import { alert } from "./alert.variants";
+  import { alert, type AlertSize } from "./alert.variants";
   import { feedbackTone, feedbackAnnouncement } from "./core/feedback";
   import type { Tone } from "./tone";
 
   interface Props extends Omit<HTMLAttributes<HTMLDivElement>, "class" | "role" | "title"> {
-    /** What the message means: the shared tone vocabulary (ADR 0026). Defaults to `neutral`. */
+    /** What the message means: the shared tone vocabulary. Defaults to `neutral`. */
     tone?: Tone;
+    /** `xs`, `sm`, `md` (default) or `lg`: the inset and type role, each relative to Density. */
+    size?: AlertSize;
     /** Optional visible heading; this is message content, not the native title tooltip. */
     title?: string;
     /** Extra classes, merged over the canonical tone appearance. */
@@ -26,7 +28,7 @@
     children?: Snippet;
   }
 
-  const { tone, title, class: className, children, ...rest }: Props = $props();
+  const { tone, size = "md", title, class: className, children, ...rest }: Props = $props();
   const resolvedTone = $derived<Tone>(feedbackTone(tone));
   const announcementRole = $derived(feedbackAnnouncement(resolvedTone));
 </script>
@@ -35,7 +37,8 @@
   {...(rest as Record<string, unknown>)}
   role={announcementRole}
   data-tone={resolvedTone}
-  class={alert({ tone: resolvedTone, class: className })}
+  data-size={size}
+  class={alert({ tone: resolvedTone, size, class: className })}
 >
   {#if title}<p class="font-medium">{title}</p>{/if}
   {#if children}

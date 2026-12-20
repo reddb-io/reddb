@@ -1,4 +1,4 @@
-import type { KpiCardTone } from "../../kpi-card.variants";
+import type { KpiCardSize, KpiCardTone } from "../../kpi-card.variants";
 import type { KpiPolarity } from "../kpi-card";
 /** Portable KpiCard properties shared by native adapters. */
 export interface KpiCardContract {
@@ -32,7 +32,7 @@ export interface KpiCardContract {
          */
     polarity?: KpiPolarity;
     /**
-         * What the metric means: the shared tone vocabulary (ADR 0026), each on its
+         * What the metric means: the shared tone vocabulary, each on its
          * Feedback Role's surface with its paired readable foreground. Defaults to
          * `neutral`.
          */
@@ -45,6 +45,12 @@ export interface KpiCardContract {
     layout?: "default" | "compact";
     /** Optional 0–100 target/SLA fill percentage rendered as a hairline bottom progress meter. */
     progress?: number | null;
+    /**
+         * `xs` to `lg`, each relative to Density: `xs` and `sm` are dense tiles on the small
+         * inset and gap (`xs` sets the figure in the heading role), `md` (default) is the card,
+         * `lg` opens to the large inset and gap.
+         */
+    size?: KpiCardSize;
     /** Optional real-time tick direction (`"up" | "down" | "flat"`) highlighting live updates. */
     tick?: "up" | "down" | "flat";
 }

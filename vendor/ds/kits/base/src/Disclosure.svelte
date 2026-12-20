@@ -7,9 +7,11 @@
   import Icon from "./Icon.svelte";
   import { sanitizeCollapsibleStyle } from "./collapsible.style";
   import { disclosure } from "./disclosure.variants";
+  import { getQuietDefaults } from "./quiet-defaults";
+  import { isQuiet, disclosureDefaultVariant } from "./core/quiet-defaults";
 
   interface Props extends DisclosureContract {
-    /** Called with the next open state (ADR 0026's open dialect). */
+    /** Called with the next open state. */
     onopenchange?: (open: boolean) => void;
     /** Content of the expandable region, rendered only while it is open. */
     children?: Snippet;
@@ -21,16 +23,19 @@
     label,
     open = $bindable(false),
     disabled = false,
+    variant: ownVariant,
     onopenchange,
     children,
     class: className,
     triggerClass,
     contentClass,
   }: Props = $props();
+  const quietRegion = getQuietDefaults();
+  const variant = $derived(ownVariant ?? disclosureDefaultVariant(isQuiet(quietRegion)));
 
   const uid = $props.id();
   const triggerId = `${uid}-trigger`;
-  const styles = disclosure();
+  const styles = $derived(disclosure({ variant }));
 
   function update(next: boolean): void {
     open = next;
@@ -43,6 +48,7 @@
   onOpenChange={update}
   {disabled}
   data-disclosure
+  data-variant={variant}
   class={styles.root({ class: className })}
 >
   <Bits.Trigger>
@@ -50,7 +56,7 @@
       <Button
         {...props}
         id={triggerId}
-        variant="secondary"
+        variant={variant === "flush" ? "text" : "secondary"}
         size="sm"
         class={styles.trigger({ class: triggerClass })}
       >

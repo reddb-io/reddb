@@ -1,8 +1,7 @@
 <!--
-  A structural two- or three-column arrangement that steps on its own width
-  (ADR 0021). Each region is the canonical Base Stack, so its vertical rhythm
-  remains live under the nearest Density, drawn from the layout tier by default
-  (ADR 0024).
+  A structural two- or three-column arrangement that steps on its own width.
+  Each region is the canonical Base Stack, so its vertical rhythm
+  remains live under the nearest Density, drawn from the layout tier by default.
   The regions deliberately introduce no landmarks: semantics belong to the
   content a consumer puts in them.
 -->

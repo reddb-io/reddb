@@ -1,5 +1,5 @@
 // Shared positioning, parsing, and focus-dimming helpers for translucent
-// chart hover tooltips across Svelte and React (ADR 0065).
+// chart hover tooltips across Svelte and React.
 
 export interface ChartTooltipItem {
   readonly id?: string;

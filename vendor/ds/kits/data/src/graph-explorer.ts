@@ -350,7 +350,7 @@ export function renderGraphSnapshot(graph: GraphData): string {
   for (const e of edges) {
     const lbl = e.label ? ` [${escapeHtml(e.label)}]` : "";
     lines.push(
-      `<li class="edge">${escapeHtml(e.source)} →${lbl} ${escapeHtml(e.target)}</li>`,
+      `<li class="edge">${escapeHtml(e.source)} to ${escapeHtml(e.target)}${lbl}</li>`,
     );
   }
   lines.push("</ul>");

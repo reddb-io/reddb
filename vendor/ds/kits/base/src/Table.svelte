@@ -1,15 +1,16 @@
 <!-- Native tabular relationships over caller-owned labels and data. -->
 <script module lang="ts">
   export type { TableCellValue, TableColumn, TableRow, TableCellContext } from "./core/table";
-  export type { TableDividers } from "./table.variants";
+  export type { TableDividers, TableSize } from "./table.variants";
 </script>
 
 <script lang="ts">
   import type { TableCellValue, TableColumn, TableRow, TableCellContext } from "./core/table";
   import { setContext, type Snippet } from "svelte";
   import { CONTROL_SIZE_CONTEXT } from "./core/control-size";
+  import { scrollShadow } from "./core/scroll-shadow";
   import type { HTMLTableAttributes } from "svelte/elements";
-  import { table as tableAppearance, type TableDividers } from "./table.variants";
+  import { table as tableAppearance, type TableDividers, type TableSize } from "./table.variants";
 
   setContext(CONTROL_SIZE_CONTEXT, "sm");
   const uid = $props.id();
@@ -21,6 +22,8 @@
     dividers?: TableDividers;
     /** Alternates the background of displayed body rows with a subtle tint. Defaults to false. */
     striped?: boolean;
+    /** Row height on the row-height roles: `"sm"` (row-sm) or `"md"` (row-md, one table row). Defaults to `"md"`. */
+    size?: TableSize;
     /** Columns rendered in this order with native column-header scope. */
     columns: readonly TableColumn[];
     /** Caller-owned tabular values. */
@@ -49,6 +52,7 @@
     caption,
     dividers = "horizontal",
     striped = false,
+    size = "md",
     columns,
     rows,
     rowHeader = columns[0]?.key,
@@ -63,7 +67,7 @@
     ...rest
   }: Props = $props();
   const captionId = `${uid}-caption`;
-  const styles = $derived(tableAppearance({ dividers, striped }));
+  const styles = $derived(tableAppearance({ dividers, striped, size }));
 </script>
 
 <!-- svelte-ignore a11y_no_noninteractive_tabindex (wide tables need a keyboard-scrollable region.) -->
@@ -73,8 +77,9 @@
   aria-labelledby={captionId}
   tabindex="0"
   class={styles.root({ class: containerClass })}
+  {@attach scrollShadow}
 >
-  <table {...rest} data-table data-dividers={dividers} class={styles.table({ class: className })}>
+  <table {...rest} data-table data-dividers={dividers} data-size={size} class={styles.table({ class: className })}>
     <caption id={captionId} class={styles.caption({ class: captionClass })}>{caption}</caption>
     <thead class={styles.header({ class: headerClass })}>
       <tr class={styles.row({ class: rowClass })}>

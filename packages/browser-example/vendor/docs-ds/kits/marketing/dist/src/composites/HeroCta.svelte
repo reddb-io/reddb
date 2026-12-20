@@ -11,6 +11,7 @@
   import { Button, type ButtonVariant } from "@reddb-io/design-system/base";
   import type { Snippet } from "svelte";
   import type { HTMLAnchorAttributes } from "svelte/elements";
+  import { heroCta, HERO_CTA_BUTTON_SIZE } from "./hero-cta.variants";
 
   interface Props extends Omit<Omit<HTMLAnchorAttributes, "class" | "href">, keyof HeroCtaContract>, HeroCtaContract {
     /** Extra classes merged by Base Button. */
@@ -27,6 +28,7 @@
     loading = false,
     disabled = false,
     block = false,
+    size = "md",
     class: className,
     children,
     ...rest
@@ -37,12 +39,13 @@
   {...rest}
   {href}
   {variant}
-  size="lg"
+  size={HERO_CTA_BUTTON_SIZE[size]}
   {loading}
   {disabled}
   {block}
-  class={className}
+  class={heroCta({ size, class: className })}
   data-hero-cta
+  data-size={size}
 >
   {@render children?.()}
 </Button>

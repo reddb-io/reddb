@@ -14,8 +14,8 @@ export interface BreadcrumbItem {
 }
 
 /**
- * Which crumbs of a measured trail move to "More" under `overflow="collapse"`
- * (ADR 0053): never the first crumb nor the current one (the last when none is
+ * Which crumbs of a measured trail move to "More" under `overflow="collapse"`:
+ * never the first crumb nor the current one (the last when none is
  * marked) and what follows it; the middle crumbs nearest the current page stay
  * while they fit.
  */

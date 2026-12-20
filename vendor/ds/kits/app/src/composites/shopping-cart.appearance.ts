@@ -3,10 +3,10 @@ import { tv, type VariantProps } from "@reddb-io/design-system/base/recipes";
 
 /**
  * Token-only arrangement around canonical Base form and list contracts. The
- * Form owns the rhythm between the cart's rows (ADR 0024), so the root adds
+ * Form owns the rhythm between the cart's rows, so the root adds
  * none. Each item puts its controls beside its details while they fit and
  * wraps them below when they do not — a flex-wrap measured against the item's
- * own width, never the window's (ADR 0021).
+ * own width, never the window's.
  */
 export const shoppingCart = tv({
   slots: {

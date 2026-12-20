@@ -4,6 +4,7 @@
   import {
     portalAppearance,
     Button,
+    buttonStep,
     Icon,
     dropdownMenuGroups,
     dropdownMenuItems,
@@ -71,7 +72,7 @@
         <Bits.Menu value={menu.id}>
           <Bits.Trigger disabled={menu.disabled}>
             {#snippet child({ props: triggerProps })}
-              <Button {...triggerProps} data-menubar-trigger data-menubar-menu={menu.id} variant="ghost" {size}>
+              <Button {...triggerProps} data-menubar-trigger data-menubar-menu={menu.id} variant="ghost" size={buttonStep(size)}>
                 {menu.label}
               </Button>
             {/snippet}

@@ -1,4 +1,4 @@
-// Renderer-agnostic positive-feedback & radial spark engine (ADR 0014, ADR 0064).
+// Renderer-agnostic positive-feedback & radial spark engine.
 //
 // Computes deterministic, golden-angle spark trajectories bound strictly to
 // semantic theme color roles (never raw hex). Respects both `MotionLevel` and
@@ -43,9 +43,11 @@ const INTENSITY_BASE_COUNT: Record<CelebrationIntensity, number> = {
   celebrate: 24,
 };
 
+// The budget grows at each level: a few sparks at tactile, a burst at expressive,
+// a shower at playful. Calm emits none.
 const MOTION_SCALE: Record<MotionLevel, number> = {
   calm: 0,
-  tactile: 0,
+  tactile: 0.5,
   expressive: 1,
   playful: 1.45,
 };

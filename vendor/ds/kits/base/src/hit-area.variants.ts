@@ -1,4 +1,4 @@
-// A target's hit area comes from the target floor (ADR 0022, ADR 0054):
+// A target's hit area comes from the target floor:
 // `--reddb-spatial-target-min` is 24px under a fine pointer and 44px under a
 // coarse one, at every Density. `hitArea` widens a small control to it with a
 // positioned pseudo-element centred on the visible control, so the control

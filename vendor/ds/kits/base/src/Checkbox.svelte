@@ -24,7 +24,7 @@
     /** Whether it is checked. Bindable: `bind:checked` follows every toggle. */
     checked?: boolean;
     /**
-     * Called with the next checked state after every toggle (ADR 0026). The
+     * Called with the next checked state after every toggle. The
      * native `onchange` still receives the Event.
      */
     oncheckedchange?: (checked: boolean) => void;

@@ -8,15 +8,17 @@
   --reddb-scheme-not-dark: ;
   --reddb-scheme-not-light: initial;
 }
-/* Semantics only (ADR 0008): every role is a --reddb-theme-* material of the active pole, */
+/* Semantics only: every role is a --reddb-theme-* material of the active pole, */
 /* re-resolved on every element that declares an axis, so a Theme island repaints itself (DIR-1). */
 :where(:root, :host),
 [data-theme],
 [data-color-scheme],
 :host([data-theme]),
 :host([data-color-scheme]) {
+  --reddb-color-accent-copy: var(--reddb-scheme-not-light, var(--reddb-theme-accent-copy-light)) var(--reddb-scheme-not-dark, var(--reddb-theme-accent-copy-dark));
   --reddb-color-background: var(--reddb-scheme-not-light, var(--reddb-theme-surface-light)) var(--reddb-scheme-not-dark, var(--reddb-theme-surface-dark));
   --reddb-color-control-edge: var(--reddb-scheme-not-light, var(--reddb-theme-edge-light)) var(--reddb-scheme-not-dark, var(--reddb-theme-edge-dark));
+  --reddb-color-control-edge-subtle: var(--reddb-scheme-not-light, var(--reddb-theme-edge-subtle-light)) var(--reddb-scheme-not-dark, var(--reddb-theme-edge-subtle-dark));
   --reddb-color-elevation-base-border: var(--reddb-scheme-not-light, var(--reddb-theme-elevation-base-border-light)) var(--reddb-scheme-not-dark, var(--reddb-theme-elevation-base-border-dark));
   --reddb-color-elevation-base-foreground: var(--reddb-scheme-not-light, var(--reddb-theme-elevation-base-foreground-light)) var(--reddb-scheme-not-dark, var(--reddb-theme-elevation-base-foreground-dark));
   --reddb-color-elevation-base-surface: var(--reddb-scheme-not-light, var(--reddb-theme-elevation-base-surface-light)) var(--reddb-scheme-not-dark, var(--reddb-theme-elevation-base-surface-dark));
@@ -58,7 +60,13 @@
   --reddb-color-icon-action: var(--reddb-scheme-not-light, var(--reddb-theme-accent-light)) var(--reddb-scheme-not-dark, var(--reddb-theme-icon-action-dark));
   --reddb-color-icon-action-active: var(--reddb-scheme-not-light, var(--reddb-theme-icon-action-active-light)) var(--reddb-scheme-not-dark, var(--reddb-theme-icon-action-active-dark));
   --reddb-color-icon-action-ink: var(--reddb-scheme-not-light, var(--reddb-theme-on-feedback-light)) var(--reddb-scheme-not-dark, var(--reddb-theme-accent-dark));
+  --reddb-color-ink-disabled: var(--reddb-scheme-not-light, var(--reddb-theme-ink-disabled-light)) var(--reddb-scheme-not-dark, var(--reddb-theme-ink-disabled-dark));
+  --reddb-color-ink-faint: var(--reddb-scheme-not-light, var(--reddb-theme-ink-faint-light)) var(--reddb-scheme-not-dark, var(--reddb-theme-ink-faint-dark));
+  --reddb-color-ink-hint: var(--reddb-scheme-not-light, var(--reddb-theme-ink-muted-light)) var(--reddb-scheme-not-dark, var(--reddb-theme-ink-muted-dark));
   --reddb-color-ink-muted: var(--reddb-scheme-not-light, var(--reddb-theme-ink-muted-light)) var(--reddb-scheme-not-dark, var(--reddb-theme-ink-muted-dark));
+  --reddb-color-ink-secondary: var(--reddb-scheme-not-light, var(--reddb-theme-ink-secondary-light)) var(--reddb-scheme-not-dark, var(--reddb-theme-ink-secondary-dark));
+  --reddb-color-ink-strong: var(--reddb-scheme-not-light, var(--reddb-theme-ink-strong-light)) var(--reddb-scheme-not-dark, var(--reddb-theme-ink-strong-dark));
+  --reddb-color-ink-subtle: var(--reddb-scheme-not-light, var(--reddb-theme-ink-subtle-light)) var(--reddb-scheme-not-dark, var(--reddb-theme-ink-subtle-dark));
   --reddb-color-muted: var(--reddb-scheme-not-light, var(--reddb-theme-muted-light)) var(--reddb-scheme-not-dark, var(--reddb-theme-muted-dark));
   --reddb-color-navigation-surface: var(--reddb-scheme-not-light, var(--reddb-theme-navigation-surface-light)) var(--reddb-scheme-not-dark, var(--reddb-theme-navigation-surface-dark));
   --reddb-color-on-feedback: var(--reddb-scheme-not-light, var(--reddb-theme-on-feedback-light)) var(--reddb-scheme-not-dark, var(--reddb-theme-on-feedback-dark));
@@ -69,12 +77,19 @@
   --reddb-color-primary-text: var(--reddb-scheme-not-light, var(--reddb-theme-accent-text-light)) var(--reddb-scheme-not-dark, var(--reddb-theme-accent-text-dark));
   --reddb-color-scrim: var(--reddb-scheme-not-light, var(--reddb-theme-scrim-light)) var(--reddb-scheme-not-dark, var(--reddb-theme-scrim-dark));
   --reddb-color-series-1: var(--reddb-scheme-not-light, var(--reddb-theme-series-1-light)) var(--reddb-scheme-not-dark, var(--reddb-theme-series-1-dark));
+  --reddb-color-series-1-text: var(--reddb-scheme-not-light, var(--reddb-theme-series-1-text-light)) var(--reddb-scheme-not-dark, var(--reddb-theme-series-1-text-dark));
   --reddb-color-series-2: var(--reddb-scheme-not-light, var(--reddb-theme-series-2-light)) var(--reddb-scheme-not-dark, var(--reddb-theme-series-2-dark));
+  --reddb-color-series-2-text: var(--reddb-scheme-not-light, var(--reddb-theme-series-2-text-light)) var(--reddb-scheme-not-dark, var(--reddb-theme-series-2-text-dark));
   --reddb-color-series-3: var(--reddb-scheme-not-light, var(--reddb-theme-series-3-light)) var(--reddb-scheme-not-dark, var(--reddb-theme-series-3-dark));
+  --reddb-color-series-3-text: var(--reddb-scheme-not-light, var(--reddb-theme-series-3-text-light)) var(--reddb-scheme-not-dark, var(--reddb-theme-series-3-text-dark));
   --reddb-color-series-4: var(--reddb-scheme-not-light, var(--reddb-theme-series-4-light)) var(--reddb-scheme-not-dark, var(--reddb-theme-series-4-dark));
+  --reddb-color-series-4-text: var(--reddb-scheme-not-light, var(--reddb-theme-series-4-text-light)) var(--reddb-scheme-not-dark, var(--reddb-theme-series-4-text-dark));
   --reddb-color-series-5: var(--reddb-scheme-not-light, var(--reddb-theme-series-5-light)) var(--reddb-scheme-not-dark, var(--reddb-theme-series-5-dark));
+  --reddb-color-series-5-text: var(--reddb-scheme-not-light, var(--reddb-theme-series-5-text-light)) var(--reddb-scheme-not-dark, var(--reddb-theme-series-5-text-dark));
   --reddb-color-series-6: var(--reddb-scheme-not-light, var(--reddb-theme-series-6-light)) var(--reddb-scheme-not-dark, var(--reddb-theme-series-6-dark));
+  --reddb-color-series-6-text: var(--reddb-scheme-not-light, var(--reddb-theme-series-6-text-light)) var(--reddb-scheme-not-dark, var(--reddb-theme-series-6-text-dark));
   --reddb-color-series-highlight: var(--reddb-scheme-not-light, var(--reddb-theme-series-highlight-light)) var(--reddb-scheme-not-dark, var(--reddb-theme-series-highlight-dark));
+  --reddb-color-series-highlight-text: var(--reddb-scheme-not-light, var(--reddb-theme-series-highlight-text-light)) var(--reddb-scheme-not-dark, var(--reddb-theme-series-highlight-text-dark));
   --reddb-color-state-hover: var(--reddb-scheme-not-light, var(--reddb-theme-state-hover-light)) var(--reddb-scheme-not-dark, var(--reddb-theme-state-hover-dark));
   --reddb-color-state-open: var(--reddb-scheme-not-light, var(--reddb-theme-state-open-light)) var(--reddb-scheme-not-dark, var(--reddb-theme-state-open-dark));
   --reddb-color-state-pressed: var(--reddb-scheme-not-light, var(--reddb-theme-state-pressed-light)) var(--reddb-scheme-not-dark, var(--reddb-theme-state-pressed-dark));

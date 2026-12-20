@@ -1,5 +1,5 @@
 <!--
-  Discrete State Timeline across rows/nodes (leader, follower, degraded, offline) (ADR 0065).
+  Discrete State Timeline across rows/nodes (leader, follower, degraded, offline).
   Supports VizSyncGroup crosshair sync, focus dimming, and frosted duration tooltips.
 -->
 <script module lang="ts">

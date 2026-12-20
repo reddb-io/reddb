@@ -1,5 +1,5 @@
 import type { ImageAsset } from "@reddb-io/design-system/base";
-import type { HeroEyebrowStyle, HeroMediaSpan, HeroMediaFrame, HeroScale } from "../models/hero";
+import type { HeroEyebrowStyle, HeroMediaSpan, HeroMediaFrame, HeroScale, HeroSize } from "../models/hero";
 const HERO_LEVELS = [1, 2, 3, 4, 5, 6] as const;
 type HeroLevel = (typeof HERO_LEVELS)[number];
 /** Portable Hero properties shared by native adapters. */
@@ -33,4 +33,9 @@ export interface HeroContract {
     mediaFrame?: HeroMediaFrame;
     /** Visual emphasis only; semantic heading depth remains controlled by `level`. */
     scale?: HeroScale;
+    /**
+         * The Hero's size, relative to Density: steps its block inset and the gap between copy and
+         * media (`xs`, `sm`, `md`, `lg`); defaults to `md`, the section inset.
+         */
+    size?: HeroSize;
 }

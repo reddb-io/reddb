@@ -1,9 +1,9 @@
 {
-  "$comment": "kit-lint rule 9 (ADR 0053): files that break opaque tokens anywhere with wrap-anywhere, each with the token it breaks. Prose wraps whole words with wrap-break-word. An entry whose file breaks nothing anywhere fails as stale.",
+  "$comment": "kit-lint rule 9: files that break opaque tokens anywhere with wrap-anywhere, each with the token it breaks. Prose wraps whole words with wrap-break-word. An entry whose file breaks nothing anywhere fails as stale.",
   "allow": [
     {
       "file": "src/overflow.variants.ts",
-      "reason": "The anywhere policy itself (ADR 0053): the recipe callers opt into for opaque tokens; each caller still names its token in its own allowlist entry."
+      "reason": "The anywhere policy itself: the recipe callers opt into for opaque tokens; each caller still names its token in its own allowlist entry."
     },
     {
       "file": "src/secret-value.variants.ts",

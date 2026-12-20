@@ -26,7 +26,7 @@ export const DEFAULT_ORDER_HISTORY_LABELS: OrderHistoryLabels = {
 
 /**
  * Token-only arrangement around canonical Base heading and table contracts.
- * A group's heading sits `layout-gap-sm` above its content (ADR 0024).
+ * A group's heading sits `layout-gap-sm` above its content.
  */
 export const orderHistory = tv({
   slots: {

@@ -1,12 +1,12 @@
-// Container's public appearance seam. Its width is structural and DS-named
-// (ADR 0021): `prose` is the reading measure, `content` a single column,
+// Container's public appearance seam. Its width is structural and DS-named:
+// `prose` is the reading measure, `content` a single column,
 // `wide` the page frame (80rem, the former `max-w-7xl` and the default) and
 // `full` no limit. Only the inline inset belongs to Density, so that role
 // remains live in every scope.
 //
 // It declares no size container itself: containment would make it the
 // containing block of every fixed-position descendant a page places in it.
-// Components that step with width declare their own (ADR 0021).
+// Components that step with width declare their own.
 import { tv, type VariantProps } from "./tv";
 
 const SIZE = {

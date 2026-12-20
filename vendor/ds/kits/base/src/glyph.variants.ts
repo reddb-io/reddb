@@ -1,4 +1,4 @@
-// A glyph paired with a label follows the label's type role (ADR 0054): the
+// A glyph paired with a label follows the label's type role: the
 // Theme gives every role a glyph size and a gap, so a caption pairs a 12px
 // glyph at 4px and running text a 16px glyph at 8px in every direction and at
 // every Density. `glyphLabel` sets both as inherited variables on the pair's

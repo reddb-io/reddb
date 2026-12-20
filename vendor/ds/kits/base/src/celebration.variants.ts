@@ -1,9 +1,13 @@
+import { celebrationSpec } from "./celebration.spec-recipe";
 import { tv, type VariantProps } from "./tv";
 
+// The root's layout and the overlay's overflow are the Spec's
+// (celebration.spec.json). Positioning, the ring and the sparks are the web's.
 export const celebration = tv({
+  extend: celebrationSpec,
   slots: {
-    root: "relative isolate inline-flex items-center justify-center",
-    overlay: "pointer-events-none absolute inset-0 z-[1] overflow-visible",
+    root: "relative isolate",
+    overlay: "pointer-events-none absolute inset-0 z-[1]",
     ring: "pointer-events-none absolute inset-0 rounded-lg border-2",
     spark: "pointer-events-none absolute left-1/2 top-1/2 rounded-full",
   },

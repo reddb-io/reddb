@@ -2,7 +2,7 @@
   Logo — the Base Kit's first component, and a Primitive: it imports no other
   Kit component.
 
-  The Brand owns the Mark; the DS owns the Logo that places it (ADR 0004). So
+  The Brand owns the Mark; the DS owns the Logo that places it. So
   this component does exactly four things, and refuses rather than improvising
   at each of them:
 

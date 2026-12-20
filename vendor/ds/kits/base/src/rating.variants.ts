@@ -8,12 +8,13 @@ export const rating = tv({
   slots: {
     root: "min-w-0",
     list: "flex flex-wrap items-center gap-[var(--reddb-spatial-gap-sm)]",
-    option: "relative cursor-pointer text-foreground has-disabled:cursor-not-allowed",
+    // A flex box, so the icon mark is a flex item and adds no text line box around it.
+    option: "relative flex cursor-pointer text-foreground has-disabled:cursor-not-allowed",
     control: "peer sr-only",
     mark: [
       "inline-flex h-[var(--reddb-spatial-control-height-sm)] min-w-[var(--reddb-spatial-control-height-sm)]",
       "items-center justify-center text-foreground peer-aria-invalid:text-feedback-danger-foreground",
-      "transition-[transform,scale] duration-[var(--reddb-motion-press-duration)] ease-[var(--reddb-easing-spring)] hover:scale-110 active:scale-[var(--reddb-motion-press-scale)]",
+      "transition-[transform,scale] duration-[var(--reddb-motion-press-duration)] ease-[var(--reddb-easing-spring)] hover:scale-[calc(1+(1-var(--reddb-motion-press-scale))*4)] active:scale-[var(--reddb-motion-press-scale)]",
       "peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-focus",
       "peer-disabled:cursor-not-allowed peer-disabled:opacity-50",
     ].join(" "),

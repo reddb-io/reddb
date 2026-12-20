@@ -13,7 +13,7 @@
     label: string;
     /** Visual flow without changing keyboard order. */
     orientation?: ControlGroupOrientation;
-    /** Shared control height propagated to nested DS controls (ADR 0054). */
+    /** Shared control height propagated to nested DS controls. */
     size?: ControlSize;
     /** The group element for rare imperative access. */
     ref?: HTMLDivElement;

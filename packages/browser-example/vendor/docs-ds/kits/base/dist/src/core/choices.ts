@@ -1,3 +1,5 @@
+import type { SelectSeries } from "../select.variants";
+
 /** One flat native Select option; richer groups arrive as native option children. */
 export interface SelectOption {
   /** Native serialized value. */
@@ -10,6 +12,12 @@ export interface SelectOption {
   description?: string;
   /** Other searchable terms, such as codes or aliases. */
   keywords?: readonly string[];
+  /**
+   * Sets the choice in a data series' copy ink, in the list and in the
+   * trigger once chosen, for a value that names a kind, such as an HTTP
+   * method. The label still carries the meaning. Unset keeps the foreground.
+   */
+  series?: SelectSeries;
 }
 
 /**

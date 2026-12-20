@@ -8,7 +8,7 @@
   let {data,kind,label,description,width,height,size,selected=$bindable(""),onselectedchange,interactive=true,detailHref,class:className="",fieldLimit=8}:Props=$props();
   const rows=$derived([
     ...data.entities.map(e=>({...e,value:e.fields.map(f=>`${f.label}: ${f.type}${f.primaryKey?" PK":""}${f.foreignKey?" FK":""}${f.unique?" UQ":""}${f.nullable===false?" NN":""}`).join(" · ")})),
-    ...data.relations.map(r=>({...r,value:`${r.source}${r.sourceField?"."+r.sourceField:""} → ${r.target}${r.targetField?"."+r.targetField:""}`,description:[r.sourceCardinality,r.targetCardinality,r.onDelete].filter(Boolean).join(" · ")}))
+    ...data.relations.map(r=>({...r,value:`${r.source}${r.sourceField?"."+r.sourceField:""} to ${r.target}${r.targetField?"."+r.targetField:""}`,description:[r.sourceCardinality,r.targetCardinality,r.onDelete].filter(Boolean).join(" · ")}))
   ]);
   function select(id:string){selected=id;onselectedchange?.(id);}
   function layout(w:number,unit=32){if(!Number.isInteger(fieldLimit)||fieldLimit<1)throw new Error("fieldLimit must be a positive integer");return schemaLayout(data,w,fieldLimit,unit);}
@@ -38,7 +38,7 @@
         {@const corridor=source.x+source.width+18}
         {@const fromY=source.y+(si>=0?source.header+source.inset+source.rowHeight*.4+si*source.rowHeight:source.header*.6)}
         {@const toY=target.y+(ti>=0?target.header+target.inset+target.rowHeight*.4+ti*target.rowHeight:target.header*.6)}
-        <Mark id={relation.id} label={`${relation.label}: ${relation.source} → ${relation.target}${relation.onDelete?`, ON DELETE ${relation.onDelete}`:""}`} {selected} onselect={interactive?select:undefined}>
+        <Mark id={relation.id} label={`${relation.label}: ${relation.source} to ${relation.target}${relation.onDelete?`, ON DELETE ${relation.onDelete}`:""}`} {selected} onselect={interactive?select:undefined}>
           <path d={sameColumn?`M${source.x+source.width},${fromY} H${corridor} V${toY} H${target.x+target.width}`:below?`M${sx},${sy} V${mid} H${tx} V${ty}`:`M${sx},${sy} H${mid} V${ty} H${tx}`} fill="none" stroke={color} stroke-width={selected===relation.id?2.5:1.5}/>
           <circle cx={tx} cy={ty} r={3} fill={color}/>
           <text x={below?sx+6:sx+(forward?5:-5)} y={sy-7} text-anchor={below||forward?"start":"end"} fill={color} class="font-code text-caption">{relation.sourceCardinality??""}</text>

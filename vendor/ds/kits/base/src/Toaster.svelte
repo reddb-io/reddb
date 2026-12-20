@@ -1,5 +1,5 @@
 <!--
-  Toaster — the one region where transient Notifications appear (ADR 0056).
+  Toaster — the one region where transient Notifications appear.
   The caller creates a queue once (`createToastQueue`) and pushes toasts to
   it; this component shows the queue's toasts, announces each with the
   urgency of its tone, keeps them reachable inside an open modal, and pauses

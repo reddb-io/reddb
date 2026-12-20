@@ -1,6 +1,6 @@
 <!--
   ToolActivity — what an agent did on a turn: a caller-localised summary that
-  discloses its steps (ADR 0059). Composes the canonical Disclosure.
+  discloses its steps. Composes the canonical Disclosure.
 -->
 <script lang="ts">
   import type { Snippet } from "svelte";

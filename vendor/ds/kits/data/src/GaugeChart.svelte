@@ -7,6 +7,7 @@
   import { formatCompactNumber, type CompactUnit } from "./viz-core";
   import type { ColorToken } from "./core/chart-color";
   import { computeGaugeGeometry } from "./core/dashboard";
+  import { GAUGE_CHART_PLOT_HEIGHTS, gaugeChart, gaugeChartSize, type GaugeChartSize } from "./gauge-chart.variants";
   import ChartHoverTooltip from "./internal/ChartHoverTooltip.svelte";
   import type { ChartTooltipPayload } from "./core/chart-tooltip";
 
@@ -31,7 +32,9 @@
     target?: number;
     /** Explicit Theme or Brand CSS custom property (e.g. `"--reddb-color-brand-primary"` or `"--reddb-color-primary"`). Omitted, uses threshold feedback colors. */
     color?: ColorToken;
-    /** Tight wallboard layout using `inset-sm` and compact vertical rhythm. */
+    /** The card's inset, rhythm and arc height, relative to Density: `xs` (the compact tile, no subtitle), `sm`, `md` (default) or `lg`. */
+    size?: GaugeChartSize;
+    /** The compact wallboard tile: `size="xs"`. `size` wins when both are given. */
     compact?: boolean;
     /** Extra classes merged onto the root figure. */
     class?: string;
@@ -48,9 +51,13 @@
     dangerAt = 88,
     target,
     color,
+    size,
     compact = false,
     class: className = "",
   }: Props = $props();
+
+  const resolvedSize = $derived(gaugeChartSize(size, compact));
+  const styles = $derived(gaugeChart({ size: resolvedSize }));
 
   let containerEl = $state<HTMLElement>();
   let hovered = $state<{ x: number; y: number; w: number; h: number } | null>(null);
@@ -60,7 +67,7 @@
   );
 
   const statusTag = $derived(
-    geom.tone === "danger" ? "CRIT" : geom.tone === "warning" ? "WARN" : "OK",
+    !Number.isFinite(value) ? "—" : geom.tone === "danger" ? "CRIT" : geom.tone === "warning" ? "WARN" : "OK",
   );
 
   const tooltip = $derived.by<ChartTooltipPayload | null>(() => {
@@ -70,7 +77,7 @@
         id: "value",
         label: "Current",
         value: geom.formattedValue,
-        detail: unit === "percent" ? undefined : `${Math.round(geom.fraction * 100)}%`,
+        detail: unit === "percent" ? undefined : `${Math.round(geom.share * 100)}%`,
         color: geom.fillColor,
       },
       {
@@ -120,30 +127,26 @@
   data-chart-kind="gauge-chart"
   data-gauge-tone={geom.tone}
   aria-label={`${label}: ${geom.formattedValue}`}
-  class={`relative m-0 flex h-full w-full min-w-0 flex-col justify-between rounded-md border border-muted bg-elevation-raised-surface ${
-    compact
-      ? "gap-[var(--reddb-spatial-gap-sm)] p-[var(--reddb-spatial-inset-sm)]"
-      : "gap-[var(--reddb-spatial-gap-md)] p-[var(--reddb-spatial-inset-md)]"
-  } ${className}`}
+  data-size={resolvedSize}
+  class={styles.root({ class: className })}
   onpointerenter={onMove}
   onpointermove={onMove}
   onpointerleave={() => (hovered = null)}
 >
-  <div class="flex w-full min-w-0 items-center justify-between gap-[var(--reddb-spatial-gap-sm)]">
-    <span class="min-w-0 truncate text-caption uppercase tracking-wide text-ink-muted">{label}</span>
-    <span
-      class="shrink-0 font-code text-caption font-medium numeric text-foreground"
-    >
+  <div class={styles.header()}>
+    <span class={styles.label()}>{label}</span>
+    <span class={styles.tag()}>
       {target !== undefined ? `tgt ${formatCompactNumber(target, unit)}` : statusTag}
     </span>
   </div>
 
-  <div class="flex min-h-0 flex-1 items-center justify-center">
+  <div class={styles.plot()}>
     <svg
       viewBox="0 0 160 94"
       preserveAspectRatio="xMidYMid meet"
       aria-hidden="true"
-      class={compact ? "h-full max-h-20 w-full overflow-visible" : "h-full max-h-32 w-full overflow-visible"}
+      class={styles.svg()}
+      style:max-height={`${GAUGE_CHART_PLOT_HEIGHTS[resolvedSize]}px`}
     >
       <!-- Base sunken track -->
       <path
@@ -230,8 +233,8 @@
     </svg>
   </div>
 
-  {#if subtitle && !compact}
-    <span class="truncate text-center text-caption text-ink-muted">{subtitle}</span>
+  {#if subtitle && resolvedSize !== "xs"}
+    <span class={styles.subtitle()}>{subtitle}</span>
   {/if}
   <ChartHoverTooltip payload={tooltip} />
 </figure>

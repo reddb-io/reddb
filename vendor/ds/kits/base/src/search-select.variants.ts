@@ -7,7 +7,10 @@ export const searchSelect = tv({
   slots: {
     root: "min-w-0",
     row: "relative flex min-w-0 items-center",
-    trigger: "min-w-0 flex-1 justify-between bg-background text-start text-label font-sans hover:border-foreground aria-expanded:border-foreground",
+    // The value reads in the label role at every size, so the chevron takes the
+    // label's glyph too: at `xs` and `sm` the Button step would publish the
+    // caption's, and the chevron drew smaller and fainter than at `md`.
+    trigger: "min-w-0 flex-1 justify-between bg-background text-start text-label [--reddb-glyph-size:var(--reddb-type-label-glyph-size)] font-sans hover:border-foreground aria-expanded:border-foreground",
     summary: "min-w-0 truncate",
     placeholder: "text-ink-muted",
     chevron: "shrink-0 text-ink-muted transition-[transform,rotate] duration-[var(--reddb-motion-press-duration)] ease-[var(--reddb-easing-spring)]",

@@ -44,18 +44,21 @@ export * from "./image.variants";
 export * from "./indicator.variants";
 export * from "./inline-edit.variants";
 export * from "./input.variants";
+export * from "./input-group.variants";
 export * from "./kbd.variants";
 export * from "./label.variants";
 export * from "./link-preview.variants";
 export * from "./link.variants";
 export * from "./list.variants";
 export * from "./loading-indicator.variants";
+export * from "./loading-spinner.variants";
 export * from "./logo.variants";
 export * from "./media-object.variants";
 export * from "./meter.variants";
 export * from "./navbar.variants";
 export * from "./navigation-menu.variants";
 export * from "./notification.variants";
+export * from "./number-ticker.variants";
 export * from "./snackbar.variants";
 export * from "./number-field.variants";
 export * from "./one-time-code-input.variants";
@@ -64,12 +67,14 @@ export * from "./phone-mockup.variants";
 export * from "./popover.variants";
 export * from "./progress.variants";
 export * from "./editorial.variants";
+export * from "./window-controls.variants";
 export * from "./prose.variants";
 export * from "./quiet-control.variants";
 export * from "./radial-progress.variants";
 export * from "./radio-group.variants";
 export * from "./rating.variants";
 export * from "./reveal.variants";
+export { scrollProgress, scrollShadow } from "./core/scroll-shadow";
 export * from "./scroll-area.variants";
 export * from "./search-select.variants";
 export * from "./section-heading.variants";
@@ -126,4 +131,11 @@ export * from "./core/collection-state";
 export * from "./core/pagination";
 export * from "./toaster.variants";
 export * from "./core/toast-queue";
+export {
+  carriedVelocity,
+  settleSpring,
+  springRun,
+  type SettleSpring,
+  type SpringBox,
+} from "./core/spring-retarget";
 export * from "./expandable-toolbar.variants";

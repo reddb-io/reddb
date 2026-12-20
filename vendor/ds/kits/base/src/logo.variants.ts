@@ -6,7 +6,7 @@
 // whole visual vocabulary.
 //
 // There is very little to say, and that is the point. The Logo shows a Brand
-// drawing the DS may not recolor (ADR 0004), so it names no colour for the
+// drawing the DS may not recolor, so it names no colour for the
 // Mark at all — the one colour here is the focus ring's, which belongs to the
 // application's surface and not to the Brand's drawing, and is named through
 // the Theme Layer's utility like every other colour in a Kit.
@@ -21,7 +21,7 @@ import { hitArea } from "./hit-area.variants";
 
 const INTERACTIVE = {
   /**
-   * The `href` form. The ink focus outline (ADR 0023) is drawn on this
+   * The `href` form. The ink focus outline is drawn on this
    * element — the box that already INCLUDES the clearspace — so it falls
    * outside the clearspace by construction; its 2px offset only moves it
    * further out.
@@ -29,7 +29,7 @@ const INTERACTIVE = {
   true: [
     "rounded-md focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
     // A masthead Mark is 24–36px tall: the home link's hit area reaches the
-    // target floor around it (ADR 0022), and the drawing keeps its size.
+    // target floor around it, and the drawing keeps its size.
     hitArea({ axis: "both" }),
   ].join(" "),
   /** The default: the pure Mark, in a footer or as an avatar. */
@@ -39,8 +39,8 @@ const INTERACTIVE = {
 export const logo = tv({
   // `inline-flex` so the box is exactly the Mark plus its clearspace and no
   // line-height creeps in underneath; `shrink-0` so a flex parent cannot
-  // squeeze the clearspace away, which would be the one opt-out ADR 0004 says
-  // there is none of.
+  // squeeze the clearspace away, which would be an
+  // opt-out, and there is none.
   base: [
     "m-[var(--reddb-spatial-gap-sm)]",
     "inline-flex shrink-0 items-center justify-center",

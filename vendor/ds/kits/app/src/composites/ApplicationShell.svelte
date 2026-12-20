@@ -42,7 +42,7 @@
   if (!(untrack(() => embedded) ?? nested)) claimMainLandmark();
 
   const slots = $derived(applicationShell({ fullWidth }));
-  // Full width is the Container's own `full` size (ADR 0021); the shell only
+  // Full width is the Container's own `full` size; the shell only
   // drops the inline inset, so an application layout reaches the edge.
   const containerSize = $derived(fullWidth ? "full" : "wide");
   const containerClass = $derived(fullWidth ? "px-0" : undefined);

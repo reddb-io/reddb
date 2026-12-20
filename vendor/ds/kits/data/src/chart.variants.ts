@@ -2,7 +2,7 @@ import { typeRoleMerge } from "@reddb-io/design-system/base/recipes";
 import { tv, type VariantProps } from "@reddb-io/design-system/base/recipes";
 
 /**
- * The figure every LayerChart-powered chart renders (ADR 0013): it bridges each
+ * The figure every LayerChart-powered chart renders: it bridges each
  * LayerChart variable onto a role the Color Schemes reassign, so a chart
  * re-themes with its Product Surface and never carries a palette of its own.
  *

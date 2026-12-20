@@ -6,7 +6,10 @@
   import {
     CODE_TOKEN_CLASSES,
     codeBlock,
+    codeMatchRanges,
     codeTokens,
+    markCodeTokens,
+    type CodeRange,
     type CodeTokenizer,
   } from "./code-block.variants";
 
@@ -21,8 +24,21 @@
      * Omitted, the code renders as plain text.
      */
     grammar?: CodeTokenizer;
-    /** Show non-selectable, decorative line numbers. */
+    /** Show non-selectable, decorative line numbers in the faint ink. */
     lineNumbers?: boolean;
+    /** Draw no frame and no radius, for a block that fills a well whose ground and edges are already drawn. */
+    flush?: boolean;
+    /** Show the toolbar (the language and the copy Button). Off, for a pane that already offers copy beside the code. */
+    toolbar?: boolean;
+    /**
+     * Marks every match of a literal search (ASCII letters ignore case) in the Highlight's mark
+     * fill. `codeMatchRanges` gives the same matches, for a "2 of 5" count.
+     */
+    query?: string;
+    /** Marks these spans (UTF-16 offsets, in order, not overlapping) instead of a query's matches. */
+    highlight?: readonly CodeRange[];
+    /** The match emphasised as current (bold over a warning underline) and scrolled into view. */
+    currentMatch?: number;
     /** Accessible and visible copy labels. */
     copyLabel?: string;
     /** Label shown and announced after the code is copied. Defaults to `Copied`. */
@@ -43,6 +59,11 @@
     language,
     grammar,
     lineNumbers = false,
+    flush = false,
+    toolbar = true,
+    query = "",
+    highlight,
+    currentMatch,
     copyLabel = "Copy code",
     copiedLabel = "Copied",
     copyErrorLabel = "Copy failed. Try again.",
@@ -54,8 +75,10 @@
   let copyState = $state<"idle" | "copied" | "failed">("idle");
   let request = 0;
   const copyText = $derived(copyState === "copied" ? copiedLabel : copyState === "failed" ? copyErrorLabel : copyLabel);
-  const slots = $derived(codeBlock());
+  const slots = $derived(codeBlock({ flush, toolbar }));
   const tokens = $derived(codeTokens(code, grammar));
+  const ranges = $derived(highlight ?? codeMatchRanges(code, query));
+  const marked = $derived(markCodeTokens(tokens, ranges, currentMatch));
   const lineNumbersText = $derived(code.split("\n").map((_, index) => index + 1).join("\n"));
 
   // A block wider than its column scrolls, and a keyboard user can only scroll
@@ -82,6 +105,17 @@
     return observeCodeOverflow(element, value => { overflowing = value; });
   });
 
+  // The current match scrolls into view inside the block, never the page around it.
+  $effect(() => {
+    currentMatch;
+    ranges;
+    const mark = pre?.querySelector<HTMLElement>("[data-code-match-current]");
+    if (!pre || !mark) return;
+    const box = pre.getBoundingClientRect(), at = mark.getBoundingClientRect();
+    if (at.left < box.left || at.right > box.right) pre.scrollLeft += at.left - box.left - box.width / 2;
+    if (at.top < box.top || at.bottom > box.bottom) pre.scrollTop += at.top - box.top - box.height / 2;
+  });
+
   async function copyCode(): Promise<void> {
     const current = ++request;
     const copied = await copyCodeSource(code);
@@ -92,22 +126,25 @@
 <div {...rest} data-code-block data-code-block-copied-label={copiedLabel}
   data-code-block-copy-error-label={copyErrorLabel} data-code-block-region-label={name}
   class={slots.root({ class: className })}>
-  <div class={slots.toolbar()}>
-    {#if language}
-      <span data-code-block-language class={slots.language()}>{language}</span>
-    {:else}
-      <span aria-hidden="true"></span>
-    {/if}
-    <Button
-      data-code-block-copy
-      variant="secondary"
-      size="sm"
-      aria-label={copyText}
-      onclick={copyCode}
-    >
-      <span aria-live="polite">{copyText}</span>
-    </Button>
-  </div>
+  {#if toolbar}
+    <div class={slots.toolbar()}>
+      {#if language}
+        <span data-code-block-language class={slots.language()}>{language}</span>
+      {:else}
+        <span aria-hidden="true"></span>
+      {/if}
+      <Button
+        data-code-block-copy
+        variant="secondary"
+        size="sm"
+        done={copyState === "copied"}
+        aria-label={copyText}
+        onclick={copyCode}
+      >
+        <span aria-live="polite">{copyText}</span>
+      </Button>
+    </div>
+  {/if}
   <!-- svelte-ignore a11y_no_noninteractive_tabindex (an overflowing block is a named region that must be keyboard-scrollable) -->
   <pre
     bind:this={pre}
@@ -115,5 +152,5 @@
     tabindex={overflowing ? 0 : undefined}
     role={overflowing ? "region" : undefined}
     aria-label={overflowing ? name : undefined}
-    data-code-block-overflowing={overflowing ? "true" : undefined}>{#if lineNumbers}<span aria-hidden="true" class={slots.gutter()}>{lineNumbersText}</span>{/if}<code class={slots.code()}>{#if grammar}{#each tokens as token, index (index)}<span data-code-token={token.kind} class={CODE_TOKEN_CLASSES[token.kind]}>{token.value}</span>{/each}{:else}{code}{/if}</code></pre>
+    data-code-block-overflowing={overflowing ? "true" : undefined}>{#if lineNumbers}<span aria-hidden="true" class={slots.gutter()}>{lineNumbersText}</span>{/if}<code class={slots.code()}>{#if grammar || ranges.length}{#each marked as token, index (index)}{#if token.match !== undefined}<mark data-code-token={token.kind} data-code-match={token.match} data-code-match-current={token.current ? "" : undefined} class={slots.match({ class: [CODE_TOKEN_CLASSES[token.kind], token.current ? slots.current() : undefined] })}>{token.value}</mark>{:else}<span data-code-token={token.kind} class={CODE_TOKEN_CLASSES[token.kind]}>{token.value}</span>{/if}{/each}{:else}{code}{/if}</code></pre>
 </div>

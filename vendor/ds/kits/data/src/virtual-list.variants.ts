@@ -8,7 +8,7 @@ export const virtualList = tv({ slots: {
   row: "box-border min-w-0 overflow-hidden",
   empty: "m-0 p-[var(--reddb-spatial-inset-md)] text-body text-ink-muted",
   // A zero-height sticky band: the refresh indicator floats over the first
-  // row without moving the virtual rows (ADR 0056).
+  // row without moving the virtual rows.
   status: "pointer-events-none sticky top-0 z-[var(--reddb-layer-sticky)] flex h-0 justify-end overflow-visible",
   indicator: "m-[var(--reddb-spatial-gap-sm)] rounded-sm bg-background",
 } }, typeRoleMerge);

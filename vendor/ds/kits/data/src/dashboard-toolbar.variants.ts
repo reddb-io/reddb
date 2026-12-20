@@ -1,17 +1,36 @@
-import { tv, typeRoleMerge } from "@reddb-io/design-system/base/recipes";
+import { tv, typeRoleMerge, type VariantProps } from "@reddb-io/design-system/base/recipes";
+import { dashboardToolbarSpec } from "./dashboard-toolbar.spec-recipe";
 
-const target = "min-h-[max(var(--reddb-spatial-control-height-sm),var(--reddb-spatial-target-min))] min-w-[var(--reddb-spatial-target-min)]";
+// A pill or action never drops under the pointer target floor, whatever its size.
+const floor = (height: string) => `min-h-[max(var(--reddb-spatial-control-height-${height}),var(--reddb-spatial-target-min))]`;
 
-/** Apply sizing to the toolbar's own controls. Slotted actions keep their own recipes. */
+/**
+ * The Spec (dashboard-toolbar.spec.json) owns the strip, its groups, pills and
+ * each size's geometry. The web adds the box sizing bundled consumers may lack,
+ * the width caps that let a row wrap, and the pointer floor. Slotted actions
+ * keep their own recipes.
+ */
 export const dashboardToolbar = tv({
+  extend: dashboardToolbarSpec,
   slots: {
-    // Bundled consumers may not load a global box-sizing reset.
-    root: "box-border flex w-full min-w-0 flex-wrap items-center justify-between gap-[var(--reddb-spatial-gap-sm)] rounded-md border border-muted bg-elevation-raised-surface px-[var(--reddb-spatial-inset-sm)] py-[var(--reddb-spatial-gap-sm)] text-caption text-foreground",
-    live: target,
-    identity: "flex min-w-0 max-w-full items-center gap-[var(--reddb-spatial-gap-md)]",
-    facets: "flex min-w-0 max-w-full flex-wrap items-center gap-[var(--reddb-spatial-gap-md)]",
-    actions: "flex min-w-0 max-w-full flex-wrap items-center gap-[var(--reddb-spatial-gap-sm)]",
-    group: "box-border inline-flex max-w-full flex-wrap items-center rounded-md border border-muted bg-elevation-sunken-surface p-[var(--reddb-spatial-gap-sm)] font-code",
-    action: [target, "inline-flex items-center justify-center rounded-sm border-0 px-[var(--reddb-spatial-inset-sm)] text-caption leading-tight font-code numeric"],
+    root: "box-border",
+    identity: "max-w-full",
+    facets: "max-w-full",
+    actions: "max-w-full",
+    group: "box-border max-w-full",
+    live: "",
+    action: "border-0 text-caption leading-tight",
   },
+  variants: {
+    size: {
+      xs: { live: floor("xs"), action: floor("xs") },
+      sm: { live: floor("sm"), action: floor("sm") },
+      md: { live: floor("md"), action: [floor("md"), "text-label"] },
+      lg: { live: floor("lg"), action: [floor("lg"), "text-label"] },
+    },
+  },
+  defaultVariants: { size: "sm" },
 }, typeRoleMerge);
+
+export type DashboardToolbarVariants = VariantProps<typeof dashboardToolbar>;
+export type DashboardToolbarSize = NonNullable<DashboardToolbarVariants["size"]>;

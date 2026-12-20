@@ -1,4 +1,4 @@
-<!-- The opening slide of a deck: eyebrow, display title, subtitle and presenter line (ADR 0027). -->
+<!-- The opening slide of a deck: eyebrow, display title, subtitle and presenter line. -->
 <script lang="ts">
   import type { HTMLAttributes } from "svelte/elements";
   import Eyebrow from "./Eyebrow.svelte";

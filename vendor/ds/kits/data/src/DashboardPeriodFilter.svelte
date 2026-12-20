@@ -4,7 +4,7 @@
   import { Button, ControlGroup, Popover, Field, Icon, RangeCalendar, TimeField, Tooltip } from "@reddb-io/design-system/base";
   import { searchSelect } from "@reddb-io/design-system/base/recipes";
   import { parseDate, type DateValue } from "@internationalized/date";
-  import { draftPeriodActions, minutePeriodError, periodTimes, type PeriodDates, periodBoundsHeading, periodCalendarRange, periodBoundLabel, periodShortcuts, periodPairMedia, periodTimeBounds, periodForDate, periodPresets, periodSummary, type DashboardPeriod, type DashboardPeriodFilterContract } from "./dashboard-period";
+  import { draftPeriodActions, minutePeriodError, periodTimes, type PeriodDates, periodBounds, periodCalendarRange, periodBoundLabel, periodShortcuts, periodPairMedia, periodTimeBounds, periodForDate, periodPresets, periodSummary, type DashboardPeriod, type DashboardPeriodFilterContract } from "./dashboard-period";
 
   interface Props extends DashboardPeriodFilterContract {
     /** Reports a completed calendar selection, relative shortcut or field clear. */
@@ -28,7 +28,7 @@
   let dates = $state<PeriodDates>();
   let error = $state<string>();
   const pending = $derived(!last && first);
-  const heading = $derived(periodBoundsHeading(first?.toString(), last?.toString()));
+  const bounds = $derived(periodBounds(first?.toString(), last?.toString()));
   const field = searchSelect();
   const summary = $derived(periodSummary({ label, value, labels, placeholder, hourCycle: displayCycle }));
   function show() {
@@ -99,7 +99,7 @@
                 {/each}
               </div>
             {:else}
-              <div role="status" aria-atomic="true" class="text-heading numeric">{heading ?? customLabel}</div>
+              <div role="status" aria-atomic="true" class="text-heading numeric">{#if bounds}{bounds[0]} <Icon icon="arrow-right" size="text" class="inline-block align-middle rtl:-scale-x-100" aria-hidden="true" /><span class="sr-only">to</span> {bounds[1]}{:else}{customLabel}{/if}</div>
             {/if}
             {#if error}<span role="status" class="text-caption text-feedback-danger-foreground">{error}</span>{/if}
             <RangeCalendar class={paired ? styles.months() : styles.calendar()} numberOfMonths={paired ? 2 : 1} fixedWeeks={false} dayClass={styles.day()} label={customLabel} weekStartsOn={1} preventDeselect bind:placeholder={shown} bind:value={range}

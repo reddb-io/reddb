@@ -5,6 +5,7 @@
 </script>
 
 <script lang="ts">
+  import { Icon } from "@reddb-io/design-system/base";
   import type { DiffContract } from "./core/contracts/diff";
   import { diffFields, diffLines, formatDiffValue, type DiffKind } from "./diff";
 
@@ -77,7 +78,7 @@
         <span class="min-w-0">
           <strong>{entry.path}</strong>
           {#if entry.kind === "changed"}
-            <span>: <del>{formatDiffValue(entry.before)}</del> → <ins>{formatDiffValue(entry.after)}</ins></span>
+            <span>: <del>{formatDiffValue(entry.before)}</del> <Icon icon="arrow-right" size="text" class="inline-block align-middle rtl:-scale-x-100" aria-hidden="true" /><span class="sr-only">to</span> <ins>{formatDiffValue(entry.after)}</ins></span>
           {:else if entry.kind === "removed"}
             <span>: {formatDiffValue(entry.before)}</span>
           {:else}

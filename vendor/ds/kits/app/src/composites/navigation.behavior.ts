@@ -66,11 +66,12 @@ export interface ResolvedApplicationNavigationItem extends ApplicationNavigation
   current: boolean;
 }
 
-/** Resolve current-item state once, refusing ambiguous or missing identities. */
+/** Resolve current-item state once, refusing ambiguous or missing identities. Without a currentId no item is current. */
 export function navigationItems<T extends { id: string }>(
   items: readonly T[],
-  currentId: string,
+  currentId: string | undefined,
 ): readonly (T & { current: boolean })[] {
+  if (currentId === undefined) return items.map((item) => ({ ...item, current: false }));
   const matches = items.filter((item) => item.id === currentId);
   if (matches.length !== 1) {
     throw new Error(`currentId "${currentId}" must identify exactly one navigation item`);
@@ -79,14 +80,16 @@ export function navigationItems<T extends { id: string }>(
   return items.map((item) => ({ ...item, current: item.id === currentId }));
 }
 
-/** A primary destination. Without href, activation opens its contextual menu. */
+/** A primary destination. Without href, or with `menu`, it owns a contextual menu. */
 export interface PrimaryNavigationItem extends NavigationMarkers {
   /** Stable section identity; distinct from whether its menu is open. */
   id: string;
   /** Visible label on the mobile bar and accessible desktop name. */
   label: string;
-  /** Native link destination. Omit for a section with a contextual sidebar. */
+  /** Native link destination. Omit for a section that only opens a contextual sidebar. */
   href?: string;
+  /** Pair a link with a contextual sidebar: it opens with the page, and choosing the current area again folds it away. */
+  menu?: boolean;
   /** Decorative glyph rendered through Base Icon. */
   icon?: IconGlyph;
   /** Optional initials when there is no glyph. */
@@ -95,4 +98,38 @@ export interface PrimaryNavigationItem extends NavigationMarkers {
   disabled?: boolean;
   /** Optional action when activated; routing and currentId remain application-owned. */
   onselect?: () => void;
+}
+
+/** Whether a primary destination owns a contextual menu. */
+export function ownsMenu(item: PrimaryNavigationItem): boolean {
+  return !item.href || !!item.menu;
+}
+
+interface Activation {
+  button?: number;
+  metaKey?: boolean;
+  ctrlKey?: boolean;
+  shiftKey?: boolean;
+  altKey?: boolean;
+  preventDefault?: () => void;
+}
+
+/**
+ * What choosing a primary destination does to the contextual menu. A link to
+ * another page leaves the menu to the page it opens; the current area keeps the
+ * reader in place and toggles its own.
+ */
+export function primaryActivation(
+  item: PrimaryNavigationItem,
+  currentId: string | undefined,
+  open: boolean,
+  event?: Activation,
+): "leave" | "close" | "open" | "toggle" {
+  if (!ownsMenu(item)) return "close";
+  if (item.href) {
+    const elsewhere = event && (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey);
+    if (item.id !== currentId || elsewhere) return "leave";
+    event?.preventDefault?.();
+  }
+  return open ? "toggle" : "open";
 }

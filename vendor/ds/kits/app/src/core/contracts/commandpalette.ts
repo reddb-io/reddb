@@ -19,7 +19,7 @@ export interface CommandPaletteContract {
     commands?: readonly CommandPaletteCommand[];
 /** Optional remote source of commands in relevance order. Bind actions in the application. */
     searchCommands?: CollectionSearch<CommandPaletteCommand>;
-/** Whether the palette is open: `bind:open` (ADR 0026). */
+/** Whether the palette is open: `bind:open`. */
     open?: boolean;
 /** Disables the trigger Button, so the palette cannot be opened. Defaults to `false`. */
     disabled?: boolean;

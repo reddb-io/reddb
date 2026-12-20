@@ -44,6 +44,7 @@
   <TreeView
     {label}
     {nodes}
+    size="2xs"
     {expanded}
     onexpandedchange={reportExpanded}
     {selected}

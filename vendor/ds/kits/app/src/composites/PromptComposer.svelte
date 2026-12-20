@@ -1,7 +1,7 @@
 <!--
   PromptComposer — the field a person writes a prompt in, with the settings
   that shape the request and one send action that becomes Stop while the
-  reply streams (ADR 0059). The caller owns the request: submitting,
+  reply streams. The caller owns the request: submitting,
   streaming and cancelling are reported, never performed.
 -->
 <script lang="ts">

@@ -5,6 +5,7 @@
   import {
     portalAppearance,
     Button,
+    buttonStep,
     Icon,
     dropdownMenuGroups,
     dropdownMenuItems,
@@ -87,7 +88,7 @@
         aria-controls={contentId}
         aria-disabled={disabled ? "true" : undefined}
         variant="secondary"
-        {size}
+        size={buttonStep(size)}
         class={targetClass}
         onkeydown={openFromKeyboard}
       >

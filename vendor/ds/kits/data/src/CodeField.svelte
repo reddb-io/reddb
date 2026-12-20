@@ -24,7 +24,7 @@
   } from "./code-field";
 
   interface Props extends CodeFieldContract {
-    /** Reports every edit and accepted completion (ADR 0026's value dialect). */
+    /** Reports every edit and accepted completion. */
     onvaluechange?: (value: string) => void;
     /**
      * Extra classes, merged onto the outer wrapper that holds the label, the control and the help

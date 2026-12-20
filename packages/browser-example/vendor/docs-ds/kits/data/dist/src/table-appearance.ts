@@ -1,4 +1,5 @@
 import type { TableColumnAlign, TableDividers } from "./table";
+import { dataTable, type DataTableSize } from "./data-table.variants";
 
 // Keep an opaque layer above scrolling text, then tint it like the rest of
 // the row. A translucent selection background alone would expose cells below.
@@ -11,7 +12,7 @@ const pinnedCell = [
 /** Shared grid geometry and materials for both framework implementations. */
 export const dataTableClasses = {
   // Native buttons can reset the header's font and ink and add an outset border.
-  sort: "border-0 text-inherit font-sans text-caption font-medium [font-variant-numeric:inherit] -mx-[var(--reddb-spatial-gap-sm)] inline-flex min-h-[var(--reddb-spatial-control-height-sm)] min-w-[var(--reddb-spatial-target-min)] items-center gap-[var(--reddb-spatial-gap-sm)] rounded-sm px-[var(--reddb-spatial-gap-sm)] uppercase tracking-wide [[data-align=center]>&]:justify-center [[data-align=end]>&]:justify-end",
+  sort: "border-0 text-inherit font-sans text-caption font-medium [font-variant-numeric:inherit] -mx-[var(--reddb-spatial-gap-sm)] inline-flex min-h-[var(--reddb-spatial-control-height-sm)] min-w-[var(--reddb-spatial-target-min)] max-w-full items-center gap-[var(--reddb-spatial-gap-sm)] rounded-sm px-[var(--reddb-spatial-gap-sm)] uppercase tracking-wide [[data-align=center]>&]:justify-center [[data-align=end]>&]:justify-end",
   root: "flex min-h-0 min-w-0 flex-col gap-[var(--reddb-spatial-layout-gap-sm)] text-foreground",
   toolButton: "inline-flex min-h-[var(--reddb-spatial-control-height-md)] items-center gap-[var(--reddb-spatial-gap-sm)] rounded-md border border-control-edge px-[var(--reddb-spatial-inset-md)] text-label",
   columnsTrigger: "inline-flex min-h-[var(--reddb-spatial-control-height-md)] cursor-pointer list-none items-center rounded-md border border-control-edge px-[var(--reddb-spatial-inset-md)] text-label text-foreground hover:border-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
@@ -20,56 +21,102 @@ export const dataTableClasses = {
   bulkBarFloating: "fixed bottom-5 left-1/2 z-[var(--reddb-layer-toast)] flex max-w-[calc(100vw-2rem)] -translate-x-1/2 flex-wrap items-center gap-[var(--reddb-spatial-gap-md)] rounded-lg border border-primary/45 bg-elevation-overlay-surface px-[var(--reddb-spatial-inset-md)] py-[var(--reddb-spatial-inset-sm)] text-caption text-elevation-overlay-foreground shadow-elevation-overlay backdrop-blur-md",
   popover: "absolute z-[var(--reddb-layer-dropdown)] mt-1 min-w-52 rounded-lg border border-elevation-overlay-border bg-elevation-overlay-surface p-[var(--reddb-spatial-gap-sm)] text-elevation-overlay-foreground shadow-elevation-overlay",
   facetChip: "inline-flex items-center gap-[var(--reddb-spatial-gap-sm)] rounded-md border border-muted bg-elevation-raised-surface px-2 py-0.5 text-caption text-foreground",
-  groupRow: "border-b border-muted/60 bg-elevation-sunken-surface/65",
+  groupRow: "border-b border-muted bg-elevation-sunken-surface/65",
   pinnedStart: `${pinnedCell} start-0`,
   pinnedEnd: `${pinnedCell} end-0`,
-  // Native table columns must not enlarge an ancestor's intrinsic inline size.
-  // Keep their width inside this scroll region, as the Base Table does.
-  scroll: "min-h-0 min-w-0 max-w-full flex-1 overflow-auto rounded-lg border border-elevation-base-border bg-background [contain:inline-size] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
-  summaryScroll: "min-h-0 min-w-0 max-w-full flex-1 overflow-auto border-b border-elevation-base-border [contain:inline-size] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus",
-  summaryHead: "border-b border-elevation-base-border text-caption font-medium text-ink-muted last:w-[10em] @xl/summary:last:w-[9em] @xl/summary:data-[align=end]:w-[6em] @xl/summary:first:w-1/4",
-  scrollBorderless: "min-h-0 min-w-0 max-w-full flex-1 overflow-auto rounded-lg bg-transparent [contain:inline-size] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
-  header: "sticky top-0 z-[var(--reddb-layer-raised)] bg-elevation-sunken-surface text-ink-muted",
-  headerBorderless: "sticky top-0 z-[var(--reddb-layer-raised)] bg-elevation-base-surface text-ink-muted",
-  head: "border-b border-elevation-base-border text-caption font-medium uppercase tracking-wide text-ink-muted",
-  headGrid: "border-b border-elevation-base-border border-e border-e-muted/60 last:border-e-0 text-caption font-medium uppercase tracking-wide text-ink-muted",
-  headBorderless: "border-b border-muted/40 text-caption font-medium uppercase tracking-wide text-ink-muted",
-  row: "group/row border-b border-muted/60 last:border-b-0 transition-none",
-  rowBorderless: "group/row border-0 transition-none",
-  cell: "",
-  cellBorderless: "first:rounded-s-md last:rounded-e-md",
-  cellGrid: "border-e border-muted/60 last:border-e-0",
-  expandedRow: "border-b border-muted/60 bg-elevation-sunken-surface/55",
+  // Merged over the Spec's head: a summary's headings keep their case, on fixed column shares.
+  summaryHead: "normal-case tracking-normal last:w-[10em] @xl/summary:last:w-[9em] @xl/summary:data-[align=end]:w-[6em] @xl/summary:first:w-1/4",
+  expandedRow: "border-b border-muted bg-elevation-sunken-surface/55",
   expandedRowBorderless: "bg-elevation-sunken-surface/45",
   expandedPanel: "min-w-0 max-w-full border-s-2 border-s-primary px-[var(--reddb-spatial-inset-md)] py-[var(--reddb-spatial-inset-sm)]",
-  // The pager is Base Pagination; its row wraps (ADR 0053) and sits at the end.
+  // The pager is Base Pagination; its row wraps and sits at the end.
   pager: "justify-end text-body",
 };
 
-export function dataTableScrollClass(dividers: TableDividers = "horizontal", virtualize = false): string {
-  const base = dividers === "none" ? dataTableClasses.scrollBorderless : dataTableClasses.scroll;
+// Native table columns must not enlarge an ancestor's intrinsic inline size.
+// Keep their width inside this scroll region, as the Base Table does.
+// A summary sits on its section's surface, closed by the Spec's edge rule alone.
+export function dataTableScrollClass(dividers: TableDividers = "horizontal", virtualize = false, summary = false): string {
+  const base = summary
+    ? dataTable({ summary: true }).frame({ class: "bg-transparent focus-visible:-outline-offset-2" })
+    : dataTable().frame({ class: dividers === "none" && "border-0 bg-transparent" });
   return `${base} ${virtualize ? "relative" : ""}`.trim();
 }
 
-export function dataTableHeaderClass(dividers: TableDividers = "horizontal"): string {
-  return dividers === "none" ? dataTableClasses.headerBorderless : dataTableClasses.header;
+/** The caption above the headings, inside the frame; hidden, it names the table for assistive technology. */
+export function dataTableCaptionClass(hidden = false): string {
+  return hidden ? "sr-only" : dataTable().caption({ class: "caption-top text-left" });
 }
 
-/** Apply the same numeric contract to each column's header and body. */
+// The scroll shadow under the sticky header comes in over one row of the
+// table's size, the row height its cells take.
+const SCROLL_SHADOW_RANGE: Record<DataTableSize, string> = {
+  xs: "[--reddb-scroll-shadow-range:var(--reddb-spatial-row-xs)]",
+  sm: "[--reddb-scroll-shadow-range:var(--reddb-spatial-row-sm)]",
+  md: "[--reddb-scroll-shadow-range:var(--reddb-spatial-table-row)]",
+  lg: "[--reddb-scroll-shadow-range:var(--reddb-spatial-control-height-2xl)]",
+};
+
+export function dataTableHeaderClass(dividers: TableDividers = "horizontal", summary = false, size: DataTableSize = "md"): string {
+  if (summary) return dataTable({ summary: true }).header();
+  return dataTable().header({
+    class: [
+      "reddb-scroll-shadow sticky top-0 z-[var(--reddb-layer-raised)]",
+      SCROLL_SHADOW_RANGE[size],
+      dividers === "none" && "bg-elevation-base-surface",
+    ],
+  });
+}
+
+/**
+ * Apply the same numeric contract to each column's header and body. A numeric
+ * column keeps its figures on one line, so the table never narrows it below them.
+ */
 export function dataTableAlignment(align?: TableColumnAlign): string {
-  return align === "end" ? "text-end numeric" : "text-start";
+  return align === "end" ? "text-end numeric whitespace-nowrap" : "text-start";
 }
 
-export function dataTableHeadClass(dividers: TableDividers = "horizontal"): string {
-  if (dividers === "none") return dataTableClasses.headBorderless;
-  if (dividers === "grid") return dataTableClasses.headGrid;
-  return dataTableClasses.head;
+/**
+ * A text value's line. Its column reads it at its full width while the row has room
+ * and gives way down to its inset when it has not, as `minmax(0, max-content)` sizes
+ * it; the Spec's `text` slot inside ends the value in an ellipsis.
+ */
+export const dataTableLine = "grid grid-cols-[minmax(0,max-content)]";
+
+/** The Spec's `text` slot: one line, ending in an ellipsis. */
+export function dataTableText(extra = ""): string {
+  return dataTable().text({ class: extra });
 }
 
-export function dataTableCellClass(dividers: TableDividers = "horizontal"): string {
-  if (dividers === "none") return dataTableClasses.cellBorderless;
-  if (dividers === "grid") return dataTableClasses.cellGrid;
-  return dataTableClasses.cell;
+/**
+ * A column heading: the Spec's head at this size, in capitals as an eyebrow reads.
+ * `extra` merges over it, so a gutter column's own inset replaces the cell inset.
+ */
+export function dataTableHeadClass(dividers: TableDividers = "horizontal", size: DataTableSize = "md", extra = ""): string {
+  return dataTable({ size }).head({
+    class: [
+      "uppercase",
+      dividers === "none" && "border-muted",
+      // A collapsed border belongs to the table's grid and scrolls away from the
+      // stuck header: the rule is drawn inside the heading, over the same
+      // border, now transparent, so nothing moves. Separate borders (`none`)
+      // are the cell's own and stay with it.
+      dividers !== "none" && "border-b-transparent relative after:pointer-events-none after:absolute after:inset-x-0 after:bottom-0 after:h-px after:bg-elevation-base-border",
+      dividers === "grid" && "border-e border-e-muted last:border-e-0",
+      extra,
+    ],
+  });
+}
+
+/** A body cell: the Spec's cell at this size; `extra` merges over it, as for a heading. */
+export function dataTableCellClass(dividers: TableDividers = "horizontal", size: DataTableSize = "md", extra = ""): string {
+  return dataTable({ size }).cell({
+    class: [
+      dividers === "none" && "first:rounded-s-md last:rounded-e-md",
+      dividers === "grid" && "border-e border-muted last:border-e-0",
+      extra,
+    ],
+  });
 }
 
 /** Selection takes precedence over hover, which takes precedence over a subtle stripe. */
@@ -82,7 +129,7 @@ export function dataTableRowClass(
   expanded = false,
   inspected = false,
 ): string {
-  const classes = [dividers === "none" ? dataTableClasses.rowBorderless : dataTableClasses.row];
+  const classes = [dividers === "none" ? dataTable().row({ class: "border-0" }) : dataTable().row()];
   if (selectable) classes.push("cursor-pointer");
   if (selected) classes.push("bg-state-selected", "font-medium");
   else if (inspected) classes.push("bg-state-hover");

@@ -13,7 +13,7 @@
     formatKpiDelta,
   } from "./core/kpi-card";
   import type { KpiCardContract } from "./core/contracts/kpicard";
-  import { Button, CONTROL_SIZE_CONTEXT } from "@reddb-io/design-system/base";
+  import { Button, CONTROL_SIZE_CONTEXT, Icon } from "@reddb-io/design-system/base";
   import { setContext, type Snippet } from "svelte";
   import { kpiCard } from "./kpi-card.variants";
 
@@ -34,6 +34,7 @@
     polarity = "higher-is-better",
     tone = "neutral",
     layout = "default",
+    size = "md",
     progress = null,
     tick,
     action,
@@ -41,7 +42,7 @@
     class: className = "",
   }: Props = $props();
 
-  // Controls inside a KpiCard inherit compact `sm` chrome sizing (ADR 0054).
+  // Controls inside a KpiCard inherit compact `sm` chrome sizing.
   setContext(CONTROL_SIZE_CONTEXT, "sm");
   const direction = $derived(
     delta == null ? undefined : kpiDeltaDirection(delta),
@@ -53,7 +54,7 @@
     progress != null && Number.isFinite(progress) ? Math.max(0, Math.min(100, progress)) : null,
   );
   const styles = $derived(
-    kpiCard({ tone, sentiment, layout, trend: Boolean(sparkline) }),
+    kpiCard({ tone, sentiment, layout, size, trend: Boolean(sparkline) }),
   );
 </script>
 
@@ -61,6 +62,7 @@
   data-kpi-card
   data-tone={tone}
   data-layout={layout}
+  data-size={size}
   data-kpi-tick={tick}
   data-delta-direction={direction}
   data-delta-sentiment={sentiment}
@@ -116,13 +118,7 @@
         <div data-kpi-context class={styles.context()}>
           {#if delta != null}
             <p data-kpi-delta class={styles.delta()}>
-              <span aria-hidden="true"
-                >{direction === "increase"
-                  ? "↑"
-                  : direction === "decrease"
-                    ? "↓"
-                    : "→"}
-              </span><span data-kpi-change
+              <Icon icon={direction === "increase" ? "arrow-up" : direction === "decrease" ? "arrow-down" : "arrow-right"} size="text" aria-hidden="true" /><span data-kpi-change
                 >{formatKpiDelta(delta, deltaSuffix)}</span
               >
               <span class="sr-only"> {deltaLabel}</span>

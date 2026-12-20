@@ -8,6 +8,8 @@
   import Fieldset from "./Fieldset.svelte";
   import ToggleButton from "./ToggleButton.svelte";
   import { toggleGroup, type ToggleGroupOption } from "./toggle-group.variants";
+  import { getQuietDefaults } from "./quiet-defaults";
+  import { isQuiet, toggleGroupDefaultVariant } from "./core/quiet-defaults";
 
   interface Props extends ToggleGroupContract, Omit<HTMLFieldsetAttributes, "children" | "class" | "name" | "disabled"> {
     /** Extra classes merged onto the native fieldset. */
@@ -28,6 +30,7 @@
     help,
     error,
     size: ownSize,
+    variant: ownVariant,
     class: className,
     overflow = "scroll",
     listClass,
@@ -36,9 +39,11 @@
     onvaluechange,
     ...rest
   }: Props = $props();
+  const quietRegion = getQuietDefaults();
+  const variant = $derived(ownVariant ?? toggleGroupDefaultVariant(isQuiet(quietRegion)));
   const groupSize = getContext<ControlSize | undefined>(CONTROL_SIZE_CONTEXT);
   const resolvedSize = $derived(resolveControlSize(ownSize, groupSize));
-  const styles = $derived(toggleGroup({ invalid: Boolean(error), size: resolvedSize, overflow }));
+  const styles = $derived(toggleGroup({ invalid: Boolean(error), size: resolvedSize, overflow, variant }));
   const initial = untrack(() => value ?? defaultValue);
   let local = $state(initial);
   const selected = $derived(toggleGroupValue(options, value ?? local));

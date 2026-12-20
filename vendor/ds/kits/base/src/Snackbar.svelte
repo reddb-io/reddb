@@ -20,7 +20,7 @@
 <span class="sr-only" role={feedbackAnnouncement(tone)}>{visible ? message : ""}</span>
 <div data-snackbar data-tone={tone} data-presentation={presentation} inert={!visible} class={slots.root()}>
   <span aria-hidden="true" class={slots.mark()}>
-    {#if leading}<span class={slots.visual()}>{@render leading()}</span>{:else}{snackbarMarks[tone]}{/if}
+    {#if leading}<span class={slots.visual()}>{@render leading()}</span>{:else}<Icon icon={snackbarMarks[tone]} size="xs" />{/if}
   </span>
   <span aria-hidden="true" class={slots.message()}>{message}</span>
   {#if action}

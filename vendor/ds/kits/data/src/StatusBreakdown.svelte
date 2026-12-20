@@ -10,11 +10,11 @@
     /** Additional root classes. */
     class?: string;
   }
-  let { label, items, selected = null, interactive = false, onselectedchange, emptyLabel = "No items", class: className }: Props = $props();
-  const s = statusBreakdown();
+  let { label, items, selected = null, interactive = false, onselectedchange, emptyLabel = "No items", size = "sm", class: className }: Props = $props();
+  const s = $derived(statusBreakdown({ size }));
   const resolved = $derived(statusCounts(items));
 </script>
-<section data-status-breakdown aria-label={label} class={s.root({ class: className })}>
+<section data-status-breakdown data-size={size} aria-label={label} class={s.root({ class: className })}>
   <p class={s.heading()}>{label}<span class={s.total()}>{resolved.total} total</span></p>
   <div aria-hidden="true" class={s.track()}>
     {#each resolved.items.filter(item => item.count > 0) as item (item.id)}

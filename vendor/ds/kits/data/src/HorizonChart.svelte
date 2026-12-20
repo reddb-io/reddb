@@ -1,5 +1,5 @@
 <!--
-  Ultra-dense Horizon Chart (ADR 0065).
+  Ultra-dense Horizon Chart.
   Folds high-range metrics into stacked overlapping color bands inside compact
   28-36px rows so 8-24 telemetry series fit cleanly on one screen.
 -->

@@ -33,7 +33,7 @@
     id?: string;
     /** Called when every segment contains a character. */
     oncomplete?: (value: string) => void;
-    /** Called with the new value whenever it changes (ADR 0026's value dialect). */
+    /** Called with the new value whenever it changes. */
     onvaluechange?: (value: string) => void;
     /** Extra classes merged onto the native fieldset. */
     class?: string;

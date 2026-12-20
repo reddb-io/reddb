@@ -1,7 +1,7 @@
 import type { Tone } from "../../tone";
 import type { CelebrationIntensity, MotionLevel } from "../celebration";
 
-/** Canonical portable Celebration properties shared by Svelte, React, and GPUI (ADR 0064). */
+/** Canonical portable Celebration properties shared by Svelte, React, and GPUI. */
 export interface CelebrationContract {
   /** Semantic positive-feedback intensity: `subtle` (ring), `spark` (burst), `celebrate` (milestone). */
   intensity?: CelebrationIntensity;

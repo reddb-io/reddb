@@ -6,9 +6,9 @@ const SIZE = {
   sm: { title: "text-heading leading-tight", description: "text-caption" },
   md: { title: "text-heading leading-tight" },
   lg: { title: "text-title font-medium leading-tight" },
-  // The Theme's display role (ADR 0025): 5xl in Base and Application, and in
+  // The Theme's display role: 5xl in Base and Application, and in
   // Marketing a size that grows to the Brand display tier with the heading's
-  // own container width (ADR 0021) rather than the window's.
+  // own container width rather than the window's.
   display: {
     title: "text-display",
     description: "text-heading font-regular",
@@ -26,7 +26,7 @@ export const sectionHeading = tv({
     // section instead of collapsing in a shrink-to-fit parent.
     root: "@container/section-heading flex w-full flex-wrap items-end justify-between gap-[var(--reddb-spatial-gap-lg)]",
     // The title keeps a readable measure; actions that do not fit beside it
-    // wrap below it instead of squeezing it (ADR 0052).
+    // wrap below it instead of squeezing it.
     group: "flex min-w-0 flex-[1_1_16rem] items-start gap-[var(--reddb-spatial-gap-md)]",
     leading: "shrink-0 text-ink-muted",
     text: "flex flex-col gap-[var(--reddb-spatial-gap-sm)]",

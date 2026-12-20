@@ -1,4 +1,4 @@
-// Svelte context bridge for VizSyncGroup (ADR 0065).
+// Svelte context bridge for VizSyncGroup.
 import { getContext, setContext } from "svelte";
 import { createVizSyncStore, type VizSyncSnapshot, type VizSyncStore } from "./core/viz-sync";
 

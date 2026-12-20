@@ -1,9 +1,11 @@
 import { tv } from "./tv";
 import { typeRoleMerge } from "./type-roles";
 import type { Tone } from "./tone";
+import type { BuiltinIconName } from "./core/icon";
 
-export const snackbarMarks: Record<Tone, string> = {
-  neutral: "•", info: "ⓘ", success: "✧", warning: "⚠︎", danger: "⊗",
+/** The Base Icon each tone leads with when no `leading` visual is given: Callout's set, drawn at the caption glyph. */
+export const snackbarMarks: Record<Tone, BuiltinIconName> = {
+  neutral: "info", info: "info", success: "check", warning: "triangle-alert", danger: "circle-alert",
 };
 
 export const snackbar = tv({

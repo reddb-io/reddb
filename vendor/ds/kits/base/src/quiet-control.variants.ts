@@ -15,7 +15,7 @@
 //   only feedback, so it must be stronger than hover, not equal to it. A
 //   trigger holding its popup open (`aria-haspopup` + `aria-expanded`) wears
 //   the open fill, `bg-state-open`;
-// - focus: the ink outline every control draws (ADR 0023), outside the control
+// - focus: the ink outline every control draws, outside the control
 //   by default and inside it (`focus: "inset"`) where a scroll region would
 //   clip one drawn outside;
 // - disabled: half opacity and no pointer, Button's treatment;
@@ -38,7 +38,7 @@ export const QUIET_HOVER = "hover:bg-state-hover";
 export const QUIET_PRESSED = "active:bg-state-pressed";
 /** A trigger holding its popup open. */
 export const QUIET_OPEN = "[&[aria-haspopup][aria-expanded=true]]:bg-state-open";
-/** The ink focus outline (ADR 0023), drawn outside the control. */
+/** The ink focus outline, drawn outside the control. */
 export const QUIET_FOCUS = "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus";
 /** Button's disabled treatment, for a native `disabled` or `aria-disabled`. */
 export const QUIET_DISABLED =

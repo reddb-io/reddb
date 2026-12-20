@@ -5,6 +5,7 @@
   import type { DateValue } from "@internationalized/date";
   import { Calendar as Bits } from "bits-ui";
   import Button from "./Button.svelte";
+  import Icon from "./Icon.svelte";
   import { calendar } from "./calendar.variants";
   import { quietControl } from "./quiet-control.variants";
 
@@ -106,7 +107,7 @@
                 aria-label="Previous month"
                 class={styles.navigation({ class: navigationClass })}
               >
-                <span aria-hidden="true">←</span>
+                <Icon icon="chevron-left" size="md" class="rtl:-scale-x-100" aria-hidden="true" />
               </Button>
             {/snippet}
           </Bits.PrevButton>
@@ -120,7 +121,7 @@
                 aria-label="Next month"
                 class={styles.navigation({ class: navigationClass })}
               >
-                <span aria-hidden="true">→</span>
+                <Icon icon="chevron-right" size="md" class="rtl:-scale-x-100" aria-hidden="true" />
               </Button>
             {/snippet}
           </Bits.NextButton>

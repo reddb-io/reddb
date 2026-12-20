@@ -63,8 +63,11 @@
     paginationWindow,
   } from "@reddb-io/design-system/base";
   import { createTableInspection, tableTabRow } from "./core/table-inspection";
+  import { ARRIVAL_MEMORY_MS, ArrivalTracker } from "./core/arrivals";
+  import { RECEIPT_MEMORY_MS, ReceiptTracker, receiptKey } from "./core/receipts";
   import { onDestroy, setContext, tick, untrack, type Snippet } from "svelte";
-  import { quietControl } from "@reddb-io/design-system/base";
+  import { scrollShadow } from "@reddb-io/design-system/base/recipes";
+  import { Icon, quietControl } from "@reddb-io/design-system/base";
   // Row actions stay small. The toolbar provides its own standard group.
   setContext(CONTROL_SIZE_CONTEXT, "sm");
   import {
@@ -72,9 +75,12 @@
     dataTableAlignment,
     dataTableCellClass,
     dataTableHeadClass,
+    dataTableLine,
+    dataTableText,
     dataTableHeaderClass,
     dataTableRowClass,
     dataTableScrollClass,
+    dataTableCaptionClass,
   } from "./table-appearance";
   import {
     initialTableSort,
@@ -138,7 +144,7 @@
     /** Caller-owned bulk action controls shown when one or more rows are checked in `"multi"` selection mode. */
     bulkActions?: Snippet<[TableBulkActionsContext]>;
     /**
-     * Item activation (ADR 0026's sanctioned `onselect`): receives the row a
+     * Item activation: receives the row a
      * pointer or Enter/Space on a read-only cell activates.
      */
     onselect?: (key: TableRowKey, row: TableRow) => void;
@@ -180,6 +186,7 @@
     empty,
     emptyMessage = "No rows",
     dividers = "horizontal",
+    size = "md",
     striped = false,
     searchable = false,
     searchQuery: controlledSearch,
@@ -452,6 +459,38 @@
         },
   );
 
+  // Rows that join the page after it first loads rise in on the settle spring,
+  // one stagger step apart. A new page, sort order or filter keeps or replaces
+  // rows rather than adding them; a virtualized row mounts in view or not at all.
+  const arrivalTracker = new ArrivalTracker<TableRowKey>();
+  let arriving = $state(new Map<TableRowKey, number>());
+  $effect(() => {
+    const keys = pagination.rows.map((row, i) => keyFor(row, pagination.start + i));
+    const marked = untrack(() => arrivalTracker.update(keys, performance.now()));
+    arriving = marked;
+    if (!marked.size) return;
+    const timer = setTimeout(() => (arriving = arrivalTracker.current(performance.now())), ARRIVAL_MEMORY_MS);
+    return () => clearTimeout(timer);
+  });
+
+  // A cell that takes a new value shows a write receipt: the success wash, held,
+  // then faded on the gentle spring; calm clears it at once. A first load, a new
+  // row or a new column is not a write.
+  const receiptTracker = new ReceiptTracker();
+  let receipts = $state(new Map<string, "a" | "b">());
+  $effect(() => {
+    const cells: Array<[string, unknown]> = [];
+    pagination.rows.forEach((row, i) => {
+      const key = keyFor(row, pagination.start + i);
+      for (const column of columns) cells.push([receiptKey(key, column.key), row[column.key]]);
+    });
+    const marked = untrack(() => receiptTracker.update(cells, performance.now()));
+    receipts = marked;
+    if (!marked.size) return;
+    const timer = setTimeout(() => (receipts = receiptTracker.current(performance.now())), RECEIPT_MEMORY_MS);
+    return () => clearTimeout(timer);
+  });
+
   const renderedEntries = $derived.by(() => {
     if (!groupBy || virtualize) {
       return windowed.items.map((row, rowPosition) => ({
@@ -513,7 +552,7 @@
   }
 
   // The toolbar, column headers and pager stay; only the body follows the
-  // state (ADR 0056).
+  // state.
   const view = $derived(collectionView(collectionState, rows.length));
   const refreshing = $derived(collectionState === "refreshing" && !view.placeholder);
   const filterableColumns = $derived(columns.filter((column) => column.filterable));
@@ -745,6 +784,7 @@
   bind:this={rootEl}
   data-data-table
   data-dividers={dividers}
+  data-size={size}
   data-state={collectionState ?? "ready"}
   aria-busy={view.busy ? "true" : undefined}
   class={`${appearance.root} ${containerClass}`.trim()}
@@ -791,7 +831,7 @@
             data-table-facets-popover
             class={`${appearance.popover} start-0 min-w-64`}
           >
-            <div class="flex items-center justify-between border-b border-muted/60 px-2 pb-1.5 mb-1">
+            <div class="flex items-center justify-between border-b border-muted px-2 pb-1.5 mb-1">
               <span class="text-caption font-medium text-ink-muted">Filters</span>
               {#if activeFacetCount > 0}
                 <button
@@ -828,7 +868,7 @@
                         <span
                           aria-hidden="true"
                           class={`inline-flex size-3.5 items-center justify-center rounded-sm border text-caption leading-tight ${checked ? "border-primary bg-primary text-on-primary" : "border-control-edge"}`}
-                        >{checked ? "✓" : ""}</span>
+                        >{#if checked}<Icon icon="check" size="xs" />{/if}</span>
                         <span>{opt.label}</span>
                       </span>
                       <span class="font-code text-caption numeric text-ink-muted">{count}</span>
@@ -893,7 +933,7 @@
           })}
         >
           <span>{tableActionsLabel}</span>
-          <span aria-hidden="true" class="text-ink-muted">▾</span>
+          <span aria-hidden="true" class="inline-flex text-ink-muted [--reddb-glyph-size:var(--reddb-type-label-glyph-size)]"><Icon icon="chevron-down" size="text" /></span>
         </button>
         {#if openToolbarMenu === "tableActions"}
           <div
@@ -906,7 +946,7 @@
               {@const prevSection = idx > 0 ? tableActions[idx - 1]?.section : undefined}
               {#if item.section && item.section !== prevSection}
                 {#if idx > 0}
-                  <div role="separator" class="my-1 border-t border-muted/60"></div>
+                  <div role="separator" class="my-1 border-t border-muted"></div>
                 {/if}
                 <div class="px-2 py-1 text-caption font-medium uppercase tracking-wide text-ink-muted">
                   {item.section}
@@ -1023,9 +1063,10 @@
     role="region"
     aria-label={`${caption} data`}
     tabindex="0"
-    class={summary ? appearance.summaryScroll : dataTableScrollClass(dividers, Boolean(virtualize))}
+    class={dataTableScrollClass(dividers, Boolean(virtualize), summary)}
     style:max-height={virtualize ? `${virtualize.viewportHeight}px` : undefined}
     onscroll={(event) => (scrollTop = event.currentTarget.scrollTop)}
+    {@attach scrollShadow}
   >
     <table
       bind:this={grid}
@@ -1035,16 +1076,15 @@
       class={`w-full text-left text-body ${dividers === "none" ? "border-separate border-spacing-y-0.5" : "border-collapse"} ${className}`.trim()}
       data-table
       data-dividers={dividers}
+      data-size={size}
     >
       <caption
-        class={captionHidden
-          ? "sr-only"
-          : "caption-top px-[var(--reddb-spatial-inset-md)] pb-[var(--reddb-spatial-inset-sm)] text-left font-medium"}
+        class={dataTableCaptionClass(captionHidden)}
       >{caption}</caption>
-      <thead class={summary ? "bg-transparent" : dataTableHeaderClass(dividers)}>
+      <thead class={dataTableHeaderClass(dividers, summary, size)}>
         <tr>
           {#if hasSelectCol}
-            <th scope="col" class={`${dataTableHeadClass(dividers)} w-10 px-[var(--reddb-spatial-inset-sm)] table-cell-rhythm align-middle`}>
+            <th scope="col" class={dataTableHeadClass(dividers, size, "w-10 px-[var(--reddb-spatial-inset-sm)]")}>
               <input
                 type="checkbox"
                 data-table-select-all
@@ -1056,7 +1096,7 @@
             </th>
           {/if}
           {#if hasExpandCol}
-            <th scope="col" class={`${dataTableHeadClass(dividers)} w-9 px-[var(--reddb-spatial-gap-sm)] table-cell-rhythm align-middle`}>
+            <th scope="col" class={dataTableHeadClass(dividers, size, "w-9 px-[var(--reddb-spatial-gap-sm)]")}>
               <span class="sr-only">Expand row</span>
             </th>
           {/if}
@@ -1065,17 +1105,17 @@
               scope="col"
               aria-sort={sortValue(column)}
               data-align={column.align ?? "start"}
-              class={`${summary ? appearance.summaryHead : dataTableHeadClass(dividers)} px-[var(--reddb-spatial-inset-md)] table-cell-rhythm align-middle ${dataTableAlignment(column.align)} ${pinClass(column)}`.trim()}
+              class={dataTableHeadClass(summary ? "horizontal" : dividers, size, `${summary ? appearance.summaryHead : ""} ${dataTableAlignment(column.align)} ${pinClass(column)}`)}
             >
               {#if column.sortable}
-                <button
+                <span class={column.align === "end" ? "" : dataTableLine}><button
                   type="button"
                   class={quietControl({
                     ink: "inherit",
                     class: appearance.sort,
                   })}
                   onclick={() => toggleSort(column)}
-                >{column.header}{#if activeSort?.key === tableQueryField(column, "sort", totalRows !== undefined)}<svg
+                ><span class={column.align === "end" ? "" : dataTableText()} title={column.align === "end" ? undefined : column.header}>{column.header}</span>{#if activeSort?.key === tableQueryField(column, "sort", totalRows !== undefined)}<svg
                     aria-hidden="true"
                     viewBox="0 0 12 12"
                     class="size-3 shrink-0 text-foreground"
@@ -1084,14 +1124,16 @@
                     stroke-width="1.6"
                     stroke-linecap="round"
                     stroke-linejoin="round"
-                  >{#if activeSort.direction === "ascending"}<path d="M6 9.5V2.5M3 5.5L6 2.5L9 5.5" />{:else}<path d="M6 2.5V9.5M3 6.5L6 9.5L9 6.5" />{/if}</svg>{/if}</button>
-              {:else}
+                  >{#if activeSort.direction === "ascending"}<path d="M6 9.5V2.5M3 5.5L6 2.5L9 5.5" />{:else}<path d="M6 2.5V9.5M3 6.5L6 9.5L9 6.5" />{/if}</svg>{/if}</button></span>
+              {:else if column.align === "end"}
                 {column.header}
+              {:else}
+                <span class={dataTableLine}><span class={dataTableText()} title={column.header}>{column.header}</span></span>
               {/if}
             </th>
           {/each}
           {#if hasActionsCol}
-            <th scope="col" class={`${dataTableHeadClass(dividers)} px-[var(--reddb-spatial-inset-md)] table-cell-rhythm text-end align-middle`}>
+            <th scope="col" class={dataTableHeadClass(dividers, size, "text-end")}>
               <span class="sr-only">{actionsLabel}</span>
             </th>
           {/if}
@@ -1164,6 +1206,8 @@
             data-table-row-selected={rowSelected ? "" : undefined}
             data-table-row-inspected={inspectedRow === rowKeyValue ? "" : undefined}
             data-table-row-expanded={rowExpanded ? "" : undefined}
+            data-row-arriving={arriving.has(rowKeyValue) ? "" : undefined}
+            style:--reddb-arrival-step={arriving.get(rowKeyValue)}
             aria-rowindex={dataIndex + 2}
             aria-selected={selectable || hasSelectCol ? rowSelected : undefined}
             class={dataTableRowClass(dataIndex, striped, selectable, rowSelected, dividers, rowExpanded, inspectedRow === rowKeyValue)}
@@ -1179,7 +1223,7 @@
             }}
           >
             {#if hasSelectCol}
-              <td class={`${dataTableCellClass(dividers)} w-10 px-[var(--reddb-spatial-inset-sm)] table-cell-rhythm align-middle`}>
+              <td class={dataTableCellClass(dividers, size, "w-10 px-[var(--reddb-spatial-inset-sm)]")}>
                 <input
                   type="checkbox"
                   data-table-select-row
@@ -1192,7 +1236,7 @@
               </td>
             {/if}
             {#if hasExpandCol}
-              <td class={`${dataTableCellClass(dividers)} w-9 px-[var(--reddb-spatial-gap-sm)] table-cell-rhythm align-middle`}>
+              <td class={dataTableCellClass(dividers, size, "w-9 px-[var(--reddb-spatial-gap-sm)]")}>
                 <button
                   type="button"
                   data-table-expand-toggle
@@ -1219,13 +1263,14 @@
               {@const value = valueWithChanges(original, activeChanges, rowKeyValue, column.key)}
               <td
                 data-table-cell
+                data-cell-receipt={receipts.get(receiptKey(rowKeyValue, column.key))}
                 data-cell-row={rowPosition}
                 data-cell-column={columnPosition}
                 aria-colindex={columnPosition + 1}
                 aria-readonly={!canEdit(row, column)}
                 data-align={column.align ?? "start"}
                 tabindex={tabRow === rowPosition && active.column === columnPosition ? 0 : -1}
-                class={`${dataTableCellClass(dividers)} px-[var(--reddb-spatial-inset-md)] table-cell-rhythm align-middle focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus ${dataTableAlignment(column.align)} ${pinClass(column)}`.trim()}
+                class={dataTableCellClass(dividers, size, `focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus ${dataTableAlignment(column.align)} ${pinClass(column)}`)}
                 onclick={(event) => {
                   active = { row: rowPosition, column: columnPosition };
                   event.currentTarget.focus();
@@ -1257,27 +1302,34 @@
                     class="h-[var(--reddb-spatial-control-height-sm)] w-full px-[var(--reddb-spatial-inset-sm)]"
                   />
                 {:else if hasChange(rowKeyValue, column.key)}
-                  <span data-table-pending>{textFor(column, value, row)}</span>
+                  {#if column.align === "end"}
+                    <span data-table-pending>{textFor(column, value, row)}</span>
+                  {:else}
+                    <span class={dataTableLine}><span data-table-pending class={dataTableText()} title={textFor(column, value, row)}>{textFor(column, value, row)}</span></span>
+                  {/if}
                 {:else if cell}
                   {@render cell({ row, column, value, text: textFor(column, value, row), href: resolvedHref })}
                 {:else if resolvedHref && column.key === primaryLinkKey}
-                  <a
+                  <span class={column.align === "end" ? "" : dataTableLine}><a
                     href={resolvedHref}
                     onclick={(e) => e.stopPropagation()}
+                    title={column.align === "end" ? undefined : textFor(column, value, row)}
                     class={quietControl({
                       ink: "foreground",
-                      class: "-mx-1 inline-flex items-center rounded-sm px-1 font-medium underline-offset-4 hover:underline",
+                      class: "-mx-1 inline-flex max-w-full items-center rounded-sm px-1 font-medium underline-offset-4 hover:underline",
                     })}
-                  >{textFor(column, value, row)}</a>
-                {:else}
+                  ><span class={column.align === "end" ? "" : dataTableText()}>{textFor(column, value, row)}</span></a></span>
+                {:else if column.align === "end"}
                   {textFor(column, value, row)}
+                {:else}
+                  <span class={dataTableLine}><span class={dataTableText()} title={textFor(column, value, row)}>{textFor(column, value, row)}</span></span>
                 {/if}
               </td>
             {/each}
             {#if hasActionsCol}
               <td
                 data-table-row-actions
-                class={`${dataTableCellClass(dividers)} px-[var(--reddb-spatial-inset-sm)] table-cell-rhythm text-end align-middle`}
+                class={dataTableCellClass(dividers, size, "px-[var(--reddb-spatial-inset-sm)] text-end")}
               >
                 <div class="inline-flex items-center justify-end gap-[var(--reddb-spatial-gap-sm)] whitespace-nowrap">
                   {#if rowActions}
@@ -1304,7 +1356,7 @@
                         selected: rowMenuState?.key === rowKeyValue,
                         class: "inline-flex size-7 items-center justify-center rounded-sm font-code text-label leading-tight",
                       })}
-                    >⋯</button>
+                    ><Icon icon="ellipsis" size="md" /></button>
                   {/if}
                 </div>
               </td>
@@ -1358,7 +1410,7 @@
           {@const prevSection = idx > 0 ? items[idx - 1]?.section : undefined}
           {#if item.section && item.section !== prevSection}
             {#if idx > 0}
-              <div role="separator" class="my-1 border-t border-muted/60"></div>
+              <div role="separator" class="my-1 border-t border-muted"></div>
             {/if}
             <div class="px-2 py-1 text-caption font-medium uppercase tracking-wide text-ink-muted">
               {item.section}

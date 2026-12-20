@@ -1,5 +1,5 @@
 <script module lang="ts">
-  import { arrangements, NAVBAR_LOGO_SYMBOL_PX, navbarLogo } from "./core/navbar";
+  import { arrangements, NAVBAR_LOGO_SYMBOL_PX, NAVBAR_PRODUCT_SYMBOL_PX, navbarLogo } from "./core/navbar";
   import type { NavbarLink, NavbarCollapse, NavbarAlign } from "./core/navbar";
   export { arrangements, NAVBAR_ALIGNMENTS, NAVBAR_COLLAPSE, type NavbarLink, type NavbarLogo, type NavbarCollapse, type NavbarAlign, type NavbarArrangements } from "./core/navbar";
 </script>
@@ -16,7 +16,7 @@
   import { quietControl } from "./quiet-control.variants";
 
   interface Props extends NavbarContract {
-    /** Called with the next open state (ADR 0026's open dialect). */
+    /** Called with the next open state. */
     onopenchange?: (open: boolean) => void;
     /** Custom identity rendered in place of the standard Logo in both arrangements. */
     brand?: Snippet;
@@ -40,6 +40,7 @@
     label = "Main",
     menuLabel = "Menu",
     logo = false,
+    product,
     brand,
     leading,
     actions,
@@ -91,10 +92,10 @@
     {#if brand}
       {@render brand()}
     {:else if mark?.href !== undefined}
-      <Logo href={mark.href} label={mark.label} on={mark.on} onclick={mark.onselect} size={NAVBAR_LOGO_SYMBOL_PX} class={styles.logo()} />
+      <Logo href={mark.href} label={mark.label} on={mark.on} onclick={mark.onselect} layout={product ? "symbol" : undefined} size={product ? NAVBAR_PRODUCT_SYMBOL_PX : NAVBAR_LOGO_SYMBOL_PX} class={styles.logo()} />
     {:else if mark}
-      <Logo on={mark.on} size={NAVBAR_LOGO_SYMBOL_PX} class={styles.logo()} />
-    {/if}{#if leading}<div data-navbar-leading class={styles.leading()}>{@render leading()}</div>{/if}
+      <Logo on={mark.on} layout={product ? "symbol" : undefined} size={product ? NAVBAR_PRODUCT_SYMBOL_PX : NAVBAR_LOGO_SYMBOL_PX} class={styles.logo()} />
+    {/if}{#if product && !brand}<span data-navbar-product class={styles.product()}>{product}</span>{/if}{#if leading}<div data-navbar-leading class={styles.leading()}>{@render leading()}</div>{/if}
   </div>
 {/snippet}
 

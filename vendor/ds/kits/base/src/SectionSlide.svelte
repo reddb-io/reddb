@@ -1,4 +1,4 @@
-<!-- A divider between parts of a deck: eyebrow, display title and an optional summary (ADR 0027). -->
+<!-- A divider between parts of a deck: eyebrow, display title and an optional summary. -->
 <script lang="ts">
   import type { HTMLAttributes } from "svelte/elements";
   import Eyebrow from "./Eyebrow.svelte";

@@ -221,7 +221,7 @@ continues to determine whether a delta means improvement or regression.
 
 ## DataTable
 
-`DataTable` (formerly `Table`, ADR 0007) accepts caller-owned `rows` and a column model. Sorting, per-column
+`DataTable` (formerly `Table`) accepts caller-owned `rows` and a column model. Sorting, per-column
 filters, pagination, fixed-row virtualization, column visibility, and roving
 keyboard cell focus are local view state. Set `editable` to opt into the
 columns marked `editable: true`; each edit stages an immutable `TableChange[]`
@@ -346,7 +346,7 @@ out-of-range bytes or a non-positive `bytesPerRow`.
 
 ## RecordDiff
 
-`RecordDiff` (formerly `Diff`, ADR 0007) computes the comparison itself, unlike the Application Kit's `Diff`,
+`RecordDiff` (formerly `Diff`) computes the comparison itself, unlike the Application Kit's `Diff`,
 which renders rows the caller already computed. Pass `before` and `after`:
 
 - `mode="fields"` (default) flattens both values to dotted leaf paths and
@@ -507,7 +507,7 @@ full compositions; each component also has an individual `/kit/...` route.
 ## Lab Harvest: lists, drawing navigation and geography
 
 The labs supply interaction evidence, translated through the canonical DS
-contracts (ADR 0035). These capabilities introduce no runtime dependency. Import
+contracts. These capabilities introduce no runtime dependency. Import
 each through `@reddb-io/design-system/data/<Name>`; there is no Data barrel.
 
 `VirtualList` takes `items`, a stable unique `rowKey`, a visible `label` and a row
@@ -576,6 +576,11 @@ Svelte or React. No rendering engine is required for the new SVG/HTML surfaces.
 - `QueueView`: ordered actual slots, including empty positions; no scheduling,
   inventory mutation or reordering is inferred.
 - `MetricStrip`: canonical KpiCards with optional line, area or column sparklines.
+- `KeyValueTable`: headers, parameters or variables as aligned one-line name and
+  value columns; `sm` is exactly one table row. Read-only rows truncate with the
+  whole value in a tooltip; `editable` adds fields, remove and add, `toggleable`
+  an enable mark. Edits are reported as the next rows through `onrowschange`
+  (`onRowsChange` in React); `rows` is bindable in Svelte.
 - `IsometricBlock`, `ObjectStack`, `IsometricScene`: portable solid projected
   geometry. Stack captions retain the exact count and disclose representative
   limits. Nonintersecting scene entities support layer filtering, selection and
@@ -1011,7 +1016,7 @@ chart interaction state. Persist queries and dashboard filter values separately.
 
 Use SummaryTable inside a SettingsSection for a short list of saved rules. Supply caption, columns, rows and rowKey. Omit priority on identity and the defining value. Medium priority columns appear at the xl container role and wide ones at 4xl. Cell renderers receive the DataTable context and current tier so narrow rows can fold status into the name. The panel width drives this choice.
 
-Row activation opens the record. Use selectionMode="multi", stable selectedRows and bulkActions for explicit management. Keep actions local and independent of the row activation callback. SummaryTable shares DataTable keyboard handling and density. Use Tiny for 28px rows or Compact for 34px on fine pointers.
+Row activation opens the record. Use selectionMode="multi", stable selectedRows and bulkActions for explicit management. Keep actions local and independent of the row activation callback. SummaryTable shares DataTable keyboard handling and density. Use Tiny for 28px rows or Compact for 32px on fine pointers.
 
 ## Compact monitors and listings
 

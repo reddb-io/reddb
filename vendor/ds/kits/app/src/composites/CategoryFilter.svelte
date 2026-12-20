@@ -79,7 +79,7 @@
           fieldClass={styles.option({ class: optionClass })}
           oncheckedchange={(checked) => change(option.value, checked)}
         />
-        {#if countId}<span id={countId} class={styles.count()}>({option.count})</span>{/if}
+        {#if countId}<span id={countId} class={styles.count()}>{grouped ? option.count : `(${option.count})`}</span>{/if}
       </div>
     {/each}
   </div>

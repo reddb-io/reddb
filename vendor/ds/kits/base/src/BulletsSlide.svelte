@@ -1,4 +1,4 @@
-<!-- A titled slide of points, one idea per line (ADR 0027). -->
+<!-- A titled slide of points, one idea per line. -->
 <script lang="ts">
   import type { HTMLAttributes } from "svelte/elements";
   import Eyebrow from "./Eyebrow.svelte";

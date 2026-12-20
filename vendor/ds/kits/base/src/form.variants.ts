@@ -1,6 +1,6 @@
 // Form's public scaffold seam. The Form owns the rhythm between its own rows —
 // fields, groups and the action row — and draws it from the Density layout
-// tier (ADR 0024): `layout-gap-md`, 16/20/24/40px from tiny to spacious. A
+// tier: `layout-gap-md`, 16/20/24/40px from tiny to spacious. A
 // Field's label sits `gap-sm` from its control, never more than a quarter of
 // that, so each label reads with its own control. Local arrangement (columns,
 // an inline action row) stays extensible through `class`.
@@ -12,7 +12,7 @@ export const form = tv({
   variants: {
     dividers: {
       false: "",
-      true: "gap-0 divide-y divide-muted/60 [&>*]:py-[var(--reddb-composition-form-row-inset,var(--reddb-spatial-inset-md))] [&>*:first-child]:pt-0",
+      true: "gap-0 divide-y divide-muted [&>*]:py-[var(--reddb-composition-form-row-inset,var(--reddb-spatial-inset-md))] [&>*:first-child]:pt-0",
     },
     editBar: { true: "", false: "" },
   },
@@ -32,7 +32,7 @@ export const formFields = tv({
     },
     dividers: {
       false: "",
-      true: "gap-0 divide-y divide-muted/60 [&>*]:py-[var(--reddb-spatial-inset-md)] [&>*:first-child]:pt-0 [&>*:last-child]:pb-0",
+      true: "gap-0 divide-y divide-muted [&>*]:py-[var(--reddb-spatial-inset-md)] [&>*:first-child]:pt-0 [&>*:last-child]:pb-0",
     },
   },
   defaultVariants: { measure: "full", dividers: false },
@@ -41,7 +41,7 @@ export const formFields = tv({
 export const formEditBar = tv(
   {
     slots: {
-      bar: "[--reddb-composition-form-row-inset:var(--reddb-spatial-inset-sm)] flex w-full flex-wrap items-center justify-between gap-[var(--reddb-spatial-gap-md)] rounded-md border border-muted/60 bg-elevation-sunken-surface/75 px-[var(--reddb-spatial-inset-md)] py-[var(--reddb-spatial-inset-sm)]",
+      bar: "[--reddb-composition-form-row-inset:var(--reddb-spatial-inset-sm)] flex w-full flex-wrap items-center justify-between gap-[var(--reddb-spatial-gap-md)] rounded-md border border-muted bg-elevation-sunken-surface/75 px-[var(--reddb-spatial-inset-md)] py-[var(--reddb-spatial-inset-sm)]",
       status: "font-code text-caption text-ink-muted",
       saved: "inline-flex items-center gap-[var(--reddb-spatial-gap-sm)] rounded-sm bg-feedback-success-surface px-[var(--reddb-spatial-inset-sm)] py-0.5 font-code text-caption font-medium text-feedback-success-foreground",
       error: "m-0 text-caption text-feedback-danger-foreground",

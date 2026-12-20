@@ -6,6 +6,7 @@
   import NavItem from "../primitives/NavItem.svelte";
   import { navigationBadge, navigationSections, navigationItems, navigationMarkerLabel, type ApplicationNavigationItem } from "./navigation.behavior";
   import { sidebarNavigation } from "./sidebar-navigation.variants";
+  import { selectionGlide } from "../core/selection-glide";
 
   interface Props extends SidebarNavigationContract, Omit<HTMLAttributes<HTMLElement>, "class"> {
     /** Optional contextual actions above the destinations, such as Back, a workspace selector or Close. Native controls retain their normal tab order. */
@@ -17,10 +18,18 @@
   const { label, items, currentId, toolbar, toolbarLabel = "Sidebar actions", class: className, ...rest }: Props = $props();
   const resolvedItems = $derived(navigationItems(items, currentId));
   const styles = $derived(sidebarNavigation());
+  let root = $state<HTMLElement>();
+  // The selected surface glides from the destination it left to the new one
+  // on the motion level's settle spring; calm and reduced motion swap at once.
+  $effect(() => {
+    if (!root) return;
+    return selectionGlide(root, { rows: "[data-navigation-item]" });
+  });
 </script>
 
 <nav
   {...rest}
+  bind:this={root}
   aria-label={label}
   data-sidebar-navigation
   class={styles.root({ class: className })}

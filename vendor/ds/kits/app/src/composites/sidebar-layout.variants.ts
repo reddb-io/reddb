@@ -1,6 +1,6 @@
 import { tv, type VariantProps } from "@reddb-io/design-system/base/recipes";
 
-// Two presentations, two responsive contracts (ADR 0021).
+// Two presentations, two responsive contracts.
 //
 //   - The panel layout (no rail) is a component placed in a page, so it is
 //     container-first: the root is a named size container, and the sidebar
@@ -8,13 +8,13 @@ import { tv, type VariantProps } from "@reddb-io/design-system/base/recipes";
 //     container's `3xl` step (48rem, the step the viewport `md` used to be) and
 //     stack below it — beside a SplitView pane or inside a Card as on a wide
 //     window. The root cannot query its own width, so the regions carry the
-//     steps. The gutter is the Density layout tier (ADR 0024).
+//     steps. The gutter is the Density layout tier.
 //
 //   - The rail layout (a `rail` snippet) is the application's page chrome: a
 //     full-height (`min-h-dvh`) frame whose compact presentation is a drawer
-//     fixed to the viewport, with a viewport backdrop. ADR 0021 reserves the
-//     viewport for exactly that, so its `md:`/`max-md:` steps stay. Driving the
-//     drawer from container width is ADR 0021's follow-up ("Split panes"), not
+//     fixed to the viewport, with a viewport backdrop. Viewport queries are
+//     reserved for exactly that, so its `md:`/`max-md:` steps stay. Driving the
+//     drawer from container width belongs to split panes, not
 //     this layout's.
 const SIDE = {
   start: { sidebar: "", content: "" },
@@ -190,22 +190,53 @@ export const responsiveNavigationLayout = tv({
     root: "grid min-h-dvh min-w-0 grid-cols-[minmax(0,1fr)] pb-[var(--reddb-spatial-control-height-lg)] md:grid-cols-[auto_minmax(0,1fr)] md:pb-0",
     header: "sticky top-0 z-[var(--reddb-layer-sticky)] col-span-full min-w-0",
     rail: "sticky top-[var(--_reddb-navigation-header-height,0px)] hidden h-dvh min-h-0 md:block",
-    panel: "sticky top-[var(--_reddb-navigation-header-height,0px)] hidden h-dvh min-h-0 min-w-0 overflow-y-auto border-e border-muted bg-elevation-sunken-surface md:block",
-    main: "min-w-0 p-[var(--reddb-spatial-inset-md)] [&_a]:scroll-mb-[var(--_reddb-navigation-bottom-height,0px)] [&_button]:scroll-mb-[var(--_reddb-navigation-bottom-height,0px)] [&_input]:scroll-mb-[var(--_reddb-navigation-bottom-height,0px)]",
-    bottom: "fixed inset-x-0 bottom-0 z-[var(--reddb-layer-overlay)] md:hidden",
-    more: "grid gap-[var(--reddb-spatial-gap-sm)]",
+    // The menu scrolls inside it, so its heading and footer toolbar stay in place.
+    panel: "sticky top-[var(--_reddb-navigation-header-height,0px)] hidden h-dvh min-h-0 min-w-0 overflow-hidden border-e border-muted bg-elevation-sunken-surface md:flex md:flex-col",
+    // The rail's first tile sits inset-sm from the top; the menu's title takes the same line.
+    heading: "box-content flex min-h-[var(--reddb-spatial-control-height-lg)] shrink-0 items-center pt-[var(--reddb-spatial-inset-sm)] justify-between gap-[var(--reddb-spatial-gap-md)] px-[var(--reddb-spatial-inset-sm)]",
+    // Title row, bottom panel and main region stack in one column, so the panels never squeeze the rail.
+    column: "flex min-h-0 min-w-0 flex-col",
+    // The same line as the rail's first tile and the menu's title: no frame row is ever taller than another.
+    titlebar: "sticky top-[var(--_reddb-navigation-header-height,0px)] z-[var(--reddb-layer-sticky)] box-content flex min-h-[var(--reddb-spatial-control-height-lg)] shrink-0 items-center gap-[var(--reddb-spatial-gap-md)] bg-background pt-[var(--reddb-spatial-inset-sm)] px-[var(--reddb-spatial-inset-md)]",
+    title: "flex min-w-0 flex-1 items-center gap-[var(--reddb-spatial-gap-sm)] overflow-hidden whitespace-nowrap",
+    tools: "flex shrink-0 items-center gap-[var(--reddb-spatial-gap-sm)]",
+    // A column from `lg`; below it the same content opens as a drawer.
+    secondary: "sticky top-[var(--_reddb-navigation-header-height,0px)] hidden h-dvh min-h-0 min-w-0 overflow-y-auto border-s border-muted bg-elevation-sunken-surface lg:flex lg:flex-col",
+    // Docks at the foot of the main column from `md`; below it the same content opens as a sheet.
+    bottomPanel: "sticky bottom-0 z-[var(--reddb-layer-sticky)] hidden h-[min(38dvh,22rem)] min-h-0 min-w-0 shrink-0 flex-col overflow-y-auto border-t border-muted bg-elevation-sunken-surface md:flex",
+    sheet: "max-h-[70dvh] pb-[max(var(--reddb-spatial-inset-md),env(safe-area-inset-bottom))]",
+    // `min-h-0`: a frame held to the viewport scrolls inside the region instead of growing past the dock.
+    main: "min-h-0 min-w-0 flex-1 p-[var(--reddb-spatial-inset-md)] [&_a]:scroll-mb-[var(--_reddb-navigation-bottom-height,0px)] [&_button]:scroll-mb-[var(--_reddb-navigation-bottom-height,0px)] [&_input]:scroll-mb-[var(--_reddb-navigation-bottom-height,0px)]",
+    // Above the phone menu and its scrim: the dock stays visible and reachable while a menu is open.
+    bottom: "fixed inset-x-0 bottom-0 z-[var(--reddb-layer-drawer)] md:hidden",
+    // The phone menu wears the desktop panel's surface and runs from below the header to the top of the dock.
+    phoneMenu: "fixed top-[var(--_reddb-navigation-header-height,0px)] bottom-[var(--_reddb-navigation-bottom-height,0px)] z-[var(--reddb-layer-overlay)] flex w-[min(20rem,calc(100vw_-_var(--reddb-spatial-inset-lg)))] min-h-0 flex-col overflow-hidden bg-elevation-sunken-surface text-foreground shadow-elevation-overlay motion-safe:transition-[translate] motion-safe:duration-[var(--reddb-duration-normal)] motion-safe:ease-entrance md:hidden",
+    // Dims the page behind the phone menu and closes it on a tap; it stops at the dock.
+    scrim: "fixed inset-x-0 top-0 bottom-[var(--_reddb-navigation-bottom-height,0px)] z-[var(--reddb-layer-overlay)] bg-scrim/60 md:hidden",
+    more: "grid gap-[var(--reddb-spatial-gap-sm)] p-[var(--reddb-spatial-inset-sm)]",
     drawer: "max-w-[min(42ch,calc(100vw_-_var(--reddb-spatial-inset-lg)))] pb-[max(var(--reddb-spatial-inset-md),env(safe-area-inset-bottom))]",
-    menu: "min-h-0 min-w-0",
+    // Fills the menu between its heading and its footer toolbar, and scrolls on its own.
+    menu: "min-h-0 min-w-0 flex-1 overflow-y-auto",
+    // Permanent commands at the foot of the menu: the same row as SidebarPanel's footer.
+    menuFooter: "flex min-w-0 shrink-0 items-center gap-[var(--reddb-spatial-gap-md)] border-t border-muted p-[var(--reddb-spatial-inset-sm)]",
+    menuTools: "min-w-0 flex-1",
   },
   variants: {
     header: {true:{root:"grid-rows-[auto_minmax(0,1fr)]"},false:{root:"grid-rows-[minmax(0,1fr)]"}},
     dockable: {true:{},false:{root:"grid-cols-[auto_minmax(0,1fr)] pb-0",rail:"block"}},
-    panel: { true: {root: "md:grid-cols-[auto_minmax(14rem,20rem)_minmax(0,1fr)]"}, false: {} },
-    side: {start: {}, end: {}},
+    panel: { true: {root: "md:grid-cols-[auto_minmax(13rem,17rem)_minmax(0,1fr)]"}, false: {} },
+    secondary: { true: {}, false: {} },
+    // The phone menu enters from the rail's edge.
+    side: {start: {phoneMenu: "start-0 border-e border-muted motion-safe:starting:-translate-x-full"}, end: {phoneMenu: "end-0 border-s border-muted motion-safe:starting:translate-x-full"}},
   },
   compoundVariants: [
-    {side:"end",panel:false,class:{root:"md:grid-cols-[minmax(0,1fr)_auto]",rail:"md:order-3",main:"md:order-1"}},
-    {side:"end",panel:true,class:{root:"md:grid-cols-[minmax(0,1fr)_minmax(14rem,20rem)_auto]",rail:"md:order-3",panel:"md:order-2",main:"md:order-1"}},
+    {side:"end",panel:false,class:{root:"md:grid-cols-[minmax(0,1fr)_auto]",rail:"md:order-3",column:"md:order-1"}},
+    {side:"end",panel:true,class:{root:"md:grid-cols-[minmax(0,1fr)_minmax(13rem,17rem)_auto]",rail:"md:order-3",panel:"md:order-2",column:"md:order-1"}},
+    // The secondary panel takes the edge opposite the rail, after the main column.
+    {side:"start",panel:false,secondary:true,class:{root:"lg:grid-cols-[auto_minmax(0,1fr)_minmax(18rem,24rem)]"}},
+    {side:"start",panel:true,secondary:true,class:{root:"lg:grid-cols-[auto_minmax(13rem,17rem)_minmax(0,1fr)_minmax(18rem,24rem)]"}},
+    {side:"end",panel:false,secondary:true,class:{root:"lg:grid-cols-[minmax(18rem,24rem)_minmax(0,1fr)_auto]",secondary:"lg:order-0 border-s-0 border-e"}},
+    {side:"end",panel:true,secondary:true,class:{root:"lg:grid-cols-[minmax(18rem,24rem)_minmax(0,1fr)_minmax(13rem,17rem)_auto]",secondary:"lg:order-0 border-s-0 border-e"}},
   ],
-  defaultVariants: {panel:false,side:"start",dockable:true,header:false},
+  defaultVariants: {panel:false,secondary:false,side:"start",dockable:true,header:false},
 });

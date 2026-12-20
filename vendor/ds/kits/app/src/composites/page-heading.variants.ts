@@ -1,22 +1,23 @@
 import { tv, type VariantProps } from "@reddb-io/design-system/base/recipes";
 import { typeRoleMerge } from "@reddb-io/design-system/base/recipes";
+import { pageHeadingSpec } from "./page-heading.spec-recipe";
 
+// The Spec owns the row, its gap, the sunken plane's rule under it and the
+// slots' type roles and inks. The identity column takes a `container-xs`
+// (20rem) basis, so the actions wrap below the title before the title is
+// squeezed into a word-per-line strip on a phone. The page title is the
+// Theme's `title` role, through the Base Heading: its own weight, never one
+// this file chose.
 export const pageHeading = tv({
+  extend: pageHeadingSpec,
   slots: {
-    root: [
-      "flex flex-wrap items-end justify-between",
-      "gap-[var(--reddb-spatial-gap-lg)]",
-      "border-b border-elevation-sunken-border bg-transparent pb-[var(--reddb-spatial-inset-md)]",
-    ].join(" "),
-    // A 20rem basis lets the actions wrap below the title before the identity
-    // column is squeezed into a word-per-line strip on a phone.
-    identity: "min-w-0 flex-[1_1_20rem]",
-    context: "text-body text-ink-muted",
-    // The page title is the Theme's `title` role, through the Base Heading
-    // (ADR 0025): it follows the direction, never a size this file chose.
+    root: "",
+    identity: "",
+    context: "",
     title: "",
-    description: "max-w-prose text-body text-ink-muted",
-    actions: "flex flex-wrap items-center gap-[var(--reddb-spatial-gap-md)]",
+    // The prose measure, which the Spec's vocabulary does not carry.
+    description: "max-w-prose",
+    actions: "",
   },
 }, typeRoleMerge);
 

@@ -1,5 +1,5 @@
 import type { ToolbarItem } from "../../composites/command-surfaces.behavior";
-import type { ToolbarOverflow, ToolbarSize } from "../../composites/toolbar.variants";
+import type { ToolbarAppearance, ToolbarOverflow, ToolbarSize } from "../../composites/toolbar.variants";
 type Orientation = "horizontal" | "vertical";
 /** Portable Toolbar properties shared by native adapters. */
 export interface ToolbarContract {
@@ -17,13 +17,15 @@ export interface ToolbarContract {
     orientation?: Orientation;
 /** Size of the item controls: `sm`, `md` or `lg`. Defaults to `md`. */
     size?: ToolbarSize;
+/** `outline` draws its own box. `plain` sits inside a panel, header or footer that already has one. Defaults to `outline`. */
+    appearance?: ToolbarAppearance;
 /**
      * Whether arrow-key focus wraps from the last item back to the first, and the reverse. Defaults
      * to `true`.
      */
     loop?: boolean;
 /**
-     * What a horizontal toolbar does when its items do not fit (ADR 0053): `wrap` adds lines, or
+     * What a horizontal toolbar does when its items do not fit: `wrap` adds lines, or
      * `collapse` keeps one line, measures it and moves the items past the fit into a labelled
      * "More" menu. A collapsing toolbar takes the full width its container gives it; a vertical
      * toolbar always stacks. Defaults to `wrap`.

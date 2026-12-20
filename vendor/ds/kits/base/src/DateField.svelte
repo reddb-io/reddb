@@ -9,7 +9,7 @@
   import { dateField } from "./date-field.variants";
 
   interface Props extends DateFieldContract {
-    /** Called with the new value whenever it changes (ADR 0026's value dialect). */
+    /** Called with the new value whenever it changes. */
     onvaluechange?: (value: string) => void;
     /** Extra classes merged onto the canonical Field root. */
     class?: string;

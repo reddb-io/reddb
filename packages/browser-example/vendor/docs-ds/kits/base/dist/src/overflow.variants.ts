@@ -1,4 +1,4 @@
-// Overflow recipes (ADR 0053): the named text and row policies as classes.
+// Overflow recipes: the named text and row policies as classes.
 import { tv, type VariantProps } from "./tv";
 
 /**

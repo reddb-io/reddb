@@ -3,7 +3,7 @@ import { typeRoleMerge } from "./type-roles";
 import { TONES, type Tone } from "./tone";
 
 /**
- * What a measurement means (ADR 0026): ink by default — a measurement is not
+ * What a measurement means: ink by default — a measurement is not
  * an action, so it does not spend the Brand red (DESIGN.md) — or the Feedback
  * Role a threshold reading carries. Shared with Progress and RadialProgress.
  */
@@ -48,5 +48,5 @@ export const meter = tv({
 
 export type MeterVariants = VariantProps<typeof meter>;
 export type MeterTone = Tone;
-/** The tones a Meter accepts: the shared vocabulary (ADR 0026). */
+/** The tones a Meter accepts: the shared vocabulary. */
 export const METER_TONES = TONES satisfies readonly MeterTone[];

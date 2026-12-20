@@ -1,5 +1,5 @@
 <!--
-  Canonical Data Visualization envelope (ADR 0065).
+  Canonical Data Visualization envelope.
   Spec-backed via `packages/catalogue/specs/data/viz-frame.spec.json` for 3-way
   Svelte × React × GPUI parity, with built-in analytical toolbar (Linear/Log/Norm,
   Chart/Table toggle, SVG/CSV export), Live/Paused stream pill, density-aware
@@ -7,7 +7,7 @@
 -->
 <script lang="ts">
   import { setContext, type Snippet } from "svelte";
-  import { CONTROL_SIZE_CONTEXT, LoadingIndicator, quietControl } from "@reddb-io/design-system/base";
+  import { CONTROL_SIZE_CONTEXT, Icon, LoadingIndicator, quietControl } from "@reddb-io/design-system/base";
   import { chartActionTarget } from "./internal/frame-control-classes";
   import { vizFrame, type VizFrameSurface } from "./viz-frame.variants";
   import {
@@ -111,7 +111,7 @@
     children,
   }: Props = $props();
 
-  // Caller-supplied toolbar and footer controls inherit compact `sm` chrome sizing (ADR 0054).
+  // Caller-supplied toolbar and footer controls inherit compact `sm` chrome sizing.
   setContext(CONTROL_SIZE_CONTEXT, "sm");
   const sync = useVizSync();
   let syncScale = $state<VizScaleMode>("linear");
@@ -343,7 +343,7 @@
               class: `${chartActionTarget} rounded-sm border border-muted bg-elevation-sunken-surface px-1.5 py-0.5 font-code text-caption leading-tight`,
             })}
           >
-            {isExpanded ? "×" : "⤢"}
+            {#if isExpanded}×{:else}<Icon icon="maximize" size="xs" />{/if}
           </button>
         {/if}
       </div>
@@ -362,15 +362,15 @@
           <table class="w-full border-collapse text-left text-caption numeric">
             <thead class="sticky top-0 bg-elevation-raised-surface text-ink-muted">
               <tr>
-                <th class="border-b border-muted px-2.5 py-1.5 font-medium">Label</th>
+                <th class="border-b border-b-transparent px-2.5 py-1.5 relative after:pointer-events-none after:absolute after:inset-x-0 after:bottom-0 after:h-px after:bg-muted font-medium">Label</th>
                 {#each tableColumns as col}
-                  <th class="border-b border-muted px-2.5 py-1.5 text-right font-medium">{col}</th>
+                  <th class="border-b border-b-transparent px-2.5 py-1.5 relative after:pointer-events-none after:absolute after:inset-x-0 after:bottom-0 after:h-px after:bg-muted text-right font-medium">{col}</th>
                 {/each}
               </tr>
             </thead>
             <tbody>
               {#each tableRows as row}
-                <tr class="border-b border-muted/60 last:border-b-0 hover:bg-state-hover">
+                <tr class="border-b border-muted last:border-b-0 hover:bg-state-hover">
                   <td class="px-2.5 py-1 font-medium text-foreground">{row.label}</td>
                   {#each tableColumns as col}
                     <td class="px-2.5 py-1 text-right font-code text-ink-muted">

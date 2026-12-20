@@ -1,4 +1,4 @@
-// Structured Data (ADR 0028): the JSON-LD a page hands to search engines.
+// Structured Data: the JSON-LD a page hands to search engines.
 //
 // Base carries only what a Base component needs to emit its own entity — the
 // safe serializer and the BreadcrumbList builder Breadcrumbs uses — because a

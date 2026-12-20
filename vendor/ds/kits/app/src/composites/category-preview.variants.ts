@@ -12,7 +12,7 @@ export const categoryPreview = tv({
     media: "overflow-hidden rounded-lg bg-muted",
     content: "flex min-w-0 flex-col gap-[var(--reddb-spatial-gap-sm)] pt-[var(--reddb-spatial-inset-sm)]",
     // The destination's name reads in the Theme's `heading` role, through the
-    // Base Heading (ADR 0025).
+    // Base Heading.
     name: "",
     description: "text-body text-ink-muted",
   },

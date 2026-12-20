@@ -14,21 +14,25 @@
   import type { HTMLAnchorAttributes, HTMLButtonAttributes } from "svelte/elements";
   import {
     button,
+    buttonDone,
     buttonSpinner,
     type ButtonSize,
     type ButtonTone,
     type ButtonVariant,
   } from "./button.variants";
   import { checkButtonName } from "./a11y";
-  import { CONTROL_SIZE_CONTEXT, resolveControlSize, type ControlSize } from "./core/control-size";
+  import { CONTROL_SIZE_CONTEXT, buttonStep, resolveControlSize, type ControlSize } from "./core/control-size";
+  import { INPUT_GROUP_CONTEXT, groupPartClass, type InputGroupContext } from "./core/input-group";
   import type { BuiltinIconName } from "./core/icon";
   import BuiltinIcon from "./internal/BuiltinIcon.svelte";
   import { safeRel } from "./core/link";
+  import { getQuietDefaults } from "./quiet-defaults";
+  import { isQuiet, buttonDefaultVariant } from "./core/quiet-defaults";
 
   interface Common {
-    /** Emphasis. Defaults to `secondary`; choose `primary` for the leading action. */
+    /** Emphasis. Defaults to `secondary`, or `text` at `xs` and below inside an `AppearanceRegion` at Tiny in the Application Theme; choose `primary` for the leading action. */
     variant?: ButtonVariant;
-    /** What the action means: the shared tone vocabulary (ADR 0026). Defaults to `neutral`. */
+    /** What the action means: the shared tone vocabulary. Defaults to `neutral`. */
     tone?: ButtonTone;
     /** Control height and padding. Inherits enclosing Card/Toolbar size (`sm`), or defaults to `md`. */
     size?: ButtonSize;
@@ -36,6 +40,8 @@
     icon?: BuiltinIconName;
     /** Waiting state: keep the label, show a spinner, and become inert. */
     loading?: boolean;
+    /** Finished state: the spinner or `icon` becomes a check that pops in and draws itself. Change the label too (`Copied`, `Saved`) so it is announced, and clear `done` after a moment. Ignored while `loading`. */
+    done?: boolean;
     /** Full width, for a control that should fill its column. */
     block?: boolean;
     /** Out of action, using the native state available to each element. */
@@ -58,11 +64,12 @@
   type Props = ButtonMode | AnchorMode;
 
   const {
-    variant = "secondary",
+    variant: ownVariant,
     tone,
     size,
     icon,
     loading = false,
+    done = false,
     block = false,
     disabled = false,
     href,
@@ -83,7 +90,12 @@
   });
 
   const groupSize = getContext<ControlSize | undefined>(CONTROL_SIZE_CONTEXT);
-  const resolvedSize = $derived(resolveControlSize(size, groupSize));
+  // Inside an InputGroup the Button is the action: the group's step, joined to the field.
+  const inputGroup = getContext<InputGroupContext | undefined>(INPUT_GROUP_CONTEXT);
+  const resolvedSize = $derived(inputGroup ? (size ?? buttonStep(inputGroup.size)) : resolveControlSize(size, groupSize));
+  const quietRegion = getQuietDefaults();
+  const variant = $derived(ownVariant ?? buttonDefaultVariant(isQuiet(quietRegion), resolvedSize));
+  const partClass = $derived(groupPartClass(inputGroup?.action, className));
   const tag = $derived(href !== undefined ? "a" : "button");
   const inert = $derived(disabled || loading);
   const spinner = $derived(buttonSpinner({ size: resolvedSize }));
@@ -102,6 +114,8 @@
       <circle class={spinner.track()} cx="12" cy="12" r="9" stroke-width="3" />
       <path class={spinner.head()} d="M21 12a9 9 0 0 0-9-9" stroke-width="3" stroke-linecap="round" />
     </svg>
+  {:else if done}
+    <BuiltinIcon icon="check" size="text" data-button-done aria-hidden="true" class={buttonDone()} />
   {:else if icon}
     <BuiltinIcon {icon} size="text" data-button-icon aria-hidden="true" class="size-[var(--reddb-glyph-size)] shrink-0" />
   {/if}
@@ -121,7 +135,7 @@
     {type}
     rel={anchorRel}
     tabindex={inert ? -1 : tabindex}
-    class={button({ variant, tone: tone ?? "neutral", size: resolvedSize, block, class: className })}
+    class={button({ variant, tone: tone ?? "neutral", size: resolvedSize, block, class: partClass })}
     aria-busy={loading ? "true" : rest["aria-busy"]}
     aria-disabled={inert ? "true" : rest["aria-disabled"]}
   >
@@ -134,7 +148,7 @@
     type={(type as "button" | "reset" | "submit" | undefined) ?? "button"}
     disabled={inert}
     {tabindex}
-    class={button({ variant, tone: tone ?? "neutral", size: resolvedSize, block, class: className })}
+    class={button({ variant, tone: tone ?? "neutral", size: resolvedSize, block, class: partClass })}
     aria-busy={loading ? "true" : rest["aria-busy"]}
   >
     {@render inner()}

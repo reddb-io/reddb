@@ -1,4 +1,4 @@
-// Prose: rendered long-form HTML on the Theme's type roles (ADR 0025, 0027).
+// Prose: rendered long-form HTML on the Theme's type roles.
 //
 // Prose styles the elements a Markdown renderer emits — the full CommonMark
 // and GFM set — from the outside, through descendant variants. Every selector
@@ -14,19 +14,19 @@
 //     Theme decides the sizes, so a Marketing island reads larger with no prop.
 //   - Running copy is the body role in ink; captions, footnotes and table
 //     captions the caption role in secondary ink (`ink-muted`, never `muted`).
-//   - Links are ink with a persistent underline (WCAG 1.4.1, ADR 0023) that
+//   - Links are ink with a persistent underline (WCAG 1.4.1) that
 //     thickens on hover, and draw the ink focus outline.
 //   - Lists keep visible markers at every depth (disc, circle, square;
 //     decimal, lower-alpha, lower-roman), and a GFM task item trades its
 //     marker for its checkbox.
 //
-// Vertical rhythm is Density's layout tier (ADR 0024): blocks sit
+// Vertical rhythm is Density's layout tier: blocks sit
 // `layout-gap-sm` apart, a heading opens `layout-gap-lg` (h1, h2) or
 // `layout-gap-md` (h3–h6) above itself, and the component tier spaces list
 // items and the parts inside a block. Horizontal indents are typographic
 // (`em`), because a marker's room is a glyph width, not a Density step.
 //
-// The measure is the reading width, on DS-named container widths (ADR 0021):
+// The measure is the reading width, on DS-named container widths:
 // `prose` (65ch of the current body size, the default), `content` or `full`.
 import { tv, type VariantProps } from "./tv";
 import { typeRoleMerge } from "./type-roles";
@@ -35,8 +35,13 @@ const FLOW = [
   // Blocks: one layout step apart, nothing above the first.
   "[:where(&)>*+*]:mt-[var(--reddb-spatial-layout-gap-sm)]",
   "[:where(&)>:first-child]:mt-0",
-  // Blocks nested in a container element keep the same rhythm inside it.
-  "[:where(&)_:is(blockquote,details,figure,[data-footnotes])>*+*]:mt-[var(--reddb-spatial-layout-gap-sm)]",
+  // Blocks nested in a container element keep the same rhythm inside it. These
+  // reach any child, a Kit component's parts included, so they weigh no more
+  // than an element: the footnotes' attribute sits in `:where()`, because
+  // inside `:is()` it would lift the rule to a class's weight and override the
+  // component's own margin (a Blockquote's attribution, say).
+  "[:where(&)_:is(blockquote,details,figure)>*+*]:mt-[var(--reddb-spatial-layout-gap-sm)]",
+  "[:where(&)_:where([data-footnotes])>*+*]:mt-[var(--reddb-spatial-layout-gap-sm)]",
   // List items and the paragraphs or lists inside one: the component tier.
   "[:where(&)_li+li]:mt-[var(--reddb-spatial-gap-md)]",
   "[:where(&)_li>*+*]:mt-[var(--reddb-spatial-gap-md)]",
@@ -146,7 +151,9 @@ const BLOCKS = [
   "[:where(&)_img]:max-w-full",
   "[:where(&)_img]:h-auto",
   "[:where(&)_img]:rounded-md",
-  "[:where(&)_figcaption]:mt-[var(--reddb-spatial-gap-md)]",
+  // A caption belongs to its figure, at the component tier: `figure>` outweighs
+  // the nested-block rhythm above, whatever order the two are emitted in.
+  "[:where(&)_figure>figcaption]:mt-[var(--reddb-spatial-gap-md)]",
   "[:where(&)_figcaption]:text-caption",
   "[:where(&)_figcaption]:text-ink-muted",
   // Disclosure: a quiet bordered box whose summary is the control.
