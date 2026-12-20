@@ -201,6 +201,29 @@ impl QueueWaitRegistry {
         slot.notify.notify_waiters();
     }
 
+    /// Wake every parked waiter for `queue` across all scopes without
+    /// allocating new slots for unwatched queues. Used when a replicated
+    /// `QueueMessage` insert (or mirrored `QUEUE GROUP SEEK`) commits on a
+    /// cluster mirror, eliminating the remote poll-tick delay on non-owner
+    /// `QueueSubscribe` and `QUEUE READ ... WAIT` streams.
+    pub fn notify_queue_all_scopes(&self, queue: &str) {
+        let matching: Vec<Arc<Slot>> = {
+            let slots = self.slots.lock();
+            slots
+                .iter()
+                .filter(|((_, q), _)| q == queue)
+                .map(|(_, slot)| Arc::clone(slot))
+                .collect()
+        };
+        for slot in matching {
+            let mut guard = slot.state.lock();
+            *guard = guard.wrapping_add(1);
+            drop(guard);
+            slot.cond.notify_all();
+            slot.notify.notify_waiters();
+        }
+    }
+
     /// Shutdown drain: set the cancellation flag and wake every slot's
     /// condvar so parked waiters return `Cancelled` immediately.
     pub fn cancel_all(&self) {
@@ -498,5 +521,38 @@ mod tests {
         for h in handles {
             assert_eq!(h.join().unwrap(), WaitOutcome::Woken);
         }
+    }
+
+    #[tokio::test]
+    async fn notify_queue_all_scopes_wakes_matching_scopes_without_allocating_unwatched() {
+        let reg = Arc::new(QueueWaitRegistry::new());
+        // Calling on an unwatched queue must be a zero-allocation no-op.
+        reg.notify_queue_all_scopes("unwatched_q");
+        assert!(
+            reg.slots.lock().is_empty(),
+            "unwatched queue notify must not allocate a slot"
+        );
+
+        let w_default = reg.async_waiter("", "orders");
+        let w_tenant = reg.async_waiter("tenant-a", "orders");
+        let w_other = reg.async_waiter("", "other_q");
+
+        reg.notify_queue_all_scopes("orders");
+
+        assert_eq!(
+            reg.wait_until_async(&w_default, Instant::now() + Duration::from_secs(1))
+                .await,
+            WaitOutcome::Woken
+        );
+        assert_eq!(
+            reg.wait_until_async(&w_tenant, Instant::now() + Duration::from_secs(1))
+                .await,
+            WaitOutcome::Woken
+        );
+        assert_eq!(
+            reg.wait_until_async(&w_other, Instant::now() + Duration::from_millis(25))
+                .await,
+            WaitOutcome::Timeout
+        );
     }
 }

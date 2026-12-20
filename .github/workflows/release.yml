@@ -1567,13 +1567,50 @@ jobs:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           VERSION: ${{ needs.plan.outputs.package_version }}
         run: |
+          set -euo pipefail
           archive="reddb-io-browser-$VERSION.tgz"
           integrity="sha512-$(openssl dgst -sha512 -binary "$archive" | openssl base64 -A)"
           tag=latest
           if [[ "$VERSION" == *-* ]]; then tag=next; fi
-          npm publish "$archive" --tag "$tag" --access public --provenance
-          for attempt in $(seq 1 30); do
-            if [[ "$(npm view "@reddb-io/browser@$VERSION" dist.integrity --prefer-online)" == "$integrity" ]]; then
+
+          cache_root="$(mktemp -d)"
+          trap 'rm -rf "$cache_root"' EXIT
+
+          # Re-runs must not fail when an earlier attempt already published this
+          # version (for example after transient npm CDN propagation lag).
+          precheck_cache="$cache_root/precheck"
+          mkdir -p "$precheck_cache"
+          existing_integrity="$(npm view "@reddb-io/browser@$VERSION" dist.integrity --prefer-online --fetch-retries=0 --cache "$precheck_cache" 2>/dev/null || true)"
+          rm -rf "$precheck_cache"
+          if [[ -n "$existing_integrity" ]]; then
+            if [[ "$existing_integrity" == "$integrity" ]]; then
+              echo "==> @reddb-io/browser@$VERSION already published with matching integrity — skipping"
+              exit 0
+            fi
+            echo "::error::@reddb-io/browser@$VERSION is already published with mismatched integrity ($existing_integrity != $integrity)"
+            exit 1
+          fi
+
+          if ! publish_out="$(npm publish "$archive" --tag "$tag" --access public --provenance 2>&1)"; then
+            echo "$publish_out"
+            if echo "$publish_out" | grep -qiE "E409|EPUBLISHCONFLICT|previously published|previously staged|cannot publish over"; then
+              echo "==> @reddb-io/browser@$VERSION already staged/published on npm — verifying registry integrity"
+            else
+              exit 1
+            fi
+          else
+            echo "$publish_out"
+          fi
+
+          # Use a fresh per-attempt npm cache dir so a stale/negative packument
+          # response never masks CDN propagation across retries (up to 10 min).
+          for attempt in $(seq 1 60); do
+            attempt_cache="$cache_root/attempt-$attempt"
+            mkdir -p "$attempt_cache"
+            reg_integrity="$(npm view "@reddb-io/browser@$VERSION" dist.integrity --prefer-online --fetch-retries=0 --cache "$attempt_cache" 2>/dev/null || true)"
+            rm -rf "$attempt_cache"
+            if [[ "$reg_integrity" == "$integrity" ]]; then
+              echo "==> Verified @reddb-io/browser@$VERSION integrity on attempt $attempt"
               exit 0
             fi
             sleep 10

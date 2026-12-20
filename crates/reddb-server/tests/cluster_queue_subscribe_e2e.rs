@@ -698,3 +698,126 @@ async fn cluster_fanout_group_create_and_seek_replicates_across_all_nodes() {
         node.kill();
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cluster_mirror_replication_wakes_non_owner_queue_wait_registry_without_poll_tick() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let nodes = boot_three_node_cluster(dir.path()).await;
+
+    let mut target_queue = None;
+    let mut non_owner_idx = 0usize;
+    let mut owner_idx = 0usize;
+    for i in 0..12 {
+        let qname = format!("cq_mwake_{i}");
+        let rt0 = nodes[0].runtime.clone();
+        let create_sql = format!("CREATE QUEUE {qname} FANOUT LEASE_DURABILITY VOLATILE");
+        let group_sql = format!("QUEUE GROUP CREATE {qname} workers");
+        tokio::task::spawn_blocking(move || {
+            exec_sql(&rt0, &create_sql).expect("create queue");
+            exec_sql(&rt0, &group_sql).expect("create group");
+        })
+        .await
+        .expect("join ddl");
+
+        let catalog = nodes[0].coordinator.catalog_snapshot();
+        let coll_id = CollectionId::new(&qname).expect("collection id");
+        if let Some(range) = catalog.route_shard_key(&coll_id, qname.as_bytes()) {
+            let owner_str = range.owner().as_str();
+            if let Some(idx) = nodes
+                .iter()
+                .position(|n| owner_str == n.node_id || owner_str == format!("CN={}", n.node_id))
+            {
+                owner_idx = idx;
+                non_owner_idx = (idx + 1) % nodes.len();
+                target_queue = Some(qname);
+                break;
+            }
+        }
+    }
+    let queue_name = target_queue.expect("cluster must route queue to a known owner");
+    assert_ne!(non_owner_idx, owner_idx);
+
+    let mirror_registry = nodes[non_owner_idx].runtime.queue_wait_registry();
+
+    // 1. Register waiter on the NON-OWNER mirror, then push directly on the OWNER.
+    // ReplicateRangeStream mirror commit must fire `WaitOutcome::Woken` immediately
+    // with zero reliance on `clustered_wait_poll_interval`.
+    let push_waiter = mirror_registry.async_waiter("", &queue_name);
+    let owner_rt = nodes[owner_idx].runtime.clone();
+    let push_sql = format!("QUEUE PUSH {queue_name} 'instant-mirror-wake'");
+    tokio::task::spawn_blocking(move || {
+        exec_sql(&owner_rt, &push_sql).expect("owner push");
+    })
+    .await
+    .expect("join push");
+
+    let push_outcome = mirror_registry
+        .wait_until_async(&push_waiter, Instant::now() + Duration::from_secs(2))
+        .await;
+    assert_eq!(
+        format!("{push_outcome:?}"),
+        "Woken",
+        "replicated queue_message Insert on cluster mirror must immediately wake non-owner waiters"
+    );
+
+    // 2. Claim + ACK on the owner must NOT spuriously wake non-owner waiters.
+    let ack_waiter = mirror_registry.async_waiter("", &queue_name);
+    let owner_rt2 = nodes[owner_idx].runtime.clone();
+    let q_claim = queue_name.clone();
+    tokio::task::spawn_blocking(move || {
+        let claimed = exec_sql(
+            &owner_rt2,
+            &format!("QUEUE READ {q_claim} GROUP workers CONSUMER c0 COUNT 1"),
+        )
+        .expect("owner claim");
+        assert_eq!(claimed.result.records.len(), 1);
+        let msg_id = match claimed.result.records[0]
+            .get("id")
+            .or_else(|| claimed.result.records[0].get("message_id"))
+        {
+            Some(Value::Text(s)) => format!("'{}'", s.trim_matches('\'')),
+            Some(Value::UnsignedInteger(u)) => format!("'{u}'"),
+            Some(Value::Integer(i)) => format!("'{i}'"),
+            other => panic!("unexpected claimed message id: {other:?}"),
+        };
+        exec_sql(
+            &owner_rt2,
+            &format!("QUEUE ACK {q_claim} BATCH GROUP workers ({msg_id})"),
+        )
+        .expect("owner ack");
+    })
+    .await
+    .expect("join claim+ack");
+
+    let ack_outcome = mirror_registry
+        .wait_until_async(&ack_waiter, Instant::now() + Duration::from_millis(80))
+        .await;
+    assert_eq!(
+        format!("{ack_outcome:?}"),
+        "Timeout",
+        "claim/ack mutations must not trigger spurious wake storms on cluster mirrors"
+    );
+
+    // 3. Replicated `QUEUE GROUP SEEK` DDL sync must also wake parked non-owner waiters.
+    let seek_waiter = mirror_registry.async_waiter("", &queue_name);
+    let owner_rt3 = nodes[owner_idx].runtime.clone();
+    let seek_sql = format!("QUEUE GROUP SEEK {queue_name} workers TO EARLIEST");
+    tokio::task::spawn_blocking(move || {
+        exec_sql(&owner_rt3, &seek_sql).expect("owner group seek");
+    })
+    .await
+    .expect("join seek");
+
+    let seek_outcome = mirror_registry
+        .wait_until_async(&seek_waiter, Instant::now() + Duration::from_secs(2))
+        .await;
+    assert_eq!(
+        format!("{seek_outcome:?}"),
+        "Woken",
+        "mirrored QUEUE GROUP SEEK must immediately wake parked non-owner waiters"
+    );
+
+    for node in nodes {
+        node.kill();
+    }
+}

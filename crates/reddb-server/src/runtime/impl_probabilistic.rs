@@ -443,43 +443,48 @@ impl RedDBRuntime {
     /// Synchronize replica / hot-mirror in-memory auxiliary state and collection
     /// contracts whenever logical replication or cluster mirroring applies a
     /// `Config`, `Queue`, `HLL`, `Sketch`, or `Filter` record.
+    ///
+    /// Returns `true` when the replicated record is a newly inserted
+    /// `QueueMessage` so cluster mirrors can immediately wake parked
+    /// `QueueSubscribe` / `QUEUE READ ... WAIT` consumers without waiting for
+    /// the remote poll tick.
     pub(crate) fn sync_replicated_aux_state(
         &self,
         collection: &str,
         entity_id: u64,
         entity_kind: &str,
         operation: crate::replication::cdc::ChangeOperation,
-    ) {
+    ) -> bool {
         if operation == crate::replication::cdc::ChangeOperation::Delete {
-            return;
+            return false;
         }
         if entity_kind == "config_row" {
             let _ = self.ensure_config_collection(collection);
-            return;
+            return false;
         }
         if entity_kind == "queue_meta" || collection == super::queue_storage_index::META_COLLECTION
         {
             self.sync_replicated_queue_meta(entity_id);
-            return;
+            return false;
         }
         if entity_kind == "queue_message" {
             self.ensure_replicated_queue_contract(collection);
-            return;
+            return operation == crate::replication::cdc::ChangeOperation::Insert;
         }
         let store = self.inner.db.snapshot().store();
         let Some(entity) = store.get(collection, EntityId::new(entity_id)) else {
-            return;
+            return false;
         };
         if matches!(&entity.data, EntityData::QueueMessage(_)) {
             self.ensure_replicated_queue_contract(collection);
-            return;
+            return operation == crate::replication::cdc::ChangeOperation::Insert;
         }
         let EntityData::Row(row) = &entity.data else {
-            return;
+            return false;
         };
         if collection == "red.config" {
             let Some(Value::Text(key)) = row.get_field("key") else {
-                return;
+                return false;
             };
             let (kind, encoded_name) = if let Some(rest) = key.strip_prefix(PROB_HLL_STATE_PREFIX) {
                 ("hll", rest)
@@ -488,13 +493,13 @@ impl RedDBRuntime {
             } else if let Some(rest) = key.strip_prefix(PROB_FILTER_STATE_PREFIX) {
                 ("filter", rest)
             } else {
-                return;
+                return false;
             };
             let Some(name) = hex::decode(encoded_name)
                 .ok()
                 .and_then(|bytes| String::from_utf8(bytes).ok())
             else {
-                return;
+                return false;
             };
             match row.get_field("value") {
                 Some(Value::Blob(bytes)) => {
@@ -503,7 +508,7 @@ impl RedDBRuntime {
                 Some(Value::Null) => self.install_probabilistic_state(kind, &name, None),
                 _ => {}
             }
-            return;
+            return false;
         }
         if let Some(Value::Text(kind)) = row.get_field(PROB_STATE_KIND_FIELD) {
             let sketch_name = match row.get_field("key") {
@@ -519,7 +524,7 @@ impl RedDBRuntime {
                 }
                 _ => {}
             }
-            return;
+            return false;
         }
         if row.get_field("key").is_some()
             && row.get_field("version").is_some()
@@ -529,6 +534,7 @@ impl RedDBRuntime {
         {
             let _ = self.ensure_config_collection(collection);
         }
+        false
     }
 
     fn latest_probabilistic_state_entries(
