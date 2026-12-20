@@ -189,16 +189,36 @@ pub fn set_paged_page_free_end(page: &mut [u8; PAGED_PAGE_SIZE], offset: u16) {
     write_u16(page, 6, offset).expect("paged page has header");
 }
 
+/// Byte offset of the 4-byte CRC32 checksum field in a paged page header.
+pub const PAGED_PAGE_CHECKSUM_OFFSET: usize = 28;
+
+/// Byte width of the CRC32 checksum field in a paged page header.
+pub const PAGED_PAGE_CHECKSUM_SIZE: usize = 4;
+
 pub fn paged_page_checksum(page: &[u8; PAGED_PAGE_SIZE]) -> u32 {
-    read_u32(page, 28).expect("paged page has header")
+    read_u32(page, PAGED_PAGE_CHECKSUM_OFFSET).expect("paged page has header")
 }
 
 pub fn clear_paged_page_checksum(page: &mut [u8; PAGED_PAGE_SIZE]) {
-    write_u32(page, 28, 0).expect("paged page has header");
+    write_u32(page, PAGED_PAGE_CHECKSUM_OFFSET, 0).expect("paged page has header");
 }
 
 pub fn set_paged_page_checksum(page: &mut [u8; PAGED_PAGE_SIZE], checksum: u32) {
-    write_u32(page, 28, checksum).expect("paged page has header");
+    write_u32(page, PAGED_PAGE_CHECKSUM_OFFSET, checksum).expect("paged page has header");
+}
+
+/// Return a 32-byte header copy with the checksum field zeroed alongside the
+/// borrowed page tail so callers can stream CRC32 verification without cloning
+/// the full 16 KiB page buffer (`M-15` Slice 0).
+#[inline]
+pub fn paged_page_checksum_parts(
+    page: &[u8; PAGED_PAGE_SIZE],
+) -> ([u8; PAGED_PAGE_HEADER_SIZE], &[u8]) {
+    let mut header = [0u8; PAGED_PAGE_HEADER_SIZE];
+    header.copy_from_slice(&page[..PAGED_PAGE_HEADER_SIZE]);
+    header[PAGED_PAGE_CHECKSUM_OFFSET..PAGED_PAGE_CHECKSUM_OFFSET + PAGED_PAGE_CHECKSUM_SIZE]
+        .fill(0);
+    (header, &page[PAGED_PAGE_HEADER_SIZE..])
 }
 
 pub fn paged_cell_pointer_offset(index: usize) -> Option<usize> {

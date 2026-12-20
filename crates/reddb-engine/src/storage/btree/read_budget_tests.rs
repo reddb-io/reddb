@@ -55,6 +55,10 @@ impl PageStore for PublishingPages {
     fn page_count(&self) -> Result<u32, PagerError> {
         Ok(self.next.load(AtomicOrdering::Relaxed) + 1)
     }
+
+    fn enable_deferred_reclamation(&self) -> Result<(), PagerError> {
+        Ok(())
+    }
 }
 
 fn noise(length: usize) -> Vec<u8> {
@@ -1651,4 +1655,138 @@ fn legacy_state_fuzz_repairs_without_losing_keys_or_pages() {
             legacy_state_fuzz(seed.wrapping_mul(0xA24B_AED4_963E_E407), ops, 12, stale);
         }
     }
+}
+
+#[test]
+fn m15_read_only_descent_reuses_single_leaf_on_ordinary_and_verified_trees() {
+    // 1. Ordinary 2-level immutable tree: every point lookup (`get`,
+    // `get_with_budget`, `SortedProbe::get`, `cursor_seek`) reads 2 pages
+    // (root + leaf) instead of 3 (root + leaf + duplicate leaf).
+    let pages = Arc::new(PublishingPages::default());
+    let tree = BTree::new(Arc::clone(&pages));
+    const KEYS: u64 = 1_536;
+    let payload = vec![0xA5u8; 96];
+    let entries: Vec<(Vec<u8>, Vec<u8>)> = (0..KEYS)
+        .map(|k| ((k * 2).to_be_bytes().to_vec(), payload.clone()))
+        .collect();
+    tree.bulk_insert_sorted(&entries).expect("bulk load");
+    assert_eq!(tree_depth(&pages, &tree), 2, "expected 2-level tree");
+
+    pages.reads.store(0, AtomicOrdering::Relaxed);
+    for k in 0..KEYS {
+        let key = (k * 2).to_be_bytes();
+        assert_eq!(tree.get(&key).expect("get"), Some(payload.clone()));
+    }
+    assert_eq!(
+        pages.reads.load(AtomicOrdering::Relaxed),
+        (KEYS as usize) * 2,
+        "2-level ordinary BTree::get must fetch exactly 2 pages per lookup (no duplicate leaf fetch)"
+    );
+
+    // Absent & boundary keys also perform exactly 2 reads per lookup.
+    pages.reads.store(0, AtomicOrdering::Relaxed);
+    for absent in [1u64, 513, KEYS * 2 + 1, u64::MAX] {
+        assert_eq!(tree.get(&absent.to_be_bytes()).expect("absent"), None);
+    }
+    assert_eq!(pages.reads.load(AtomicOrdering::Relaxed), 8);
+
+    // Read budget enforcement on oversized value stays exact.
+    let small_budget = tree.get_with_budget(&0u64.to_be_bytes(), 16);
+    assert!(matches!(
+        small_budget,
+        Err(BTreeError::ReadLimitExceeded {
+            limit_bytes: 16,
+            ..
+        })
+    ));
+
+    // `cursor_seek` also avoids the duplicate leaf read on initial descent.
+    pages.reads.store(0, AtomicOrdering::Relaxed);
+    let _cursor = tree.cursor_seek(&500u64.to_be_bytes()).expect("seek");
+    assert_eq!(
+        pages.reads.load(AtomicOrdering::Relaxed),
+        2,
+        "2-level cursor_seek must fetch root + leaf once"
+    );
+
+    // `SortedProbe::get` (via `leaf_for`) also avoids duplicate leaf reads.
+    pages.reads.store(0, AtomicOrdering::Relaxed);
+    {
+        let mut probe = tree.sorted_probe();
+        assert_eq!(
+            probe
+                .get(&0u64.to_be_bytes(), usize::MAX)
+                .expect("sorted probe first"),
+            Some(payload.clone())
+        );
+    }
+    assert_eq!(
+        pages.reads.load(AtomicOrdering::Relaxed),
+        2,
+        "2-level SortedProbe::get must fetch root + leaf once"
+    );
+
+    // 2. Verified (BLAKE3 page-proof) 2-level immutable tree:
+    // Reusing the verified leaf drops logical page fetches per lookup by 1
+    // while rejecting any tampered root or leaf page immediately.
+    let v_pages = Arc::new(PublishingPages::default());
+    let writer_tree = BTree::new_verified(Arc::clone(&v_pages)).expect("verified tree");
+    writer_tree
+        .bulk_insert_sorted(&entries)
+        .expect("verified bulk load");
+    let (v_root, v_proof) = writer_tree
+        .seal_page_proofs()
+        .expect("seal proofs")
+        .expect("proof root");
+    let verified =
+        BTree::with_verified_root(Arc::clone(&v_pages), v_root, v_proof).expect("open verified");
+    assert_eq!(tree_depth(&v_pages, &verified), 2);
+
+    // Warm proof metadata across all leaves once, then measure exact page reads per point lookup.
+    for k in 0..KEYS {
+        assert_eq!(
+            verified.get(&(k * 2).to_be_bytes()).expect("warm"),
+            Some(payload.clone())
+        );
+    }
+    v_pages.reads.store(0, AtomicOrdering::Relaxed);
+    for k in 0..KEYS {
+        let key = (k * 2).to_be_bytes();
+        assert_eq!(
+            verified.get(&key).expect("verified get"),
+            Some(payload.clone())
+        );
+    }
+    assert_eq!(
+        v_pages.reads.load(AtomicOrdering::Relaxed),
+        (KEYS as usize) * 2,
+        "2-level verified BTree::get must verify and read each leaf once (2 reads/lookup)"
+    );
+
+    // Corrupting the root page in the underlying PageStore must still be rejected.
+    {
+        let mut guard = v_pages.pages.lock().expect("lock pages");
+        let root_page = guard.get_mut(&v_root).expect("root exists");
+        root_page.as_bytes_mut()[64] ^= 0xFF;
+        root_page.update_checksum();
+    }
+    assert!(
+        verified.get(&0u64.to_be_bytes()).is_err(),
+        "tampered root page must still fail page-proof verification"
+    );
+}
+
+#[test]
+fn m15_find_leaf_page_rejects_corrupt_interior_cycle() {
+    let pages = Arc::new(PublishingPages::default());
+    let mut interior = Page::new(PageType::BTreeInterior, 1);
+    write_interior_entries(&mut interior, &[b"m".to_vec()], &[1, 1]).expect("self cycle");
+    interior.update_checksum();
+    pages.write_page(1, interior).expect("store cycle root");
+
+    let tree = BTree::with_root(Arc::clone(&pages), 1);
+    let err = tree
+        .get(b"a")
+        .expect_err("corrupt interior cycle must be rejected");
+    assert!(matches!(err, BTreeError::Corrupted(_)));
 }

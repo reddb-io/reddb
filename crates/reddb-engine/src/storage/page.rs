@@ -900,4 +900,62 @@ mod tests {
         // free_end should decrease (cell content added)
         assert!(after_end < initial_end);
     }
+
+    #[test]
+    fn zero_scratch_verify_checksum_matches_full_copy_and_rejects_every_single_bit_flip() {
+        let mut state: u64 = 0x517c_c1b7_2722_0a95;
+        let mut next_byte = || -> u8 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 24) as u8
+        };
+
+        // Check parity with full-copy CRC across 64 populated pages.
+        for page_id in 1..=64u32 {
+            let mut page = Page::new(PageType::BTreeLeaf, page_id);
+            page.set_lsn(u64::from(page_id) * 97 + 13);
+            for slot in 0..8u32 {
+                let key = format!("k-{page_id:03}-{slot:02}");
+                let val: Vec<u8> = (0..64).map(|_| next_byte()).collect();
+                page.insert_cell(key.as_bytes(), &val).expect("insert cell");
+            }
+            page.update_checksum();
+
+            let mut full_copy = *page.as_bytes();
+            reddb_file::clear_paged_page_checksum(&mut full_copy);
+            assert_eq!(
+                reddb_file::paged_page_checksum(page.as_bytes()),
+                crc32(&full_copy)
+            );
+            page.verify_checksum().expect("valid populated page");
+        }
+
+        // Flip one bit at EVERY single byte offset (0..PAGE_SIZE = 16,384) —
+        // covering header fields, the 4 checksum bytes themselves, and the tail.
+        let mut page = Page::new(PageType::BTreeLeaf, 42);
+        page.set_lsn(0x0123_4567_89ab_cdef);
+        for slot in 0..32u32 {
+            let key = format!("key-{slot:04}");
+            let val: Vec<u8> = (0..128).map(|_| next_byte()).collect();
+            page.insert_cell(key.as_bytes(), &val).expect("insert cell");
+        }
+        page.update_checksum();
+        page.verify_checksum().expect("uncorrupted baseline page");
+
+        for offset in 0..PAGE_SIZE {
+            let mask = 1u8 << (offset & 7);
+            page.as_bytes_mut()[offset] ^= mask;
+            assert!(
+                matches!(
+                    page.verify_checksum(),
+                    Err(PageError::ChecksumMismatch { .. })
+                ),
+                "single-bit flip at byte offset {offset} must fail verify_checksum"
+            );
+            page.as_bytes_mut()[offset] ^= mask;
+        }
+        page.verify_checksum()
+            .expect("restored page must pass verify_checksum");
+    }
 }

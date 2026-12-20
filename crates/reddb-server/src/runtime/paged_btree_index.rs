@@ -3298,8 +3298,13 @@ mod tests {
             )
             .expect("resident row");
         // A running store has its result-cache format fenced; the first
-        // statement fences it.
-        ids(&runtime, "SELECT id FROM ordered_rows WHERE id = 1");
+        // cache-eligible statement fences it (single-PK `WHERE id = 1` uses
+        // the zero-cache literal point-lookup fast path, so warm up with a
+        // range query).
+        ids(
+            &runtime,
+            "SELECT id FROM ordered_rows WHERE id BETWEEN 1 AND 1",
+        );
         assert!(runtime.db().store().result_cache_format_fenced());
         let (held, wait_held) = std::sync::mpsc::channel();
         let (release, wait_release) = std::sync::mpsc::channel::<()>();
