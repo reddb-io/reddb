@@ -89,7 +89,7 @@ pub use types::{
 // crate. Workspace consumers (`reddb-server::rpc_stdio`, the `red`
 // bin's REPL launcher, the `red_client` bin) import these paths
 // directly.
-pub use bookmark_routing::{CausalReadOptions, QueryOptions, ReadConsistency};
+pub use bookmark_routing::{CausalFallback, CausalReadOptions, QueryOptions, ReadConsistency};
 pub use cluster_client::ClusterHttpClient;
 pub use cluster_redwire_client::ClusterRedWireClient;
 pub use connector::{
@@ -187,6 +187,25 @@ impl Reddb {
             ));
         }
         self.transport()?.query_with_options(sql, options).await
+    }
+
+    /// Parameterized query with explicit per-request read consistency options.
+    pub async fn query_with_params_and_options<P: IntoParams>(
+        &self,
+        sql: &str,
+        params: P,
+        options: QueryOptions,
+    ) -> Result<QueryResult> {
+        if sql.trim().is_empty() {
+            return Err(ClientError::new(
+                ErrorCode::InvalidArgument,
+                "query SQL must not be empty",
+            ));
+        }
+        let values = params.into_params();
+        self.transport()?
+            .query_with_params_and_options(sql, &values, options)
+            .await
     }
 
     /// Server result envelope, preserving nested JSON and integer precision for bindings.

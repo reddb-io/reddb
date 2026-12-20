@@ -184,6 +184,22 @@ pub trait BookmarkWaiter {
     fn poll(&mut self, target_addr: &str) -> u64;
 }
 
+/// Policy applied when a causal read's target replica cannot verify the
+/// requested bookmark within [`CausalReadOptions::deadline`] or becomes
+/// unavailable.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CausalFallback {
+    /// Fall back to another server-verified endpoint (a caught-up replica or
+    /// the primary) with `deadline = Duration::ZERO`. The fallback endpoint
+    /// still verifies `(term, commit_lsn)` server-side and fails closed if it
+    /// is behind the bookmark or on a different term.
+    #[default]
+    Primary,
+    /// Do not hop to a fallback endpoint on deadline expiry or replica
+    /// unavailability; return the error directly.
+    FailClosed,
+}
+
 /// Options for a causal read route.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CausalReadOptions {
@@ -192,8 +208,11 @@ pub struct CausalReadOptions {
     /// ahead of out-of-region replicas.
     pub preferred_region: Option<String>,
     /// Upper bound on how long to wait for the target to catch up
-    /// before falling back.
+    /// before applying [`Self::fallback`].
     pub deadline: Duration,
+    /// Fallback policy when the target replica misses `deadline` or becomes
+    /// unavailable.
+    pub fallback: CausalFallback,
 }
 
 /// Per-request read consistency level.
@@ -258,12 +277,26 @@ impl CausalReadOptions {
         Self {
             preferred_region: None,
             deadline,
+            fallback: CausalFallback::Primary,
         }
     }
 
     /// Prefer reads from `region`.
     pub fn prefer_region(mut self, region: impl Into<String>) -> Self {
         self.preferred_region = Some(region.into());
+        self
+    }
+
+    /// Set the explicit fallback policy for deadline expiry or replica failure.
+    pub fn with_fallback(mut self, fallback: CausalFallback) -> Self {
+        self.fallback = fallback;
+        self
+    }
+
+    /// Fail closed on deadline expiry or replica unavailability instead of
+    /// hopping to a fallback endpoint.
+    pub fn fail_closed_on_deadline(mut self) -> Self {
+        self.fallback = CausalFallback::FailClosed;
         self
     }
 }

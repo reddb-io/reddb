@@ -142,6 +142,9 @@ impl RedDb for MockServer {
     type StreamWalRecordsStream = ::core::pin::Pin<
         Box<dyn tokio_stream::Stream<Item = Result<WalStreamChunk, Status>> + Send + 'static>,
     >;
+    type StreamWalBidiStream = ::core::pin::Pin<
+        Box<dyn tokio_stream::Stream<Item = Result<WalStreamChunk, Status>> + Send + 'static>,
+    >;
 
     async fn kv_watch(
         &self,
@@ -167,6 +170,15 @@ impl RedDb for MockServer {
     ) -> Result<Response<Self::StreamWalRecordsStream>, Status> {
         Err(Status::unimplemented(
             "topology mock does not serve WAL records",
+        ))
+    }
+
+    async fn stream_wal_bidi(
+        &self,
+        _request: Request<tonic::Streaming<WalStreamBidiRequest>>,
+    ) -> Result<Response<Self::StreamWalBidiStream>, Status> {
+        Err(Status::unimplemented(
+            "topology mock does not serve bidi WAL records",
         ))
     }
 

@@ -28,8 +28,21 @@ pub(crate) trait Transport: std::fmt::Debug + Send + Sync {
     }
 
     async fn query_with_options(&self, sql: &str, options: QueryOptions) -> Result<QueryResult> {
+        self.query_with_params_and_options(sql, &[], options).await
+    }
+
+    async fn query_with_params_and_options(
+        &self,
+        sql: &str,
+        params: &[Value],
+        options: QueryOptions,
+    ) -> Result<QueryResult> {
         if matches!(options.consistency, ReadConsistency::Local) {
-            return self.query(sql).await;
+            return if params.is_empty() {
+                self.query(sql).await
+            } else {
+                self.query_with(sql, params).await
+            };
         }
         Err(consistency_unsupported(self.name(), &options.consistency))
     }
@@ -203,14 +216,25 @@ impl Transport for EmbeddedAdapter {
         self.0.query(sql)
     }
 
-    async fn query_with_options(&self, sql: &str, options: QueryOptions) -> Result<QueryResult> {
+    async fn query_with_params_and_options(
+        &self,
+        sql: &str,
+        params: &[Value],
+        options: QueryOptions,
+    ) -> Result<QueryResult> {
         match options.consistency {
             ReadConsistency::Causal { .. } => {
                 Err(consistency_unsupported(self.name(), &options.consistency))
             }
             ReadConsistency::Strong
             | ReadConsistency::BoundedStaleness { .. }
-            | ReadConsistency::Local => self.query(sql).await,
+            | ReadConsistency::Local => {
+                if params.is_empty() {
+                    self.query(sql).await
+                } else {
+                    self.query_with(sql, params).await
+                }
+            }
         }
     }
 
@@ -279,6 +303,17 @@ impl Transport for GrpcAdapter {
         self.0.query_with_options(sql, options).await
     }
 
+    async fn query_with_params_and_options(
+        &self,
+        sql: &str,
+        params: &[Value],
+        options: QueryOptions,
+    ) -> Result<QueryResult> {
+        self.0
+            .query_with_params_and_options(sql, params, options)
+            .await
+    }
+
     async fn query_with(&self, sql: &str, params: &[Value]) -> Result<QueryResult> {
         self.0.query_with(sql, params).await
     }
@@ -325,8 +360,13 @@ impl Transport for HttpAdapter {
         &self,
         sql: &str,
         params: &[Value],
-        _options: Option<QueryOptions>,
+        options: Option<QueryOptions>,
     ) -> Result<serde_json::Value> {
+        if let Some(options) = options {
+            if !matches!(options.consistency, ReadConsistency::Local) {
+                return Err(consistency_unsupported(self.name(), &options.consistency));
+            }
+        }
         self.0.query_json(sql, params).await
     }
     async fn topology(&self, protocol: &str) -> Result<Option<crate::topology::ClusterMembership>> {
@@ -403,8 +443,13 @@ impl Transport for RedWireAdapter {
         &self,
         sql: &str,
         params: &[Value],
-        _options: Option<QueryOptions>,
+        options: Option<QueryOptions>,
     ) -> Result<serde_json::Value> {
+        if let Some(options) = options {
+            if !matches!(options.consistency, ReadConsistency::Local) {
+                return Err(consistency_unsupported(self.name(), &options.consistency));
+            }
+        }
         redwire_client(&mut *self.0.lock().await)?
             .query_envelope_json(sql, params)
             .await
@@ -472,7 +517,10 @@ fn redwire_client(client: &mut Option<RedWireClient>) -> Result<&mut RedWireClie
         .ok_or_else(|| ClientError::new(ErrorCode::Network, "RedWire connection is closed"))
 }
 
-fn consistency_unsupported(transport: &str, consistency: &ReadConsistency) -> ClientError {
+pub(crate) fn consistency_unsupported(
+    transport: &str,
+    consistency: &ReadConsistency,
+) -> ClientError {
     ClientError::new(
         ErrorCode::ConsistencyUnsupported,
         format!(

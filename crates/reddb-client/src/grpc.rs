@@ -19,7 +19,8 @@ use std::time::{Duration, Instant};
 use crate::connector::RedDBClient;
 
 use crate::bookmark_routing::{
-    BookmarkTarget, BookmarkWaiter, CausalReadOptions, QueryOptions, ReadConsistency, RoutingTable,
+    BookmarkTarget, BookmarkWaiter, CausalFallback, CausalReadOptions, QueryOptions,
+    ReadConsistency, RoutingTable,
 };
 use crate::error::{ClientError, ErrorCode, Result};
 use crate::params::Value as ParamValue;
@@ -486,22 +487,37 @@ impl GrpcClient {
         sql: &str,
         options: QueryOptions,
     ) -> Result<QueryResult> {
+        self.query_with_params_and_options(sql, &[], options).await
+    }
+
+    pub async fn query_with_params_and_options(
+        &self,
+        sql: &str,
+        params: &[ParamValue],
+        options: QueryOptions,
+    ) -> Result<QueryResult> {
         if matches!(
             &options.consistency,
             crate::bookmark_routing::ReadConsistency::Local
         ) {
             let (mut client, idx) = self.read_endpoint();
-            return self.query_on_endpoint(&mut client, idx, sql).await;
+            return self
+                .query_on_endpoint_with_params(&mut client, idx, sql, params)
+                .await;
         }
         if let ReadConsistency::Causal { bookmark, opts } = options.consistency {
-            return self.query_causal(sql, bookmark, opts).await;
+            return decode_query_reply(
+                self.causal_query_reply(sql, params, bookmark, &opts)
+                    .await?,
+            );
         }
         let membership = self.topology.read().unwrap().membership.clone();
         let table = RoutingTable::from_membership(membership, 0);
         let mut waiter = MembershipFrontierWaiter::new(&self.topology);
         let decision = table.route_read(&options, &mut waiter);
         let (mut client, idx) = self.endpoint_by_addr(&decision.endpoint.addr);
-        self.query_on_endpoint(&mut client, idx, sql).await
+        self.query_on_endpoint_with_params(&mut client, idx, sql, params)
+            .await
     }
 
     pub async fn query_causal(
@@ -528,6 +544,10 @@ impl GrpcClient {
             let (target, fallback) =
                 table.causal_rpc_endpoints(bookmark, opts.preferred_region.as_deref());
             let (client, index) = self.endpoint_by_addr(&target.addr);
+            let fallback = match opts.fallback {
+                CausalFallback::Primary => fallback,
+                CausalFallback::FailClosed => None,
+            };
             (client, index, fallback)
         };
         let started = Instant::now();
@@ -539,7 +559,11 @@ impl GrpcClient {
                 self.observe(index, Outcome::Rtt(started.elapsed()));
                 reply
             }
-            Err(error) if error.code() == tonic::Code::DeadlineExceeded && fallback.is_some() => {
+            Err(error)
+                if fallback.is_some()
+                    && (error.code() == tonic::Code::DeadlineExceeded
+                        || is_rebootstrap_status(&error)) =>
+            {
                 let target = fallback.expect("fallback selected for timed out target");
                 let (mut client, index) = self.endpoint_by_addr(&target.addr);
                 let started = Instant::now();
@@ -560,6 +584,31 @@ impl GrpcClient {
         reply
             .query
             .ok_or_else(|| ClientError::new(ErrorCode::Protocol, "missing causal query result"))
+    }
+
+    async fn query_on_endpoint_with_params(
+        &self,
+        client: &mut RedDBClient,
+        idx: usize,
+        sql: &str,
+        params: &[ParamValue],
+    ) -> Result<QueryResult> {
+        if params.is_empty() {
+            return self.query_on_endpoint(client, idx, sql).await;
+        }
+        let grpc_params = params_to_grpc_values(params);
+        let started = Instant::now();
+        let reply = match client.query_reply_with_params(sql, grpc_params).await {
+            Ok(r) => {
+                self.observe(idx, Outcome::Rtt(started.elapsed()));
+                r
+            }
+            Err(e) => {
+                self.observe(idx, Outcome::Timeout);
+                return Err(query_rpc_error(e));
+            }
+        };
+        decode_query_reply(reply)
     }
 
     async fn query_on_endpoint(
@@ -852,6 +901,13 @@ fn decode_query_reply(reply: reddb_grpc_proto::QueryReply) -> Result<QueryResult
         result.affected = reply.affected_rows;
     }
     Ok(result)
+}
+
+fn is_rebootstrap_status(error: &tonic::Status) -> bool {
+    error
+        .message()
+        .to_ascii_lowercase()
+        .contains("re-bootstrapping")
 }
 
 fn causal_rpc_error(error: tonic::Status) -> ClientError {

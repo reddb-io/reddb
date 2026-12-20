@@ -10,7 +10,7 @@ use reddb_wire::sql_routing::{sql_route, SqlRoute};
 use reddb_wire::{ConnectionAuth, ConnectionTarget};
 use tokio::sync::Mutex;
 
-use crate::bookmark_routing::{QueryOptions, ReadConsistency};
+use crate::bookmark_routing::{CausalFallback, QueryOptions, ReadConsistency};
 use crate::error::{ClientError, ErrorCode, Result};
 use crate::params::Value;
 use crate::redwire::{Auth, ConnectOptions, RedWireClient};
@@ -289,7 +289,42 @@ struct RemoteRouter {
     state: Mutex<RoutingState>,
 }
 
+struct SelectedEndpoint {
+    address: String,
+    endpoint: SharedTransport,
+    is_primary: bool,
+    fell_back: bool,
+}
+
+fn is_rebootstrap_error(error: &ClientError) -> bool {
+    error
+        .message
+        .to_ascii_lowercase()
+        .contains("re-bootstrapping")
+}
+
 impl RemoteRouter {
+    fn supports_causal_queries(&self) -> bool {
+        matches!(self.template.protocol.as_str(), "grpc" | "grpcs")
+    }
+
+    fn ensure_causal_supported(&self, options: Option<&QueryOptions>) -> Result<()> {
+        if let Some(QueryOptions {
+            consistency: ReadConsistency::Causal { .. },
+        }) = options
+        {
+            if !self.supports_causal_queries() {
+                return Err(ClientError::new(
+                    ErrorCode::ConsistencyUnsupported,
+                    format!(
+                        "the {} transport cannot verify causal read bookmarks (term + LSN) server-side; use grpc:// or grpcs:// for ReadConsistency::Causal",
+                        self.template.protocol
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
     async fn endpoint(&self, state: &mut RoutingState, address: &str) -> Result<SharedTransport> {
         if state.closed {
             return Err(ClientError::new(
@@ -411,7 +446,7 @@ impl RemoteRouter {
         &self,
         route: SqlRoute,
         options: Option<&QueryOptions>,
-    ) -> Result<(String, SharedTransport)> {
+    ) -> Result<SelectedEndpoint> {
         let mut state = self.state.lock().await;
         if state.closed {
             return Err(ClientError::new(
@@ -419,17 +454,19 @@ impl RemoteRouter {
                 "connection is closed",
             ));
         }
+        self.ensure_causal_supported(options)?;
         if state
             .last_refresh
             .is_none_or(|last| last.elapsed() >= REFRESH_INTERVAL)
         {
             self.refresh(&mut state).await;
         }
+        let primary_addr = state.membership.primary.addr.clone();
         let mut address = state
             .transaction
             .clone()
             .or_else(|| state.session.clone())
-            .unwrap_or_else(|| state.membership.primary.addr.clone());
+            .unwrap_or_else(|| primary_addr.clone());
         if route == SqlRoute::Replica
             && state.transaction.is_none()
             && state.session.is_none()
@@ -446,10 +483,7 @@ impl RemoteRouter {
                     }
                     match consistency {
                         Some(ReadConsistency::Strong) => false,
-                        Some(ReadConsistency::Causal { bookmark, .. }) => {
-                            matches!(self.template.protocol.as_str(), "grpc" | "grpcs")
-                                || replica.last_applied_lsn >= bookmark.commit_lsn()
-                        }
+                        Some(ReadConsistency::Causal { .. }) => self.supports_causal_queries(),
                         Some(ReadConsistency::BoundedStaleness { max_lag }) => {
                             u128::from(replica.lag_ms) <= max_lag.as_millis()
                         }
@@ -458,7 +492,7 @@ impl RemoteRouter {
                 })
                 .map(|replica| replica.addr.clone())
                 .collect();
-            if let Some(ReadConsistency::Causal { opts, .. }) = consistency {
+            if let Some(ReadConsistency::Causal { bookmark, opts }) = consistency {
                 if let Some(region) = &opts.preferred_region {
                     let preferred: Vec<_> = state
                         .membership
@@ -472,6 +506,22 @@ impl RemoteRouter {
                     if !preferred.is_empty() {
                         replicas = preferred;
                     }
+                }
+                // Latency hint only: prefer replicas whose advertised frontier
+                // already covers the bookmark LSN, while the server still
+                // enforces exact `(term, commit_lsn)` on `QueryCausal`.
+                let caught_up: Vec<_> = state
+                    .membership
+                    .replicas
+                    .iter()
+                    .filter(|replica| {
+                        replica.last_applied_lsn >= bookmark.commit_lsn()
+                            && replicas.contains(&replica.addr)
+                    })
+                    .map(|replica| replica.addr.clone())
+                    .collect();
+                if !caught_up.is_empty() {
+                    replicas = caught_up;
                 }
             }
             if !replicas.is_empty() {
@@ -494,21 +544,42 @@ impl RemoteRouter {
         if route == SqlRoute::Session {
             state.session = Some(address.clone());
         }
+        let causal_fail_closed = matches!(
+            options.map(|o| &o.consistency),
+            Some(ReadConsistency::Causal { opts, .. }) if opts.fallback == CausalFallback::FailClosed
+        );
+        let mut fell_back = false;
         let endpoint = match self.endpoint(&mut state, &address).await {
             Ok(endpoint) => endpoint,
-            Err(_)
+            Err(error)
                 if route == SqlRoute::Replica
                     && state.transaction.is_none()
-                    && state.session.is_none() =>
+                    && state.session.is_none()
+                    && address != state.membership.primary.addr =>
             {
                 state.last_refresh = None;
                 state.health.observe_url(&address, Outcome::Timeout);
+                if causal_fail_closed {
+                    return Err(error);
+                }
+                state
+                    .membership
+                    .replicas
+                    .retain(|replica| replica.addr != address);
+                self.refresh(&mut state).await;
                 address = state.membership.primary.addr.clone();
+                fell_back = true;
                 self.endpoint(&mut state, &address).await?
             }
             Err(error) => return Err(error),
         };
-        Ok((address, endpoint))
+        let is_primary = address == state.membership.primary.addr;
+        Ok(SelectedEndpoint {
+            address,
+            endpoint,
+            is_primary,
+            fell_back,
+        })
     }
 
     async fn write_result<T>(&self, address: &str, result: Result<T>) -> Result<T> {
@@ -533,7 +604,11 @@ impl RemoteRouter {
     ) -> Result<QueryResult> {
         self.query_operation(sql, options, |endpoint, fallback| async move {
             match self.grpc_causal_options(options, fallback) {
-                Some(options) => endpoint.query_with_options(sql, options).await,
+                Some(options) => {
+                    endpoint
+                        .query_with_params_and_options(sql, params, options)
+                        .await
+                }
                 None => endpoint.query_with(sql, params).await,
             }
         })
@@ -545,7 +620,7 @@ impl RemoteRouter {
         options: Option<&QueryOptions>,
         fallback: bool,
     ) -> Option<QueryOptions> {
-        if !matches!(self.template.protocol.as_str(), "grpc" | "grpcs") {
+        if !self.supports_causal_queries() {
             return None;
         }
         let ReadConsistency::Causal { bookmark, opts } = &options?.consistency else {
@@ -568,44 +643,86 @@ impl RemoteRouter {
         F: Fn(SharedTransport, bool) -> Fut,
         Fut: std::future::Future<Output = Result<T>>,
     {
+        {
+            let state = self.state.lock().await;
+            if state.closed {
+                return Err(ClientError::new(
+                    ErrorCode::ClientClosed,
+                    "connection is closed",
+                ));
+            }
+        }
+        self.ensure_causal_supported(options)?;
         let route = match sql_route(sql) {
             SqlRoute::Replica if options.is_none() => SqlRoute::Primary,
             route => route,
         };
-        if route == SqlRoute::Replica && self.grpc_causal_options(options, false).is_none() {
-            self.wait_for_causal(options).await;
-        }
-        let (address, endpoint) = self.select(route, options).await?;
+        let is_causal = matches!(
+            options.map(|o| &o.consistency),
+            Some(ReadConsistency::Causal { .. })
+        );
+        let causal_fail_closed = matches!(
+            options.map(|o| &o.consistency),
+            Some(ReadConsistency::Causal { opts, .. }) if opts.fallback == CausalFallback::FailClosed
+        );
+        let selected = self.select(route, options).await?;
         let started = Instant::now();
-        let result = operation(endpoint, false).await;
+        let result = operation(selected.endpoint, selected.fell_back).await;
         match result {
             Ok(result) => {
                 let mut state = self.state.lock().await;
                 state
                     .health
-                    .observe_url(&address, Outcome::Rtt(started.elapsed()));
+                    .observe_url(&selected.address, Outcome::Rtt(started.elapsed()));
                 if route == SqlRoute::End {
                     state.transaction = None;
                 }
                 Ok(result)
             }
-            Err(error) if matches!(error.code, ErrorCode::Network | ErrorCode::IoError) => {
+            Err(error)
+                if matches!(error.code, ErrorCode::Network | ErrorCode::IoError)
+                    || (is_causal && is_rebootstrap_error(&error)) =>
+            {
+                let is_network = matches!(error.code, ErrorCode::Network | ErrorCode::IoError);
                 let mut state = self.state.lock().await;
                 state.last_refresh = None;
-                state.health.observe_url(&address, Outcome::Timeout);
+                if is_network {
+                    state
+                        .health
+                        .observe_url(&selected.address, Outcome::Timeout);
+                }
                 if state.transaction.is_some() || state.session.is_some() {
                     return Err(error);
                 }
-                state.clients.remove(&address);
+                if is_network {
+                    state.clients.remove(&selected.address);
+                }
+                // Never auto-retry writes or non-replica-routed statements.
                 if route != SqlRoute::Replica {
                     return Err(error);
                 }
-                state
-                    .membership
-                    .replicas
-                    .retain(|replica| replica.addr != address);
+                // Honor explicit fail-closed causal policy on deadline expiry,
+                // network loss, or replica re-bootstrap.
+                if causal_fail_closed {
+                    return Err(error);
+                }
+                if !selected.is_primary {
+                    state
+                        .membership
+                        .replicas
+                        .retain(|replica| replica.addr != selected.address);
+                }
+                // If we already fell back to primary, fail closed immediately.
+                if selected.fell_back {
+                    return Err(error);
+                }
                 self.refresh(&mut state).await;
                 let primary = state.membership.primary.addr.clone();
+                // Do not re-issue on the exact same primary (e.g. a primary
+                // behind the causal token or rejecting a causal read).
+                if selected.is_primary && primary == selected.address {
+                    return Err(error);
+                }
                 let endpoint = self.endpoint(&mut state, &primary).await?;
                 drop(state);
                 operation(endpoint, true).await
@@ -613,59 +730,13 @@ impl RemoteRouter {
             Err(error) => Err(error),
         }
     }
-
-    async fn wait_for_causal(&self, options: Option<&QueryOptions>) {
-        let Some(QueryOptions {
-            consistency: ReadConsistency::Causal { bookmark, opts },
-        }) = options
-        else {
-            return;
-        };
-        if self.force_primary {
-            return;
-        }
-        let started = Instant::now();
-        loop {
-            let mut state = self.state.lock().await;
-            if state.closed
-                || state.transaction.is_some()
-                || state.session.is_some()
-                || state.membership.replicas.is_empty()
-                || state.membership.replicas.iter().any(|replica| {
-                    replica.healthy
-                        && !replica.rebootstrapping
-                        && replica.last_applied_lsn >= bookmark.commit_lsn()
-                })
-            {
-                return;
-            }
-            let Some(remaining) = opts
-                .deadline
-                .checked_sub(started.elapsed())
-                .filter(|remaining| !remaining.is_zero())
-            else {
-                return;
-            };
-            drop(state);
-            tokio::time::sleep(remaining.min(Duration::from_millis(10))).await;
-            let Some(remaining) = opts
-                .deadline
-                .checked_sub(started.elapsed())
-                .filter(|remaining| !remaining.is_zero())
-            else {
-                return;
-            };
-            state = self.state.lock().await;
-            let _ = tokio::time::timeout(remaining, self.refresh(&mut state)).await;
-        }
-    }
 }
 
 #[async_trait]
 impl Transport for RemoteRouter {
     async fn health_json(&self) -> Result<serde_json::Value> {
-        let (address, endpoint) = self.select(SqlRoute::Primary, None).await?;
-        self.write_result(&address, endpoint.health_json().await)
+        let selected = self.select(SqlRoute::Primary, None).await?;
+        self.write_result(&selected.address, selected.endpoint.health_json().await)
             .await
     }
     async fn bulk_insert_json(
@@ -673,9 +744,12 @@ impl Transport for RemoteRouter {
         collection: &str,
         rows: &[serde_json::Value],
     ) -> Result<BulkInsertResult> {
-        let (address, endpoint) = self.select(SqlRoute::Primary, None).await?;
-        self.write_result(&address, endpoint.bulk_insert_json(collection, rows).await)
-            .await
+        let selected = self.select(SqlRoute::Primary, None).await?;
+        self.write_result(
+            &selected.address,
+            selected.endpoint.bulk_insert_json(collection, rows).await,
+        )
+        .await
     }
     async fn query_json(
         &self,
@@ -703,24 +777,41 @@ impl Transport for RemoteRouter {
     async fn query_with_options(&self, sql: &str, options: QueryOptions) -> Result<QueryResult> {
         self.query_routed(sql, &[], Some(&options)).await
     }
+    async fn query_with_params_and_options(
+        &self,
+        sql: &str,
+        params: &[Value],
+        options: QueryOptions,
+    ) -> Result<QueryResult> {
+        self.query_routed(sql, params, Some(&options)).await
+    }
     async fn insert(&self, collection: &str, payload: &JsonValue) -> Result<InsertResult> {
-        let (address, endpoint) = self.select(SqlRoute::Primary, None).await?;
-        self.write_result(&address, endpoint.insert(collection, payload).await)
-            .await
+        let selected = self.select(SqlRoute::Primary, None).await?;
+        self.write_result(
+            &selected.address,
+            selected.endpoint.insert(collection, payload).await,
+        )
+        .await
     }
     async fn bulk_insert(
         &self,
         collection: &str,
         payloads: &[JsonValue],
     ) -> Result<BulkInsertResult> {
-        let (address, endpoint) = self.select(SqlRoute::Primary, None).await?;
-        self.write_result(&address, endpoint.bulk_insert(collection, payloads).await)
-            .await
+        let selected = self.select(SqlRoute::Primary, None).await?;
+        self.write_result(
+            &selected.address,
+            selected.endpoint.bulk_insert(collection, payloads).await,
+        )
+        .await
     }
     async fn delete(&self, collection: &str, rid: &str) -> Result<u64> {
-        let (address, endpoint) = self.select(SqlRoute::Primary, None).await?;
-        self.write_result(&address, endpoint.delete(collection, rid).await)
-            .await
+        let selected = self.select(SqlRoute::Primary, None).await?;
+        self.write_result(
+            &selected.address,
+            selected.endpoint.delete(collection, rid).await,
+        )
+        .await
     }
     async fn watch_kv(
         &self,
@@ -730,7 +821,7 @@ impl Transport for RemoteRouter {
     ) -> Result<Vec<KvWatchEvent>> {
         self.select(SqlRoute::Primary, None)
             .await?
-            .1
+            .endpoint
             .watch_kv(collection, key, from_lsn)
             .await
     }
