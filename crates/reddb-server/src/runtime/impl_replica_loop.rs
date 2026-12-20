@@ -155,6 +155,72 @@ pub(super) fn maybe_crash_replica_loop(point: &str, applied_lsn: u64) {
 }
 
 #[cfg(not(target_family = "wasm"))]
+const REPLICA_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+#[cfg(not(target_family = "wasm"))]
+const REPLICA_HTTP2_KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+#[cfg(not(target_family = "wasm"))]
+const REPLICA_HTTP2_KEEPALIVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+#[cfg(not(target_family = "wasm"))]
+const REPLICA_TCP_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(5);
+#[cfg(not(target_family = "wasm"))]
+const REPLICA_UNARY_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[cfg(all(test, not(target_family = "wasm")))]
+static TEST_REPLICA_DNS_OVERRIDES: std::sync::OnceLock<
+    parking_lot::RwLock<std::collections::HashMap<String, String>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(not(target_family = "wasm"))]
+fn resolve_replica_endpoint(endpoint: &str) -> String {
+    #[cfg(test)]
+    if let Some(mapped) = TEST_REPLICA_DNS_OVERRIDES
+        .get_or_init(|| parking_lot::RwLock::new(std::collections::HashMap::new()))
+        .read()
+        .get(endpoint)
+        .cloned()
+    {
+        return mapped;
+    }
+    endpoint.to_string()
+}
+
+/// Dial a fresh Tonic gRPC client for `endpoint` so every reconnect performs a
+/// fresh DNS lookup (e.g., CoreDNS headless Service A-record updates after
+/// Kubernetes StatefulSet Pod IP rotation — `B-49`) and configures bounded
+/// TCP + HTTP/2 keepalives to detect half-open/blackholed sockets promptly.
+#[cfg(not(target_family = "wasm"))]
+pub(super) async fn connect_replica_client(
+    endpoint: &str,
+) -> Result<crate::grpc::proto::red_db_client::RedDbClient<tonic::transport::Channel>, String> {
+    use crate::grpc::proto::red_db_client::RedDbClient;
+
+    let target = resolve_replica_endpoint(endpoint);
+    let ep = tonic::transport::Endpoint::from_shared(target)
+        .map_err(|e| format!("{e}"))?
+        .connect_timeout(REPLICA_CONNECT_TIMEOUT)
+        .tcp_keepalive(Some(REPLICA_TCP_KEEPALIVE))
+        .http2_keep_alive_interval(REPLICA_HTTP2_KEEPALIVE_INTERVAL)
+        .keep_alive_timeout(REPLICA_HTTP2_KEEPALIVE_TIMEOUT)
+        .keep_alive_while_idle(true)
+        .initial_connection_window_size(Some(16 * 1024 * 1024))
+        .initial_stream_window_size(Some(4 * 1024 * 1024))
+        .tcp_nodelay(true);
+    let channel = tokio::time::timeout(REPLICA_CONNECT_TIMEOUT, ep.connect())
+        .await
+        .map_err(|_| {
+            format!(
+                "connect timeout after {}s",
+                REPLICA_CONNECT_TIMEOUT.as_secs()
+            )
+        })?
+        .map_err(|e| format!("{e}"))?;
+    let max_message_bytes = crate::transport::grpc_max_message_bytes();
+    Ok(RedDbClient::new(channel)
+        .max_decoding_message_size(max_message_bytes)
+        .max_encoding_message_size(max_message_bytes))
+}
+
+#[cfg(not(target_family = "wasm"))]
 struct ActiveBinaryWalStream {
     inbound: tonic::Streaming<crate::grpc::proto::WalStreamChunk>,
     /// Present when connected via bidirectional `StreamWalBidi`, letting the
@@ -213,11 +279,18 @@ async fn acknowledge_replica_cursor(
         apply_errors_total,
         divergence_total,
     };
-    let ack_request = request_auth.request(crate::grpc::proto::JsonPayloadRequest {
+    let mut ack_request = request_auth.request(crate::grpc::proto::JsonPayloadRequest {
         payload_json: String::from_utf8(ack_payload.encode_json())
             .unwrap_or_else(|_| "{}".to_string()),
     });
-    client.ack_replica_lsn(ack_request).await.map(|_| ())
+    ack_request.set_timeout(REPLICA_UNARY_RPC_TIMEOUT);
+    tokio::time::timeout(
+        REPLICA_UNARY_RPC_TIMEOUT,
+        client.ack_replica_lsn(ack_request),
+    )
+    .await
+    .map_err(|_| tonic::Status::deadline_exceeded("primary ack_replica_lsn timed out"))?
+    .map(|_| ())
 }
 
 /// Zero-allocation header peeker for `RCB1` compact binary `ChangeRecord`
@@ -1234,25 +1307,33 @@ async fn pull_wal_chunk(
     ),
     tonic::Status,
 > {
+    let rpc_timeout = if open.await_data {
+        std::time::Duration::from_millis(open.await_timeout_ms.saturating_add(5_000))
+    } else {
+        REPLICA_UNARY_RPC_TIMEOUT
+    };
     if !open.await_data {
         *active_stream = None;
     }
     if *binary_stream_supported != Some(false) {
         if let Some(stream) = active_stream.as_mut() {
-            match stream.inbound.message().await {
-                Ok(Some(chunk)) => {
+            let next_msg = tokio::time::timeout(rpc_timeout, stream.inbound.message())
+                .await
+                .map_err(|_| tonic::Status::deadline_exceeded("primary WAL stream timed out"));
+            match next_msg {
+                Ok(Ok(Some(chunk))) => {
                     let decoded = decode_grpc_wal_chunk(chunk)?;
                     if decoded.0.needs_rebootstrap || decoded.0.records.is_empty() {
                         *active_stream = None;
                     }
                     return Ok(decoded);
                 }
-                Ok(None) => {
+                Ok(Ok(None)) => {
                     // Server closed the persistent stream cleanly (e.g. idle
                     // timeout expired); fall through to open a fresh stream.
                     *active_stream = None;
                 }
-                Err(status) => {
+                Ok(Err(status)) | Err(status) => {
                     *active_stream = None;
                     return Err(status);
                 }
@@ -1284,19 +1365,27 @@ async fn pull_wal_chunk(
                     ack: None,
                 })
                 .await;
-            match client
-                .stream_wal_bidi(
+            let bidi_res = tokio::time::timeout(
+                rpc_timeout,
+                client.stream_wal_bidi(
                     request_auth.request(tokio_stream::wrappers::ReceiverStream::new(ack_rx)),
-                )
-                .await
-            {
+                ),
+            )
+            .await
+            .map_err(|_| tonic::Status::deadline_exceeded("primary bidi WAL open timed out"))?;
+            match bidi_res {
                 Ok(response) => {
                     *binary_stream_supported = Some(true);
                     *bidi_stream_supported = Some(true);
                     let mut stream = response.into_inner();
-                    let chunk = stream.message().await?.ok_or_else(|| {
-                        tonic::Status::data_loss("primary returned an empty bidi WAL stream")
-                    })?;
+                    let chunk = tokio::time::timeout(rpc_timeout, stream.message())
+                        .await
+                        .map_err(|_| {
+                            tonic::Status::deadline_exceeded("primary bidi WAL stream timed out")
+                        })??
+                        .ok_or_else(|| {
+                            tonic::Status::data_loss("primary returned an empty bidi WAL stream")
+                        })?;
                     let decoded = decode_grpc_wal_chunk(chunk)?;
                     if !decoded.0.needs_rebootstrap && !decoded.0.records.is_empty() {
                         *active_stream = Some(ActiveBinaryWalStream {
@@ -1313,16 +1402,22 @@ async fn pull_wal_chunk(
             }
         }
 
-        match client
-            .stream_wal_records(request_auth.request(request))
-            .await
-        {
+        let stream_res = tokio::time::timeout(
+            rpc_timeout,
+            client.stream_wal_records(request_auth.request(request)),
+        )
+        .await
+        .map_err(|_| tonic::Status::deadline_exceeded("primary WAL stream open timed out"))?;
+        match stream_res {
             Ok(response) => {
                 *binary_stream_supported = Some(true);
                 let mut stream = response.into_inner();
-                let chunk = stream.message().await?.ok_or_else(|| {
-                    tonic::Status::data_loss("primary returned an empty WAL stream")
-                })?;
+                let chunk = tokio::time::timeout(rpc_timeout, stream.message())
+                    .await
+                    .map_err(|_| tonic::Status::deadline_exceeded("primary WAL stream timed out"))??
+                    .ok_or_else(|| {
+                        tonic::Status::data_loss("primary returned an empty WAL stream")
+                    })?;
                 let decoded = decode_grpc_wal_chunk(chunk)?;
                 if open.await_data && !decoded.0.needs_rebootstrap && !decoded.0.records.is_empty()
                 {
@@ -1340,11 +1435,14 @@ async fn pull_wal_chunk(
         }
     }
 
-    let request = request_auth.request(crate::grpc::proto::JsonPayloadRequest {
+    let mut request = request_auth.request(crate::grpc::proto::JsonPayloadRequest {
         payload_json: String::from_utf8(open.encode_json_with_endpoints(Some(routing_endpoints)))
             .expect("invariant: WAL open encoder emits UTF-8 JSON"),
     });
-    let response = client.pull_wal_records(request).await?;
+    request.set_timeout(rpc_timeout);
+    let response = tokio::time::timeout(rpc_timeout, client.pull_wal_records(request))
+        .await
+        .map_err(|_| tonic::Status::deadline_exceeded("primary pull_wal_records timed out"))??;
     reddb_wire::replication::WalStreamChunk::decode_json_with_endpoints(
         response.into_inner().payload.as_bytes(),
     )
@@ -1613,6 +1711,353 @@ mod tests {
 
         drop(tx);
         task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn b49_replica_re_resolves_endpoint_and_re_acks_after_primary_pod_ip_rotation() {
+        use crate::auth::{AuthConfig, AuthStore};
+        use crate::replication::{CommitPolicy, ReplicationConfig};
+        use crate::{GrpcServerOptions, RedDBGrpcServer};
+        use std::time::Duration;
+
+        struct DnsOverrideGuard(String);
+        impl Drop for DnsOverrideGuard {
+            fn drop(&mut self) {
+                if let Some(map) = TEST_REPLICA_DNS_OVERRIDES.get() {
+                    map.write().remove(&self.0);
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let primary_path = dir.path().join("primary_pvc.rdb");
+        let replica_path = dir.path().join("replica_pvc.rdb");
+        let dns_endpoint = format!(
+            "http://reddb-p-0.b49-test-{}.svc.cluster.local:50051",
+            std::process::id()
+        );
+        let _dns_guard = DnsOverrideGuard(dns_endpoint.clone());
+
+        // 1. Boot Primary Pod #1 on persistent PVC + port 1 inside its own
+        //    child Tokio runtime so shutting it down cancels every spawned
+        //    HTTP/2 handler task and releases the PVC file lock cleanly
+        //    (matching a real Kubernetes pod termination).
+        let rt1 = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("primary 1 tokio rt");
+        let primary1 = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&primary_path).with_replication(ReplicationConfig::primary()),
+        )
+        .expect("primary 1");
+        let listener1 = std::net::TcpListener::bind("127.0.0.1:0").expect("bind 1");
+        let addr1 = listener1.local_addr().expect("addr 1");
+        let target1 = format!("http://{addr1}");
+        TEST_REPLICA_DNS_OVERRIDES
+            .get_or_init(|| parking_lot::RwLock::new(std::collections::HashMap::new()))
+            .write()
+            .insert(dns_endpoint.clone(), target1);
+        let server1 = RedDBGrpcServer::with_options(
+            primary1.clone(),
+            GrpcServerOptions {
+                bind_addr: addr1.to_string(),
+                tls: None,
+            },
+            Arc::new(AuthStore::new(AuthConfig {
+                enabled: false,
+                require_auth: false,
+                ..AuthConfig::default()
+            })),
+        );
+        rt1.spawn(async move {
+            let _ = server1.serve_on(listener1).await;
+        });
+
+        // 2. Boot persistent Replica pointing at the headless Service DNS name.
+        let mut rep_cfg = ReplicationConfig::replica(dns_endpoint.clone());
+        rep_cfg.poll_interval_ms = 25;
+        let replica = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&replica_path)
+                .with_replication(rep_cfg)
+                .with_replica_loop_enabled(false),
+        )
+        .expect("replica");
+        replica.start_replica_loop(dns_endpoint.clone());
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if !primary1.primary_replica_snapshots().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("replica connected to primary 1");
+
+        // 3. Commit DDL + 3 synchronous `ack_n=1` rows on Primary #1.
+        let p1_clone = primary1.clone();
+        let head1 = tokio::task::spawn_blocking(move || {
+            p1_clone
+                .execute_query("CREATE TABLE b49_items (id INTEGER PRIMARY KEY, phase TEXT)")
+                .expect("create table");
+            for i in 1..=3i64 {
+                p1_clone
+                    .execute_query(&format!(
+                        "INSERT INTO b49_items (id, phase) VALUES ({i}, 'before')"
+                    ))
+                    .expect("insert before");
+                let lsn = p1_clone.primary_logical_head_lsn();
+                p1_clone
+                    .enforce_commit_policy_for_policy(lsn, CommitPolicy::AckN(1))
+                    .expect("ack_n=1 before rotation");
+            }
+            p1_clone
+                .primary_replication()
+                .expect("primary 1 repl")
+                .sync_durable_projections()
+                .expect("sync projections before pod delete");
+            p1_clone.primary_logical_head_lsn()
+        })
+        .await
+        .expect("primary 1 writes");
+
+        let r_wait1 = replica.clone();
+        tokio::task::spawn_blocking(move || {
+            r_wait1
+                .wait_for_lsn(head1, Duration::from_secs(5))
+                .expect("wait_for_lsn runtime")
+                .expect("replica reached head1");
+        })
+        .await
+        .expect("wait1");
+
+        // 4. Simulate `kubectl delete pod reddb-p-0`: shut down Primary #1's
+        //    runtime and drop its handle so all HTTP/2 connection tasks exit and
+        //    release the PVC lock, reopen Primary #2 on the SAME persistent PVC
+        //    at a BRAND-NEW address (port2), and flip the headless Service DNS
+        //    record to port2.
+        drop(primary1);
+        tokio::task::spawn_blocking(move || {
+            rt1.shutdown_timeout(Duration::from_secs(2));
+        })
+        .await
+        .expect("shutdown primary 1 runtime");
+
+        let primary2 = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&primary_path).with_replication(ReplicationConfig::primary()),
+        )
+        .expect("primary 2 reopened from PVC");
+        let listener2 = std::net::TcpListener::bind("127.0.0.1:0").expect("bind 2");
+        let addr2 = listener2.local_addr().expect("addr 2");
+        assert_ne!(addr1, addr2, "rotated primary pod must bind a new endpoint");
+        let target2 = format!("http://{addr2}");
+        let server2 = RedDBGrpcServer::with_options(
+            primary2.clone(),
+            GrpcServerOptions {
+                bind_addr: addr2.to_string(),
+                tls: None,
+            },
+            Arc::new(AuthStore::new(AuthConfig {
+                enabled: false,
+                require_auth: false,
+                ..AuthConfig::default()
+            })),
+        );
+        let task2 = tokio::spawn(async move {
+            let _ = server2.serve_on(listener2).await;
+        });
+
+        // Flip CoreDNS record to Primary #2's rotated address.
+        TEST_REPLICA_DNS_OVERRIDES
+            .get()
+            .expect("dns map")
+            .write()
+            .insert(dns_endpoint.clone(), target2);
+
+        // 5. WITHOUT restarting the replica, Primary #2 must observe the replica
+        //    reconnected and re-ACKed at >= head1 within 5 seconds!
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let synced = primary2
+                    .primary_replica_snapshots()
+                    .iter()
+                    .any(|snap| snap.last_durable_lsn >= head1 || snap.last_acked_lsn >= head1);
+                if synced {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("replica must re-resolve rotated primary endpoint and re-ACK without restart");
+
+        // 6. Synchronous `ack_n=1` writes on Primary #2 must succeed with 0 commit_uncertain!
+        let p2_clone = primary2.clone();
+        let head2 = tokio::task::spawn_blocking(move || {
+            for i in 4..=6i64 {
+                p2_clone
+                    .execute_query(&format!(
+                        "INSERT INTO b49_items (id, phase) VALUES ({i}, 'after')"
+                    ))
+                    .expect("insert after rotation");
+                let lsn = p2_clone.primary_logical_head_lsn();
+                p2_clone
+                    .enforce_commit_policy_for_policy(lsn, CommitPolicy::AckN(1))
+                    .expect("ack_n=1 must succeed after primary Pod IP rotation");
+            }
+            p2_clone.primary_logical_head_lsn()
+        })
+        .await
+        .expect("primary 2 writes");
+        assert!(head2 > head1);
+
+        let r_wait2 = replica.clone();
+        tokio::task::spawn_blocking(move || {
+            r_wait2
+                .wait_for_lsn(head2, Duration::from_secs(5))
+                .expect("wait_for_lsn runtime")
+                .expect("replica reached head2 after rotation");
+        })
+        .await
+        .expect("wait2");
+
+        let count_res = replica
+            .execute_query("SELECT COUNT(*) AS cnt FROM b49_items")
+            .expect("replica count");
+        assert_eq!(
+            count_res.result.records[0].get("cnt"),
+            Some(&Value::Integer(6)),
+            "replica must retain all rows written before and after primary Pod IP rotation"
+        );
+
+        replica.stop_replica_loop();
+        task2.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn b49_observe_volumes_re_resolves_rotated_primary_endpoint() {
+        use crate::auth::{AuthConfig, AuthStore};
+        use crate::replication::ReplicationConfig;
+        use crate::{GrpcServerOptions, RedDBGrpcServer};
+        use std::time::Duration;
+
+        struct DnsOverrideGuard(String);
+        impl Drop for DnsOverrideGuard {
+            fn drop(&mut self) {
+                if let Some(map) = TEST_REPLICA_DNS_OVERRIDES.get() {
+                    map.write().remove(&self.0);
+                }
+            }
+        }
+
+        let dns_endpoint = format!(
+            "http://reddb-p-0.b49-vol-{}.svc.cluster.local:50051",
+            std::process::id()
+        );
+        let _dns_guard = DnsOverrideGuard(dns_endpoint.clone());
+
+        let primary1 = RedDBRuntime::with_options(
+            RedDBOptions::temporary().with_replication(ReplicationConfig::primary()),
+        )
+        .expect("primary 1");
+        let listener1 = std::net::TcpListener::bind("127.0.0.1:0").expect("bind 1");
+        let addr1 = listener1.local_addr().expect("addr 1");
+        TEST_REPLICA_DNS_OVERRIDES
+            .get_or_init(|| parking_lot::RwLock::new(std::collections::HashMap::new()))
+            .write()
+            .insert(dns_endpoint.clone(), format!("http://{addr1}"));
+        let server1 = RedDBGrpcServer::with_options(
+            primary1.clone(),
+            GrpcServerOptions {
+                bind_addr: addr1.to_string(),
+                tls: None,
+            },
+            Arc::new(AuthStore::new(AuthConfig {
+                enabled: false,
+                require_auth: false,
+                ..AuthConfig::default()
+            })),
+        );
+        let task1 = tokio::spawn(async move {
+            let _ = server1.serve_on(listener1).await;
+        });
+
+        let replica = RedDBRuntime::with_options(
+            RedDBOptions::temporary()
+                .with_replication(ReplicationConfig::replica(dns_endpoint.clone()))
+                .with_replica_loop_enabled(false),
+        )
+        .expect("replica");
+        let client1 = connect_replica_client(&dns_endpoint)
+            .await
+            .expect("connect primary 1");
+        let (client_tx, client_rx) = tokio::sync::watch::channel(client1);
+        let auth = crate::replication::request_auth::ReplicaRequestAuth::from_env().expect("auth");
+        let obs_task = tokio::spawn(replica.clone().observe_volumes(
+            client_rx,
+            auth,
+            "b49-vol-rep".to_string(),
+            dns_endpoint.clone(),
+        ));
+
+        // Kill Primary #1, boot Primary #2 at a new port, and rotate DNS + channel.
+        task1.abort();
+        let _ = task1.await;
+        let primary2 = RedDBRuntime::with_options(
+            RedDBOptions::temporary().with_replication(ReplicationConfig::primary()),
+        )
+        .expect("primary 2");
+        primary2
+            .primary_replication()
+            .expect("primary 2 repl")
+            .register_replica("b49-vol-rep".into());
+        let p2_id = primary2.node_id();
+        let listener2 = std::net::TcpListener::bind("127.0.0.1:0").expect("bind 2");
+        let addr2 = listener2.local_addr().expect("addr 2");
+        TEST_REPLICA_DNS_OVERRIDES
+            .get()
+            .expect("dns map")
+            .write()
+            .insert(dns_endpoint.clone(), format!("http://{addr2}"));
+        let server2 = RedDBGrpcServer::with_options(
+            primary2.clone(),
+            GrpcServerOptions {
+                bind_addr: addr2.to_string(),
+                tls: None,
+            },
+            Arc::new(AuthStore::new(AuthConfig {
+                enabled: false,
+                require_auth: false,
+                ..AuthConfig::default()
+            })),
+        );
+        let task2 = tokio::spawn(async move {
+            let _ = server2.serve_on(listener2).await;
+        });
+
+        let client2 = connect_replica_client(&dns_endpoint)
+            .await
+            .expect("connect primary 2");
+        let _ = client_tx.send(client2);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let topology = replica.volume_topology("b49-vol-rep".to_string(), None);
+                let observed = topology.get("group_id").and_then(|v| v.as_str());
+                if observed == Some(p2_id.as_str()) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("observe_volumes must switch to rotated primary endpoint");
+
+        drop(client_tx);
+        obs_task.abort();
+        task2.abort();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2711,8 +3156,6 @@ impl RedDBRuntime {
         };
 
         runtime.block_on(async move {
-            use crate::grpc::proto::red_db_client::RedDbClient;
-
             let mut client = loop {
                 if stopped.load(AtomicOrdering::Acquire) {
                     return;
@@ -2723,23 +3166,12 @@ impl RedDBRuntime {
                 }
                 let connect_result = tokio::select! {
                     _ = notified => return,
-                    res = async {
-                        let ep = tonic::transport::Endpoint::from_shared(endpoint.clone())
-                            .map_err(|e| format!("{e}"))?
-                            .initial_connection_window_size(Some(16 * 1024 * 1024))
-                            .initial_stream_window_size(Some(4 * 1024 * 1024))
-                            .tcp_nodelay(true);
-                        let channel = ep.connect().await.map_err(|e| format!("{e}"))?;
-                        Ok::<_, String>(RedDbClient::new(channel))
-                    } => res,
+                    res = connect_replica_client(&endpoint) => res,
                 };
                 match connect_result {
                     Ok(client) => {
                         self.persist_replication_health("connecting", "", None, None);
-                        let max_message_bytes = crate::transport::grpc_max_message_bytes();
-                        break client
-                            .max_decoding_message_size(max_message_bytes)
-                            .max_encoding_message_size(max_message_bytes);
+                        break client;
                     }
                     Err(_) => {
                         self.persist_replication_health(
@@ -2864,8 +3296,11 @@ impl RedDBRuntime {
             // Resume the long wait only after a successful pull, including on reconnect.
             let mut await_data = false;
             // The loop owns this executor. Its shutdown also drops the observation task.
+            // Share a `watch` channel so volume observation swaps onto fresh DNS-resolved
+            // gRPC clients immediately after a primary Pod IP rotation (`B-49`).
+            let (client_tx, client_rx) = tokio::sync::watch::channel(client.clone());
             tokio::spawn(self.clone().observe_volumes(
-                client.clone(),
+                client_rx,
                 request_auth.clone(),
                 replica_id.clone(),
                 endpoint.clone(),
@@ -2873,6 +3308,7 @@ impl RedDBRuntime {
             let mut binary_stream_supported = None;
             let mut bidi_stream_supported = None;
             let mut active_stream: Option<ActiveBinaryWalStream> = None;
+            let mut needs_reconnect = false;
             // A crash or transport failure can leave the local durable cursor
             // ahead of the primary slot. Reconcile it before awaiting or
             // applying more WAL, and retain it until the primary accepts the ACK.
@@ -2894,6 +3330,53 @@ impl RedDBRuntime {
             'replay: loop {
                 if stopped.load(AtomicOrdering::Acquire) {
                     break 'replay;
+                }
+                if needs_reconnect {
+                    active_stream = None;
+                    prefetched = None;
+                    await_data = false;
+                    binary_stream_supported = None;
+                    bidi_stream_supported = None;
+                    let notified = shutdown_notify.notified();
+                    if stopped.load(AtomicOrdering::Acquire) {
+                        break 'replay;
+                    }
+                    let reconnect_result = tokio::select! {
+                        _ = notified => break 'replay,
+                        res = connect_replica_client(&endpoint) => res,
+                    };
+                    match reconnect_result {
+                        Ok(fresh_client) => {
+                            client = fresh_client;
+                            let _ = client_tx.send(client.clone());
+                            needs_reconnect = false;
+                            pending_ack_lsn = (since_lsn > 0).then_some(since_lsn);
+                            tracing::info!(
+                                target: "reddb::replication::replica",
+                                endpoint = %endpoint,
+                                since_lsn,
+                                "reconnected replica gRPC client with fresh endpoint resolution"
+                            );
+                        }
+                        Err(err) => {
+                            persist_health(
+                                "connecting",
+                                &format!("waiting for primary reconnect: {err}"),
+                                None,
+                                None,
+                            );
+                            if !cancellable_sleep(
+                                std::time::Duration::from_millis(poll_ms.max(250)),
+                                &stopped,
+                                &shutdown_notify,
+                            )
+                            .await
+                            {
+                                break 'replay;
+                            }
+                            continue 'replay;
+                        }
+                    }
                 }
                 let open = reddb_wire::replication::WalStreamOpen {
                     since_lsn,
@@ -2948,7 +3431,12 @@ impl RedDBRuntime {
                         has_pipelined_inflight = false;
                     }
                     active_stream = None;
+                    prefetched = None;
                     await_data = false;
+                    binary_stream_supported = None;
+                    bidi_stream_supported = None;
+                    needs_reconnect = true;
+                    pending_ack_lsn = (since_lsn > 0).then_some(since_lsn);
                     persist_health(
                         "connecting",
                         &format!("primary WAL stream request failed: {error}"),
@@ -3035,6 +3523,10 @@ impl RedDBRuntime {
                                 {
                                     Ok(lsn) => lsn,
                                     Err(err) => {
+                                        active_stream = None;
+                                        prefetched = None;
+                                        await_data = false;
+                                        needs_reconnect = true;
                                         persist_health_with_catchup(
                                             "rebootstrap_error",
                                             &format!("failed to stage basebackup rebootstrap: {err}"),
@@ -3209,6 +3701,10 @@ impl RedDBRuntime {
                                 {
                                     Ok(lsn) => lsn,
                                     Err(err) => {
+                                        active_stream = None;
+                                        prefetched = None;
+                                        await_data = false;
+                                        needs_reconnect = true;
                                         persist_health(
                                             "rebootstrap_error",
                                             &format!("failed to stage basebackup rebootstrap: {err}"),
@@ -3382,6 +3878,9 @@ impl RedDBRuntime {
                             .is_err()
                             {
                                 active_stream = None;
+                                prefetched = None;
+                                await_data = false;
+                                needs_reconnect = true;
                                 persist_health(
                                     "ack_error",
                                     "primary ack_replica_lsn request failed",
@@ -4130,6 +4629,10 @@ impl RedDBRuntime {
                                         }
                                         Err(_) => {
                                             active_stream = None;
+                                            prefetched = None;
+                                            await_data = false;
+                                            needs_reconnect = true;
+                                            pending_ack_lsn = (since_lsn > 0).then_some(since_lsn);
                                             persist_health(
                                                 "ack_error",
                                                 "primary ack_replica_lsn request failed",
