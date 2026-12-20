@@ -128,20 +128,22 @@ impl<P: PageStore> BTree<P> {
         if root_id == 0 {
             return Ok(None);
         }
-        let (mut leaf_id, _) = self.find_leaf(root_id, key)?;
+        let (_, mut page) = self.find_leaf_page(root_id, key)?;
         const MAX_RIGHTLINK_HOPS: usize = 32;
-        for _ in 0..MAX_RIGHTLINK_HOPS {
-            let page = self.pager.read_page(leaf_id)?;
+        for hops in 0..=MAX_RIGHTLINK_HOPS {
             let right = leaf_right_sibling(&page);
             let cells = usize::from(page.cell_count());
             if right != 0 && cells > 0 && key > read_leaf_cell_borrowed(&page, cells - 1)?.0 {
-                leaf_id = right;
+                if hops == MAX_RIGHTLINK_HOPS {
+                    break;
+                }
+                page = self.pager.read_page(right)?;
                 continue;
             }
             return Ok(Some(page));
         }
-        let (leaf_id, _) = self.find_leaf(self.root_page_id(), key)?;
-        Ok(Some(self.pager.read_page(leaf_id)?))
+        let (_, page) = self.find_leaf_page(self.root_page_id(), key)?;
+        Ok(Some(page))
     }
 
     /// Bound value materialization before allocating overflow or decode buffers.
@@ -151,8 +153,11 @@ impl<P: PageStore> BTree<P> {
             return Ok(None);
         }
 
-        // Descend from root to the target leaf
-        let (leaf_id, _) = self.find_leaf(root_id, key)?;
+        // Descend from root to the target leaf and reuse the already-fetched
+        // (and proof-verified, when backed by a verified PageStore) leaf image
+        // instead of discarding it and immediately re-reading the same page ID
+        // (`M-15` Slice 0).
+        let (_, mut page) = self.find_leaf_page(root_id, key)?;
 
         // D3 — Lehman-Yao right-link traversal.
         //
@@ -163,10 +168,7 @@ impl<P: PageStore> BTree<P> {
         // from the root. Cap at MAX_RIGHTLINK_HOPS to guard against corrupt
         // link chains.
         const MAX_RIGHTLINK_HOPS: usize = 32;
-        let mut current_id = leaf_id;
-        for _ in 0..MAX_RIGHTLINK_HOPS {
-            let page = self.pager.read_page(current_id)?;
-
+        for hops in 0..=MAX_RIGHTLINK_HOPS {
             match search_leaf(&page, key)? {
                 SearchResult::Found(pos) => {
                     let (_, stored) = read_leaf_cell_borrowed(&page, pos)?;
@@ -179,8 +181,11 @@ impl<P: PageStore> BTree<P> {
                     if right != 0 {
                         if let Some(high_key) = leaf_high_key(&page)? {
                             if key > high_key.as_slice() {
+                                if hops == MAX_RIGHTLINK_HOPS {
+                                    break;
+                                }
                                 // Key belongs on a right sibling — follow link
-                                current_id = right;
+                                page = self.pager.read_page(right)?;
                                 continue;
                             }
                         }
@@ -192,8 +197,7 @@ impl<P: PageStore> BTree<P> {
         }
 
         // Exhausted hop limit — fall back to root descent (corrupt link chain)
-        let (leaf_id, _) = self.find_leaf(self.root_page_id(), key)?;
-        let page = self.pager.read_page(leaf_id)?;
+        let (_, page) = self.find_leaf_page(self.root_page_id(), key)?;
         match search_leaf(&page, key)? {
             SearchResult::Found(pos) => {
                 let (_, stored) = read_leaf_cell_borrowed(&page, pos)?;
@@ -1016,8 +1020,7 @@ impl<P: PageStore> BTree<P> {
             });
         }
 
-        let (leaf_id, _) = self.find_leaf(root_id, key)?;
-        let page = self.pager.read_page(leaf_id)?;
+        let (leaf_id, page) = self.find_leaf_page(root_id, key)?;
 
         let position = match search_leaf(&page, key)? {
             SearchResult::Found(pos) => pos,
@@ -1113,6 +1116,37 @@ impl<P: PageStore> BTree<P> {
             child_id = parent_id;
         }
         Ok(None)
+    }
+
+    /// Read-only descent from `page_id` returning the leaf ID together with
+    /// the already-fetched (and verified, on proof-backed pagers) [`Page`],
+    /// avoiding an unused path allocation and duplicate leaf fetch (`M-15` Slice 0).
+    fn find_leaf_page(&self, page_id: u32, key: &[u8]) -> BTreeResult<(u32, Page)> {
+        let mut current_id = page_id;
+
+        // A u32 page address space cannot contain a valid B-tree this deep.
+        // Bound corrupt child cycles before looping indefinitely.
+        for _ in 0..64 {
+            let page = self.pager.read_page(current_id)?;
+
+            match page.page_type()? {
+                PageType::BTreeLeaf => {
+                    return Ok((current_id, page));
+                }
+                PageType::BTreeInterior => {
+                    current_id = find_child(&page, key)?;
+                }
+                other => {
+                    return Err(BTreeError::Corrupted(format!(
+                        "Unexpected page type in B-tree: {:?}",
+                        other
+                    )));
+                }
+            }
+        }
+        Err(BTreeError::Corrupted(
+            "B-tree descent exceeds maximum depth".into(),
+        ))
     }
 
     /// Find the leaf page containing the key

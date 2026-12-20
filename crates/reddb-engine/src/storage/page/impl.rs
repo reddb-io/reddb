@@ -160,14 +160,17 @@ impl Page {
         reddb_file::set_paged_page_checksum(&mut self.data, checksum);
     }
 
-    /// Verify page checksum
+    /// Verify page checksum without cloning the 16 KiB page buffer (`M-15` Slice 0).
     pub fn verify_checksum(&self) -> Result<(), PageError> {
         let stored = reddb_file::paged_page_checksum(&self.data);
 
-        // Calculate checksum with stored value zeroed
-        let mut temp = *self.as_bytes();
-        reddb_file::clear_paged_page_checksum(&mut temp);
-        let calculated = crc32(&temp);
+        // Stream the 32-byte header (checksum bytes zeroed by the canonical
+        // `reddb_file` layout helper) followed by the borrowed page tail.
+        let (header, tail) = reddb_file::paged_page_checksum_parts(&self.data);
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&header);
+        hasher.update(tail);
+        let calculated = hasher.finalize();
 
         if stored != calculated {
             Err(PageError::ChecksumMismatch {

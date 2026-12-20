@@ -363,12 +363,15 @@ fn restore_manifest_page_if_torn(data_path: &Path) -> Result<bool> {
 }
 
 /// Verify a page's own CRC the way the pager's `Page::verify_checksum` does:
-/// CRC over the page with the checksum field zeroed.
+/// CRC over the page with the checksum field zeroed (streaming without cloning
+/// the full 16 KiB page).
 fn page_checksum_valid(page: &[u8; PAGE_SIZE]) -> bool {
     let stored = reddb_file::paged_page_checksum(page);
-    let mut scratch = *page;
-    reddb_file::clear_paged_page_checksum(&mut scratch);
-    stored == crate::storage::engine::crc32::crc32(&scratch)
+    let (header, tail) = reddb_file::paged_page_checksum_parts(page);
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(&header);
+    hasher.update(tail);
+    stored == hasher.finalize()
 }
 
 fn superblock_offset(copy_index: usize) -> u64 {
