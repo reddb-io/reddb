@@ -506,3 +506,195 @@ async fn cluster_non_owner_queue_subscribe_resolves_wakes_and_drains() {
         node.kill();
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cluster_fanout_group_create_and_seek_replicates_across_all_nodes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let nodes = boot_three_node_cluster(dir.path()).await;
+
+    let mut target_queue = None;
+    let mut non_owner_idx = 0usize;
+    let mut owner_idx = 0usize;
+    for i in 0..12 {
+        let qname = format!("cq_fanout_{i}");
+        let rt0 = nodes[0].runtime.clone();
+        let create_sql = format!("CREATE QUEUE {qname} FANOUT LEASE_DURABILITY VOLATILE");
+        tokio::task::spawn_blocking(move || {
+            exec_sql(&rt0, &create_sql).expect("create fanout queue");
+        })
+        .await
+        .expect("join create");
+
+        let catalog = nodes[0].coordinator.catalog_snapshot();
+        let coll_id = CollectionId::new(&qname).expect("collection id");
+        if let Some(range) = catalog.route_shard_key(&coll_id, qname.as_bytes()) {
+            let owner_str = range.owner().as_str();
+            if let Some(idx) = nodes
+                .iter()
+                .position(|n| owner_str == n.node_id || owner_str == format!("CN={}", n.node_id))
+            {
+                owner_idx = idx;
+                non_owner_idx = (idx + 1) % nodes.len();
+                target_queue = Some(qname);
+                break;
+            }
+        }
+    }
+    let queue_name = target_queue.expect("cluster must route fanout queue");
+    assert_ne!(non_owner_idx, owner_idx);
+    let other_mirror_idx = 3 - owner_idx - non_owner_idx;
+
+    // 1. Create both consumer groups from a NON-OWNER node; DDL broadcast must
+    //    replicate group metadata to all 3 nodes without erasing CREATE QUEUE.
+    let non_owner_rt = nodes[non_owner_idx].runtime.clone();
+    let q1 = queue_name.clone();
+    tokio::task::spawn_blocking(move || {
+        exec_sql(&non_owner_rt, &format!("QUEUE GROUP CREATE {q1} grp_a"))
+            .expect("group create grp_a");
+        exec_sql(&non_owner_rt, &format!("QUEUE GROUP CREATE {q1} grp_b"))
+            .expect("group create grp_b");
+    })
+    .await
+    .expect("join group create");
+
+    // 2. Push 6 messages via the other non-owner node, then drain grp_a and grp_b.
+    let push_rt = nodes[other_mirror_idx].runtime.clone();
+    let q2 = queue_name.clone();
+    tokio::task::spawn_blocking(move || {
+        for i in 0..6 {
+            exec_sql(&push_rt, &format!("QUEUE PUSH {q2} 'evt-{i}'")).expect("push fanout msg");
+        }
+        let read_a = exec_sql(
+            &push_rt,
+            &format!("QUEUE READ {q2} GROUP grp_a CONSUMER c0 COUNT 10"),
+        )
+        .expect("read grp_a");
+        assert_eq!(read_a.result.records.len(), 6);
+        let ids_a: Vec<String> = read_a
+            .result
+            .records
+            .iter()
+            .filter_map(|r| r.get("id").map(|v| format!("'{}'", v)))
+            .collect();
+        for id in &ids_a {
+            exec_sql(&push_rt, &format!("QUEUE ACK {q2} {id} GROUP grp_a")).expect("ack grp_a");
+        }
+
+        let read_b = exec_sql(
+            &push_rt,
+            &format!("QUEUE READ {q2} GROUP grp_b CONSUMER c0 COUNT 10"),
+        )
+        .expect("read grp_b");
+        assert_eq!(read_b.result.records.len(), 6);
+        let ids_b: Vec<String> = read_b
+            .result
+            .records
+            .iter()
+            .filter_map(|r| r.get("id").map(|v| format!("'{}'", v)))
+            .collect();
+        for id in &ids_b {
+            exec_sql(&push_rt, &format!("QUEUE ACK {q2} {id} GROUP grp_b")).expect("ack grp_b");
+        }
+    })
+    .await
+    .expect("join push+drain");
+
+    // 3. Seek grp_a TO EARLIEST from a NON-OWNER node (must NOT fail with
+    //    CommitUncertain / range WAL captured 0 of 1 affected rows).
+    let non_owner_rt2 = nodes[non_owner_idx].runtime.clone();
+    let q3 = queue_name.clone();
+    let seek_earliest = tokio::task::spawn_blocking(move || {
+        exec_sql(
+            &non_owner_rt2,
+            &format!("QUEUE GROUP SEEK {q3} grp_a TO EARLIEST"),
+        )
+        .expect("seek earliest via non-owner")
+    })
+    .await
+    .expect("join seek earliest");
+    assert_eq!(
+        seek_earliest.result.records[0].get("committed_offset"),
+        Some(&Value::UnsignedInteger(0))
+    );
+    assert_eq!(
+        seek_earliest.result.records[0].get("lag"),
+        Some(&Value::UnsignedInteger(6))
+    );
+
+    // 4. Seek TO OFFSET 2 via the non-owner node -> authoritative lag=4,
+    //    then read remaining 4 messages, then seek TO EARLIEST via owner and
+    //    verify all 6 replay while grp_b stays untouched at lag 0.
+    let non_owner_rt3 = nodes[non_owner_idx].runtime.clone();
+    let owner_rt = nodes[owner_idx].runtime.clone();
+    let q4 = queue_name.clone();
+    tokio::task::spawn_blocking(move || {
+        let seek_off = exec_sql(
+            &non_owner_rt3,
+            &format!("QUEUE GROUP SEEK {q4} grp_a TO OFFSET 2"),
+        )
+        .expect("seek offset 2 via non-owner");
+        assert_eq!(
+            seek_off.result.records[0].get("committed_offset"),
+            Some(&Value::UnsignedInteger(2))
+        );
+        assert_eq!(
+            seek_off.result.records[0].get("lag"),
+            Some(&Value::UnsignedInteger(4))
+        );
+
+        let partial = exec_sql(
+            &non_owner_rt3,
+            &format!("QUEUE READ {q4} GROUP grp_a CONSUMER c1 COUNT 10"),
+        )
+        .expect("read after offset seek");
+        let partial_payloads: Vec<String> = partial
+            .result
+            .records
+            .iter()
+            .filter_map(|r| match r.get("payload") {
+                Some(Value::Text(s)) => Some(s.to_string()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(partial_payloads, vec!["evt-2", "evt-3", "evt-4", "evt-5"]);
+
+        let seek_latest = exec_sql(&owner_rt, &format!("QUEUE GROUP SEEK {q4} grp_a TO LATEST"))
+            .expect("seek latest via owner");
+        assert_eq!(
+            seek_latest.result.records[0].get("lag"),
+            Some(&Value::UnsignedInteger(0))
+        );
+
+        let seek_again = exec_sql(
+            &non_owner_rt3,
+            &format!("QUEUE GROUP SEEK {q4} grp_a TO EARLIEST"),
+        )
+        .expect("seek earliest again");
+        assert_eq!(
+            seek_again.result.records[0].get("lag"),
+            Some(&Value::UnsignedInteger(6))
+        );
+        let full_replay = exec_sql(
+            &non_owner_rt3,
+            &format!("QUEUE READ {q4} GROUP grp_a CONSUMER c2 COUNT 10"),
+        )
+        .expect("full replay");
+        assert_eq!(full_replay.result.records.len(), 6);
+
+        let grp_b_check = exec_sql(
+            &non_owner_rt3,
+            &format!("QUEUE READ {q4} GROUP grp_b CONSUMER c2 COUNT 10"),
+        )
+        .expect("grp_b untouched");
+        assert!(
+            grp_b_check.result.records.is_empty(),
+            "seeking grp_a must leave grp_b untouched at lag 0"
+        );
+    })
+    .await
+    .expect("join seek+replay");
+
+    for node in nodes {
+        node.kill();
+    }
+}
