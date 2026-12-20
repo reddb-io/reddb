@@ -419,6 +419,28 @@ impl SortedColumnIndex {
     }
 }
 
+/// Default maximum distinct prefix jumps a composite B-tree skip scan will
+/// perform before yielding cleanly to a sequential / morsel-parallel scan
+/// (PG 18/19 stress-first high-cardinality guardrail — e.g. UUID leading columns).
+pub const DEFAULT_SKIP_SCAN_MAX_PREFIX_JUMPS: usize = 256;
+
+/// Selectivity divisor for unbounded in-memory composite skip scans: when a
+/// query would return more than `total_rows / SKIP_SCAN_SELECTIVITY_DIVISOR`
+/// rows (with floor `SKIP_SCAN_MIN_CANDIDATES`), prefer sequential/morsel scan.
+const SKIP_SCAN_SELECTIVITY_DIVISOR: usize = 8;
+const SKIP_SCAN_MIN_CANDIDATES: usize = 128;
+
+/// Telemetry returned by a composite B-tree skip scan (`O(D * log N)` proof).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SkipScanStats {
+    /// Number of distinct leading prefix hops executed.
+    pub prefix_jumps: usize,
+    /// Number of distinct B-tree key entries inspected (probes + matching keys).
+    pub keys_visited: usize,
+    /// Number of matching entity IDs collected.
+    pub matched_ids: usize,
+}
+
 /// Compact composite key for [`SortedCompositeIndex`].
 ///
 /// Two-column composite indexes (the overwhelmingly common case, e.g.
@@ -429,6 +451,10 @@ impl SortedColumnIndex {
 enum CompositeKey {
     Pair([CanonicalKey; 2]),
     Many(Box<[CanonicalKey]>),
+    /// Seek-only sentinel strictly greater than every real key that starts with
+    /// the inner prefix slice, and strictly less than every real key whose
+    /// prefix sorts after it. Never inserted into the `BTreeMap`.
+    AfterPrefix(Box<[CanonicalKey]>),
 }
 
 impl CompositeKey {
@@ -456,6 +482,19 @@ impl CompositeKey {
     }
 
     #[inline]
+    fn after_prefix(prefix: &[CanonicalKey]) -> Self {
+        Self::AfterPrefix(prefix.to_vec().into_boxed_slice())
+    }
+
+    #[inline]
+    fn after_prefix_and_tail(prefix: &[CanonicalKey], tail: CanonicalKey) -> Self {
+        let mut key = Vec::with_capacity(prefix.len() + 1);
+        key.extend_from_slice(prefix);
+        key.push(tail);
+        Self::AfterPrefix(key.into_boxed_slice())
+    }
+
+    #[inline]
     fn from_slice(keys: &[CanonicalKey]) -> Self {
         if keys.len() == 2 {
             Self::Pair([keys[0].clone(), keys[1].clone()])
@@ -468,7 +507,29 @@ impl CompositeKey {
     fn as_slice(&self) -> &[CanonicalKey] {
         match self {
             Self::Pair(pair) => pair.as_slice(),
-            Self::Many(slice) => slice,
+            Self::Many(slice) | Self::AfterPrefix(slice) => slice,
+        }
+    }
+
+    #[inline]
+    fn cmp_keys(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (self, other) {
+            (Self::AfterPrefix(a), Self::AfterPrefix(b)) => {
+                let m = a.len().min(b.len());
+                a[..m].cmp(&b[..m]).then_with(|| b.len().cmp(&a.len()))
+            }
+            (Self::AfterPrefix(p), key) => {
+                let k = key.as_slice();
+                let m = p.len().min(k.len());
+                p[..m].cmp(&k[..m]).then(Ordering::Greater)
+            }
+            (key, Self::AfterPrefix(p)) => {
+                let k = key.as_slice();
+                let m = k.len().min(p.len());
+                k[..m].cmp(&p[..m]).then(Ordering::Less)
+            }
+            (a, b) => a.as_slice().cmp(b.as_slice()),
         }
     }
 
@@ -486,7 +547,7 @@ impl CompositeKey {
 impl PartialEq for CompositeKey {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.as_slice() == other.as_slice()
+        self.cmp_keys(other) == std::cmp::Ordering::Equal
     }
 }
 
@@ -502,7 +563,7 @@ impl PartialOrd for CompositeKey {
 impl Ord for CompositeKey {
     #[inline]
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.as_slice().cmp(other.as_slice())
+        self.cmp_keys(other)
     }
 }
 
@@ -586,6 +647,14 @@ enum CompositeEntries {
 pub struct SortedCompositeIndex {
     entries: CompositeEntries,
     entry_memory_bytes: usize,
+    /// Per-column first observed non-NULL canonical family (for safe range/skip
+    /// coercion checks without false mixed-family rejections on nullable columns).
+    col_non_null_families: Vec<Option<CanonicalKeyFamily>>,
+    /// Per-column flag set when two distinct non-NULL families are observed.
+    col_mixed_families: Vec<bool>,
+    /// Count of rows that failed key extraction (missing column or unsupported
+    /// value like NaN/Vector). Non-zero forces skip-scan fallback to full scan.
+    unindexed_rows: usize,
 }
 
 impl SortedCompositeIndex {
@@ -593,6 +662,29 @@ impl SortedCompositeIndex {
         Self {
             entries: CompositeEntries::Empty,
             entry_memory_bytes: 0,
+            col_non_null_families: Vec::new(),
+            col_mixed_families: Vec::new(),
+            unindexed_rows: 0,
+        }
+    }
+
+    #[inline]
+    fn record_key_families(&mut self, key: &CompositeKey) {
+        let slice = key.as_slice();
+        if self.col_non_null_families.len() < slice.len() {
+            self.col_non_null_families.resize(slice.len(), None);
+            self.col_mixed_families.resize(slice.len(), false);
+        }
+        for (idx, part) in slice.iter().enumerate() {
+            let fam = part.family();
+            if fam == CanonicalKeyFamily::Null {
+                continue;
+            }
+            match self.col_non_null_families[idx] {
+                None => self.col_non_null_families[idx] = Some(fam),
+                Some(existing) if existing != fam => self.col_mixed_families[idx] = true,
+                Some(_) => {}
+            }
         }
     }
 
@@ -627,6 +719,7 @@ impl SortedCompositeIndex {
     }
 
     fn insert_key(&mut self, key: CompositeKey, entity_id: EntityId) {
+        self.record_key_families(&key);
         if let CompositeKey::Pair([ref k0, ref k1]) = key {
             if let (Some((f0, o0)), Some((f1, o1))) =
                 (canonical_key_to_scalar(k0), canonical_key_to_scalar(k1))
@@ -676,9 +769,11 @@ impl SortedCompositeIndex {
         entity_id: EntityId,
     ) -> bool {
         let CanonicalizedValue::Exact(k0) = classify_sorted_value(v0) else {
+            self.unindexed_rows = self.unindexed_rows.saturating_add(1);
             return false;
         };
         let CanonicalizedValue::Exact(k1) = classify_sorted_value(v1) else {
+            self.unindexed_rows = self.unindexed_rows.saturating_add(1);
             return false;
         };
         self.insert_key(CompositeKey::Pair([k0, k1]), entity_id);
@@ -879,6 +974,8 @@ impl SortedCompositeIndex {
     ) {
         if let Some(key) = Self::extract_composite_key(columns, fields) {
             self.insert_key(key, entity_id);
+        } else {
+            self.unindexed_rows = self.unindexed_rows.saturating_add(1);
         }
     }
 
@@ -1092,6 +1189,646 @@ impl SortedCompositeIndex {
             }
         }
     }
+
+    /// Whether column `col_idx` safely supports skip-scan comparisons against
+    /// `target_family` (no missing/unindexed rows and homogeneous non-NULL family).
+    fn supports_skip_seek_family(&self, col_idx: usize, target_family: CanonicalKeyFamily) -> bool {
+        if self.unindexed_rows > 0 {
+            return false;
+        }
+        if self
+            .col_mixed_families
+            .get(col_idx)
+            .copied()
+            .unwrap_or(false)
+        {
+            return false;
+        }
+        match self.col_non_null_families.get(col_idx).copied().flatten() {
+            // Empty or all-NULL column: safe (returns 0 rows for non-NULL seek).
+            None => true,
+            Some(stored) => stored == target_family,
+        }
+    }
+
+    /// Adaptive maximum distinct prefix jumps for a table of `total_entries`
+    /// rows so high-cardinality leading columns (e.g. UUIDs) abort early and
+    /// defer to sequential/morsel scan.
+    #[inline]
+    fn effective_skip_jump_limit(total_entries: usize, max_prefix_jumps: usize) -> usize {
+        if total_entries >= 64 {
+            max_prefix_jumps.min((total_entries / 2).max(16))
+        } else {
+            max_prefix_jumps
+        }
+    }
+
+    /// PG 18/19-style **B-Tree Skip Scan** over a composite B-tree index.
+    ///
+    /// Handles queries constraining column `seek_col` (`seek_col > fixed_prefix.len()`)
+    /// while skipping over distinct values of the unconstrained (or range-bounded)
+    /// intermediate column(s) `fixed_prefix.len()..seek_col`:
+    ///
+    /// - `(a, b)` with `WHERE b = $1` or `WHERE b BETWEEN $1 AND $2` (`fixed_prefix = []`, `seek_col = 1`)
+    /// - `(a, b, c)` with `WHERE a = $1 AND c = $2` (`fixed_prefix = [a]`, `seek_col = 2`)
+    /// - `(a, b)` with `WHERE a BETWEEN lo AND hi AND b = $1` (`skip_bounds = Some((lo, hi))`, `seek_col = 1`)
+    /// - Nullable leading values (`CanonicalKey::Null` sorts first and is hopped identically).
+    ///
+    /// Jumps strictly past each distinct prefix via `O(log N)` seeks
+    /// (`Excluded((cur_a, u64::MAX))` on zero-alloc `PairScalar`,
+    /// `Excluded(CompositeKey::AfterPrefix(prefix))` on `Generic`), visiting
+    /// `O(D * log N + M)` keys instead of `O(N)`.
+    ///
+    /// Returns `None` (fail closed to full/morsel scan) when:
+    /// - unindexed rows or mixed non-NULL families exist in `seek_col`,
+    /// - distinct prefix jumps exceed the adaptive `max_prefix_jumps` guardrail, or
+    /// - unbounded result selectivity exceeds `total_entries / 8` (floor 128).
+    #[allow(clippy::too_many_arguments)]
+    pub fn skip_scan(
+        &self,
+        fixed_prefix: &[CanonicalKey],
+        skip_bounds: Option<(
+            std::ops::Bound<&CanonicalKey>,
+            std::ops::Bound<&CanonicalKey>,
+        )>,
+        seek_col: usize,
+        seek_bounds: (
+            std::ops::Bound<&CanonicalKey>,
+            std::ops::Bound<&CanonicalKey>,
+        ),
+        limit: usize,
+        max_prefix_jumps: usize,
+    ) -> Option<(Vec<EntityId>, SkipScanStats)> {
+        use std::ops::Bound;
+
+        if seek_col <= fixed_prefix.len() || max_prefix_jumps == 0 {
+            return None;
+        }
+        if limit == 0 {
+            return Some((Vec::new(), SkipScanStats::default()));
+        }
+
+        // Determine the seek column's target family and validate bound ordering.
+        let target_family = match (seek_bounds.0, seek_bounds.1) {
+            (Bound::Included(lo), Bound::Included(hi)) => {
+                if lo.family() != hi.family() {
+                    return None;
+                }
+                if lo > hi {
+                    return Some((Vec::new(), SkipScanStats::default()));
+                }
+                lo.family()
+            }
+            (Bound::Included(lo), Bound::Excluded(hi))
+            | (Bound::Excluded(lo), Bound::Included(hi))
+            | (Bound::Excluded(lo), Bound::Excluded(hi)) => {
+                if lo.family() != hi.family() {
+                    return None;
+                }
+                if lo >= hi {
+                    return Some((Vec::new(), SkipScanStats::default()));
+                }
+                lo.family()
+            }
+            (Bound::Included(k) | Bound::Excluded(k), Bound::Unbounded)
+            | (Bound::Unbounded, Bound::Included(k) | Bound::Excluded(k)) => k.family(),
+            (Bound::Unbounded, Bound::Unbounded) => return None,
+        };
+
+        if !self.supports_skip_seek_family(seek_col, target_family) {
+            return None;
+        }
+        for (i, fp) in fixed_prefix.iter().enumerate() {
+            if fp.family() != CanonicalKeyFamily::Null
+                && !self.supports_skip_seek_family(i, fp.family())
+            {
+                return None;
+            }
+        }
+        let mut skip_target_family: Option<CanonicalKeyFamily> = None;
+        if let Some((sb_lo, sb_hi)) = skip_bounds {
+            let skip_col = fixed_prefix.len();
+            let skip_fam = match (sb_lo, sb_hi) {
+                (
+                    Bound::Included(lo) | Bound::Excluded(lo),
+                    Bound::Included(hi) | Bound::Excluded(hi),
+                ) => {
+                    if lo.family() != hi.family() {
+                        return None;
+                    }
+                    Some(lo.family())
+                }
+                (Bound::Included(k) | Bound::Excluded(k), _)
+                | (_, Bound::Included(k) | Bound::Excluded(k)) => Some(k.family()),
+                (Bound::Unbounded, Bound::Unbounded) => None,
+            };
+            if let Some(fam) = skip_fam {
+                if !self.supports_skip_seek_family(skip_col, fam) {
+                    return None;
+                }
+                skip_target_family = Some(fam);
+            }
+        }
+
+        let total_entries = self.len();
+        if total_entries == 0 {
+            return Some((Vec::new(), SkipScanStats::default()));
+        }
+        let jump_cap = Self::effective_skip_jump_limit(total_entries, max_prefix_jumps);
+        let selectivity_cap = if limit < usize::MAX {
+            limit
+        } else {
+            (total_entries / SKIP_SCAN_SELECTIVITY_DIVISOR).max(SKIP_SCAN_MIN_CANDIDATES)
+        };
+
+        let mut stats = SkipScanStats::default();
+        let mut out = Vec::with_capacity(limit.min(128));
+
+        match &self.entries {
+            CompositeEntries::Empty => return Some((out, stats)),
+            CompositeEntries::PairScalar { f0, f1, map } => {
+                // PairScalar is strictly 2 columns: fixed_prefix must be empty and seek_col == 1.
+                if !fixed_prefix.is_empty() || seek_col != 1 {
+                    return None;
+                }
+                if *f1 != target_family {
+                    return None;
+                }
+                // Translate seek_bounds on col 1 into inclusive u64 range [target_lo..=target_hi].
+                let target_lo = match seek_bounds.0 {
+                    Bound::Unbounded => 0u64,
+                    Bound::Included(k) => canonical_key_to_scalar(k)?.1,
+                    Bound::Excluded(k) => match canonical_key_to_scalar(k)?.1.checked_add(1) {
+                        Some(v) => v,
+                        None => return Some((out, stats)),
+                    },
+                };
+                let target_hi = match seek_bounds.1 {
+                    Bound::Unbounded => u64::MAX,
+                    Bound::Included(k) => canonical_key_to_scalar(k)?.1,
+                    Bound::Excluded(k) => match canonical_key_to_scalar(k)?.1.checked_sub(1) {
+                        Some(v) => v,
+                        None => return Some((out, stats)),
+                    },
+                };
+                if target_lo > target_hi {
+                    return Some((out, stats));
+                }
+
+                // Translate optional skip_bounds on col 0 into inclusive u64 range [skip_lo..=skip_hi].
+                let (skip_lo, skip_hi) = match skip_bounds {
+                    None => (0u64, u64::MAX),
+                    Some((lo_b, hi_b)) => {
+                        let lo = match lo_b {
+                            Bound::Unbounded => 0u64,
+                            Bound::Included(k) => {
+                                let (fam, ord) = canonical_key_to_scalar(k)?;
+                                if fam != *f0 {
+                                    return None;
+                                }
+                                ord
+                            }
+                            Bound::Excluded(k) => {
+                                let (fam, ord) = canonical_key_to_scalar(k)?;
+                                if fam != *f0 {
+                                    return None;
+                                }
+                                match ord.checked_add(1) {
+                                    Some(v) => v,
+                                    None => return Some((out, stats)),
+                                }
+                            }
+                        };
+                        let hi = match hi_b {
+                            Bound::Unbounded => u64::MAX,
+                            Bound::Included(k) => {
+                                let (fam, ord) = canonical_key_to_scalar(k)?;
+                                if fam != *f0 {
+                                    return None;
+                                }
+                                ord
+                            }
+                            Bound::Excluded(k) => {
+                                let (fam, ord) = canonical_key_to_scalar(k)?;
+                                if fam != *f0 {
+                                    return None;
+                                }
+                                match ord.checked_sub(1) {
+                                    Some(v) => v,
+                                    None => return Some((out, stats)),
+                                }
+                            }
+                        };
+                        if lo > hi {
+                            return Some((out, stats));
+                        }
+                        (lo, hi)
+                    }
+                };
+
+                let mut next_a = skip_lo;
+                loop {
+                    let Some((&(cur_a, _), _)) =
+                        map.range((next_a, 0u64)..=(skip_hi, u64::MAX)).next()
+                    else {
+                        break;
+                    };
+                    stats.prefix_jumps += 1;
+                    stats.keys_visited += 1;
+                    if stats.prefix_jumps > jump_cap {
+                        return None;
+                    }
+
+                    // Direct O(log N) range seek strictly within (cur_a, target_lo..=target_hi).
+                    for (_, ids) in map.range((cur_a, target_lo)..=(cur_a, target_hi)) {
+                        stats.keys_visited += 1;
+                        for &id in ids.iter() {
+                            out.push(id);
+                            if out.len() >= limit {
+                                stats.matched_ids = out.len();
+                                return Some((out, stats));
+                            }
+                            if limit == usize::MAX
+                                && total_entries >= 512
+                                && out.len() > selectivity_cap
+                            {
+                                return None;
+                            }
+                        }
+                    }
+
+                    // Skip directly past all remaining keys with prefix `cur_a`.
+                    match cur_a.checked_add(1) {
+                        Some(after) if after <= skip_hi => next_a = after,
+                        _ => break,
+                    }
+                }
+            }
+            CompositeEntries::Generic(map) => {
+                // Compute outer prefix search bounds [prefix_lower, prefix_upper].
+                let mut prefix_lower: Bound<CompositeKey> = match skip_bounds {
+                    Some((Bound::Included(lo), _)) => Bound::Included(
+                        CompositeKey::from_prefix_and_tail(fixed_prefix, lo.clone()),
+                    ),
+                    Some((Bound::Excluded(lo), _)) => Bound::Excluded(
+                        CompositeKey::after_prefix_and_tail(fixed_prefix, lo.clone()),
+                    ),
+                    Some((Bound::Unbounded, _)) => {
+                        if skip_target_family.is_some_and(|f| f != CanonicalKeyFamily::Null) {
+                            Bound::Excluded(CompositeKey::after_prefix_and_tail(
+                                fixed_prefix,
+                                CanonicalKey::Null,
+                            ))
+                        } else if fixed_prefix.is_empty() {
+                            Bound::Unbounded
+                        } else {
+                            Bound::Included(CompositeKey::from_slice(fixed_prefix))
+                        }
+                    }
+                    None => {
+                        if fixed_prefix.is_empty() {
+                            Bound::Unbounded
+                        } else {
+                            Bound::Included(CompositeKey::from_slice(fixed_prefix))
+                        }
+                    }
+                };
+                let prefix_upper: Bound<CompositeKey> = match skip_bounds {
+                    Some((_, Bound::Included(hi))) => Bound::Excluded(
+                        CompositeKey::after_prefix_and_tail(fixed_prefix, hi.clone()),
+                    ),
+                    Some((_, Bound::Excluded(hi))) => Bound::Excluded(
+                        CompositeKey::from_prefix_and_tail(fixed_prefix, hi.clone()),
+                    ),
+                    Some((_, Bound::Unbounded)) | None => {
+                        if fixed_prefix.is_empty() {
+                            Bound::Unbounded
+                        } else {
+                            Bound::Excluded(CompositeKey::after_prefix(fixed_prefix))
+                        }
+                    }
+                };
+
+                // Reject empty outer prefix range early.
+                if let (
+                    Bound::Included(lo) | Bound::Excluded(lo),
+                    Bound::Included(hi) | Bound::Excluded(hi),
+                ) = (&prefix_lower, &prefix_upper)
+                {
+                    if lo > hi {
+                        return Some((out, stats));
+                    }
+                }
+
+                loop {
+                    let Some((first_key, _)) = map
+                        .range((prefix_lower.clone(), prefix_upper.clone()))
+                        .next()
+                    else {
+                        break;
+                    };
+                    let slice = first_key.as_slice();
+                    if slice.len() <= seek_col {
+                        return None;
+                    }
+                    if !fixed_prefix.is_empty() && &slice[..fixed_prefix.len()] != fixed_prefix {
+                        break;
+                    }
+                    let cur_prefix = slice[..seek_col].to_vec();
+                    stats.prefix_jumps += 1;
+                    stats.keys_visited += 1;
+                    if stats.prefix_jumps > jump_cap {
+                        return None;
+                    }
+
+                    // Build exact seek bounds for `[cur_prefix..., seek_bounds]` supporting
+                    // both final-column and middle-column seeks (when columns follow `seek_col`).
+                    let inner_lower = match seek_bounds.0 {
+                        Bound::Included(lo) => Bound::Included(CompositeKey::from_prefix_and_tail(
+                            &cur_prefix,
+                            lo.clone(),
+                        )),
+                        Bound::Excluded(lo) => Bound::Excluded(
+                            CompositeKey::after_prefix_and_tail(&cur_prefix, lo.clone()),
+                        ),
+                        Bound::Unbounded => {
+                            if target_family != CanonicalKeyFamily::Null {
+                                Bound::Excluded(CompositeKey::after_prefix_and_tail(
+                                    &cur_prefix,
+                                    CanonicalKey::Null,
+                                ))
+                            } else {
+                                Bound::Included(CompositeKey::from_slice(&cur_prefix))
+                            }
+                        }
+                    };
+                    let inner_upper = match seek_bounds.1 {
+                        Bound::Included(hi) => Bound::Excluded(
+                            CompositeKey::after_prefix_and_tail(&cur_prefix, hi.clone()),
+                        ),
+                        Bound::Excluded(hi) => Bound::Excluded(CompositeKey::from_prefix_and_tail(
+                            &cur_prefix,
+                            hi.clone(),
+                        )),
+                        Bound::Unbounded => {
+                            Bound::Excluded(CompositeKey::after_prefix(&cur_prefix))
+                        }
+                    };
+
+                    for (k, ids) in map.range((inner_lower, inner_upper)) {
+                        stats.keys_visited += 1;
+                        // Guard against matching NULL when `seek_bounds.0 == Unbounded`
+                        // (e.g. `b < 10`): SQL comparisons never match NULL.
+                        if k.as_slice()
+                            .get(seek_col)
+                            .is_some_and(|v| v.family() != target_family)
+                        {
+                            continue;
+                        }
+                        for &id in ids.iter() {
+                            out.push(id);
+                            if out.len() >= limit {
+                                stats.matched_ids = out.len();
+                                return Some((out, stats));
+                            }
+                            if limit == usize::MAX
+                                && total_entries >= 512
+                                && out.len() > selectivity_cap
+                            {
+                                return None;
+                            }
+                        }
+                    }
+
+                    // Jump directly past EVERY key sharing `cur_prefix` in O(log N)!
+                    prefix_lower = Bound::Excluded(CompositeKey::after_prefix(&cur_prefix));
+                    if let Bound::Excluded(ref hi) | Bound::Included(ref hi) = prefix_upper {
+                        if let Bound::Excluded(ref lo) = prefix_lower {
+                            if lo >= hi {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        stats.matched_ids = out.len();
+        Some((out, stats))
+    }
+
+    /// Lightweight bounded probe used by `EXPLAIN` to verify that a composite
+    /// index's leading prefix cardinality is within the skip-scan cost guardrail.
+    pub fn skip_scan_is_viable(
+        &self,
+        fixed_prefix: &[CanonicalKey],
+        skip_bounds: Option<(
+            std::ops::Bound<&CanonicalKey>,
+            std::ops::Bound<&CanonicalKey>,
+        )>,
+        seek_col: usize,
+        target_family: CanonicalKeyFamily,
+        max_prefix_jumps: usize,
+    ) -> bool {
+        use std::ops::Bound;
+
+        if seek_col <= fixed_prefix.len()
+            || !self.supports_skip_seek_family(seek_col, target_family)
+        {
+            return false;
+        }
+        for (i, fp) in fixed_prefix.iter().enumerate() {
+            if fp.family() != CanonicalKeyFamily::Null
+                && !self.supports_skip_seek_family(i, fp.family())
+            {
+                return false;
+            }
+        }
+        let mut skip_target_family: Option<CanonicalKeyFamily> = None;
+        if let Some((sb_lo, sb_hi)) = skip_bounds {
+            let skip_col = fixed_prefix.len();
+            let skip_fam = match (sb_lo, sb_hi) {
+                (
+                    Bound::Included(lo) | Bound::Excluded(lo),
+                    Bound::Included(hi) | Bound::Excluded(hi),
+                ) => {
+                    if lo.family() != hi.family() {
+                        return false;
+                    }
+                    Some(lo.family())
+                }
+                (Bound::Included(k) | Bound::Excluded(k), _)
+                | (_, Bound::Included(k) | Bound::Excluded(k)) => Some(k.family()),
+                (Bound::Unbounded, Bound::Unbounded) => None,
+            };
+            if let Some(fam) = skip_fam {
+                if !self.supports_skip_seek_family(skip_col, fam) {
+                    return false;
+                }
+                skip_target_family = Some(fam);
+            }
+        }
+        let total_entries = self.len();
+        if total_entries == 0 {
+            return true;
+        }
+        let jump_cap = Self::effective_skip_jump_limit(total_entries, max_prefix_jumps);
+        let mut jumps = 0usize;
+        match &self.entries {
+            CompositeEntries::Empty => true,
+            CompositeEntries::PairScalar { f0, f1, map } => {
+                if !fixed_prefix.is_empty() || seek_col != 1 || *f1 != target_family {
+                    return false;
+                }
+                let (skip_lo, skip_hi) = match skip_bounds {
+                    None => (0u64, u64::MAX),
+                    Some((lo_b, hi_b)) => {
+                        let lo = match lo_b {
+                            Bound::Unbounded => 0u64,
+                            Bound::Included(k) => {
+                                let Some((fam, ord)) = canonical_key_to_scalar(k) else {
+                                    return false;
+                                };
+                                if fam != *f0 {
+                                    return false;
+                                }
+                                ord
+                            }
+                            Bound::Excluded(k) => {
+                                let Some((fam, ord)) = canonical_key_to_scalar(k) else {
+                                    return false;
+                                };
+                                if fam != *f0 {
+                                    return false;
+                                }
+                                match ord.checked_add(1) {
+                                    Some(v) => v,
+                                    None => return true,
+                                }
+                            }
+                        };
+                        let hi = match hi_b {
+                            Bound::Unbounded => u64::MAX,
+                            Bound::Included(k) => {
+                                let Some((fam, ord)) = canonical_key_to_scalar(k) else {
+                                    return false;
+                                };
+                                if fam != *f0 {
+                                    return false;
+                                }
+                                ord
+                            }
+                            Bound::Excluded(k) => {
+                                let Some((fam, ord)) = canonical_key_to_scalar(k) else {
+                                    return false;
+                                };
+                                if fam != *f0 {
+                                    return false;
+                                }
+                                match ord.checked_sub(1) {
+                                    Some(v) => v,
+                                    None => return true,
+                                }
+                            }
+                        };
+                        if lo > hi {
+                            return true;
+                        }
+                        (lo, hi)
+                    }
+                };
+                let mut next_a = skip_lo;
+                while let Some((&(cur_a, _), _)) =
+                    map.range((next_a, 0u64)..=(skip_hi, u64::MAX)).next()
+                {
+                    jumps += 1;
+                    if jumps > jump_cap {
+                        return false;
+                    }
+                    match cur_a.checked_add(1) {
+                        Some(after) if after <= skip_hi => next_a = after,
+                        _ => break,
+                    }
+                }
+                true
+            }
+            CompositeEntries::Generic(map) => {
+                let mut prefix_lower: Bound<CompositeKey> = match skip_bounds {
+                    Some((Bound::Included(lo), _)) => Bound::Included(
+                        CompositeKey::from_prefix_and_tail(fixed_prefix, lo.clone()),
+                    ),
+                    Some((Bound::Excluded(lo), _)) => Bound::Excluded(
+                        CompositeKey::after_prefix_and_tail(fixed_prefix, lo.clone()),
+                    ),
+                    Some((Bound::Unbounded, _)) => {
+                        if skip_target_family.is_some_and(|f| f != CanonicalKeyFamily::Null) {
+                            Bound::Excluded(CompositeKey::after_prefix_and_tail(
+                                fixed_prefix,
+                                CanonicalKey::Null,
+                            ))
+                        } else if fixed_prefix.is_empty() {
+                            Bound::Unbounded
+                        } else {
+                            Bound::Included(CompositeKey::from_slice(fixed_prefix))
+                        }
+                    }
+                    None => {
+                        if fixed_prefix.is_empty() {
+                            Bound::Unbounded
+                        } else {
+                            Bound::Included(CompositeKey::from_slice(fixed_prefix))
+                        }
+                    }
+                };
+                let prefix_upper: Bound<CompositeKey> = match skip_bounds {
+                    Some((_, Bound::Included(hi))) => Bound::Excluded(
+                        CompositeKey::after_prefix_and_tail(fixed_prefix, hi.clone()),
+                    ),
+                    Some((_, Bound::Excluded(hi))) => Bound::Excluded(
+                        CompositeKey::from_prefix_and_tail(fixed_prefix, hi.clone()),
+                    ),
+                    Some((_, Bound::Unbounded)) | None => {
+                        if fixed_prefix.is_empty() {
+                            Bound::Unbounded
+                        } else {
+                            Bound::Excluded(CompositeKey::after_prefix(fixed_prefix))
+                        }
+                    }
+                };
+                if let (
+                    Bound::Included(lo) | Bound::Excluded(lo),
+                    Bound::Included(hi) | Bound::Excluded(hi),
+                ) = (&prefix_lower, &prefix_upper)
+                {
+                    if lo > hi {
+                        return true;
+                    }
+                }
+                while let Some((first_key, _)) = map
+                    .range((prefix_lower.clone(), prefix_upper.clone()))
+                    .next()
+                {
+                    let slice = first_key.as_slice();
+                    if slice.len() <= seek_col {
+                        return false;
+                    }
+                    jumps += 1;
+                    if jumps > jump_cap {
+                        return false;
+                    }
+                    prefix_lower = Bound::Excluded(CompositeKey::after_prefix(&slice[..seek_col]));
+                    if let Bound::Excluded(ref hi) | Bound::Included(ref hi) = prefix_upper {
+                        if let Bound::Excluded(ref lo) = prefix_lower {
+                            if lo >= hi {
+                                break;
+                            }
+                        }
+                    }
+                }
+                true
+            }
+        }
+    }
 }
 
 /// Manages sorted column indices per (collection, column).
@@ -1142,6 +1879,8 @@ impl SortedIndexManager {
             if let Some(key) = SortedCompositeIndex::extract_composite_key(columns, fields) {
                 index.insert_key(key, *eid);
                 count += 1;
+            } else {
+                index.unindexed_rows = index.unindexed_rows.saturating_add(1);
             }
         }
         write_unpoisoned(&self.composite).insert((collection.to_string(), columns.to_vec()), index);
@@ -1188,6 +1927,87 @@ impl SortedIndexManager {
     pub fn has_composite_index(&self, collection: &str, columns: &[String]) -> bool {
         let key = (collection.to_string(), columns.to_vec());
         read_unpoisoned(&self.composite).contains_key(&key)
+    }
+
+    /// Remove a resident single-column sorted index when its last backing
+    /// registry entry is dropped or promoted to a disk-paged B-tree.
+    pub(crate) fn drop_single(&self, collection: &str, column: &str) {
+        write_unpoisoned(&self.indices).remove(&(collection.to_string(), column.to_string()));
+    }
+
+    /// Remove a resident composite sorted index when its last backing
+    /// registry entry is dropped or promoted to a disk-paged B-tree.
+    pub(crate) fn drop_composite(&self, collection: &str, columns: &[String]) {
+        write_unpoisoned(&self.composite).remove(&(collection.to_string(), columns.to_vec()));
+    }
+
+    /// List all composite sorted index column tuples registered on `collection`.
+    pub fn list_composite_columns(&self, collection: &str) -> Vec<Vec<String>> {
+        let mut out: Vec<Vec<String>> = read_unpoisoned(&self.composite)
+            .keys()
+            .filter(|(coll, cols)| coll == collection && cols.len() >= 2)
+            .map(|(_, cols)| cols.clone())
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// Execute a PG 18/19 B-Tree Skip Scan directly on a resident composite index.
+    #[allow(clippy::too_many_arguments)]
+    pub fn composite_skip_scan_lookup(
+        &self,
+        collection: &str,
+        columns: &[String],
+        fixed_prefix: &[CanonicalKey],
+        skip_bounds: Option<(
+            std::ops::Bound<&CanonicalKey>,
+            std::ops::Bound<&CanonicalKey>,
+        )>,
+        seek_col: usize,
+        seek_bounds: (
+            std::ops::Bound<&CanonicalKey>,
+            std::ops::Bound<&CanonicalKey>,
+        ),
+        limit: usize,
+        max_prefix_jumps: usize,
+    ) -> Option<(Vec<EntityId>, SkipScanStats)> {
+        let guard = read_unpoisoned(&self.composite);
+        let idx = guard.get(&(collection.to_string(), columns.to_vec()))?;
+        idx.skip_scan(
+            fixed_prefix,
+            skip_bounds,
+            seek_col,
+            seek_bounds,
+            limit,
+            max_prefix_jumps,
+        )
+    }
+
+    /// Check whether skip-scanning `columns` on `collection` stays within the
+    /// leading-prefix cardinality guardrail (`EXPLAIN` truth check).
+    pub fn composite_skip_scan_is_viable(
+        &self,
+        collection: &str,
+        columns: &[String],
+        fixed_prefix: &[CanonicalKey],
+        skip_bounds: Option<(
+            std::ops::Bound<&CanonicalKey>,
+            std::ops::Bound<&CanonicalKey>,
+        )>,
+        seek_col: usize,
+        target_family: CanonicalKeyFamily,
+    ) -> bool {
+        let guard = read_unpoisoned(&self.composite);
+        let Some(idx) = guard.get(&(collection.to_string(), columns.to_vec())) else {
+            return false;
+        };
+        idx.skip_scan_is_viable(
+            fixed_prefix,
+            skip_bounds,
+            seek_col,
+            target_family,
+            DEFAULT_SKIP_SCAN_MAX_PREFIX_JUMPS,
+        )
     }
 
     /// Composite prefix-eq + trailing range lookup.
@@ -1259,11 +2079,20 @@ impl SortedIndexManager {
             Some(i) => i,
             None => return,
         };
-        if let Some(old) = old_tuple {
-            idx.remove_key(&old, entity_id);
-        }
-        if let Some(new) = new_tuple {
-            idx.insert_key(new, entity_id);
+        match (old_tuple, new_tuple) {
+            (Some(old), Some(new)) => {
+                idx.remove_key(&old, entity_id);
+                idx.insert_key(new, entity_id);
+            }
+            (Some(old), None) => {
+                idx.remove_key(&old, entity_id);
+                idx.unindexed_rows = idx.unindexed_rows.saturating_add(1);
+            }
+            (None, Some(new)) => {
+                idx.unindexed_rows = idx.unindexed_rows.saturating_sub(1);
+                idx.insert_key(new, entity_id);
+            }
+            (None, None) => {}
         }
     }
 
@@ -2810,11 +3639,25 @@ impl IndexStore {
                     let col = info.columns.first().map(|s| s.as_str()).unwrap_or("");
                     self.bitmap.drop_index(collection, col)
                 }
-                // Sorted-backed indexes (BTree / H3) are removed from the
-                // registry above; the sorted manager has no per-index drop
-                // (mirrors the pre-existing BTree behaviour). A BTree's hash
-                // pocket is dropped so a same-named index can be rebuilt.
-                IndexMethodKind::BTree => self.hash.drop_index(collection, &format!("{name}_hash")),
+                // Remove the sorted backing when no other registered BTree
+                // index on this collection still covers the same columns so
+                // dropped (or formerly paged) composite shells can never return
+                // stale/empty skip-scan results.
+                IndexMethodKind::BTree => {
+                    let still_registered = registry.values().any(|other| {
+                        other.collection == collection
+                            && other.method == IndexMethodKind::BTree
+                            && other.columns == info.columns
+                    });
+                    if !still_registered {
+                        if info.columns.len() >= 2 {
+                            self.sorted.drop_composite(collection, &info.columns);
+                        } else if let [col] = info.columns.as_slice() {
+                            self.sorted.drop_single(collection, col);
+                        }
+                    }
+                    self.hash.drop_index(collection, &format!("{name}_hash"))
+                }
                 IndexMethodKind::H3 { .. } => false,
             };
             true
@@ -6097,5 +6940,284 @@ mod checkpoint_gate_tests {
         drop(admission);
         release_tx.send(()).unwrap();
         checkpoint.join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod skip_scan_tests {
+    use super::*;
+    use std::ops::Bound;
+
+    #[test]
+    fn composite_skip_scan_pair_scalar_eq_and_range_visits_o_d_log_n() {
+        let mut idx = SortedCompositeIndex::new();
+        let cols = vec!["region_id".to_string(), "score".to_string()];
+        // 8 distinct leading prefixes x 2,500 rows each = 20,000 total rows.
+        let mut next_id = 1u64;
+        let mut expected_1337 = Vec::new();
+        let mut expected_range = Vec::new();
+        let mut expected_bounded_lead = Vec::new();
+        for region in 0..8i64 {
+            for score in 0..2500i64 {
+                let id = EntityId::new(next_id);
+                next_id += 1;
+                idx.insert_fields(
+                    &cols,
+                    id,
+                    &[
+                        ("region_id".to_string(), Value::Integer(region)),
+                        ("score".to_string(), Value::Integer(score)),
+                    ],
+                );
+                if score == 1337 {
+                    expected_1337.push(id);
+                    if (2..=4).contains(&region) {
+                        expected_bounded_lead.push(id);
+                    }
+                }
+                if (100..=102).contains(&score) {
+                    expected_range.push(id);
+                }
+            }
+        }
+        assert_eq!(idx.len(), 20_000);
+
+        // 1. Trailing equality: WHERE score = 1337
+        let k1337 = value_to_sorted_key(&Value::Integer(1337)).unwrap();
+        let (ids, stats) = idx
+            .skip_scan(
+                &[],
+                None,
+                1,
+                (Bound::Included(&k1337), Bound::Included(&k1337)),
+                usize::MAX,
+                DEFAULT_SKIP_SCAN_MAX_PREFIX_JUMPS,
+            )
+            .expect("skip scan should succeed for D=8 on N=20,000");
+        assert_eq!(ids, expected_1337);
+        assert_eq!(stats.prefix_jumps, 8);
+        assert_eq!(stats.matched_ids, 8);
+        assert!(
+            stats.keys_visited < 50,
+            "expected O(D * log N) keys visited, got {}",
+            stats.keys_visited
+        );
+
+        // 2. Trailing range: WHERE score BETWEEN 100 AND 102
+        let k100 = value_to_sorted_key(&Value::Integer(100)).unwrap();
+        let k102 = value_to_sorted_key(&Value::Integer(102)).unwrap();
+        let (ids, stats) = idx
+            .skip_scan(
+                &[],
+                None,
+                1,
+                (Bound::Included(&k100), Bound::Included(&k102)),
+                usize::MAX,
+                DEFAULT_SKIP_SCAN_MAX_PREFIX_JUMPS,
+            )
+            .expect("range skip scan");
+        assert_eq!(ids, expected_range);
+        assert_eq!(stats.prefix_jumps, 8);
+        assert_eq!(stats.matched_ids, 24);
+        assert!(stats.keys_visited < 64);
+
+        // 3. Constrained leading range + trailing eq: WHERE region_id BETWEEN 2 AND 4 AND score = 1337
+        let r2 = value_to_sorted_key(&Value::Integer(2)).unwrap();
+        let r4 = value_to_sorted_key(&Value::Integer(4)).unwrap();
+        let (ids, stats) = idx
+            .skip_scan(
+                &[],
+                Some((Bound::Included(&r2), Bound::Included(&r4))),
+                1,
+                (Bound::Included(&k1337), Bound::Included(&k1337)),
+                usize::MAX,
+                DEFAULT_SKIP_SCAN_MAX_PREFIX_JUMPS,
+            )
+            .expect("bounded leading range skip scan");
+        assert_eq!(ids, expected_bounded_lead);
+        assert_eq!(stats.prefix_jumps, 3);
+        assert_eq!(stats.matched_ids, 3);
+    }
+
+    #[test]
+    fn composite_skip_scan_generic_3col_intermediate_skip_and_null_leading() {
+        let mut idx = SortedCompositeIndex::new();
+        let cols = vec![
+            "tenant".to_string(),
+            "status".to_string(),
+            "created_at".to_string(),
+        ];
+        let mut next_id = 1u64;
+        let tenants = [Value::Null, Value::text("acme"), Value::text("beta")];
+        let statuses = [Value::Null, Value::text("open"), Value::text("closed")];
+        let mut expected_ts50 = Vec::new();
+        let mut expected_acme_range = Vec::new();
+        let mut expected_lt_3 = Vec::new();
+
+        for tenant in &tenants {
+            for status in &statuses {
+                // Include a NULL created_at row under each (tenant, status) prefix.
+                let null_id = EntityId::new(next_id);
+                next_id += 1;
+                idx.insert_fields(
+                    &cols,
+                    null_id,
+                    &[
+                        ("tenant".to_string(), tenant.clone()),
+                        ("status".to_string(), status.clone()),
+                        ("created_at".to_string(), Value::Null),
+                    ],
+                );
+                for ts in 0..100i64 {
+                    let id = EntityId::new(next_id);
+                    next_id += 1;
+                    idx.insert_fields(
+                        &cols,
+                        id,
+                        &[
+                            ("tenant".to_string(), tenant.clone()),
+                            ("status".to_string(), status.clone()),
+                            ("created_at".to_string(), Value::Integer(ts)),
+                        ],
+                    );
+                    if ts == 50 {
+                        expected_ts50.push(id);
+                    }
+                    if *tenant == Value::text("acme") && (10..=11).contains(&ts) {
+                        expected_acme_range.push(id);
+                    }
+                    if ts < 3 {
+                        expected_lt_3.push(id);
+                    }
+                }
+            }
+        }
+
+        // 1. Skip 2 leading columns (tenant, status) including NULL leading values.
+        let k50 = value_to_sorted_key(&Value::Integer(50)).unwrap();
+        let (mut ids, stats) = idx
+            .skip_scan(
+                &[],
+                None,
+                2,
+                (Bound::Included(&k50), Bound::Included(&k50)),
+                usize::MAX,
+                DEFAULT_SKIP_SCAN_MAX_PREFIX_JUMPS,
+            )
+            .expect("3-col skip 2");
+        ids.sort_unstable();
+        expected_ts50.sort_unstable();
+        assert_eq!(ids, expected_ts50);
+        assert_eq!(stats.prefix_jumps, 9);
+
+        // 2. Fixed tenant = 'acme', skip intermediate column `status`, seek `created_at BETWEEN 10 AND 11`.
+        let k_acme = value_to_sorted_key(&Value::text("acme")).unwrap();
+        let k10 = value_to_sorted_key(&Value::Integer(10)).unwrap();
+        let k11 = value_to_sorted_key(&Value::Integer(11)).unwrap();
+        let (mut ids, stats) = idx
+            .skip_scan(
+                &[k_acme],
+                None,
+                2,
+                (Bound::Included(&k10), Bound::Included(&k11)),
+                usize::MAX,
+                DEFAULT_SKIP_SCAN_MAX_PREFIX_JUMPS,
+            )
+            .expect("3-col intermediate skip");
+        ids.sort_unstable();
+        expected_acme_range.sort_unstable();
+        assert_eq!(ids, expected_acme_range);
+        assert_eq!(stats.prefix_jumps, 3);
+
+        // 3. Unbounded lower bound (`created_at < 3`) must NEVER return NULL `created_at` rows!
+        let k3 = value_to_sorted_key(&Value::Integer(3)).unwrap();
+        let (mut ids, stats) = idx
+            .skip_scan(
+                &[],
+                None,
+                2,
+                (Bound::Unbounded, Bound::Excluded(&k3)),
+                usize::MAX,
+                DEFAULT_SKIP_SCAN_MAX_PREFIX_JUMPS,
+            )
+            .expect("lt skip scan excludes NULL");
+        ids.sort_unstable();
+        expected_lt_3.sort_unstable();
+        assert_eq!(ids, expected_lt_3);
+        assert_eq!(stats.prefix_jumps, 9);
+    }
+
+    #[test]
+    fn composite_skip_scan_high_cardinality_guardrail_aborts_cleanly() {
+        let mut idx = SortedCompositeIndex::new();
+        let cols = vec!["uid".to_string(), "bucket".to_string()];
+        for i in 0..2000u64 {
+            idx.insert_fields(
+                &cols,
+                EntityId::new(i + 1),
+                &[
+                    ("uid".to_string(), Value::text(format!("uuid-{i:06}"))),
+                    ("bucket".to_string(), Value::Integer((i % 10) as i64)),
+                ],
+            );
+        }
+        let k5 = value_to_sorted_key(&Value::Integer(5)).unwrap();
+        assert!(
+            idx.skip_scan(
+                &[],
+                None,
+                1,
+                (Bound::Included(&k5), Bound::Included(&k5)),
+                usize::MAX,
+                DEFAULT_SKIP_SCAN_MAX_PREFIX_JUMPS,
+            )
+            .is_none(),
+            "high-cardinality leading column must abort skip scan via cost guardrail"
+        );
+        assert!(
+            !idx.skip_scan_is_viable(
+                &[],
+                None,
+                1,
+                CanonicalKeyFamily::Integer,
+                DEFAULT_SKIP_SCAN_MAX_PREFIX_JUMPS,
+            ),
+            "EXPLAIN viability probe must reject high-cardinality prefix"
+        );
+    }
+
+    #[test]
+    fn composite_skip_scan_mixed_family_fails_closed() {
+        let mut idx = SortedCompositeIndex::new();
+        let cols = vec!["tenant".to_string(), "val".to_string()];
+        idx.insert_fields(
+            &cols,
+            EntityId::new(1),
+            &[
+                ("tenant".to_string(), Value::text("a")),
+                ("val".to_string(), Value::Integer(1)),
+            ],
+        );
+        idx.insert_fields(
+            &cols,
+            EntityId::new(2),
+            &[
+                ("tenant".to_string(), Value::text("b")),
+                ("val".to_string(), Value::Float(1.0)),
+            ],
+        );
+        let k1 = value_to_sorted_key(&Value::Integer(1)).unwrap();
+        assert!(
+            idx.skip_scan(
+                &[],
+                None,
+                1,
+                (Bound::Included(&k1), Bound::Included(&k1)),
+                usize::MAX,
+                DEFAULT_SKIP_SCAN_MAX_PREFIX_JUMPS,
+            )
+            .is_none(),
+            "mixed non-NULL families on seek column must fail closed"
+        );
     }
 }

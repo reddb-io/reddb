@@ -26,6 +26,12 @@ pub(crate) fn try_sorted_index_lookup(
     limit: Option<usize>,
 ) -> CandidateResult {
     match filter {
+        Filter::Compare {
+            op: CompareOp::Eq, ..
+        }
+        | Filter::IsNull(_) => {
+            try_composite_skip_scan_lookup(filter, table, idx_store, limit, false)
+        }
         Filter::Between { .. }
         | Filter::Compare {
             op: CompareOp::Lt | CompareOp::Le | CompareOp::Gt | CompareOp::Ge,
@@ -39,7 +45,10 @@ pub(crate) fn try_sorted_index_lookup(
                 limit.unwrap_or(BREAK_EVEN_CAP + 1),
                 None,
             )?;
-            Ok(result.filter(|ids| limit.is_some() || ids.len() <= BREAK_EVEN_CAP))
+            if let Some(ids) = result.filter(|ids| limit.is_some() || ids.len() <= BREAK_EVEN_CAP) {
+                return Ok(Some(ids));
+            }
+            try_composite_skip_scan_lookup(filter, table, idx_store, limit, false)
         }
         Filter::In {
             field: FieldRef::TableColumn { column, .. },
@@ -49,13 +58,30 @@ pub(crate) fn try_sorted_index_lookup(
                 .iter()
                 .filter_map(super::super::index_store::value_to_sorted_key)
                 .collect();
-            if keys.is_empty() {
-                return Ok(None);
+            if !keys.is_empty() {
+                if let Some(ids) = idx_store.sorted_in_candidates(
+                    table,
+                    column,
+                    keys,
+                    limit.unwrap_or(usize::MAX),
+                    None,
+                )? {
+                    return Ok(Some(ids));
+                }
             }
-            idx_store.sorted_in_candidates(table, column, keys, limit.unwrap_or(usize::MAX), None)
+            try_composite_skip_scan_lookup(filter, table, idx_store, limit, false)
         }
         Filter::And(left, right) => {
             if let Some(ids) = try_composite_and_lookup(left, right, table, idx_store, limit)? {
+                return Ok(Some(ids));
+            }
+            // Constrained multi-column skip scan (e.g. `a BETWEEN 1 AND 5 AND b = 42`,
+            // `a IN ('us', 'eu') AND b = 42`, or 3-col `a = 'us' AND c = 42` skipping `b`)
+            // leverages multiple columns of a composite B-tree before splitting into
+            // independent single-leaf lookups.
+            if let Some(ids) =
+                try_composite_skip_scan_lookup(filter, table, idx_store, limit, true)?
+            {
                 return Ok(Some(ids));
             }
             // Both complete leaf sets are required before applying the final
@@ -70,7 +96,12 @@ pub(crate) fn try_sorted_index_lookup(
                 (Some(ids), None) | (None, Some(ids)) => Ok(Some(ids)),
                 (None, None) => match try_sorted_index_lookup(left, table, idx_store, limit)? {
                     Some(ids) => Ok(Some(ids)),
-                    None => try_sorted_index_lookup(right, table, idx_store, limit),
+                    None => match try_sorted_index_lookup(right, table, idx_store, limit)? {
+                        Some(ids) => Ok(Some(ids)),
+                        None => {
+                            try_composite_skip_scan_lookup(filter, table, idx_store, limit, false)
+                        }
+                    },
                 },
             }
         }
@@ -268,6 +299,557 @@ fn composite_lookup_parts(
         return None;
     }
     Some((cols, eq_key, rng_low, rng_high))
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static LAST_RESIDENT_SKIP_SCAN_STATS: std::cell::Cell<Option<super::super::index_store::SkipScanStats>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_last_resident_skip_scan_stats(
+) -> Option<super::super::index_store::SkipScanStats> {
+    LAST_RESIDENT_SKIP_SCAN_STATS.with(|slot| slot.replace(None))
+}
+
+/// Extracted PG 18/19 B-Tree Skip Scan plan against a composite index `(c_0, ..., c_{k-1})`.
+/// Shared by resident execution (`indexed_scan.rs`) and `EXPLAIN` (`impl_search.rs`).
+#[derive(Debug, Clone)]
+pub(crate) struct CompositeSkipScanPlan {
+    pub(crate) columns: Vec<String>,
+    pub(crate) fixed_prefix: Vec<reddb_types::CanonicalKey>,
+    pub(crate) skipped_columns: Vec<String>,
+    pub(crate) skip_range: Option<(
+        std::ops::Bound<reddb_types::CanonicalKey>,
+        std::ops::Bound<reddb_types::CanonicalKey>,
+    )>,
+    pub(crate) skip_in_keys: Option<Vec<reddb_types::CanonicalKey>>,
+    pub(crate) seek_col: usize,
+    pub(crate) seek_column: String,
+    pub(crate) seek_family: reddb_types::CanonicalKeyFamily,
+    pub(crate) seek_bounds: Vec<(
+        std::ops::Bound<reddb_types::CanonicalKey>,
+        std::ops::Bound<reddb_types::CanonicalKey>,
+    )>,
+    pub(crate) seek_is_eq: bool,
+}
+
+fn is_skip_scan_value_family(family: reddb_types::CanonicalKeyFamily) -> bool {
+    use reddb_types::CanonicalKeyFamily as F;
+    matches!(
+        family,
+        F::Integer
+            | F::BigInt
+            | F::UnsignedInteger
+            | F::Text
+            | F::Boolean
+            | F::Timestamp
+            | F::Date
+            | F::Uuid
+    )
+}
+
+fn flatten_and_conjuncts(filter: &Filter) -> Option<Vec<&Filter>> {
+    let mut pending = vec![filter];
+    let mut leaves = Vec::new();
+    while let Some(node) = pending.pop() {
+        match node {
+            Filter::And(left, right) => {
+                if pending.len() + leaves.len() + 2 > 64 {
+                    return None;
+                }
+                pending.push(right);
+                pending.push(left);
+            }
+            other => leaves.push(other),
+        }
+    }
+    Some(leaves)
+}
+
+fn extract_column_eq_key(column: &str, leaf: &Filter) -> Option<reddb_types::CanonicalKey> {
+    match leaf {
+        Filter::Compare {
+            field: FieldRef::TableColumn {
+                column: candidate, ..
+            },
+            op: CompareOp::Eq,
+            value,
+        } if candidate == column => {
+            let key = super::super::index_store::value_to_sorted_key(value)?;
+            is_skip_scan_value_family(key.family()).then_some(key)
+        }
+        Filter::IsNull(FieldRef::TableColumn {
+            column: candidate, ..
+        }) if candidate == column => Some(reddb_types::CanonicalKey::Null),
+        _ => None,
+    }
+}
+
+fn extract_column_range_bounds(
+    column: &str,
+    leaf: &Filter,
+) -> Option<(
+    reddb_types::CanonicalKeyFamily,
+    std::ops::Bound<reddb_types::CanonicalKey>,
+    std::ops::Bound<reddb_types::CanonicalKey>,
+)> {
+    match leaf {
+        Filter::Between {
+            field: FieldRef::TableColumn {
+                column: candidate, ..
+            },
+            low,
+            high,
+        } if candidate == column => {
+            let lo = super::super::index_store::value_to_sorted_key(low)?;
+            let hi = super::super::index_store::value_to_sorted_key(high)?;
+            let fam = lo.family();
+            if fam != hi.family() || !is_skip_scan_value_family(fam) {
+                return None;
+            }
+            Some((fam, Included(lo), Included(hi)))
+        }
+        Filter::Compare {
+            field: FieldRef::TableColumn {
+                column: candidate, ..
+            },
+            op,
+            value,
+        } if candidate == column => {
+            let key = super::super::index_store::value_to_sorted_key(value)?;
+            let fam = key.family();
+            if !is_skip_scan_value_family(fam) {
+                return None;
+            }
+            match op {
+                CompareOp::Lt => Some((fam, Unbounded, Excluded(key))),
+                CompareOp::Le => Some((fam, Unbounded, Included(key))),
+                CompareOp::Gt => Some((fam, Excluded(key), Unbounded)),
+                CompareOp::Ge => Some((fam, Included(key), Unbounded)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn narrow_canonical_bounds(
+    a: (
+        reddb_types::CanonicalKeyFamily,
+        std::ops::Bound<reddb_types::CanonicalKey>,
+        std::ops::Bound<reddb_types::CanonicalKey>,
+    ),
+    b: (
+        reddb_types::CanonicalKeyFamily,
+        std::ops::Bound<reddb_types::CanonicalKey>,
+        std::ops::Bound<reddb_types::CanonicalKey>,
+    ),
+) -> (
+    reddb_types::CanonicalKeyFamily,
+    std::ops::Bound<reddb_types::CanonicalKey>,
+    std::ops::Bound<reddb_types::CanonicalKey>,
+) {
+    if a.0 != b.0 {
+        return a;
+    }
+    let lower = match (&a.1, &b.1) {
+        (Unbounded, _) => b.1,
+        (_, Unbounded) => a.1,
+        (Included(ka), Included(kb)) => {
+            if kb > ka {
+                b.1
+            } else {
+                a.1
+            }
+        }
+        (Excluded(ka), Excluded(kb)) => {
+            if kb > ka {
+                b.1
+            } else {
+                a.1
+            }
+        }
+        (Included(ka), Excluded(kb)) => {
+            if kb >= ka {
+                b.1
+            } else {
+                a.1
+            }
+        }
+        (Excluded(ka), Included(kb)) => {
+            if kb > ka {
+                b.1
+            } else {
+                a.1
+            }
+        }
+    };
+    let upper = match (&a.2, &b.2) {
+        (Unbounded, _) => b.2,
+        (_, Unbounded) => a.2,
+        (Included(ka), Included(kb)) => {
+            if kb < ka {
+                b.2
+            } else {
+                a.2
+            }
+        }
+        (Excluded(ka), Excluded(kb)) => {
+            if kb < ka {
+                b.2
+            } else {
+                a.2
+            }
+        }
+        (Included(ka), Excluded(kb)) => {
+            if kb <= ka {
+                b.2
+            } else {
+                a.2
+            }
+        }
+        (Excluded(ka), Included(kb)) => {
+            if kb < ka {
+                b.2
+            } else {
+                a.2
+            }
+        }
+    };
+    (a.0, lower, upper)
+}
+
+fn extract_column_in_keys(
+    column: &str,
+    leaves: &[&Filter],
+) -> Option<(
+    reddb_types::CanonicalKeyFamily,
+    Vec<reddb_types::CanonicalKey>,
+)> {
+    const MAX_IN_VALUES: usize = 64;
+    for leaf in leaves {
+        let mut pending = vec![*leaf];
+        let mut values = Vec::new();
+        let mut valid_disjunction = matches!(leaf, Filter::In { .. } | Filter::Or(..));
+        while valid_disjunction {
+            let Some(node) = pending.pop() else {
+                break;
+            };
+            match node {
+                Filter::Or(l, r) => {
+                    pending.push(r);
+                    pending.push(l);
+                }
+                Filter::In {
+                    field:
+                        FieldRef::TableColumn {
+                            column: candidate, ..
+                        },
+                    values: vals,
+                } if candidate == column => {
+                    values.extend(vals.iter());
+                }
+                Filter::Compare {
+                    field:
+                        FieldRef::TableColumn {
+                            column: candidate, ..
+                        },
+                    op: CompareOp::Eq,
+                    value,
+                } if candidate == column => {
+                    values.push(value);
+                }
+                _ => valid_disjunction = false,
+            }
+            if values.len() > MAX_IN_VALUES {
+                valid_disjunction = false;
+            }
+        }
+        if !valid_disjunction || values.is_empty() {
+            continue;
+        }
+        let mut fam = None;
+        let mut keys = Vec::with_capacity(values.len());
+        let mut ok = true;
+        for value in values {
+            let Some(k) = super::super::index_store::value_to_sorted_key(value) else {
+                ok = false;
+                break;
+            };
+            if !is_skip_scan_value_family(k.family()) {
+                ok = false;
+                break;
+            }
+            match fam {
+                None => fam = Some(k.family()),
+                Some(expected) if expected != k.family() => {
+                    ok = false;
+                    break;
+                }
+                _ => {}
+            }
+            keys.push(k);
+        }
+        if ok {
+            if let Some(family) = fam {
+                keys.sort();
+                keys.dedup();
+                return Some((family, keys));
+            }
+        }
+    }
+    None
+}
+
+/// Extract a composite B-tree skip-scan plan for `filter` over `columns`, or
+/// `None` if `filter` does not benefit from skipping leading/intermediate columns.
+pub(crate) fn plan_composite_skip_scan(
+    filter: &Filter,
+    columns: &[String],
+) -> Option<CompositeSkipScanPlan> {
+    if columns.len() < 2 {
+        return None;
+    }
+    let leaves = flatten_and_conjuncts(filter)?;
+
+    let mut fixed_prefix = Vec::new();
+    for column in columns {
+        let Some(key) = leaves
+            .iter()
+            .find_map(|leaf| extract_column_eq_key(column, leaf))
+        else {
+            break;
+        };
+        fixed_prefix.push(key);
+    }
+
+    let fixed_cols = fixed_prefix.len();
+    if fixed_cols + 1 >= columns.len() {
+        return None;
+    }
+
+    let skip_col_name = &columns[fixed_cols];
+    let skip_range = leaves
+        .iter()
+        .filter_map(|leaf| extract_column_range_bounds(skip_col_name, leaf))
+        .reduce(narrow_canonical_bounds)
+        .map(|(_, lo, hi)| (lo, hi));
+    let skip_in_keys = if skip_range.is_none() {
+        extract_column_in_keys(skip_col_name, &leaves).map(|(_, keys)| keys)
+    } else {
+        None
+    };
+
+    let mut chosen = None;
+    for (col_idx, seek_col_name) in columns.iter().enumerate().skip(fixed_cols + 1) {
+        if let Some(eq_key) = leaves
+            .iter()
+            .find_map(|leaf| extract_column_eq_key(seek_col_name, leaf))
+        {
+            let fam = eq_key.family();
+            chosen = Some((
+                col_idx,
+                seek_col_name.clone(),
+                fam,
+                vec![(Included(eq_key.clone()), Included(eq_key))],
+                true,
+            ));
+            break;
+        }
+        if let Some((fam, lo, hi)) = leaves
+            .iter()
+            .filter_map(|leaf| extract_column_range_bounds(seek_col_name, leaf))
+            .reduce(narrow_canonical_bounds)
+        {
+            chosen = Some((col_idx, seek_col_name.clone(), fam, vec![(lo, hi)], false));
+            break;
+        }
+        if let Some((fam, keys)) = extract_column_in_keys(seek_col_name, &leaves) {
+            let bounds = keys
+                .into_iter()
+                .map(|k| (Included(k.clone()), Included(k)))
+                .collect();
+            chosen = Some((col_idx, seek_col_name.clone(), fam, bounds, true));
+            break;
+        }
+    }
+    let (seek_col, seek_column, seek_family, seek_bounds, seek_is_eq) = chosen?;
+
+    Some(CompositeSkipScanPlan {
+        columns: columns.to_vec(),
+        fixed_prefix,
+        skipped_columns: columns[fixed_cols..seek_col].to_vec(),
+        skip_range,
+        skip_in_keys,
+        seek_col,
+        seek_column,
+        seek_family,
+        seek_bounds,
+        seek_is_eq,
+    })
+}
+
+fn try_composite_skip_scan_lookup(
+    filter: &Filter,
+    table: &str,
+    idx_store: &IndexStore,
+    limit: Option<usize>,
+    require_prefix_constraint: bool,
+) -> CandidateResult {
+    let composites = idx_store.sorted.list_composite_columns(table);
+    if composites.is_empty() {
+        return Ok(None);
+    }
+
+    let mut plans: Vec<CompositeSkipScanPlan> = composites
+        .iter()
+        .filter_map(|cols| {
+            // Disk-paged collections are answered authoritatively by
+            // `paged_btree_lookup_for_query` before resident sorted lookup.
+            if idx_store.has_paged_btree_for_columns(table, cols) {
+                return None;
+            }
+            let plan = plan_composite_skip_scan(filter, cols)?;
+            let has_prefix_constraint = !plan.fixed_prefix.is_empty()
+                || plan.skip_range.is_some()
+                || plan.skip_in_keys.is_some();
+            if require_prefix_constraint && !has_prefix_constraint {
+                return None;
+            }
+            // Never preempt a direct O(1) hash index on the seek column for equality/IN.
+            if plan.seek_is_eq
+                && idx_store
+                    .find_hash_index_for_column(table, &plan.seek_column)
+                    .is_some()
+            {
+                return None;
+            }
+            // Never preempt a direct single-column B-tree on the seek column when
+            // no leading column constraint narrows the composite index.
+            if !has_prefix_constraint && idx_store.sorted.has_index(table, &plan.seek_column) {
+                return None;
+            }
+            Some(plan)
+        })
+        .collect();
+
+    if plans.is_empty() {
+        return Ok(None);
+    }
+
+    plans.sort_by(|a, b| {
+        let a_const =
+            a.fixed_prefix.len() + usize::from(a.skip_range.is_some() || a.skip_in_keys.is_some());
+        let b_const =
+            b.fixed_prefix.len() + usize::from(b.skip_range.is_some() || b.skip_in_keys.is_some());
+        a.skipped_columns
+            .len()
+            .cmp(&b.skipped_columns.len())
+            .then_with(|| b_const.cmp(&a_const))
+            .then_with(|| (!a.seek_is_eq).cmp(&(!b.seek_is_eq)))
+            .then_with(|| a.columns.cmp(&b.columns))
+    });
+
+    let eff_limit = limit.unwrap_or(usize::MAX);
+    for plan in &plans {
+        // Fast single-probe path (99% of skip scans: single seek bound, no IN on skipped col).
+        if plan.skip_in_keys.is_none() && plan.seek_bounds.len() == 1 {
+            let skip_bounds_ref = plan
+                .skip_range
+                .as_ref()
+                .map(|(lo, hi)| (lo.as_ref(), hi.as_ref()));
+            let seek_bounds_ref = (
+                plan.seek_bounds[0].0.as_ref(),
+                plan.seek_bounds[0].1.as_ref(),
+            );
+            if let Some((candidates, stats)) = idx_store.composite_skip_scan_candidates(
+                table,
+                &plan.columns,
+                &plan.fixed_prefix,
+                skip_bounds_ref,
+                plan.seek_col,
+                seek_bounds_ref,
+                eff_limit,
+            )? {
+                #[cfg(test)]
+                LAST_RESIDENT_SKIP_SCAN_STATS.with(|slot| slot.set(Some(stats)));
+                let _ = stats;
+                return Ok(Some(candidates));
+            }
+            continue;
+        }
+
+        // Multi-probe path for `IN (...)` on the skipped column and/or seek column.
+        let mut merged = Vec::new();
+        let mut total_stats = super::super::index_store::SkipScanStats::default();
+        let mut complete = true;
+        let skip_variants: Vec<
+            Option<(
+                std::ops::Bound<&reddb_types::CanonicalKey>,
+                std::ops::Bound<&reddb_types::CanonicalKey>,
+            )>,
+        > = match (&plan.skip_in_keys, &plan.skip_range) {
+            (Some(keys), _) => keys
+                .iter()
+                .map(|k| Some((Included(k), Included(k))))
+                .collect(),
+            (None, Some((lo, hi))) => vec![Some((lo.as_ref(), hi.as_ref()))],
+            (None, None) => vec![None],
+        };
+
+        'outer: for skip_b in skip_variants {
+            for (seek_lo, seek_hi) in &plan.seek_bounds {
+                let remaining = eff_limit.saturating_sub(merged.len());
+                if remaining == 0 {
+                    break 'outer;
+                }
+                match idx_store.composite_skip_scan_candidates(
+                    table,
+                    &plan.columns,
+                    &plan.fixed_prefix,
+                    skip_b,
+                    plan.seek_col,
+                    (seek_lo.as_ref(), seek_hi.as_ref()),
+                    remaining,
+                )? {
+                    Some((part, stats)) => {
+                        total_stats.prefix_jumps += stats.prefix_jumps;
+                        total_stats.keys_visited += stats.keys_visited;
+                        if total_stats.prefix_jumps
+                            > super::super::index_store::DEFAULT_SKIP_SCAN_MAX_PREFIX_JUMPS
+                        {
+                            complete = false;
+                            break 'outer;
+                        }
+                        merged.extend_from_slice(&part);
+                    }
+                    None => {
+                        complete = false;
+                        break 'outer;
+                    }
+                }
+            }
+        }
+
+        if complete {
+            merged.sort_unstable();
+            merged.dedup();
+            if merged.len() > eff_limit {
+                merged.truncate(eff_limit);
+            }
+            #[cfg(test)]
+            {
+                total_stats.matched_ids = merged.len();
+                LAST_RESIDENT_SKIP_SCAN_STATS.with(|slot| slot.set(Some(total_stats)));
+            }
+            let candidates = idx_store.collect_candidates(merged.into_iter())?;
+            return Ok(Some(candidates));
+        }
+    }
+
+    Ok(None)
 }
 
 /// Like `try_sorted_index_lookup` but only matches leaf predicates (not AND/OR wrappers).
@@ -1070,5 +1652,355 @@ mod tests {
             .expect("candidate admission")
             .expect("should use sorted index with limit");
         assert_eq!(limited.len(), 50);
+    }
+
+    fn find_plan_node<'a>(
+        node: &'a crate::storage::query::planner::CanonicalLogicalNode,
+        op: &str,
+    ) -> Option<&'a crate::storage::query::planner::CanonicalLogicalNode> {
+        if node.operator == op {
+            return Some(node);
+        }
+        for child in &node.children {
+            if let Some(found) = find_plan_node(child, op) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    fn query_i64_col(runtime: &crate::RedDBRuntime, sql: &str, col: &str) -> Vec<i64> {
+        runtime
+            .execute_query(sql)
+            .expect(sql)
+            .result
+            .records
+            .iter()
+            .map(|r| match r.get(col) {
+                Some(Value::Integer(v)) => *v,
+                other => panic!("unexpected {col}={other:?} in {sql}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sql_resident_skip_scan_2col_eq_range_in_and_nulls() {
+        let runtime = crate::RedDBRuntime::in_memory().expect("in-memory runtime");
+        runtime
+            .execute_query("CREATE TABLE orders (region TEXT, created_at INTEGER, amount INTEGER)")
+            .expect("table");
+        runtime
+            .execute_query(
+                "CREATE INDEX idx_region_created ON orders (region, created_at) USING BTREE",
+            )
+            .expect("composite index");
+
+        // 8 text regions + NULL region x 200 rows = 1,800 rows, plus NULL created_at rows.
+        let mut expected_250 = Vec::new();
+        let mut expected_between = Vec::new();
+        let mut expected_lt_2 = Vec::new();
+        let mut expected_r2_r4 = Vec::new();
+        let mut expected_in = Vec::new();
+        for r_idx in 0..=8i64 {
+            let region = if r_idx == 0 {
+                Value::Null
+            } else {
+                Value::text(format!("r{r_idx}"))
+            };
+            runtime
+                .execute_query_with_params(
+                    "INSERT INTO orders (region, created_at, amount) VALUES ($1, NULL, $2)",
+                    &[region.clone(), Value::Integer(999_000 + r_idx)],
+                )
+                .expect("null created_at row");
+            for ts in 0..200i64 {
+                let amt = r_idx * 1000 + ts;
+                runtime
+                    .execute_query_with_params(
+                        "INSERT INTO orders (region, created_at, amount) VALUES ($1, $2, $3)",
+                        &[region.clone(), Value::Integer(ts), Value::Integer(amt)],
+                    )
+                    .expect("insert");
+                if ts == 150 {
+                    expected_250.push(amt);
+                    if (2..=4).contains(&r_idx) {
+                        expected_r2_r4.push(amt);
+                    }
+                    if r_idx == 1 || r_idx == 6 {
+                        expected_in.push(amt);
+                    }
+                }
+                if (10..=12).contains(&ts) {
+                    expected_between.push(amt);
+                }
+                if ts < 2 {
+                    expected_lt_2.push(amt);
+                }
+            }
+        }
+        expected_250.sort_unstable();
+        expected_between.sort_unstable();
+        expected_lt_2.sort_unstable();
+        expected_r2_r4.sort_unstable();
+        expected_in.sort_unstable();
+
+        // 1. Trailing equality including NULL leading region.
+        let _ = take_last_resident_skip_scan_stats();
+        let got = query_i64_col(
+            &runtime,
+            "SELECT amount FROM orders WHERE created_at = 150 ORDER BY amount",
+            "amount",
+        );
+        assert_eq!(got, expected_250);
+        let stats = take_last_resident_skip_scan_stats().expect("resident skip scan stats");
+        assert_eq!(stats.prefix_jumps, 9);
+        assert!(stats.keys_visited < 40, "got {}", stats.keys_visited);
+
+        // 2. Trailing BETWEEN.
+        let got = query_i64_col(
+            &runtime,
+            "SELECT amount FROM orders WHERE created_at BETWEEN 10 AND 12 ORDER BY amount",
+            "amount",
+        );
+        assert_eq!(got, expected_between);
+        let stats = take_last_resident_skip_scan_stats().expect("between skip scan stats");
+        assert_eq!(stats.prefix_jumps, 9);
+
+        // 3. Trailing `< 2` must skip NULL `created_at` rows.
+        let got = query_i64_col(
+            &runtime,
+            "SELECT amount FROM orders WHERE created_at < 2 ORDER BY amount",
+            "amount",
+        );
+        assert_eq!(got, expected_lt_2);
+        let stats = take_last_resident_skip_scan_stats().expect("lt skip scan stats");
+        assert_eq!(stats.prefix_jumps, 9);
+
+        // 4. Leading range + trailing equality: only visits r2..r4 (3 jumps).
+        let got = query_i64_col(
+            &runtime,
+            "SELECT amount FROM orders WHERE region BETWEEN 'r2' AND 'r4' AND created_at = 150 ORDER BY amount",
+            "amount",
+        );
+        assert_eq!(got, expected_r2_r4);
+        let stats = take_last_resident_skip_scan_stats().expect("leading range skip scan stats");
+        assert_eq!(stats.prefix_jumps, 3);
+
+        // 5. Leading IN list + trailing equality: only visits r1, r6 (2 jumps).
+        let got = query_i64_col(
+            &runtime,
+            "SELECT amount FROM orders WHERE region IN ('r1', 'r6') AND created_at = 150 ORDER BY amount",
+            "amount",
+        );
+        assert_eq!(got, expected_in);
+        let stats = take_last_resident_skip_scan_stats().expect("leading IN skip scan stats");
+        assert_eq!(stats.prefix_jumps, 2);
+
+        // 6. EXPLAIN visibility.
+        let explain = runtime
+            .explain_query("SELECT * FROM orders WHERE created_at = 150")
+            .expect("explain");
+        let skip_node =
+            find_plan_node(&explain.logical_plan.root, "index_skip_scan").expect("index_skip_scan");
+        assert_eq!(
+            skip_node.details.get("index").map(String::as_str),
+            Some("idx_region_created")
+        );
+        assert_eq!(
+            skip_node.details.get("skipped_columns").map(String::as_str),
+            Some("region")
+        );
+        assert_eq!(
+            skip_node.details.get("seek_column").map(String::as_str),
+            Some("created_at")
+        );
+    }
+
+    #[test]
+    fn sql_resident_skip_scan_3col_intermediate_skip_and_explain() {
+        let runtime = crate::RedDBRuntime::in_memory().expect("in-memory runtime");
+        runtime
+            .execute_query("CREATE TABLE events (tenant TEXT, kind TEXT, ts INTEGER, val INTEGER)")
+            .expect("table");
+        runtime
+            .execute_query("CREATE INDEX idx_tkt ON events (tenant, kind, ts) USING BTREE")
+            .expect("3-col index");
+
+        let mut expected_t1_42 = Vec::new();
+        for t in 0..3i64 {
+            for k in 0..4i64 {
+                for ts in 0..100i64 {
+                    let val = t * 1000 + k * 100 + ts;
+                    runtime
+                        .execute_query_with_params(
+                            "INSERT INTO events (tenant, kind, ts, val) VALUES ($1, $2, $3, $4)",
+                            &[
+                                Value::text(format!("t{t}")),
+                                Value::text(format!("k{k}")),
+                                Value::Integer(ts),
+                                Value::Integer(val),
+                            ],
+                        )
+                        .expect("insert");
+                    if t == 1 && ts == 42 {
+                        expected_t1_42.push(val);
+                    }
+                }
+            }
+        }
+        expected_t1_42.sort_unstable();
+
+        let _ = take_last_resident_skip_scan_stats();
+        let got = query_i64_col(
+            &runtime,
+            "SELECT val FROM events WHERE tenant = 't1' AND ts = 42 ORDER BY val",
+            "val",
+        );
+        assert_eq!(got, expected_t1_42);
+        let stats = take_last_resident_skip_scan_stats().expect("3-col intermediate skip stats");
+        assert_eq!(stats.prefix_jumps, 4);
+
+        let explain_mid = runtime
+            .explain_query("SELECT * FROM events WHERE tenant = 't1' AND ts = 42")
+            .expect("explain mid");
+        let mid_node = find_plan_node(&explain_mid.logical_plan.root, "index_skip_scan")
+            .expect("3-col intermediate index_skip_scan");
+        assert_eq!(
+            mid_node.details.get("skipped_columns").map(String::as_str),
+            Some("kind")
+        );
+        assert_eq!(
+            mid_node.details.get("seek_column").map(String::as_str),
+            Some("ts")
+        );
+
+        let explain_all = runtime
+            .explain_query("SELECT * FROM events WHERE ts = 42")
+            .expect("explain all");
+        let all_node = find_plan_node(&explain_all.logical_plan.root, "index_skip_scan")
+            .expect("3-col skip-2 index_skip_scan");
+        assert_eq!(
+            all_node.details.get("skipped_columns").map(String::as_str),
+            Some("tenant, kind")
+        );
+        assert_eq!(
+            all_node.details.get("seek_column").map(String::as_str),
+            Some("ts")
+        );
+    }
+
+    #[test]
+    fn sql_resident_skip_scan_high_cardinality_guardrail_and_mvcc_precedence() {
+        let runtime = crate::RedDBRuntime::in_memory().expect("in-memory runtime");
+
+        // 1. High-cardinality UUID leading column -> EXPLAIN shows table_scan, query still exact.
+        runtime
+            .execute_query("CREATE TABLE high_card (uid TEXT, bucket INTEGER)")
+            .expect("table");
+        runtime
+            .execute_query("CREATE INDEX idx_uid_bucket ON high_card (uid, bucket) USING BTREE")
+            .expect("idx");
+        for i in 0..600i64 {
+            runtime
+                .execute_query_with_params(
+                    "INSERT INTO high_card (uid, bucket) VALUES ($1, $2)",
+                    &[Value::text(format!("uid-{i:06}")), Value::Integer(i % 10)],
+                )
+                .expect("insert");
+        }
+        let explain = runtime
+            .explain_query("SELECT * FROM high_card WHERE bucket = 5")
+            .expect("explain high card");
+        assert!(
+            find_plan_node(&explain.logical_plan.root, "index_skip_scan").is_none(),
+            "high-cardinality leading column must NOT plan index_skip_scan"
+        );
+        assert!(
+            find_plan_node(&explain.logical_plan.root, "table_scan").is_some(),
+            "high-cardinality leading column must fall back to table_scan"
+        );
+        let _ = take_last_resident_skip_scan_stats();
+        let rows = runtime
+            .execute_query("SELECT bucket FROM high_card WHERE bucket = 5")
+            .expect("fallback query")
+            .result
+            .records;
+        assert_eq!(rows.len(), 60);
+        assert!(
+            take_last_resident_skip_scan_stats().is_none(),
+            "high-cardinality query must not report completed skip scan"
+        );
+
+        // 2. Direct single-column index precedence + MVCC rollback/commit integrity.
+        runtime
+            .execute_query("CREATE TABLE mvcc_skip (grp TEXT, code INTEGER, id INTEGER)")
+            .expect("table");
+        runtime
+            .execute_query("CREATE INDEX idx_mvcc_gc ON mvcc_skip (grp, code) USING BTREE")
+            .expect("composite");
+        for g in 0..4i64 {
+            for c in 0..20i64 {
+                runtime
+                    .execute_query_with_params(
+                        "INSERT INTO mvcc_skip (grp, code, id) VALUES ($1, $2, $3)",
+                        &[
+                            Value::text(format!("g{g}")),
+                            Value::Integer(c),
+                            Value::Integer(g * 100 + c),
+                        ],
+                    )
+                    .expect("insert");
+            }
+        }
+        // Uncommitted / rolled-back writes must never leak through skip scan.
+        runtime.execute_query("BEGIN").expect("begin");
+        runtime
+            .execute_query("INSERT INTO mvcc_skip (grp, code, id) VALUES ('g0', 7, 9999)")
+            .expect("tx insert");
+        runtime
+            .execute_query("DELETE FROM mvcc_skip WHERE grp = 'g1' AND code = 7")
+            .expect("tx delete");
+        runtime
+            .execute_query("UPDATE mvcc_skip SET code = 88 WHERE grp = 'g2' AND code = 7")
+            .expect("tx update");
+        runtime.execute_query("ROLLBACK").expect("rollback");
+        assert_eq!(
+            query_i64_col(
+                &runtime,
+                "SELECT id FROM mvcc_skip WHERE code = 7 ORDER BY id",
+                "id"
+            ),
+            vec![7, 107, 207, 307]
+        );
+
+        // Committed mutations are immediately reflected.
+        runtime
+            .execute_query("DELETE FROM mvcc_skip WHERE grp = 'g1' AND code = 7")
+            .expect("commit delete");
+        runtime
+            .execute_query("INSERT INTO mvcc_skip (grp, code, id) VALUES ('g9', 7, 907)")
+            .expect("commit insert");
+        assert_eq!(
+            query_i64_col(
+                &runtime,
+                "SELECT id FROM mvcc_skip WHERE code = 7 ORDER BY id",
+                "id"
+            ),
+            vec![7, 207, 307, 907]
+        );
+
+        // Adding a direct index on `code` must take precedence over composite skip scan.
+        runtime
+            .execute_query("CREATE INDEX idx_mvcc_code ON mvcc_skip (code) USING BTREE")
+            .expect("direct idx");
+        let explain_direct = runtime
+            .explain_query("SELECT * FROM mvcc_skip WHERE code = 7")
+            .expect("explain direct");
+        let seek_node = find_plan_node(&explain_direct.logical_plan.root, "index_seek")
+            .expect("direct single-column index must beat skip scan");
+        assert_eq!(
+            seek_node.details.get("index").map(String::as_str),
+            Some("idx_mvcc_code")
+        );
     }
 }

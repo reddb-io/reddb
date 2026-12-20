@@ -412,7 +412,7 @@ mod tests {
         let mut node = Some(node);
         while let Some(current) = node {
             operators.push(match current.operator.as_str() {
-                "table_scan" | "index_seek" => "scan".to_string(),
+                "table_scan" | "index_seek" | "index_skip_scan" => "scan".to_string(),
                 other => other.to_string(),
             });
             node = current.children.first();

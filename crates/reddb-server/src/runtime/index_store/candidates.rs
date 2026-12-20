@@ -244,6 +244,49 @@ impl IndexStore {
             }
         }
     }
+
+    /// Memory-admitted composite B-tree skip-scan lookup on the resident
+    /// [`super::SortedCompositeIndex`]. Returns `Ok(None)` when the index is
+    /// absent or the cost guardrail defers to a sequential/morsel scan.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn composite_skip_scan_candidates(
+        &self,
+        collection: &str,
+        columns: &[String],
+        fixed_prefix: &[CanonicalKey],
+        skip_bounds: Option<(
+            std::ops::Bound<&CanonicalKey>,
+            std::ops::Bound<&CanonicalKey>,
+        )>,
+        seek_col: usize,
+        seek_bounds: (
+            std::ops::Bound<&CanonicalKey>,
+            std::ops::Bound<&CanonicalKey>,
+        ),
+        limit: usize,
+    ) -> RedDBResult<Option<(HashCandidates, super::SkipScanStats)>> {
+        let key_pair = (collection.to_owned(), columns.to_vec());
+        if !self.sorted.composite.read().contains_key(&key_pair) {
+            return Ok(None);
+        }
+        self.hash.sample_candidate_memory().map_err(read_error)?;
+        let guard = self.sorted.composite.read();
+        let Some(index) = guard.get(&key_pair) else {
+            return Ok(None);
+        };
+        let Some((ids, stats)) = index.skip_scan(
+            fixed_prefix,
+            skip_bounds,
+            seek_col,
+            seek_bounds,
+            limit,
+            super::DEFAULT_SKIP_SCAN_MAX_PREFIX_JUMPS,
+        ) else {
+            return Ok(None);
+        };
+        let candidates = self.collect_candidates_from_sample(ids.into_iter())?;
+        Ok(Some((candidates, stats)))
+    }
 }
 
 /// roaring 0.11: a 16-bit container uses a geometrically grown u16 array or

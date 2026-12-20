@@ -16,7 +16,7 @@ mod expression_residual;
 mod filter_compiled;
 mod helpers;
 mod hybrid;
-mod indexed_scan;
+pub(super) mod indexed_scan;
 mod join;
 mod json_writers;
 pub(super) mod lateral;
