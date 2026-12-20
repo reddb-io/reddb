@@ -257,20 +257,213 @@ pub(crate) struct JoinHashCandidates {
     pub(crate) _reservation: Box<dyn Send + Sync>,
 }
 
+/// Number of trailing posting slots scanned when an incoming ID exceeds
+/// [`TailBoundedPostings::max_outside_last_256`] (`selection/README.md` §2).
+const MANY_POSTING_TAIL_WINDOW: usize = 256;
+
+/// Tail-bounded posting list for skewed non-unique [`HashIndex`] keys
+/// (`selection/README.md` §2).
+///
+/// Keeps the authoritative `Vec<EntityId>` intact alongside two monotonic
+/// upper bounds:
+/// - `max_ever`: upper bound on every `EntityId` currently in `ids`.
+/// - `max_outside_last_256`: upper bound on every `EntityId` in
+///   `ids[..ids.len().saturating_sub(256)]`.
+///
+/// An ID strictly greater than `max_ever` is absent in `O(1)` without scanning
+/// `ids`. An ID strictly greater than `max_outside_last_256` can only appear
+/// within the last 256 positions, capping duplicate/removal/replacement probes
+/// at `O(256)` instead of `O(N)`. Any older ID falls back to an exact full
+/// scan, preserving exact set contents and insertion order.
+///
+/// Removals and replacements may leave either bound stale-high; a stale-high
+/// bound only widens the search and can never miss an existing element or
+/// invent a false duplicate.
+#[derive(Debug, Clone)]
+pub(crate) struct TailBoundedPostings {
+    ids: Vec<EntityId>,
+    max_ever: u64,
+    max_outside_last_256: u64,
+}
+
+impl PartialEq for TailBoundedPostings {
+    fn eq(&self, other: &Self) -> bool {
+        self.ids == other.ids
+    }
+}
+
+impl Eq for TailBoundedPostings {}
+
+impl TailBoundedPostings {
+    #[inline]
+    fn new(first: EntityId, second: EntityId) -> Self {
+        Self {
+            ids: vec![first, second],
+            max_ever: first.raw().max(second.raw()),
+            max_outside_last_256: 0,
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[EntityId] {
+        self.ids.as_slice()
+    }
+
+    #[inline]
+    fn contains(&self, target: &EntityId) -> bool {
+        let raw = target.raw();
+        if raw > self.max_ever {
+            return false;
+        }
+        let start = if raw > self.max_outside_last_256 {
+            self.ids.len().saturating_sub(MANY_POSTING_TAIL_WINDOW)
+        } else {
+            0
+        };
+        self.ids[start..].contains(target)
+    }
+
+    #[inline]
+    fn push(&mut self, id: EntityId) {
+        let raw = id.raw();
+        if raw > self.max_ever {
+            self.max_ever = raw;
+        }
+        if self.ids.len() >= MANY_POSTING_TAIL_WINDOW {
+            let exiting = self.ids[self.ids.len() - MANY_POSTING_TAIL_WINDOW].raw();
+            if exiting > self.max_outside_last_256 {
+                self.max_outside_last_256 = exiting;
+            }
+        }
+        self.ids.push(id);
+    }
+
+    #[inline]
+    fn remove_first(&mut self, target: EntityId) -> bool {
+        let target_raw = target.raw();
+        if target_raw > self.max_ever {
+            return false;
+        }
+        let start = if target_raw > self.max_outside_last_256 {
+            self.ids.len().saturating_sub(MANY_POSTING_TAIL_WINDOW)
+        } else {
+            0
+        };
+        let Some(rel_pos) = self.ids[start..].iter().position(|id| *id == target) else {
+            return false;
+        };
+        let pos = start + rel_pos;
+        let new_prefix_end = self
+            .ids
+            .len()
+            .saturating_sub(1)
+            .saturating_sub(MANY_POSTING_TAIL_WINDOW);
+        if pos < new_prefix_end {
+            if let Some(&last) = self.ids.last() {
+                let last_raw = last.raw();
+                if last_raw > self.max_outside_last_256 {
+                    self.max_outside_last_256 = last_raw;
+                }
+            }
+        }
+        self.ids.swap_remove(pos);
+        true
+    }
+
+    #[inline]
+    fn replace_first(&mut self, old_id: EntityId, new_id: EntityId) -> bool {
+        let old_raw = old_id.raw();
+        if old_raw > self.max_ever {
+            return false;
+        }
+        let start = if old_raw > self.max_outside_last_256 {
+            self.ids.len().saturating_sub(MANY_POSTING_TAIL_WINDOW)
+        } else {
+            0
+        };
+        let Some(rel_pos) = self.ids[start..].iter().position(|id| *id == old_id) else {
+            return false;
+        };
+        let pos = start + rel_pos;
+        self.ids[pos] = new_id;
+        let new_raw = new_id.raw();
+        if new_raw > self.max_ever {
+            self.max_ever = new_raw;
+        }
+        if pos < self.ids.len().saturating_sub(MANY_POSTING_TAIL_WINDOW)
+            && new_raw > self.max_outside_last_256
+        {
+            self.max_outside_last_256 = new_raw;
+        }
+        true
+    }
+
+    #[inline]
+    fn probe_insert(&self, incoming: EntityId, sample_lag: bool) -> (bool, ManyPostingSample) {
+        let len = self.ids.len();
+        let incoming_raw = incoming.raw();
+        let is_duplicate = if incoming_raw > self.max_ever {
+            false
+        } else if incoming_raw > self.max_outside_last_256 {
+            let start = len.saturating_sub(MANY_POSTING_TAIL_WINDOW);
+            self.ids[start..].contains(&incoming)
+        } else {
+            self.ids.contains(&incoming)
+        };
+        let lag = sample_lag.then(|| {
+            if incoming_raw > self.max_ever {
+                ManyPostingLagClass::AboveMax
+            } else {
+                let within_64 = self.max_ever.saturating_sub(incoming_raw) < 64;
+                let above_prefix =
+                    len <= MANY_POSTING_TAIL_WINDOW || incoming_raw > self.max_outside_last_256;
+                match (within_64, above_prefix) {
+                    (true, true) => ManyPostingLagClass::WithinWindow64AndTail256,
+                    (true, false) => ManyPostingLagClass::WithinWindow64Only,
+                    (false, true) => ManyPostingLagClass::WithinTail256Only,
+                    (false, false) => ManyPostingLagClass::OutsideTail256,
+                }
+            }
+        });
+        (
+            is_duplicate,
+            ManyPostingSample {
+                len,
+                is_duplicate,
+                lag,
+            },
+        )
+    }
+}
+
+/// Heap allocation size charged when a resident [`HashIndex`] key promotes from
+/// inline `One(EntityId)` to boxed `Many(Box<TailBoundedPostings>)` (40 B).
+const MANY_POSTING_BOX_BYTES: usize = std::mem::size_of::<TailBoundedPostings>();
+
 /// Compact posting list for resident hash and sorted secondary indexes.
 ///
 /// Unique and single-match keys store their single `EntityId` inline (16 bytes
 /// total, zero heap allocation) instead of allocating a `Vec<EntityId>` (24 B
 /// inline + 32–48 B heap block per unique key).
+///
+/// Parameterized by the boxed `Many` payload so sorted B-tree indexes keep the
+/// plain `Box<Vec<EntityId>>` default (zero extra bytes on indexes that never
+/// run `contains`), while [`HashIndex`] uses `CompactPostings<TailBoundedPostings>`
+/// to eliminate `O(N^2)` duplicate scans on skewed keys while keeping the
+/// inline enum strictly 16 bytes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) enum CompactPostings {
+pub(crate) enum CompactPostings<M = Vec<EntityId>> {
     #[default]
     Empty,
     One(EntityId),
-    Many(Box<Vec<EntityId>>),
+    Many(Box<M>),
 }
 
-impl CompactPostings {
+const _: () = assert!(std::mem::size_of::<CompactPostings>() == 16);
+const _: () = assert!(std::mem::size_of::<CompactPostings<TailBoundedPostings>>() == 16);
+const _: () = assert!(std::mem::size_of::<TailBoundedPostings>() == 40);
+
+impl CompactPostings<Vec<EntityId>> {
     #[inline]
     pub(crate) fn as_slice(&self) -> &[EntityId] {
         match self {
@@ -296,11 +489,73 @@ impl CompactPostings {
     }
 
     #[inline]
+    pub(crate) fn push(&mut self, id: EntityId) {
+        match self {
+            Self::Empty => *self = Self::One(id),
+            Self::One(existing) => {
+                let first = *existing;
+                *self = Self::Many(Box::new(vec![first, id]));
+            }
+            Self::Many(ids) => ids.push(id),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn retain<F>(&mut self, keep: F)
+    where
+        F: FnMut(&EntityId) -> bool,
+    {
+        match self {
+            Self::Empty => {}
+            Self::One(existing) => {
+                let mut keep = keep;
+                if !keep(existing) {
+                    *self = Self::Empty;
+                }
+            }
+            Self::Many(ids) => {
+                ids.retain(keep);
+                match ids.len() {
+                    0 => *self = Self::Empty,
+                    1 => *self = Self::One(ids[0]),
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+impl CompactPostings<TailBoundedPostings> {
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[EntityId] {
+        match self {
+            Self::Empty => &[],
+            Self::One(id) => std::slice::from_ref(id),
+            Self::Many(postings) => postings.as_slice(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    #[inline]
+    fn is_many(&self) -> bool {
+        matches!(self, Self::Many(_))
+    }
+
+    #[inline]
     pub(crate) fn contains(&self, target: &EntityId) -> bool {
         match self {
             Self::Empty => false,
             Self::One(id) => id == target,
-            Self::Many(ids) => ids.contains(target),
+            Self::Many(postings) => postings.contains(target),
         }
     }
 
@@ -310,9 +565,9 @@ impl CompactPostings {
             Self::Empty => *self = Self::One(id),
             Self::One(existing) => {
                 let first = *existing;
-                *self = Self::Many(Box::new(vec![first, id]));
+                *self = Self::Many(Box::new(TailBoundedPostings::new(first, id)));
             }
-            Self::Many(ids) => ids.push(id),
+            Self::Many(postings) => postings.push(id),
         }
     }
 
@@ -328,12 +583,11 @@ impl CompactPostings {
                     false
                 }
             }
-            Self::Many(ids) => {
-                if let Some(pos) = ids.iter().position(|id| *id == target) {
-                    ids.swap_remove(pos);
-                    match ids.len() {
+            Self::Many(postings) => {
+                if postings.remove_first(target) {
+                    match postings.ids.len() {
                         0 => *self = Self::Empty,
-                        1 => *self = Self::One(ids[0]),
+                        1 => *self = Self::One(postings.ids[0]),
                         _ => {}
                     }
                     true
@@ -356,17 +610,11 @@ impl CompactPostings {
                     false
                 }
             }
-            Self::Many(ids) => {
-                if let Some(slot) = ids.iter_mut().find(|id| **id == old_id) {
-                    *slot = new_id;
-                    true
-                } else {
-                    false
-                }
-            }
+            Self::Many(postings) => postings.replace_first(old_id, new_id),
         }
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn retain<F>(&mut self, mut keep: F)
     where
@@ -379,11 +627,14 @@ impl CompactPostings {
                     *self = Self::Empty;
                 }
             }
-            Self::Many(ids) => {
-                ids.retain(keep);
-                match ids.len() {
+            Self::Many(postings) => {
+                // Stable retain cannot increase the number of elements after any
+                // retained entry, so both `max_ever` and `max_outside_last_256`
+                // remain valid upper bounds.
+                postings.ids.retain(keep);
+                match postings.ids.len() {
                     0 => *self = Self::Empty,
-                    1 => *self = Self::One(ids[0]),
+                    1 => *self = Self::One(postings.ids[0]),
                     _ => {}
                 }
             }
@@ -478,7 +729,7 @@ impl std::hash::Hash for InlineIndexKey {
 enum HashIndexEntries {
     Empty,
     Fixed8Unique(HashMap<u64, EntityId>),
-    Generic(HashMap<InlineIndexKey, CompactPostings>),
+    Generic(HashMap<InlineIndexKey, CompactPostings<TailBoundedPostings>>),
 }
 
 /// Per-entry estimated bytes for the compact `Fixed8Unique` fast path
@@ -530,7 +781,6 @@ struct ManyPostingSample {
     lag: Option<ManyPostingLagClass>,
 }
 
-const MANY_POSTING_TAIL_WINDOW: usize = 256;
 const MANY_POSTING_LAG_SAMPLE_MASK: u32 = 0xF; // sample 1st + 1-in-16 Many inserts
 
 #[repr(align(128))]
@@ -655,6 +905,7 @@ fn record_many_posting_sample(sample: ManyPostingSample) {
     MANY_POSTING_SKEW_COUNTERS.record(sample);
 }
 
+#[cfg(test)]
 fn probe_many_posting(
     ids: &[EntityId],
     incoming: EntityId,
@@ -836,20 +1087,25 @@ impl HashIndex {
                 return Err(HashIndexError::DuplicateKey);
             }
             let (already_present, sample) = match entry {
-                CompactPostings::Many(ids) => {
+                CompactPostings::Many(postings) => {
                     self.many_sample_seq = self.many_sample_seq.wrapping_add(1);
                     let sample_lag = (self.many_sample_seq & MANY_POSTING_LAG_SAMPLE_MASK) == 1;
-                    let (dup, sample) = probe_many_posting(ids.as_slice(), entity_id, sample_lag);
+                    let (dup, sample) = postings.probe_insert(entity_id, sample_lag);
                     (dup, Some(sample))
                 }
                 _ => (entry.contains(&entity_id), None),
             };
             if !already_present {
-                if entry.is_empty() {
+                let was_empty = entry.is_empty();
+                let was_many = entry.is_many();
+                if was_empty {
                     self.entry_memory_bytes += key_bytes + 48;
                 }
-                self.entry_memory_bytes += std::mem::size_of::<EntityId>();
                 entry.push(entity_id);
+                if !was_many && entry.is_many() {
+                    self.entry_memory_bytes += MANY_POSTING_BOX_BYTES;
+                }
+                self.entry_memory_bytes += std::mem::size_of::<EntityId>();
                 self.key_count += 1;
             }
             return Ok(sample);
@@ -893,20 +1149,25 @@ impl HashIndex {
             return Err(HashIndexError::DuplicateKey);
         }
         let (already_present, sample) = match entry {
-            CompactPostings::Many(ids) => {
+            CompactPostings::Many(postings) => {
                 self.many_sample_seq = self.many_sample_seq.wrapping_add(1);
                 let sample_lag = (self.many_sample_seq & MANY_POSTING_LAG_SAMPLE_MASK) == 1;
-                let (dup, sample) = probe_many_posting(ids.as_slice(), entity_id, sample_lag);
+                let (dup, sample) = postings.probe_insert(entity_id, sample_lag);
                 (dup, Some(sample))
             }
             _ => (entry.contains(&entity_id), None),
         };
         if !already_present {
-            if entry.is_empty() {
+            let was_empty = entry.is_empty();
+            let was_many = entry.is_many();
+            if was_empty {
                 self.entry_memory_bytes += key_bytes + 48;
             }
-            self.entry_memory_bytes += std::mem::size_of::<EntityId>();
             entry.push(entity_id);
+            if !was_many && entry.is_many() {
+                self.entry_memory_bytes += MANY_POSTING_BOX_BYTES;
+            }
+            self.entry_memory_bytes += std::mem::size_of::<EntityId>();
             self.key_count += 1;
         }
         Ok(sample)
@@ -975,9 +1236,13 @@ impl HashIndex {
             }
             HashIndexEntries::Generic(map) => {
                 if let Some(ids) = map.get_mut(key) {
+                    let was_many = ids.is_many();
                     if ids.remove_first(entity_id) {
                         self.key_count -= 1;
                         self.entry_memory_bytes -= std::mem::size_of::<EntityId>();
+                        if was_many && !ids.is_many() {
+                            self.entry_memory_bytes -= MANY_POSTING_BOX_BYTES;
+                        }
                         if ids.is_empty() {
                             self.entry_memory_bytes -= key.len() + 48;
                             map.remove(key);
@@ -1009,9 +1274,13 @@ impl HashIndex {
             }
             HashIndexEntries::Generic(map) => {
                 map.retain(|key, ids| {
+                    let was_many = ids.is_many();
                     if ids.remove_first(entity_id) {
                         self.key_count -= 1;
                         self.entry_memory_bytes -= std::mem::size_of::<EntityId>();
+                        if was_many && !ids.is_many() {
+                            self.entry_memory_bytes -= MANY_POSTING_BOX_BYTES;
+                        }
                     }
                     if ids.is_empty() {
                         self.entry_memory_bytes -= key.len() + 48;
@@ -2261,7 +2530,16 @@ mod tests {
             HashIndexEntries::Fixed8Unique(map) => map.len() * FIXED8_HASH_ENTRY_BYTES,
             HashIndexEntries::Generic(map) => map
                 .iter()
-                .map(|(key, ids)| key.len() + ids.len() * std::mem::size_of::<EntityId>() + 48)
+                .map(|(key, ids)| {
+                    key.len()
+                        + ids.len() * std::mem::size_of::<EntityId>()
+                        + 48
+                        + if ids.is_many() {
+                            MANY_POSTING_BOX_BYTES
+                        } else {
+                            0
+                        }
+                })
                 .sum::<usize>(),
         };
         let recomputed = std::mem::size_of::<HashIndex>() + entries_bytes;
@@ -2665,5 +2943,159 @@ mod tests {
         assert_eq!(postings.len(), 300);
         assert_eq!(postings[0], EntityId::new(4));
         assert_eq!(postings[299], EntityId::new(1200));
+    }
+
+    #[test]
+    fn tail_bounded_postings_matches_stock_across_120k_randomized_mutations_and_extremes() {
+        assert_eq!(std::mem::size_of::<CompactPostings>(), 16);
+        assert_eq!(
+            std::mem::size_of::<CompactPostings<TailBoundedPostings>>(),
+            16
+        );
+        assert_eq!(std::mem::size_of::<TailBoundedPostings>(), 40);
+
+        let mut stock: Vec<EntityId> = Vec::new();
+        let mut bounded: CompactPostings<TailBoundedPostings> = CompactPostings::Empty;
+        let mut state = 12_937_913u64;
+        let mut next_rand = || -> u64 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        for i in 0..120_000usize {
+            let r = next_rand();
+            let id = EntityId::new(match r % 20 {
+                0 => 0,
+                1 => u64::MAX,
+                2 => u64::MAX - (r % 80),
+                3 => r,
+                _ => (r >> 12) % 600,
+            });
+            let old = stock
+                .get((r as usize >> 8) % stock.len().max(1))
+                .copied()
+                .unwrap_or(id);
+
+            assert_eq!(stock.contains(&id), bounded.contains(&id));
+            match i % 19 {
+                0..=3 => {
+                    let stock_removed = if let Some(pos) = stock.iter().position(|x| *x == old) {
+                        stock.swap_remove(pos);
+                        true
+                    } else {
+                        false
+                    };
+                    assert_eq!(stock_removed, bounded.remove_first(old));
+                }
+                4..=6 => {
+                    let stock_replaced = if let Some(slot) = stock.iter_mut().find(|x| **x == old) {
+                        *slot = id;
+                        true
+                    } else {
+                        false
+                    };
+                    assert_eq!(stock_replaced, bounded.replace_first(old, id));
+                }
+                7 => {
+                    let rem = r % 13;
+                    stock.retain(|k| k.raw() % 13 != rem);
+                    bounded.retain(|k| k.raw() % 13 != rem);
+                }
+                _ => {
+                    if !stock.contains(&id) {
+                        stock.push(id);
+                        bounded.push(id);
+                    }
+                }
+            }
+            assert_eq!(stock.as_slice(), bounded.as_slice());
+            if i % 250 == 0 {
+                for k in &stock {
+                    assert!(bounded.contains(k));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tail_bounded_postings_boundary_swaps_replacements_and_stale_high_fallback() {
+        let mut t: CompactPostings<TailBoundedPostings> = CompactPostings::Empty;
+        for i in 0..4096u64 {
+            t.push(EntityId::new(i * 4093));
+        }
+        // Force 300 swap-removals and replacements across the 256-slot boundary.
+        for i in 0..300usize {
+            let old = t.as_slice()[i * 5];
+            let moved = *t.as_slice().last().expect("non-empty");
+            assert!(t.remove_first(old));
+            assert!(t.contains(&moved));
+            let replacement = EntityId::new(30_000_000 + i as u64);
+            assert!(t.replace_first(moved, replacement));
+            assert!(t.contains(&replacement));
+            t.push(EntityId::new(40_000_000 + i as u64));
+        }
+        t.retain(|x| x.raw() % 3 != 1);
+        for &x in t.as_slice() {
+            assert!(t.contains(&x));
+        }
+
+        // Stale-high bound case: insert u64::MAX, push 300 smaller IDs, remove u64::MAX.
+        // Older IDs must still be found via exact fallback and duplicates rejected.
+        let mut stale = HashIndex::new(false);
+        let key = b"stale-hot";
+        stale.insert_slice(key, EntityId::new(u64::MAX)).unwrap();
+        for id in 1..=300u64 {
+            stale.insert_slice(key, EntityId::new(id)).unwrap();
+        }
+        assert!(stale.remove(key, EntityId::new(u64::MAX)));
+        // Duplicate of an early prefix ID (1) and a tail ID (295) must both be ignored.
+        stale.insert_slice(key, EntityId::new(1)).unwrap();
+        stale.insert_slice(key, EntityId::new(295)).unwrap();
+        assert_eq!(stale.get(key).len(), 300);
+        assert_memory_accounting(&stale);
+    }
+
+    #[test]
+    fn tail_bounded_postings_eliminates_quadratic_skew_on_32k_ordered_and_window_shuffled_keys() {
+        let mut state = 878_163u64;
+        let mut next_rand = || -> u64 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        for window in [1usize, 32, 256] {
+            let mut ids: Vec<u64> = (1..=32_768u64).collect();
+            for chunk in ids.chunks_mut(window) {
+                for i in (1..chunk.len()).rev() {
+                    let j = (next_rand() as usize) % (i + 1);
+                    chunk.swap(i, j);
+                }
+            }
+            let mut idx = HashIndex::new(false);
+            let key = b"skewed-tenant";
+            for &id in &ids {
+                idx.insert_slice(key, EntityId::new(id)).unwrap();
+            }
+            // Re-insert boundary duplicates (first, middle, last) — count must not grow.
+            for &dup in &[ids[0], ids[ids.len() / 2], ids[ids.len() - 1]] {
+                idx.insert_slice(key, EntityId::new(dup)).unwrap();
+            }
+            assert_eq!(idx.entry_count(), 32_768);
+            assert_eq!(idx.get(key).len(), 32_768);
+            assert_eq!(idx.get(key)[0], EntityId::new(ids[0]));
+            assert_eq!(idx.get(key)[32_767], EntityId::new(ids[32_767]));
+            assert_memory_accounting(&idx);
+
+            // Demoting Many -> One refunds the exact 40 B TailBoundedPostings box.
+            for &id in &ids[1..] {
+                assert!(idx.remove(key, EntityId::new(id)));
+            }
+            assert_eq!(idx.get(key), &[EntityId::new(ids[0])]);
+            assert_memory_accounting(&idx);
+        }
     }
 }
