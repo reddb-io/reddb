@@ -6712,6 +6712,94 @@ impl LiveClusterCoordinator {
             return Ok(result);
         }
 
+        if let Some(QueryExpr::QueueCommand(reddb_rql::ast::QueueCommand::GroupSeek {
+            queue,
+            group,
+            ..
+        })) = parsed_expr.as_ref()
+        {
+            // Consumer-group seek offsets live in `red.queue.meta` rather than
+            // the queue's entity collection, so the queue range WAL does not
+            // capture them. Execute authoritatively on the range owner under
+            // the owner fence and lease, then replicate the resolved position
+            // watermark idempotently across all data peers via DDL sync.
+            let queue_name = queue.clone();
+            let group_name = group.clone();
+            let _write = self.track_write();
+            let range_lock = self.range_write_lock(coll_id.as_str(), range_id.value());
+            let _write_state = range_lock.lock();
+            self.require_complete_range(coll_id.as_str(), range_id)?;
+            {
+                let catalog = self.catalog.read();
+                catalog
+                    .admit_public_write(&self.local_identity, coll_id, shard_key, epoch)
+                    .map_err(|reject| match reject {
+                        crate::cluster::RangeWriteReject::NotOwner {
+                            collection,
+                            range_id,
+                            owner,
+                            ..
+                        } => {
+                            let slot = Some(u64::from(hash_shard_key_to_slot(shard_key).value()));
+                            let owner_id = node_id_from_identity(&owner);
+                            let owner_addr = self
+                                .peer_info(&owner_id)
+                                .map(|p| p.preferred_client_addr())
+                                .unwrap_or(owner_id);
+                            RedDBError::MovedRedirect(MovedRedirect {
+                                slot,
+                                collection: collection.as_str().to_string(),
+                                range_id: range_id.value(),
+                                owner_addr,
+                                ownership_epoch: epoch.value(),
+                                catalog_version: catalog.topology_snapshot().version().value(),
+                                reason: "not_owner".to_string(),
+                            })
+                        }
+                        other => RedDBError::ReadOnly(other.to_string()),
+                    })?;
+            }
+            if !self.supervisor.has_valid_cluster_lease() {
+                return Err(RedDBError::ReadOnly(format!(
+                    "cluster owner lease expired for {}/{} — self-fenced until quorum is restored",
+                    coll_id, range_id
+                )));
+            }
+            let result = {
+                let _guard = LocalExecGuard::enter();
+                match parsed_expr {
+                    Some(expr) => runtime.execute_prepared_query(sql, expr),
+                    None => runtime.execute_query_with_params(sql, params),
+                }?
+            };
+            let committed_position = result
+                .result
+                .records
+                .first()
+                .and_then(|row| row.get("committed_position"))
+                .and_then(|v| match v {
+                    Value::UnsignedInteger(n) => Some(*n),
+                    Value::Integer(n) | Value::BigInt(n) if *n >= 0 => Some(*n as u64),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            let resolved_target = if committed_position == 0 {
+                reddb_rql::ast::QueueGroupSeekTarget::Earliest
+            } else {
+                reddb_rql::ast::QueueGroupSeekTarget::Position(committed_position.saturating_add(1))
+            };
+            let mirror_sql = reddb_rql::renderer::render(&QueryExpr::QueueCommand(
+                reddb_rql::ast::QueueCommand::GroupSeek {
+                    queue: queue_name,
+                    group: group_name,
+                    target: resolved_target,
+                },
+            ));
+            drop(_write_state);
+            self.block_on_cluster(self.broadcast_ddl_only(coll_id.as_str(), &mirror_sql))??;
+            return Ok(result);
+        }
+
         // Replaying a keyed fragment while its only quorum partner is
         // offline advances the owner LSN on each attempt and can outrun a
         // replacement snapshot. Probe before taking any write lock. Actual
@@ -8450,7 +8538,9 @@ impl LiveClusterCoordinator {
     }
 
     async fn broadcast_ddl_only(self: &Arc<Self>, collection: &str, sql: &str) -> RedDBResult<()> {
-        self.known_ddl_sqls.write().remove(collection);
+        if sql.trim_start().to_ascii_uppercase().starts_with("DROP ") {
+            self.known_ddl_sqls.write().remove(collection);
+        }
         let remote_peers: Vec<ClusterPeerInfo> = self
             .peers
             .read()
@@ -11353,11 +11443,18 @@ where
         QueryExpr::QueueCommand(q) => {
             use reddb_rql::ast::QueueCommand;
             match q {
+                QueueCommand::GroupCreate { queue, .. } if !is_system_collection(queue) => {
+                    ClusterStatement::Ddl {
+                        collection: queue.clone(),
+                        shard_column: String::new(),
+                        time_bucket_ns: None,
+                        is_create: false,
+                    }
+                }
                 QueueCommand::Push { queue, .. }
                 | QueueCommand::PushBatch { queue, .. }
                 | QueueCommand::Pop { queue, .. }
                 | QueueCommand::Purge { queue }
-                | QueueCommand::GroupCreate { queue, .. }
                 | QueueCommand::GroupSeek { queue, .. }
                 | QueueCommand::GroupRead { queue, .. }
                 | QueueCommand::Claim { queue, .. }
@@ -14176,6 +14273,44 @@ mod tests {
             true
         });
         assert_eq!(keys, [shard_key], "routing and WAL differ for {insert}");
+    }
+
+    #[test]
+    fn queue_group_create_uses_ddl_and_group_seek_routes_to_owner() {
+        let runtime = RedDBRuntime::in_memory().unwrap();
+        let (create_stmt, _) = classify_cluster_query_with_expr(
+            &runtime,
+            "QUEUE GROUP CREATE events grp_a",
+            &[],
+            None,
+            |_| "queue".into(),
+            |_| None,
+        );
+        assert!(matches!(
+            create_stmt,
+            ClusterStatement::Ddl {
+                ref collection,
+                is_create: false,
+                ..
+            } if collection == "events"
+        ));
+
+        let (seek_stmt, _) = classify_cluster_query_with_expr(
+            &runtime,
+            "QUEUE GROUP SEEK events grp_a TO EARLIEST",
+            &[],
+            None,
+            |_| "queue".into(),
+            |_| None,
+        );
+        assert!(matches!(
+            seek_stmt,
+            ClusterStatement::SingleKeyOp {
+                ref collection,
+                ref shard_key,
+                is_write: true,
+            } if collection == "events" && shard_key == b"events"
+        ));
     }
 
     #[test]
