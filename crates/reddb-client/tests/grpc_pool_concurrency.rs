@@ -91,6 +91,9 @@ impl RedDb for SlowMock {
     type StreamWalRecordsStream = ::core::pin::Pin<
         Box<dyn tokio_stream::Stream<Item = Result<WalStreamChunk, Status>> + Send + 'static>,
     >;
+    type StreamWalBidiStream = ::core::pin::Pin<
+        Box<dyn tokio_stream::Stream<Item = Result<WalStreamChunk, Status>> + Send + 'static>,
+    >;
 
     async fn stream_wal_records(
         &self,
@@ -98,6 +101,15 @@ impl RedDb for SlowMock {
     ) -> Result<Response<Self::StreamWalRecordsStream>, Status> {
         Err(Status::unimplemented(
             "topology mock does not serve WAL records",
+        ))
+    }
+
+    async fn stream_wal_bidi(
+        &self,
+        _request: Request<tonic::Streaming<WalStreamBidiRequest>>,
+    ) -> Result<Response<Self::StreamWalBidiStream>, Status> {
+        Err(Status::unimplemented(
+            "topology mock does not serve bidi WAL records",
         ))
     }
 
