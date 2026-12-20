@@ -1824,4 +1824,148 @@ mod tests {
 
         cleanup(&path);
     }
+
+    #[test]
+    fn borrowed_page_hits_preserve_read_only_overlay_proofs_and_overflow_parity() {
+        use reddb_engine::storage::btree::BTree;
+        use reddb_engine::storage::page_cache::borrowed_page_stats_snapshot;
+
+        let path = temp_db_path("m15-borrowed-page-hits");
+        cleanup(&path);
+
+        // 1. Multi-level B-tree with BOTH inline (~256 B) and overflow (~12 KiB)
+        //    values, sealed with BLAKE3 page proofs, verified zero-clone on hot hits.
+        let inline_key = 150u64.to_be_bytes().to_vec();
+        let inline_val = vec![0x4Au8; 256];
+        let overflow_key = 250u64.to_be_bytes().to_vec();
+        let overflow_val: Vec<u8> = (0..12 * 1024).map(|i| ((i * 31) % 251) as u8).collect();
+        let missing_key = 999_999u64.to_be_bytes().to_vec();
+        let root_id: u32;
+        let sealed_proof: reddb_file::page_proof::PageProofRoot;
+        let extra_page_id: u32;
+
+        {
+            let pager = Arc::new(Pager::open_default(&path).expect("open seed"));
+            let extra = pager
+                .allocate_page(PageType::Overflow)
+                .expect("alloc extra");
+            extra_page_id = extra.page_id();
+            pager.write_page(extra_page_id, extra).expect("write extra");
+
+            let tree = BTree::new_verified(Arc::clone(&pager)).expect("verified tree");
+            for i in 0..300u64 {
+                let k = i.to_be_bytes().to_vec();
+                let v = if i == 150 {
+                    inline_val.clone()
+                } else if i == 250 {
+                    overflow_val.clone()
+                } else {
+                    vec![(i % 200) as u8; 256]
+                };
+                tree.insert(&k, &v).expect("insert");
+            }
+            let (r, proof) = tree
+                .seal_page_proofs()
+                .expect("seal")
+                .expect("proof root present");
+            root_id = r;
+            sealed_proof = proof;
+            pager.sync().expect("sync");
+        }
+
+        // Reopen cold, warm once, then verify hot zero-clone borrowed hits on
+        // BLAKE3-verified inline, overflow, and missing-key point lookups.
+        {
+            let pager = Arc::new(
+                Pager::open(
+                    &path,
+                    PagerConfig {
+                        create: false,
+                        ..Default::default()
+                    },
+                )
+                .expect("reopen"),
+            );
+            let tree = BTree::with_verified_root(Arc::clone(&pager), root_id, sealed_proof)
+                .expect("open verified");
+
+            // Cold pass loads root, interior, and leaf pages into cache.
+            assert_eq!(
+                tree.get(&inline_key).expect("cold inline"),
+                Some(inline_val.clone())
+            );
+            assert_eq!(
+                tree.get(&overflow_key).expect("cold overflow"),
+                Some(overflow_val.clone())
+            );
+            assert_eq!(tree.get(&missing_key).expect("cold missing"), None);
+
+            // Warm pass must hit PageCache zero-clone (`borrowed_hits_total` grows).
+            let before = borrowed_page_stats_snapshot();
+            assert_eq!(
+                tree.get(&inline_key).expect("warm inline"),
+                Some(inline_val)
+            );
+            assert_eq!(
+                tree.get(&overflow_key).expect("warm overflow"),
+                Some(overflow_val)
+            );
+            assert_eq!(tree.get(&missing_key).expect("warm missing"), None);
+            let after = borrowed_page_stats_snapshot();
+            assert!(
+                after.borrowed_hits_total >= before.borrowed_hits_total + 4,
+                "expected >= 4 zero-clone borrowed page hits across warm verified lookups, got delta {}",
+                after
+                    .borrowed_hits_total
+                    .saturating_sub(before.borrowed_hits_total)
+            );
+            assert!(
+                after.bytes_clone_avoided_total
+                    >= before.bytes_clone_avoided_total + (4 * PAGE_SIZE as u64),
+                "expected >= 64 KiB of Page::clone avoided"
+            );
+        }
+
+        // 2. Read-only recovery overlay precedence: `with_read_page` MUST observe
+        //    the staged DWB recovery image and invoke its callback exactly once.
+        {
+            let mut staged = Page::new(PageType::Overflow, extra_page_id);
+            staged.content_mut()[0] = 0x7E;
+            staged.update_checksum();
+            let frame = reddb_file::encode_paged_dwb_frame([(extra_page_id, staged.as_bytes())]);
+            let mut file = OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .expect("dwb open");
+            file.seek(SeekFrom::Start(
+                u64::from(DWB_ZONE_START_PAGE) * PAGE_SIZE as u64,
+            ))
+            .expect("dwb seek");
+            file.write_all(&frame).expect("stage dwb");
+            file.sync_all().expect("sync dwb");
+            drop(file);
+
+            let reader = Pager::open(
+                &path,
+                PagerConfig {
+                    read_only: true,
+                    create: false,
+                    cache_size: 4,
+                    ..Default::default()
+                },
+            )
+            .expect("read-only reopen");
+            let mut calls = 0usize;
+            let marker = reader
+                .with_read_page(extra_page_id, |page| {
+                    calls += 1;
+                    page.content()[0]
+                })
+                .expect("borrowed read-only overlay hit");
+            assert_eq!(calls, 1);
+            assert_eq!(marker, 0x7E);
+        }
+
+        cleanup(&path);
+    }
 }

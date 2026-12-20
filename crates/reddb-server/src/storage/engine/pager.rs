@@ -574,6 +574,35 @@ impl Pager {
     ) -> Result<(), PagerError> {
         self.core.write_page_with_strategy(id, page, strategy)
     }
+
+    /// Zero-clone borrowed counterpart of [`Self::read_page`] (`M-15` Slice 1),
+    /// wiring hot buffer-pool hits to the adaptive read-stream decay callback.
+    pub fn with_read_page<R>(
+        &self,
+        id: u32,
+        read: impl for<'p> FnOnce(&'p Page) -> R,
+    ) -> Result<R, PagerError> {
+        let (value, was_hit) = self.core.with_read_page_observed(id, read)?;
+        if was_hit {
+            self.on_page_cache_hit();
+        }
+        Ok(value)
+    }
+
+    /// Zero-clone non-blocking counterpart of [`Self::try_read_page`] (`M-15` Slice 1).
+    pub fn try_with_read_page<R>(
+        &self,
+        id: u32,
+        read: impl for<'p> FnOnce(&'p Page) -> R,
+    ) -> Result<Option<R>, PagerError> {
+        let Some((value, was_hit)) = self.core.try_with_read_page_observed(id, read)? else {
+            return Ok(None);
+        };
+        if was_hit {
+            self.on_page_cache_hit();
+        }
+        Ok(Some(value))
+    }
 }
 
 impl std::ops::Deref for Pager {
@@ -586,6 +615,13 @@ impl std::ops::Deref for Pager {
 impl reddb_engine::storage::page_store::PageStore for Pager {
     fn read_page(&self, id: u32) -> Result<Page, PagerError> {
         Pager::read_page(self, id)
+    }
+    fn with_read_page<R>(
+        &self,
+        id: u32,
+        read: impl for<'p> FnOnce(&'p Page) -> R,
+    ) -> Result<R, PagerError> {
+        Pager::with_read_page(self, id, read)
     }
     fn read_page_with_strategy(
         &self,
@@ -607,6 +643,13 @@ impl reddb_engine::storage::page_store::PageStore for Pager {
     }
     fn try_read_page(&self, id: u32) -> Result<Option<Page>, PagerError> {
         Pager::try_read_page(self, id)
+    }
+    fn try_with_read_page<R>(
+        &self,
+        id: u32,
+        read: impl for<'p> FnOnce(&'p Page) -> R,
+    ) -> Result<Option<R>, PagerError> {
+        Pager::try_with_read_page(self, id, read)
     }
     fn try_read_page_with_strategy(
         &self,

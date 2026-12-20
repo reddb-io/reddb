@@ -34,13 +34,21 @@ use super::AtomicU64;
 /// SIEVE eviction.
 pub const DISABLE_SCAN_RING_STRATEGY_ENV: &str = "REDDB_DISABLE_SCAN_RING_STRATEGY";
 
+/// Independent rollback switch (`M-15` Slice 1) disabling zero-clone borrowed
+/// page hits in `Pager::with_read_page*`. Defaults to enabled (`false`);
+/// setting `REDDB_DISABLE_BORROWED_PAGE_HITS=1|true|yes|on` routes all
+/// borrowed page lookups back through owned `Page::clone` reads.
+pub const DISABLE_BORROWED_PAGE_HITS_ENV: &str = "REDDB_DISABLE_BORROWED_PAGE_HITS";
+
 /// Override state for deterministic rollback controls:
 /// `0 = follow cached env`, `1 = force enabled`, `2 = force disabled`.
 static SCAN_RING_DISABLED_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+static BORROWED_PAGE_HITS_DISABLED_OVERRIDE: AtomicU8 = AtomicU8::new(0);
 
 #[cfg(test)]
 thread_local! {
     static TEST_SCAN_RING_DISABLED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_BORROWED_PAGE_HITS_DISABLED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 static SCAN_RING_BULK_READ_READS_TOTAL: AtomicU64 = AtomicU64::new(0);
@@ -48,12 +56,82 @@ static SCAN_RING_BULK_WRITE_PAGES_TOTAL: AtomicU64 = AtomicU64::new(0);
 static SCAN_RING_RECYCLED_PAGES_TOTAL: AtomicU64 = AtomicU64::new(0);
 static SCAN_RING_PROTECTED_HOT_PAGES_TOTAL: AtomicU64 = AtomicU64::new(0);
 
+static BORROWED_PAGE_HITS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static BORROWED_PAGE_BYTES_SAVED_TOTAL: AtomicU64 = AtomicU64::new(0);
+static BORROWED_PAGE_MISS_FALLBACKS_TOTAL: AtomicU64 = AtomicU64::new(0);
+
 #[inline]
 fn parse_scan_ring_disabled_flag(raw: &str) -> bool {
     matches!(
         raw.trim().to_ascii_lowercase().as_str(),
         "1" | "true" | "yes" | "on"
     )
+}
+
+/// Returns `true` when `REDDB_DISABLE_BORROWED_PAGE_HITS` is set to a truthy
+/// value (`1`, `true`, `yes`, `on`).
+pub fn borrowed_page_hits_disabled_by_env() -> bool {
+    std::env::var(DISABLE_BORROWED_PAGE_HITS_ENV)
+        .map(|raw| parse_scan_ring_disabled_flag(&raw))
+        .unwrap_or(false)
+}
+
+/// Returns `true` when zero-clone borrowed page hits are active (hot-path safe:
+/// cached `OnceLock` + relaxed atomic load, zero env syscalls).
+#[inline]
+pub fn borrowed_page_hits_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(disabled) = TEST_BORROWED_PAGE_HITS_DISABLED.with(|cell| cell.get()) {
+        return !disabled;
+    }
+    match BORROWED_PAGE_HITS_DISABLED_OVERRIDE.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            static ENV_DISABLED: OnceLock<bool> = OnceLock::new();
+            !*ENV_DISABLED.get_or_init(borrowed_page_hits_disabled_by_env)
+        }
+    }
+}
+
+/// Runtime override for `REDDB_DISABLE_BORROWED_PAGE_HITS`.
+pub fn set_borrowed_page_hits_disabled_override(disabled: Option<bool>) {
+    let code = match disabled {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    BORROWED_PAGE_HITS_DISABLED_OVERRIDE.store(code, Ordering::Relaxed);
+}
+
+/// Cumulative process-wide zero-clone borrowed page hit telemetry (`M-15` Slice 1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BorrowedPageStatsSnapshot {
+    pub enabled: bool,
+    pub borrowed_hits_total: u64,
+    pub bytes_clone_avoided_total: u64,
+    pub miss_fallbacks_total: u64,
+}
+
+/// Return cumulative process-wide borrowed page hit counters.
+pub fn borrowed_page_stats_snapshot() -> BorrowedPageStatsSnapshot {
+    BorrowedPageStatsSnapshot {
+        enabled: borrowed_page_hits_enabled(),
+        borrowed_hits_total: BORROWED_PAGE_HITS_TOTAL.load(Ordering::Relaxed),
+        bytes_clone_avoided_total: BORROWED_PAGE_BYTES_SAVED_TOTAL.load(Ordering::Relaxed),
+        miss_fallbacks_total: BORROWED_PAGE_MISS_FALLBACKS_TOTAL.load(Ordering::Relaxed),
+    }
+}
+
+#[inline]
+pub(crate) fn record_borrowed_page_hit(page_bytes: u64) {
+    BORROWED_PAGE_HITS_TOTAL.fetch_add(1, Ordering::Relaxed);
+    BORROWED_PAGE_BYTES_SAVED_TOTAL.fetch_add(page_bytes, Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn record_borrowed_page_miss_fallback() {
+    BORROWED_PAGE_MISS_FALLBACKS_TOTAL.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Returns `true` when `REDDB_DISABLE_SCAN_RING_STRATEGY` is set to a truthy
@@ -938,6 +1016,39 @@ impl PageCacheShard {
     /// so sequential scans can still benefit from cached pages without inflating
     /// cold pages' SIEVE retention bits.
     pub fn get_with_touch(&self, page_id: u32, touch_visited: bool) -> Option<Page> {
+        self.with_page_touch(page_id, touch_visited, Page::clone)
+    }
+
+    /// Inspect a resident cached page by shared reference without cloning its
+    /// 16 KiB buffer (`M-15` Slice 1), marking SIEVE `visited` on hit.
+    ///
+    /// # Caller Invariant
+    /// `read` executes synchronously under the shard's `entries` read guard.
+    /// It must perform NO I/O, NO async suspension, NO recursive cache access,
+    /// and NO lock acquisition.
+    #[inline]
+    pub fn with_page<R>(
+        &self,
+        page_id: u32,
+        read: impl for<'p> FnOnce(&'p Page) -> R,
+    ) -> Option<R> {
+        self.with_page_touch(page_id, true, read)
+    }
+
+    /// Inspect a resident cached page by shared reference with optional SIEVE
+    /// `visited` marking (`M-15` Slice 1).
+    ///
+    /// Ordering contract:
+    /// 1. Resolve `slot` under the `index` read guard, then drop it.
+    /// 2. Acquire the `entries` read guard and revalidate `entry.page_id == page_id`.
+    /// 3. Invoke `read` ONCE on a valid hit to extract a small owned result `R`.
+    /// 4. Release the `entries` read guard BEFORE touching SIEVE metadata or stats.
+    pub fn with_page_touch<R>(
+        &self,
+        page_id: u32,
+        touch_visited: bool,
+        read: impl for<'p> FnOnce(&'p Page) -> R,
+    ) -> Option<R> {
         // Check if page is in cache
         let index = cache_read(&self.index);
         let slot = match index.get(&page_id) {
@@ -954,17 +1065,17 @@ impl PageCacheShard {
         #[cfg(test)]
         tests::after_slot_lookup();
 
-        // Lock-free hit path (ADR 0033 + M-14 Pillar 4). Clone the page under
-        // a padded `parking_lot::RwLock` read guard, then check the packed
-        // 64-bit atomic `(tag, visited, generation)` word with a single Relaxed
-        // load — issuing ZERO stores or atomic RMWs when `visited` is already 1!
+        // Lock-free hit path (ADR 0033 + M-14 Pillar 4 + M-15 Slice 1).
+        // Borrow `&Page` directly under the padded `parking_lot::RwLock` read
+        // guard, run the pure synchronous extractor `read`, release the guard,
+        // and only then touch the packed 64-bit atomic SIEVE word and stats.
         let entries = cache_read(&self.entries);
         if let Some(entry) = entries
             .get(slot)
             .and_then(|e| e.as_ref())
             .filter(|entry| entry.page_id == page_id)
         {
-            let page = entry.page.as_ref().clone();
+            let result = read(entry.page.as_ref());
             drop(entries);
 
             if touch_visited {
@@ -973,8 +1084,9 @@ impl PageCacheShard {
 
             self.stats.record_hit();
 
-            Some(page)
+            Some(result)
         } else {
+            drop(entries);
             self.stats.record_miss();
             None
         }
@@ -1785,19 +1897,56 @@ impl PageCache {
         self.shard_for(page_id).get(page_id)
     }
 
-    /// Strategy-aware page lookup. Under [`BufferAccessStrategy::BulkRead`],
-    /// hits return the cached page without setting the SIEVE `visited` bit so
-    /// sequential scans do not distort hot working-set eviction order.
-    pub fn get_with_strategy(&self, page_id: u32, ctx: &mut RingBufferContext) -> Option<Page> {
+    /// Inspect a cached page in place without cloning its 16 KiB buffer
+    /// (`M-15` Slice 1).
+    ///
+    /// The higher-ranked lifetime (`for<'p> FnOnce(&'p Page) -> R`) prevents
+    /// any borrowed reference from escaping the read guard at compile time:
+    ///
+    /// ```compile_fail
+    /// use reddb_engine::storage::page::Page;
+    /// use reddb_engine::storage::page_cache::PageCache;
+    ///
+    /// let cache = PageCache::new(4);
+    /// let escaped: Option<&Page> = cache.with_page(1, |page| page);
+    /// let _ = escaped;
+    /// ```
+    #[inline]
+    pub fn with_page<R>(
+        &self,
+        page_id: u32,
+        read: impl for<'p> FnOnce(&'p Page) -> R,
+    ) -> Option<R> {
+        self.shard_for(page_id).with_page(page_id, read)
+    }
+
+    /// Strategy-aware zero-clone page inspection. Preserves `BulkRead`
+    /// `touch_visited = false` and `protected_hot_pages` parity while avoiding
+    /// the 16 KiB `Page::clone`.
+    pub fn with_page_with_strategy<R>(
+        &self,
+        page_id: u32,
+        ctx: &mut RingBufferContext,
+        read: impl for<'p> FnOnce(&'p Page) -> R,
+    ) -> Option<R> {
         if !scan_ring_strategy_enabled() || matches!(ctx.strategy, BufferAccessStrategy::Normal) {
-            return self.get(page_id);
+            return self.with_page(page_id, read);
         }
-        let hit = self.shard_for(page_id).get_with_touch(page_id, false);
+        let hit = self
+            .shard_for(page_id)
+            .with_page_touch(page_id, false, read);
         if hit.is_some() {
             ctx.protected_hot_pages = ctx.protected_hot_pages.saturating_add(1);
             SCAN_RING_PROTECTED_HOT_PAGES_TOTAL.fetch_add(1, Ordering::Relaxed);
         }
         hit
+    }
+
+    /// Strategy-aware page lookup. Under [`BufferAccessStrategy::BulkRead`],
+    /// hits return the cached page without setting the SIEVE `visited` bit so
+    /// sequential scans do not distort hot working-set eviction order.
+    pub fn get_with_strategy(&self, page_id: u32, ctx: &mut RingBufferContext) -> Option<Page> {
+        self.with_page_with_strategy(page_id, ctx, Page::clone)
     }
 
     /// Strategy-aware clean insertion (does not overwrite a newer resident image).
@@ -3554,5 +3703,223 @@ mod tests {
         assert_eq!(disabled_ring.protected_hot_pages(), 0);
         assert_eq!(disabled_ring.recycled_pages(), 0);
         assert_eq!(disabled_ring.len(), 0);
+    }
+
+    #[test]
+    fn with_page_cannot_return_a_replacement_page_after_slot_reuse() {
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+
+        let cache = Arc::new(PageCacheShard::new(2));
+        cache.insert(0, make_page(0));
+        cache.insert(1, make_page(1));
+        let (looked_up, lookup_done) = mpsc::channel();
+        let (resume, resumed) = mpsc::channel();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let reader_calls = Arc::clone(&calls);
+        let reader_cache = Arc::clone(&cache);
+        let reader = std::thread::spawn(move || {
+            SLOT_LOOKUP_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    looked_up.send(()).expect("notify slot lookup");
+                    resumed
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("resume reader after eviction");
+                }));
+            });
+            reader_cache.with_page(0, |page| {
+                reader_calls.fetch_add(1, Ordering::SeqCst);
+                page.page_id()
+            })
+        });
+        lookup_done
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reader resolved original page slot");
+        cache.insert(2, make_page(2));
+        assert!(!cache.contains(0), "fixture must evict the original page");
+        resume.send(()).expect("resume original page reader");
+        let observed = reader.join().expect("reader must finish");
+        assert_eq!(
+            observed, None,
+            "evicted page 0 became a borrowed hit for replacement page {:?}",
+            observed
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "borrowed callback must never run on a reused slot"
+        );
+        assert_eq!(
+            cache.with_page(2, Page::page_id),
+            Some(2),
+            "replacement retained"
+        );
+        assert_eq!(cache.stats().misses, 1);
+    }
+
+    #[test]
+    fn with_page_callback_count_and_bulk_touch_parity() {
+        let shard = PageCacheShard::new(4);
+        for id in 0..4_u32 {
+            let mut p = make_page(id);
+            p.as_bytes_mut()[64] = (id as u8) + 10;
+            shard.insert(id, p);
+        }
+
+        // Miss: callback runs 0 times, miss counter increments.
+        let mut miss_calls = 0usize;
+        assert_eq!(
+            shard.with_page(99, |p| {
+                miss_calls += 1;
+                p.page_id()
+            }),
+            None
+        );
+        assert_eq!(miss_calls, 0);
+        assert_eq!(shard.stats().misses, 1);
+
+        // Normal hit: callback runs exactly once and marks SIEVE visited.
+        let mut hit_calls = 0usize;
+        let byte = shard.with_page(0, |p| {
+            hit_calls += 1;
+            p.as_bytes()[64]
+        });
+        assert_eq!(byte, Some(10));
+        assert_eq!(hit_calls, 1);
+        assert_eq!(shard.stats().hits, 1);
+
+        // Page 0 was visited; inserting page 4 must evict unvisited page 1, keeping 0.
+        shard.insert(4, make_page(4));
+        assert!(shard.contains(0));
+        assert!(!shard.contains(1));
+
+        // BulkRead parity on sharded PageCache: with_page_with_strategy does NOT
+        // mark SIEVE visited and increments protected_hot_pages identically to get_with_strategy.
+        let cache = PageCache::new(4);
+        for id in 0..4_u32 {
+            cache.insert(id, make_page(id));
+        }
+        let mut ring = RingBufferContext::bulk_read();
+        let mut bulk_calls = 0usize;
+        assert_eq!(
+            cache.with_page_with_strategy(0, &mut ring, |p| {
+                bulk_calls += 1;
+                p.page_id()
+            }),
+            Some(0)
+        );
+        assert_eq!(bulk_calls, 1);
+        assert_eq!(ring.protected_hot_pages(), 1);
+        // Because BulkRead did not set visited on page 0, shard-0 eviction evicts 0.
+        let _ = cache.insert(4, make_page(4));
+        assert!(!cache.contains(0));
+    }
+
+    #[test]
+    fn with_page_concurrent_readers_pinned_dirty_and_writer_progress() {
+        use std::sync::Arc;
+
+        let cache = Arc::new(PageCache::new(32));
+        for id in 1..=32_u32 {
+            let mut p = make_page(id);
+            p.set_lsn(u64::from(id) * 100);
+            cache.insert(id, p);
+        }
+        // Pin pages 1..=4 so they can never be evicted under writer churn.
+        for id in 1..=4_u32 {
+            assert!(cache.pin(id));
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let writes_completed = Arc::new(AtomicUsize::new(0));
+        let reads_completed = Arc::new(AtomicUsize::new(0));
+
+        let readers: Vec<_> = (0..4)
+            .map(|tid| {
+                let cache = Arc::clone(&cache);
+                let stop = Arc::clone(&stop);
+                let reads = Arc::clone(&reads_completed);
+                std::thread::spawn(move || {
+                    let mut x = (tid as u32 + 1) * 7;
+                    while !stop.load(Ordering::Acquire) {
+                        x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                        let id = 1 + (x % 48);
+                        if let Some((seen_id, seen_lsn)) =
+                            cache.with_page(id, |p| (p.page_id(), p.lsn()))
+                        {
+                            assert_eq!(seen_id, id, "borrowed hit observed mismatched page_id");
+                            assert_eq!(
+                                seen_lsn,
+                                u64::from(id) * 100,
+                                "borrowed hit observed torn or mismatched lsn"
+                            );
+                        }
+                        reads.fetch_add(1, Ordering::Relaxed);
+                    }
+                })
+            })
+            .collect();
+
+        let writers: Vec<_> = (0..2)
+            .map(|wid| {
+                let cache = Arc::clone(&cache);
+                let writes = Arc::clone(&writes_completed);
+                std::thread::spawn(move || {
+                    for step in 0..400_u32 {
+                        let id = 5 + ((step + wid * 17) % 44);
+                        let mut p = make_page(id);
+                        p.set_lsn(u64::from(id) * 100);
+                        let evicted = cache.insert_dirty(id, p);
+                        if let Some(ev) = evicted {
+                            assert!(ev.page_id() > 4, "pinned page {} was evicted", ev.page_id());
+                            assert_eq!(ev.lsn(), u64::from(ev.page_id()) * 100);
+                        }
+                        if step % 5 == 0 {
+                            cache.mark_clean(id);
+                        }
+                        writes.fetch_add(1, Ordering::Relaxed);
+                    }
+                })
+            })
+            .collect();
+
+        for w in writers {
+            w.join()
+                .expect("writer must make progress without deadlock");
+        }
+        stop.store(true, Ordering::Release);
+        for r in readers {
+            r.join().expect("reader must observe consistent pages");
+        }
+
+        assert_eq!(writes_completed.load(Ordering::Relaxed), 800);
+        assert!(reads_completed.load(Ordering::Relaxed) > 0);
+        for id in 1..=4_u32 {
+            assert_eq!(cache.with_page(id, Page::page_id), Some(id));
+            assert!(cache.unpin(id));
+        }
+    }
+
+    #[test]
+    fn borrowed_page_rollback_flag_parsing_and_override() {
+        assert!(parse_scan_ring_disabled_flag("1"));
+        assert!(parse_scan_ring_disabled_flag("true"));
+        assert!(!parse_scan_ring_disabled_flag("0"));
+
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                TEST_BORROWED_PAGE_HITS_DISABLED.with(|cell| cell.set(None));
+            }
+        }
+        let _guard = ResetGuard;
+
+        TEST_BORROWED_PAGE_HITS_DISABLED.with(|cell| cell.set(Some(true)));
+        assert!(!borrowed_page_hits_enabled());
+        assert!(!borrowed_page_stats_snapshot().enabled);
+
+        TEST_BORROWED_PAGE_HITS_DISABLED.with(|cell| cell.set(Some(false)));
+        assert!(borrowed_page_hits_enabled());
+        assert!(borrowed_page_stats_snapshot().enabled);
     }
 }
