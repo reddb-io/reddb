@@ -5466,6 +5466,237 @@ mod tests {
     }
 
     #[test]
+    fn b40_flexible_table_select_star_preserves_custom_fields_live_and_after_cold_reopen() {
+        // Reproduces Lab A Slot 15 (`B-40`): a FLEXIBLE table with STORED generated column
+        // (and NO VIRTUAL column, so `FastPointLookupPlan` / `FastIntInLookupPlan` /
+        // `FastRangeLimitPlan` are eligible) must preserve custom fields (`color`, `wattage`)
+        // on `SELECT * WHERE id = 2`, parameterized `SELECT * WHERE id = $1`, `WHERE id IN (...)`,
+        // explicit `SELECT color, wattage`, AND full scan `SELECT *`, both live AND after
+        // checkpoint + cold reopen (for both embedded `.rdb` and paged `.rdb`).
+        for paged in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("b40_flex.rdb");
+            let options = if paged {
+                let mut opts = RedDBOptions::persistent(&path).with_memory_budget(64 * 1024 * 1024);
+                opts.bounded_disk_residency = true;
+                opts
+            } else {
+                RedDBOptions::embedded_single_file(&path).expect("embedded options")
+            };
+            {
+                let rt = RedDBRuntime::with_options(options.clone()).expect("open");
+                rt.execute_query(
+                    "CREATE TABLE flex_products (\
+                        id INT PRIMARY KEY, \
+                        sku TEXT NOT NULL, \
+                        price INT NOT NULL CHECK (price > 0), \
+                        qty INT NOT NULL, \
+                        total INT GENERATED ALWAYS AS (price * qty) STORED\
+                    ) FLEXIBLE",
+                )
+                .expect("create flex_products");
+                rt.execute_query(
+                    "INSERT INTO flex_products (id, sku, price, qty) VALUES (1, 'BASE', 10, 2)",
+                )
+                .expect("insert row 1");
+                rt.execute_query(
+                    "INSERT INTO flex_products (id, sku, price, qty, color, wattage) \
+                     VALUES (2, 'LED', 25, 4, 'warm-white', 12)",
+                )
+                .expect("insert row 2");
+                rt.execute_query("CREATE INDEX idx_flex_sku ON flex_products (sku) USING HASH")
+                    .expect("create sku index");
+                rt.execute_query("CREATE INDEX idx_flex_id ON flex_products (id) USING BTREE")
+                    .expect("create id btree");
+
+                let assert_queries = |rt: &RedDBRuntime, phase: &str| {
+                    // 1. Literal indexed `SELECT * WHERE id = 2` (hits `try_fast_literal_indexed_lookup`).
+                    let lit = rt
+                        .execute_query("SELECT * FROM flex_products WHERE id = 2")
+                        .unwrap_or_else(|e| panic!("{phase} literal select *: {e}"));
+                    assert_eq!(lit.result.records.len(), 1, "{phase} lit len");
+                    assert_eq!(
+                        lit.result.records[0].get("total"),
+                        Some(&Value::Integer(100)),
+                        "{phase} lit total"
+                    );
+                    assert_eq!(
+                        lit.result.records[0].get("color"),
+                        Some(&Value::text("warm-white")),
+                        "{phase} lit color (columns={:?})",
+                        lit.result.columns
+                    );
+                    assert_eq!(
+                        lit.result.records[0].get("wattage"),
+                        Some(&Value::Integer(12)),
+                        "{phase} lit wattage"
+                    );
+                    assert!(
+                        lit.result.columns.iter().any(|c| c == "color")
+                            && lit.result.columns.iter().any(|c| c == "wattage"),
+                        "{phase} lit result.columns missing custom fields: {:?}",
+                        lit.result.columns
+                    );
+
+                    // 2. Parameterized `SELECT * WHERE id = $1` (hits `try_fast_param_indexed_lookup`).
+                    let param = rt
+                        .execute_query_with_params(
+                            "SELECT * FROM flex_products WHERE id = $1",
+                            &[Value::Integer(2)],
+                        )
+                        .unwrap_or_else(|e| panic!("{phase} param select *: {e}"));
+                    assert_eq!(param.result.records.len(), 1, "{phase} param len");
+                    assert_eq!(
+                        param.result.records[0].get("color"),
+                        Some(&Value::text("warm-white")),
+                        "{phase} param color"
+                    );
+                    assert_eq!(
+                        param.result.records[0].get("wattage"),
+                        Some(&Value::Integer(12)),
+                        "{phase} param wattage"
+                    );
+
+                    // 3. Literal IN `SELECT * WHERE id IN (1, 2)` (hits `try_fast_literal_in_lookup`).
+                    let in_res = rt
+                        .execute_query("SELECT * FROM flex_products WHERE id IN (1, 2)")
+                        .unwrap_or_else(|e| panic!("{phase} in select *: {e}"));
+                    assert_eq!(in_res.result.records.len(), 2, "{phase} in len");
+                    let row2 = in_res
+                        .result
+                        .records
+                        .iter()
+                        .find(|r| r.get("id") == Some(&Value::Integer(2)))
+                        .expect("row 2 in IN result");
+                    assert_eq!(
+                        row2.get("color"),
+                        Some(&Value::text("warm-white")),
+                        "{phase} in color"
+                    );
+                    assert_eq!(
+                        row2.get("wattage"),
+                        Some(&Value::Integer(12)),
+                        "{phase} in wattage"
+                    );
+
+                    // 4. Range-limit `SELECT * WHERE sku = $1 AND id BETWEEN $2 AND $3 LIMIT 5`
+                    // (hits `try_fast_param_range_limit_lookup`).
+                    let range = rt
+                        .execute_query_with_params(
+                            "SELECT * FROM flex_products WHERE sku = $1 AND id BETWEEN $2 AND $3 ORDER BY id LIMIT 5",
+                            &[Value::text("LED"), Value::Integer(1), Value::Integer(10)],
+                        )
+                        .unwrap_or_else(|e| panic!("{phase} range select *: {e}"));
+                    assert_eq!(range.result.records.len(), 1, "{phase} range len");
+                    assert_eq!(
+                        range.result.records[0].get("color"),
+                        Some(&Value::text("warm-white")),
+                        "{phase} range color"
+                    );
+
+                    // 5. Explicit custom column projection + full table scan.
+                    let explicit = rt
+                        .execute_query(
+                            "SELECT color, wattage, total FROM flex_products WHERE id = 2",
+                        )
+                        .unwrap_or_else(|e| panic!("{phase} explicit select: {e}"));
+                    assert_eq!(
+                        explicit.result.records[0].get("color"),
+                        Some(&Value::text("warm-white")),
+                        "{phase} explicit color"
+                    );
+                    assert_eq!(
+                        explicit.result.records[0].get("wattage"),
+                        Some(&Value::Integer(12)),
+                        "{phase} explicit wattage"
+                    );
+
+                    let full = rt
+                        .execute_query("SELECT * FROM flex_products ORDER BY id")
+                        .unwrap_or_else(|e| panic!("{phase} full scan: {e}"));
+                    assert_eq!(full.result.records.len(), 2, "{phase} full len");
+                    assert_eq!(
+                        full.result.records[1].get("color"),
+                        Some(&Value::text("warm-white")),
+                        "{phase} full color"
+                    );
+                    assert_eq!(
+                        full.result.records[1].get("wattage"),
+                        Some(&Value::Integer(12)),
+                        "{phase} full wattage"
+                    );
+                };
+
+                assert_queries(&rt, &format!("paged={paged} live"));
+                rt.checkpoint().expect("checkpoint flex_products");
+                assert_queries(&rt, &format!("paged={paged} post-checkpoint"));
+            }
+
+            // Full close & cold reopen.
+            let reopened = RedDBRuntime::with_options(options).expect("cold reopen");
+            let lit = reopened
+                .execute_query("SELECT * FROM flex_products WHERE id = 2")
+                .expect("reopen literal select *");
+            assert_eq!(lit.result.records.len(), 1, "paged={paged} reopen len");
+            assert_eq!(
+                lit.result.records[0].get("total"),
+                Some(&Value::Integer(100)),
+                "paged={paged} reopen total"
+            );
+            assert_eq!(
+                lit.result.records[0].get("color"),
+                Some(&Value::text("warm-white")),
+                "paged={paged} reopen color (columns={:?})",
+                lit.result.columns
+            );
+            assert_eq!(
+                lit.result.records[0].get("wattage"),
+                Some(&Value::Integer(12)),
+                "paged={paged} reopen wattage"
+            );
+            assert!(
+                lit.result.columns.iter().any(|c| c == "color")
+                    && lit.result.columns.iter().any(|c| c == "wattage"),
+                "paged={paged} reopen result.columns missing custom fields: {:?}",
+                lit.result.columns
+            );
+            let explicit = reopened
+                .execute_query("SELECT color, wattage FROM flex_products WHERE id = 2")
+                .expect("reopen explicit select");
+            assert_eq!(
+                explicit.result.records[0].get("color"),
+                Some(&Value::text("warm-white")),
+                "paged={paged} reopen explicit color"
+            );
+            assert_eq!(
+                explicit.result.records[0].get("wattage"),
+                Some(&Value::Integer(12)),
+                "paged={paged} reopen explicit wattage"
+            );
+            let full = reopened
+                .execute_query("SELECT * FROM flex_products ORDER BY id")
+                .expect("reopen full scan");
+            assert_eq!(full.result.records.len(), 2);
+            assert_eq!(
+                full.result.records[1].get("color"),
+                Some(&Value::text("warm-white")),
+                "paged={paged} reopen full color"
+            );
+            assert_eq!(
+                full.result.records[1].get("wattage"),
+                Some(&Value::Integer(12)),
+                "paged={paged} reopen full wattage"
+            );
+            assert!(
+                full.result.columns.iter().any(|c| c == "color")
+                    && full.result.columns.iter().any(|c| c == "wattage"),
+                "paged={paged} reopen full result.columns missing custom fields: {:?}",
+                full.result.columns
+            );
+        }
+    }
+
+    #[test]
     fn m05_dynamic_table_treats_absent_fields_as_null_and_persists_mode() {
         let dir = tempfile::tempdir().expect("tempdir");
         let options = RedDBOptions::persistent(dir.path().join("dynamic.rdb"));
