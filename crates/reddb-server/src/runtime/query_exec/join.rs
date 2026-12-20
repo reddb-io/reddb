@@ -1197,15 +1197,19 @@ pub(crate) fn execute_runtime_canonical_join_base(
 
     let phase_start = tracing::enabled!(target: "reddb::runtime::join", tracing::Level::TRACE)
         .then(std::time::Instant::now);
-    let pruned_inputs = match join_strategy {
-        CanonicalJoinStrategy::IndexedNestedLoop => paged_documents::try_inputs(
-            runtime,
-            node,
-            query,
-            &join_type,
-            [&left_join_field, &right_join_field],
-        )?,
-        _ => None,
+    let pruned_inputs = if crate::runtime::masking::any_active_masking() {
+        None
+    } else {
+        match join_strategy {
+            CanonicalJoinStrategy::IndexedNestedLoop => paged_documents::try_inputs(
+                runtime,
+                node,
+                query,
+                &join_type,
+                [&left_join_field, &right_join_field],
+            )?,
+            _ => None,
+        }
     };
     let (inputs, _document_memory) = match pruned_inputs {
         Some(inputs) => inputs,
@@ -1696,6 +1700,7 @@ fn try_execute_direct_table_radix_join(
         || query.limit.is_some()
         || query.offset.is_some()
         || crate::runtime::function_budget::stored_function_active()
+        || crate::runtime::masking::any_active_masking()
     {
         return Ok(None);
     }
@@ -2194,6 +2199,7 @@ fn try_execute_direct_table_join_aggregate(
         || !matches!(query.join_type, JoinType::Inner)
         || query.having.is_some()
         || crate::runtime::function_budget::stored_function_active()
+        || crate::runtime::masking::any_active_masking()
     {
         return Ok(None);
     }

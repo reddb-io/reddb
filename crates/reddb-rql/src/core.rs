@@ -2377,6 +2377,8 @@ pub struct CreateColumnDef {
     pub array_element: Option<String>,
     /// Decimal precision (for DECIMAL type)
     pub decimal_precision: Option<u8>,
+    /// Dynamic PII masking policy (`MASKED WITH ...`, `M-05`).
+    pub masking: Option<reddb_types::catalog::ColumnMaskingFunction>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2513,6 +2515,13 @@ pub enum AlterOperation {
     },
     /// `ALTER [COLUMN] col DROP DEFAULT` (PostgreSQL DDL parity).
     DropColumnDefault { column: String },
+    /// `ALTER [COLUMN] col ADD|SET MASKED WITH ...` (`M-05` Dynamic PII Masking).
+    SetColumnMasking {
+        column: String,
+        masking: reddb_types::catalog::ColumnMaskingFunction,
+    },
+    /// `ALTER [COLUMN] col DROP MASKED` (`M-05` Dynamic PII Masking).
+    DropColumnMasking { column: String },
     /// `ATTACH PARTITION child FOR VALUES ...` (Phase 2.2 PG parity).
     ///
     /// Binds an existing child table to the parent partitioned table.

@@ -374,6 +374,7 @@ pub(super) struct StatementFrameGuards {
     _config_snapshot_guard: ConfigSnapshotGuard,
     _secret_store_guard: SecretStoreGuard,
     _kv_store_guard: KvStoreGuard,
+    _masking_guard: super::masking::ActiveMaskingGuard,
     _snapshot_guard: CurrentSnapshotGuard,
 }
 
@@ -545,6 +546,7 @@ impl StatementExecutionFrame {
         // Branch and tag references can move without changing the query text.
         // The result cache key does not include the resolved snapshot.
         let cache_safe = !super::execution_context::UncachedResults::active()
+            && !runtime.has_masked_tables()
             && as_of_floor.is_none()
             && branch.is_none()
             && graph_insert_xid.is_none()
@@ -621,6 +623,7 @@ impl StatementExecutionFrame {
             ),
             _secret_store_guard: SecretStoreGuard::install(runtime),
             _kv_store_guard: KvStoreGuard::install(self.auth_store.clone()),
+            _masking_guard: super::masking::ActiveMaskingGuard::enter(runtime),
             _snapshot_guard: CurrentSnapshotGuard::install(SnapshotContext {
                 branch: self.branch.clone(),
                 snapshot: self.snapshot.clone(),

@@ -1439,6 +1439,11 @@ struct RuntimeInner {
     rls_enabled_count: std::sync::atomic::AtomicUsize,
     // A dropped or not-yet-restored application policy must not grant tenant-wide access.
     rls_requires_policy: parking_lot::RwLock<HashSet<String>>,
+    /// Dynamic PII column masking registry (`MASKED WITH`), keyed by canonical table name.
+    masked_tables:
+        parking_lot::RwLock<HashMap<String, Arc<crate::runtime::masking::TableMaskingPlan>>>,
+    /// Lock-free count of `masked_tables` so unmasked runtimes pay 1 relaxed atomic load (~0.5ns).
+    masked_tables_count: std::sync::atomic::AtomicUsize,
     /// Foreign Data Wrapper registry (Phase 3.2 PG parity).
     ///
     /// Maps server names → wrapper instances and foreign-table names →
@@ -2177,6 +2182,7 @@ mod legacy_uuid_unique;
 pub mod lifecycle;
 pub mod lock_manager;
 pub mod locking;
+pub(crate) mod masking;
 pub(crate) mod materialization_limit;
 /// Samples every governed pool's live usage into the shared accounting
 /// (ADR 0073 §2).

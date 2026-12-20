@@ -73,7 +73,7 @@ impl RedDBRuntime {
                 // (cross-tenant guard inside `AuthStore::grant`).
                 let tenant = granter.tenant.clone();
                 auth_store
-                    .grant(
+                    .grant_with_columns(
                         &granter,
                         granter_role,
                         p.clone(),
@@ -81,6 +81,7 @@ impl RedDBRuntime {
                         actions.clone(),
                         stmt.with_grant_option,
                         tenant.clone(),
+                        stmt.columns.clone(),
                     )
                     .map_err(|e| RedDBError::Query(e.to_string()))?;
 
@@ -153,10 +154,14 @@ impl RedDBRuntime {
         let actions: Vec<Action> = if stmt.all {
             vec![Action::All]
         } else {
-            stmt.actions
-                .iter()
-                .map(|kw| Action::from_keyword(kw).unwrap_or(Action::Select))
-                .collect()
+            let mut parsed = Vec::with_capacity(stmt.actions.len());
+            for kw in &stmt.actions {
+                let a = Action::from_keyword(kw).ok_or_else(|| {
+                    RedDBError::Query(format!("unknown privilege keyword `{}`", kw))
+                })?;
+                parsed.push(a);
+            }
+            parsed
         };
 
         let mut total_removed = 0usize;
@@ -182,10 +187,26 @@ impl RedDBRuntime {
                     }
                 };
                 let removed = auth_store
-                    .revoke(&granter, granter_role, &p, &resource, &actions)
+                    .revoke_with_columns(
+                        &granter,
+                        granter_role,
+                        &p,
+                        &resource,
+                        &actions,
+                        stmt.columns.as_deref(),
+                    )
                     .map_err(|e| RedDBError::Query(e.to_string()))?;
-                let _removed_policies =
-                    auth_store.delete_synthetic_grant_policies(&p, &resource, &actions);
+                // `Action::Unmask` never synthesizes an IAM policy (see `grant_to_iam_policy`),
+                // so revoking `UNMASK` must not delete a wildcard `GRANT ALL` IAM policy.
+                let iam_actions: Vec<Action> = actions
+                    .iter()
+                    .copied()
+                    .filter(|a| *a != Action::Unmask)
+                    .collect();
+                if !iam_actions.is_empty() {
+                    let _removed_policies =
+                        auth_store.delete_synthetic_grant_policies(&p, &resource, &iam_actions);
+                }
                 total_removed += removed;
             }
         }

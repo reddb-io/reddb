@@ -357,15 +357,27 @@ pub(super) fn execute_aggregate_query(
     index_store: Option<&IndexStore>,
     exists: Option<&ExistsEvaluator<'_>>,
 ) -> RedDBResult<UnifiedResult> {
-    if let Some(index_store) = index_store {
-        if let Some(indexed) = indexed_aggregate_rows(db, query, index_store)? {
-            let groups_rows = indexed.groups_rows;
-            if let Some(result) = aggregate_rows(db, query, Some(indexed), exists)?
-                .filter(|result| groups_rows.is_none_or(|rows| rows == result.records.len()))
-            {
-                #[cfg(test)]
-                INDEXED_AGGREGATES.with(|answered| answered.set(answered.get() + 1));
-                return Ok(result);
+    let filter_touches_masked =
+        super::bound_table_filter(db, query)
+            .as_ref()
+            .is_some_and(|filter| {
+                crate::runtime::masking::filter_references_masked_column(
+                    &query.table,
+                    query.alias.as_deref(),
+                    filter,
+                )
+            });
+    if !filter_touches_masked {
+        if let Some(index_store) = index_store {
+            if let Some(indexed) = indexed_aggregate_rows(db, query, index_store)? {
+                let groups_rows = indexed.groups_rows;
+                if let Some(result) = aggregate_rows(db, query, Some(indexed), exists)?
+                    .filter(|result| groups_rows.is_none_or(|rows| rows == result.records.len()))
+                {
+                    #[cfg(test)]
+                    INDEXED_AGGREGATES.with(|answered| answered.set(answered.get() + 1));
+                    return Ok(result);
+                }
             }
         }
     }
@@ -594,6 +606,7 @@ fn aggregate_rows(
     };
 
     let mut sensitive_query = uses_secrets(&sensitivity_source);
+    let table_masked = crate::runtime::masking::active_table_has_masking(&query.table);
 
     // Fast path — SELECT <col>, COUNT/SUM/AVG(...) FROM t GROUP BY <col>
     // parallelised across segments via rayon + Maor Kern L1/L2 cache-resident
@@ -602,6 +615,7 @@ fn aggregate_rows(
     // take full advantage of multi-core radix partitioning.
     if declared_schema
         && !sensitive_query
+        && !table_masked
         && indexed.is_none()
         && !crate::runtime::function_budget::stored_function_active()
     {
@@ -621,7 +635,7 @@ fn aggregate_rows(
     // Unsupported shapes return None and fall through to the legacy
     // path below — this is a strict subset, so behaviour is identical
     // for queries it accepts.
-    if declared_schema && !sensitive_query && indexed.is_none() {
+    if declared_schema && !sensitive_query && !table_masked && indexed.is_none() {
         if let Some(result) =
             super::aggregate_pushdown_dispatch::try_execute_pushdown_aggregate(db, query)?
         {
@@ -837,6 +851,7 @@ fn aggregate_rows(
     if (columnar || (declared_table && declared_schema))
         && !has_group_by
         && !sensitive_query
+        && !table_masked
         && indexed.is_none()
         && count_projection_has_no_expiry
         && runtime_plan.hidden_aggregates.is_empty()
@@ -894,6 +909,7 @@ fn aggregate_rows(
         && declared_table
         && declared_schema
         && !sensitive_query
+        && !table_masked
         && !crate::runtime::function_budget::stored_function_active()
         && snapshot
             .as_ref()
@@ -968,6 +984,7 @@ fn aggregate_rows(
         .as_ref()
         .zip(hypertable.as_ref())
         .and_then(|(filter, spec)| super::helpers::sealed_time_filter(spec, query, filter));
+    let agg_mask_schema = table_masked.then(|| manager.column_schema()).flatten();
     let mut matched_count = 0u64;
     let mut consume = |entity: &crate::storage::UnifiedEntity| -> RedDBResult<bool> {
         // Apply WHERE to the same logical tags as a non-aggregate table scan.
@@ -980,6 +997,12 @@ fn aggregate_rows(
         } else {
             entity
         };
+        let masked_entity = crate::runtime::masking::mask_entity_ref(
+            table_name,
+            entity,
+            agg_mask_schema.as_deref().map(Vec::as_slice),
+        );
+        let entity = masked_entity.as_ref();
         // ── Lazy record materialisation ──────────────────────────────────
         // We defer `runtime_table_record_from_entity` until we actually
         // need it (complex filters, GROUP BY exprs or aggregate args that

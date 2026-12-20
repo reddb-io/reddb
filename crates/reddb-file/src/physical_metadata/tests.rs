@@ -324,6 +324,7 @@ fn physical_declared_column_contract_round_trips() {
         default: Some("0".to_string()),
         generated: None,
         check: None,
+        masking: None,
         compress: Some(3),
         unique: false,
         primary_key: false,
@@ -372,6 +373,7 @@ fn physical_collection_contract_round_trips() {
             default: None,
             generated: None,
             check: None,
+            masking: None,
             compress: None,
             unique: true,
             primary_key: true,
@@ -741,10 +743,12 @@ fn physical_column_expressions_roundtrip_and_legacy_absence() {
         data_type: "INTEGER".into(),
         generated: Some("price * quantity".into()),
         check: Some("total < 100".into()),
+        masking: Some("partial(0, \"***-**-\", 4)".into()),
         ..Default::default()
     };
     let encoded =
         encode_physical_declared_column_contract_json(&column).expect("encode expressions");
+    assert!(encoded.contains("\"masking\""));
     assert_eq!(
         decode_physical_declared_column_contract_json(&encoded).expect("decode expressions"),
         column
@@ -753,7 +757,8 @@ fn physical_column_expressions_roundtrip_and_legacy_absence() {
     let object = legacy.as_object_mut().expect("object");
     object.remove("generated");
     object.remove("check");
+    object.remove("masking");
     let decoded = decode_physical_declared_column_contract_json(&legacy.to_string())
         .expect("legacy metadata");
-    assert!(decoded.generated.is_none() && decoded.check.is_none());
+    assert!(decoded.generated.is_none() && decoded.check.is_none() && decoded.masking.is_none());
 }

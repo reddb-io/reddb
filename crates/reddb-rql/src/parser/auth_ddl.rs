@@ -613,7 +613,7 @@ impl<'a> Parser<'a> {
             Token::Ident(name)
                 if matches!(
                     name.to_ascii_uppercase().as_str(),
-                    "REFERENCES" | "EXECUTE" | "USAGE"
+                    "REFERENCES" | "EXECUTE" | "USAGE" | "UNMASK"
                 ) =>
             {
                 let upper = name.to_ascii_uppercase();
@@ -1057,5 +1057,49 @@ mod tests {
             .parse_simulate_policy()
             .unwrap_err();
         assert!(err.to_string().contains("kind:name"), "{err}");
+    }
+
+    #[test]
+    fn parse_grant_and_revoke_unmask_privileges() {
+        let QueryExpr::Grant(grant_table) =
+            crate::parser::parse("GRANT UNMASK ON TABLE users TO analyst")
+                .expect("grant unmask table")
+                .query
+        else {
+            panic!("expected Grant");
+        };
+        assert_eq!(grant_table.actions, vec!["UNMASK".to_string()]);
+        assert_eq!(grant_table.columns, None);
+        assert!(matches!(
+            grant_table.principals.as_slice(),
+            [GrantPrincipalRef::User { tenant: None, name }] if name == "analyst"
+        ));
+
+        let QueryExpr::Grant(grant_cols) =
+            crate::parser::parse("GRANT UNMASK (email, phone) ON TABLE users TO analyst")
+                .expect("grant unmask columns")
+                .query
+        else {
+            panic!("expected Grant");
+        };
+        assert_eq!(grant_cols.actions, vec!["UNMASK".to_string()]);
+        assert_eq!(
+            grant_cols.columns,
+            Some(vec!["email".to_string(), "phone".to_string()])
+        );
+
+        let QueryExpr::Revoke(revoke_cols) =
+            crate::parser::parse("REVOKE UNMASK (email) ON TABLE users FROM analyst")
+                .expect("revoke unmask columns")
+                .query
+        else {
+            panic!("expected Revoke");
+        };
+        assert_eq!(revoke_cols.actions, vec!["UNMASK".to_string()]);
+        assert_eq!(revoke_cols.columns, Some(vec!["email".to_string()]));
+        assert!(matches!(
+            revoke_cols.principals.as_slice(),
+            [GrantPrincipalRef::User { tenant: None, name }] if name == "analyst"
+        ));
     }
 }

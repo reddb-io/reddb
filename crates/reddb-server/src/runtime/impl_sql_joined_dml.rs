@@ -474,6 +474,10 @@ impl RedDBRuntime {
             }
             response.engine = "runtime-joined-dml";
             response.result = build_returning_result(&returning, &snapshots, None);
+            crate::runtime::masking::mask_records_for_table(
+                &query.table,
+                &mut response.result.records,
+            );
             Ok(response)
         })
     }
