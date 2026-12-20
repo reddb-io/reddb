@@ -453,13 +453,17 @@ impl SnapshotManager {
                     return hit;
                 }
             }
-            let snap = {
+            let (snap, state_was_idle) = {
                 let state = self.state.read();
-                Arc::new(self.fresh_read_snapshot_locked(&state))
+                (
+                    Arc::new(self.fresh_read_snapshot_locked(&state)),
+                    state.active.is_empty(),
+                )
             };
             // Speculative publish only if no writer moved the epoch while we
             // captured the snapshot, using `try_write` to avoid reader stalls.
-            if self.active_count.load(Ordering::Relaxed) == 0
+            if state_was_idle
+                && self.active_count.load(Ordering::Acquire) == 0
                 && self.visibility_revision.load(Ordering::Acquire) == vis
                 && self.autocommit_issued.load(Ordering::Acquire) == issued
             {

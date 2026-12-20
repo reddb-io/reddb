@@ -81,6 +81,18 @@ impl StorageValueWriter {
         }
     }
 
+    /// Reset this writer's per-record vocabulary in O(1) without re-zeroing
+    /// the inline stack buffer or dropping heap capacity across rows in a batch.
+    #[inline]
+    pub fn reset(&mut self) {
+        self.inline_names_len = 0;
+        self.inline_slot_len = 0;
+        self.heap_names.clear();
+        if let Some(other) = self.other.as_mut() {
+            other.clear();
+        }
+    }
+
     #[inline]
     pub fn names(&self) -> &[u8] {
         if self.heap_names.is_empty() {

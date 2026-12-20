@@ -69,6 +69,10 @@ pub(crate) struct FastParamInsertPlan {
     pub(crate) table_arc: Arc<str>,
     pub(crate) ddl_epoch: u64,
     pub(crate) column_names: Arc<Vec<String>>,
+    /// Flattened `(row_count * column_names.len())` cell bindings so both
+    /// single-row (`row_count == 1`) and multi-row parameterized batches
+    /// (`VALUES ($1,$2), ($3,$4), ...`) skip per-statement RQL lexing/parsing.
+    row_count: usize,
     cells: Vec<FastInsertCell>,
     expected_param_count: usize,
     pub(crate) suppress_events: bool,
@@ -123,7 +127,7 @@ pub(super) struct FastPointLookupPlan {
     limit: Option<usize>,
 }
 
-enum StackHashKey<'a> {
+pub(super) enum StackHashKey<'a> {
     Bytes8([u8; 8]),
     Bytes16([u8; 16]),
     Byte1([u8; 1]),
@@ -132,7 +136,7 @@ enum StackHashKey<'a> {
 
 impl<'a> StackHashKey<'a> {
     #[inline]
-    fn as_bytes(&self) -> &[u8] {
+    pub(super) fn as_bytes(&self) -> &[u8] {
         match self {
             Self::Bytes8(b) => b,
             Self::Bytes16(b) => b,
@@ -676,7 +680,7 @@ fn coerce_point_param<'a>(
     }
 }
 
-fn encode_stack_hash_key(val: &Value) -> Option<StackHashKey<'_>> {
+pub(super) fn encode_stack_hash_key(val: &Value) -> Option<StackHashKey<'_>> {
     match val {
         Value::Integer(n) | Value::BigInt(n) => Some(StackHashKey::Bytes8(n.to_le_bytes())),
         Value::UnsignedInteger(n) => Some(StackHashKey::Bytes8(n.to_le_bytes())),
@@ -908,6 +912,28 @@ impl RedDBRuntime {
     /// `SnapshotManager::state.write()` horizon locks while preserving MVCC visibility,
     /// schema/DDL invalidation, cancellation, RLS, IAM/auth, tenant isolation, and
     /// exact hash-collision verification.
+    /// Non-blocking microsecond point-lookup dispatcher for RedWire's direct
+    /// Tokio loop. Returns `Some(result)` ONLY when a lock-free / resident fast
+    /// point lookup completes in-place; returns `None` immediately on any
+    /// miss/fallback so the caller offloads full SQL execution to
+    /// `spawn_blocking` without ever stalling a Tokio I/O reactor worker.
+    pub(crate) fn try_fast_point_select_inline(
+        &self,
+        query: &str,
+        params: &[Value],
+    ) -> Option<RedDBResult<RuntimeQueryResult>> {
+        if params.is_empty() {
+            if let Some(result) = self.try_fast_entity_lookup(query) {
+                return Some(result);
+            }
+            if let Some(result) = self.try_fast_literal_indexed_lookup(query) {
+                return Some(result);
+            }
+            return self.try_fast_literal_in_lookup(query);
+        }
+        self.try_fast_param_indexed_lookup(query, params)
+    }
+
     pub(crate) fn try_fast_param_indexed_lookup(
         &self,
         query: &str,
@@ -1324,7 +1350,6 @@ impl RedDBRuntime {
 
         let store = self.inner.db.snapshot().store();
         let manager = store.get_collection(&plan.table)?;
-        let has_backing = manager.has_backing();
         if let Some(current_schema) = manager.column_schema() {
             if !Arc::ptr_eq(&current_schema, &plan.expected_row_schema)
                 && current_schema.as_slice() != plan.expected_row_schema.as_slice()
@@ -1468,8 +1493,13 @@ impl RedDBRuntime {
                     // and backed persistent tables whose hot row is resident in
                     // RAM without cloning the full `UnifiedEntity`.
                     outcome
-                } else if has_backing {
-                    match store.try_get(&plan.table, id, usize::MAX) {
+                } else {
+                    // B-34: never rely on a pre-loop `has_backing` boolean.
+                    // A concurrent background checkpoint can drain `growing`/
+                    // `sealed` and install `backing` mid-lookup. `manager.try_get`
+                    // acquires `backing.read()`, re-checks resident segments, and
+                    // reads the newly installed paged base atomically.
+                    match manager.try_get(id, usize::MAX) {
                         Ok(Some(entity)) => {
                             scanned += 1;
                             project_entity(&entity)
@@ -1477,8 +1507,6 @@ impl RedDBRuntime {
                         Ok(None) => continue,
                         Err(_) => Err(()),
                     }
-                } else {
-                    continue;
                 };
                 match outcome {
                     Ok(Some(rec)) => {
@@ -1673,7 +1701,7 @@ impl RedDBRuntime {
             ));
         });
 
-        if fallback {
+        if fallback || manager.has_backing() {
             return None;
         }
         if (!plan.is_unique_index || records.len() < sorted_ints.len())
@@ -2560,7 +2588,8 @@ impl RedDBRuntime {
             }
         }
 
-        if !snap_mgr.is_idle_for_point_read()
+        if manager.has_backing()
+            || !snap_mgr.is_idle_for_point_read()
             || idx_store.indexed_mutation_active_for(&plan.table)
             || idx_store.has_pending_insert_publications(&plan.table)
             || idx_store.indexed_mutation_generation_for(&plan.table) != gen_before
@@ -2746,19 +2775,46 @@ impl RedDBRuntime {
             return Some(Err(err));
         }
 
-        let mut row = Vec::with_capacity(plan.cells.len());
-        for cell in &plan.cells {
-            match cell {
-                FastInsertCell::Param(idx) => {
-                    let Some(val) = params.get(*idx) else {
-                        return None;
-                    };
-                    row.push(val.clone());
+        let inserted_res = if plan.row_count == 1 {
+            let mut row = Vec::with_capacity(plan.cells.len());
+            for cell in &plan.cells {
+                match cell {
+                    FastInsertCell::Param(idx) => {
+                        let Some(val) = params.get(*idx) else {
+                            return None;
+                        };
+                        row.push(val.clone());
+                    }
+                    FastInsertCell::Literal(val) => row.push(val.clone()),
                 }
-                FastInsertCell::Literal(val) => row.push(val.clone()),
             }
-        }
-        match self.create_single_row_columnar_fast(&plan, row) {
+            self.create_single_row_columnar_fast(&plan, row)
+        } else {
+            let col_count = plan.column_names.len();
+            let mut rows = Vec::with_capacity(plan.row_count);
+            for chunk in plan.cells.chunks_exact(col_count) {
+                let mut row = Vec::with_capacity(col_count);
+                for cell in chunk {
+                    match cell {
+                        FastInsertCell::Param(idx) => {
+                            let Some(val) = params.get(*idx) else {
+                                return None;
+                            };
+                            row.push(val.clone());
+                        }
+                        FastInsertCell::Literal(val) => row.push(val.clone()),
+                    }
+                }
+                rows.push(row);
+            }
+            self.create_rows_batch_columnar_count(
+                plan.table.clone(),
+                Arc::clone(&plan.column_names),
+                rows,
+                plan.suppress_events,
+            )
+        };
+        match inserted_res {
             Ok(inserted) => {
                 if inserted > 0 {
                     self.note_table_write(&plan.table);
@@ -2829,6 +2885,7 @@ impl RedDBRuntime {
             || contract.is_ledger()
             || contract.timestamps_enabled
             || contract.default_ttl_ms.is_some()
+            || !contract.subscriptions.is_empty()
             || self.tenant_column(&table).is_some()
             || crate::runtime::rls_injection::rls_is_enabled(self, &table)
             || self
@@ -2873,7 +2930,13 @@ impl RedDBRuntime {
             return Some(Err(err));
         }
 
-        match self.create_rows_batch_columnar_count(table.clone(), Arc::new(columns), rows, false) {
+        let column_names = db
+            .store()
+            .get_collection(&table)
+            .and_then(|mgr| mgr.column_schema())
+            .filter(|existing| existing.as_slice() == columns.as_slice())
+            .unwrap_or_else(|| Arc::new(columns));
+        match self.create_rows_batch_columnar_count(table.clone(), column_names, rows, false) {
             Ok(inserted) => {
                 if inserted > 0 {
                     self.note_table_write(&table);
@@ -2957,12 +3020,17 @@ impl RedDBRuntime {
             || insert.expires_at_ms.is_some()
             || !insert.with_metadata.is_empty()
             || insert.columns.is_empty()
-            || insert.value_exprs.len() != 1
+            || insert.value_exprs.is_empty()
         {
             return None;
         }
-        let row_exprs = &insert.value_exprs[0];
-        if row_exprs.len() != insert.columns.len() {
+        let col_count = insert.columns.len();
+        let row_count = insert.value_exprs.len();
+        if insert
+            .value_exprs
+            .iter()
+            .any(|row_exprs| row_exprs.len() != col_count)
+        {
             return None;
         }
         if super::red_schema::is_virtual_table(&insert.table)
@@ -2978,18 +3046,20 @@ impl RedDBRuntime {
             return None;
         }
 
-        let mut cells = Vec::with_capacity(row_exprs.len());
+        let mut cells = Vec::with_capacity(row_count.saturating_mul(col_count));
         let mut max_param_idx: Option<usize> = None;
-        for expr in row_exprs {
-            match expr {
-                Expr::Parameter { index, .. } => {
-                    max_param_idx = Some(max_param_idx.map_or(*index, |m| m.max(*index)));
-                    cells.push(FastInsertCell::Param(*index));
+        for row_exprs in &insert.value_exprs {
+            for expr in row_exprs {
+                match expr {
+                    Expr::Parameter { index, .. } => {
+                        max_param_idx = Some(max_param_idx.map_or(*index, |m| m.max(*index)));
+                        cells.push(FastInsertCell::Param(*index));
+                    }
+                    Expr::Literal { value, .. } => {
+                        cells.push(FastInsertCell::Literal(value.clone()));
+                    }
+                    _ => return None,
                 }
-                Expr::Literal { value, .. } => {
-                    cells.push(FastInsertCell::Literal(value.clone()));
-                }
-                _ => return None,
             }
         }
         let expected_param_count = max_param_idx?.checked_add(1)?;
@@ -3003,6 +3073,7 @@ impl RedDBRuntime {
             || contract.is_ledger()
             || contract.timestamps_enabled
             || contract.default_ttl_ms.is_some()
+            || !contract.subscriptions.is_empty()
             || self.tenant_column(&insert.table).is_some()
             || crate::runtime::rls_injection::rls_is_enabled(self, &insert.table)
             || self
@@ -3111,6 +3182,7 @@ impl RedDBRuntime {
             table_arc,
             ddl_epoch,
             column_names: Arc::new(insert.columns),
+            row_count,
             cells,
             expected_param_count,
             suppress_events: insert.suppress_events,
@@ -4643,5 +4715,348 @@ mod tests {
             .execute_query("SELECT COUNT(*) AS cnt FROM lit_batch")
             .expect("count");
         assert_eq!(cnt.result.records[0].get("cnt"), Some(&Value::Integer(103)));
+    }
+
+    #[test]
+    fn parallel_distinct_pk_autocommit_updates_coalesce_and_same_pk_increments_are_exact() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("parallel_pk_updates.rdb");
+        let mut options = crate::RedDBOptions::persistent(&path)
+            .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
+        options.group_commit.window_us_override = Some(0);
+        let rt = std::sync::Arc::new(RedDBRuntime::with_options(options).expect("open runtime"));
+        rt.execute_query("CREATE TABLE accounts (id BIGINT PRIMARY KEY, val BIGINT, note TEXT)")
+            .expect("create table");
+        for id in 1..=16_i64 {
+            rt.execute_query_with_params(
+                "INSERT INTO accounts (id, val, note) VALUES ($1, $2, $3)",
+                &[
+                    Value::Integer(id),
+                    Value::Integer(0),
+                    Value::Text("seed".into()),
+                ],
+            )
+            .expect("seed row");
+        }
+
+        // 1. 8 concurrent writers updating DISTINCT PKs must bypass the old
+        //    table-wide mutex and coalesce fsyncs in `row_publication.rs`.
+        let fsyncs_before = rt.db().store().wal_fsync_count();
+        const WORKERS: usize = 8;
+        const ROUNDS: usize = 12;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(WORKERS));
+        let mut handles = Vec::with_capacity(WORKERS);
+        for w in 0..WORKERS {
+            let rt_c = std::sync::Arc::clone(&rt);
+            let barrier_c = std::sync::Arc::clone(&barrier);
+            let pk = (w + 1) as i64;
+            handles.push(std::thread::spawn(move || {
+                barrier_c.wait();
+                for r in 1..=ROUNDS {
+                    rt_c.execute_query_with_params(
+                        "UPDATE accounts SET val = $1 WHERE id = $2",
+                        &[Value::Integer(r as i64), Value::Integer(pk)],
+                    )
+                    .expect("distinct pk update");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("distinct worker");
+        }
+        let burst_fsyncs = rt
+            .db()
+            .store()
+            .wal_fsync_count()
+            .saturating_sub(fsyncs_before);
+        let total_updates = (WORKERS * ROUNDS) as u64;
+        if burst_fsyncs > 0 {
+            assert!(
+                burst_fsyncs < total_updates,
+                "expected distinct-PK updates to coalesce fsyncs (burst_fsyncs={burst_fsyncs}, updates={total_updates})"
+            );
+        }
+        for w in 0..WORKERS {
+            let pk = (w + 1) as i64;
+            let res = rt
+                .execute_query_with_params(
+                    "SELECT val FROM accounts WHERE id = $1",
+                    &[Value::Integer(pk)],
+                )
+                .expect("select updated row");
+            assert_eq!(
+                res.result.records[0].get("val"),
+                Some(&Value::BigInt(ROUNDS as i64))
+            );
+        }
+
+        // 2. 8 concurrent writers incrementing the EXACT SAME PK must remain
+        //    100% serialized by per-row `lock_row` with zero lost updates.
+        const INC_ROUNDS: usize = 8;
+        let barrier2 = std::sync::Arc::new(std::sync::Barrier::new(WORKERS));
+        let mut handles2 = Vec::with_capacity(WORKERS);
+        for _ in 0..WORKERS {
+            let rt_c = std::sync::Arc::clone(&rt);
+            let barrier_c = std::sync::Arc::clone(&barrier2);
+            handles2.push(std::thread::spawn(move || {
+                barrier_c.wait();
+                for _ in 0..INC_ROUNDS {
+                    rt_c.execute_query("UPDATE accounts SET val = val + 1 WHERE id = 16")
+                        .expect("same pk increment");
+                }
+            }));
+        }
+        for h in handles2 {
+            h.join().expect("same pk worker");
+        }
+        let final_same = rt
+            .execute_query("SELECT val FROM accounts WHERE id = 16")
+            .expect("select incremented row");
+        assert_eq!(
+            final_same.result.records[0].get("val"),
+            Some(&Value::BigInt((WORKERS * INC_ROUNDS) as i64)),
+            "same-PK concurrent increments must never lose an update"
+        );
+    }
+
+    #[test]
+    fn b34_concurrent_32_writers_and_checkpoint_never_hides_committed_point_reads() {
+        std::thread::Builder::new()
+            .name("b34-main".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+                let dir = tempfile::tempdir().expect("tempdir");
+                let path = dir.path().join("b34_checkpoint_visibility.rdb");
+                let mut options = crate::RedDBOptions::persistent(&path)
+                    .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
+                options.group_commit.window_us_override = Some(0);
+                let rt =
+                    std::sync::Arc::new(RedDBRuntime::with_options(options).expect("open runtime"));
+                rt.execute_query(
+                    "CREATE TABLE accounts (id BIGINT PRIMARY KEY, tenant TEXT, balance BIGINT)",
+                )
+                .expect("create accounts");
+
+                // Seed 200 initial rows so concurrent point readers can hammer committed
+                // rows from tick 0 across the first resident->backed checkpoint transition.
+                let mut seed_vals = Vec::with_capacity(200);
+                for id in 0..200_i64 {
+                    seed_vals.push(format!("({id}, 't{}', {})", id % 10, id * 10));
+                }
+                rt.execute_query(&format!(
+                    "INSERT INTO accounts (id, tenant, balance) VALUES {}",
+                    seed_vals.join(", ")
+                ))
+                .expect("seed batch");
+
+                const WRITERS: usize = 32;
+                const SINGLE_PER_WRITER: usize = 32;
+                let stop_readers = std::sync::Arc::new(AtomicBool::new(false));
+                let reads_done = std::sync::Arc::new(AtomicU64::new(0));
+                let barrier = std::sync::Arc::new(std::sync::Barrier::new(WRITERS + 5));
+
+                // 4 concurrent point-reader threads continuously probing committed rows
+                // across live resident -> backed checkpoint transitions.
+                let mut reader_handles = Vec::new();
+                for r_idx in 0..4_usize {
+                    let rt_c = std::sync::Arc::clone(&rt);
+                    let stop_c = std::sync::Arc::clone(&stop_readers);
+                    let reads_c = std::sync::Arc::clone(&reads_done);
+                    let barrier_c = std::sync::Arc::clone(&barrier);
+                    reader_handles.push(
+                        std::thread::Builder::new()
+                            .stack_size(8 * 1024 * 1024)
+                            .spawn(move || {
+                                barrier_c.wait();
+                                let mut i = r_idx as i64;
+                                while !stop_c.load(Ordering::Relaxed) {
+                                    let target_id = i % 200;
+                                    let res = rt_c
+                                        .execute_query_with_params(
+                                            "SELECT id, tenant, balance FROM accounts WHERE id = $1",
+                                            &[Value::Integer(target_id)],
+                                        )
+                                        .expect("point read must succeed");
+                                    assert_eq!(
+                                        res.result.records.len(),
+                                        1,
+                                        "B-34: committed row id={target_id} vanished during concurrent checkpoint!"
+                                    );
+                                    reads_c.fetch_add(1, Ordering::Relaxed);
+                                    i += 1;
+                                }
+                            })
+                            .expect("spawn reader"),
+                    );
+                }
+
+                // Dedicated background checkpoint thread forcing multiple resident -> backed
+                // checkpoint transitions right in the middle of 32 concurrent writers.
+                let ckpt_handle = {
+                    let rt_c = std::sync::Arc::clone(&rt);
+                    let stop_c = std::sync::Arc::clone(&stop_readers);
+                    let barrier_c = std::sync::Arc::clone(&barrier);
+                    std::thread::Builder::new()
+                        .stack_size(8 * 1024 * 1024)
+                        .spawn(move || {
+                            barrier_c.wait();
+                            for _ in 0..3 {
+                                if stop_c.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                rt_c.checkpoint().expect("concurrent checkpoint");
+                                std::thread::sleep(std::time::Duration::from_millis(5));
+                            }
+                        })
+                        .expect("spawn checkpoint")
+                };
+
+                // 32 concurrent writers inserting both single rows and 25-row batches.
+                let mut writer_handles = Vec::with_capacity(WRITERS);
+                for w in 0..WRITERS {
+                    let rt_c = std::sync::Arc::clone(&rt);
+                    let barrier_c = std::sync::Arc::clone(&barrier);
+                    writer_handles.push(
+                        std::thread::Builder::new()
+                            .stack_size(8 * 1024 * 1024)
+                            .spawn(move || {
+                                barrier_c.wait();
+                                let base_id = 1_000 + (w as i64) * 100;
+                                for j in 0..SINGLE_PER_WRITER as i64 {
+                                    let id = base_id + j;
+                                    rt_c.execute_query_with_params(
+                                        "INSERT INTO accounts (id, tenant, balance) VALUES ($1, $2, $3)",
+                                        &[
+                                            Value::Integer(id),
+                                            Value::Text(format!("t{}", id % 10).into()),
+                                            Value::Integer(id * 10),
+                                        ],
+                                    )
+                                    .expect("single write");
+                                }
+                                let batch_base = base_id + SINGLE_PER_WRITER as i64;
+                                let mut tuples = Vec::with_capacity(25);
+                                for j in 0..25_i64 {
+                                    let id = batch_base + j;
+                                    tuples.push(format!("({id}, 't{}', {})", id % 10, id * 10));
+                                }
+                                rt_c.execute_query(&format!(
+                                    "INSERT INTO accounts (id, tenant, balance) VALUES {}",
+                                    tuples.join(", ")
+                                ))
+                                .expect("batch write");
+                            })
+                            .expect("spawn writer"),
+                    );
+                }
+
+                for h in writer_handles {
+                    h.join().expect("writer");
+                }
+                stop_readers.store(true, Ordering::Relaxed);
+                ckpt_handle.join().expect("checkpoint thread");
+                for h in reader_handles {
+                    h.join().expect("reader");
+                }
+
+                // Final checkpoint + 100% point-read verification of EVERY committed row ID!
+                rt.checkpoint().expect("final checkpoint");
+                assert!(reads_done.load(Ordering::Relaxed) > 0);
+                for id in 0..200_i64 {
+                    let res = rt
+                        .execute_query_with_params(
+                            "SELECT id, tenant, balance FROM accounts WHERE id = $1",
+                            &[Value::Integer(id)],
+                        )
+                        .expect("post-checkpoint read seed");
+                    assert_eq!(res.result.records.len(), 1, "missing seed row id={id}");
+                }
+                for w in 0..WRITERS {
+                    let base_id = 1_000 + (w as i64) * 100;
+                    for j in 0..(SINGLE_PER_WRITER as i64 + 25) {
+                        let id = base_id + j;
+                        let res = rt
+                            .execute_query_with_params(
+                                "SELECT id, tenant, balance FROM accounts WHERE id = $1",
+                                &[Value::Integer(id)],
+                            )
+                            .expect("post-checkpoint read writer row");
+                        assert_eq!(res.result.records.len(), 1, "missing writer row id={id}");
+                    }
+                }
+            })
+            .expect("spawn b34 test")
+            .join()
+            .expect("b34 test thread");
+    }
+
+    #[test]
+    fn fast_param_insert_supports_multi_row_parameterized_batches() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("multi_param_batch.rdb");
+        let options = crate::RedDBOptions::persistent(&path)
+            .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
+        {
+            let rt = RedDBRuntime::with_options(options.clone()).expect("open");
+            rt.execute_query("CREATE TABLE items (id BIGINT PRIMARY KEY, grp BIGINT, note TEXT)")
+                .expect("create");
+            let mut placeholders = Vec::with_capacity(20);
+            let mut params = Vec::with_capacity(60);
+            for i in 0..20_i64 {
+                let b = i * 3;
+                placeholders.push(format!("(${}, ${}, ${})", b + 1, b + 2, b + 3));
+                params.push(Value::Integer(i + 1));
+                params.push(Value::Integer(i % 4));
+                params.push(Value::Text(format!("row-{i}").into()));
+            }
+            let sql = format!(
+                "INSERT INTO items (id, grp, note) VALUES {}",
+                placeholders.join(", ")
+            );
+            let res = rt
+                .execute_query_with_params(&sql, &params)
+                .expect("multi-row param insert");
+            assert_eq!(res.engine, "runtime-dml-fast");
+            assert_eq!(res.affected_rows, 20);
+        }
+        let reopened = RedDBRuntime::with_options(options).expect("reopen");
+        let cnt = reopened
+            .execute_query("SELECT COUNT(*) AS cnt FROM items")
+            .expect("count");
+        assert_eq!(cnt.result.records[0].get("cnt"), Some(&Value::Integer(20)));
+    }
+
+    #[test]
+    fn try_fast_point_select_inline_hits_for_point_lookup_and_skips_writes_or_scans() {
+        let rt = RedDBRuntime::in_memory().expect("in-memory");
+        rt.execute_query("CREATE TABLE kv_pts (id BIGINT PRIMARY KEY, val TEXT)")
+            .expect("create");
+        rt.execute_query("INSERT INTO kv_pts (id, val) VALUES (7, 'lucky')")
+            .expect("insert");
+
+        let hit = rt
+            .try_fast_point_select_inline(
+                "SELECT id, val FROM kv_pts WHERE id = $1",
+                &[Value::Integer(7)],
+            )
+            .expect("point select must hit inline")
+            .expect("point select ok");
+        assert_eq!(hit.result.records.len(), 1);
+        assert_eq!(
+            hit.result.records[0].get("val"),
+            Some(&Value::Text("lucky".into()))
+        );
+
+        assert!(
+            rt.try_fast_point_select_inline("UPDATE kv_pts SET val = 'x' WHERE id = 7", &[])
+                .is_none(),
+            "writes must return None from inline point select"
+        );
+        assert!(
+            rt.try_fast_point_select_inline("SELECT id, COUNT(*) FROM kv_pts GROUP BY id", &[])
+                .is_none(),
+            "GROUP BY scans must return None from inline point select"
+        );
     }
 }

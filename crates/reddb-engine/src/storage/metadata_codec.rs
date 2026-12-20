@@ -83,6 +83,35 @@ pub fn serialize_paged_entity_record(
     serialize_paged_entity_record_with_compression(entity, metadata, version, None)
 }
 
+/// Batch counterpart to [`serialize_paged_entity_record`] that reuses a single
+/// [`reddb_file::native_value::StorageValueWriter`] and the thread-local encode
+/// scratch buffer across all entities in the slice (eliminating per-row
+/// 512-byte stack zeroing and per-row TLS borrow overhead on bulk inserts).
+pub fn serialize_paged_entity_records_batch(
+    entities: &[UnifiedEntity],
+    version: u32,
+) -> Vec<Vec<u8>> {
+    use reddb_file::native_value::StorageValueWriter;
+    let mut out = Vec::with_capacity(entities.len());
+    if entities.is_empty() {
+        return out;
+    }
+    let mut writer = StorageValueWriter::default();
+    with_encode_scratch(|body| {
+        for entity in entities {
+            body.clear();
+            writer.reset();
+            super::entity_codec::write_entity_paged(body, entity, version, &mut writer);
+            out.push(reddb_file::native_store::encode_native_record_with_names(
+                body,
+                None,
+                writer.names(),
+            ));
+        }
+    });
+    out
+}
+
 pub type DenseCheckpointRows =
     Box<dyn Fn(&UnifiedEntity) -> Option<ReplicaCompression> + Send + Sync>;
 

@@ -3119,16 +3119,89 @@ impl RedDBRuntime {
         } else {
             None
         };
-        let table_rmw_lock = if needs_rmw_lock {
-            Some(
-                self.inner
-                    .rmw_locks
-                    .lock_for(&query.table, "__table_rmw_update__"),
-            )
+        let single_pk_lookup_spec: Option<(String, &Value)> = if autocommit_table_update
+            && query.claim_limit.is_none()
+            && query.order_by.is_empty()
+            && query.limit.is_none()
+            && !compiled_plan.row_touches_unique_columns
+            && !compiled_plan.touches_unique_index
+            && !self.is_rls_enabled(&query.table)
+            && !self
+                .inner
+                .db
+                .snapshot()
+                .collection_has_timed_visibility(&query.table)
+            && !self.vcs_is_versioned(&query.table).unwrap_or(true)
+        {
+            match effective_filter.as_ref() {
+                Some(Filter::Compare {
+                    field:
+                        reddb_rql::ast::FieldRef::TableColumn {
+                            table: filter_table,
+                            column,
+                        },
+                    op: CompareOp::Eq,
+                    value,
+                }) if (filter_table.is_empty()
+                    || filter_table.eq_ignore_ascii_case(&query.table))
+                    && !column.contains('.') =>
+                {
+                    let idx_store = self.index_store_ref();
+                    if idx_store.collection_indexes_queryable(&query.table) {
+                        idx_store
+                            .unique_indexes(&query.table)
+                            .into_iter()
+                            .find(|idx| {
+                                idx.columns.len() == 1
+                                    && idx.columns[0].eq_ignore_ascii_case(column)
+                            })
+                            .map(|idx| (idx.hash_lookup_name().into_owned(), value))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
         } else {
             None
         };
-        let _table_rmw_guard = table_rmw_lock.as_ref().map(|lock| lock.lock());
+
+        // Single-PK autocommit updates take the shared update-table gate so
+        // concurrent updates targeting distinct primary keys run in parallel and
+        // coalesce into one `fdatasync` inside `row_publication.rs`, while
+        // per-row `lock_row` strictly serializes same-row RMW. Multi-row, scan,
+        // unique-column, claim, and explicit-tx updates take the exclusive gate.
+        let mut _table_rmw_guard: Option<super::OwnedRmwUpdateTableGuard> = None;
+        let mut fast_single_pk_ids: Option<Vec<EntityId>> = None;
+        if let Some((ref pocket, pk_val)) = single_pk_lookup_spec {
+            if let Some(encoded) = super::impl_fast_path::encode_stack_hash_key(pk_val) {
+                let shared_guard = self.inner.rmw_locks.lock_update_table_shared(&query.table);
+                let _topology_guard = topology_lock.read();
+                let mut found: Vec<EntityId> = Vec::new();
+                let resident = self
+                    .index_store_ref()
+                    .hash
+                    .lookup_resident_with(&query.table, pocket, encoded.as_bytes(), |slice| {
+                        found.extend_from_slice(slice);
+                    })
+                    .ok()
+                    .flatten();
+                if resident.is_some() && !found.is_empty() {
+                    if found.len() > 1 {
+                        found.sort_unstable();
+                    }
+                    _table_rmw_guard = Some(shared_guard);
+                    fast_single_pk_ids = Some(found);
+                }
+            }
+        }
+        if needs_rmw_lock && _table_rmw_guard.is_none() {
+            _table_rmw_guard = Some(
+                self.inner
+                    .rmw_locks
+                    .lock_update_table_exclusive(&query.table),
+            );
+        }
         let mut touched_ids: Vec<EntityId> = Vec::new();
         let claim_cap = query.claim_limit.map(|limit| limit as usize);
         let limit_cap = claim_cap.or_else(|| query.limit.map(|limit| limit as usize));
@@ -3140,17 +3213,19 @@ impl RedDBRuntime {
         } else {
             None
         };
-        let mut target_scan = super::dml_target_scan::DmlTargetScan::with_update_target(
-            self,
-            &query.table,
-            effective_filter.as_ref(),
-            scan_limit,
-            query.target,
-        );
-        if needs_rmw_lock && !autocommit_table_update {
-            target_scan = target_scan.with_live_table_rows();
-        }
-        let ids_to_update = {
+        let ids_to_update = if let Some(ids) = fast_single_pk_ids {
+            ids
+        } else {
+            let mut target_scan = super::dml_target_scan::DmlTargetScan::with_update_target(
+                self,
+                &query.table,
+                effective_filter.as_ref(),
+                scan_limit,
+                query.target,
+            );
+            if needs_rmw_lock && !autocommit_table_update {
+                target_scan = target_scan.with_live_table_rows();
+            }
             let _topology_guard = topology_lock.read();
             // The statement snapshot predates the table lock. Refresh it
             // after acquiring that lock so earlier autocommits are visible,

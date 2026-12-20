@@ -978,6 +978,12 @@ struct RmwLockTable {
     /// table deletes (`> 256` rows) acquire `write` in O(1) without allocating
     /// tens of thousands of per-row lock entries.
     table_locks: parking_lot::RwLock<HashMap<Arc<str>, Arc<parking_lot::RwLock<()>>>>,
+    /// Per-collection update gate ordered strictly BEFORE `table_locks`/`lock_row`:
+    /// single-PK autocommit `UPDATE`s acquire `read_arc` (running in parallel and
+    /// coalescing `fdatasync` across distinct PKs while per-row `lock_row` serializes
+    /// same-row RMW), whereas multi-row / scan / unique-column / `CLAIM` updates
+    /// acquire `write_arc` exclusively.
+    update_table_locks: parking_lot::RwLock<HashMap<Arc<str>, Arc<parking_lot::RwLock<()>>>>,
 }
 
 struct RmwRowLock {
@@ -1003,6 +1009,11 @@ struct OwnedRmwRowLockGuard {
 
 pub(super) struct OwnedRmwTableWriteGuard {
     _guard: parking_lot::ArcRwLockWriteGuard<parking_lot::RawRwLock, ()>,
+}
+
+pub(super) enum OwnedRmwUpdateTableGuard {
+    Shared(parking_lot::ArcRwLockReadGuard<parking_lot::RawRwLock, ()>),
+    Exclusive(parking_lot::ArcRwLockWriteGuard<parking_lot::RawRwLock, ()>),
 }
 
 impl RmwRowLock {
@@ -1064,6 +1075,7 @@ impl RmwLockTable {
         Self {
             shards,
             table_locks: parking_lot::RwLock::new(HashMap::new()),
+            update_table_locks: parking_lot::RwLock::new(HashMap::new()),
         }
     }
 
@@ -1086,6 +1098,27 @@ impl RmwLockTable {
         OwnedRmwTableWriteGuard {
             _guard: lock.write_arc(),
         }
+    }
+
+    fn update_table_lock(&self, collection: &str) -> Arc<parking_lot::RwLock<()>> {
+        if let Some(lock) = self.update_table_locks.read().get(collection) {
+            return Arc::clone(lock);
+        }
+        let mut tables = self.update_table_locks.write();
+        if let Some(lock) = tables.get(collection) {
+            return Arc::clone(lock);
+        }
+        let lock = Arc::new(parking_lot::RwLock::new(()));
+        tables.insert(Arc::from(collection), Arc::clone(&lock));
+        lock
+    }
+
+    fn lock_update_table_shared(&self, collection: &str) -> OwnedRmwUpdateTableGuard {
+        OwnedRmwUpdateTableGuard::Shared(self.update_table_lock(collection).read_arc())
+    }
+
+    fn lock_update_table_exclusive(&self, collection: &str) -> OwnedRmwUpdateTableGuard {
+        OwnedRmwUpdateTableGuard::Exclusive(self.update_table_lock(collection).write_arc())
     }
 
     fn lock_with_key(
