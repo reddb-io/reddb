@@ -253,7 +253,11 @@ impl RedDBRuntime {
         checkpoint_phase(started, "wait_for_admission");
         let _admission = self.index_store_ref().admit_checkpoint();
         checkpoint_phase(started, "wait_for_publication");
+        let already_owned = store.vault_publication_lock.is_owned_by_current_thread();
+        let lock_wait_started = std::time::Instant::now();
         let publication = store.vault_publication_lock.lock();
+        let lock_wait_us = lock_wait_started.elapsed().as_micros() as u64;
+        let lock_hold_started = std::time::Instant::now();
         checkpoint_phase(started, "snapshot_indexes");
         let btree_checkpoint = self.index_store_ref().paged_btree_checkpoint();
         // Collections created since startup need the compact visibility
@@ -279,6 +283,12 @@ impl RedDBRuntime {
                     self.index_store_ref().hash.clear_paged_retired(&deferred);
                     self.inner.probabilistic.replayed_names.lock().clear();
                     parking_lot::ReentrantMutexGuard::unlock_fair(publication);
+                    if !already_owned {
+                        store.record_publication_lock_timings(
+                            lock_wait_us,
+                            lock_hold_started.elapsed().as_micros() as u64,
+                        );
+                    }
                     drop(retired_btrees);
                     checkpoint_phase(started, "publish_catalog");
                     #[cfg(test)]

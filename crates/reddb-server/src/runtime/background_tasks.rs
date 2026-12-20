@@ -1,9 +1,18 @@
 //! Foreground handles own periodic workers and drain them before releasing storage.
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, Weak,
 };
 use std::thread::{Builder, JoinHandle};
+
+use super::RuntimeInner;
+use crate::storage::unified::store::FirstPublicationHandoff;
+
+#[derive(Default)]
+struct FirstPublicationQueue {
+    pending: parking_lot::Mutex<Vec<FirstPublicationHandoff>>,
+    notify: parking_lot::Condvar,
+}
 
 #[derive(Default)]
 pub(super) struct RuntimeBackgroundTasks {
@@ -11,9 +20,86 @@ pub(super) struct RuntimeBackgroundTasks {
     shutdown_notify: Arc<tokio::sync::Notify>,
     workers: parking_lot::Mutex<Vec<JoinHandle<()>>>,
     shutdown_hooks: parking_lot::Mutex<Vec<Box<dyn FnOnce() + Send>>>,
+    first_publication_queue: parking_lot::Mutex<Option<Arc<FirstPublicationQueue>>>,
 }
 
 impl RuntimeBackgroundTasks {
+    pub(super) fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    /// Coalesce an eligible volume-only first-publication intent onto a single
+    /// lazy background worker per runtime so foreground statements never take
+    /// `vault_publication_lock` for initial table staging (`M-14` Stage 1).
+    ///
+    /// Returns `Err(handoff)` if background tasks are already stopped.
+    pub(super) fn enqueue_first_publication(
+        &self,
+        inner: &Arc<RuntimeInner>,
+        handoff: FirstPublicationHandoff,
+    ) -> Result<(), FirstPublicationHandoff> {
+        if self.stopped.load(Ordering::Acquire) {
+            return Err(handoff);
+        }
+        let queue = {
+            let mut slot = self.first_publication_queue.lock();
+            if self.stopped.load(Ordering::Acquire) {
+                return Err(handoff);
+            }
+            if let Some(existing) = slot.as_ref() {
+                Arc::clone(existing)
+            } else {
+                let queue = Arc::new(FirstPublicationQueue::default());
+                let worker_queue = Arc::clone(&queue);
+                let shutdown_queue = Arc::clone(&queue);
+                let weak: Weak<RuntimeInner> = Arc::downgrade(inner);
+                self.register_shutdown_hook(move || {
+                    let mut pending = shutdown_queue.pending.lock();
+                    pending.clear();
+                    shutdown_queue.notify.notify_all();
+                });
+                let spawned = {
+                    let mut workers = self.workers.lock();
+                    if self.stopped.load(Ordering::Acquire) {
+                        false
+                    } else {
+                        let stopped = Arc::clone(&self.stopped);
+                        let builder = Builder::new()
+                            .name("reddb-first-publication".into())
+                            .stack_size(8 * 1024 * 1024);
+                        match builder.spawn(move || {
+                            run_first_publication_worker(weak, worker_queue, stopped);
+                        }) {
+                            Ok(worker) => {
+                                workers.push(worker);
+                                true
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    target: "reddb::checkpoint",
+                                    %err,
+                                    "failed to spawn off-lock first-publication worker"
+                                );
+                                false
+                            }
+                        }
+                    }
+                };
+                if !spawned {
+                    return Err(handoff);
+                }
+                *slot = Some(Arc::clone(&queue));
+                queue
+            }
+        };
+        let mut pending = queue.pending.lock();
+        if self.stopped.load(Ordering::Acquire) {
+            return Err(handoff);
+        }
+        pending.push(handoff);
+        queue.notify.notify_one();
+        Ok(())
+    }
     pub(super) fn register_shutdown_hook(&self, hook: impl FnOnce() + Send + 'static) {
         if self.stopped.load(Ordering::Acquire) {
             hook();
@@ -74,6 +160,38 @@ impl RuntimeBackgroundTasks {
 impl Drop for RuntimeBackgroundTasks {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+fn run_first_publication_worker(
+    weak: Weak<RuntimeInner>,
+    queue: Arc<FirstPublicationQueue>,
+    stopped: Arc<AtomicBool>,
+) {
+    loop {
+        let batch = {
+            let mut pending = queue.pending.lock();
+            while pending.is_empty() && !stopped.load(Ordering::Acquire) {
+                queue.notify.wait(&mut pending);
+            }
+            if stopped.load(Ordering::Acquire) {
+                pending.clear();
+                break;
+            }
+            std::mem::take(&mut *pending)
+        };
+        if batch.is_empty() {
+            continue;
+        }
+        let Some(inner) = weak.upgrade() else {
+            drop(batch);
+            break;
+        };
+        let runtime = super::RedDBRuntime {
+            background_tasks: None,
+            inner,
+        };
+        runtime.execute_off_lock_first_publication(batch, &stopped);
     }
 }
 

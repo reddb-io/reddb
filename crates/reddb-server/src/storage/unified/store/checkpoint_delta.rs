@@ -352,6 +352,12 @@ pub(crate) struct FirstPublicationTelemetry {
     pub asked: u64,
     pub busy: u64,
     pub installed: u64,
+    pub handoff_enqueued: u64,
+    pub handoff_coalesced: u64,
+    pub handoff_inline_fallback: u64,
+    pub outer_lock_wait_us_max: u64,
+    pub outer_lock_hold_us_max: u64,
+    pub outer_lock_hold_us_total: u64,
 }
 
 #[derive(Debug, Default)]
@@ -360,7 +366,7 @@ struct FirstPublicationState {
     last_attempt_ms: u64,
     busy_misses: u32,
     next_retry_after_ms: u64,
-    in_flight: bool,
+    in_flight_claims: u32,
 }
 
 #[derive(Debug, Default)]
@@ -382,15 +388,18 @@ impl FirstPublicationTracker {
     /// in flight, nor inside a busy-lock hysteresis backoff window).
     fn try_claim(&mut self, collection: &str, now_ms: u64) -> Option<(u8, u32)> {
         let state = self.collections.entry(collection.to_owned()).or_default();
-        if state.in_flight
-            || state.attempts >= 2
+        if state.in_flight_claims > 0 {
+            self.telemetry.handoff_coalesced += 1;
+            return None;
+        }
+        if state.attempts >= 2
             || (state.attempts > 0
                 && now_ms.saturating_sub(state.last_attempt_ms) < VOLUME_CHECKPOINT_WARNING_MS)
             || now_ms < state.next_retry_after_ms
         {
             return None;
         }
-        state.in_flight = true;
+        state.in_flight_claims = 1;
         self.telemetry.asked += 1;
         Some((state.attempts, state.busy_misses))
     }
@@ -400,7 +409,7 @@ impl FirstPublicationTracker {
     /// and schedules bounded exponential retry hysteresis.
     fn note_busy(&mut self, collection: &str, now_ms: u64) -> (u32, u64) {
         let state = self.collections.entry(collection.to_owned()).or_default();
-        state.in_flight = false;
+        state.in_flight_claims = state.in_flight_claims.saturating_sub(1);
         state.busy_misses = state.busy_misses.saturating_add(1);
         let backoff_ms = Self::busy_backoff_ms(state.busy_misses);
         state.next_retry_after_ms = now_ms.saturating_add(backoff_ms);
@@ -422,12 +431,125 @@ impl FirstPublicationTracker {
     /// Release the in-flight claim after the checkpoint finishes (or unwinds).
     fn note_finished(&mut self, collection: &str, installed: bool) -> FirstPublicationTelemetry {
         if let Some(state) = self.collections.get_mut(collection) {
-            state.in_flight = false;
+            state.in_flight_claims = state.in_flight_claims.saturating_sub(1);
         }
         if installed {
             self.telemetry.installed += 1;
         }
         self.telemetry
+    }
+
+    fn acquire_staging_claim(&mut self, collection: &str) {
+        let state = self.collections.entry(collection.to_owned()).or_default();
+        state.in_flight_claims = state.in_flight_claims.saturating_add(1);
+    }
+
+    fn release_staging_claim(&mut self, collection: &str) {
+        if let Some(state) = self.collections.get_mut(collection) {
+            state.in_flight_claims = state.in_flight_claims.saturating_sub(1);
+        }
+    }
+
+    fn record_lock_timings(&mut self, wait_us: u64, hold_us: u64) {
+        self.telemetry.outer_lock_wait_us_max = self.telemetry.outer_lock_wait_us_max.max(wait_us);
+        self.telemetry.outer_lock_hold_us_max = self.telemetry.outer_lock_hold_us_max.max(hold_us);
+        self.telemetry.outer_lock_hold_us_total = self
+            .telemetry
+            .outer_lock_hold_us_total
+            .saturating_add(hold_us);
+    }
+}
+
+/// RAII claim held by `prepare_paced_primary` while staging an unbacked
+/// collection off-lock so concurrent foreground statements coalesce instead of
+/// launching a competing synchronous first-publication checkpoint (`M-14` Stage 1).
+pub(super) struct StagingFirstPublicationGuard {
+    tracker: Arc<parking_lot::Mutex<FirstPublicationTracker>>,
+    collection: String,
+}
+
+impl Drop for StagingFirstPublicationGuard {
+    fn drop(&mut self) {
+        self.tracker.lock().release_staging_claim(&self.collection);
+    }
+}
+
+/// Owned single-flight lease transferred from a foreground statement to the
+/// coalesced off-lock first-publication worker (`M-14` Stage 1).
+///
+/// Dropping before [`Self::mark_started`] releases the claim via bounded busy
+/// backoff (e.g. if shutdown preempts the queued work); dropping after
+/// [`Self::mark_started`] clears `in_flight` and records whether paged backing
+/// was installed.
+pub(crate) struct FirstPublicationHandoff {
+    store: Arc<UnifiedStore>,
+    pub collection: String,
+    started: bool,
+}
+
+impl FirstPublicationHandoff {
+    pub(crate) fn mark_started(&mut self) {
+        if self.started {
+            return;
+        }
+        self.started = true;
+        let now = crate::utils::now_unix_millis();
+        let attempt = self
+            .store
+            .first_publications
+            .lock()
+            .note_started(&self.collection, now);
+        tracing::debug!(
+            target: "reddb::checkpoint",
+            collection = %self.collection,
+            attempt,
+            "first_publication_handoff_started: off-lock worker beginning initial paged backing"
+        );
+    }
+}
+
+impl Drop for FirstPublicationHandoff {
+    fn drop(&mut self) {
+        if !self.started {
+            let now = crate::utils::now_unix_millis();
+            let (busy_misses, retry_in_ms) = self
+                .store
+                .first_publications
+                .lock()
+                .note_busy(&self.collection, now);
+            tracing::debug!(
+                target: "reddb::checkpoint",
+                collection = %self.collection,
+                busy_misses,
+                retry_in_ms,
+                "first_publication_handoff_deferred: released unstarted off-lock claim"
+            );
+            return;
+        }
+        let installed = self
+            .store
+            .get_collection(&self.collection)
+            .is_some_and(|manager| manager.backing_root_page().unwrap_or(0) != 0);
+        let telemetry = self
+            .store
+            .first_publications
+            .lock()
+            .note_finished(&self.collection, installed);
+        tracing::info!(
+            target: "reddb::checkpoint",
+            collection = %self.collection,
+            installed,
+            asked = telemetry.asked,
+            busy = telemetry.busy,
+            installed_total = telemetry.installed,
+            handoff_enqueued = telemetry.handoff_enqueued,
+            handoff_coalesced = telemetry.handoff_coalesced,
+            handoff_inline_fallback = telemetry.handoff_inline_fallback,
+            outer_lock_wait_us_max = telemetry.outer_lock_wait_us_max,
+            outer_lock_hold_us_max = telemetry.outer_lock_hold_us_max,
+            outer_lock_hold_us_total = telemetry.outer_lock_hold_us_total,
+            "first_publication_handoff_finished"
+        );
     }
 }
 
@@ -437,17 +559,35 @@ impl FirstPublicationTracker {
 /// on early returns or panics: dropping without [`Self::mark_started`] records
 /// a `busy` backoff miss without consuming the 2-attempt / 30 s budget;
 /// dropping after [`Self::mark_started`] clears `in_flight` and records whether
-/// paged backing was installed.
+/// paged backing was installed; [`Self::into_handoff`] transfers ownership to
+/// the off-lock background worker without releasing `in_flight`.
 pub(crate) struct VolumeCheckpointTrigger<'a> {
     store: &'a UnifiedStore,
     pub collection: String,
     pub first_publication: bool,
     started: bool,
+    handed_off: bool,
 }
 
 impl VolumeCheckpointTrigger<'_> {
+    pub(crate) fn into_handoff(
+        mut self,
+        store: Arc<UnifiedStore>,
+    ) -> Option<FirstPublicationHandoff> {
+        if !self.first_publication || self.started || self.handed_off {
+            return None;
+        }
+        self.handed_off = true;
+        let collection = std::mem::take(&mut self.collection);
+        Some(FirstPublicationHandoff {
+            store,
+            collection,
+            started: false,
+        })
+    }
+
     pub(crate) fn mark_started(&mut self) {
-        if !self.first_publication || self.started {
+        if !self.first_publication || self.started || self.handed_off {
             return;
         }
         self.started = true;
@@ -467,7 +607,7 @@ impl VolumeCheckpointTrigger<'_> {
 
 impl Drop for VolumeCheckpointTrigger<'_> {
     fn drop(&mut self) {
-        if !self.first_publication {
+        if !self.first_publication || self.handed_off {
             return;
         }
         if !self.started {
@@ -500,6 +640,12 @@ impl Drop for VolumeCheckpointTrigger<'_> {
             asked = telemetry.asked,
             busy = telemetry.busy,
             installed_total = telemetry.installed,
+            handoff_enqueued = telemetry.handoff_enqueued,
+            handoff_coalesced = telemetry.handoff_coalesced,
+            handoff_inline_fallback = telemetry.handoff_inline_fallback,
+            outer_lock_wait_us_max = telemetry.outer_lock_wait_us_max,
+            outer_lock_hold_us_max = telemetry.outer_lock_hold_us_max,
+            outer_lock_hold_us_total = telemetry.outer_lock_hold_us_total,
             "first_publication_finished"
         );
     }
@@ -646,6 +792,7 @@ impl UnifiedStore {
                         collection: name,
                         first_publication: true,
                         started: false,
+                        handed_off: false,
                     });
             }
             // Mutations first: cheap, and an upper bound on the rows.
@@ -671,6 +818,7 @@ impl UnifiedStore {
                 collection: name,
                 first_publication: false,
                 started: false,
+                handed_off: false,
             })
         })
     }
@@ -781,9 +929,38 @@ impl UnifiedStore {
         true
     }
 
-    #[cfg(test)]
+    pub(super) fn claim_staging_first_publication(
+        &self,
+        collection: &str,
+    ) -> StagingFirstPublicationGuard {
+        self.first_publications
+            .lock()
+            .acquire_staging_claim(collection);
+        StagingFirstPublicationGuard {
+            tracker: Arc::clone(&self.first_publications),
+            collection: collection.to_owned(),
+        }
+    }
+
     pub(crate) fn first_publication_telemetry(&self) -> FirstPublicationTelemetry {
         self.first_publications.lock().telemetry
+    }
+
+    pub(crate) fn note_first_publication_handoff_enqueued(&self) {
+        self.first_publications.lock().telemetry.handoff_enqueued += 1;
+    }
+
+    pub(crate) fn note_first_publication_inline_fallback(&self) {
+        self.first_publications
+            .lock()
+            .telemetry
+            .handoff_inline_fallback += 1;
+    }
+
+    pub(crate) fn record_publication_lock_timings(&self, wait_us: u64, hold_us: u64) {
+        self.first_publications
+            .lock()
+            .record_lock_timings(wait_us, hold_us);
     }
 
     /// Mutations a collection's segments recorded since its last checkpoint.
@@ -1254,13 +1431,13 @@ impl UnifiedStore {
     }
 
     /// Bytes in the WAL file now, the records not yet cut by a checkpoint.
-    pub(super) fn wal_bytes(&self) -> u64 {
+    pub(crate) fn wal_bytes(&self) -> u64 {
         self.commit.as_ref().map_or(0, |commit| commit.wal_len())
     }
 
     /// The WAL size past which nothing is deferred; see
     /// `READER_DEFERRAL_WAL_BYTES_MAX`.
-    pub(super) fn reader_deferral_wal_bytes_max(&self) -> u64 {
+    pub(crate) fn reader_deferral_wal_bytes_max(&self) -> u64 {
         #[cfg(test)]
         {
             let bytes = READER_DEFERRAL_WAL_BYTES_MAX_OVERRIDE.with(std::cell::Cell::get);

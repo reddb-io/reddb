@@ -449,8 +449,10 @@ pub struct UnifiedStore {
     volume_warned_ms: std::sync::atomic::AtomicU64,
     /// Large collections with no rows on disk whose first publication was
     /// asked for by volume: attempt counts, busy-lock retry hysteresis, and
-    /// `asked`/`busy`/`installed` counters.
-    first_publications: parking_lot::Mutex<checkpoint_delta::FirstPublicationTracker>,
+    /// `asked`/`busy`/`installed`/handoff/lock-hold counters.
+    first_publications: Arc<parking_lot::Mutex<checkpoint_delta::FirstPublicationTracker>>,
+    /// Stage 1 (`M-14`) off-lock staging and multi-pass catch-up telemetry.
+    paced_primary_telemetry: parking_lot::Mutex<impl_pages::paced_primary::PacedPrimaryTelemetry>,
     checkpoint_durable_rows: RwLock<checkpoint_delta::DurableRows>,
     /// Collections checkpoints left unpublished because a reader held them,
     /// and the WAL kept for them: see `checkpoint_delta::ReaderDeferrals`.
@@ -561,8 +563,8 @@ pub(crate) use checkpoint_delta::set_reader_deferral_wal_bytes_max_for_test;
 #[cfg(test)]
 pub(crate) use checkpoint_delta::{set_volume_deferral_for_test, volume_deferral_setting};
 pub(crate) use checkpoint_delta::{
-    volume_checkpoint_deferral_enabled, CheckpointDeferralStats, ReaderDeferral,
-    DEFERRING_READER_PATIENCE,
+    volume_checkpoint_deferral_enabled, CheckpointDeferralStats, FirstPublicationHandoff,
+    ReaderDeferral, DEFERRING_READER_PATIENCE,
 };
 #[cfg(test)]
 pub(crate) use checkpoint_delta::{
@@ -570,7 +572,7 @@ pub(crate) use checkpoint_delta::{
 };
 pub use commit::DurableWalCommitBatch;
 pub(crate) use commit::{PendingResultCacheAppend, StoreWalAction};
-pub(crate) use impl_pages::paced_primary::PreparedPrimary;
+pub(crate) use impl_pages::paced_primary::{PacedPrimaryTelemetry, PreparedPrimary};
 #[cfg(test)]
 pub(crate) use impl_pages::{
     arm_checkpoint_kill, set_checkpoint_hook, take_deferred_collections,
