@@ -591,6 +591,20 @@ impl RedDBRuntime {
     fn parameterized_query_ast(&self, query: &str) -> RedDBResult<QueryExpr> {
         use crate::storage::query::planner::{CachedPlan, QueryPlan};
 
+        // Match `StatementExecutionFrame::prepare_statement` (`B-46` / `B-46b`):
+        // bypass the plan cache for keyed KV/VAULT DSL commands and large
+        // mutations (> 2 KiB) so large payloads cannot pin 1,000 cached ASTs.
+        let first_word = reddb_rql::modes::detect::split_command_word(query).0;
+        let is_keyed_dsl =
+            first_word.eq_ignore_ascii_case("KV") || first_word.eq_ignore_ascii_case("VAULT");
+        let is_large_mutation = query.len() > 2048
+            && (first_word.eq_ignore_ascii_case("INSERT")
+                || first_word.eq_ignore_ascii_case("UPDATE")
+                || first_word.eq_ignore_ascii_case("PUT"));
+        if is_keyed_dsl || is_large_mutation {
+            return parse_for_binding(query);
+        }
+
         // Keep exact parameterized statements separate from normalized plans.
         let key = format!("\0parameters\0{query}");
         if let Some(parsed) = self
@@ -1852,6 +1866,14 @@ impl RedDBRuntime {
                 let (kind, msg) = match ctl {
                     TxnControl::Begin(requested_isolation)
                     | TxnControl::BeginReadOnly(requested_isolation) => {
+                        let read_only = matches!(ctl, TxnControl::BeginReadOnly(_));
+                        if !self.inner.transaction_state.in_transaction(conn_id) {
+                            if read_only {
+                                self.checkpoint_memory_pressure_only()?;
+                            } else {
+                                self.checkpoint_before_statement()?;
+                            }
+                        }
                         let store = self.inner.db.snapshot().store();
                         let _publication = store.vault_publication_lock.lock();
                         if self.inner.transaction_state.in_transaction(conn_id) {
@@ -1860,7 +1882,6 @@ impl RedDBRuntime {
                         let isolation = requested_isolation
                             .map(IsolationLevel::from)
                             .unwrap_or(IsolationLevel::SnapshotIsolation);
-                        let read_only = matches!(ctl, TxnControl::BeginReadOnly(_));
                         let xid = self
                             .inner
                             .transaction_state
@@ -1874,6 +1895,13 @@ impl RedDBRuntime {
                             .read()
                             .get(&conn_id)
                             .is_some_and(|writes| !writes.is_empty());
+                        let has_store_writes = self
+                            .inner
+                            .pending_store_wal_actions
+                            .read()
+                            .get(&conn_id)
+                            .is_some_and(|actions| !actions.is_empty());
+                        let had_writes = has_vault_writes || has_store_writes;
                         let store = self.inner.db.snapshot().store();
                         let has_graph_contracts = self
                             .db()
@@ -1990,6 +2018,16 @@ impl RedDBRuntime {
                                         "commit is locally durable; replication publication is pending: {error}"
                                     ))
                                 })?;
+                                drop(_vault_guard);
+                                if had_writes {
+                                    if let Err(err) = self.checkpoint_after_commit() {
+                                        tracing::warn!(
+                                            target: "reddb::checkpoint",
+                                            %err,
+                                            "post-commit pressure checkpoint failed"
+                                        );
+                                    }
+                                }
                                 ("commit", format!("COMMIT — xid={} committed", ctx.xid))
                             }
                             None => (
@@ -4642,16 +4680,44 @@ impl RedDBRuntime {
     }
 }
 
+/// Cap SQL strings retained by `SlowQueryStore` (`DEFAULT_CAP = 10_000`) so
+/// large bulk `INSERT` statements (~500 KiB each) cannot pin hundreds of MiB
+/// of raw SQL text in heap memory (`B-46b`).
+const SLOW_LOG_SQL_MAX_BYTES: usize = 2048;
+
+fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    let bytes = haystack.as_bytes();
+    if bytes.len() < needle_lower.len() {
+        return false;
+    }
+    bytes
+        .windows(needle_lower.len())
+        .any(|window| window.eq_ignore_ascii_case(needle_lower))
+}
+
+fn truncate_sql_for_slow_log(query: &str) -> String {
+    if query.len() <= SLOW_LOG_SQL_MAX_BYTES {
+        return query.to_string();
+    }
+    let mut end = SLOW_LOG_SQL_MAX_BYTES;
+    while end > 0 && !query.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}... [truncated, {} bytes]", &query[..end], query.len())
+}
+
 fn redact_sql_for_slow_log(query: &str) -> String {
-    let lowered = query.to_ascii_lowercase();
-    if lowered.contains("secret") || lowered.contains("vault") {
+    if contains_ascii_ci(query, b"secret") || contains_ascii_ci(query, b"vault") {
         return "secret statement (SQL redacted)".to_string();
     }
-    let credential_candidate = lowered.contains("password")
-        && ((lowered.contains("create") && lowered.contains("user"))
-            || (lowered.contains("alter") && lowered.contains("user")));
+    let credential_candidate = contains_ascii_ci(query, b"password")
+        && contains_ascii_ci(query, b"user")
+        && (contains_ascii_ci(query, b"create") || contains_ascii_ci(query, b"alter"));
     if !credential_candidate {
-        return query.to_string();
+        return truncate_sql_for_slow_log(query);
     }
     match parse_multi(query) {
         Ok(QueryExpr::CreateUser(stmt)) => {
@@ -5385,6 +5451,64 @@ mod security_gate_tests {
             redact_sql_for_slow_log("SELECT password FROM accounts"),
             "SELECT password FROM accounts"
         );
+
+        // `B-46b`: oversized bulk mutation SQL is truncated without leaking
+        // hundreds of KiB into `SlowQueryStore`, while preserving valid UTF-8.
+        let huge = format!(
+            "INSERT INTO bench_kv KV (key, value) VALUES ('k', '{}é{}')",
+            "a".repeat(2000),
+            "b".repeat(520_000)
+        );
+        let truncated = redact_sql_for_slow_log(&huge);
+        assert!(
+            truncated.len() <= SLOW_LOG_SQL_MAX_BYTES + 48,
+            "oversized SQL must be capped, got {} bytes",
+            truncated.len()
+        );
+        assert!(truncated.ends_with(&format!("... [truncated, {} bytes]", huge.len())));
+
+        // Even an oversized statement containing a secret/vault keyword is
+        // still fully redacted rather than truncated.
+        let huge_secret = format!(
+            "VAULT PUT secrets.k = '{}'",
+            "x".repeat(SLOW_LOG_SQL_MAX_BYTES * 2)
+        );
+        assert_eq!(
+            redact_sql_for_slow_log(&huge_secret),
+            "secret statement (SQL redacted)"
+        );
+    }
+
+    #[test]
+    fn b46b_parameterized_query_ast_bypasses_plan_cache_for_kv_and_large_mutations() {
+        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        runtime
+            .execute_query("CREATE KV IF NOT EXISTS kv_param_bypass")
+            .expect("create kv");
+        runtime
+            .execute_query("CREATE TABLE tbl_param_bypass (id INTEGER PRIMARY KEY, body TEXT)")
+            .expect("create table");
+
+        // Keyed KV DSL bypasses plan cache on parameterized AST path.
+        runtime
+            .parameterized_query_ast("KV PUT kv_param_bypass.k1 = 'v1'")
+            .expect("kv put ast");
+        assert_eq!(runtime.inner.query_cache.read().stats().size, 0);
+
+        // Large parameterized mutation (> 2 KiB SQL text) bypasses plan cache.
+        let padding = "x".repeat(2100);
+        let large_insert =
+            format!("INSERT INTO tbl_param_bypass (id, body) VALUES ($1, '{padding}')");
+        runtime
+            .execute_query_with_params(&large_insert, &[Value::Integer(1)])
+            .expect("large parameterized insert");
+        assert_eq!(runtime.inner.query_cache.read().stats().size, 0);
+
+        // Small parameterized SELECT still populates plan cache normally.
+        runtime
+            .parameterized_query_ast("SELECT body FROM tbl_param_bypass WHERE id = $1")
+            .expect("small parameterized select ast");
+        assert_eq!(runtime.inner.query_cache.read().stats().size, 1);
     }
 
     #[test]

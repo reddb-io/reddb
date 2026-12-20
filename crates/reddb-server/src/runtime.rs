@@ -2295,6 +2295,7 @@ pub(crate) mod window_phase;
 pub mod within_clause;
 pub mod write_gate;
 
+pub use self::allocator_pressure::register_allocator_trim_hook;
 pub use self::claim_telemetry::ClaimTelemetrySnapshot;
 pub use self::graph_dsl::*;
 use self::join_filter::*;

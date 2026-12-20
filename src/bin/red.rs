@@ -36,6 +36,20 @@ mod vcs_impact;
 #[global_allocator]
 static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+#[cfg(all(feature = "mimalloc-allocator", not(target_family = "wasm"), not(test)))]
+fn trim_global_allocator_pages() {
+    extern "C" {
+        fn mi_collect(force: bool);
+    }
+    // SAFETY: `libmimalloc-sys` is linked via the `mimalloc` crate whenever
+    // `feature = "mimalloc-allocator"` is enabled. `mi_collect(true)` is
+    // thread-safe, takes no pointers, and purges unused OS pages across arenas
+    // without invalidating live allocations.
+    unsafe {
+        mi_collect(true);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // JSON output helpers
 // ---------------------------------------------------------------------------
@@ -1794,6 +1808,12 @@ fn main() {
             std::process::exit(2);
         }
     }
+
+    // Wire mimalloc page reclamation into the runtime pressure monitor before
+    // any threads start so static musl + mimalloc builds can return freed
+    // arena pages back to the OS cgroup (`B-46b`).
+    #[cfg(all(feature = "mimalloc-allocator", not(target_family = "wasm"), not(test)))]
+    reddb::register_allocator_trim_hook(trim_global_allocator_pages);
 
     // Owner-only permissions for everything created from here on: the .rdb,
     // WAL segments, the audit log, exports and backups all inherited the

@@ -420,6 +420,7 @@ impl<'runtime> MutationMemoryReservations<'runtime> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum CheckpointBoundary {
     Statement,
+    PostCommit,
     LargeUpdateChunk,
     Growth,
 }
@@ -600,6 +601,21 @@ impl crate::RedDBRuntime {
         self.checkpoint_when_due(0, CheckpointBoundary::Statement)
     }
 
+    /// After an explicit transaction `COMMIT` completes (with `current_xid()`
+    /// cleared and `vault_publication_lock` released): sample live segment
+    /// bytes directly and enforce resident-memory or volume publication so
+    /// `BEGIN ... INSERT ... COMMIT` loops page to disk under a memory cap
+    /// instead of bypassing statement-boundary checkpoints (`B-46b`).
+    pub(super) fn checkpoint_after_commit(&self) -> RedDBResult<()> {
+        self.checkpoint_when_due(0, CheckpointBoundary::PostCommit)
+    }
+
+    /// Before `BEGIN READ ONLY`: enforce memory-pressure eviction only (never
+    /// triggering a write-volume checkpoint on a read-only transaction).
+    pub(super) fn checkpoint_memory_pressure_only(&self) -> RedDBResult<()> {
+        self.checkpoint_when_due(0, CheckpointBoundary::Growth)
+    }
+
     /// While a statement admits the growth of its own rows: by memory only.
     /// By volume there too, one UPDATE of 24,000 rows took six checkpoints
     /// between its chunks: 24 s instead of 10.6, with every other writer
@@ -630,7 +646,10 @@ impl crate::RedDBRuntime {
         {
             return Ok(());
         }
-        if boundary == CheckpointBoundary::Statement {
+        if matches!(
+            boundary,
+            CheckpointBoundary::Statement | CheckpointBoundary::PostCommit
+        ) {
             // Fast 1-atomic-load check: if an off-lock volume delta worker is
             // currently preparing/applying a delta and mutations approach
             // `CHECKPOINT_MUTATIONS_MAX`, pace every writer (bypassing
@@ -643,12 +662,28 @@ impl crate::RedDBRuntime {
             .resident_memory_bytes_max
             .map(|limit| self.memory_accounting().working_set_target(limit))
             .map(|limit| limit.saturating_sub(limit / 4));
-        let memory = threshold.is_some_and(|threshold| {
+        let segment_used = if boundary == CheckpointBoundary::PostCommit {
+            // Explicit transactions skip per-statement checkpoints while
+            // `current_xid().is_some()`, so cached `SegmentArena` accounting
+            // can lag behind the batch just committed. Sample live segment
+            // bytes directly so transactional bulk loads page out before
+            // exceeding `resident_memory_bytes_max` (`B-46b`).
+            store.segment_memory_bytes()
+        } else {
             self.memory_accounting()
                 .used_bytes(MemoryPool::SegmentArena)
-                .saturating_add(growth_bytes)
-                >= threshold
-        });
+        };
+        let projected_segment = segment_used.saturating_add(growth_bytes);
+        let memory = threshold.is_some_and(|threshold| projected_segment >= threshold);
+        // Under tight memory budgets (e.g. `256 MiB`) with large rows (`8 KiB`),
+        // handing off an asynchronous off-lock volume checkpoint once `SegmentArena`
+        // already exceeds 1/3 of the memory-pressure threshold lets concurrent
+        // writers keep growing `SegmentArena` while the background worker allocates
+        // an off-lock staging buffer, risking container OOM. Fall back to inline
+        // synchronous publication in that regime while keeping `>= 1 GiB` servers
+        // and small-row edge deltas 100% off-lock.
+        let tight_memory_headroom =
+            threshold.is_some_and(|threshold| projected_segment >= threshold / 3);
         // By volume too: see `collection_outgrowing_its_delta`.
         let mut outgrowing = if memory || boundary == CheckpointBoundary::Growth {
             None
@@ -665,10 +700,15 @@ impl crate::RedDBRuntime {
         // checkpoint lock order so `prepare_paced_primary` stages initial bases
         // OR pre-verifies/pre-sorts sparse cold deltas off-lock instead of
         // stalling foreground writers.
-        // Memory-critical, WAL-limit, explicit durability, shutdown, archive,
-        // remote-backend, and cluster-repair paths stay authoritative inline.
+        // Memory-critical, WAL-limit, tight-headroom, explicit durability,
+        // shutdown, archive, remote-backend, and cluster-repair paths stay
+        // authoritative inline.
         let eligible_off_lock_volume = !memory
-            && boundary == CheckpointBoundary::Statement
+            && !tight_memory_headroom
+            && matches!(
+                boundary,
+                CheckpointBoundary::Statement | CheckpointBoundary::PostCommit
+            )
             && self.reader_deferral_available()
             && store.wal_bytes() < store.reader_deferral_wal_bytes_max()
             && !self.cluster_repair_active()
@@ -739,13 +779,32 @@ impl crate::RedDBRuntime {
                 store.note_volume_delta_inline_fallback();
             }
         }
-        // Never wait while a caller may hold row/index locks. A competing
-        // publisher can complete first; ordinary admission remains authoritative.
-        // If `outgrowing` is a first-publication trigger, dropping it without
-        // `mark_started()` records bounded busy backoff instead of a 30s lockout.
         let lock_wait_started = std::time::Instant::now();
-        let Some(_publication) = store.vault_publication_lock.try_lock() else {
-            return Ok(());
+        let _publication = if memory
+            && matches!(
+                boundary,
+                CheckpointBoundary::Statement | CheckpointBoundary::PostCommit
+            ) {
+            // Hard memory-pressure boundary with zero row/index locks held:
+            // wait briefly for an in-flight checkpoint instead of letting
+            // concurrent bulk-loading writers sprint past `resident_memory_bytes_max`
+            // into container OOM while another thread is already evicting segments.
+            let Some(guard) = store
+                .vault_publication_lock
+                .try_lock_for(std::time::Duration::from_secs(10))
+            else {
+                return Ok(());
+            };
+            guard
+        } else {
+            // Never wait while a caller may hold row/index locks or on volume-only
+            // triggers. If `outgrowing` is a first-publication trigger, dropping
+            // it without `mark_started()` records bounded busy backoff instead
+            // of a 30s lockout.
+            let Some(guard) = store.vault_publication_lock.try_lock() else {
+                return Ok(());
+            };
+            guard
         };
         let lock_wait_us = lock_wait_started.elapsed().as_micros() as u64;
         let lock_hold_started = std::time::Instant::now();
@@ -793,7 +852,24 @@ impl crate::RedDBRuntime {
         // every other writer for the whole table. One by memory pressure may
         // not: it is taken to make resident rows evictable, and a deferred
         // table keeps every changed row resident and its WAL uncut.
-        self.checkpoint_for_pressure(outgrowing.is_some())
+        let by_volume = outgrowing.is_some();
+        let result = self.checkpoint_for_pressure(by_volume);
+        drop(_publication);
+        drop(_outer_timing);
+        if result.is_ok() && (!by_volume || tight_memory_headroom) {
+            // Memory-pressure or tight-headroom checkpoint evicted resident
+            // segments to disk: refresh `SegmentArena` immediately so the next
+            // statement sees the reclaimed headroom, and nudge the allocator
+            // (`mi_collect` / `malloc_trim`) off-lock so freed arenas return to
+            // the OS cgroup without waiting for the 5 s background pressure timer.
+            self.refresh_memory_accounting();
+            let accounting = self.memory_accounting();
+            super::allocator_pressure::release_unused_pages_now(
+                accounting.total_used_bytes(),
+                accounting.budget().resolved_bytes,
+            );
+        }
+        result
     }
 
     fn checkpoint_for_pressure(&self, by_volume: bool) -> RedDBResult<()> {
@@ -865,6 +941,17 @@ impl crate::RedDBRuntime {
         } else {
             let paced = store.paced_primary_telemetry();
             let fp = store.first_publication_telemetry();
+            self.refresh_memory_accounting();
+            let accounting = self.memory_accounting();
+            let budget = accounting.budget().resolved_bytes;
+            if budget <= 512 * 1024 * 1024
+                || accounting.total_used_bytes() >= budget.saturating_sub(budget / 4)
+            {
+                super::allocator_pressure::release_unused_pages_now(
+                    accounting.total_used_bytes(),
+                    budget,
+                );
+            }
             tracing::info!(
                 target: "reddb::checkpoint",
                 elapsed_ms = started.elapsed().as_millis() as u64,
@@ -933,6 +1020,17 @@ impl crate::RedDBRuntime {
         } else {
             for handoff in &mut handoffs {
                 handoff.mark_completed();
+            }
+            self.refresh_memory_accounting();
+            let accounting = self.memory_accounting();
+            let budget = accounting.budget().resolved_bytes;
+            if budget <= 512 * 1024 * 1024
+                || accounting.total_used_bytes() >= budget.saturating_sub(budget / 4)
+            {
+                super::allocator_pressure::release_unused_pages_now(
+                    accounting.total_used_bytes(),
+                    budget,
+                );
             }
             let vd = store.volume_delta_telemetry();
             tracing::info!(
@@ -3294,6 +3392,139 @@ mod tests {
         assert_eq!(
             tenant0.result.records[0].get("c"),
             Some(&Value::Integer(56_000 / 32))
+        );
+        reopened.graceful_shutdown(true).expect("shutdown reopened");
+    }
+
+    #[test]
+    fn b46b_tight_budget_concurrent_large_row_table_load_stays_bounded() {
+        fn payload_8k(seed: usize) -> String {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let mut x = (seed as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xBF58_476D_1CE4_E5B9;
+            let mut out = String::with_capacity(8192);
+            for _ in 0..512 {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let mut v = x;
+                for _ in 0..16 {
+                    out.push(HEX[(v & 0xF) as usize] as char);
+                    v >>= 4;
+                }
+            }
+            out
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("tight_table_8k.rdb");
+        // 64 MiB budget (`resident_max = 25.6 MiB`, threshold = `19.2 MiB`):
+        // 4 concurrent writers inserting 4,800 x 8 KiB incompressible rows (~38.4 MiB
+        // raw, > 1.5x resident_max) proves tight-headroom inline fallback + bounded
+        // memory-pressure waiting prevent concurrent writers from sprinting past
+        // `resident_memory_bytes_max`.
+        let budget = 64 * 1024 * 1024u64;
+        let mut options = RedDBOptions::persistent(&path)
+            .with_memory_budget(budget)
+            .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
+            .with_auto_checkpoint(0);
+        options.group_commit.window_us_override = Some(0);
+        let runtime = RedDBRuntime::with_options(options.clone()).expect("runtime");
+        runtime
+            .execute_query("CREATE TABLE big_rows (id INTEGER PRIMARY KEY, grp INTEGER, body TEXT)")
+            .expect("create big_rows");
+
+        let store = runtime.db().store();
+        let resident_max = store
+            .config()
+            .resident_memory_bytes_max
+            .expect("automatic disk residency active");
+        let peak_live_seg = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let workers = 4usize;
+        let batches_per_worker = 30usize;
+        let rows_per_batch = 40usize;
+        let mut handles = Vec::with_capacity(workers);
+        for w in 0..workers {
+            let rt = runtime.clone();
+            let st = std::sync::Arc::clone(&store);
+            let peak = std::sync::Arc::clone(&peak_live_seg);
+            handles.push(
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn(move || {
+                        let mut sql = String::with_capacity(rows_per_batch * 8300 + 128);
+                        for b in 0..batches_per_worker {
+                            sql.clear();
+                            sql.push_str("INSERT INTO big_rows (id, grp, body) VALUES ");
+                            for j in 0..rows_per_batch {
+                                if j > 0 {
+                                    sql.push(',');
+                                }
+                                let id = w * batches_per_worker * rows_per_batch
+                                    + b * rows_per_batch
+                                    + j
+                                    + 1;
+                                let body = payload_8k(id);
+                                use std::fmt::Write as _;
+                                let _ = write!(&mut sql, "({id},{},'{body}')", id % 32);
+                            }
+                            rt.execute_query(&sql).expect("insert big_rows batch");
+                            peak.fetch_max(
+                                st.segment_memory_bytes(),
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                        }
+                    })
+                    .expect("spawn worker"),
+            );
+        }
+        for h in handles {
+            h.join().expect("join worker");
+        }
+
+        let mgr = store.get_collection("big_rows").expect("big_rows");
+        let peak_seg = peak_live_seg.load(std::sync::atomic::Ordering::Relaxed);
+        eprintln!(
+            "b46b tight_table_8k backed={} peak_live_seg_mib={:.2} resident_max_mib={:.2}",
+            mgr.has_backing(),
+            peak_seg as f64 / (1024.0 * 1024.0),
+            resident_max as f64 / (1024.0 * 1024.0),
+        );
+        assert!(
+            mgr.has_backing(),
+            "big_rows must page to disk under 64 MiB cap"
+        );
+        // Allow at most one in-flight batch per concurrent worker (4 x ~340 KiB = ~1.4 MiB)
+        // above `resident_max`, never a runaway multi-checkpoint spike.
+        let allowed_peak = resident_max + (workers as u64) * 2 * 1024 * 1024;
+        assert!(
+            peak_seg <= allowed_peak,
+            "concurrent 8 KiB table load exceeded bounded SegmentArena peak: peak={peak_seg}, allowed={allowed_peak}, resident_max={resident_max}"
+        );
+        drop(mgr);
+        drop(store);
+
+        runtime.checkpoint().expect("final checkpoint");
+        runtime.graceful_shutdown(true).expect("shutdown");
+        drop(runtime);
+
+        let scrub = crate::storage::compact::scrub_paged(&path).expect("scrub paged");
+        assert!(
+            scrub.trees.findings.is_empty(),
+            "scrub findings: {:?}",
+            scrub.trees.findings
+        );
+        assert!(scrub.assets_verified);
+        assert_eq!(scrub.unclassified_pages, 0);
+
+        let reopened = RedDBRuntime::with_options(options).expect("reopen");
+        let cnt = reopened
+            .execute_query("SELECT COUNT(*) AS c FROM big_rows")
+            .expect("count big_rows");
+        assert_eq!(
+            cnt.result.records[0].get("c"),
+            Some(&Value::Integer(
+                (workers * batches_per_worker * rows_per_batch) as i64
+            ))
         );
         reopened.graceful_shutdown(true).expect("shutdown reopened");
     }
