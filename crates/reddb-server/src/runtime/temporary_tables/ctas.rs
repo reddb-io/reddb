@@ -219,6 +219,7 @@ fn ctas_column(
         identity: None,
         generated: None,
         check: None,
+        masking: None,
         compress: None,
         unique: false,
         primary_key: false,

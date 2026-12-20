@@ -25,6 +25,7 @@ fn to_create_column_def(
         identity: None,
         generated: None,
         check: None,
+        masking: None,
         compress: column.compress,
         unique: column.unique,
         primary_key: column.primary_key,

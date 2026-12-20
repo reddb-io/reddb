@@ -312,6 +312,9 @@ impl RedDBRuntime {
                 .persist_metadata()
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
+        if let Some(saved_contract) = self.inner.db.snapshot().collection_contract(&query.name) {
+            self.sync_table_masking_from_contract(&saved_contract);
+        }
         if let Some((spec, mode, window_ms)) = parsed_durability {
             if matches!(mode, crate::api::DurabilityMode::Async) {
                 let effective_ms = window_ms.unwrap_or(1_000);
@@ -522,6 +525,9 @@ impl RedDBRuntime {
                 .snapshot()
                 .persist_metadata()
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        }
+        if let Some(saved_contract) = self.inner.db.snapshot().collection_contract(&query.name) {
+            self.sync_table_masking_from_contract(&saved_contract);
         }
         drop(_publication);
         self.invalidate_result_cache();
@@ -944,6 +950,7 @@ impl RedDBRuntime {
         }
 
         self.clear_dropped_rls_definitions(&query.name)?;
+        self.remove_table_masking(&query.name);
         if store.collection_async_window_ms(&query.name).is_some() {
             store.set_collection_async_window_ms(&query.name, None);
             let _ = store.try_set_config_tree(
@@ -1427,7 +1434,9 @@ impl RedDBRuntime {
                 }
                 | AlterOperation::SetColumnNotNull { column: name, .. }
                 | AlterOperation::SetColumnDefault { column: name, .. }
-                | AlterOperation::DropColumnDefault { column: name } => Some(name.as_str()),
+                | AlterOperation::DropColumnDefault { column: name }
+                | AlterOperation::SetColumnMasking { column: name, .. }
+                | AlterOperation::DropColumnMasking { column: name } => Some(name.as_str()),
                 _ => None,
             };
             if let Some(name) = checked_column {
@@ -1499,6 +1508,16 @@ impl RedDBRuntime {
                 }
                 AlterOperation::DropColumnDefault { column } => {
                     messages.push(format!("column '{}' default dropped", column));
+                }
+                AlterOperation::SetColumnMasking { column, masking } => {
+                    messages.push(format!(
+                        "column '{}' masking set to {}",
+                        column,
+                        masking.to_spec()
+                    ));
+                }
+                AlterOperation::DropColumnMasking { column } => {
+                    messages.push(format!("column '{}' masking dropped", column));
                 }
                 AlterOperation::AttachPartition { child, bound } => {
                     // Persist child → parent binding in red.config so the
@@ -1841,6 +1860,10 @@ impl RedDBRuntime {
                 .save_collection_contract(contract)
                 .map_err(|err| RedDBError::Internal(err.to_string()))?;
         }
+        if let Some(saved_contract) = self.inner.db.snapshot().collection_contract(&query.name) {
+            self.sync_table_masking_from_contract(&saved_contract);
+        }
+        self.invalidate_plan_cache();
         // Issue #301 — emit OperatorEvent when column schema changes on a
         // collection that has active event subscriptions, so operators know
         // downstream consumers may see a different payload shape.
@@ -3424,6 +3447,24 @@ fn apply_alter_operations_to_contract(
                         col_def.default = None;
                         col_def.metadata.remove("default_expression");
                     }
+                }
+            }
+            AlterOperation::SetColumnMasking { column, masking } => {
+                if let Some(declared) = contract
+                    .declared_columns
+                    .iter_mut()
+                    .find(|declared| declared.name == *column)
+                {
+                    declared.masking = Some(masking.clone());
+                }
+            }
+            AlterOperation::DropColumnMasking { column } => {
+                if let Some(declared) = contract
+                    .declared_columns
+                    .iter_mut()
+                    .find(|declared| declared.name == *column)
+                {
+                    declared.masking = None;
                 }
             }
             AlterOperation::AddColumn(column) => {

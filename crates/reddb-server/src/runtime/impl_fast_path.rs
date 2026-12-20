@@ -1167,6 +1167,7 @@ impl RedDBRuntime {
             || crate::runtime::function_budget::stored_function_active()
             || current_tenant().is_some()
             || current_auth_identity().is_some()
+            || super::execution_context::anonymous_request_active()
             || self.graph_insert_xid().is_some()
         {
             return false;
@@ -1505,6 +1506,7 @@ impl RedDBRuntime {
         raw_param: &Value,
     ) -> Option<RedDBResult<RuntimeQueryResult>> {
         if self.is_rls_enabled(&plan.table)
+            || self.has_active_masking_for(&plan.table)
             || plan.has_explicit_retention
             || !plan.manager.metadata_expiry_projection_ready()
             || plan.manager.scheduled_metadata_expiry_count() != 0
@@ -1807,6 +1809,7 @@ impl RedDBRuntime {
             return None;
         }
         if self.is_rls_enabled(&plan.table)
+            || self.has_active_masking_for(&plan.table)
             || self
                 .inner
                 .db
@@ -2385,6 +2388,7 @@ impl RedDBRuntime {
         params: &[Value],
     ) -> Option<RedDBResult<RuntimeQueryResult>> {
         if self.is_rls_enabled(&plan.table)
+            || self.has_active_masking_for(&plan.table)
             || self
                 .inner
                 .db
@@ -2852,7 +2856,10 @@ impl RedDBRuntime {
         query: &str,
     ) -> Option<RedDBResult<RuntimeQueryResult>> {
         // Budgeted reads use the normal typed execution path and checkpoints.
-        if self.resource_limits().read_execution_limits_enabled() {
+        if self.resource_limits().read_execution_limits_enabled()
+            || (self.has_masked_tables()
+                && !super::execution_context::current_caller_is_privileged())
+        {
             return None;
         }
         // Pattern: "SELECT * FROM <table> WHERE _entity_id = <id>"

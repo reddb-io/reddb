@@ -1103,7 +1103,11 @@ fn declared_column_contract_json_value(
             .map(serde_json::Value::String)
             .unwrap_or(serde_json::Value::Null),
     );
-    for (name, expression) in [("generated", &column.generated), ("check", &column.check)] {
+    for (name, expression) in [
+        ("generated", &column.generated),
+        ("check", &column.check),
+        ("masking", &column.masking),
+    ] {
         if let Some(source) = expression {
             object.insert(name.to_string(), serde_json::Value::String(source.clone()));
         }
@@ -1150,6 +1154,7 @@ fn declared_column_contract_from_json_value(
         default: optional_string_field(object, "default")?,
         generated: optional_string_field(object, "generated")?,
         check: optional_string_field(object, "check")?,
+        masking: optional_string_field(object, "masking")?,
         compress: optional_u8_field(object, "compress")?,
         unique: json_bool_required(object, "unique")?,
         primary_key: json_bool_required(object, "primary_key")?,

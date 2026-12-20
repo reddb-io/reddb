@@ -128,7 +128,16 @@ pub(super) fn indexed_table_records(
     let accepted_count = std::cell::Cell::new(0usize);
     let mut consume_visible = |position, entity: &UnifiedEntity| -> RedDBResult<bool> {
         crate::runtime::function_budget::charge(1)?;
-        if !db.entity_visible_at_read(table, entity) || !matches(entity)? {
+        if !db.entity_visible_at_read(table, entity) {
+            return Ok(true);
+        }
+        let masked_entity = crate::runtime::masking::mask_entity_ref(
+            table,
+            entity,
+            schema.as_deref().map(Vec::as_slice),
+        );
+        let entity = masked_entity.as_ref();
+        if !matches(entity)? {
             return Ok(true);
         }
         let record = match (&entity.data, columns.is_empty()) {
@@ -427,6 +436,11 @@ fn execute_geo_candidate_scan(
             let hydrated = super::super::impl_timeseries::hydrate_timeseries_entity_ref(
                 hydrate_store.as_ref(),
                 entity,
+            );
+            let hydrated = crate::runtime::masking::mask_entity_cow(
+                table_name,
+                hydrated,
+                manager.column_schema().as_deref().map(Vec::as_slice),
             );
             let Some(record) = runtime_table_record_from_entity(hydrated.into_owned()) else {
                 return true;
@@ -1220,6 +1234,15 @@ fn execute_runtime_canonical_table_query_inner(
             let entity =
                 resolve_table_row_by_logical_id(db, &query.table, EntityId::new(entity_id))?;
             if let Some(entity) = entity {
+                let fallback_schema = db
+                    .store()
+                    .get_collection(&query.table)
+                    .and_then(|m| m.column_schema());
+                let entity = crate::runtime::masking::mask_entity_owned(
+                    &query.table,
+                    entity,
+                    fallback_schema.as_deref().map(Vec::as_slice),
+                );
                 return Ok(
                     super::super::record_search::runtime_table_record_lean_in_collection(
                         entity,
@@ -1245,6 +1268,18 @@ fn execute_runtime_canonical_table_query_inner(
         }
     }
 
+    let filter_touches_masked = effective_filter.as_ref().is_some_and(|filter| {
+        crate::runtime::masking::filter_references_masked_column(
+            &query.table,
+            query.alias.as_deref(),
+            filter,
+        )
+    });
+    let index_store = if filter_touches_masked {
+        None
+    } else {
+        index_store
+    };
     let requires_mvcc_index_fallback =
         crate::runtime::impl_core::current_snapshot_requires_index_fallback();
 
@@ -2189,10 +2224,12 @@ fn execute_runtime_canonical_table_query_inner(
         };
 
         // Bloom filter: extract PK key for segment pruning
-        let bloom_key = extract_bloom_key_for_pk(filter);
-        if let Some(ref key) = bloom_key {
-            if !manager.bloom_may_contain_key(key) {
-                return Ok(Vec::new());
+        if !filter_touches_masked {
+            let bloom_key = extract_bloom_key_for_pk(filter);
+            if let Some(ref key) = bloom_key {
+                if !manager.bloom_may_contain_key(key) {
+                    return Ok(Vec::new());
+                }
             }
         }
 
@@ -2209,8 +2246,10 @@ fn execute_runtime_canonical_table_query_inner(
             reddb_types::Value,
             crate::storage::unified::segment::ZoneColPredKind,
         )> = Vec::new();
-        if let Some(filter) = residual_filter.as_ref() {
-            extract_zone_predicates(filter, &mut zone_raw);
+        if !filter_touches_masked {
+            if let Some(filter) = residual_filter.as_ref() {
+                extract_zone_predicates(filter, &mut zone_raw);
+            }
         }
         // Reconstruct lifetime-bound ZoneColPred refs from the owned Vec.
         let zone_preds: Vec<(&str, crate::storage::unified::segment::ZoneColPred<'_>)> = zone_raw
@@ -2306,6 +2345,7 @@ fn execute_runtime_canonical_table_query_inner(
         });
         let use_parallel = !manager.has_backing()
             && !crate::runtime::function_budget::stored_function_active()
+            && !crate::runtime::masking::active_table_has_masking(table_name)
             && !filter_requires_statement_context
             && explicit_limit.is_none()
             && entity_count >= crate::storage::query::executors::parallel_scan::MIN_PARALLEL_ROWS;
@@ -2412,7 +2452,10 @@ fn execute_runtime_canonical_table_query_inner(
         } else {
             let scan_stats = crate::runtime::function_budget::try_scan_result(
                 |mut visit| {
-                    if time_filter.is_none() && tag_series_candidates.is_none() {
+                    if !filter_touches_masked
+                        && time_filter.is_none()
+                        && tag_series_candidates.is_none()
+                    {
                         if let Some(doc_filter) = residual_filter.as_ref() {
                             if crate::storage::doc_bitmap_cache::try_scan_document_collection_with_bitmap(
                                 db,
@@ -2462,6 +2505,11 @@ fn execute_runtime_canonical_table_query_inner(
                     let hydrated = super::super::impl_timeseries::hydrate_timeseries_entity_ref(
                         hydrate_store.as_ref(),
                         entity,
+                    );
+                    let hydrated = crate::runtime::masking::mask_entity_cow(
+                        table_name,
+                        hydrated,
+                        schema_arc.as_deref().map(Vec::as_slice),
                     );
                     if optional_compiled_entity_filter_matches(
                         db,
@@ -2955,6 +3003,15 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                     EntityId::new(entity_id),
                 )?;
                 if let Some(entity) = entity {
+                    let fallback_schema = db
+                        .store()
+                        .get_collection(&context.query.table)
+                        .and_then(|m| m.column_schema());
+                    let entity = crate::runtime::masking::mask_entity_owned(
+                        &context.query.table,
+                        entity,
+                        fallback_schema.as_deref().map(Vec::as_slice),
+                    );
                     return Ok(
                         super::super::record_search::runtime_table_record_lean_in_collection(
                             entity,
@@ -3052,9 +3109,16 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                 let time_filter = hypertable.as_ref().and_then(|spec| {
                     super::helpers::sealed_time_filter(spec, context.query, filter)
                 });
+                let filter_touches_masked =
+                    crate::runtime::masking::filter_references_masked_column(
+                        table_name,
+                        Some(table_alias),
+                        filter,
+                    );
                 crate::runtime::function_budget::try_scan_result(
             |mut visit| {
-                if time_filter.is_none()
+                if !filter_touches_masked
+                    && time_filter.is_none()
                     && crate::storage::doc_bitmap_cache::try_scan_document_collection_with_bitmap(
                         db,
                         &manager,
@@ -3079,6 +3143,12 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                     if !db.entity_visible_at_read(&context.query.table, entity) {
                         return Ok(true);
                     }
+                    let masked_entity = crate::runtime::masking::mask_entity_ref(
+                        table_name,
+                        entity,
+                        schema_arc.as_deref().map(Vec::as_slice),
+                    );
+                    let entity = masked_entity.as_ref();
                     if compiled_entity_filter_matches(
                         db,
                         &compiled,
@@ -3158,6 +3228,15 @@ impl reddb_engine::query::runtime::table_plan::TablePlanHost for RuntimeTablePla
                     EntityId::new(entity_id),
                 )?;
                 if let Some(entity) = entity {
+                    let fallback_schema = db
+                        .store()
+                        .get_collection(&context.query.table)
+                        .and_then(|m| m.column_schema());
+                    let entity = crate::runtime::masking::mask_entity_owned(
+                        &context.query.table,
+                        entity,
+                        fallback_schema.as_deref().map(Vec::as_slice),
+                    );
                     return Ok(Some(
                         super::super::record_search::runtime_table_record_lean_in_collection(
                             entity,

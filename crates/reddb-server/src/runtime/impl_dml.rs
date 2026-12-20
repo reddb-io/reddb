@@ -2986,6 +2986,10 @@ impl RedDBRuntime {
             }
 
             response.result = build_returning_result(&items, &snapshots, None);
+            crate::runtime::masking::mask_records_for_table(
+                &effective_query.table,
+                &mut response.result.records,
+            );
             response.engine = "runtime-dml-returning";
             return Ok(response);
         }
@@ -4362,6 +4366,10 @@ impl RedDBRuntime {
                 .collect();
             response.engine = "runtime-dml-returning";
             response.result = build_returning_result(items, &snapshots, None);
+            crate::runtime::masking::mask_records_for_table(
+                &query.table,
+                &mut response.result.records,
+            );
         }
         Ok(response)
     }

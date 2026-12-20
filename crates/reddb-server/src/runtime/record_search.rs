@@ -71,6 +71,7 @@ pub(super) fn scan_runtime_table_source_records_limited(
     use crate::storage::query::executors::parallel_scan::MIN_PARALLEL_ROWS;
     let entity_count = manager.count();
     let go_parallel = !crate::runtime::function_budget::stored_function_active()
+        && !crate::runtime::masking::active_table_has_masking(table)
         && entity_count >= MIN_PARALLEL_ROWS;
     if go_parallel {
         let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
@@ -199,6 +200,7 @@ pub(super) fn scan_runtime_table_source_records_matching(
             if let Some(mut record) =
                 runtime_table_record_from_entity_ref_with_schema(&hydrated, schema.as_ref())
             {
+                crate::runtime::masking::mask_record_in_place(table, &mut record);
                 set_source_collection(&mut record, table);
                 if !matches(&record)? {
                     return Ok(true);
@@ -265,6 +267,7 @@ pub(super) fn scan_runtime_universal_source_records_limited(
                         entity,
                     );
                     if let Some(mut record) = runtime_any_record_from_entity_ref(&hydrated) {
+                        crate::runtime::masking::mask_record_in_place(collection, &mut record);
                         set_source_collection(&mut record, collection);
                         records.push(record);
                     }
@@ -288,6 +291,7 @@ pub(super) fn scan_runtime_universal_source_records_limited(
                 &entity,
             );
             let mut record = runtime_any_record_from_entity(hydrated)?;
+            crate::runtime::masking::mask_record_in_place(&collection, &mut record);
             set_source_collection(&mut record, &collection);
             Some(record)
         })
@@ -322,6 +326,7 @@ pub(crate) fn stream_runtime_table_source_scan(
         .ok_or_else(|| RedDBError::NotFound(table.to_string()))?;
     let schema = manager.column_schema();
     let table_name = table.to_string();
+    let table_mask = crate::runtime::masking::active_plan_for_table(&table_name);
 
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
     if manager.has_backing() && !crate::runtime::function_budget::active() {
@@ -333,6 +338,7 @@ pub(crate) fn stream_runtime_table_source_scan(
         if let Some(cursor) = cursor {
             let schema = schema.clone();
             let table = table_name.clone();
+            let table_mask = table_mask.clone();
             let policy = db
                 .collection_contract_arc(&table)
                 .filter(|contract| contract.retention_column.is_some());
@@ -365,6 +371,9 @@ pub(crate) fn stream_runtime_table_source_scan(
                 );
                 let mut record =
                     runtime_table_record_from_entity_ref_with_schema(&hydrated, schema.as_ref())?;
+                if let Some(mask) = table_mask.as_deref() {
+                    mask.mask_record(&mut record);
+                }
                 set_source_collection(&mut record, &table);
                 Some(Ok(record))
             });
@@ -421,6 +430,7 @@ pub(crate) fn stream_runtime_table_source_scan(
 
     let map_schema = schema.clone();
     let map_table = table_name.clone();
+    let map_mask = table_mask.clone();
     let hydrate_store = db.store();
     let source = entities.into_iter().filter_map(move |entity| {
         let hydrated = crate::runtime::impl_timeseries::hydrate_timeseries_entity(
@@ -429,6 +439,9 @@ pub(crate) fn stream_runtime_table_source_scan(
         );
         let mut record =
             runtime_table_record_from_entity_ref_with_schema(&hydrated, map_schema.as_ref())?;
+        if let Some(mask) = map_mask.as_deref() {
+            mask.mask_record(&mut record);
+        }
         set_source_collection(&mut record, &map_table);
         Some(Ok(record))
     });

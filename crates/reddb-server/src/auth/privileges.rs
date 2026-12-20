@@ -60,6 +60,8 @@ pub enum Action {
     Execute,
     /// USAGE on a schema or sequence.
     Usage,
+    /// Dynamic PII unmask privilege (explicit only; never implied by `ALL`).
+    Unmask,
     /// All privileges (PG `ALL [PRIVILEGES]`).
     All,
 }
@@ -77,6 +79,7 @@ impl Action {
             "REFERENCES" => Some(Self::References),
             "EXECUTE" => Some(Self::Execute),
             "USAGE" => Some(Self::Usage),
+            "UNMASK" => Some(Self::Unmask),
             "ALL" => Some(Self::All),
             _ => None,
         }
@@ -92,6 +95,7 @@ impl Action {
             Self::References => "REFERENCES",
             Self::Execute => "EXECUTE",
             Self::Usage => "USAGE",
+            Self::Unmask => "UNMASK",
             Self::All => "ALL",
         }
     }
@@ -232,7 +236,7 @@ impl Grant {
     }
 
     /// True iff this grant authorises `action` on `resource` for the
-    /// given `tenant`.
+    /// given `tenant`. `Action::All` never implies `Action::Unmask`.
     pub fn authorises(&self, action: Action, resource: &Resource, tenant: Option<&str>) -> bool {
         if self.tenant.as_deref() != tenant {
             return false;
@@ -240,7 +244,29 @@ impl Grant {
         if !self.resource.covers(resource) {
             return false;
         }
+        if action == Action::Unmask {
+            return self.actions.contains(&Action::Unmask);
+        }
         self.actions.contains(&action) || self.actions.contains(&Action::All)
+    }
+
+    /// True iff this grant authorises `action` on `column` of `resource`
+    /// for the given `tenant`. Unscoped grants (`columns: None`) cover every
+    /// column; column-scoped grants match case-insensitively.
+    pub fn authorises_column(
+        &self,
+        action: Action,
+        resource: &Resource,
+        column: &str,
+        tenant: Option<&str>,
+    ) -> bool {
+        if !self.authorises(action, resource, tenant) {
+            return false;
+        }
+        match &self.columns {
+            None => true,
+            Some(cols) => cols.iter().any(|c| c.eq_ignore_ascii_case(column)),
+        }
     }
 }
 
@@ -341,32 +367,40 @@ pub fn check_grant(
         return Ok(());
     }
 
-    // 2. Legacy fallback: when no grants are configured anywhere, defer
-    //    to the role-wide rule so an upgraded instance keeps working.
-    let no_grants_at_all = grants.user_grants.is_empty() && grants.public_grants.is_empty();
-    if no_grants_at_all {
-        let allowed = match action {
-            Action::Select | Action::Usage | Action::Execute => ctx.effective_role >= Role::Read,
-            Action::Insert | Action::Update | Action::Delete | Action::Truncate => {
-                ctx.effective_role >= Role::Write
-            }
-            Action::References => ctx.effective_role >= Role::Read,
-            // ALL only makes sense for Admin, which already returned above.
-            Action::All => false,
-        };
-        return if allowed {
-            Ok(())
-        } else {
-            Err(AuthzError::PermissionDenied {
-                action,
-                resource: resource.clone(),
-                principal: ctx.principal.to_string(),
-            })
-        };
+    // 2. Legacy fallback: when no non-UNMASK access grants are configured
+    //    anywhere, defer standard DML actions to the role-wide rule so an
+    //    upgraded instance keeps working (and granting UNMASK alone never
+    //    breaks legacy Read/Write access). UNMASK itself never falls back.
+    if action != Action::Unmask {
+        let has_access_grant = |g: &Grant| g.actions.iter().any(|a| *a != Action::Unmask);
+        let no_access_grants = !grants.user_grants.iter().any(has_access_grant)
+            && !grants.public_grants.iter().any(has_access_grant);
+        if no_access_grants {
+            let allowed = match action {
+                Action::Select | Action::Usage | Action::Execute => {
+                    ctx.effective_role >= Role::Read
+                }
+                Action::Insert | Action::Update | Action::Delete | Action::Truncate => {
+                    ctx.effective_role >= Role::Write
+                }
+                Action::References => ctx.effective_role >= Role::Read,
+                // ALL / UNMASK only apply to Admin (returned above) or explicit grants.
+                Action::All | Action::Unmask => false,
+            };
+            return if allowed {
+                Ok(())
+            } else {
+                Err(AuthzError::PermissionDenied {
+                    action,
+                    resource: resource.clone(),
+                    principal: ctx.principal.to_string(),
+                })
+            };
+        }
     }
 
     // 3. Walk per-user grants, then PUBLIC grants. First match wins.
-    let scan = |g: &Grant| g.authorises(action, resource, ctx.tenant);
+    let scan = |g: &Grant| g.columns.is_none() && g.authorises(action, resource, ctx.tenant);
     if grants.user_grants.iter().any(scan) || grants.public_grants.iter().any(scan) {
         return Ok(());
     }
@@ -397,6 +431,9 @@ impl PermissionCache {
     pub fn build(user_grants: &[Grant], public_grants: &[Grant]) -> Self {
         let mut entries: HashMap<(Resource, Action), ()> = HashMap::new();
         for g in user_grants.iter().chain(public_grants.iter()) {
+            if g.columns.is_some() {
+                continue;
+            }
             for a in concrete_actions(&g.actions) {
                 entries.insert((g.resource.clone(), a), ());
             }
@@ -683,5 +720,49 @@ mod tests {
             &view
         )
         .is_ok());
+    }
+
+    #[test]
+    fn unmask_is_explicit_and_supports_column_scoping() {
+        let mut all_actions = BTreeSet::new();
+        all_actions.insert(Action::All);
+        let grant_all = Grant {
+            principal: GrantPrincipal::User(UserId::platform("alice")),
+            resource: t("users"),
+            actions: all_actions,
+            with_grant_option: false,
+            granted_by: "admin".into(),
+            granted_at: 0,
+            tenant: None,
+            columns: None,
+        };
+        assert!(!grant_all.authorises(Action::Unmask, &t("users"), None));
+        assert!(!grant_all.authorises_column(Action::Unmask, &t("users"), "email", None));
+
+        let mut col_unmask = grant_for("alice", t("users"), Action::Unmask);
+        col_unmask.columns = Some(vec!["email".into()]);
+        assert!(col_unmask.authorises_column(Action::Unmask, &t("users"), "EMAIL", None));
+        assert!(!col_unmask.authorises_column(Action::Unmask, &t("users"), "ssn", None));
+
+        // An UNMASK-only grant must not break legacy Role::Read SELECT fallback.
+        let view = GrantsView {
+            user_grants: std::slice::from_ref(&col_unmask),
+            public_grants: &[],
+        };
+        assert!(check_grant(
+            &ctx("alice", Role::Read),
+            Action::Select,
+            &t("users"),
+            &view
+        )
+        .is_ok());
+        // Column-scoped UNMASK does not grant table-wide UNMASK.
+        assert!(check_grant(
+            &ctx("alice", Role::Read),
+            Action::Unmask,
+            &t("users"),
+            &view
+        )
+        .is_err());
     }
 }

@@ -442,6 +442,10 @@ pub fn declared_column_contract_to_persisted(
             .check
             .as_ref()
             .map(|expression| expression.source().to_string()),
+        masking: column
+            .masking
+            .as_ref()
+            .map(reddb_types::catalog::ColumnMaskingFunction::to_spec),
         compress: column.compress,
         unique: column.unique,
         primary_key: column.primary_key,
@@ -474,6 +478,12 @@ pub fn declared_column_contract_from_persisted(
         check: column
             .check
             .map(reddb_rql::schema_expression::SchemaExpression::parse)
+            .transpose()
+            .map_err(invalid_data)?,
+        masking: column
+            .masking
+            .as_deref()
+            .map(reddb_types::catalog::ColumnMaskingFunction::from_spec)
             .transpose()
             .map_err(invalid_data)?,
         compress: column.compress,

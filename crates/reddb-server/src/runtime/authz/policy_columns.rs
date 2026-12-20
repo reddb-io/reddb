@@ -43,12 +43,15 @@ pub(crate) fn grant_to_iam_policy(
 
     // Compile actions — fall back to `*` only when the grant included
     // `Action::All`. Map every other action keyword to its lowercase
-    // form so it lines up with the kernel's allowlist.
+    // form so it lines up with the kernel's allowlist. `Action::Unmask` is
+    // evaluated directly against the ACL store and must not synthesize a
+    // deny-by-default IAM policy.
     let action_patterns: Vec<ActionPattern> = if actions.contains(&Action::All) {
         vec![ActionPattern::Wildcard]
     } else {
         actions
             .iter()
+            .filter(|a| **a != Action::Unmask)
             .map(|a| compile_action(&a.as_str().to_ascii_lowercase()))
             .collect()
     };
@@ -138,6 +141,7 @@ pub(crate) fn legacy_action_to_iam(action: crate::auth::privileges::Action) -> &
         Action::References => "references",
         Action::Execute => "execute",
         Action::Usage => "usage",
+        Action::Unmask => "unmask",
         Action::All => "*",
     }
 }

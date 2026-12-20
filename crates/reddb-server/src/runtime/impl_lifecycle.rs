@@ -706,6 +706,8 @@ impl RedDBRuntime {
                 rls_enabled_tables: parking_lot::RwLock::new(HashSet::new()),
                 rls_enabled_count: std::sync::atomic::AtomicUsize::new(0),
                 rls_requires_policy: parking_lot::RwLock::new(HashSet::new()),
+                masked_tables: parking_lot::RwLock::new(HashMap::new()),
+                masked_tables_count: std::sync::atomic::AtomicUsize::new(0),
                 foreign_tables: Arc::new(crate::storage::fdw::ForeignTableRegistry::with_builtins()),
                 pending_tombstones: parking_lot::RwLock::new(HashMap::new()),
                 pending_versioned_updates: parking_lot::RwLock::new(HashMap::new()),
@@ -1019,6 +1021,7 @@ impl RedDBRuntime {
             .store(restored_cdc_lsn, std::sync::atomic::Ordering::Release);
         runtime.rehydrate_snapshot_xid_floor()?;
         runtime.rehydrate_vcs_snapshot_pins()?;
+        runtime.hydrate_table_masking_from_contracts();
         assert!(runtime
             .inner
             .db

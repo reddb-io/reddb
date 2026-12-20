@@ -3344,6 +3344,32 @@ impl AuthStore {
         with_grant_option: bool,
         tenant: Option<String>,
     ) -> Result<(), AuthError> {
+        self.grant_with_columns(
+            granter,
+            granter_role,
+            principal,
+            resource,
+            actions,
+            with_grant_option,
+            tenant,
+            None,
+        )
+    }
+
+    /// Persist a table-wide or column-scoped grant (e.g.
+    /// `GRANT UNMASK (email) ON TABLE users TO analyst`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn grant_with_columns(
+        &self,
+        granter: &UserId,
+        granter_role: Role,
+        principal: GrantPrincipal,
+        resource: Resource,
+        actions: Vec<Action>,
+        with_grant_option: bool,
+        tenant: Option<String>,
+        columns: Option<Vec<String>>,
+    ) -> Result<(), AuthError> {
         if granter_role != Role::Admin {
             return Err(AuthError::Forbidden(format!(
                 "GRANT requires Admin role; granter `{}` has `{:?}`",
@@ -3365,6 +3391,18 @@ impl AuthStore {
         for a in actions {
             actions_set.insert(a);
         }
+        let normalized_columns = columns.and_then(|cols| {
+            let cleaned: Vec<String> = cols
+                .into_iter()
+                .map(|c| c.trim().to_string())
+                .filter(|c| !c.is_empty())
+                .collect();
+            if cleaned.is_empty() {
+                None
+            } else {
+                Some(cleaned)
+            }
+        });
         let g = Grant {
             principal: principal.clone(),
             resource,
@@ -3373,7 +3411,7 @@ impl AuthStore {
             granted_by: granter.to_string(),
             granted_at: now_ms(),
             tenant,
-            columns: None,
+            columns: normalized_columns,
         };
 
         match &principal {
@@ -3411,7 +3449,7 @@ impl AuthStore {
     }
 
     /// Drop matching grants from a principal. Returns the number of
-    /// grants removed.
+    /// grants removed or narrowed.
     pub fn revoke(
         &self,
         granter: &UserId,
@@ -3419,6 +3457,20 @@ impl AuthStore {
         principal: &GrantPrincipal,
         resource: &Resource,
         actions: &[Action],
+    ) -> Result<usize, AuthError> {
+        self.revoke_with_columns(granter, granter_role, principal, resource, actions, None)
+    }
+
+    /// Drop or narrow matching grants from a principal, honouring an optional
+    /// column list (e.g. `REVOKE UNMASK (email) ON TABLE users FROM analyst`).
+    pub fn revoke_with_columns(
+        &self,
+        granter: &UserId,
+        granter_role: Role,
+        principal: &GrantPrincipal,
+        resource: &Resource,
+        actions: &[Action],
+        columns: Option<&[String]>,
     ) -> Result<usize, AuthError> {
         if granter_role != Role::Admin {
             return Err(AuthError::Forbidden(format!(
@@ -3441,37 +3493,60 @@ impl AuthStore {
             }
         }
 
+        let revoke_cols = columns.filter(|cols| !cols.is_empty());
+        let apply_revoke = |list: &mut Vec<Grant>| -> usize {
+            let mut changed = 0usize;
+            let has_non_unmask = actions.iter().any(|a| *a != Action::Unmask);
+            list.retain_mut(|gr| {
+                if gr.resource != *resource {
+                    return true;
+                }
+                let action_matches = actions.iter().any(|a| gr.actions.contains(a))
+                    || (gr.actions.contains(&Action::All) && has_non_unmask);
+                if !action_matches {
+                    return true;
+                }
+                if let Some(cols_to_drop) = revoke_cols {
+                    if let Some(existing_cols) = gr.columns.as_mut() {
+                        let before_cols = existing_cols.len();
+                        existing_cols.retain(|c| {
+                            !cols_to_drop
+                                .iter()
+                                .any(|drop_col| drop_col.eq_ignore_ascii_case(c))
+                        });
+                        if existing_cols.len() < before_cols {
+                            changed += 1;
+                            if existing_cols.is_empty() {
+                                return false;
+                            }
+                        }
+                    }
+                    true
+                } else {
+                    changed += 1;
+                    false
+                }
+            });
+            changed
+        };
+
         let removed = match principal {
             GrantPrincipal::User(uid) => {
                 let mut g = self.grants.write().unwrap_or_else(|e| e.into_inner());
-                let before = g.get(uid).map(|v| v.len()).unwrap_or(0);
-                if let Some(list) = g.get_mut(uid) {
-                    list.retain(|gr| {
-                        !(gr.resource == *resource
-                            && (actions.iter().any(|a| gr.actions.contains(a))
-                                || (gr.actions.contains(&Action::All) && !actions.is_empty())))
-                    });
-                }
-                let after = g.get(uid).map(|v| v.len()).unwrap_or(0);
+                let changed = g.get_mut(uid).map(apply_revoke).unwrap_or(0);
                 drop(g);
                 self.invalidate_permission_cache(Some(uid));
-                before - after
+                changed
             }
             GrantPrincipal::Public => {
                 let mut p = self
                     .public_grants
                     .write()
                     .unwrap_or_else(|e| e.into_inner());
-                let before = p.len();
-                p.retain(|gr| {
-                    !(gr.resource == *resource
-                        && (actions.iter().any(|a| gr.actions.contains(a))
-                            || (gr.actions.contains(&Action::All) && !actions.is_empty())))
-                });
-                let after = p.len();
+                let changed = apply_revoke(&mut p);
                 drop(p);
                 self.invalidate_permission_cache(None);
-                before - after
+                changed
             }
             GrantPrincipal::Group(_) => 0,
         };
@@ -3493,6 +3568,53 @@ impl AuthStore {
             self.persist_acl_to_kv();
         }
         Ok(removed)
+    }
+
+    /// True when `principal` is allowed to read unmasked values for
+    /// `table.column`. `Role::Admin` always bypasses masking; otherwise an
+    /// explicit `GRANT UNMASK [(cols)]` covering the table/schema/database
+    /// (for the principal or `PUBLIC` in the same tenant) is required.
+    pub fn can_unmask_column(
+        &self,
+        principal: &UserId,
+        role: Role,
+        table: &str,
+        column: &str,
+    ) -> bool {
+        if role == Role::Admin {
+            return true;
+        }
+        let primary = Resource::table_from_name(table);
+        let default_schema = match &primary {
+            Resource::Table {
+                schema: None,
+                table: bare,
+            } => Some(Resource::Table {
+                schema: Some("public".to_string()),
+                table: bare.clone(),
+            }),
+            _ => None,
+        };
+        let tenant = principal.tenant.as_deref();
+        let covers = |g: &Grant| {
+            g.authorises_column(Action::Unmask, &primary, column, tenant)
+                || default_schema
+                    .as_ref()
+                    .is_some_and(|r| g.authorises_column(Action::Unmask, r, column, tenant))
+        };
+        if let Ok(map) = self.grants.read() {
+            if let Some(list) = map.get(principal) {
+                if list.iter().any(covers) {
+                    return true;
+                }
+            }
+        }
+        if let Ok(public_list) = self.public_grants.read() {
+            if public_list.iter().any(covers) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Compute the set of collection ids a given `(tenant, role)`
@@ -5772,15 +5894,31 @@ fn encode_grants_blob(grants: &[Grant]) -> String {
     let mut out = String::new();
     for g in grants {
         let actions: Vec<&str> = g.actions.iter().map(|a| a.as_str()).collect();
-        out.push_str(&format!(
-            "GRANT|{}|{}|{}|{}|{}|{}\n",
-            encode_resource(&g.resource),
-            actions.join(","),
-            g.with_grant_option,
-            g.tenant.as_deref().unwrap_or("*"),
-            g.granted_by,
-            g.granted_at,
-        ));
+        match &g.columns {
+            Some(cols) if !cols.is_empty() => {
+                out.push_str(&format!(
+                    "GRANT|{}|{}|{}|{}|{}|{}|{}\n",
+                    encode_resource(&g.resource),
+                    actions.join(","),
+                    g.with_grant_option,
+                    g.tenant.as_deref().unwrap_or("*"),
+                    g.granted_by,
+                    g.granted_at,
+                    cols.join(","),
+                ));
+            }
+            _ => {
+                out.push_str(&format!(
+                    "GRANT|{}|{}|{}|{}|{}|{}\n",
+                    encode_resource(&g.resource),
+                    actions.join(","),
+                    g.with_grant_option,
+                    g.tenant.as_deref().unwrap_or("*"),
+                    g.granted_by,
+                    g.granted_at,
+                ));
+            }
+        }
     }
     out
 }
@@ -5792,7 +5930,7 @@ fn decode_grants_blob(s: &str) -> Option<Vec<Grant>> {
             continue;
         }
         let parts: Vec<&str> = line.split('|').collect();
-        if parts.len() != 7 || parts[0] != "GRANT" {
+        if !(parts.len() == 7 || parts.len() == 8) || parts[0] != "GRANT" {
             return None;
         }
         let resource = decode_resource(parts[1])?;
@@ -5810,6 +5948,18 @@ fn decode_grants_blob(s: &str) -> Option<Vec<Grant>> {
         };
         let granted_by = parts[5].to_string();
         let granted_at: u128 = parts[6].parse().unwrap_or(0);
+        let columns = parts.get(7).and_then(|raw| {
+            let cols: Vec<String> = raw
+                .split(',')
+                .map(|c| c.trim().to_string())
+                .filter(|c| !c.is_empty() && c != "*")
+                .collect();
+            if cols.is_empty() {
+                None
+            } else {
+                Some(cols)
+            }
+        });
         out.push(Grant {
             // Principal field is reconstructed by the loader from the
             // storage-key prefix; default to `Public` here.
@@ -5820,7 +5970,7 @@ fn decode_grants_blob(s: &str) -> Option<Vec<Grant>> {
             granted_by,
             granted_at,
             tenant,
-            columns: None,
+            columns,
         });
     }
     Some(out)

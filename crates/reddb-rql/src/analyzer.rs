@@ -209,6 +209,7 @@ mod tests {
             enum_variants: Vec::new(),
             array_element: None,
             decimal_precision: None,
+            masking: None,
         }
     }
 

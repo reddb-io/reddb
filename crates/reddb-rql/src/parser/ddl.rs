@@ -1227,9 +1227,23 @@ impl<'a> Parser<'a> {
                         default,
                         default_current_timestamp,
                     })
+                } else if self.consume_ident_ci("MASKED")? {
+                    let masking = self.parse_column_masking_after_keyword()?;
+                    Ok(AlterOperation::SetColumnMasking { column, masking })
                 } else {
                     Err(ParseError::expected(
-                        vec!["DESCRIPTION", "NOT NULL", "DEFAULT"],
+                        vec!["DESCRIPTION", "NOT NULL", "DEFAULT", "MASKED"],
+                        self.peek(),
+                        self.position(),
+                    ))
+                }
+            } else if self.consume(&Token::Add)? {
+                if self.consume_ident_ci("MASKED")? {
+                    let masking = self.parse_column_masking_after_keyword()?;
+                    Ok(AlterOperation::SetColumnMasking { column, masking })
+                } else {
+                    Err(ParseError::expected(
+                        vec!["MASKED"],
                         self.peek(),
                         self.position(),
                     ))
@@ -1242,16 +1256,18 @@ impl<'a> Parser<'a> {
                     })
                 } else if self.consume(&Token::Default)? {
                     Ok(AlterOperation::DropColumnDefault { column })
+                } else if self.consume_ident_ci("MASKED")? {
+                    Ok(AlterOperation::DropColumnMasking { column })
                 } else {
                     Err(ParseError::expected(
-                        vec!["NOT NULL", "DEFAULT"],
+                        vec!["NOT NULL", "DEFAULT", "MASKED"],
                         self.peek(),
                         self.position(),
                     ))
                 }
             } else {
                 Err(ParseError::expected(
-                    vec!["SET", "DROP"],
+                    vec!["SET", "ADD", "DROP"],
                     self.peek(),
                     self.position(),
                 ))
@@ -1554,6 +1570,7 @@ impl<'a> Parser<'a> {
             enum_variants: sql_type.enum_variants().unwrap_or_default(),
             array_element: sql_type.array_element_type(),
             decimal_precision: sql_type.decimal_precision(),
+            masking: None,
         };
 
         // Parse modifiers in any order
@@ -1662,6 +1679,14 @@ impl<'a> Parser<'a> {
                     ));
                 }
                 def.check = Some(self.parse_schema_expression()?);
+            } else if self.consume_ident_ci("MASKED")? {
+                if def.masking.is_some() {
+                    return Err(ParseError::new(
+                        "duplicate MASKED WITH clause on column",
+                        self.position(),
+                    ));
+                }
+                def.masking = Some(self.parse_column_masking_after_keyword()?);
             } else {
                 break;
             }
@@ -1693,6 +1718,127 @@ impl<'a> Parser<'a> {
             ));
         }
         Ok(def)
+    }
+
+    /// Parse `WITH (FUNCTION = '...')` or concise RedDB shorthand (`WITH EMAIL`,
+    /// `WITH PARTIAL(0, '***-**-', 4)`, `WITH LAST(4)`, `WITH DEFAULT`, `WITH PHONE`,
+    /// `WITH HASH`, `WITH NULL`, `WITH REDACT`) after consuming `MASKED`.
+    fn parse_column_masking_after_keyword(
+        &mut self,
+    ) -> Result<reddb_types::catalog::ColumnMaskingFunction, ParseError> {
+        use reddb_types::catalog::ColumnMaskingFunction;
+
+        self.expect(Token::With)?;
+        if self.consume(&Token::LParen)? {
+            if !self.consume_ident_ci("FUNCTION")? {
+                return Err(ParseError::expected(
+                    vec!["FUNCTION"],
+                    self.peek(),
+                    self.position(),
+                ));
+            }
+            self.expect(Token::Eq)?;
+            let spec = self.parse_string()?;
+            self.expect(Token::RParen)?;
+            return ColumnMaskingFunction::from_spec(&spec)
+                .map_err(|err| ParseError::new(err, self.position()));
+        }
+
+        if self.consume(&Token::Default)? {
+            if self.consume(&Token::LParen)? {
+                self.expect(Token::RParen)?;
+            }
+            return Ok(ColumnMaskingFunction::Default);
+        }
+        if self.consume(&Token::Null)? {
+            if self.consume(&Token::LParen)? {
+                self.expect(Token::RParen)?;
+            }
+            return Ok(ColumnMaskingFunction::Nullify);
+        }
+        if self.consume(&Token::Hash)? {
+            if self.consume(&Token::LParen)? {
+                self.expect(Token::RParen)?;
+            }
+            return Ok(ColumnMaskingFunction::Hash);
+        }
+        if self.consume(&Token::Last)? {
+            self.expect(Token::LParen)?;
+            let n = self.parse_integer()?;
+            self.expect(Token::RParen)?;
+            if !(1..=64).contains(&n) {
+                return Err(ParseError::new(
+                    format!("LAST(n) length must be in 1..=64, got {n}"),
+                    self.position(),
+                ));
+            }
+            return Ok(ColumnMaskingFunction::Last(n as u16));
+        }
+        if self.consume_ident_ci("EMAIL")? {
+            if self.consume(&Token::LParen)? {
+                self.expect(Token::RParen)?;
+            }
+            return Ok(ColumnMaskingFunction::Email);
+        }
+        if self.consume_ident_ci("PHONE")? {
+            if self.consume(&Token::LParen)? {
+                self.expect(Token::RParen)?;
+            }
+            return Ok(ColumnMaskingFunction::Phone);
+        }
+        if self.consume_ident_ci("REDACT")? {
+            if self.consume(&Token::LParen)? {
+                self.expect(Token::RParen)?;
+            }
+            return Ok(ColumnMaskingFunction::Redact);
+        }
+        if self.consume_ident_ci("NULLIFY")? {
+            if self.consume(&Token::LParen)? {
+                self.expect(Token::RParen)?;
+            }
+            return Ok(ColumnMaskingFunction::Nullify);
+        }
+        if self.consume_ident_ci("PARTIAL")? {
+            self.expect(Token::LParen)?;
+            let prefix = self.parse_integer()?;
+            self.expect(Token::Comma)?;
+            let padding = self.parse_string()?;
+            self.expect(Token::Comma)?;
+            let suffix = self.parse_integer()?;
+            self.expect(Token::RParen)?;
+            if !(0..=64).contains(&prefix) || !(0..=64).contains(&suffix) {
+                return Err(ParseError::new(
+                    "PARTIAL prefix and suffix lengths must be in 0..=64",
+                    self.position(),
+                ));
+            }
+            if padding.len() > 128 {
+                return Err(ParseError::new(
+                    "PARTIAL padding cannot exceed 128 bytes",
+                    self.position(),
+                ));
+            }
+            return Ok(ColumnMaskingFunction::Partial {
+                prefix: prefix as u16,
+                padding,
+                suffix: suffix as u16,
+            });
+        }
+        Err(ParseError::expected(
+            vec![
+                "(FUNCTION = '...')",
+                "DEFAULT",
+                "EMAIL",
+                "PHONE",
+                "PARTIAL",
+                "LAST",
+                "HASH",
+                "NULL",
+                "REDACT",
+            ],
+            self.peek(),
+            self.position(),
+        ))
     }
 
     fn parse_description(&mut self) -> Result<String, ParseError> {
@@ -3146,6 +3292,115 @@ mod tests {
         assert!(matches!(
             alter.operations[4],
             AlterOperation::SetSchemaMode(SchemaMode::SemiStructured)
+        ));
+    }
+
+    #[test]
+    fn parse_dynamic_pii_masking_create_and_alter_table() {
+        use reddb_types::catalog::ColumnMaskingFunction;
+
+        let QueryExpr::CreateTable(create) = crate::parser::parse(
+            "CREATE TABLE users (\
+                id INT PRIMARY KEY, \
+                email TEXT MASKED WITH (FUNCTION = 'email()'), \
+                phone TEXT MASKED WITH PHONE, \
+                ssn TEXT MASKED WITH (FUNCTION = 'partial(0, \"***-**-\", 4)'), \
+                card TEXT MASKED WITH LAST(4), \
+                token TEXT MASKED WITH HASH, \
+                secret TEXT MASKED WITH DEFAULT, \
+                note TEXT MASKED WITH NULL, \
+                bio TEXT MASKED WITH REDACT, \
+                code TEXT MASKED WITH PARTIAL(2, '***', 2)\
+            )",
+        )
+        .expect("parse create table with masking")
+        .query
+        else {
+            panic!("expected CreateTable");
+        };
+
+        assert_eq!(create.columns[0].masking, None);
+        assert_eq!(
+            create.columns[1].masking,
+            Some(ColumnMaskingFunction::Email)
+        );
+        assert_eq!(
+            create.columns[2].masking,
+            Some(ColumnMaskingFunction::Phone)
+        );
+        assert_eq!(
+            create.columns[3].masking,
+            Some(ColumnMaskingFunction::Partial {
+                prefix: 0,
+                padding: "***-**-".to_string(),
+                suffix: 4,
+            })
+        );
+        assert_eq!(
+            create.columns[4].masking,
+            Some(ColumnMaskingFunction::Last(4))
+        );
+        assert_eq!(create.columns[5].masking, Some(ColumnMaskingFunction::Hash));
+        assert_eq!(
+            create.columns[6].masking,
+            Some(ColumnMaskingFunction::Default)
+        );
+        assert_eq!(
+            create.columns[7].masking,
+            Some(ColumnMaskingFunction::Nullify)
+        );
+        assert_eq!(
+            create.columns[8].masking,
+            Some(ColumnMaskingFunction::Redact)
+        );
+        assert_eq!(
+            create.columns[9].masking,
+            Some(ColumnMaskingFunction::Partial {
+                prefix: 2,
+                padding: "***".to_string(),
+                suffix: 2,
+            })
+        );
+
+        // Duplicate MASKED WITH on the same column fails cleanly.
+        assert!(crate::parser::parse(
+            "CREATE TABLE bad (email TEXT MASKED WITH EMAIL MASKED WITH HASH)"
+        )
+        .is_err());
+
+        // ALTER TABLE ADD/SET/DROP MASKED and ADD COLUMN ... MASKED WITH ...
+        let QueryExpr::AlterTable(alter) = crate::parser::parse(
+            "ALTER TABLE users \
+             ALTER COLUMN email ADD MASKED WITH (FUNCTION = 'email()'), \
+             ALTER COLUMN phone SET MASKED WITH LAST(4), \
+             ALTER COLUMN ssn DROP MASKED, \
+             ADD COLUMN backup_email TEXT MASKED WITH EMAIL",
+        )
+        .expect("parse alter table masking")
+        .query
+        else {
+            panic!("expected AlterTable");
+        };
+        assert_eq!(alter.operations.len(), 4);
+        assert!(matches!(
+            &alter.operations[0],
+            AlterOperation::SetColumnMasking { column, masking }
+                if column == "email" && *masking == ColumnMaskingFunction::Email
+        ));
+        assert!(matches!(
+            &alter.operations[1],
+            AlterOperation::SetColumnMasking { column, masking }
+                if column == "phone" && *masking == ColumnMaskingFunction::Last(4)
+        ));
+        assert!(matches!(
+            &alter.operations[2],
+            AlterOperation::DropColumnMasking { column } if column == "ssn"
+        ));
+        assert!(matches!(
+            &alter.operations[3],
+            AlterOperation::AddColumn(col)
+                if col.name == "backup_email"
+                    && col.masking == Some(ColumnMaskingFunction::Email)
         ));
     }
 }

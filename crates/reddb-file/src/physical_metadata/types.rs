@@ -301,6 +301,8 @@ pub struct PhysicalDeclaredColumnContract {
     pub generated: Option<String>,
     /// SQL CHECK: FALSE rejects, TRUE or NULL accepts.
     pub check: Option<String>,
+    /// Canonical dynamic PII masking specification (`email()`, `partial(...)`, etc.).
+    pub masking: Option<String>,
     pub compress: Option<u8>,
     pub unique: bool,
     pub primary_key: bool,
