@@ -40,7 +40,7 @@ select { font-family: inherit; }
 .top-actions { justify-self: end; gap: 1rem; white-space: nowrap; font-size: .88rem; }
 .repo-link { display: inline-grid; place-items: center; min-width: 2.75rem; min-height: 2.75rem; }
 .rail { position: sticky; z-index: 4; top: var(--top); height: calc(100dvh - var(--top) - var(--bar)); }
-nav.rail { width: var(--rail); display: flex; flex-direction: column; align-items: stretch; gap: .4rem; padding: 1rem .28rem; background: var(--subtle); border-right: 1px solid var(--line); }
+nav.rail { min-width: var(--rail); width: max-content; display: flex; flex-direction: column; align-items: stretch; gap: .4rem; padding: 1rem .28rem; background: var(--subtle); border-right: 1px solid var(--line); }
 .rail a { display: flex; align-items: center; justify-content: center; flex-direction: column; gap: .3rem; min-height: 3.8rem; border-radius: .45rem; color: var(--muted); font-size: .7rem; text-decoration: none; font-weight: 600; }
 /* Let the native rail size the column and stretch its shadow wrapper to the available height. */
 div.rail { display: grid; grid-template-rows: minmax(0, 1fr); width: max-content; }
@@ -123,7 +123,6 @@ footer { margin-top: 3rem; padding-top: 1rem; border-top: 1px solid var(--line);
   .article-toc { grid-area: 1 / 2 / 3 / 3; place-self: start end; position: sticky; top: calc(var(--top) + .5rem); z-index: 1; }
   .article-toc[open] { width: 100%; }
   .reader-pair { display: grid; grid-template-columns: var(--tracks); column-gap: var(--gutter); }
-  .reader-prose { max-width: 76ch; }
   .reader-examples pre { white-space: pre-wrap; overflow-wrap: anywhere; }
   .reader-examples { align-self: start; border-inline-start: 1px solid var(--line); padding-inline-start: 1rem; }
   body:has([data-explore][aria-expanded="true"]) :is(.reader-examples, .article-toc) { visibility: hidden; }

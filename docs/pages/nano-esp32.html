@@ -6,7 +6,7 @@
   <li>Connect <strong>B1</strong> to <strong>GND</strong> with a jumper. Press and release <strong>RST</strong>, then remove the jumper. The board is now in download mode.</li>
   <li>Choose the firmware, confirm the erase and click <strong>Install RedDB</strong>. Select the board’s USB serial port and keep it plugged in until verification finishes.</li>
 </ol>
-<aside id="nano" aria-label="Web Serial installer">
+<aside id="nano" data-theme="application" aria-label="Web Serial installer">
   <div class="nano-board">
     <svg viewBox="0 0 114 48" width="100" height="44" fill="none" aria-hidden="true">
       <rect x="6" y="1" width="107" height="46" rx="5" fill="#087477"/>
@@ -19,7 +19,7 @@
     <div><strong>ESP32-S3</strong><small>16 MiB flash · 8 MiB PSRAM</small></div>
   </div>
   <div class="nano-controls">
-    <label class="{{control:label}}" for="nano-version">Firmware version</label>
+    <label class="{{control:label}}" for="nano-version">Firmware</label>
     <select class="{{control:select}}" id="nano-version" disabled><option>Checking releases…</option></select>
     <label class="nano-confirm"><input id="nano-erase" type="checkbox" disabled> I have a Nano ESP32 and agree to erase its entire flash.</label>
     <button class="{{control:primary}}" id="nano-install" type="button" disabled>Install RedDB</button>

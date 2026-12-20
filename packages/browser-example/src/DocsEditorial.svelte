@@ -13,7 +13,7 @@
 
 <!-- Only checked-in guide content reaches this build-time renderer. -->
 {#if kind === 'prose'}
-  <Prose measure="full" class="reader-prose">{@html html}</Prose>
+  <Prose class="reader-prose">{@html html}</Prose>
 {:else if kind === 'callout'}
   <Callout {tone} {title}>{@html html}</Callout>
 {:else if kind === 'quote'}

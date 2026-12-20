@@ -2,15 +2,15 @@
 
 Edit the landing page and reader content in [pages/](pages/). The [site builder](../packages/docs-site/build.mjs) combines the templates with selected type and algorithm references from [legacy/](legacy/). The archive also supplies the contract matrices and the public `/llms.txt` reference.
 
-The [site assets](site/vendor/design-system/) and [native UI components](../packages/browser-example/vendor/docs-ds/) use the release pinned in the [design system manifest](../design-system.manifest.json). The landing uses spacious density. Only reader pages include the Developer Console and Explore data action. Reader pages default to comfortable density and these tools default to tiny density.
+The [site assets](site/vendor/design-system/) and [native UI components](../packages/browser-example/vendor/docs-ds/) use the release pinned in the [design system manifest](../design-system.manifest.json). The landing page and reader default to Comfortable. Articles use the design system's Marketing theme and the default reading width of its Prose component. Only reader pages include the Developer Console and Explore data action. These tools default to Tiny.
 
-The desktop reader uses the App Kit's labelled `SidebarRail` and resizable `SidebarPanel`. Both start at Comfortable. Use Quick preferences to compare Compact and Comfortable. The Kit controls item sizes, padding and the floating disclosure. The page reserves the panel's actual width and keeps static navigation as a fallback. On small screens, open Contents from `BottomNavigation`.
+The desktop reader uses the App Kit's labelled `SidebarRail` and resizable `SidebarPanel`. Both start at Comfortable. Use Quick preferences to compare Compact and Comfortable. Compact uses the `railWidth` prop to fit the longest section names. The kit controls item sizes, padding and the floating disclosure. The page reserves the panel's actual width and keeps static navigation as a fallback. On small screens, open Contents from `BottomNavigation`.
 
 The reader and playground share the [Host Explorer preferences composition](https://github.com/reddb-io/design-system/blob/v2026.12.69/apps/showcase/src/routes/examples/host-explorer/QuickPreferences.svelte) with a `Popover` and two `ToggleGroup` controls. The documentation remembers explicit theme and density choices in local storage across pages. System follows the browser's color scheme. The standalone playground keeps its own page-local settings.
 
 Use `{{page:getting-started}}` in a page template to link to the canonical route for that source page. Append a heading fragment after the placeholder for a section link. The navbar uses comfortable density on both the landing and reader pages.
 
-Use `{{browserVersion}}` for the bundled WebAssembly engine and `{{serverVersion}}` for images and tagged links. Both use the version of the Browser package in the build. A manual documentation rebuild sets `REDDB_SERVER_VERSION` to the latest published server version when `main` is ahead.
+Describe current behavior without RedDB release numbers or release-specific introductions. Use the stable image tag `:latest` in Docker exercises. Reserve `{{serverVersion}}` for link destinations that must match the published server, such as the license and Compose files.
 
 Mark SQL blocks with `<pre><code class="language-sql">` in HTML or a fenced `sql` block in Markdown. The site builder highlights them with the playground’s SQL grammar.
 

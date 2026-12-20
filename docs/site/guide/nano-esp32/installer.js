@@ -33,7 +33,7 @@ async function flash(image) {
     message('Select the Nano ESP32 in download mode.')
     // Web Serial requires transient user activation. Ask before the first network await.
     const port = await navigator.serial.requestPort({ filters: [{ usbVendorId: 0x303a }] })
-    message('Downloading and checking RedDB ' + image.version + '…')
+    message('Downloading and checking RedDB Nano…')
     const [data, { ESPLoader, Transport }] = await Promise.all([download(image), import('./esptool.js')])
     message('Checking the chip and flash capacity…')
     transport = new Transport(port)
@@ -77,7 +77,7 @@ async function flash(image) {
     }
     try {
       await loader.after('hard_reset')
-      message('RedDB ' + image.version + ' installed and verified. The recovery test runs on the board.')
+      message('RedDB Nano installed and verified. The recovery test runs on the board.')
     } catch {
       message('Flash verified. Press RST to start the recovery test.')
     }
@@ -107,14 +107,15 @@ async function start() {
     message('No verified Nano firmware is available yet. Check back after a stable firmware release.')
     return
   }
-  version.replaceChildren(...images.map(({ version }) => new Option('RedDB ' + version, version)))
+  const labels = ['Latest available', 'Previous', 'Two releases earlier']
+  version.replaceChildren(...images.map(({ version }, i) => new Option(labels[i], version)))
   version.disabled = false
   function select() {
     install.disabled = true
     consent.checked = false
     progress.hidden = true
     release.href = releases + '/tag/v' + version.value
-    release.textContent = 'View v' + version.value + ' on GitHub ↗'
+    release.textContent = 'View release on GitHub ↗'
     message(supported ? 'Ready to request USB access.' : 'Use Chrome or Edge on desktop over HTTPS for Web Serial.')
   }
   select()

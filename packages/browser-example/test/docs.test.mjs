@@ -348,6 +348,8 @@ test('Nano installer keeps USB disabled without a release or Web Serial', async 
     await page.reload()
     await page.getByText(/Use Chrome or Edge/).waitFor()
     assert.ok(await page.locator('#nano-erase').isDisabled())
+    assert.equal(await page.locator('#nano-version option').innerText(), 'Latest available')
+    assert.doesNotMatch(await page.locator('#nano').innerText(), /1\.2\.3/)
     assert.equal(await page.locator('#nano-release').getAttribute('href'), 'https://github.com/reddb-io/reddb/releases/tag/v1.2.3')
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
   } finally { await page.close() }
@@ -428,26 +430,28 @@ test('Nano installer verifies firmware, target and readback before reporting suc
     }
     const operations = ['erase', ['write', 0, 0x11000], ['verify', 0, bin.length]]
     assert.deepEqual(await run('readback', /verification failed/), [...operations, 'close'])
-    assert.deepEqual(await run('ok', /1.2.3 installed and verified/), [...operations, 'reset', 'close'])
+    assert.deepEqual(await run('ok', /RedDB Nano installed and verified/), [...operations, 'reset', 'close'])
     assert.equal(await page.locator('#nano progress').getAttribute('value'), '100')
   } finally { await page.close() }
 })
 
-test('the guides and route lab identify the bundled browser engine', async () => {
+test('guides and the console describe current behavior without RedDB release numbers', async () => {
   const { version } = JSON.parse(await readFile(new URL('../../browser/package.json', import.meta.url), 'utf8'))
   const page = await browser.newPage()
   try {
-    for (const path of ['guide/getting-started/', 'guide/drivers/', 'reference/directed-path-edges/']) {
+    for (const path of ['', 'guide/getting-started/', 'guide/drivers/', 'guide/queues/', 'guide/collection-models/',
+      'guide/server/', 'guide/cluster/', 'guide/serverless/', 'deployment/', 'types/overview/', 'reference/directed-path-edges/']) {
       await page.goto(url + path)
-      assert.ok((await page.locator('body').innerText()).includes('RedDB ' + version), path)
+      // Allow loopback addresses such as 127.0.0.1 in commands.
+      assert.doesNotMatch(await page.locator('body').innerText(), /(?<![\w.])v?\d+\.\d+\.\d+\b(?!\.\d)/, path)
     }
     await page.getByRole('button', { name: /Developer Console/ }).click()
     await page.getByRole('tab', { name: 'Local database' }).click()
     const engine = page.locator('.db-stats div').filter({ hasText: 'RedDB Browser' })
-    assert.equal(await engine.locator('dd').innerText(), version)
+    assert.equal(await engine.locator('dd').innerText(), 'RedDB Browser')
     const serverVersion = process.env.REDDB_SERVER_VERSION || version
     await page.goto(url + 'guide/server/')
-    assert.ok((await page.locator('body').innerText()).includes('ghcr.io/reddb-io/reddb:' + serverVersion))
+    assert.ok((await page.locator('body').innerText()).includes('ghcr.io/reddb-io/reddb:latest'))
     assert.ok(await page.locator(`a[href*="/blob/v${serverVersion}/"]`).count())
   } finally { await page.close() }
 })
@@ -587,7 +591,7 @@ test('published reference pages execute their own examples, including stored and
   page.on('pageerror', e => failures.push(e.message))
   for (const path of paths) {
     await page.goto(url + path)
-    assert.equal(await page.locator('body').getAttribute('data-density'), path ? 'comfortable' : 'spacious')
+    assert.equal(await page.locator('body').getAttribute('data-density'), 'comfortable')
     assert.equal(await page.locator('.rail').count(), path ? 1 : 0, path)
     assert.equal(await page.locator('#sidebar').count(), path ? 1 : 0, path)
     assert.equal(await page.locator('[data-explore]').count(), path ? 1 : 0, path)
@@ -1841,6 +1845,9 @@ test('reader uses the native panel disclosure, resize keys and quick preferences
     assert.equal(await trail.getByRole('button').count(), 0)
     const panel = page.locator('[data-sidebar-dock]')
     const rail = page.locator('[data-sidebar-rail]')
+    assert.equal(await page.locator('article').getAttribute('data-theme'), 'marketing')
+    assert.equal(await page.locator('.reader-prose').first().getAttribute('data-prose-measure'), 'prose')
+    await page.evaluate(() => document.fonts.ready)
     const initialRail = await rail.boundingBox()
     const initial = await panel.boundingBox()
     await panel.getByRole('separator').press('ArrowRight')
@@ -1856,6 +1863,14 @@ test('reader uses the native panel disclosure, resize keys and quick preferences
     for (const name of ['Tiny', 'Compact', 'Spacious', 'Comfortable']) {
       await popup.getByText(name, { exact: true }).click()
       assert.equal(await page.locator('body').getAttribute('data-density'), name.toLowerCase())
+      if (name === 'Compact' || name === 'Comfortable') {
+        const labels = rail.locator('[data-sidebar-rail-label]:visible')
+        assert.equal(await labels.count(), 8, name)
+        const broken = await labels.evaluateAll(nodes => nodes.filter(el =>
+          el.scrollWidth > el.clientWidth || el.clientHeight > parseFloat(getComputedStyle(el).lineHeight) + 1
+        ).map(el => el.textContent))
+        assert.deepEqual(broken, [], name)
+      }
       if (name === 'Compact') assert.ok((await rail.boundingBox()).width < initialRail.width)
       if (name === 'Comfortable') assert.equal((await rail.boundingBox()).width, initialRail.width)
     }

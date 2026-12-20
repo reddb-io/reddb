@@ -1,9 +1,9 @@
 <h1>Server and read replicas</h1>
 <p class="lead">A server owns the database files and accepts queries from clients. A standalone server is enough for one shared database. With replication, send writes to a primary and distribute eligible reads to followers.</p>
 <h2 id="container">Try the container</h2>
-<p>For a local exercise, the following command runs the {{serverVersion}} image on an isolated container network with a named volume. Port 55055 is its gRPC listener.</p>
+<p>For a local exercise, the following command runs the RedDB image on an isolated container network with a named volume. Port 55055 is its gRPC listener.</p>
 <aside data-note="warning" title="Keep this container isolated"><p>The <code>--dev</code> flag skips authentication. Keep <code>--network none</code> for this exercise and run the client inside the container with <code>docker exec</code>.</p></aside>
-<pre><code>docker run -d --name reddb-guide --network none -v reddb-guide-data:/data ghcr.io/reddb-io/reddb:{{serverVersion}} server --dev
+<pre><code>docker run --pull=always -d --name reddb-guide --network none -v reddb-guide-data:/data ghcr.io/reddb-io/reddb:latest server --dev
 docker exec reddb-guide /usr/local/bin/red connect --query "SELECT 'LIS' AS airport_code" 127.0.0.1:55055
 docker stop reddb-guide</code></pre>
 <p><code>docker start reddb-guide</code> reopens the same container and volume. To deploy a network-accessible service, configure authenticated listeners, bootstrap credentials and the unseal certificate for the production preset. <a href="https://github.com/reddb-io/reddb/blob/v{{serverVersion}}/docs/legacy/deployment/first-boot.md">First-boot configuration</a>.</p>
@@ -21,7 +21,7 @@ red connect --query "INSERT INTO airports (code) VALUES ('LIS')" 127.0.0.1:55055
 red connect --query "SELECT code FROM airports" 127.0.0.1:55056</code></pre>
 <p>Check the follower at <code>http://127.0.0.1:5001/replication/status</code>. A replica can lag a committed write. <strong data-emphasis="underline">Read from the primary</strong> when you need to see a write immediately. In separate containers, the upstream address must resolve to the primary from the replica’s network. The repository example uses <code>http://primary:55055</code> and mounts distinct named volumes. <a href="https://github.com/reddb-io/reddb/blob/v{{serverVersion}}/examples/docker-compose.replica.yml">Primary and replica Compose topology</a>.</p>
 <h2 id="readiness">Can this replica serve a fresh read?</h2>
-<p>With the two processes above running on 1.62.7 or later, inspect the replica before routing traffic to it.</p>
+<p>With both processes running, inspect the replica before routing traffic to it.</p>
 <pre><code>curl -i http://127.0.0.1:5001/health/ready
 curl http://127.0.0.1:5001/replication/status</code></pre>
 <p>In the readiness response, <code>replication.lag_lsn</code> measures the gap between the reported primary and applied log positions. A lagging replica can return HTTP 200. <code>consistent_reads_ready</code> requires zero reported lag and neither <code>resyncing</code> nor <code>halted</code>. A halted or diverged apply loop returns HTTP 503. Check <code>state</code> and <code>last_error</code> before putting the replica back in rotation.</p>

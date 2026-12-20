@@ -1,4 +1,5 @@
 import { mount, type ComponentProps } from 'svelte'
+import { writable } from 'svelte/store'
 import { BookOpen, FlaskConical, Cpu, Layers, Plug, Server, Terminal, Type } from '@lucide/svelte'
 import ConsentBanner from '../vendor/docs-ds/rio-consent/ConsentBanner.svelte'
 import { startDocsMeasurement } from './docs-measurement'
@@ -12,6 +13,7 @@ import inverseLogo from '../../../vendor/ds/kits/base/src/marks/reddb-horizontal
 import QuickPreferences from './QuickPreferences.svelte'
 import styles from './docs-tools.css?inline'
 
+const compactRail = writable(document.body.dataset.density === 'compact')
 const surfaces = new Map<HTMLElement, string>()
 
 const sheet = new CSSStyleSheet()
@@ -56,7 +58,7 @@ if (rail && sidebar) {
   const host = document.createElement('div')
   host.className = 'rail'
   rail.replaceWith(host)
-  mount(DocsNavigation, { target: surface(host, 'comfortable'), props: { sections } })
+  mount(DocsNavigation, { target: surface(host, 'comfortable'), props: { sections, compactRail } })
   sidebar.replaceChildren()
   sidebar.classList.add('native-panel')
   mount(DocsNavigation, { target: surface(sidebar, 'comfortable'), props: { sections, menu } })
@@ -127,7 +129,6 @@ const preferences = document.querySelector('#docs-preferences')
 if (preferences) {
   const logo = document.querySelector<HTMLImageElement>('.brand img')!
   const lightLogo = logo.src
-  const pageDefault = document.body.classList.contains('landing') ? 'spacious' : 'comfortable'
   mount(QuickPreferences, { target: preferences, props: {
     target: document.body,
     theme: document.body.dataset.themeChoice,
@@ -137,10 +138,11 @@ if (preferences) {
       catch { /* Preferences still work on this page if storage is disabled. */ }
     },
     onchange(scheme, density) {
+      compactRail.set(density === 'compact')
       logo.src = scheme === 'dark' ? inverseLogo : lightLogo
       for (const [surface, defaultDensity] of surfaces) {
         surface.dataset.colorScheme = scheme
-        surface.dataset.density = density === pageDefault ? defaultDensity : density
+        surface.dataset.density = density === 'comfortable' ? defaultDensity : density
       }
     },
   } })

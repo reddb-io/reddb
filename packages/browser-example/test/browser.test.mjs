@@ -11,7 +11,6 @@ import { chromium, firefox } from 'playwright'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const output = resolve(root, 'dist')
-const browserVersion = JSON.parse(await readFile(resolve(root, '../../package.json'), 'utf8')).version
 const prefix = '/reddb/browser/'
 let temporary
 let server
@@ -228,7 +227,7 @@ for (const [name, browser] of Object.entries({ chromium, firefox })) {
     try {
       const page = await context.newPage()
       await ready(page)
-      assert.equal(await page.locator('[data-badge]:visible').filter({ hasText: browserVersion }).textContent(), browserVersion)
+      assert.doesNotMatch(await page.getByRole('navigation', { name: 'RedDB Browser' }).innerText(), /\b\d+\.\d+\.\d+\b/)
       const text = "O'Reilly'); DELETE FROM notes; --\0🦊"
       await execute(page, 'INSERT INTO notes (id, body) VALUES ($1, $2)', false, [1, text])
       assert.deepEqual((await execute(page, 'SELECT body FROM notes WHERE id = ?1', false, [1])).rows, [[text]])

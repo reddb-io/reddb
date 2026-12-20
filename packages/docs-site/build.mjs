@@ -134,7 +134,6 @@ for (const page of pages) {
   if (page.file) {
     article = (await readFile(resolve(docs, 'pages', page.file + '.html'), 'utf8'))
       .replace(/{{control:(\w+)}}/g, (_, role) => controls[role])
-      .replaceAll('{{browserVersion}}', escape(browserVersion))
       .replaceAll('{{serverVersion}}', serverVersion)
       .replace(/{{page:([\w/-]+)}}/g, (_, id) => href(pagePath(id)))
       .replace('{{footerNotices}}', footerNotices)
@@ -233,7 +232,7 @@ for (const page of pages) {
   const values = { signup, skipLink: hero.skipLink, primary: controls.primary, title: escape(page.title + (page.path ? ' · RedDB Docs' : '')), root, description: escape(page.summary),
     content: page.path ? reader.replace(/{{(\w+)}}/g, (_, key) => readerParts[key]) : article,
     pageClass: page.section === 'introduction' ? 'reader guide' : page.path ? 'reader' : 'landing',
-    density: page.path ? 'comfortable' : 'spacious', searchConfig,
+    density: 'comfortable', searchConfig,
     pageStyles: page.path ? '' : '<link rel="stylesheet" href="./hero.css"><link rel="stylesheet" href="./landing.css">',
     legacy: page.path ? '' : '<script src="./legacy-links.js" defer></script>' }
   if (page.file === 'nano-esp32') {

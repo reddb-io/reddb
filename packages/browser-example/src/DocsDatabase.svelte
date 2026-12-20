@@ -3,7 +3,6 @@
   import { label, select } from '@reddb-io/design-system/base/recipes'
   import Button from '../vendor/docs-ds/kits/base/dist/src/Button.svelte'
   import AlertDialog from '../vendor/docs-ds/kits/base/dist/src/AlertDialog.svelte'
-  import { version as browserVersion } from '@reddb-io/browser/package.json'
   import * as engine from './docs-engine'
   let { busy = $bindable(false), changed, openExplorer }: {
     busy: boolean; changed: (deleted?: string, lastFile?: boolean) => void; openExplorer: () => void
@@ -42,7 +41,7 @@
 </script>
 <div class="db-tools">
   <dl class="db-stats">
-    <div><dt>RedDB Browser</dt><dd>{browserVersion}</dd></div>
+    <div><dt>Engine</dt><dd>RedDB Browser</dd></div>
     <div><dt>Local files</dt><dd>{names.length}</dd></div>
     {#if name && stats}
       {#await stats}<div><dt>Database statistics</dt><dd>Reading…</dd></div>
