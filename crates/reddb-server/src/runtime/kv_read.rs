@@ -5,9 +5,34 @@
 //! callers or re-enter storage while the segment read guard is held.
 
 use crate::catalog::CollectionModel;
+use crate::storage::unified::Metadata;
 use crate::storage::{EntityId, UnifiedEntity};
 use crate::{RedDBError, RedDBResult, RedDBRuntime};
 use reddb_types::Value;
+
+#[inline]
+fn current_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64)
+        .unwrap_or(0)
+}
+
+#[inline]
+fn entity_metadata_expired(
+    entity: &UnifiedEntity,
+    metadata: Option<&Metadata>,
+    now_ms: u64,
+) -> bool {
+    metadata
+        .and_then(|meta| reddb_engine::storage::manager::metadata_expiry_deadline_ms(entity, meta))
+        .is_some_and(|deadline_ms| deadline_ms <= now_ms)
+}
+
+enum FastKeyedOutcome<T> {
+    NeedsVersionedFallback,
+    Live(T),
+}
 
 pub(crate) struct KvReadRecord {
     pub(crate) id: EntityId,
@@ -91,18 +116,43 @@ impl<'a> KvReadResolver<'a> {
             return Ok(None);
         };
         store.read_keyed(self.collection, key, manager.has_backing(), || {
+            let now_ms = current_unix_ms();
             if !self.versioned && !self.runtime.inner.db.snapshot().is_replica_role() {
-                // Plain KV physically removes the old RID. A promoted replica can
-                // also contain MVCC tombstones from previously replayed replacements.
-                match manager.try_project_key_entity(key, None, false, usize::MAX, |entity| {
-                    (entity.xmax == 0).then(|| projection(entity))
-                })? {
-                    Some(None) => {
+                // Plain KV physically removes the old RID. A promoted replica or
+                // a key rewritten after TTL expiry before background sweep can
+                // also contain older tombstoned or expired rows alongside a
+                // newer live version; fall back to highest-(xmin, id) selection
+                // whenever the fast probe hits a tombstone or expired row.
+                match manager.try_project_key_entity_with_metadata(
+                    key,
+                    None,
+                    false,
+                    usize::MAX,
+                    |entity, metadata| {
+                        if entity.xmax != 0 || entity_metadata_expired(entity, metadata, now_ms) {
+                            FastKeyedOutcome::NeedsVersionedFallback
+                        } else {
+                            FastKeyedOutcome::Live(projection(entity))
+                        }
+                    },
+                )? {
+                    Some(FastKeyedOutcome::NeedsVersionedFallback) => {
                         return manager
-                            .try_project_key_entity(key, None, true, usize::MAX, &mut projection)
-                            .map_err(RedDBError::from)
+                            .try_project_key_entity_with_metadata(
+                                key,
+                                None,
+                                true,
+                                usize::MAX,
+                                |entity, metadata| {
+                                    (!entity_metadata_expired(entity, metadata, now_ms))
+                                        .then(|| projection(entity))
+                                },
+                            )
+                            .map(Option::flatten)
+                            .map_err(RedDBError::from);
                     }
-                    found => return Ok(found.flatten()),
+                    Some(FastKeyedOutcome::Live(value)) => return Ok(Some(value)),
+                    None => return Ok(None),
                 }
             }
             let (snapshot, _retention) =
@@ -113,7 +163,17 @@ impl<'a> KvReadResolver<'a> {
                     (snapshot, Some(retention))
                 };
             manager
-                .try_project_key_entity(key, Some(&snapshot), true, usize::MAX, &mut projection)
+                .try_project_key_entity_with_metadata(
+                    key,
+                    Some(&snapshot),
+                    true,
+                    usize::MAX,
+                    |entity, metadata| {
+                        (!entity_metadata_expired(entity, metadata, now_ms))
+                            .then(|| projection(entity))
+                    },
+                )
+                .map(Option::flatten)
                 .map_err(RedDBError::from)
         })
     }
@@ -406,5 +466,133 @@ mod tests {
             .save_collection_contract(contract)
             .expect("explicit table");
         assert!(KvReadResolver::for_rest_kv(&runtime, "shared").is_err());
+    }
+
+    #[test]
+    fn b67_kv_get_and_sql_select_hide_expired_keys_resident_backed_and_rewritten_without_sweeper() {
+        use crate::application::ports::RuntimeEntityPort;
+        use crate::storage::engine::BTree;
+        use crate::storage::unified::{Metadata, MetadataValue};
+        use reddb_engine::storage::collection_read::PagedCollection;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let options = crate::RedDBOptions::persistent(dir.path().join("b67_kv_read.rdb"))
+            .with_memory_budget(128 * 1024 * 1024);
+        let runtime = RedDBRuntime::with_options(options).expect("runtime");
+        runtime
+            .execute_query("CREATE KV ttl_bench")
+            .expect("create kv");
+
+        let now_ms = current_unix_ms();
+        let past_ms = now_ms.saturating_sub(5_000);
+        let future_ms = now_ms.saturating_add(600_000);
+
+        // Seed via KV PUT and stamp explicit authoritative ms deadlines directly
+        // so this test is 100% deterministic and never depends on background sweep.
+        runtime
+            .execute_query("KV PUT ttl_bench.k_exp = 'gone'")
+            .expect("put expired");
+        runtime
+            .execute_query("KV PUT ttl_bench.k_live = 'stay'")
+            .expect("put live");
+        let store = runtime.db().store();
+        let (_, exp_id) = runtime
+            .get_kv("ttl_bench", "k_exp")
+            .expect("get exp")
+            .expect("exp seeded");
+        let (_, live_id) = runtime
+            .get_kv("ttl_bench", "k_live")
+            .expect("get live")
+            .expect("live seeded");
+        let mut exp_meta = Metadata::new();
+        exp_meta.set("_expires_at", MetadataValue::Timestamp(past_ms));
+        exp_meta.set("_ttl_ms", MetadataValue::Int(1_000));
+        store
+            .set_metadata("ttl_bench", exp_id, exp_meta)
+            .expect("set exp meta");
+        let mut live_meta = Metadata::new();
+        live_meta.set("_expires_at", MetadataValue::Timestamp(future_ms));
+        live_meta.set("_ttl_ms", MetadataValue::Int(600_000));
+        store
+            .set_metadata("ttl_bench", live_id, live_meta)
+            .expect("set live meta");
+
+        // 1. Resident path (no sweeper): KV GET AND SQL SELECT both hide `k_exp` and return `k_live`.
+        assert_eq!(
+            runtime
+                .get_kv("ttl_bench", "k_exp")
+                .expect("resident get exp"),
+            None,
+            "expired resident KV key must be hidden by KV GET without sweeper"
+        );
+        assert_eq!(
+            runtime
+                .get_kv("ttl_bench", "k_live")
+                .expect("resident get live")
+                .map(|(v, _)| v),
+            Some(Value::text("stay"))
+        );
+        let sql_res = runtime
+            .execute_query("SELECT key, value FROM ttl_bench ORDER BY key")
+            .expect("resident sql select");
+        assert_eq!(sql_res.result.records.len(), 1);
+        assert_eq!(
+            sql_res.result.records[0].get("key"),
+            Some(&Value::text("k_live"))
+        );
+
+        // 2. Backed cold-page path (`backing.rs:1231`): persist + install paged backing so
+        // records decode straight from B-tree pages and verify TTL metadata is preserved.
+        store.persist().expect("persist");
+        let manager = store.get_collection("ttl_bench").expect("manager");
+        let root = store.collection_root_page("ttl_bench").expect("root");
+        let base = PagedCollection::new(Arc::new(BTree::with_root(
+            Arc::clone(store.pager().expect("pager")),
+            root,
+        )));
+        manager.install_backing(
+            Arc::new(base),
+            root,
+            store.format_version(),
+            128 * 1024,
+            manager.count() as u64,
+        );
+        assert_eq!(
+            runtime
+                .get_kv("ttl_bench", "k_exp")
+                .expect("backed get exp"),
+            None,
+            "expired backed KV key must remain hidden after paged decode"
+        );
+        assert_eq!(
+            runtime
+                .get_kv("ttl_bench", "k_live")
+                .expect("backed get live")
+                .map(|(v, _)| v),
+            Some(Value::text("stay"))
+        );
+        let sql_backed = runtime
+            .execute_query("SELECT key, value FROM ttl_bench ORDER BY key")
+            .expect("backed sql select");
+        assert_eq!(sql_backed.result.records.len(), 1);
+        assert_eq!(
+            sql_backed.result.records[0].get("key"),
+            Some(&Value::text("k_live"))
+        );
+
+        // 3. Rewriting an expired key before background sweep removes the old physical row
+        // must immediately expose the new live value instead of shadowing it behind the
+        // older expired physical row.
+        runtime
+            .execute_query("KV PUT ttl_bench.k_exp = 'reborn'")
+            .expect("rewrite expired key");
+        assert_eq!(
+            runtime
+                .get_kv("ttl_bench", "k_exp")
+                .expect("get rewritten key")
+                .map(|(v, _)| v),
+            Some(Value::text("reborn"))
+        );
     }
 }

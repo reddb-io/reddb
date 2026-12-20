@@ -208,9 +208,11 @@ mod tests {
         runtime
             .execute_query("CREATE TABLE ttl_boundary (id INT)")
             .unwrap();
+        let before_ms = super::current_unix_ms() as u64;
         runtime
             .execute_query("INSERT INTO ttl_boundary (id) VALUES (1) WITH TTL 1 h")
             .unwrap();
+        let after_ms = super::current_unix_ms() as u64;
         runtime
             .execute_query("INSERT INTO ttl_boundary (id) VALUES (2)")
             .unwrap();
@@ -220,7 +222,13 @@ mod tests {
         assert_eq!(entries.len(), 1);
         let (deadline, id) = entries[0];
         let entity = manager.get(id).unwrap();
-        assert_eq!(deadline, entity.created_at * 1_000 + 3_600_000);
+        assert!(
+            deadline >= before_ms.saturating_add(3_600_000)
+                && deadline <= after_ms.saturating_add(3_600_000),
+            "expected authoritative millisecond deadline in [{}, {}], got {deadline}",
+            before_ms.saturating_add(3_600_000),
+            after_ms.saturating_add(3_600_000)
+        );
         assert!(!db
             .try_entity_expired_at("ttl_boundary", &entity, deadline - 1)
             .unwrap());

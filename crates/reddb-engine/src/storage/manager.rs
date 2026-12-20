@@ -291,6 +291,36 @@ impl MetadataExpiryIndex {
             .collect()
     }
 
+    fn expired_entries_after(
+        &self,
+        now_ms: u64,
+        after: Option<(u64, EntityId)>,
+        limit: usize,
+    ) -> Vec<(u64, EntityId)> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let upper = (now_ms, EntityId::new(u64::MAX));
+        let start = match after {
+            Some(cursor) => {
+                if cursor >= upper {
+                    return Vec::new();
+                }
+                std::ops::Bound::Excluded(cursor)
+            }
+            None => std::ops::Bound::Unbounded,
+        };
+        self.by_deadline
+            .range((start, std::ops::Bound::Included(upper)))
+            .copied()
+            .take(limit)
+            .collect()
+    }
+
+    fn deadline_for(&self, entity_id: EntityId) -> Option<u64> {
+        self.by_entity.get(&entity_id).copied()
+    }
+
     fn entries(&self) -> Vec<(u64, EntityId)> {
         self.by_deadline.iter().copied().collect()
     }
@@ -322,26 +352,30 @@ fn metadata_u64(value: &MetadataValue) -> Option<u64> {
     }
 }
 
-/// Calculate the absolute expiration deadline for legacy relative or absolute TTL metadata.
+/// Calculate the absolute expiration deadline in unix milliseconds.
+///
+/// When `_expires_at` is present, it is the single authoritative millisecond
+/// deadline anchored at write/renewal time — never clamped down by
+/// whole-second `entity.created_at * 1000 + _ttl_ms` truncation. `_ttl_ms` and
+/// `_ttl` remain as a legacy fallback for persisted rows that predate
+/// authoritative `_expires_at` and continue to carry relative duration for
+/// explicit TTL renewal.
 pub fn metadata_expiry_deadline_ms(entity: &UnifiedEntity, metadata: &Metadata) -> Option<u64> {
-    let absolute_ms = metadata.get("_expires_at").and_then(metadata_u64);
+    if let Some(absolute_ms) = metadata.get("_expires_at").and_then(metadata_u64) {
+        return Some(absolute_ms);
+    }
     let ttl_ms = metadata.get("_ttl_ms").and_then(metadata_u64).or_else(|| {
         metadata
             .get("_ttl")
             .and_then(metadata_u64)
             .and_then(|seconds| seconds.checked_mul(1_000))
-    });
-    let relative_ms = ttl_ms.map(|ttl_ms| {
+    })?;
+    Some(
         entity
             .created_at
             .saturating_mul(1_000)
-            .saturating_add(ttl_ms)
-    });
-    match (absolute_ms, relative_ms) {
-        (Some(absolute_ms), Some(relative_ms)) => Some(absolute_ms.min(relative_ms)),
-        (Some(deadline_ms), None) | (None, Some(deadline_ms)) => Some(deadline_ms),
-        (None, None) => None,
-    }
+            .saturating_add(ttl_ms),
+    )
 }
 
 impl PhysicalScanCursor {
@@ -2720,7 +2754,9 @@ impl SegmentManager {
     pub fn set_metadata(&self, id: EntityId, metadata: Metadata) -> Result<(), SegmentError> {
         self.materialize_backing_entity(id)?;
         let entity = self.get(id).ok_or(SegmentError::NotFound(id))?;
-        let deadline_ms = metadata_expiry_deadline_ms(&entity, &metadata);
+        let deadline_ms = (entity.xmax == 0)
+            .then(|| metadata_expiry_deadline_ms(&entity, &metadata))
+            .flatten();
         self.set_metadata_resident(id, metadata)?;
         self.metadata_expiry.write().replace(id, deadline_ms);
         Ok(())
@@ -2759,6 +2795,27 @@ impl SegmentManager {
     /// The index is ordered by absolute deadline, so this does no entity scan.
     pub fn expired_metadata_ids(&self, now_ms: u64, limit: usize) -> Vec<EntityId> {
         self.metadata_expiry.read().expired(now_ms, limit)
+    }
+
+    /// Paginate due `(deadline_ms, entity_id)` entries strictly after `after`
+    /// without holding the expiry index lock across caller ownership filters.
+    pub fn expired_metadata_entries_after(
+        &self,
+        now_ms: u64,
+        after: Option<(u64, EntityId)>,
+        limit: usize,
+    ) -> Vec<(u64, EntityId)> {
+        self.metadata_expiry
+            .read()
+            .expired_entries_after(now_ms, after, limit)
+    }
+
+    /// O(1) lookup of an entity's projected millisecond TTL deadline, if any.
+    pub fn metadata_expiry_deadline(&self, entity_id: EntityId) -> Option<u64> {
+        if self.metadata_expiry.scheduled_count() == 0 {
+            return None;
+        }
+        self.metadata_expiry.read().deadline_for(entity_id)
     }
 
     /// Number of entities carrying a valid absolute or relative TTL deadline.
@@ -3691,12 +3748,30 @@ impl SegmentManager {
         versioned: bool,
         mut project: impl FnMut(&UnifiedEntity) -> T,
     ) -> Option<T> {
-        let mut probe = |segment: &GrowingSegment, best: &mut Option<(u64, T)>| {
+        self.project_key_entity_with_metadata(key, snapshot, versioned, |entity, _| project(entity))
+    }
+
+    /// Like [`Self::project_key_entity`], also passing the matched row's
+    /// metadata under the same segment read guard without re-entering storage.
+    #[doc(hidden)]
+    pub fn project_key_entity_with_metadata<T>(
+        &self,
+        key: &str,
+        snapshot: Option<&SnapshotContext>,
+        versioned: bool,
+        mut project: impl FnMut(&UnifiedEntity, Option<&Metadata>) -> T,
+    ) -> Option<T> {
+        let mut probe = |segment: &GrowingSegment, best: &mut Option<((u64, u64), T)>| {
             if let Some(entity) = segment.find_key_entity(key, versioned, &mut |entity| {
                 !versioned || Self::scan_entity_visible(snapshot, entity)
             }) {
-                if best.as_ref().is_none_or(|(xmin, _)| entity.xmin >= *xmin) {
-                    *best = Some((entity.xmin, project(entity)));
+                let rank = (entity.xmin, entity.id.raw());
+                if best
+                    .as_ref()
+                    .is_none_or(|(best_rank, _)| rank >= *best_rank)
+                {
+                    let metadata = segment.get_metadata(entity.id);
+                    *best = Some((rank, project(entity, metadata.as_ref())));
                 }
             }
         };
@@ -6163,6 +6238,68 @@ mod tests {
             .expired_metadata_ids(u64::MAX, 2)
             .contains(&EntityId::new(2)));
         assert_eq!(manager.scheduled_metadata_expiry_count(), 1);
+    }
+
+    #[test]
+    fn b67_metadata_expiry_deadline_prefers_authoritative_expires_at_over_truncated_ttl() {
+        // Row created at second 1_700_000_000 (wall time 1_700_000_000_942 ms)
+        // with a 1_000 ms TTL anchored at 1_700_000_001_942 ms.
+        let mut entity = UnifiedEntity::table_row(EntityId::new(1), "kv_ttl", 1, vec![]);
+        entity.created_at = 1_700_000_000;
+
+        let mut anchored = Metadata::new();
+        anchored.set("_ttl_ms", MetadataValue::Int(1_000));
+        anchored.set("_expires_at", MetadataValue::Timestamp(1_700_000_001_942));
+        assert_eq!(
+            metadata_expiry_deadline_ms(&entity, &anchored),
+            Some(1_700_000_001_942),
+            "authoritative _expires_at must never be clamped down by whole-second created_at * 1000 + _ttl_ms"
+        );
+
+        // Legacy persisted rows carrying only `_ttl_ms` or `_ttl` preserve fallback semantics.
+        let mut legacy_ms = Metadata::new();
+        legacy_ms.set("_ttl_ms", MetadataValue::Int(1_000));
+        assert_eq!(
+            metadata_expiry_deadline_ms(&entity, &legacy_ms),
+            Some(1_700_000_001_000)
+        );
+
+        let mut legacy_sec = Metadata::new();
+        legacy_sec.set("_ttl", MetadataValue::Int(5));
+        assert_eq!(
+            metadata_expiry_deadline_ms(&entity, &legacy_sec),
+            Some(1_700_000_005_000)
+        );
+    }
+
+    #[test]
+    fn b67_expired_metadata_entries_after_paginates_cleanly() {
+        let manager = SegmentManager::new("kv_paged_ttl");
+        for i in 1u64..=5 {
+            let entity = UnifiedEntity::table_row(EntityId::new(i), "kv_paged_ttl", i, vec![]);
+            manager.insert(entity).expect("insert");
+            let mut meta = Metadata::new();
+            meta.set("_expires_at", MetadataValue::Timestamp(1_000 + i * 10));
+            manager.set_metadata(EntityId::new(i), meta).expect("meta");
+        }
+        let first = manager.expired_metadata_entries_after(2_000, None, 2);
+        assert_eq!(
+            first,
+            vec![(1_010, EntityId::new(1)), (1_020, EntityId::new(2))]
+        );
+        let second = manager.expired_metadata_entries_after(2_000, first.last().copied(), 2);
+        assert_eq!(
+            second,
+            vec![(1_030, EntityId::new(3)), (1_040, EntityId::new(4))]
+        );
+        let third = manager.expired_metadata_entries_after(2_000, second.last().copied(), 2);
+        assert_eq!(third, vec![(1_050, EntityId::new(5))]);
+        let done = manager.expired_metadata_entries_after(2_000, third.last().copied(), 2);
+        assert!(done.is_empty());
+        assert_eq!(
+            manager.metadata_expiry_deadline(EntityId::new(3)),
+            Some(1_030)
+        );
     }
 
     #[test]

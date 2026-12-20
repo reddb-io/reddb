@@ -1448,50 +1448,173 @@ impl<'a> KvAtomicOps<'a> {
             .has_backing()
             .then(|| store.vault_publication_lock.lock());
         // Versioned KV: per logical key, keep the snapshot-visible
-        // version with the greatest xmin; keys whose every version is
-        // tombstoned (no visible version) drop out entirely. Mirrors
-        // the per-key version-selection used by `get_entity`.
+        // version with the greatest `(xmin, id)`; keys whose every version is
+        // tombstoned drop out. Expiry filtering runs AFTER winner selection and
+        // BEFORE visible `LIMIT`/`OFFSET` pagination via bounded lexicographic
+        // refill (`B-67`), so expired keys never hide subsequent live keys and
+        // never resurrect older unexpired versions.
         let versioned =
             self.is_versioned_collection(crate::catalog::CollectionModel::KV, collection)?;
         let snapshot = crate::runtime::impl_core::capture_current_snapshot();
-        let mut entries: std::collections::BTreeMap<String, crate::storage::UnifiedEntity> =
-            std::collections::BTreeMap::new();
-        super::function_budget::try_scan(
-            |visit| manager.try_scan_for_each(snapshot.as_ref(), usize::MAX, visit),
-            |entity| {
-                let Some(reddb_types::Value::Text(key)) =
-                    entity.data.as_row().and_then(|row| row.get_field("key"))
-                else {
-                    return true;
-                };
-                if prefix.is_some_and(|prefix| !key.starts_with(prefix)) {
-                    return true;
-                }
-                // Keep only the requested lexicographic prefix of keys. Continue
-                // scanning so version selection and late read errors stay intact.
-                if entries_max == 0
-                    || (entries.len() >= entries_max
-                        && entries
-                            .last_key_value()
-                            .is_some_and(|(last, _)| key.as_ref() > last.as_str()))
-                {
-                    return true;
-                }
-                let should_replace = match entries.get(key.as_ref()) {
-                    Some(existing) if versioned => entity.xmin >= existing.xmin,
-                    Some(existing) => entity.id.raw() >= existing.id.raw(),
-                    None => true,
-                };
-                if should_replace {
-                    entries.insert(key.to_string(), entity.clone());
-                    if entries.len() > entries_max {
-                        entries.pop_last();
+        let has_scheduled_expiry = !manager.metadata_expiry_projection_ready()
+            || manager.scheduled_metadata_expiry_count() > 0;
+        let now_ms = current_unix_ms_u64();
+        let budget_active = super::function_budget::active();
+        if budget_active {
+            super::function_budget::charge(0)?;
+        }
+
+        if !has_scheduled_expiry {
+            let mut entries: std::collections::BTreeMap<String, crate::storage::UnifiedEntity> =
+                std::collections::BTreeMap::new();
+            super::function_budget::try_scan(
+                |visit| manager.try_scan_for_each(snapshot.as_ref(), usize::MAX, visit),
+                |entity| {
+                    let Some(reddb_types::Value::Text(key)) =
+                        entity.data.as_row().and_then(|row| row.get_field("key"))
+                    else {
+                        return true;
+                    };
+                    if prefix.is_some_and(|prefix| !key.starts_with(prefix)) {
+                        return true;
                     }
+                    // Keep only the requested lexicographic prefix of keys. Continue
+                    // scanning so version selection and late read errors stay intact.
+                    if entries_max == 0
+                        || (entries.len() >= entries_max
+                            && entries
+                                .last_key_value()
+                                .is_some_and(|(last, _)| key.as_ref() > last.as_str()))
+                    {
+                        return true;
+                    }
+                    let should_replace = match entries.get(key.as_ref()) {
+                        Some(existing) if versioned => {
+                            (entity.xmin, entity.id.raw()) >= (existing.xmin, existing.id.raw())
+                        }
+                        Some(existing) => entity.id.raw() >= existing.id.raw(),
+                        None => true,
+                    };
+                    if should_replace {
+                        entries.insert(key.to_string(), entity.clone());
+                        if entries.len() > entries_max {
+                            entries.pop_last();
+                        }
+                    }
+                    true
+                },
+            )?;
+            return Ok(entries.into_iter().collect());
+        }
+
+        let mut live_results: Vec<(String, crate::storage::UnifiedEntity)> = Vec::new();
+        let mut lower_bound: Option<String> = None;
+        let mut pass = 0usize;
+
+        loop {
+            let remaining = entries_max.saturating_sub(live_results.len());
+            // Keep scanning at `entries_max == 0` so storage/decode failures
+            // still propagate identically to non-zero limits. On the initial
+            // pass cap strictly at `remaining` to avoid copying payloads beyond
+            // the requested window; widen only when refilling past expired keys.
+            let window_cap = if entries_max == 0 {
+                0
+            } else if entries_max == usize::MAX {
+                usize::MAX
+            } else if pass == 0 {
+                remaining
+            } else {
+                remaining.max(32)
+            };
+            pass = pass.saturating_add(1);
+            let mut candidates: std::collections::BTreeMap<
+                String,
+                (crate::storage::UnifiedEntity, bool),
+            > = std::collections::BTreeMap::new();
+            let mut saw_more_keys = false;
+            let mut budget_error: Option<RedDBError> = None;
+
+            manager
+                .try_scan_for_each_with_metadata(snapshot.as_ref(), |entity, metadata| {
+                    if budget_active {
+                        if let Err(err) = super::function_budget::charge(1) {
+                            budget_error = Some(err);
+                            return false;
+                        }
+                    }
+                    let Some(reddb_types::Value::Text(key)) =
+                        entity.data.as_row().and_then(|row| row.get_field("key"))
+                    else {
+                        return true;
+                    };
+                    if prefix.is_some_and(|prefix| !key.starts_with(prefix)) {
+                        return true;
+                    }
+                    if lower_bound
+                        .as_deref()
+                        .is_some_and(|bound| key.as_ref() <= bound)
+                    {
+                        return true;
+                    }
+                    if window_cap == 0
+                        || (window_cap < usize::MAX
+                            && candidates.len() >= window_cap
+                            && candidates
+                                .last_key_value()
+                                .is_some_and(|(last, _)| key.as_ref() > last.as_str()))
+                    {
+                        if window_cap > 0 {
+                            saw_more_keys = true;
+                        }
+                        return true;
+                    }
+                    let should_replace = match candidates.get(key.as_ref()) {
+                        Some((existing, _)) if versioned => {
+                            (entity.xmin, entity.id.raw()) >= (existing.xmin, existing.id.raw())
+                        }
+                        Some((existing, _)) => entity.id.raw() >= existing.id.raw(),
+                        None => true,
+                    };
+                    if should_replace {
+                        let expired = metadata
+                            .as_ref()
+                            .and_then(|meta| {
+                                reddb_engine::storage::manager::metadata_expiry_deadline_ms(
+                                    entity, meta,
+                                )
+                            })
+                            .is_some_and(|deadline_ms| deadline_ms <= now_ms);
+                        candidates.insert(key.to_string(), (entity.clone(), expired));
+                        if window_cap < usize::MAX && candidates.len() > window_cap {
+                            candidates.pop_last();
+                            saw_more_keys = true;
+                        }
+                    }
+                    true
+                })
+                .map_err(RedDBError::from)?;
+
+            if let Some(err) = budget_error {
+                return Err(err);
+            }
+
+            let mut last_key = None;
+            for (key, (entity, expired)) in candidates {
+                last_key = Some(key.clone());
+                if !expired && live_results.len() < entries_max {
+                    live_results.push((key, entity));
                 }
-                true
-            },
-        )?;
-        Ok(entries.into_iter().collect())
+            }
+            if live_results.len() >= entries_max || !saw_more_keys || last_key.is_none() {
+                break;
+            }
+            lower_bound = last_key;
+        }
+
+        if budget_active {
+            super::function_budget::charge(0)?;
+        }
+        Ok(live_results)
     }
 
     fn get_vault_entry(&self, collection: &str, key: &str) -> RedDBResult<Option<VaultEntry>> {
@@ -3816,20 +3939,28 @@ impl RedDBRuntime {
     }
 }
 
+#[inline]
+fn current_unix_ms_u64() -> u64 {
+    current_unix_ms().min(u128::from(u64::MAX)) as u64
+}
+
 fn ttl_metadata(ttl_ms: Option<u64>) -> Option<Metadata> {
     let ttl_ms = ttl_ms?;
-    Some(Metadata::with_fields(
-        [(
-            "_ttl_ms".to_string(),
-            if ttl_ms <= i64::MAX as u64 {
-                MetadataValue::Int(ttl_ms as i64)
-            } else {
-                MetadataValue::Timestamp(ttl_ms)
-            },
-        )]
-        .into_iter()
-        .collect(),
-    ))
+    let expires_at_ms = current_unix_ms_u64().saturating_add(ttl_ms);
+    let mut fields = std::collections::HashMap::with_capacity(2);
+    fields.insert(
+        "_ttl_ms".to_string(),
+        if ttl_ms <= i64::MAX as u64 {
+            MetadataValue::Int(ttl_ms as i64)
+        } else {
+            MetadataValue::Timestamp(ttl_ms)
+        },
+    );
+    fields.insert(
+        "_expires_at".to_string(),
+        MetadataValue::Timestamp(expires_at_ms),
+    );
+    Some(Metadata::with_fields(fields))
 }
 
 fn vault_write_result(
@@ -4567,7 +4698,10 @@ mod tests {
                 false,
             )
             .expect("seed");
+            let before_fsyncs = runtime.db().store().wal_fsync_count();
             let before = crate::storage::EmbeddedRdbArtifact::try_open(&path).expect("before");
+            let before_payloads = crate::storage::EmbeddedRdbArtifact::read_wal_payloads(&before)
+                .expect("before wal");
             ops.set_with_tags(
                 "keys",
                 "item",
@@ -4577,10 +4711,18 @@ mod tests {
                 false,
             )
             .expect("replace");
+            let after_fsyncs = runtime.db().store().wal_fsync_count();
             let after = crate::storage::EmbeddedRdbArtifact::try_open(&path).expect("after");
+            let after_payloads =
+                crate::storage::EmbeddedRdbArtifact::read_wal_payloads(&after).expect("after wal");
+            // Single-barrier V3 embedded WAL publishes value, metadata, and
+            // replacement deletion atomically under ONE durability barrier with
+            // zero superblock rewrite.
+            assert_eq!(after_fsyncs, before_fsyncs + 1);
+            assert_eq!(after_payloads.len(), before_payloads.len() + 3);
             assert_eq!(
                 after.selected_superblock.generation,
-                before.selected_superblock.generation + 1
+                before.selected_superblock.generation
             );
             assert_eq!(
                 runtime.db().store().get_collection("keys").unwrap().count(),
@@ -6068,6 +6210,332 @@ mod tests {
             assert_eq!(actual, expected, "reopened mismatch for {key}");
         }
         reopened.graceful_shutdown(true).expect("reopened shutdown");
+    }
+
+    #[test]
+    fn b67_kv_expire_1s_anchors_exact_ms_and_never_expires_early() {
+        use super::current_unix_ms_u64;
+
+        let mut runtime = RedDBRuntime::in_memory().expect("runtime");
+        runtime.stop_background_tasks_for_test();
+        runtime
+            .execute_query("CREATE KV exact_ttl")
+            .expect("create kv");
+
+        let before_ms = current_unix_ms_u64();
+        runtime
+            .execute_query("KV PUT exact_ttl.k1 = 'live_val' EXPIRE 1s")
+            .expect("put 1s ttl");
+        let after_ms = current_unix_ms_u64();
+
+        let store = runtime.db().store();
+        let manager = store.get_collection("exact_ttl").expect("manager");
+        let entries = manager.metadata_expiry_entries();
+        assert_eq!(entries.len(), 1);
+        let (deadline_ms, id) = entries[0];
+        assert!(
+            deadline_ms >= before_ms.saturating_add(1_000)
+                && deadline_ms <= after_ms.saturating_add(1_000),
+            "KV EXPIRE 1s deadline {deadline_ms} must be anchored in exact ms [{}, {}]",
+            before_ms.saturating_add(1_000),
+            after_ms.saturating_add(1_000)
+        );
+        let entity = manager.get(id).expect("entity");
+        assert!(
+            !runtime
+                .db()
+                .try_entity_expired_at("exact_ttl", &entity, before_ms.saturating_add(58))
+                .expect("check 58ms"),
+            "1s TTL must never expire at 58 ms"
+        );
+        assert!(
+            !runtime
+                .db()
+                .try_entity_expired_at("exact_ttl", &entity, before_ms.saturating_add(500))
+                .expect("check 500ms"),
+            "1s TTL must never expire at 500 ms"
+        );
+        assert!(
+            runtime
+                .db()
+                .try_entity_expired_at("exact_ttl", &entity, after_ms.saturating_add(1_000))
+                .expect("check 1000ms"),
+            "1s TTL must expire once 1000 ms has elapsed"
+        );
+
+        // Immediately after write (well inside 1s), all four read surfaces agree it is live.
+        assert_eq!(
+            runtime
+                .get_kv("exact_ttl", "k1")
+                .expect("get_kv")
+                .map(|(v, _)| v),
+            Some(Value::text("live_val"))
+        );
+        assert_eq!(
+            runtime
+                .execute_query("KV LIST exact_ttl")
+                .expect("kv list")
+                .result
+                .records
+                .len(),
+            1
+        );
+        let sql_rows = runtime
+            .execute_query("SELECT key, value FROM exact_ttl")
+            .expect("sql select")
+            .result
+            .records;
+        assert_eq!(sql_rows.len(), 1);
+        assert_eq!(sql_rows[0].get("key"), Some(&Value::text("k1")));
+    }
+
+    #[test]
+    fn b67_kv_list_limit_1_as_json_and_sql_select_exclude_expired_without_sweeper() {
+        use super::{current_unix_ms_u64, Metadata, MetadataValue};
+        use crate::storage::engine::BTree;
+        use reddb_engine::storage::collection_read::PagedCollection;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("b67_list.rdb");
+        let mut runtime = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&path).with_memory_budget(128 * 1024 * 1024),
+        )
+        .expect("persistent runtime");
+        runtime.stop_background_tasks_for_test();
+        runtime
+            .execute_query("CREATE KV bench_kv")
+            .expect("create kv");
+
+        let now_ms = current_unix_ms_u64();
+        let expired_ms = now_ms.saturating_sub(2_000);
+        let store = runtime.db().store();
+
+        // Seed 80 expired keys (`ttl_000`..`ttl_079`, exceeding the 64-key refill
+        // window) ahead of one permanent key (`ttl_z`).
+        for i in 0..80usize {
+            let key = format!("ttl_{i:03}");
+            runtime
+                .execute_query(&format!("KV PUT bench_kv.{key} = 'gone_{i}'"))
+                .expect("put expired");
+            let (_, id) = runtime
+                .get_kv("bench_kv", &key)
+                .expect("get seeded")
+                .expect("present");
+            let mut meta = Metadata::new();
+            meta.set("_ttl_ms", MetadataValue::Int(1_000));
+            meta.set("_expires_at", MetadataValue::Timestamp(expired_ms));
+            store
+                .set_metadata("bench_kv", id, meta)
+                .expect("stamp expired");
+        }
+        runtime
+            .execute_query("KV PUT bench_kv.ttl_z = 'keep'")
+            .expect("put permanent");
+
+        let assert_all_surfaces_only_ttl_z = |rt: &RedDBRuntime, label: &str| {
+            assert_eq!(
+                rt.get_kv("bench_kv", "ttl_000").expect("get exp"),
+                None,
+                "{label}: KV GET must hide expired key"
+            );
+            assert_eq!(
+                rt.get_kv("bench_kv", "ttl_z")
+                    .expect("get live")
+                    .map(|(v, _)| v),
+                Some(Value::text("keep")),
+                "{label}: KV GET must return permanent ttl_z"
+            );
+
+            let list_all = rt
+                .execute_query("KV LIST bench_kv PREFIX ttl_")
+                .expect("kv list all")
+                .result
+                .records;
+            assert_eq!(
+                list_all.len(),
+                1,
+                "{label}: KV LIST PREFIX must return only ttl_z, got {}",
+                list_all.len()
+            );
+            assert_eq!(list_all[0].get("key"), Some(&Value::text("ttl_z")));
+
+            let list_limit1 = rt
+                .execute_query("KV LIST bench_kv PREFIX ttl_ LIMIT 1")
+                .expect("kv list limit 1")
+                .result
+                .records;
+            assert_eq!(
+                list_limit1.len(),
+                1,
+                "{label}: KV LIST LIMIT 1 must refill past expired keys and return ttl_z"
+            );
+            assert_eq!(list_limit1[0].get("key"), Some(&Value::text("ttl_z")));
+
+            let list_json = rt
+                .execute_query("KV LIST bench_kv PREFIX ttl_ AS JSON")
+                .expect("kv list as json")
+                .result
+                .records;
+            assert_eq!(list_json.len(), 1);
+            let json_val = list_json[0]
+                .get("json")
+                .or_else(|| list_json[0].get("value"))
+                .expect("json column")
+                .to_json();
+            let obj = json_val.as_object().expect("json object");
+            assert_eq!(
+                obj.len(),
+                1,
+                "{label}: KV LIST AS JSON must contain only live key, got {obj:?}"
+            );
+            assert_eq!(obj.get("z").and_then(|v| v.as_str()), Some("keep"));
+
+            let sql_rows = rt
+                .execute_query("SELECT key, value FROM bench_kv ORDER BY key")
+                .expect("sql select")
+                .result
+                .records;
+            assert_eq!(
+                sql_rows.len(),
+                1,
+                "{label}: SQL SELECT over KV must match KV LIST and hide expired keys"
+            );
+            assert_eq!(sql_rows[0].get("key"), Some(&Value::text("ttl_z")));
+            assert_eq!(sql_rows[0].get("value"), Some(&Value::text("keep")));
+        };
+
+        // 1. Resident path (no sweeper).
+        assert_all_surfaces_only_ttl_z(&runtime, "resident");
+
+        // 2. Backed paged path (no sweeper).
+        store.persist().expect("persist");
+        let manager = store.get_collection("bench_kv").expect("manager");
+        let root = store.collection_root_page("bench_kv").expect("root");
+        let base = PagedCollection::new(Arc::new(BTree::with_root(
+            Arc::clone(store.pager().expect("pager")),
+            root,
+        )));
+        manager.install_backing(
+            Arc::new(base),
+            root,
+            store.format_version(),
+            128 * 1024,
+            manager.count() as u64,
+        );
+        assert_all_surfaces_only_ttl_z(&runtime, "backed");
+
+        // 3. Rewriting an expired key before sweeper deletes the old row exposes
+        // the new live value across KV GET, KV LIST, and SQL SELECT.
+        runtime
+            .execute_query("KV PUT bench_kv.ttl_000 = 'reborn'")
+            .expect("rewrite expired");
+        assert_eq!(
+            runtime
+                .get_kv("bench_kv", "ttl_000")
+                .expect("get reborn")
+                .map(|(v, _)| v),
+            Some(Value::text("reborn"))
+        );
+        let list_after_reborn = runtime
+            .execute_query("KV LIST bench_kv PREFIX ttl_ LIMIT 1")
+            .expect("list reborn limit 1")
+            .result
+            .records;
+        assert_eq!(list_after_reborn.len(), 1);
+        assert_eq!(
+            list_after_reborn[0].get("key"),
+            Some(&Value::text("ttl_000"))
+        );
+        assert_eq!(
+            list_after_reborn[0].get("value"),
+            Some(&Value::text("reborn"))
+        );
+    }
+
+    #[test]
+    fn b67_kv_legacy_relative_ttl_and_explicit_renewal_preserved() {
+        use super::{kv_stored_ttl_ms, Metadata, MetadataValue};
+
+        let mut runtime = RedDBRuntime::in_memory().expect("runtime");
+        runtime.stop_background_tasks_for_test();
+        runtime
+            .execute_query("CREATE KV renew_kv")
+            .expect("create kv");
+
+        // 1. Explicit TTL renewal via KV INCR preserves `_ttl_ms` AND re-anchors
+        // authoritative millisecond `_expires_at`.
+        runtime
+            .execute_query("KV PUT renew_kv.ctr = 1 EXPIRE 2s")
+            .expect("put counter with 2s ttl");
+        let (_, id1) = runtime
+            .get_kv("renew_kv", "ctr")
+            .expect("get ctr")
+            .expect("ctr present");
+        let store = runtime.db().store();
+        let meta1 = store
+            .try_get_metadata("renew_kv", id1, usize::MAX)
+            .expect("meta1")
+            .expect("has meta1");
+        let exp1 = match meta1.get("_expires_at") {
+            Some(MetadataValue::Timestamp(ms)) => *ms,
+            other => panic!("expected Timestamp _expires_at, got {other:?}"),
+        };
+        assert_eq!(kv_stored_ttl_ms(&meta1), Some(2_000));
+
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        runtime
+            .execute_query("KV INCR renew_kv.ctr BY 1")
+            .expect("incr counter");
+        let (val2, id2) = runtime
+            .get_kv("renew_kv", "ctr")
+            .expect("get ctr 2")
+            .expect("ctr present 2");
+        assert_eq!(val2, Value::Integer(2));
+        let meta2 = store
+            .try_get_metadata("renew_kv", id2, usize::MAX)
+            .expect("meta2")
+            .expect("has meta2");
+        let exp2 = match meta2.get("_expires_at") {
+            Some(MetadataValue::Timestamp(ms)) => *ms,
+            other => panic!("expected Timestamp _expires_at after INCR, got {other:?}"),
+        };
+        assert_eq!(kv_stored_ttl_ms(&meta2), Some(2_000));
+        assert!(
+            exp2 >= exp1.saturating_add(15),
+            "renewal must advance authoritative _expires_at ({exp1} -> {exp2})"
+        );
+
+        // 2. Legacy row carrying only `_ttl_ms` (without `_expires_at`) still
+        // expires cleanly on read via `created_at * 1000 + _ttl_ms`.
+        runtime
+            .execute_query("KV PUT renew_kv.legacy = 'old'")
+            .expect("put legacy");
+        let (_, legacy_id) = runtime
+            .get_kv("renew_kv", "legacy")
+            .expect("get legacy")
+            .expect("legacy present");
+        let mut legacy_meta = Metadata::new();
+        legacy_meta.set("_ttl_ms", MetadataValue::Int(0));
+        store
+            .set_metadata("renew_kv", legacy_id, legacy_meta)
+            .expect("set legacy meta");
+        assert_eq!(
+            runtime
+                .get_kv("renew_kv", "legacy")
+                .expect("get expired legacy"),
+            None,
+            "legacy _ttl_ms-only row without _expires_at must still expire on KV GET"
+        );
+        let listed = runtime
+            .execute_query("KV LIST renew_kv PREFIX legacy")
+            .expect("list legacy")
+            .result
+            .records;
+        assert!(
+            listed.is_empty(),
+            "legacy _ttl_ms-only row without _expires_at must still expire on KV LIST"
+        );
     }
 }
 
