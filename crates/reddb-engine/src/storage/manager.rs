@@ -16,8 +16,8 @@
 
 mod backing;
 pub use backing::{
-    BackingRefusal, BackingReservation, CleanBackingCut, PagedEntityCursor, PinnedBackingView,
-    ProjectedGroupScanItem,
+    BackingRefusal, BackingReservation, BorrowedDocumentScanItem, BorrowedDocumentScanMetrics,
+    CleanBackingCut, PagedEntityCursor, PinnedBackingView, ProjectedGroupScanItem,
 };
 mod graph_index_merge;
 

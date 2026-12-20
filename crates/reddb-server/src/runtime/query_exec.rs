@@ -11,6 +11,7 @@ pub(super) use aggregate::{is_scalar_count_query, table_scan};
 mod aggregate_planner;
 mod aggregate_pushdown_dispatch;
 mod cron_occurrences;
+mod document_scan;
 mod enhanced_select;
 mod expression_residual;
 mod filter_compiled;

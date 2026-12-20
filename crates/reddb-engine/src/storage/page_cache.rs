@@ -59,6 +59,7 @@ static SCAN_RING_PROTECTED_HOT_PAGES_TOTAL: AtomicU64 = AtomicU64::new(0);
 static BORROWED_PAGE_HITS_TOTAL: AtomicU64 = AtomicU64::new(0);
 static BORROWED_PAGE_BYTES_SAVED_TOTAL: AtomicU64 = AtomicU64::new(0);
 static BORROWED_PAGE_MISS_FALLBACKS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static OWNED_PAGE_CLONE_HITS_TOTAL: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 fn parse_scan_ring_disabled_flag(raw: &str) -> bool {
@@ -132,6 +133,20 @@ pub(crate) fn record_borrowed_page_hit(page_bytes: u64) {
 #[inline]
 pub(crate) fn record_borrowed_page_miss_fallback() {
     BORROWED_PAGE_MISS_FALLBACKS_TOTAL.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn record_owned_page_clone_hit() {
+    OWNED_PAGE_CLONE_HITS_TOTAL.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Cumulative count of resident `PageCache` hits that materialized an owned
+/// 16 KiB `Page::clone` via `PageCache::get` / `get_with_touch` (`B-42`).
+/// Separates actual resident hot copies from zero-copy `with_page` hits,
+/// recovery overlays, and cold I/O misses.
+#[inline]
+pub fn owned_page_clone_hits_total() -> u64 {
+    OWNED_PAGE_CLONE_HITS_TOTAL.load(Ordering::Relaxed)
 }
 
 /// Returns `true` when `REDDB_DISABLE_SCAN_RING_STRATEGY` is set to a truthy
@@ -777,6 +792,9 @@ pub struct CacheStats {
     pub hand_rewinds: u64,
     /// Number of incoming misses matching a staggered recent-admission sample.
     pub refault_rewind_hits: u64,
+    /// Number of resident cache hits that materialized an owned 16 KiB `Page::clone`
+    /// via `get` / `get_with_touch` (excludes zero-copy `with_page` hits).
+    pub owned_clone_hits: u64,
 }
 
 impl CacheStats {
@@ -819,6 +837,7 @@ fn current_stat_stripe() -> usize {
 struct StatStripe {
     hits: AtomicU64,
     misses: AtomicU64,
+    owned_clone_hits: AtomicU64,
 }
 
 /// Lock-free, thread-striped per-shard statistics counters (`M-14` Pillar 4) so
@@ -860,12 +879,22 @@ impl AtomicCacheStats {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    #[inline]
+    fn record_owned_clone_hit(&self) {
+        self.stripes[current_stat_stripe()]
+            .owned_clone_hits
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     fn snapshot(&self) -> CacheStats {
         let mut hits = 0u64;
         let mut misses = 0u64;
+        let mut owned_clone_hits = 0u64;
         for stripe in &self.stripes {
             hits = hits.saturating_add(stripe.hits.load(Ordering::Relaxed));
             misses = misses.saturating_add(stripe.misses.load(Ordering::Relaxed));
+            owned_clone_hits =
+                owned_clone_hits.saturating_add(stripe.owned_clone_hits.load(Ordering::Relaxed));
         }
         CacheStats {
             hits,
@@ -874,6 +903,7 @@ impl AtomicCacheStats {
             writebacks: self.writebacks.load(Ordering::Relaxed),
             hand_rewinds: self.hand_rewinds.load(Ordering::Relaxed),
             refault_rewind_hits: self.refault_rewind_hits.load(Ordering::Relaxed),
+            owned_clone_hits,
         }
     }
 
@@ -881,6 +911,7 @@ impl AtomicCacheStats {
         for stripe in &self.stripes {
             stripe.hits.store(0, Ordering::Relaxed);
             stripe.misses.store(0, Ordering::Relaxed);
+            stripe.owned_clone_hits.store(0, Ordering::Relaxed);
         }
         self.evictions.store(0, Ordering::Relaxed);
         self.writebacks.store(0, Ordering::Relaxed);
@@ -1016,7 +1047,12 @@ impl PageCacheShard {
     /// so sequential scans can still benefit from cached pages without inflating
     /// cold pages' SIEVE retention bits.
     pub fn get_with_touch(&self, page_id: u32, touch_visited: bool) -> Option<Page> {
-        self.with_page_touch(page_id, touch_visited, Page::clone)
+        let page = self.with_page_touch(page_id, touch_visited, Page::clone);
+        if page.is_some() {
+            self.stats.record_owned_clone_hit();
+            record_owned_page_clone_hit();
+        }
+        page
     }
 
     /// Inspect a resident cached page by shared reference without cloning its
@@ -1938,6 +1974,7 @@ impl PageCache {
             agg.writebacks += cs.writebacks;
             agg.hand_rewinds += cs.hand_rewinds;
             agg.refault_rewind_hits += cs.refault_rewind_hits;
+            agg.owned_clone_hits += cs.owned_clone_hits;
         }
         agg
     }
@@ -2001,7 +2038,12 @@ impl PageCache {
     /// hits return the cached page without setting the SIEVE `visited` bit so
     /// sequential scans do not distort hot working-set eviction order.
     pub fn get_with_strategy(&self, page_id: u32, ctx: &mut RingBufferContext) -> Option<Page> {
-        self.with_page_with_strategy(page_id, ctx, Page::clone)
+        let hit = self.with_page_with_strategy(page_id, ctx, Page::clone);
+        if hit.is_some() {
+            self.shard_for(page_id).stats.record_owned_clone_hit();
+            record_owned_page_clone_hit();
+        }
+        hit
     }
 
     /// Strategy-aware clean insertion (does not overwrite a newer resident image).

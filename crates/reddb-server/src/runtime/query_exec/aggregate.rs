@@ -985,6 +985,8 @@ fn aggregate_rows(
         .zip(hypertable.as_ref())
         .and_then(|(filter, spec)| super::helpers::sealed_time_filter(spec, query, filter));
     let agg_mask_schema = table_masked.then(|| manager.column_schema()).flatten();
+    let initial_sensitive_query = sensitive_query;
+    let mut doc_agg_result = None;
     let mut matched_count = 0u64;
     let mut consume = |entity: &crate::storage::UnifiedEntity| -> RedDBResult<bool> {
         // Apply WHERE to the same logical tags as a non-aggregate table scan.
@@ -1242,58 +1244,141 @@ fn aggregate_rows(
         crate::storage::unified::SegmentManager::scan_entity_visible(snapshot.as_ref(), entity)
     };
     match &indexed {
-        None => crate::runtime::function_budget::try_scan_result(
-            |mut visit| {
+        None => {
+            // B-42: leaf-batched, single-pass last-wins, morsel-parallel zero-copy
+            // borrowed scan for paged `CollectionModel::Document` aggregates.
+            // On scalar filtered queries (`!has_group_by && effective_filter.is_some()`),
+            // let `doc_bitmap_cache` run first so sparse/geo/H3 repeat scans keep
+            // skipping leaves; on GROUP BY, unfiltered, first-scan, dense, or
+            // nested-path queries, run the zero-copy borrowed document aggregator directly.
+            let mut doc_agg_handled = false;
+            if time_filter.is_none()
+                && !initial_sensitive_query
+                && !table_masked
+                && (has_group_by || effective_filter.is_none())
+            {
+                if let super::document_scan::PagedDocumentAggOutcome::Handled {
+                    groups: doc_groups,
+                    matched_count: doc_matched,
+                } = super::document_scan::try_accumulate_paged_document_aggregate(
+                    db,
+                    &manager,
+                    query,
+                    table_name,
+                    table_alias,
+                    effective_filter.as_ref(),
+                    effective_group_by,
+                    all_aggregate_projections,
+                    &aggregate_filters,
+                    &agg_plan,
+                    scalar_count,
+                    max_groups,
+                    snapshot.as_ref(),
+                )? {
+                    doc_agg_result = Some((doc_groups, doc_matched));
+                    doc_agg_handled = true;
+                }
+            }
+            if !doc_agg_handled {
+                let mut bitmap_handled = false;
                 if time_filter.is_none() {
                     if let Some(doc_filter) = effective_filter.as_ref() {
-                        if crate::storage::doc_bitmap_cache::try_scan_document_collection_with_bitmap(
-                            db,
-                            &manager,
-                            table_name,
-                            table_alias,
-                            doc_filter,
-                            snapshot.as_ref(),
-                            usize::MAX,
-                            true,
-                            observed.as_mut(),
-                            &mut visit,
-                        )? == crate::storage::doc_bitmap_cache::DocBitmapScanOutcome::Handled
-                        {
-                            return Ok(());
-                        }
+                        crate::runtime::function_budget::try_scan_result(
+                            |mut visit| {
+                                if crate::storage::doc_bitmap_cache::try_scan_document_collection_with_bitmap(
+                                    db,
+                                    &manager,
+                                    table_name,
+                                    table_alias,
+                                    doc_filter,
+                                    snapshot.as_ref(),
+                                    usize::MAX,
+                                    true,
+                                    observed.as_mut(),
+                                    &mut visit,
+                                )? == crate::storage::doc_bitmap_cache::DocBitmapScanOutcome::Handled
+                                {
+                                    bitmap_handled = true;
+                                }
+                                Ok(())
+                            },
+                            |entity| {
+                                if db.entity_visible_in_collection_at_read(
+                                    table_name, &manager, entity,
+                                ) {
+                                    consume(entity)
+                                } else {
+                                    Ok(true)
+                                }
+                            },
+                        )?;
                     }
                 }
-                if let Some(mut compare) = integer_equality {
-                    let mut check = |entity: &crate::storage::UnifiedEntity| {
-                        let matched = compare(entity);
-                        if matched == Some(false) || !visible(entity) {
-                            return true;
-                        }
-                        filter_proven.set(matched == Some(true));
-                        visit(entity)
-                    };
-                    return manager.try_for_each_entity_observed(
-                        usize::MAX,
-                        observed.as_mut(),
-                        time_filter,
-                        &mut check,
-                    );
+                if !bitmap_handled
+                    && time_filter.is_none()
+                    && !initial_sensitive_query
+                    && !table_masked
+                {
+                    if let super::document_scan::PagedDocumentAggOutcome::Handled {
+                        groups: doc_groups,
+                        matched_count: doc_matched,
+                    } = super::document_scan::try_accumulate_paged_document_aggregate(
+                        db,
+                        &manager,
+                        query,
+                        table_name,
+                        table_alias,
+                        effective_filter.as_ref(),
+                        effective_group_by,
+                        all_aggregate_projections,
+                        &aggregate_filters,
+                        &agg_plan,
+                        scalar_count,
+                        max_groups,
+                        snapshot.as_ref(),
+                    )? {
+                        doc_agg_result = Some((doc_groups, doc_matched));
+                        doc_agg_handled = true;
+                    }
                 }
-                manager.try_for_each_entity_observed(
-                    usize::MAX,
-                    observed.as_mut(),
-                    time_filter,
-                    |entity| !visible(entity) || visit(entity),
-                )
-            },
-            |entity| {
-                if db.entity_visible_in_collection_at_read(table_name, &manager, entity) {
-                    consume(entity)
-                } else {
-                    Ok(true)
+                if !bitmap_handled && !doc_agg_handled {
+                    crate::runtime::function_budget::try_scan_result(
+                        |visit| {
+                            if let Some(mut compare) = integer_equality {
+                                let mut check = |entity: &crate::storage::UnifiedEntity| {
+                                    let matched = compare(entity);
+                                    if matched == Some(false) || !visible(entity) {
+                                        return true;
+                                    }
+                                    filter_proven.set(matched == Some(true));
+                                    visit(entity)
+                                };
+                                return manager.try_for_each_entity_observed(
+                                    usize::MAX,
+                                    observed.as_mut(),
+                                    time_filter,
+                                    &mut check,
+                                );
+                            }
+                            manager.try_for_each_entity_observed(
+                                usize::MAX,
+                                observed.as_mut(),
+                                time_filter,
+                                |entity| !visible(entity) || visit(entity),
+                            )
+                        },
+                        |entity| {
+                            if db.entity_visible_in_collection_at_read(table_name, &manager, entity)
+                            {
+                                consume(entity)
+                            } else {
+                                Ok(true)
+                            }
+                        },
+                    )?;
                 }
-            },
-        )?,
+            }
+        }
         Some(rows) => {
             let mut wanted = true;
             // Each candidate is resolved to the version this statement sees,
@@ -1322,6 +1407,33 @@ fn aggregate_rows(
                 })
             {
                 return Ok(None);
+            }
+        }
+    }
+
+    if let Some((doc_groups, doc_matched)) = doc_agg_result {
+        if scalar_count {
+            matched_count = doc_matched;
+        } else {
+            for (group_values, state) in doc_groups {
+                let key = if has_group_by {
+                    build_aggregate_group_key(&group_values)
+                } else {
+                    Vec::new()
+                };
+                match groups.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(mut occ) => {
+                        occ.get_mut()
+                            .state
+                            .merge_with_host(&NativeAggregateHost, state);
+                    }
+                    std::collections::hash_map::Entry::Vacant(vac) => {
+                        vac.insert(AggregateGroup {
+                            group_values,
+                            state,
+                        });
+                    }
+                }
             }
         }
     }
@@ -2918,7 +3030,7 @@ impl RadixScatterAccumulator {
 /// Under `HardwareGreedMode::Yielding` or small scans (`< 8,192` rows) this
 /// returns `workers = 1` so OLTP tail latency is never disturbed; under
 /// `Balanced`/`Greedy` it scales smoothly across `effective_vcpus` (`1..=32`).
-fn resolve_htap_morsel_plan(
+pub(super) fn resolve_htap_morsel_plan(
     db: &RedDB,
     row_count: usize,
 ) -> crate::utils::hardware_envelope::MorselExecutionPlan {
