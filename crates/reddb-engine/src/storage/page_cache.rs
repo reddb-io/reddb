@@ -22,7 +22,7 @@ use parking_lot::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::cell::UnsafeCell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use super::page::{Page, PAGE_SIZE};
 use super::AtomicU64;
@@ -1058,6 +1058,20 @@ impl AtomicCacheStats {
     }
 }
 
+/// 128-byte-aligned cross-shard resident page counter (`M-14`).
+///
+/// Mutated only on structural insert/evict/remove/clear (never on cache hits),
+/// so steady-state read paths keep the line in L1 Shared state and
+/// `PageCache::len()` answers in O(1) without acquiring up to 128 shard locks.
+#[repr(align(128))]
+struct CachePaddedLen(AtomicUsize);
+
+impl CachePaddedLen {
+    fn new() -> Self {
+        Self(AtomicUsize::new(0))
+    }
+}
+
 /// SIEVE-based page cache
 ///
 /// Thread-safe page cache using the SIEVE eviction algorithm.
@@ -1068,6 +1082,10 @@ pub struct PageCacheShard {
     /// Maximum number of pages to cache
     capacity: usize,
     target: AtomicUsize,
+    /// Exact count of resident pages in `index` (mutated only under `index` write lock).
+    len: AtomicUsize,
+    /// Optional shared total counter owned by parent [`PageCache`].
+    parent_total: Option<Arc<CachePaddedLen>>,
     /// Publish index, slots and FIFO changes together. Hits do not take this lock.
     structure: Mutex<()>,
     /// Page ID -> Entry index mapping (128 B cache-line isolated)
@@ -1097,10 +1115,16 @@ pub struct PageCacheShard {
 impl PageCacheShard {
     /// Create a new page cache with specified capacity
     pub fn new(capacity: usize) -> Self {
+        Self::new_with_parent(capacity, None)
+    }
+
+    fn new_with_parent(capacity: usize, parent_total: Option<Arc<CachePaddedLen>>) -> Self {
         let capacity = capacity.max(MIN_CACHE_CAPACITY);
 
         Self {
             capacity,
+            len: AtomicUsize::new(0),
+            parent_total,
             structure: Mutex::new(()),
             index: PaddedRwLock::new(HashMap::new()),
             fifo: Mutex::new(VecDeque::new()),
@@ -1112,6 +1136,28 @@ impl PageCacheShard {
             refault_rewind_enabled: AtomicBool::new(!sieve_refault_rewind_disabled()),
             stats: AtomicCacheStats::default(),
             dirty_evictions: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn inc_len(&self, delta: usize) {
+        if delta == 0 {
+            return;
+        }
+        self.len.fetch_add(delta, Ordering::Relaxed);
+        if let Some(total) = &self.parent_total {
+            total.0.fetch_add(delta, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn dec_len(&self, delta: usize) {
+        if delta == 0 {
+            return;
+        }
+        self.len.fetch_sub(delta, Ordering::Relaxed);
+        if let Some(total) = &self.parent_total {
+            total.0.fetch_sub(delta, Ordering::Relaxed);
         }
     }
 
@@ -1146,12 +1192,14 @@ impl PageCacheShard {
         self.dirty_evictions.load(Ordering::SeqCst)
     }
 
-    /// Get the current number of cached pages
+    /// Get the current number of cached pages in O(1) without locking `index`.
+    #[inline]
     pub fn len(&self) -> usize {
-        cache_read(&self.index).len()
+        self.len.load(Ordering::Relaxed)
     }
 
     /// Check if cache is empty
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -1305,7 +1353,9 @@ impl PageCacheShard {
         self.meta.vacate(slot);
         {
             let mut index = cache_write(&self.index);
-            index.remove(&page_id);
+            if index.remove(&page_id).is_some() {
+                self.dec_len(1);
+            }
         }
         {
             let mut fifo = cache_lock(&self.fifo);
@@ -1411,7 +1461,9 @@ impl PageCacheShard {
         // Update index
         {
             let mut index = cache_write(&self.index);
-            index.insert(page_id, slot);
+            if index.insert(page_id, slot).is_none() {
+                self.inc_len(1);
+            }
         }
 
         // Bind the metadata slot to this page (tag = page_id, visited
@@ -1590,7 +1642,9 @@ impl PageCacheShard {
             // Remove from index
             {
                 let mut index = cache_write(&self.index);
-                index.remove(&page_id);
+                if index.remove(&page_id).is_some() {
+                    self.dec_len(1);
+                }
             }
 
             // Remove from FIFO and update staggered 2-admission refault window.
@@ -1721,7 +1775,9 @@ impl PageCacheShard {
         // Get and remove from index
         let slot = {
             let mut index = cache_write(&self.index);
-            index.remove(&page_id)?
+            let slot = index.remove(&page_id)?;
+            self.dec_len(1);
+            slot
         };
 
         // Remove entry
@@ -1871,7 +1927,9 @@ impl PageCacheShard {
         let mut fifo = cache_lock(&self.fifo);
         let mut free_slots = cache_lock(&self.free_slots);
 
+        let removed = index.len();
         index.clear();
+        self.dec_len(removed);
         entries.clear();
         entries.shrink_to_fit();
         fifo.clear();
@@ -1949,7 +2007,9 @@ impl PageCacheShard {
         }
         {
             let mut index = cache_write(&self.index);
-            index.insert(page_id, slot);
+            if index.insert(page_id, slot).is_none() {
+                self.inc_len(1);
+            }
         }
         self.meta.occupy(slot, page_id);
         {
@@ -2008,6 +2068,7 @@ fn choose_shard_count(capacity: usize) -> usize {
 pub struct PageCache {
     shards: Box<[PageCacheShard]>,
     capacity: usize,
+    total_len: Arc<CachePaddedLen>,
 }
 
 impl PageCache {
@@ -2017,13 +2078,20 @@ impl PageCache {
         debug_assert!(shard_count.is_power_of_two() && shard_count <= capacity);
         let base = capacity / shard_count;
         let extra = capacity % shard_count;
+        let total_len = Arc::new(CachePaddedLen::new());
         let shards: Vec<PageCacheShard> = (0..shard_count)
-            .map(|i| PageCacheShard::new(base + usize::from(i < extra)))
+            .map(|i| {
+                PageCacheShard::new_with_parent(
+                    base + usize::from(i < extra),
+                    Some(Arc::clone(&total_len)),
+                )
+            })
             .collect();
         let total: usize = shards.iter().map(PageCacheShard::capacity).sum();
         Self {
             shards: shards.into_boxed_slice(),
             capacity: total,
+            total_len,
         }
     }
 
@@ -2064,12 +2132,14 @@ impl PageCache {
         &self.shards[(page_id as usize) & (self.shards.len() - 1)]
     }
 
+    #[inline]
     pub fn len(&self) -> usize {
-        self.shards.iter().map(|s| s.len()).sum()
+        self.total_len.0.load(Ordering::Relaxed)
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
-        self.shards.iter().all(|s| s.is_empty())
+        self.len() == 0
     }
 
     pub fn capacity(&self) -> usize {
@@ -4275,5 +4345,77 @@ mod tests {
             after.bytes_clone_avoided_total
                 >= before.bytes_clone_avoided_total + 16_000 * (PAGE_SIZE as u64)
         );
+    }
+
+    #[test]
+    fn m14_atomic_page_cache_len_matches_exact_index_across_all_transitions() {
+        let cache = PageCache::new(64);
+        let assert_exact = |c: &PageCache| {
+            let mut index_sum = 0usize;
+            let mut shard_sum = 0usize;
+            for shard in c.shards.iter() {
+                let exact = cache_read(&shard.index).len();
+                assert_eq!(
+                    shard.len(),
+                    exact,
+                    "shard atomic len must match index.len()"
+                );
+                index_sum += exact;
+                shard_sum += shard.len();
+            }
+            assert_eq!(c.len(), index_sum, "cache total_len must match exact sum");
+            assert_eq!(c.len(), shard_sum);
+            assert_eq!(c.is_empty(), index_sum == 0);
+        };
+
+        assert_exact(&cache);
+        // Inserts + duplicate updates
+        for id in 0..40u32 {
+            cache.insert(id, make_page(id));
+        }
+        assert_exact(&cache);
+        for id in 0..20u32 {
+            cache.insert_dirty(id, make_page(id));
+        }
+        assert_exact(&cache);
+
+        // Prewarmed inserts (both absent and duplicate)
+        for id in 35..55u32 {
+            let _ = cache.insert_prewarmed(id, make_page(id));
+        }
+        assert_exact(&cache);
+
+        // SIEVE evictions under capacity overflow
+        for id in 55..140u32 {
+            let _ = cache.insert(id, make_page(id));
+        }
+        assert_exact(&cache);
+
+        // Ring buffer strategy evictions (evict_ring_victim)
+        let mut ring = RingBufferContext::new(BufferAccessStrategy::CustomRing(4));
+        for id in 200..220u32 {
+            let _ = cache.insert_if_absent_with_strategy(id, make_page(id), &mut ring);
+        }
+        assert_exact(&cache);
+
+        // Explicit removals (present and absent)
+        for id in 100..230u32 {
+            let _ = cache.remove(id);
+        }
+        assert_exact(&cache);
+
+        // Retarget shrink evictions
+        for id in 300..364u32 {
+            let _ = cache.insert(id, make_page(id));
+        }
+        assert_exact(&cache);
+        cache.retarget(16);
+        assert_exact(&cache);
+
+        // Full clear
+        cache.clear();
+        assert_exact(&cache);
+        assert_eq!(cache.len(), 0);
+        assert!(cache.is_empty());
     }
 }
