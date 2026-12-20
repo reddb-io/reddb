@@ -2501,11 +2501,13 @@ impl SupervisorNode {
             }
 
             // Charge work to the heartbeat period. Do not replay missed ticks.
-            let delay = if self.inventory_id.is_some() {
-                tick.saturating_sub(started.elapsed())
-            } else {
-                interval
-            };
+            let delay = supervisor_loop_sleep_delay(
+                self.inventory_id.is_some(),
+                self.config.mode,
+                tick,
+                interval,
+                started.elapsed(),
+            );
             tokio::select! {
                 _ = tokio::time::sleep(delay) => {}
                 _ = self.wake.notified() => {}
@@ -4003,6 +4005,21 @@ fn acknowledges(
         })
 }
 
+#[inline]
+fn supervisor_loop_sleep_delay(
+    inventory_managed: bool,
+    mode: SupervisorMode,
+    tick: Duration,
+    interval: Duration,
+    elapsed: Duration,
+) -> Duration {
+    if inventory_managed || mode == SupervisorMode::ShardedCluster {
+        tick.saturating_sub(elapsed)
+    } else {
+        interval
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5435,5 +5452,43 @@ mod tests {
         let pinned2 = leader.prepare_peer_heartbeat("legacy", 2, 0, 0, 5_000, 5, 5, &mut cache);
         assert!(!pinned2.sent_is_delta);
         assert_eq!(pinned2.request.control_plane_entries.len(), 5);
+    }
+
+    #[test]
+    fn supervisor_loop_sleep_delay_charges_sharded_cluster_ticks() {
+        let interval = Duration::from_millis(200);
+        // Non-inventory ShardedCluster leader spent 100ms in quorum_grace: sleep only 100ms.
+        assert_eq!(
+            supervisor_loop_sleep_delay(
+                false,
+                SupervisorMode::ShardedCluster,
+                interval,
+                interval,
+                Duration::from_millis(100),
+            ),
+            Duration::from_millis(100)
+        );
+        // Follower with 15ms left before election timeout sleeps only 15ms (not 200ms).
+        assert_eq!(
+            supervisor_loop_sleep_delay(
+                false,
+                SupervisorMode::ShardedCluster,
+                Duration::from_millis(15),
+                interval,
+                Duration::ZERO,
+            ),
+            Duration::from_millis(15)
+        );
+        // PrimaryReplica non-inventory preserves legacy interval spacing.
+        assert_eq!(
+            supervisor_loop_sleep_delay(
+                false,
+                SupervisorMode::PrimaryReplica,
+                interval,
+                interval,
+                Duration::from_millis(80),
+            ),
+            interval
+        );
     }
 }

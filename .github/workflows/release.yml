@@ -416,6 +416,7 @@ jobs:
             PGO_GEN_TARGET="$RUNNER_TEMP/pgo-gen-target-${{ matrix.asset_name }}"
             rm -rf "$PGO_DIR" "$PGO_GEN_TARGET"
             mkdir -p "$PGO_DIR"
+            rustup component add llvm-tools-preview
             LLVM_PROFDATA="$(find "$(rustc --print sysroot)/lib/rustlib" -name llvm-profdata -type f -print -quit)"
             test -x "$LLVM_PROFDATA"
 
