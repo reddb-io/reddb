@@ -12,7 +12,7 @@ const MAX_REQUESTS: usize = 32;
 struct Scope {
     collection: String,
     key: String,
-    ttl_ms: u64,
+    ttl_ms: Option<u64>,
     identity: Option<(String, crate::auth::Role)>,
     principal: Option<crate::auth::UserId>,
     tenant: Option<String>,
@@ -101,7 +101,7 @@ mod tests {
         {
             let _guard = key.lock();
             assert!(ops
-                .try_increment_group("rate", "token", 120000, 2)
+                .try_increment_group("rate", "token", Some(120000), &[1, 1])
                 .expect("preflight")
                 .is_none());
         }
@@ -162,7 +162,7 @@ mod tests {
                 let queued = lock
                     .counter_waiters
                     .get()
-                    .and_then(|waiters| waiters.0.lock().as_ref().map(|group| group.replies.len()))
+                    .and_then(|waiters| waiters.0.lock().as_ref().map(|group| group.requests.len()))
                     .unwrap_or(0);
                 if queued == writers.len() || Instant::now() >= until {
                     break queued;
@@ -216,12 +216,132 @@ mod tests {
             vec!["api".to_owned()]
         );
     }
+
+    #[test]
+    fn b47_paged_operational_directory_coalesces_plain_incr_and_decr_in_grouped_and_strict_modes() {
+        use crate::api::DurabilityMode;
+        use crate::storage::profile::StorageDeployPreset;
+
+        for mode in [DurabilityMode::WalDurableGrouped, DurabilityMode::Strict] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let options = crate::RedDBOptions::persistent(dir.path().join("paged_counter.rdb"))
+                .with_storage_profile(StorageDeployPreset::Serverless.selection())
+                .expect("paged operational directory profile")
+                .with_durability_mode(mode);
+            let runtime = RedDBRuntime::with_options(options.clone()).expect("open paged runtime");
+            assert!(
+                runtime.db().store().wal_lane_count() > 0,
+                "paged profile must expose WAL lanes"
+            );
+            runtime
+                .execute_query("CREATE KV counters")
+                .expect("create kv");
+            let ops = KvAtomicOps::new(&runtime);
+            ops.set(
+                CollectionModel::KV,
+                "counters",
+                "hot",
+                Value::Integer(100),
+                None,
+                false,
+            )
+            .expect("seed counter");
+
+            // Hold the per-key RMW lock so 8 concurrent writers (plain INCR
+            // without TTL, INCR BY 5, DECR) queue and coalesce into ONE batch.
+            let lock = runtime.inner.rmw_locks.lock_for("counters", "hot");
+            for fail in [true, false] {
+                let gate = lock.lock();
+                let deltas = [1i64, 1, 5, -1, 1, 2, 1, -2]; // net = +8
+                let mut writers = Vec::new();
+                for delta in deltas {
+                    let rt = runtime.clone();
+                    writers.push(std::thread::spawn(move || {
+                        KvAtomicOps::new(&rt).incr(
+                            CollectionModel::KV,
+                            "counters",
+                            "hot",
+                            delta,
+                            None,
+                        )
+                    }));
+                }
+                let until = Instant::now() + Duration::from_secs(10);
+                let registered = loop {
+                    let queued = lock
+                        .counter_waiters
+                        .get()
+                        .and_then(|w| w.0.lock().as_ref().map(|g| g.requests.len()))
+                        .unwrap_or(0);
+                    if queued == deltas.len() || Instant::now() >= until {
+                        break queued;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                };
+                assert_eq!(registered, deltas.len(), "all 8 writers must coalesce");
+                let fsyncs_before = runtime.db().store().wal_fsync_count();
+                runtime
+                    .db()
+                    .store()
+                    .test_fail_deferred_wal_append
+                    .store(fail, Ordering::Release);
+                drop(gate);
+                let results: Vec<_> = writers
+                    .into_iter()
+                    .map(|t| t.join().expect("writer"))
+                    .collect();
+                if fail {
+                    assert!(results.iter().all(Result::is_err));
+                    assert_eq!(
+                        ops.get(CollectionModel::KV, "counters", "hot")
+                            .expect("preserved after rollback"),
+                        Some(Value::Integer(100))
+                    );
+                } else {
+                    let returned: Vec<i64> = results
+                        .into_iter()
+                        .collect::<Result<_, _>>()
+                        .expect("coalesced results");
+                    assert_eq!(returned.len(), deltas.len());
+                    assert_eq!(
+                        ops.get(CollectionModel::KV, "counters", "hot")
+                            .expect("final value"),
+                        Some(Value::Integer(108))
+                    );
+                    let fsyncs_used = runtime
+                        .db()
+                        .store()
+                        .wal_fsync_count()
+                        .saturating_sub(fsyncs_before);
+                    assert_eq!(
+                        fsyncs_used, 1,
+                        "8 coalesced paged KV INCR/DECR waiters in {mode:?} must share 1 WAL fsync, got {fsyncs_used}"
+                    );
+                    if let Some(pager) = runtime.db().store().pager() {
+                        assert_eq!(
+                            pager.dirty_page_count(),
+                            0,
+                            "WAL-only coalesced counter chain must dirty 0 pager pages"
+                        );
+                    }
+                }
+            }
+            drop(runtime);
+            let reopened = RedDBRuntime::with_options(options).expect("reopen paged runtime");
+            assert_eq!(
+                KvAtomicOps::new(&reopened)
+                    .get(CollectionModel::KV, "counters", "hot")
+                    .expect("read after cold reopen"),
+                Some(Value::Integer(108))
+            );
+        }
+    }
 }
 
 type Reply = Result<Option<i64>, String>;
 struct Group {
     scope: Scope,
-    replies: Vec<Sender<Reply>>,
+    requests: Vec<(i64, Sender<Reply>)>,
 }
 
 #[derive(Default)]
@@ -301,17 +421,20 @@ pub(super) fn increment(
     row: &RmwRowLock,
     collection: &str,
     key: &str,
-    ttl_ms: u64,
+    by: i64,
+    ttl_ms: Option<u64>,
 ) -> RedDBResult<Option<i64>> {
     let store = runtime.db().store();
     let config = store.config();
     let limit = config.group_commit.max_statements.min(MAX_REQUESTS);
+    let backed_wal = store.wal_lane_count() > 0 || config.embedded_wal_path.is_some();
     // Expiry is stored relative to whole-second entity timestamps. With a
     // subsecond TTL the predecessor may already be expired at creation.
-    if ttl_ms < 1000
+    if ttl_ms.is_some_and(|ms| ms < 1000)
         || limit < 2
-        || config.durability_mode != crate::api::DurabilityMode::WalDurableGrouped
-        || config.embedded_wal_path.is_none()
+        || !backed_wal
+        || runtime.primary_replication().is_some()
+        || runtime.has_cluster_coordinator()
         || store.vault_publication_lock.is_owned_by_current_thread()
         || !super::kv_write::atomic_available(runtime, collection)?
     {
@@ -335,15 +458,15 @@ pub(super) fn increment(
     let leader = {
         let mut open = waiters.0.lock();
         if let Some(group) = open.as_mut() {
-            if group.scope != scope || group.replies.len() >= limit {
+            if group.scope != scope || group.requests.len() >= limit {
                 return Ok(None);
             }
-            group.replies.push(send);
+            group.requests.push((by, send));
             false
         } else {
             *open = Some(Group {
                 scope,
-                replies: vec![send],
+                requests: vec![(by, send)],
             });
             true
         }
@@ -355,39 +478,46 @@ pub(super) fn increment(
             .map_err(RedDBError::Internal);
     }
     let _key = row.lock();
-    let group = waiters
+    let mut group = waiters
         .0
         .lock()
         .take()
         .expect("unanswered waiter owns an open group");
     let ops = super::impl_kv::KvAtomicOps::new(runtime);
-    if group.replies.len() == 1 {
+    if group.requests.len() == 1 {
+        let (delta, _) = group.requests.pop().expect("nonempty group");
         return ops
             .incr_locked(
                 crate::catalog::CollectionModel::KV,
                 collection,
                 key,
-                1,
-                Some(ttl_ms),
+                delta,
+                ttl_ms,
             )
             .map(Some);
     }
-    let result = ops.try_increment_group(collection, key, ttl_ms, group.replies.len());
+    let mut deltas = Vec::with_capacity(group.requests.len());
+    let mut replies = Vec::with_capacity(group.requests.len());
+    for (delta, reply) in group.requests {
+        deltas.push(delta);
+        replies.push(reply);
+    }
+    let result = ops.try_increment_group(collection, key, ttl_ms, &deltas);
     match result {
         Ok(Some(values)) => {
-            assert_eq!(values.len(), group.replies.len());
-            for (reply, value) in group.replies.into_iter().zip(values) {
+            assert_eq!(values.len(), replies.len());
+            for (reply, value) in replies.into_iter().zip(values) {
                 let _ = reply.send(Ok(Some(value)));
             }
         }
         Ok(None) => {
             // Only an explicit pre-write decline permits a scalar fallback.
-            for reply in group.replies {
+            for reply in replies {
                 let _ = reply.send(Ok(None));
             }
         }
         Err(error) => {
-            for reply in group.replies {
+            for reply in replies {
                 let _ = reply.send(Err(error.to_string()));
             }
             return Err(error);

@@ -82,9 +82,7 @@ impl UnifiedStore {
         mut read: impl FnMut() -> T,
     ) -> T {
         if !backed {
-            if self.config.embedded_wal_path.is_none()
-                || self.config.durability_mode != DurabilityMode::WalDurableGrouped
-            {
+            if self.config.embedded_wal_path.is_none() && self.commit.is_none() {
                 return read();
             }
             let generation = self.counter_generation(collection, key);
@@ -402,7 +400,7 @@ impl UnifiedStore {
         collection: &str,
         key: &str,
         entities: Vec<UnifiedEntity>,
-        metadata: &Metadata,
+        metadata: Option<&Metadata>,
         mut previous: Option<EntityId>,
     ) -> Result<bool, StoreError> {
         let ids: Vec<_> = entities.iter().map(|entity| entity.id).collect();
@@ -411,7 +409,7 @@ impl UnifiedStore {
         for entity in entities {
             let old = previous.replace(entity.id);
             let publication = RowPublication {
-                inserts: vec![(collection.to_owned(), entity, Some(metadata.clone()))],
+                inserts: vec![(collection.to_owned(), entity, metadata.cloned())],
                 deletes: old
                     .into_iter()
                     .map(|id| (collection.to_owned(), id))
@@ -606,19 +604,32 @@ impl UnifiedStore {
                     "injected row publication failure",
                 )));
             }
-            if let Some(commit) = self.commit.as_ref().filter(|_| {
-                !durable_control
-                    && self.config.durability_mode == DurabilityMode::WalDurableGrouped
-                    && !self.is_read_only()
-            }) {
+            if let Some(commit) = self
+                .commit
+                .as_ref()
+                .filter(|_| !durable_control && !self.is_read_only())
+            {
+                // All mutations above ran inside `StoreWalCaptureGuard`, so
+                // zero pager B-tree pages were dirtied (`dirty_page_count() == 0`).
+                // Commit directly through the WAL coordinator for every mode
+                // (avoiding redundant `flush_paged_state()` rewrites in
+                // `DurabilityMode::Strict` while still strictly fsyncing the
+                // WAL batch — `B-47`).
+                let mode = self.effective_durability_mode();
                 let track = self.config.resident_memory_bytes_max.is_some()
                     || !durable_updates.is_empty()
                     || self.immutable_paged_base()?;
                 let epoch_guard = self.append_result_cache_epoch_action(&mut actions.actions)?;
-                let references = commit
-                    .append_ready_actions(&actions.actions, track)
-                    .map_err(StoreError::Io)?;
-                if track {
+                let references = if mode == DurabilityMode::Strict {
+                    commit
+                        .append_checkpoint_actions(&actions.actions)
+                        .map_err(StoreError::Io)?
+                } else {
+                    commit
+                        .append_ready_actions(&actions.actions, track)
+                        .map_err(StoreError::Io)?
+                };
+                if track || mode == DurabilityMode::Strict {
                     self.remember_checkpoint_rows(actions.actions, references);
                 }
                 if let Some(guard) = epoch_guard {
@@ -627,7 +638,7 @@ impl UnifiedStore {
                 Ok(())
             } else {
                 self.finish_paged_write(actions.actions)?;
-                if durable_control && self.config.durability_mode == DurabilityMode::Async {
+                if durable_control && self.effective_durability_mode() == DurabilityMode::Async {
                     self.sync_control_metadata()?;
                 }
                 Ok(())
