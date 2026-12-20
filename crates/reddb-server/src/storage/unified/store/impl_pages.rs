@@ -3093,6 +3093,16 @@ impl UnifiedStore {
         )
     }
 
+    pub(crate) fn serialize_entity_records_batch(
+        entities: &[UnifiedEntity],
+        format_version: u32,
+    ) -> Vec<Vec<u8>> {
+        reddb_engine::storage::metadata_codec::serialize_paged_entity_records_batch(
+            entities,
+            format_version,
+        )
+    }
+
     pub(crate) fn deserialize_entity_record(
         data: &[u8],
         format_version: u32,

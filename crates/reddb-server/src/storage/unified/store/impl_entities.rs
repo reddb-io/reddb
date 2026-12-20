@@ -1151,9 +1151,11 @@ impl UnifiedStore {
         mut entities: Vec<UnifiedEntity>,
     ) -> Result<Vec<EntityId>, StoreError> {
         let collection = Self::canonical_collection(collection);
-        for entity in &mut entities {
-            entity.canonicalize_system_collection_names();
-            super::config_keys::validate_config_entity(collection, entity)?;
+        if collection.starts_with("red.") {
+            for entity in &mut entities {
+                entity.canonicalize_system_collection_names();
+                super::config_keys::validate_config_entity(collection, entity)?;
+            }
         }
         // A transaction can begin after checkpoint visibility is frozen.
         // Fence the entire row batch, including its captured or committed WAL.
@@ -1330,12 +1332,7 @@ impl UnifiedStore {
                                 .collect::<Vec<Vec<u8>>>(),
                         )
                     } else {
-                        Some(
-                            slice
-                                .iter()
-                                .map(|entity| Self::serialize_entity_record(entity, None, fv))
-                                .collect::<Vec<Vec<u8>>>(),
-                        )
+                        Some(Self::serialize_entity_records_batch(slice, fv))
                     }
                 });
                 if let Some(Some(records)) = fast_wal {

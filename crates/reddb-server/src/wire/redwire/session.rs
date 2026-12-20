@@ -917,62 +917,137 @@ where
                         MessageKind::Query | MessageKind::QueryWithParams
                     )
                     .then(|| session_cancellation.clone());
-                    let exec = || {
-                        let _permit = permit;
-                        let _watchdog = fast_watchdog.arm(runtime.execution_queue_timeout());
-                        let _cancellation_scope =
-                            cancellation.map(|cancellation| cancellation.install());
-                        execute_with_redwire_context(&base_op_ctx, role, || match frame.kind {
-                            MessageKind::Query => QueryResponse::Frame(run_query(
-                                runtime.as_ref(),
-                                prepared_stmts.registry(),
-                                &frame,
-                            )),
-                            MessageKind::QueryWithParams => run_query_with_params_response(
-                                runtime.as_ref(),
-                                prepared_stmts.registry(),
-                                &frame,
-                            ),
-                            MessageKind::QueryBinary => {
-                                match crate::wire::listener::handle_query_binary_or_moved(
-                                    runtime.as_ref(),
-                                    &frame.payload,
-                                ) {
-                                    Ok(legacy) => {
-                                        QueryResponse::Legacy(legacy, frame.correlation_id)
+                    let response = match frame.kind {
+                        MessageKind::Query | MessageKind::QueryWithParams => {
+                            // Attempt non-blocking microsecond fast point SELECT
+                            // inline on the Tokio worker. Any fast-path miss,
+                            // write (`UPDATE`/`INSERT`), or scan offloads cleanly
+                            // to `spawn_blocking` instead of `block_in_place` so
+                            // Tokio's I/O reactor workers are never evicted or
+                            // stalled under Mixed OLTP on 2-vCPU containers.
+                            let inline_hit = if redwire_is_fast_point_select(&frame) {
+                                let _watchdog =
+                                    fast_watchdog.arm(runtime.execution_queue_timeout());
+                                let _cancellation_scope =
+                                    cancellation.as_ref().map(|c| c.clone().install());
+                                execute_with_redwire_context(&base_op_ctx, role, || {
+                                    try_run_fast_point_select_inline(runtime.as_ref(), &frame)
+                                })
+                            } else {
+                                None
+                            };
+                            if let Some(hit) = inline_hit {
+                                drop(permit);
+                                hit
+                            } else {
+                                let corr = frame.correlation_id;
+                                let runtime_c = Arc::clone(&runtime);
+                                let moved_stmts = std::mem::take(&mut prepared_stmts);
+                                let watchdog_c = Arc::clone(&fast_watchdog);
+                                let op_ctx_c = base_op_ctx.clone();
+                                match tokio::task::spawn_blocking(move || {
+                                    let _permit = permit;
+                                    let _watchdog =
+                                        watchdog_c.arm(runtime_c.execution_queue_timeout());
+                                    let _cancellation_scope = cancellation.map(|c| c.install());
+                                    let resp = execute_with_redwire_context(
+                                        &op_ctx_c,
+                                        role,
+                                        || match frame.kind {
+                                            MessageKind::Query => QueryResponse::Frame(run_query(
+                                                runtime_c.as_ref(),
+                                                moved_stmts.registry(),
+                                                &frame,
+                                            )),
+                                            MessageKind::QueryWithParams => {
+                                                run_query_with_params_response(
+                                                    runtime_c.as_ref(),
+                                                    moved_stmts.registry(),
+                                                    &frame,
+                                                )
+                                            }
+                                            _ => unreachable!(),
+                                        },
+                                    );
+                                    (moved_stmts, resp)
+                                })
+                                .await
+                                {
+                                    Ok((returned_stmts, resp)) => {
+                                        prepared_stmts = returned_stmts;
+                                        resp
                                     }
-                                    Err(moved) => QueryResponse::Frame(
-                                        reddb_wire::build_moved_redirect_frame(
-                                            frame.correlation_id,
-                                            &moved,
-                                        ),
-                                    ),
+                                    Err(join_err) => QueryResponse::Frame(build_error_frame_lossy(
+                                        corr,
+                                        &RedWireExecutionError::Task(join_err).client_message(),
+                                    )),
                                 }
                             }
-                            MessageKind::ExecutePrepared => {
-                                match crate::wire::listener::handle_execute_prepared_or_moved(
-                                    runtime.as_ref(),
-                                    &frame.payload,
-                                    &prepared_stmts,
-                                ) {
-                                    Ok(legacy) => {
-                                        QueryResponse::Legacy(legacy, frame.correlation_id)
+                        }
+                        MessageKind::QueryBinary | MessageKind::ExecutePrepared => {
+                            let corr = frame.correlation_id;
+                            let runtime_c = Arc::clone(&runtime);
+                            let moved_stmts = std::mem::take(&mut prepared_stmts);
+                            let watchdog_c = Arc::clone(&fast_watchdog);
+                            let op_ctx_c = base_op_ctx.clone();
+                            match tokio::task::spawn_blocking(move || {
+                                let _permit = permit;
+                                let _watchdog = watchdog_c.arm(runtime_c.execution_queue_timeout());
+                                let resp = execute_with_redwire_context(&op_ctx_c, role, || {
+                                    match frame.kind {
+                                        MessageKind::QueryBinary => {
+                                            match crate::wire::listener::handle_query_binary_or_moved(
+                                                runtime_c.as_ref(),
+                                                &frame.payload,
+                                            ) {
+                                                Ok(legacy) => QueryResponse::Legacy(
+                                                    legacy,
+                                                    frame.correlation_id,
+                                                ),
+                                                Err(moved) => QueryResponse::Frame(
+                                                    reddb_wire::build_moved_redirect_frame(
+                                                        frame.correlation_id,
+                                                        &moved,
+                                                    ),
+                                                ),
+                                            }
+                                        }
+                                        MessageKind::ExecutePrepared => {
+                                            match crate::wire::listener::handle_execute_prepared_or_moved(
+                                                runtime_c.as_ref(),
+                                                &frame.payload,
+                                                &moved_stmts,
+                                            ) {
+                                                Ok(legacy) => QueryResponse::Legacy(
+                                                    legacy,
+                                                    frame.correlation_id,
+                                                ),
+                                                Err(moved) => QueryResponse::Frame(
+                                                    reddb_wire::build_moved_redirect_frame(
+                                                        frame.correlation_id,
+                                                        &moved,
+                                                    ),
+                                                ),
+                                            }
+                                        }
+                                        _ => unreachable!(),
                                     }
-                                    Err(moved) => QueryResponse::Frame(
-                                        reddb_wire::build_moved_redirect_frame(
-                                            frame.correlation_id,
-                                            &moved,
-                                        ),
-                                    ),
+                                });
+                                (moved_stmts, resp)
+                            })
+                            .await
+                            {
+                                Ok((returned_stmts, resp)) => {
+                                    prepared_stmts = returned_stmts;
+                                    resp
                                 }
+                                Err(join_err) => QueryResponse::Frame(build_error_frame_lossy(
+                                    corr,
+                                    &RedWireExecutionError::Task(join_err).client_message(),
+                                )),
                             }
-                            _ => unreachable!("only query frames enter the direct dispatcher"),
-                        })
-                    };
-                    let response = if redwire_is_fast_point_select(&frame) {
-                        exec()
-                    } else {
-                        tokio::task::block_in_place(exec)
+                        }
+                        _ => unreachable!("only query frames enter the direct dispatcher"),
                     };
                     match response {
                         QueryResponse::Frame(reply) => {
@@ -2657,6 +2732,79 @@ fn redwire_io_err(err: reddb_wire::redwire::RedWireIoError) -> io::Error {
 /// plus affected rows — not the full result envelope. `QueryWithParams`
 /// (0x28) is the frame that carries records back; clients pick the frame by
 /// the reply shape they want.
+/// Non-blocking inline fast point-lookup path for the direct RedWire loop.
+/// Returns `Some(QueryResponse)` only when `try_fast_point_select_inline` hits
+/// cleanly in RAM; any miss or option requiring full planning returns `None` so
+/// the caller offloads to `spawn_blocking` without stalling a Tokio worker.
+fn try_run_fast_point_select_inline(
+    runtime: &RedDBRuntime,
+    frame: &Frame,
+) -> Option<QueryResponse> {
+    match frame.kind {
+        MessageKind::Query => {
+            let sql = std::str::from_utf8(&frame.payload).ok()?;
+            let result = runtime.try_fast_point_select_inline(sql, &[])?;
+            if let Err(crate::api::RedDBError::MovedRedirect(moved)) = &result {
+                return Some(QueryResponse::Frame(
+                    reddb_wire::build_moved_redirect_frame(frame.correlation_id, moved),
+                ));
+            }
+            Some(QueryResponse::Frame(
+                crate::presentation::query_result::summary_frame(
+                    frame.correlation_id,
+                    result.as_ref().map_err(crate::api::client_facing_message),
+                ),
+            ))
+        }
+        MessageKind::QueryWithParams => {
+            let request = decode_query_with_params_request(&frame.payload).ok()?;
+            if request.options.commit_policy.is_some() {
+                return None;
+            }
+            let mut params = Vec::with_capacity(request.params.len());
+            for param in request.params {
+                params.push(match param {
+                    RedWireParamValue::Null => reddb_types::Value::Null,
+                    RedWireParamValue::Bool(v) => reddb_types::Value::Boolean(v),
+                    RedWireParamValue::Int(v) => reddb_types::Value::Integer(v),
+                    RedWireParamValue::Float(v) => reddb_types::Value::Float(v),
+                    RedWireParamValue::Text(v) => reddb_types::Value::Text(v.into()),
+                    RedWireParamValue::Bytes(v) => reddb_types::Value::Blob(v),
+                    RedWireParamValue::Timestamp(v) => reddb_types::Value::Timestamp(v),
+                    RedWireParamValue::Uuid(v) => reddb_types::Value::Uuid(v),
+                    RedWireParamValue::Vector(_) | RedWireParamValue::Json(_) => return None,
+                });
+            }
+            let binary_result = request.options.binary_result;
+            let result = runtime.try_fast_point_select_inline(&request.sql, &params)?;
+            if let Err(crate::api::RedDBError::MovedRedirect(moved)) = &result {
+                return Some(QueryResponse::Frame(
+                    reddb_wire::build_moved_redirect_frame(frame.correlation_id, moved),
+                ));
+            }
+            if binary_result {
+                return Some(match result {
+                    Ok(ref qr) => QueryResponse::Legacy(
+                        crate::wire::listener::encode_result(runtime, qr),
+                        frame.correlation_id,
+                    ),
+                    Err(ref err) => QueryResponse::Frame(build_error_frame_lossy(
+                        frame.correlation_id,
+                        &crate::api::client_facing_message(err),
+                    )),
+                });
+            }
+            Some(QueryResponse::Frame(
+                crate::presentation::query_result::envelope_frame(
+                    frame.correlation_id,
+                    result.as_ref().map_err(crate::api::client_facing_message),
+                ),
+            ))
+        }
+        _ => None,
+    }
+}
+
 fn run_query(runtime: &RedDBRuntime, prepared: &PreparedRegistry, frame: &Frame) -> Frame {
     let sql = match std::str::from_utf8(&frame.payload) {
         Ok(s) => s,

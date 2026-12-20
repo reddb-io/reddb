@@ -3150,8 +3150,8 @@ impl RedDBRuntime {
             || self.vcs_is_versioned(&collection)?;
         let mut rows_slot = Some(rows);
         if !needs_named_fallback {
-            let (inserted_count, pending_wal) = {
-                let branch_store = self.db().store();
+            let branch_store = self.db().store();
+            let (inserted_count, pending_wal, deferred_batch_fsyncs) = {
                 let _branch_publication = self
                     .needs_constraint_publication(&collection)
                     .then(|| branch_store.vault_publication_lock.lock());
@@ -3178,6 +3178,16 @@ impl RedDBRuntime {
                     };
                     let taken_rows = rows_slot.take().expect("rows present");
                     let defer = taken_rows.len() == 1 && _branch_publication.is_none();
+                    // For multi-row standalone batches (`len > 1`), defer the grouped
+                    // WAL `fdatasync` until AFTER `row_constraint_lock` and
+                    // `topology_guard` drop so concurrent batches overlap CPU
+                    // serialization with disk flush and coalesce into 1 `fdatasync`.
+                    let defer_batch_scope = (!defer
+                        && taken_rows.len() > 1
+                        && _branch_publication.is_none()
+                        && self.current_xid().is_none()
+                        && self.primary_replication().is_none())
+                    .then(|| branch_store.begin_deferred_fsync_scope());
                     let (result, pending) = engine.apply_columnar_after_contract_unique_deferred(
                         collection.clone(),
                         std::sync::Arc::clone(&column_names),
@@ -3185,15 +3195,21 @@ impl RedDBRuntime {
                         defer,
                         _constraint_guard.is_some(),
                     )?;
-                    (Some(result.ids.len()), pending)
+                    let deferred_fsyncs = defer_batch_scope.map(|scope| scope.finish());
+                    (Some(result.ids.len()), pending, deferred_fsyncs)
                 } else {
-                    (None, None)
+                    (None, None, None)
                 }
             };
             // Both `row_constraint_lock` and `vault_publication_lock` are
             // dropped before awaiting the coalesced `WalDurableGrouped` fsync.
             if let Some(pending) = pending_wal {
                 self.complete_pending_single_row_commit(pending)?;
+            }
+            if let Some(deferred_fsyncs) = deferred_batch_fsyncs {
+                branch_store
+                    .complete_deferred_fsyncs(deferred_fsyncs)
+                    .map_err(|e| crate::RedDBError::Internal(format!("{e:?}")))?;
             }
             if let Some(count) = inserted_count {
                 return Ok(count);
