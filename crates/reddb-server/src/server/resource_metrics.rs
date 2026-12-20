@@ -1079,6 +1079,115 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         ring.protected_hot_pages_total
     );
 
+    let bp = reddb_engine::storage::page_cache::borrowed_page_stats_snapshot();
+    let _ = writeln!(
+        body,
+        "# HELP reddb_borrowed_page_enabled Whether zero-copy borrowed PageCache::with_page hot read hits are enabled (1) or disabled via REDDB_DISABLE_BORROWED_PAGE_HITS (0)."
+    );
+    let _ = writeln!(body, "# TYPE reddb_borrowed_page_enabled gauge");
+    let _ = writeln!(body, "reddb_borrowed_page_enabled {}", u8::from(bp.enabled));
+    let _ = writeln!(
+        body,
+        "# HELP reddb_borrowed_page_hits_total Cumulative hot paged read hits served via zero-clone borrowed PageCache access."
+    );
+    let _ = writeln!(body, "# TYPE reddb_borrowed_page_hits_total counter");
+    let _ = writeln!(
+        body,
+        "reddb_borrowed_page_hits_total {}",
+        bp.borrowed_hits_total
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_borrowed_page_bytes_clone_avoided_total Cumulative page bytes kept zero-copy by borrowed PageCache read hits."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_borrowed_page_bytes_clone_avoided_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_borrowed_page_bytes_clone_avoided_total {}",
+        bp.bytes_clone_avoided_total
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_borrowed_page_miss_fallbacks_total Cumulative borrowed page lookups that missed cache and fell back to disk load."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_borrowed_page_miss_fallbacks_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_borrowed_page_miss_fallbacks_total {}",
+        bp.miss_fallbacks_total
+    );
+
+    let tsc = crate::storage::timeseries::chunk::ts_clock_count_stats_snapshot();
+    let tsc_proof_bytes = runtime.db().hypertables().clock_proof_bytes_in_use();
+    let _ = writeln!(
+        body,
+        "# HELP reddb_ts_clock_count_enabled Whether the One-Bit Clock sealed TimeSeries exact COUNT(*) fast path is enabled (1) or disabled via REDDB_DISABLE_TS_CLOCK_COUNT (0)."
+    );
+    let _ = writeln!(body, "# TYPE reddb_ts_clock_count_enabled gauge");
+    let _ = writeln!(
+        body,
+        "reddb_ts_clock_count_enabled {}",
+        u8::from(tsc.enabled)
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_ts_clock_count_resolved_total Cumulative sealed TimeSeries block exact COUNT(*) evaluations resolved via One-Bit Clock proof without LZ4 decode."
+    );
+    let _ = writeln!(body, "# TYPE reddb_ts_clock_count_resolved_total counter");
+    let _ = writeln!(
+        body,
+        "reddb_ts_clock_count_resolved_total {}",
+        tsc.resolved_total
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_ts_clock_count_fallback_total Cumulative sealed TimeSeries block exact COUNT(*) evaluations that fell back to stock LZ4 range decoding."
+    );
+    let _ = writeln!(body, "# TYPE reddb_ts_clock_count_fallback_total counter");
+    let _ = writeln!(
+        body,
+        "reddb_ts_clock_count_fallback_total {}",
+        tsc.fallback_total
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_ts_clock_count_proofs_built_total Cumulative seal-time or lazy One-Bit Clock proofs constructed."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_ts_clock_count_proofs_built_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_ts_clock_count_proofs_built_total {}",
+        tsc.proofs_built_total
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_ts_clock_count_proofs_evicted_total Cumulative derived One-Bit Clock proofs evicted independently under pressure or chunk drop."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_ts_clock_count_proofs_evicted_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_ts_clock_count_proofs_evicted_total {}",
+        tsc.proofs_evicted_total
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_ts_clock_count_proof_bytes Resident memory footprint of derived One-Bit Clock proofs charged to IndexMemory."
+    );
+    let _ = writeln!(body, "# TYPE reddb_ts_clock_count_proof_bytes gauge");
+    let _ = writeln!(body, "reddb_ts_clock_count_proof_bytes {tsc_proof_bytes}");
+
     let shield = runtime.execution_admission().shield_snapshot();
     let _ = writeln!(
         body,
@@ -1606,6 +1715,137 @@ mod tests {
         assert!(
             parse_prometheus_u64(&metrics, "reddb_pagegive_calls_total") > 0,
             "expected nonzero reddb_pagegive_calls_total on Linux:\n{metrics}"
+        );
+    }
+
+    #[test]
+    fn runtime_exports_borrowed_page_and_ts_clock_count_live_metrics() {
+        let dir = tempfile::tempdir().expect("live metrics dir");
+        let db_path = dir.path().join("live-metrics.rdb");
+        let opts = RedDBOptions::persistent(&db_path)
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_bounded_disk_residency(true)
+            .with_auto_checkpoint(0);
+
+        // 1. Seed a paged table + flush so reopen performs live warm B-tree lookups
+        //    through borrowed PageCache::with_page hits.
+        {
+            let seed = RedDBRuntime::with_options(opts.clone()).expect("seed runtime");
+            seed.execute_query("CREATE TABLE kv_items (id INTEGER PRIMARY KEY, val TEXT)")
+                .expect("create kv_items");
+            for i in 0..200i64 {
+                seed.execute_query(&format!(
+                    "INSERT INTO kv_items (id, val) VALUES ({i}, 'payload-{i:04}')"
+                ))
+                .expect("insert kv");
+            }
+            seed.checkpoint().expect("checkpoint paged table");
+        }
+
+        let runtime = RedDBRuntime::with_options(opts).expect("reopen runtime");
+        runtime
+            .execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .expect("disable result cache");
+
+        // Warm paged primary-key lookups exercise live borrowed PageCache::with_page hits.
+        for i in 0..32i64 {
+            let _ = runtime
+                .execute_query(&format!("SELECT val FROM kv_items WHERE id = {i}"))
+                .expect("cold pk lookup");
+            let _ = runtime
+                .execute_query(&format!("SELECT val FROM kv_items WHERE id = {i}"))
+                .expect("warm pk lookup");
+        }
+
+        // 2. Seed and seal a columnar hypertable with regular/jittered ticks and run COUNT(*).
+        runtime
+            .execute_query("CREATE HYPERTABLE metrics_clock TIME_COLUMN ts CHUNK_INTERVAL '1s'")
+            .expect("create columnar hypertable");
+        const BASE_NS: u64 = 1_700_000_000_000_000_000;
+        const PERIOD_NS: u64 = 1_000_000;
+        let tuples = (0..128u64)
+            .map(|i| {
+                let jitter = if i % 2 == 0 { 10i64 } else { -10i64 };
+                let ts = (BASE_NS + i * PERIOD_NS).wrapping_add_signed(jitter);
+                format!("({ts}, {}.0)", i % 10)
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        runtime
+            .execute_query(&format!(
+                "INSERT INTO metrics_clock (ts, value) VALUES {tuples}"
+            ))
+            .expect("insert metrics_clock");
+        assert_eq!(
+            runtime
+                .seal_hypertable_chunks("metrics_clock")
+                .expect("seal hypertable"),
+            1
+        );
+
+        let lo = BASE_NS + 10 * PERIOD_NS;
+        let hi = BASE_NS + 90 * PERIOD_NS - 1;
+        let res = runtime
+            .execute_query(&format!(
+                "SELECT COUNT(*) AS n FROM metrics_clock WHERE ts >= {lo} AND ts <= {hi}"
+            ))
+            .expect("clock count query");
+        assert_eq!(
+            res.result.records[0].get("n"),
+            Some(&reddb_types::Value::Integer(80))
+        );
+
+        let mut metrics = String::new();
+        render_resource_metrics(&mut metrics, &runtime);
+
+        // Borrowed PageCache hot read hit telemetry on /metrics.
+        assert_eq!(
+            parse_prometheus_u64(&metrics, "reddb_borrowed_page_enabled"),
+            1
+        );
+        let hits = parse_prometheus_u64(&metrics, "reddb_borrowed_page_hits_total");
+        let saved = parse_prometheus_u64(&metrics, "reddb_borrowed_page_bytes_clone_avoided_total");
+        assert!(
+            hits > 0,
+            "expected nonzero reddb_borrowed_page_hits_total on /metrics:\n{metrics}"
+        );
+        assert!(
+            saved >= hits * crate::storage::engine::PAGE_SIZE as u64,
+            "expected bytes_clone_avoided_total ({saved}) >= hits ({hits}) * PAGE_SIZE"
+        );
+        assert!(metrics.contains("reddb_borrowed_page_miss_fallbacks_total "));
+
+        // One-Bit Clock sealed TimeSeries COUNT(*) telemetry on /metrics.
+        assert_eq!(
+            parse_prometheus_u64(&metrics, "reddb_ts_clock_count_enabled"),
+            1
+        );
+        assert!(
+            parse_prometheus_u64(&metrics, "reddb_ts_clock_count_resolved_total") > 0,
+            "expected nonzero reddb_ts_clock_count_resolved_total on /metrics:\n{metrics}"
+        );
+        assert!(
+            parse_prometheus_u64(&metrics, "reddb_ts_clock_count_proofs_built_total") > 0,
+            "expected nonzero reddb_ts_clock_count_proofs_built_total on /metrics:\n{metrics}"
+        );
+        assert!(
+            parse_prometheus_u64(&metrics, "reddb_ts_clock_count_proof_bytes") > 0,
+            "expected nonzero reddb_ts_clock_count_proof_bytes on /metrics:\n{metrics}"
+        );
+        assert!(metrics.contains("reddb_ts_clock_count_fallback_total "));
+        assert!(metrics.contains("reddb_ts_clock_count_proofs_evicted_total "));
+
+        // Independent pressure eviction zeroes proof_bytes and increments proofs_evicted_total.
+        let freed = runtime.db().hypertables().evict_clock_proofs();
+        assert!(freed > 0);
+        let mut metrics_after = String::new();
+        render_resource_metrics(&mut metrics_after, &runtime);
+        assert_eq!(
+            parse_prometheus_u64(&metrics_after, "reddb_ts_clock_count_proof_bytes"),
+            0
+        );
+        assert!(
+            parse_prometheus_u64(&metrics_after, "reddb_ts_clock_count_proofs_evicted_total") > 0
         );
     }
 }

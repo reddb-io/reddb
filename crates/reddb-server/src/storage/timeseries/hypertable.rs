@@ -26,10 +26,14 @@
 //! ```
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::chunk::{
-    points_from_column_block, COLUMNAR_TS_COLUMN_ID, COLUMNAR_VALUE_COLUMN_ID, DEFAULT_GRANULE_SIZE,
+    count_column_block_range_with_clock_eval, points_from_column_block,
+    record_ts_clock_proof_built, record_ts_clock_proof_evicted, ts_clock_count_enabled,
+    ClockCountOutcome, ClockScheduleProof, COLUMNAR_TS_COLUMN_ID, COLUMNAR_VALUE_COLUMN_ID,
+    DEFAULT_GRANULE_SIZE,
 };
 use super::retention::parse_duration_ns;
 use crate::storage::engine::PageLocation;
@@ -243,6 +247,147 @@ impl ChunkMeta {
 #[derive(Clone, Default)]
 pub struct HypertableRegistry {
     inner: Arc<Mutex<RegistryInner>>,
+    /// Lock-free exact byte count of live derived [`ClockScheduleProof`] side data
+    /// attached to resident sealed columnar blocks.
+    clock_proof_bytes: Arc<AtomicU64>,
+    /// Set by `AllocatorPressure` when working-set quarters < 4 so derived
+    /// clock proofs stay shed until memory pressure subsides.
+    clock_proof_pressure_shed: Arc<AtomicBool>,
+}
+
+const CLOCK_PROOF_UNINIT: u8 = 0;
+const CLOCK_PROOF_PRESENT: u8 = 1;
+const CLOCK_PROOF_UNAVAILABLE: u8 = 2;
+
+/// Immutable sealed RDCC `ColumnBlock` bytes paired with an optional,
+/// independently evictable seal-time [`ClockScheduleProof`].
+///
+/// Binding the proof inside the same immutable `Arc` allocation as `bytes`
+/// ensures a proof can never be paired with another block or reused by block ID
+/// alone, while allowing memory pressure to drop the derived proof without
+/// invalidating the underlying RDCC bytes or `SqlProjection`.
+pub(crate) struct SealedColumnBlock {
+    pub bytes: Vec<u8>,
+    clock_proof: parking_lot::RwLock<Option<ClockScheduleProof>>,
+    proof_state: AtomicU8,
+}
+
+impl SealedColumnBlock {
+    /// Construct a sealed block with an already-attempted seal-time proof.
+    /// Passing `None` marks the block unavailable (no retry on query).
+    pub(crate) fn new(bytes: Vec<u8>, proof: Option<ClockScheduleProof>) -> Self {
+        let state = if proof.is_some() {
+            record_ts_clock_proof_built();
+            CLOCK_PROOF_PRESENT
+        } else {
+            CLOCK_PROOF_UNAVAILABLE
+        };
+        Self {
+            bytes,
+            clock_proof: parking_lot::RwLock::new(proof),
+            proof_state: AtomicU8::new(state),
+        }
+    }
+
+    /// Construct a sealed block from cold/external bytes with no proof yet.
+    /// Allows a single lazy proof-learning attempt only after full frame CRC
+    /// and timestamp validation during an exact `COUNT(*)` query.
+    pub(crate) fn without_clock_proof(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            clock_proof: parking_lot::RwLock::new(None),
+            proof_state: AtomicU8::new(CLOCK_PROOF_UNINIT),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clock_proof_bytes(&self) -> usize {
+        if self.proof_state.load(Ordering::Acquire) != CLOCK_PROOF_PRESENT {
+            return 0;
+        }
+        self.clock_proof
+            .read()
+            .as_ref()
+            .map_or(0, ClockScheduleProof::memory_bytes)
+    }
+
+    #[inline]
+    pub(crate) fn should_try_lazy_clock_proof(&self) -> bool {
+        self.proof_state.load(Ordering::Acquire) == CLOCK_PROOF_UNINIT
+    }
+
+    /// Evaluate the attached proof (if present) for `[start_ns, end_ns]`.
+    /// Returns:
+    /// - `None` if no proof is currently attached (fast atomic check, no lock)
+    /// - `Some(Some(count))` if the proof answered exact count
+    /// - `Some(None)` if the proof exists but boundary is ambiguous or row count mismatches
+    #[inline]
+    pub(crate) fn eval_clock_count(
+        &self,
+        expected_rows: usize,
+        start_ns: u64,
+        end_ns: u64,
+    ) -> Option<Option<usize>> {
+        if self.proof_state.load(Ordering::Acquire) != CLOCK_PROOF_PRESENT {
+            return None;
+        }
+        let guard = self.clock_proof.read();
+        let proof = guard.as_ref()?;
+        if proof.row_count() != expected_rows {
+            return Some(None);
+        }
+        Some(proof.count_inclusive(start_ns, end_ns))
+    }
+
+    /// Atomically install a validated proof (or mark unavailable) if still
+    /// `UNINIT`, updating `counter` strictly under the write lock so `fetch_add`
+    /// always happens-before any subsequent `evict_clock_proof_and_account`.
+    pub(crate) fn install_clock_proof_and_account(
+        &self,
+        proof: Option<ClockScheduleProof>,
+        counter: &AtomicU64,
+    ) -> usize {
+        let mut guard = self.clock_proof.write();
+        if self.proof_state.load(Ordering::Acquire) != CLOCK_PROOF_UNINIT {
+            return 0;
+        }
+        match proof {
+            Some(p) => {
+                let bytes = p.memory_bytes();
+                *guard = Some(p);
+                counter.fetch_add(bytes as u64, Ordering::Relaxed);
+                self.proof_state
+                    .store(CLOCK_PROOF_PRESENT, Ordering::Release);
+                record_ts_clock_proof_built();
+                bytes
+            }
+            None => {
+                self.proof_state
+                    .store(CLOCK_PROOF_UNAVAILABLE, Ordering::Release);
+                0
+            }
+        }
+    }
+
+    /// Independently drop the derived clock proof (leaving `bytes` immutable
+    /// and intact) and decrement `counter` strictly inside the write lock.
+    pub(crate) fn evict_clock_proof_and_account(&self, counter: &AtomicU64) -> usize {
+        let evicted = {
+            let mut guard = self.clock_proof.write();
+            let prev = self
+                .proof_state
+                .swap(CLOCK_PROOF_UNAVAILABLE, Ordering::AcqRel);
+            if prev != CLOCK_PROOF_PRESENT {
+                return 0;
+            }
+            let taken = guard.take();
+            if let Some(ref p) = taken {
+                counter.fetch_sub(p.memory_bytes() as u64, Ordering::Relaxed);
+            }
+            taken
+        };
+        evicted.map_or(0, |p| p.memory_bytes())
+    }
 }
 
 #[derive(Default)]
@@ -252,11 +397,12 @@ struct RegistryInner {
     /// by name produce an ordered view (show_chunks must be
     /// deterministic).
     chunks: BTreeMap<(String, u64), ChunkMeta>,
-    /// `(hypertable, start_ns)` → the sealed chunk's RDCC `ColumnBlock`
-    /// bytes, populated by [`seal_chunk_columnar`](HypertableRegistry::seal_chunk_columnar)
-    /// during seal and by [`restore_columnar_block`](HypertableRegistry::restore_columnar_block)
+    /// `(hypertable, start_ns)` → the sealed chunk's immutable RDCC `ColumnBlock`
+    /// bytes paired with its optional derived [`ClockScheduleProof`], populated by
+    /// [`seal_chunk_columnar`](HypertableRegistry::seal_chunk_columnar) during seal
+    /// and by [`restore_columnar_block`](HypertableRegistry::restore_columnar_block)
     /// during boot after reading the recorded engine page.
-    columnar_blocks: BTreeMap<(String, u64), Arc<Vec<u8>>>,
+    columnar_blocks: BTreeMap<(String, u64), Arc<SealedColumnBlock>>,
     sql_projections: BTreeMap<String, Arc<SqlProjection>>,
     projection_seals: BTreeMap<String, reddb_file::physical_metadata::ProjectionSeal>,
 }
@@ -271,7 +417,7 @@ pub(crate) struct SqlProjection {
     pub time_column: String,
     pub rows: u64,
     pub sum_exact: bool,
-    pub blocks: Vec<std::sync::Weak<Vec<u8>>>,
+    pub blocks: Vec<std::sync::Weak<SealedColumnBlock>>,
 }
 
 impl std::fmt::Debug for HypertableRegistry {
@@ -396,6 +542,12 @@ impl HypertableRegistry {
             if let Some(meta) = guard.chunks.remove(&key) {
                 dropped.push(meta);
             }
+            if let Some(old) = guard.columnar_blocks.remove(&key) {
+                let freed = old.evict_clock_proof_and_account(&self.clock_proof_bytes);
+                if freed > 0 {
+                    record_ts_clock_proof_evicted(1);
+                }
+            }
         }
         dropped
     }
@@ -431,6 +583,12 @@ impl HypertableRegistry {
         for key in expired_keys {
             if let Some(meta) = guard.chunks.remove(&key) {
                 dropped.push(meta);
+            }
+            if let Some(old) = guard.columnar_blocks.remove(&key) {
+                let freed = old.evict_clock_proof_and_account(&self.clock_proof_bytes);
+                if freed > 0 {
+                    record_ts_clock_proof_evicted(1);
+                }
             }
         }
         dropped
@@ -551,7 +709,94 @@ impl HypertableRegistry {
     /// — the production caller (`seal_chunk_with_config`'s columnar arm)
     /// hands the sealed bytes here. Returns `true` if the chunk existed.
     pub fn seal_chunk_columnar(&self, id: &ChunkId, page: PageLocation, bytes: Vec<u8>) -> bool {
-        self.seal_shared_block(id, page, Arc::new(bytes))
+        self.seal_shared_block(
+            id,
+            page,
+            Arc::new(SealedColumnBlock::without_clock_proof(bytes)),
+        )
+    }
+
+    /// Lock-free exact byte total of live derived [`ClockScheduleProof`] side
+    /// data resident across all sealed columnar chunks.
+    #[inline]
+    pub fn clock_proof_bytes_in_use(&self) -> u64 {
+        self.clock_proof_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Mark whether memory pressure is currently shedding derived clock proofs.
+    #[inline]
+    pub fn set_clock_proof_pressure_shed(&self, shed: bool) {
+        self.clock_proof_pressure_shed
+            .store(shed, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn is_clock_proof_pressure_shed(&self) -> bool {
+        self.clock_proof_pressure_shed.load(Ordering::Relaxed)
+    }
+
+    /// Independently drop all derived [`ClockScheduleProof`] side data across
+    /// resident sealed blocks while keeping the immutable RDCC bytes and any
+    /// active `SqlProjection` intact. Returns the total bytes reclaimed.
+    pub fn evict_clock_proofs(&self) -> usize {
+        let blocks: Vec<Arc<SealedColumnBlock>> = {
+            let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            guard.columnar_blocks.values().cloned().collect()
+        };
+        let mut reclaimed = 0usize;
+        let mut evicted_count = 0u64;
+        for block in blocks {
+            let freed = block.evict_clock_proof_and_account(&self.clock_proof_bytes);
+            if freed > 0 {
+                reclaimed = reclaimed.saturating_add(freed);
+                evicted_count += 1;
+            }
+        }
+        record_ts_clock_proof_evicted(evicted_count);
+        reclaimed
+    }
+
+    /// Attach a validated derived [`ClockScheduleProof`] to an already-resident
+    /// `SealedColumnBlock`, respecting memory-pressure shedding and updating
+    /// memory accounting atomically.
+    pub(crate) fn install_block_clock_proof(
+        &self,
+        block: &SealedColumnBlock,
+        proof: Option<ClockScheduleProof>,
+    ) {
+        if self.is_clock_proof_pressure_shed() {
+            return;
+        }
+        let _ = block.install_clock_proof_and_account(proof, &self.clock_proof_bytes);
+    }
+
+    /// Execute exact `COUNT(*)` over `[start_ns, end_ns]` on a resident
+    /// [`SealedColumnBlock`] under an active `SqlProjection`, returning
+    /// `(row_count, resolved_by_clock_proof, fell_back_to_stock)`.
+    pub(crate) fn count_sealed_block_range(
+        &self,
+        block: &SealedColumnBlock,
+        start_ns: u64,
+        end_ns: u64,
+    ) -> Result<(usize, bool, bool), ColumnBlockError> {
+        let try_learn = block.should_try_lazy_clock_proof() && !self.is_clock_proof_pressure_shed();
+        let (count, outcome) = count_column_block_range_with_clock_eval(
+            &block.bytes,
+            start_ns,
+            end_ns,
+            try_learn,
+            |expected_rows| block.eval_clock_count(expected_rows, start_ns, end_ns),
+        )?;
+        match outcome {
+            ClockCountOutcome::GranulePruned => Ok((count, false, false)),
+            ClockCountOutcome::ResolvedByClockProof => Ok((count, true, false)),
+            ClockCountOutcome::FallbackAmbiguous => Ok((count, false, true)),
+            ClockCountOutcome::FallbackNoProof => Ok((count, false, ts_clock_count_enabled())),
+            ClockCountOutcome::LearnedFallback(learned) => {
+                self.install_block_clock_proof(block, learned);
+                Ok((count, false, true))
+            }
+        }
     }
 
     pub(crate) fn projection_seal(
@@ -587,7 +832,7 @@ impl HypertableRegistry {
         &self,
         id: &ChunkId,
         page: PageLocation,
-        bytes: Arc<Vec<u8>>,
+        block: Arc<SealedColumnBlock>,
     ) -> bool {
         let mut guard = match self.inner.lock() {
             Ok(g) => g,
@@ -598,7 +843,17 @@ impl HypertableRegistry {
             meta.sealed = true;
             meta.columnar_page = Some(page);
             guard.sql_projections.remove(&id.hypertable);
-            guard.columnar_blocks.insert(key, bytes);
+            let added = block.clock_proof_bytes();
+            if added > 0 {
+                self.clock_proof_bytes
+                    .fetch_add(added as u64, Ordering::Relaxed);
+            }
+            if let Some(old) = guard.columnar_blocks.insert(key, block) {
+                let freed = old.evict_clock_proof_and_account(&self.clock_proof_bytes);
+                if freed > 0 {
+                    record_ts_clock_proof_evicted(1);
+                }
+            }
             true
         } else {
             false
@@ -619,7 +874,15 @@ impl HypertableRegistry {
             .is_some_and(|meta| meta.columnar_page.is_some())
         {
             guard.sql_projections.remove(&id.hypertable);
-            guard.columnar_blocks.insert(key, Arc::new(bytes));
+            if let Some(old) = guard
+                .columnar_blocks
+                .insert(key, Arc::new(SealedColumnBlock::without_clock_proof(bytes)))
+            {
+                let freed = old.evict_clock_proof_and_account(&self.clock_proof_bytes);
+                if freed > 0 {
+                    record_ts_clock_proof_evicted(1);
+                }
+            }
             true
         } else {
             false
@@ -631,10 +894,10 @@ impl HypertableRegistry {
     /// for row-sealed chunks or chunks whose durable page could not be
     /// rehydrated.
     pub fn columnar_block(&self, id: &ChunkId) -> Option<Vec<u8>> {
-        self.shared_block(id).map(|bytes| bytes.as_ref().clone())
+        self.shared_block(id).map(|block| block.bytes.clone())
     }
 
-    pub(crate) fn shared_block(&self, id: &ChunkId) -> Option<Arc<Vec<u8>>> {
+    pub(crate) fn shared_block(&self, id: &ChunkId) -> Option<Arc<SealedColumnBlock>> {
         let guard = match self.inner.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
@@ -731,6 +994,12 @@ impl HypertableRegistry {
             .collect();
         for key in &keys {
             guard.chunks.remove(key);
+            if let Some(old) = guard.columnar_blocks.remove(key) {
+                let freed = old.evict_clock_proof_and_account(&self.clock_proof_bytes);
+                if freed > 0 {
+                    record_ts_clock_proof_evicted(1);
+                }
+            }
         }
         keys.len()
     }
@@ -850,8 +1119,8 @@ impl HypertableRegistry {
         let mut all_points = Vec::new();
         for id in source_ids {
             let key = (id.hypertable.clone(), id.start_ns);
-            let bytes = guard.columnar_blocks.get(&key).unwrap();
-            let pts = points_from_column_block(bytes).map_err(CompactionError::Decode)?;
+            let block = guard.columnar_blocks.get(&key).unwrap();
+            let pts = points_from_column_block(&block.bytes).map_err(CompactionError::Decode)?;
             all_points.extend(pts);
         }
 
@@ -935,11 +1204,29 @@ impl HypertableRegistry {
 
         // --- Atomic commit: insert merged, remove sources ---
 
+        let merged_clock_proof = if ts_clock_count_enabled() && !self.is_clock_proof_pressure_shed()
+        {
+            let sorted_ts: Vec<u64> = all_points.iter().map(|p| p.timestamp_ns).collect();
+            ClockScheduleProof::infer_from_sorted(&sorted_ts)
+        } else {
+            None
+        };
+        let merged_block = Arc::new(SealedColumnBlock::new(merged_bytes, merged_clock_proof));
+        let added_proof_bytes = merged_block.clock_proof_bytes();
+        if added_proof_bytes > 0 {
+            self.clock_proof_bytes
+                .fetch_add(added_proof_bytes as u64, Ordering::Relaxed);
+        }
+
         let merged_key = (hypertable.to_string(), merged_start_ns);
+        guard.sql_projections.remove(hypertable);
         guard.chunks.insert(merged_key.clone(), merged_meta);
-        guard
-            .columnar_blocks
-            .insert(merged_key, Arc::new(merged_bytes));
+        if let Some(old) = guard.columnar_blocks.insert(merged_key, merged_block) {
+            let freed = old.evict_clock_proof_and_account(&self.clock_proof_bytes);
+            if freed > 0 {
+                record_ts_clock_proof_evicted(1);
+            }
+        }
 
         for id in source_ids {
             // Skip if source_id == merged_id (idempotent when the first source
@@ -949,7 +1236,12 @@ impl HypertableRegistry {
             }
             let key = (id.hypertable.clone(), id.start_ns);
             guard.chunks.remove(&key);
-            guard.columnar_blocks.remove(&key);
+            if let Some(old) = guard.columnar_blocks.remove(&key) {
+                let freed = old.evict_clock_proof_and_account(&self.clock_proof_bytes);
+                if freed > 0 {
+                    record_ts_clock_proof_evicted(1);
+                }
+            }
         }
 
         Ok(merged_id)
@@ -1543,9 +1835,10 @@ mod tests {
             guard
                 .chunks
                 .insert((hypertable.to_string(), start_ns), meta);
-            guard
-                .columnar_blocks
-                .insert((hypertable.to_string(), start_ns), Arc::new(block));
+            guard.columnar_blocks.insert(
+                (hypertable.to_string(), start_ns),
+                Arc::new(SealedColumnBlock::without_clock_proof(block)),
+            );
         }
         id
     }
@@ -1678,8 +1971,8 @@ mod tests {
                 .columnar_blocks
                 .get(&("m".to_string(), DAY_NS))
                 .expect("block_b must be present before any merge");
-            let pts_decoded_a = points_from_column_block(block_a).unwrap();
-            let pts_decoded_b = points_from_column_block(block_b).unwrap();
+            let pts_decoded_a = points_from_column_block(&block_a.bytes).unwrap();
+            let pts_decoded_b = points_from_column_block(&block_b.bytes).unwrap();
             // "Compute" completed; simulate crash by simply not committing.
             assert_eq!(pts_decoded_a.len(), 20, "source A readable before merge");
             assert_eq!(pts_decoded_b.len(), 20, "source B readable before merge");

@@ -56,6 +56,7 @@ impl RedDBRuntime {
         mix(&mut h, store.page_cache_bytes_in_use());
         mix(&mut h, self.result_blob_cache().ram_bytes_in_use());
         mix(&mut h, store.wal_buffer_bytes_in_use());
+        mix(&mut h, self.db().hypertables().clock_proof_bytes_in_use());
         // Never emit 0 so 0 remains the "never refreshed" sentinel.
         if h == 0 {
             1
@@ -88,7 +89,9 @@ impl RedDBRuntime {
         accounting.report(MemoryPool::SegmentArena, store.segment_memory_bytes());
         accounting.report(
             MemoryPool::IndexMemory,
-            self.index_store_ref().memory_bytes(),
+            self.index_store_ref()
+                .memory_bytes()
+                .saturating_add(self.db().hypertables().clock_proof_bytes_in_use()),
         );
         // Paged stores keep a resident group-commit writer and queue; embedded
         // single-file stores append WAL payloads synchronously to the artifact
