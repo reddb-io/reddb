@@ -236,7 +236,7 @@ impl Pager {
         };
         file_lock.map_err(|_| PagerError::Locked)?;
         // Own lock release across both ordinary close and later open failures.
-        let file = NativePagerFile(file);
+        let file = NativePagerFile::new(file);
 
         // ADR 0038 phase 3: the DWB sidecar is retired. When DWB is active,
         // the recovery frame is written to a reserved zone inside the data
@@ -1675,6 +1675,150 @@ mod tests {
             assert!(
                 final_snap.io_uring_completions > 0 || final_snap.preadv_hits > 0,
                 "expected nonzero io_uring completions or preadv hits"
+            );
+        }
+
+        cleanup(&path);
+    }
+
+    #[test]
+    fn native_pager_writes_drive_live_write_governor_and_sync_credits() {
+        let path = temp_db_path("write-governor-live");
+        cleanup(&path);
+
+        let before = reddb_file::global_write_governor().snapshot();
+        {
+            let pager = Pager::open_default(&path).expect("open");
+            for i in 0..32u64 {
+                let mut page = pager.allocate_page(PageType::BTreeLeaf).expect("allocate");
+                let id = page.page_id();
+                page.content_mut()[..8].copy_from_slice(&i.to_le_bytes());
+                pager.write_page(id, page).expect("write");
+            }
+            pager.sync().expect("sync");
+        }
+        let after = reddb_file::global_write_governor().snapshot();
+        assert!(
+            after.enabled,
+            "global write governor should default enabled"
+        );
+        assert!(
+            after.bytes_recorded_total >= before.bytes_recorded_total + (32 * PAGE_SIZE as u64),
+            "expected live paged writes to record >= {} bytes, delta was {}",
+            32 * PAGE_SIZE as u64,
+            after
+                .bytes_recorded_total
+                .saturating_sub(before.bytes_recorded_total)
+        );
+
+        cleanup(&path);
+    }
+
+    #[test]
+    fn btree_sequential_scan_uses_bulk_read_ring_and_preserves_hot_oltp_pages() {
+        use reddb_engine::storage::btree::BTree;
+        use reddb_engine::storage::page_cache::scan_ring_stats_snapshot;
+
+        let path = temp_db_path("scan-ring-btree-live");
+        cleanup(&path);
+
+        let mut hot_ids = Vec::new();
+        let root_id: u32;
+        let expected_rows: usize = 600;
+        let before_bulk = scan_ring_stats_snapshot();
+
+        {
+            let pager = Arc::new(Pager::open_default(&path).expect("open seed"));
+            // Reserve 8 dedicated OLTP pages on the same pager.
+            for idx in 0..8u64 {
+                let mut page = pager.allocate_page(PageType::Overflow).expect("alloc hot");
+                let id = page.page_id();
+                page.content_mut()[..8].copy_from_slice(&(0xCAFE_0000 + idx).to_le_bytes());
+                pager.write_page(id, page).expect("write hot");
+                hot_ids.push(id);
+            }
+            // Bulk-load 600 × ~1 KiB rows into a B-tree (> 40 leaf pages, > 2× BulkRead ring).
+            let tree = BTree::new(Arc::clone(&pager));
+            let items: Vec<(Vec<u8>, Vec<u8>)> = (0..expected_rows as u64)
+                .map(|i| {
+                    let key = i.to_be_bytes().to_vec();
+                    let val = vec![(i % 251) as u8; 1024];
+                    (key, val)
+                })
+                .collect();
+            tree.bulk_insert_sorted(&items).expect("bulk load");
+            root_id = tree.root_page_id();
+            pager.sync().expect("sync seed");
+        }
+
+        let after_bulk = scan_ring_stats_snapshot();
+        assert!(
+            after_bulk.bulk_write_pages_total > before_bulk.bulk_write_pages_total,
+            "bulk_insert_sorted (>= 64 items) must route writes through BulkWrite ring"
+        );
+
+        // Reopen cold with a tight 48-page cache (`< hot + cold_leaves`) so an
+        // unguarded sequential scan would evict hot OLTP pages.
+        {
+            let pager = Arc::new(
+                Pager::open(
+                    &path,
+                    PagerConfig {
+                        create: false,
+                        cache_size: 48,
+                        ..Default::default()
+                    },
+                )
+                .expect("reopen tight cache"),
+            );
+            // Warm the 8 hot OLTP pages via normal OLTP reads (`visited = 1`).
+            for &id in &hot_ids {
+                let _ = pager.read_page(id).expect("cold hot load");
+                let (_, was_hit) = pager.core.read_page_observed(id).expect("warm hot");
+                assert!(was_hit, "hot page {id} must be warm before scan");
+            }
+
+            let before_scan = scan_ring_stats_snapshot();
+            let tree = BTree::with_root(Arc::clone(&pager), root_id);
+            let mut cursor = tree.cursor_first().expect("cursor_first");
+            let mut seen = 0usize;
+            while let Some((k, _)) = cursor.next().expect("scan row") {
+                assert_eq!(k, (seen as u64).to_be_bytes());
+                seen += 1;
+            }
+            assert_eq!(seen, expected_rows);
+
+            let after_scan = scan_ring_stats_snapshot();
+            assert!(
+                after_scan.bulk_read_reads_total > before_scan.bulk_read_reads_total,
+                "cursor_first full scan must increment live BulkRead ring counter"
+            );
+            assert!(
+                after_scan.recycled_pages_total > before_scan.recycled_pages_total,
+                "multi-leaf sequential scan must recycle its own BulkRead ring slots"
+            );
+
+            // Every single hot OLTP page must STILL be resident in the PageCache!
+            for &id in &hot_ids {
+                let (_, still_hot) = pager.core.read_page_observed(id).expect("re-read hot");
+                assert!(
+                    still_hot,
+                    "hot OLTP page {id} was evicted by sequential scan despite BulkRead ring"
+                );
+            }
+
+            // Multi-leaf `cursor_seek` range scan also promotes to BulkRead ring.
+            let before_seek = scan_ring_stats_snapshot();
+            let mut seek_cur = tree.cursor_seek(&50u64.to_be_bytes()).expect("cursor_seek");
+            let mut seek_seen = 0usize;
+            while seek_cur.next().expect("seek row").is_some() {
+                seek_seen += 1;
+            }
+            assert_eq!(seek_seen, expected_rows - 50);
+            let after_seek = scan_ring_stats_snapshot();
+            assert!(
+                after_seek.bulk_read_reads_total > before_seek.bulk_read_reads_total,
+                "multi-leaf cursor_seek range scan must promote to BulkRead ring"
             );
         }
 

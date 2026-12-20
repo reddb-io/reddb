@@ -217,7 +217,9 @@ impl OomRescue {
 
         if target == 0 {
             let mut guard = self.reserve_buf.lock();
-            *guard = None;
+            if let Some(mut old) = guard.take() {
+                let _ = reddb_file::advise_discardable_slice_pmd_safe(&mut old);
+            }
             self.reserve_armed.store(false, Ordering::Release);
             return;
         }
@@ -229,6 +231,9 @@ impl OomRescue {
         {
             let mut guard = self.reserve_buf.lock();
             if guard.as_ref().is_none_or(|b| b.len() != target) {
+                if let Some(mut old) = guard.take() {
+                    let _ = reddb_file::advise_discardable_slice_pmd_safe(&mut old);
+                }
                 *guard = allocate_and_touch_reserve(target);
                 self.reserve_armed.store(guard.is_some(), Ordering::Release);
             }
@@ -249,11 +254,14 @@ impl OomRescue {
             return 0;
         }
         let mut guard = self.reserve_buf.lock();
-        let Some(buf) = guard.take() else {
+        let Some(mut buf) = guard.take() else {
             self.reserve_armed.store(false, Ordering::Release);
             return 0;
         };
         let freed = buf.len();
+        // Return physical pages immediately via PMD-safe half-PMD `MADV_DONTNEED`
+        // splitting (CVE-2026-74674 safe; respects `REDDB_DISABLE_PAGEGIVE=1`).
+        let _ = reddb_file::advise_discardable_slice_pmd_safe(&mut buf);
         drop(buf);
         self.reserve_armed.store(false, Ordering::Release);
         self.rescue_releases_total.fetch_add(1, Ordering::Relaxed);
@@ -425,5 +433,45 @@ mod tests {
         drop(guard_a);
         assert!(!is_current_statement_condemned());
         assert!(check_current_statement_not_condemned().is_ok());
+    }
+
+    #[test]
+    fn release_reserve_invokes_pmd_safe_pagegive_on_multi_pmd_buffer() {
+        let before = reddb_file::pagegive_stats_snapshot();
+        // 4 MiB covers at least one complete 2 MiB-aligned PMD on any base address.
+        let size = 4 * 1024 * 1024;
+        let rescue = OomRescue::with_reserve_bytes(size);
+        let freed = rescue.release_reserve();
+        assert_eq!(freed, size);
+        let after = reddb_file::pagegive_stats_snapshot();
+        assert!(after.enabled);
+
+        #[cfg(target_os = "linux")]
+        {
+            assert!(
+                after.calls_total > before.calls_total,
+                "OomRescue::release_reserve must invoke PMD-safe pagegive on Linux"
+            );
+            assert!(
+                after.pmd_splits_total > before.pmd_splits_total,
+                "4 MiB reserve release must split >= 1 full 2 MiB PMD at 1 MiB"
+            );
+            assert!(
+                after.bytes_advised_total >= before.bytes_advised_total + (2 * 1024 * 1024),
+                "expected >= 2 MiB advised back to Linux"
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = before;
+            let plan = reddb_file::plan_pmd_safe_dontneed_ranges(
+                reddb_file::LINUX_PMD_SIZE,
+                size,
+                reddb_file::DEFAULT_PAGE_SIZE,
+                reddb_file::LINUX_PMD_SIZE,
+            );
+            assert_eq!(plan.pmd_splits, 2);
+            assert_eq!(plan.total_bytes, size);
+        }
     }
 }

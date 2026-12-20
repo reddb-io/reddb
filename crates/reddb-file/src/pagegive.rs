@@ -12,8 +12,70 @@
 
 #[cfg(not(target_has_atomic = "64"))]
 use portable_atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU8;
 #[cfg(target_has_atomic = "64")]
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+
+/// Independent rollback switch (`v1.62.12`) disabling PMD-safe `MADV_DONTNEED`
+/// page give-back. Defaults to enabled (`false`); setting
+/// `REDDB_DISABLE_PAGEGIVE=1|true|yes|on` turns [`madvise_dontneed_pmd_safe`]
+/// and [`advise_discardable_slice_pmd_safe`] into zero-cost no-ops.
+pub const DISABLE_PAGEGIVE_ENV: &str = "REDDB_DISABLE_PAGEGIVE";
+
+/// Override state for deterministic rollback controls:
+/// `0 = follow cached env`, `1 = force enabled`, `2 = force disabled`.
+static PAGEGIVE_DISABLED_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+
+#[cfg(test)]
+thread_local! {
+    static TEST_PAGEGIVE_DISABLED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[inline]
+fn parse_pagegive_disabled_flag(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+/// Returns `true` when `REDDB_DISABLE_PAGEGIVE` is set to a truthy value
+/// (`1`, `true`, `yes`, `on`).
+pub fn pagegive_disabled_by_env() -> bool {
+    std::env::var(DISABLE_PAGEGIVE_ENV)
+        .map(|raw| parse_pagegive_disabled_flag(&raw))
+        .unwrap_or(false)
+}
+
+/// Returns `true` when PMD-safe page give-back is active (hot-path safe:
+/// reads a cached `OnceLock` + relaxed atomic with zero env syscalls).
+#[inline]
+pub fn pagegive_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(disabled) = TEST_PAGEGIVE_DISABLED.with(|cell| cell.get()) {
+        return !disabled;
+    }
+    match PAGEGIVE_DISABLED_OVERRIDE.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            static ENV_DISABLED: OnceLock<bool> = OnceLock::new();
+            !*ENV_DISABLED.get_or_init(pagegive_disabled_by_env)
+        }
+    }
+}
+
+/// Runtime override for `REDDB_DISABLE_PAGEGIVE` (used by rollback controls
+/// and deterministic unit tests without mutating process env vars).
+pub fn set_pagegive_disabled_override(disabled: Option<bool>) {
+    let code = match disabled {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    PAGEGIVE_DISABLED_OVERRIDE.store(code, Ordering::Relaxed);
+}
 
 /// Standard base page size (`4 KiB`).
 pub const DEFAULT_PAGE_SIZE: usize = 4096;
@@ -54,6 +116,7 @@ pub struct PageGiveReport {
 /// Cumulative process-wide page give-back telemetry.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PageGiveStatsSnapshot {
+    pub enabled: bool,
     pub calls_total: u64,
     pub pmd_splits_total: u64,
     pub bytes_advised_total: u64,
@@ -62,6 +125,7 @@ pub struct PageGiveStatsSnapshot {
 /// Return cumulative process-wide page give-back counters.
 pub fn pagegive_stats_snapshot() -> PageGiveStatsSnapshot {
     PageGiveStatsSnapshot {
+        enabled: pagegive_enabled(),
         calls_total: PAGEGIVE_CALLS_TOTAL.load(Ordering::Relaxed),
         pmd_splits_total: PAGEGIVE_PMD_SPLITS_TOTAL.load(Ordering::Relaxed),
         bytes_advised_total: PAGEGIVE_BYTES_ADVISED_TOTAL.load(Ordering::Relaxed),
@@ -162,7 +226,7 @@ pub unsafe fn madvise_dontneed_pmd_safe(
     ptr: *mut core::ffi::c_void,
     len: usize,
 ) -> Result<PageGiveReport, i32> {
-    if ptr.is_null() || len == 0 {
+    if !pagegive_enabled() || ptr.is_null() || len == 0 {
         return Ok(PageGiveReport::default());
     }
     let page_size = os_page_size();
@@ -207,6 +271,7 @@ pub unsafe fn madvise_dontneed_pmd_safe(
     _ptr: *mut core::ffi::c_void,
     _len: usize,
 ) -> Result<PageGiveReport, i32> {
+    let _ = pagegive_enabled();
     Ok(PageGiveReport::default())
 }
 
@@ -328,5 +393,36 @@ mod tests {
         assert_eq!(report, PageGiveReport::default());
         #[cfg(target_os = "linux")]
         assert!(report.bytes_advised <= scratch.len());
+    }
+
+    #[test]
+    fn pagegive_rollback_switch_disables_advisory_calls_cleanly() {
+        assert!(parse_pagegive_disabled_flag("1"));
+        assert!(parse_pagegive_disabled_flag("true"));
+        assert!(parse_pagegive_disabled_flag("YES"));
+        assert!(parse_pagegive_disabled_flag("on"));
+        assert!(!parse_pagegive_disabled_flag("0"));
+        assert!(!parse_pagegive_disabled_flag("false"));
+        assert!(!parse_pagegive_disabled_flag(""));
+
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                TEST_PAGEGIVE_DISABLED.with(|cell| cell.set(None));
+            }
+        }
+        let _guard = ResetGuard;
+
+        TEST_PAGEGIVE_DISABLED.with(|cell| cell.set(Some(true)));
+        assert!(!pagegive_enabled());
+        assert!(!pagegive_stats_snapshot().enabled);
+        let mut scratch = vec![0xAAu8; 64 * 1024];
+        let report =
+            advise_discardable_slice_pmd_safe(&mut scratch).expect("disabled advise succeeds");
+        assert_eq!(report, PageGiveReport::default());
+
+        TEST_PAGEGIVE_DISABLED.with(|cell| cell.set(Some(false)));
+        assert!(pagegive_enabled());
+        assert!(pagegive_stats_snapshot().enabled);
     }
 }

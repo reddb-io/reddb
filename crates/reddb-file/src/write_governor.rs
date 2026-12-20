@@ -25,9 +25,32 @@
 
 #[cfg(not(target_has_atomic = "64"))]
 use portable_atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicBool;
 #[cfg(target_has_atomic = "64")]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
+
+/// Independent rollback switch (`v1.62.12`) disabling the process-wide
+/// bulk-write dirty-page governor. Defaults to enabled (`false`); setting
+/// `REDDB_DISABLE_WRITE_GOVERNOR=1|true|yes|on` makes
+/// [`WriteGovernor::record_file_write`] a zero-cost no-op.
+pub const DISABLE_WRITE_GOVERNOR_ENV: &str = "REDDB_DISABLE_WRITE_GOVERNOR";
+
+#[inline]
+fn parse_disabled_flag(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+/// Returns `true` when `REDDB_DISABLE_WRITE_GOVERNOR` is set to a truthy value
+/// (`1`, `true`, `yes`, `on`).
+pub fn write_governor_disabled_by_env() -> bool {
+    std::env::var(DISABLE_WRITE_GOVERNOR_ENV)
+        .map(|raw| parse_disabled_flag(&raw))
+        .unwrap_or(false)
+}
 
 /// Hard upper bound for process-wide un-kicked bulk dirty bytes (`64 MiB`).
 pub const MAX_DIRTY_CEILING_BYTES: u64 = 64 * 1024 * 1024;
@@ -115,6 +138,7 @@ pub enum WriteGovernorAction {
 /// Point-in-time telemetry snapshot exported to `/metrics` and `red.stats`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WriteGovernorSnapshot {
+    pub enabled: bool,
     pub dirty_bytes_outstanding: u64,
     pub ceiling_bytes: u64,
     pub kick_window_bytes: u64,
@@ -127,6 +151,7 @@ pub struct WriteGovernorSnapshot {
 /// Process-wide or scoped bulk-write dirty-page governor.
 #[derive(Debug)]
 pub struct WriteGovernor {
+    disabled: AtomicBool,
     dirty_bytes_outstanding: PaddedAtomicU64,
     pending_since_kick_bytes: PaddedAtomicU64,
     ceiling_bytes: PaddedAtomicU64,
@@ -149,6 +174,7 @@ impl WriteGovernor {
     pub fn with_limits(ceiling_bytes: u64, kick_window_bytes: u64) -> Self {
         let clamped_kick = normalize_kick_window(ceiling_bytes, kick_window_bytes);
         Self {
+            disabled: AtomicBool::new(false),
             dirty_bytes_outstanding: PaddedAtomicU64::new(0),
             pending_since_kick_bytes: PaddedAtomicU64::new(0),
             ceiling_bytes: PaddedAtomicU64::new(ceiling_bytes),
@@ -158,6 +184,21 @@ impl WriteGovernor {
             bytes_kicked_total: PaddedAtomicU64::new(0),
             bytes_recorded_total: PaddedAtomicU64::new(0),
         }
+    }
+
+    /// Toggle the independent runtime rollback switch (`true` disables write
+    /// accounting, async kicks, and backpressure syncs).
+    #[inline]
+    pub fn set_disabled(&self, disabled: bool) {
+        self.disabled.store(disabled, Ordering::Relaxed);
+    }
+
+    /// Returns `true` when this governor is enabled (not disabled via
+    /// `REDDB_DISABLE_WRITE_GOVERNOR` / [`Self::set_disabled`] and configured
+    /// with a nonzero dirty ceiling).
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        !self.disabled.load(Ordering::Relaxed) && self.ceiling_bytes.load() > 0
     }
 
     /// Dynamically adjust ceiling and kick window (e.g., when `HardwareGovernor`
@@ -202,7 +243,7 @@ impl WriteGovernor {
         offset: u64,
         len: u64,
     ) -> WriteGovernorAction {
-        if len == 0 {
+        if len == 0 || self.disabled.load(Ordering::Relaxed) {
             return WriteGovernorAction::None;
         }
         let ceiling = self.ceiling_bytes.load();
@@ -259,6 +300,7 @@ impl WriteGovernor {
     /// Capture a lock-free telemetry snapshot for `/metrics` and `red.stats`.
     pub fn snapshot(&self) -> WriteGovernorSnapshot {
         WriteGovernorSnapshot {
+            enabled: self.is_enabled(),
             dirty_bytes_outstanding: self.dirty_bytes_outstanding.load(),
             ceiling_bytes: self.ceiling_bytes.load(),
             kick_window_bytes: self.kick_window_bytes.load(),
@@ -275,7 +317,9 @@ impl WriteGovernor {
 pub fn global_write_governor() -> &'static WriteGovernor {
     static GLOBAL: OnceLock<WriteGovernor> = OnceLock::new();
     GLOBAL.get_or_init(|| {
-        WriteGovernor::with_limits(MAX_DIRTY_CEILING_BYTES, DEFAULT_KICK_WINDOW_BYTES)
+        let gov = WriteGovernor::with_limits(MAX_DIRTY_CEILING_BYTES, DEFAULT_KICK_WINDOW_BYTES);
+        gov.set_disabled(write_governor_disabled_by_env());
+        gov
     })
 }
 
@@ -400,5 +444,43 @@ mod tests {
         gov.reconfigure(0, 4 * MIB);
         assert_eq!(gov.ceiling_bytes(), 0);
         assert_eq!(gov.kick_window_bytes(), 0);
+    }
+
+    #[test]
+    fn write_governor_disabled_rollback_bypasses_accounting_and_stalls() {
+        assert!(parse_disabled_flag("1"));
+        assert!(parse_disabled_flag("TRUE"));
+        assert!(parse_disabled_flag(" yes "));
+        assert!(parse_disabled_flag("on"));
+        assert!(!parse_disabled_flag("0"));
+        assert!(!parse_disabled_flag("false"));
+        assert!(!parse_disabled_flag(""));
+
+        let mut tmp = tempfile::NamedTempFile::new().expect("tempfile");
+        tmp.write_all(&vec![0xCD; 16 * 1024]).expect("write");
+
+        let gov = WriteGovernor::with_limits(8 * 1024, 4 * 1024);
+        assert!(gov.is_enabled());
+        assert!(gov.snapshot().enabled);
+
+        gov.set_disabled(true);
+        assert!(!gov.is_enabled());
+        assert!(!gov.snapshot().enabled);
+        assert_eq!(
+            gov.record_file_write(tmp.as_file(), 0, 16 * 1024),
+            WriteGovernorAction::None
+        );
+        let disabled_snap = gov.snapshot();
+        assert_eq!(disabled_snap.bytes_recorded_total, 0);
+        assert_eq!(disabled_snap.writeback_kicks_total, 0);
+        assert_eq!(disabled_snap.backpressure_stalls_total, 0);
+
+        gov.set_disabled(false);
+        assert!(gov.is_enabled());
+        assert!(matches!(
+            gov.record_file_write(tmp.as_file(), 0, 16 * 1024),
+            WriteGovernorAction::BackpressureSynced { .. }
+        ));
+        assert_eq!(gov.snapshot().bytes_recorded_total, 16 * 1024);
     }
 }

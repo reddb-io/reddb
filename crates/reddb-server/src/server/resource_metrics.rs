@@ -858,6 +858,16 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
     let wgov = runtime.hardware_governor().write_governor_snapshot();
     let _ = writeln!(
         body,
+        "# HELP reddb_write_governor_enabled Whether the bulk-write dirty-page governor is enabled (1) or disabled via REDDB_DISABLE_WRITE_GOVERNOR (0)."
+    );
+    let _ = writeln!(body, "# TYPE reddb_write_governor_enabled gauge");
+    let _ = writeln!(
+        body,
+        "reddb_write_governor_enabled {}",
+        u8::from(wgov.enabled)
+    );
+    let _ = writeln!(
+        body,
         "# HELP reddb_write_governor_dirty_bytes Outstanding bulk-write dirty bytes tracked by the write governor."
     );
     let _ = writeln!(body, "# TYPE reddb_write_governor_dirty_bytes gauge");
@@ -909,6 +919,32 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         "reddb_write_governor_backpressure_stalls_total {}",
         wgov.backpressure_stalls_total
     );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_write_governor_bytes_recorded_total Cumulative paged file write bytes recorded by the write governor."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_write_governor_bytes_recorded_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_write_governor_bytes_recorded_total {}",
+        wgov.bytes_recorded_total
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_write_governor_bytes_kicked_total Cumulative bytes kicked to background kernel writeback."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_write_governor_bytes_kicked_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_write_governor_bytes_kicked_total {}",
+        wgov.bytes_kicked_total
+    );
 
     let oom = runtime.hardware_governor().oom_rescue_snapshot();
     let _ = writeln!(
@@ -953,6 +989,94 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         body,
         "reddb_oom_rescue_statements_condemned_total {}",
         oom.statements_condemned_total
+    );
+
+    let pg = runtime.hardware_governor().pagegive_stats_snapshot();
+    let _ = writeln!(
+        body,
+        "# HELP reddb_pagegive_enabled Whether PMD-safe MADV_DONTNEED page give-back is enabled (1) or disabled via REDDB_DISABLE_PAGEGIVE (0)."
+    );
+    let _ = writeln!(body, "# TYPE reddb_pagegive_enabled gauge");
+    let _ = writeln!(body, "reddb_pagegive_enabled {}", u8::from(pg.enabled));
+    let _ = writeln!(
+        body,
+        "# HELP reddb_pagegive_calls_total Cumulative PMD-safe MADV_DONTNEED page give-back calls."
+    );
+    let _ = writeln!(body, "# TYPE reddb_pagegive_calls_total counter");
+    let _ = writeln!(body, "reddb_pagegive_calls_total {}", pg.calls_total);
+    let _ = writeln!(
+        body,
+        "# HELP reddb_pagegive_pmd_splits_total Cumulative full 2 MiB PMD spans split at 1 MiB for CVE-2026-74674 safety."
+    );
+    let _ = writeln!(body, "# TYPE reddb_pagegive_pmd_splits_total counter");
+    let _ = writeln!(
+        body,
+        "reddb_pagegive_pmd_splits_total {}",
+        pg.pmd_splits_total
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_pagegive_bytes_advised_total Cumulative bytes advised back to the OS via PMD-safe MADV_DONTNEED."
+    );
+    let _ = writeln!(body, "# TYPE reddb_pagegive_bytes_advised_total counter");
+    let _ = writeln!(
+        body,
+        "reddb_pagegive_bytes_advised_total {}",
+        pg.bytes_advised_total
+    );
+
+    let ring = reddb_engine::storage::page_cache::scan_ring_stats_snapshot();
+    let _ = writeln!(
+        body,
+        "# HELP reddb_scan_ring_enabled Whether BufferAccessStrategy scan rings are enabled (1) or disabled via REDDB_DISABLE_SCAN_RING_STRATEGY (0)."
+    );
+    let _ = writeln!(body, "# TYPE reddb_scan_ring_enabled gauge");
+    let _ = writeln!(body, "reddb_scan_ring_enabled {}", u8::from(ring.enabled));
+    let _ = writeln!(
+        body,
+        "# HELP reddb_scan_ring_bulk_read_reads_total Cumulative paged reads served through a BulkRead scan ring."
+    );
+    let _ = writeln!(body, "# TYPE reddb_scan_ring_bulk_read_reads_total counter");
+    let _ = writeln!(
+        body,
+        "reddb_scan_ring_bulk_read_reads_total {}",
+        ring.bulk_read_reads_total
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_scan_ring_bulk_write_pages_total Cumulative dirty pages admitted through a BulkWrite scan ring."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_scan_ring_bulk_write_pages_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_scan_ring_bulk_write_pages_total {}",
+        ring.bulk_write_pages_total
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_scan_ring_recycled_pages_total Cumulative cold scan-ring pages recycled directly without touching hot OLTP working sets."
+    );
+    let _ = writeln!(body, "# TYPE reddb_scan_ring_recycled_pages_total counter");
+    let _ = writeln!(
+        body,
+        "reddb_scan_ring_recycled_pages_total {}",
+        ring.recycled_pages_total
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_scan_ring_protected_hot_pages_total Cumulative hot OLTP pages spared from eviction by scan-ring strategies."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_scan_ring_protected_hot_pages_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_scan_ring_protected_hot_pages_total {}",
+        ring.protected_hot_pages_total
     );
 
     let shield = runtime.execution_admission().shield_snapshot();
@@ -1395,5 +1519,93 @@ mod tests {
         assert!(metrics.contains("reddb_read_stream_io_uring_completions_total "));
         assert!(metrics.contains("reddb_read_stream_io_uring_fallbacks_total "));
         assert!(metrics.contains("reddb_read_stream_preadv_hits_total "));
+    }
+
+    #[test]
+    fn runtime_wires_write_governor_scan_rings_pagegive_and_live_metrics() {
+        let dir = tempfile::tempdir().expect("wiring3 dir");
+        let db_path = dir.path().join("wiring3.rdb");
+        let opts = RedDBOptions::persistent(&db_path)
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_bounded_disk_residency(true);
+
+        {
+            let seed = RedDBRuntime::with_options(opts.clone()).expect("seed runtime");
+            seed.execute_query("CREATE TABLE items (id INTEGER, payload TEXT)")
+                .expect("create table");
+            let pad = "z".repeat(1024);
+            for i in 0..320i64 {
+                seed.execute_query_with_params(
+                    "INSERT INTO items (id, payload) VALUES ($1, $2)",
+                    &[
+                        reddb_types::Value::Integer(i),
+                        reddb_types::Value::text(format!("{i:04}-{pad}")),
+                    ],
+                )
+                .expect("insert");
+            }
+            seed.flush().expect("flush pages to disk");
+        }
+
+        let runtime = RedDBRuntime::with_options(opts).expect("reopen runtime");
+
+        // Exercise live multi-leaf paged B-tree sequential scan (cold + warm)
+        // to drive `BufferAccessStrategy::BulkRead` counters on `/metrics`.
+        let _ = runtime
+            .execute_query("SELECT COUNT(*) FROM items WHERE id >= 0")
+            .expect("cold scan");
+        let _ = runtime
+            .execute_query("SELECT COUNT(*) FROM items WHERE id >= 0")
+            .expect("warm scan");
+
+        // Exercise live L1 BlobCache retarget eviction of a >= 64 KiB blob
+        // (same code path invoked by `AllocatorPressure` under `HardwareGovernor`
+        // `Yielding` pressure) so `pagegive` runs in production too.
+        let blob_cache = runtime.result_blob_cache();
+        let big_payload = vec![0x5Au8; 128 * 1024];
+        let _ = blob_cache.put(
+            "wiring3",
+            "large_blob",
+            crate::storage::cache::blob::BlobCachePut::new(big_payload),
+        );
+        blob_cache.retarget_l1(0);
+
+        let mut metrics = String::new();
+        render_resource_metrics(&mut metrics, &runtime);
+
+        // 1. Write governor wired into live NativePagerFile writes.
+        assert_eq!(
+            parse_prometheus_u64(&metrics, "reddb_write_governor_enabled"),
+            1
+        );
+        assert!(
+            parse_prometheus_u64(&metrics, "reddb_write_governor_bytes_recorded_total") > 0,
+            "expected nonzero reddb_write_governor_bytes_recorded_total:\n{metrics}"
+        );
+        assert!(metrics.contains("reddb_write_governor_bytes_kicked_total "));
+
+        // 2. BufferAccessStrategy scan rings wired into live BTreeCursor scans.
+        assert_eq!(parse_prometheus_u64(&metrics, "reddb_scan_ring_enabled"), 1);
+        assert!(
+            parse_prometheus_u64(&metrics, "reddb_scan_ring_bulk_read_reads_total") > 0,
+            "expected nonzero reddb_scan_ring_bulk_read_reads_total:\n{metrics}"
+        );
+        assert!(
+            parse_prometheus_u64(&metrics, "reddb_scan_ring_protected_hot_pages_total") > 0,
+            "expected nonzero reddb_scan_ring_protected_hot_pages_total:\n{metrics}"
+        );
+        assert!(metrics.contains("reddb_scan_ring_bulk_write_pages_total "));
+        assert!(metrics.contains("reddb_scan_ring_recycled_pages_total "));
+
+        // 3. PMD-safe pagegive telemetry exported cleanly (and nonzero on Linux).
+        assert_eq!(parse_prometheus_u64(&metrics, "reddb_pagegive_enabled"), 1);
+        assert!(metrics.contains("reddb_pagegive_calls_total "));
+        assert!(metrics.contains("reddb_pagegive_pmd_splits_total "));
+        assert!(metrics.contains("reddb_pagegive_bytes_advised_total "));
+        #[cfg(target_os = "linux")]
+        assert!(
+            parse_prometheus_u64(&metrics, "reddb_pagegive_calls_total") > 0,
+            "expected nonzero reddb_pagegive_calls_total on Linux:\n{metrics}"
+        );
     }
 }
