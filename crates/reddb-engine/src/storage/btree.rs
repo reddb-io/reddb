@@ -33,6 +33,7 @@ use std::cmp::Ordering;
 use std::sync::{Arc, RwLock};
 
 use super::page::{Page, PageType, HEADER_SIZE, PAGE_SIZE};
+use super::page_cache::RingBufferContext;
 use super::page_store::PageStore;
 use super::pager::PagerError;
 
@@ -197,6 +198,11 @@ pub struct BTreeCursor<P: PageStore> {
     /// leaf while walking them; mutable-tree cursors keep re-reading pages.
     immutable: bool,
     immutable_leaf: Option<Box<Page>>,
+    /// PostgreSQL-style `256 KiB` `BulkRead` scan ring preventing sequential
+    /// full-table and multi-leaf range scans from evicting hot OLTP pages.
+    /// Activated immediately for `cursor_first()` and lazily on the second leaf
+    /// for `cursor_seek()` so single-leaf indexed probes remain on stock SIEVE.
+    scan_ring: Option<RingBufferContext>,
 }
 
 /// Point lookups in ascending key order that keep the leaf of the last one.
@@ -283,6 +289,18 @@ impl<P: PageStore> BTreeCursor<P> {
             prefetched_next: self.prefetched_next,
             immutable: true,
             immutable_leaf: self.immutable_leaf.clone(),
+            scan_ring: self
+                .scan_ring
+                .as_ref()
+                .map(|_| RingBufferContext::bulk_read()),
+        }
+    }
+
+    #[inline]
+    fn read_cursor_page(&mut self, page_id: u32) -> Result<Page, PagerError> {
+        match self.scan_ring.as_mut() {
+            Some(ring) => self.pager.read_page_with_strategy(page_id, ring),
+            None => self.pager.read_page(page_id),
         }
     }
 
@@ -298,7 +316,7 @@ impl<P: PageStore> BTreeCursor<P> {
             return Ok(false);
         }
         if self.immutable_leaf.is_none() {
-            let page = self.pager.read_page(self.leaf_page_id)?;
+            let page = self.read_cursor_page(self.leaf_page_id)?;
             if page.page_type()? != PageType::BTreeLeaf {
                 return Err(BTreeError::Corrupted(
                     "cursor reached a non-leaf page".into(),
@@ -306,11 +324,23 @@ impl<P: PageStore> BTreeCursor<P> {
             }
             self.immutable_leaf = Some(Box::new(page));
         }
-        let page = self.immutable_leaf.as_ref().expect("loaded immutable leaf");
-        if self.position < usize::from(page.cell_count()) {
+        if self.position
+            < usize::from(
+                self.immutable_leaf
+                    .as_ref()
+                    .expect("loaded immutable leaf")
+                    .cell_count(),
+            )
+        {
             return Ok(true);
         }
-        let Some((next, next_page)) = next_occupied_leaf(self.pager.as_ref(), page)? else {
+        if self.scan_ring.is_none() {
+            self.scan_ring = Some(RingBufferContext::bulk_read());
+        }
+        let page = self.immutable_leaf.as_ref().expect("loaded immutable leaf");
+        let Some((next, next_page)) =
+            next_occupied_leaf_with_strategy(self.pager.as_ref(), page, self.scan_ring.as_mut())?
+        else {
             self.leaf_page_id = 0;
             self.immutable_leaf = None;
             return Ok(false);
@@ -389,7 +419,7 @@ impl<P: PageStore> BTreeCursor<P> {
         if self.leaf_page_id == 0 {
             return Ok(None);
         }
-        let page = self.pager.read_page(self.leaf_page_id)?;
+        let page = self.read_cursor_page(self.leaf_page_id)?;
         if page.page_type()? != PageType::BTreeLeaf {
             return Err(BTreeError::Corrupted(
                 "cursor reached a non-leaf page".into(),
@@ -398,7 +428,12 @@ impl<P: PageStore> BTreeCursor<P> {
         if self.position < usize::from(page.cell_count()) {
             return Ok(Some(page));
         }
-        let Some((next, next_page)) = next_occupied_leaf(self.pager.as_ref(), &page)? else {
+        if self.scan_ring.is_none() {
+            self.scan_ring = Some(RingBufferContext::bulk_read());
+        }
+        let Some((next, next_page)) =
+            next_occupied_leaf_with_strategy(self.pager.as_ref(), &page, self.scan_ring.as_mut())?
+        else {
             self.leaf_page_id = 0;
             return Ok(None);
         };
@@ -438,7 +473,7 @@ impl<P: PageStore> BTreeCursor<P> {
             return Ok(None);
         }
 
-        let page = self.pager.read_page(self.leaf_page_id)?;
+        let page = self.read_cursor_page(self.leaf_page_id)?;
         if page.page_type()? != PageType::BTreeLeaf {
             return Err(BTreeError::Corrupted(
                 "cursor reached a non-leaf page".into(),
@@ -467,8 +502,14 @@ impl<P: PageStore> BTreeCursor<P> {
             return Ok(Some((key.to_vec(), value)));
         }
 
-        // Move to the next leaf that holds a cell.
-        let Some((next_leaf, next_page)) = next_occupied_leaf(self.pager.as_ref(), &page)? else {
+        // Move to the next leaf that holds a cell, promoting multi-leaf
+        // cursors onto the `256 KiB` `BulkRead` scan ring.
+        if self.scan_ring.is_none() {
+            self.scan_ring = Some(RingBufferContext::bulk_read());
+        }
+        let Some((next_leaf, next_page)) =
+            next_occupied_leaf_with_strategy(self.pager.as_ref(), &page, self.scan_ring.as_mut())?
+        else {
             self.leaf_page_id = 0;
             return Ok(None);
         };
@@ -798,12 +839,23 @@ fn next_occupied_leaf<P: PageStore + ?Sized>(
     pager: &P,
     page: &Page,
 ) -> BTreeResult<Option<(u32, Page)>> {
+    next_occupied_leaf_with_strategy(pager, page, None)
+}
+
+fn next_occupied_leaf_with_strategy<P: PageStore + ?Sized>(
+    pager: &P,
+    page: &Page,
+    mut strategy: Option<&mut RingBufferContext>,
+) -> BTreeResult<Option<(u32, Page)>> {
     let mut next = read_next_leaf(page);
     for _ in 0..MAX_EMPTY_LEAF_HOPS {
         if next == 0 {
             return Ok(None);
         }
-        let candidate = pager.read_page(next)?;
+        let candidate = match strategy.as_deref_mut() {
+            Some(ring) => pager.read_page_with_strategy(next, ring)?,
+            None => pager.read_page(next)?,
+        };
         if candidate.page_type()? != PageType::BTreeLeaf {
             return Err(BTreeError::Corrupted(
                 "leaf chain reached a non-leaf page".into(),

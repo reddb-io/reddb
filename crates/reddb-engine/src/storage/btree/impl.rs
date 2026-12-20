@@ -685,6 +685,11 @@ impl<P: PageStore> BTree<P> {
 
         let items: Vec<(&[u8], &[u8])> = encoded.iter().map(|(k, v)| (*k, v.as_slice())).collect();
 
+        // Use PostgreSQL-style `16 MiB` `BulkWrite` ring for genuine bulk loads
+        // (`>= 64` sorted rows) so bulk ingestion recycles its own dirty ring
+        // instead of evicting the hot OLTP working set.
+        let mut write_ring = (items.len() >= 64).then(RingBufferContext::bulk_write);
+
         // After a filled leaf is written to disk, the next ascending
         // key almost certainly belongs on the right-sibling leaf
         // (leaves are linked via `leaf_right_sibling`). Cache the
@@ -821,7 +826,10 @@ impl<P: PageStore> BTree<P> {
                 page.set_free_start((LEAF_SLOT_ARRAY_OFFSET + new_count * 2) as u16);
                 page.update_checksum();
                 self.cache_rightmost_leaf(&page)?;
-                self.pager.write_page(leaf_id, page)?;
+                match write_ring.as_mut() {
+                    Some(ring) => self.pager.write_page_with_strategy(leaf_id, page, ring)?,
+                    None => self.pager.write_page(leaf_id, page)?,
+                }
                 i += inserted;
                 // Remember this leaf; the next outer iteration will
                 // try its right sibling before re-walking from root.
@@ -988,6 +996,7 @@ impl<P: PageStore> BTree<P> {
                 prefetched_next: false,
                 immutable: false,
                 immutable_leaf: None,
+                scan_ring: None,
             });
         }
 
@@ -1002,6 +1011,7 @@ impl<P: PageStore> BTree<P> {
             prefetched_next: false,
             immutable: false,
             immutable_leaf: None,
+            scan_ring: Some(RingBufferContext::bulk_read()),
         })
     }
 
@@ -1017,6 +1027,7 @@ impl<P: PageStore> BTree<P> {
                 prefetched_next: false,
                 immutable: false,
                 immutable_leaf: None,
+                scan_ring: None,
             });
         }
 
@@ -1035,6 +1046,7 @@ impl<P: PageStore> BTree<P> {
             prefetched_next: false,
             immutable: false,
             immutable_leaf: None,
+            scan_ring: None,
         })
     }
 

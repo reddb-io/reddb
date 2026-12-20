@@ -20,10 +20,105 @@
 
 use parking_lot::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
+use std::sync::OnceLock;
 
 use super::page::{Page, PAGE_SIZE};
 use super::AtomicU64;
+
+/// Independent rollback switch (`v1.62.12`) disabling PostgreSQL-style
+/// `BufferAccessStrategy` (`BulkRead` `256 KiB` / `BulkWrite` `16 MiB`) scan
+/// rings. Defaults to enabled (`false`); setting
+/// `REDDB_DISABLE_SCAN_RING_STRATEGY=1|true|yes|on` routes all strategy-aware
+/// cache operations back through standard [`BufferAccessStrategy::Normal`]
+/// SIEVE eviction.
+pub const DISABLE_SCAN_RING_STRATEGY_ENV: &str = "REDDB_DISABLE_SCAN_RING_STRATEGY";
+
+/// Override state for deterministic rollback controls:
+/// `0 = follow cached env`, `1 = force enabled`, `2 = force disabled`.
+static SCAN_RING_DISABLED_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+
+#[cfg(test)]
+thread_local! {
+    static TEST_SCAN_RING_DISABLED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+static SCAN_RING_BULK_READ_READS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static SCAN_RING_BULK_WRITE_PAGES_TOTAL: AtomicU64 = AtomicU64::new(0);
+static SCAN_RING_RECYCLED_PAGES_TOTAL: AtomicU64 = AtomicU64::new(0);
+static SCAN_RING_PROTECTED_HOT_PAGES_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn parse_scan_ring_disabled_flag(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+/// Returns `true` when `REDDB_DISABLE_SCAN_RING_STRATEGY` is set to a truthy
+/// value (`1`, `true`, `yes`, `on`).
+pub fn scan_ring_strategy_disabled_by_env() -> bool {
+    std::env::var(DISABLE_SCAN_RING_STRATEGY_ENV)
+        .map(|raw| parse_scan_ring_disabled_flag(&raw))
+        .unwrap_or(false)
+}
+
+/// Returns `true` when `BufferAccessStrategy` scan rings are active (hot-path
+/// safe: cached `OnceLock` + relaxed atomic load, zero env syscalls).
+#[inline]
+pub fn scan_ring_strategy_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(disabled) = TEST_SCAN_RING_DISABLED.with(|cell| cell.get()) {
+        return !disabled;
+    }
+    match SCAN_RING_DISABLED_OVERRIDE.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            static ENV_DISABLED: OnceLock<bool> = OnceLock::new();
+            !*ENV_DISABLED.get_or_init(scan_ring_strategy_disabled_by_env)
+        }
+    }
+}
+
+/// Runtime override for `REDDB_DISABLE_SCAN_RING_STRATEGY` (used by rollback
+/// controls and deterministic unit tests without mutating process env vars).
+pub fn set_scan_ring_strategy_disabled_override(disabled: Option<bool>) {
+    let code = match disabled {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    SCAN_RING_DISABLED_OVERRIDE.store(code, Ordering::Relaxed);
+}
+
+/// Cumulative process-wide `BufferAccessStrategy` scan-ring telemetry exported
+/// to `/metrics` and `red.stats`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScanRingStatsSnapshot {
+    pub enabled: bool,
+    pub bulk_read_reads_total: u64,
+    pub bulk_write_pages_total: u64,
+    pub recycled_pages_total: u64,
+    pub protected_hot_pages_total: u64,
+}
+
+/// Return cumulative process-wide scan-ring telemetry counters.
+pub fn scan_ring_stats_snapshot() -> ScanRingStatsSnapshot {
+    ScanRingStatsSnapshot {
+        enabled: scan_ring_strategy_enabled(),
+        bulk_read_reads_total: SCAN_RING_BULK_READ_READS_TOTAL.load(Ordering::Relaxed),
+        bulk_write_pages_total: SCAN_RING_BULK_WRITE_PAGES_TOTAL.load(Ordering::Relaxed),
+        recycled_pages_total: SCAN_RING_RECYCLED_PAGES_TOTAL.load(Ordering::Relaxed),
+        protected_hot_pages_total: SCAN_RING_PROTECTED_HOT_PAGES_TOTAL.load(Ordering::Relaxed),
+    }
+}
+
+#[inline]
+pub(crate) fn record_scan_ring_bulk_read() {
+    SCAN_RING_BULK_READ_READS_TOTAL.fetch_add(1, Ordering::Relaxed);
+}
 
 /// PostgreSQL-style `BAS_BULKREAD` ring size: `256 KiB` (`16` × 16 KiB pages).
 /// Bounds sequential-scan page-cache footprint so full table scans recycle
@@ -1694,12 +1789,13 @@ impl PageCache {
     /// hits return the cached page without setting the SIEVE `visited` bit so
     /// sequential scans do not distort hot working-set eviction order.
     pub fn get_with_strategy(&self, page_id: u32, ctx: &mut RingBufferContext) -> Option<Page> {
-        let touch_visited = matches!(ctx.strategy, BufferAccessStrategy::Normal);
-        let hit = self
-            .shard_for(page_id)
-            .get_with_touch(page_id, touch_visited);
-        if hit.is_some() && !touch_visited {
+        if !scan_ring_strategy_enabled() || matches!(ctx.strategy, BufferAccessStrategy::Normal) {
+            return self.get(page_id);
+        }
+        let hit = self.shard_for(page_id).get_with_touch(page_id, false);
+        if hit.is_some() {
             ctx.protected_hot_pages = ctx.protected_hot_pages.saturating_add(1);
+            SCAN_RING_PROTECTED_HOT_PAGES_TOTAL.fetch_add(1, Ordering::Relaxed);
         }
         hit
     }
@@ -1716,11 +1812,12 @@ impl PageCache {
         page: Page,
         ctx: &mut RingBufferContext,
     ) -> Option<Page> {
-        if matches!(ctx.strategy, BufferAccessStrategy::Normal) {
+        if !scan_ring_strategy_enabled() || matches!(ctx.strategy, BufferAccessStrategy::Normal) {
             return self.insert_if_absent(page_id, page);
         }
         if self.contains(page_id) {
             ctx.protected_hot_pages = ctx.protected_hot_pages.saturating_add(1);
+            SCAN_RING_PROTECTED_HOT_PAGES_TOTAL.fetch_add(1, Ordering::Relaxed);
             return None;
         }
         let shard_mask = self.shards.len() - 1;
@@ -1732,10 +1829,12 @@ impl PageCache {
             match self.shard_for(victim).evict_ring_victim(victim, false) {
                 RingEvictOutcome::Evicted(_) => {
                     ctx.recycled_pages = ctx.recycled_pages.saturating_add(1);
+                    SCAN_RING_RECYCLED_PAGES_TOTAL.fetch_add(1, Ordering::Relaxed);
                     break;
                 }
                 RingEvictOutcome::PromotedToHot => {
                     ctx.protected_hot_pages = ctx.protected_hot_pages.saturating_add(1);
+                    SCAN_RING_PROTECTED_HOT_PAGES_TOTAL.fetch_add(1, Ordering::Relaxed);
                 }
                 RingEvictOutcome::Absent => {}
             }
@@ -1757,11 +1856,13 @@ impl PageCache {
         page: Page,
         ctx: &mut RingBufferContext,
     ) -> Vec<Page> {
-        if matches!(ctx.strategy, BufferAccessStrategy::Normal) {
+        if !scan_ring_strategy_enabled() || matches!(ctx.strategy, BufferAccessStrategy::Normal) {
             return self.insert_dirty(page_id, page).into_iter().collect();
         }
+        SCAN_RING_BULK_WRITE_PAGES_TOTAL.fetch_add(1, Ordering::Relaxed);
         if self.contains(page_id) {
             ctx.protected_hot_pages = ctx.protected_hot_pages.saturating_add(1);
+            SCAN_RING_PROTECTED_HOT_PAGES_TOTAL.fetch_add(1, Ordering::Relaxed);
             return self.insert_dirty(page_id, page).into_iter().collect();
         }
         let mut dirty_victims = Vec::new();
@@ -1774,6 +1875,7 @@ impl PageCache {
             match self.shard_for(victim).evict_ring_victim(victim, true) {
                 RingEvictOutcome::Evicted(dirty_opt) => {
                     ctx.recycled_pages = ctx.recycled_pages.saturating_add(1);
+                    SCAN_RING_RECYCLED_PAGES_TOTAL.fetch_add(1, Ordering::Relaxed);
                     if let Some(dirty_page) = dirty_opt {
                         dirty_victims.push(*dirty_page);
                     }
@@ -1781,6 +1883,7 @@ impl PageCache {
                 }
                 RingEvictOutcome::PromotedToHot => {
                     ctx.protected_hot_pages = ctx.protected_hot_pages.saturating_add(1);
+                    SCAN_RING_PROTECTED_HOT_PAGES_TOTAL.fetch_add(1, Ordering::Relaxed);
                 }
                 RingEvictOutcome::Absent => {}
             }
@@ -3389,5 +3492,67 @@ mod tests {
             assert!(pending_dirty.remove(&id));
         }
         assert!(pending_dirty.is_empty());
+    }
+
+    #[test]
+    fn scan_ring_telemetry_and_rollback_switch() {
+        assert!(parse_scan_ring_disabled_flag("1"));
+        assert!(parse_scan_ring_disabled_flag("true"));
+        assert!(parse_scan_ring_disabled_flag("YES"));
+        assert!(parse_scan_ring_disabled_flag("on"));
+        assert!(!parse_scan_ring_disabled_flag("0"));
+        assert!(!parse_scan_ring_disabled_flag("false"));
+        assert!(!parse_scan_ring_disabled_flag(""));
+
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                TEST_SCAN_RING_DISABLED.with(|cell| cell.set(None));
+            }
+        }
+        let _guard = ResetGuard;
+
+        // 1. Enabled path increments process-wide scan-ring telemetry.
+        TEST_SCAN_RING_DISABLED.with(|cell| cell.set(Some(false)));
+        let before = scan_ring_stats_snapshot();
+        assert!(before.enabled);
+
+        let cache = PageCache::new(64);
+        for id in 1..=16_u32 {
+            cache.insert(id, make_page(id));
+            assert!(cache.get(id).is_some());
+        }
+        let mut read_ring = RingBufferContext::bulk_read();
+        for id in 1..=8_u32 {
+            assert!(cache.get_with_strategy(id, &mut read_ring).is_some());
+        }
+        for id in 100..=160_u32 {
+            let _ = cache.insert_if_absent_with_strategy(id, make_page(id), &mut read_ring);
+        }
+        let mut write_ring = RingBufferContext::new(BufferAccessStrategy::CustomRing(4));
+        for id in 200..=212_u32 {
+            let _ = cache.insert_dirty_with_strategy(id, make_page(id), &mut write_ring);
+        }
+
+        let after = scan_ring_stats_snapshot();
+        assert!(after.recycled_pages_total > before.recycled_pages_total);
+        assert!(after.protected_hot_pages_total > before.protected_hot_pages_total);
+        assert!(after.bulk_write_pages_total >= before.bulk_write_pages_total + 13);
+
+        // 2. Rollback switch routes strategy calls through stock Normal SIEVE.
+        TEST_SCAN_RING_DISABLED.with(|cell| cell.set(Some(true)));
+        assert!(!scan_ring_strategy_enabled());
+        assert!(!scan_ring_stats_snapshot().enabled);
+
+        let cache2 = PageCache::new(16);
+        cache2.insert(1, make_page(1));
+        let mut disabled_ring = RingBufferContext::bulk_read();
+        assert!(cache2.get_with_strategy(1, &mut disabled_ring).is_some());
+        for id in 50..=90_u32 {
+            let _ = cache2.insert_if_absent_with_strategy(id, make_page(id), &mut disabled_ring);
+        }
+        assert_eq!(disabled_ring.protected_hot_pages(), 0);
+        assert_eq!(disabled_ring.recycled_pages(), 0);
+        assert_eq!(disabled_ring.len(), 0);
     }
 }

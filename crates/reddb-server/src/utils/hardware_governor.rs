@@ -328,6 +328,11 @@ impl HardwareGovernor {
         global_oom_rescue().snapshot()
     }
 
+    /// Snapshot of process-wide PMD-safe page give-back telemetry.
+    pub fn pagegive_stats_snapshot(&self) -> reddb_file::PageGiveStatsSnapshot {
+        reddb_file::pagegive_stats_snapshot()
+    }
+
     /// Lock-free current governor mode.
     #[inline]
     pub fn mode(&self) -> HardwareGreedMode {

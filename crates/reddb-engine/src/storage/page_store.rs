@@ -1,11 +1,27 @@
 //! Page operations used by the shared B-tree and overflow algorithms.
 use super::page::{Page, PageType};
+use super::page_cache::RingBufferContext;
 use super::pager::{Pager, PagerError, WalBarrier};
 use reddb_file::VfsFile;
 
 pub trait PageStore {
     fn read_page(&self, page_id: u32) -> Result<Page, PagerError>;
+    fn read_page_with_strategy(
+        &self,
+        page_id: u32,
+        _strategy: &mut RingBufferContext,
+    ) -> Result<Page, PagerError> {
+        self.read_page(page_id)
+    }
     fn write_page(&self, page_id: u32, page: Page) -> Result<(), PagerError>;
+    fn write_page_with_strategy(
+        &self,
+        page_id: u32,
+        page: Page,
+        _strategy: &mut RingBufferContext,
+    ) -> Result<(), PagerError> {
+        self.write_page(page_id, page)
+    }
     fn allocate_page(&self, page_type: PageType) -> Result<Page, PagerError>;
     fn free_page(&self, page_id: u32) -> Result<(), PagerError>;
     fn page_count(&self) -> Result<u32, PagerError>;
@@ -22,6 +38,14 @@ pub trait PageStore {
     fn try_read_page(&self, page_id: u32) -> Result<Option<Page>, PagerError> {
         self.read_page(page_id).map(Some)
     }
+    /// Strategy-aware counterpart of [`Self::try_read_page`].
+    fn try_read_page_with_strategy(
+        &self,
+        page_id: u32,
+        strategy: &mut RingBufferContext,
+    ) -> Result<Option<Page>, PagerError> {
+        self.read_page_with_strategy(page_id, strategy).map(Some)
+    }
     /// Between two [`Self::try_read_page`] calls that declined. The caller
     /// holds nothing the store's writers need.
     fn wait_to_retry_read(&self) {}
@@ -37,8 +61,23 @@ impl<F: VfsFile, W: WalBarrier> PageStore for Pager<F, W> {
     fn read_page(&self, id: u32) -> Result<Page, PagerError> {
         self.read_page(id)
     }
+    fn read_page_with_strategy(
+        &self,
+        id: u32,
+        strategy: &mut RingBufferContext,
+    ) -> Result<Page, PagerError> {
+        self.read_page_with_strategy(id, strategy)
+    }
     fn write_page(&self, id: u32, page: Page) -> Result<(), PagerError> {
         self.write_page(id, page)
+    }
+    fn write_page_with_strategy(
+        &self,
+        id: u32,
+        page: Page,
+        strategy: &mut RingBufferContext,
+    ) -> Result<(), PagerError> {
+        self.write_page_with_strategy(id, page, strategy)
     }
     fn allocate_page(&self, kind: PageType) -> Result<Page, PagerError> {
         self.allocate_page(kind)
@@ -51,6 +90,13 @@ impl<F: VfsFile, W: WalBarrier> PageStore for Pager<F, W> {
     }
     fn try_read_page(&self, id: u32) -> Result<Option<Page>, PagerError> {
         self.try_read_page(id)
+    }
+    fn try_read_page_with_strategy(
+        &self,
+        id: u32,
+        strategy: &mut RingBufferContext,
+    ) -> Result<Option<Page>, PagerError> {
+        self.try_read_page_with_strategy(id, strategy)
     }
     fn wait_to_retry_read(&self) {
         self.wait_to_retry_read()

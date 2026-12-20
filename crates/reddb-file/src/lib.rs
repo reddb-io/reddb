@@ -407,9 +407,11 @@ pub use vector_ivf_index::{
 pub use vfs::{BorrowedStdFile, OpenMode, StdVfs, Vfs, VfsDirEntry, VfsFile};
 
 pub use pagegive::{
-    advise_discardable_slice_pmd_safe, madvise_dontneed_pmd_safe, pagegive_stats_snapshot,
-    plan_pmd_safe_dontneed_ranges, PageGivePlan, PageGiveRange, PageGiveReport,
-    PageGiveStatsSnapshot, DEFAULT_PAGE_SIZE, LINUX_HALF_PMD_SIZE, LINUX_PMD_SIZE,
+    advise_discardable_slice_pmd_safe, madvise_dontneed_pmd_safe, pagegive_disabled_by_env,
+    pagegive_enabled, pagegive_stats_snapshot, plan_pmd_safe_dontneed_ranges,
+    set_pagegive_disabled_override, PageGivePlan, PageGiveRange, PageGiveReport,
+    PageGiveStatsSnapshot, DEFAULT_PAGE_SIZE, DISABLE_PAGEGIVE_ENV, LINUX_HALF_PMD_SIZE,
+    LINUX_PMD_SIZE,
 };
 #[cfg(feature = "full")]
 pub use physical_metadata::{
@@ -519,9 +521,10 @@ pub use wal_record::{
     MainWalRecordType, MAIN_WAL_DEFAULT_COMPRESS_THRESHOLD,
 };
 pub use write_governor::{
-    compute_dirty_ceiling, global_write_governor, WriteGovernor, WriteGovernorAction,
-    WriteGovernorSnapshot, DEFAULT_KICK_WINDOW_BYTES, MAX_DIRTY_CEILING_BYTES,
-    MAX_KICK_WINDOW_BYTES, MIN_KICK_WINDOW_BYTES,
+    compute_dirty_ceiling, global_write_governor, write_governor_disabled_by_env, WriteGovernor,
+    WriteGovernorAction, WriteGovernorSnapshot, DEFAULT_KICK_WINDOW_BYTES,
+    DISABLE_WRITE_GOVERNOR_ENV, MAX_DIRTY_CEILING_BYTES, MAX_KICK_WINDOW_BYTES,
+    MIN_KICK_WINDOW_BYTES,
 };
 pub use zone_map::{
     read_zone_map_sidecar, write_zone_map_sidecar, PersistedZone, ZoneMapPersistError,

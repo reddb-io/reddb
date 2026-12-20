@@ -2123,10 +2123,20 @@ impl BlobCache {
             for offset in 0..self.shards.len() {
                 let idx = (preferred_start + offset) % self.shards.len();
                 let mut shard = self.shards[idx].write();
-                if let Some((key, entry)) = shard.evict_one() {
+                if let Some((key, mut entry)) = shard.evict_one() {
                     self.stats.evictions.fetch_add(1, Ordering::Relaxed);
                     self.record_removed_entry(&key, &entry);
                     drop(shard);
+                    // Return large (`>= 64 KiB`) exclusively-owned evicted L1
+                    // blobs back to Linux via PMD-safe `MADV_DONTNEED` splitting
+                    // (triggered by `AllocatorPressure` / `HardwareGovernor`
+                    // retargeting and cache evictions; respects `REDDB_DISABLE_PAGEGIVE=1`).
+                    const PAGEGIVE_EVICT_MIN_BYTES: usize = 64 * 1024;
+                    if entry.bytes.len() >= PAGEGIVE_EVICT_MIN_BYTES {
+                        if let Some(slice) = Arc::get_mut(&mut entry.bytes) {
+                            let _ = reddb_file::advise_discardable_slice_pmd_safe(slice);
+                        }
+                    }
                     evicted = true;
                     break;
                 }

@@ -462,6 +462,35 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         self.read_page_now(page_id, true, None)
     }
 
+    /// Strategy-aware counterpart of [`Self::try_read_page`].
+    pub fn try_read_page_with_strategy(
+        &self,
+        page_id: u32,
+        strategy: &mut RingBufferContext,
+    ) -> Result<Option<Page>, PagerError> {
+        Ok(self
+            .try_read_page_with_strategy_observed(page_id, strategy)?
+            .map(|(page, _)| page))
+    }
+
+    /// Strategy-aware counterpart of [`Self::try_read_page_observed`].
+    pub fn try_read_page_with_strategy_observed(
+        &self,
+        page_id: u32,
+        strategy: &mut RingBufferContext,
+    ) -> Result<Option<(Page, bool)>, PagerError> {
+        super::scan_metrics::record(|m| m.logical_page_reads += 1);
+        if super::page_cache::scan_ring_strategy_enabled()
+            && !matches!(
+                strategy.strategy(),
+                super::page_cache::BufferAccessStrategy::Normal
+            )
+        {
+            super::page_cache::record_scan_ring_bulk_read();
+        }
+        self.read_page_now(page_id, true, Some(strategy))
+    }
+
     /// Between two [`Self::try_read_page`] calls that declined. An eviction
     /// write is a few file syncs.
     pub fn wait_to_retry_read(&self) {
@@ -1176,10 +1205,28 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         page_id: u32,
         strategy: &mut RingBufferContext,
     ) -> Result<Page, PagerError> {
+        Ok(self.read_page_with_strategy_observed(page_id, strategy)?.0)
+    }
+
+    /// Like [`Self::read_page_with_strategy`], additionally reporting whether
+    /// the page was served from cache (`true`) or loaded from storage (`false`).
+    pub fn read_page_with_strategy_observed(
+        &self,
+        page_id: u32,
+        strategy: &mut RingBufferContext,
+    ) -> Result<(Page, bool), PagerError> {
         super::scan_metrics::record(|m| m.logical_page_reads += 1);
+        if super::page_cache::scan_ring_strategy_enabled()
+            && !matches!(
+                strategy.strategy(),
+                super::page_cache::BufferAccessStrategy::Normal
+            )
+        {
+            super::page_cache::record_scan_ring_bulk_read();
+        }
         loop {
-            if let Some((page, _)) = self.read_page_now(page_id, true, Some(strategy))? {
-                return Ok(page);
+            if let Some(found) = self.read_page_now(page_id, true, Some(strategy))? {
+                return Ok(found);
             }
             self.wait_to_retry_read();
         }
@@ -1277,7 +1324,28 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
     }
 
     /// Write a page (cache-aware)
-    pub fn write_page(&self, page_id: u32, mut page: Page) -> Result<(), PagerError> {
+    pub fn write_page(&self, page_id: u32, page: Page) -> Result<(), PagerError> {
+        self.write_page_inner(page_id, page, None)
+    }
+
+    /// Write a page using a bounded [`RingBufferContext`] (`16 MiB` `BulkWrite`
+    /// ring for bulk loads/compactions so dirty writes recycle their own ring
+    /// slots instead of evicting the hot OLTP working set).
+    pub fn write_page_with_strategy(
+        &self,
+        page_id: u32,
+        page: Page,
+        strategy: &mut RingBufferContext,
+    ) -> Result<(), PagerError> {
+        self.write_page_inner(page_id, page, Some(strategy))
+    }
+
+    fn write_page_inner(
+        &self,
+        page_id: u32,
+        mut page: Page,
+        strategy: Option<&mut RingBufferContext>,
+    ) -> Result<(), PagerError> {
         let _ownership = self.lock_ownership_mutations();
         self.ensure_writeback_available()?;
         if self.config.read_only {
@@ -1299,12 +1367,20 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         // Update checksum
         page.update_checksum();
 
-        // Add to cache and mark dirty. If the cache had to evict a
-        // dirty entry, write it through immediately — the evicted
-        // page will never be flushed otherwise (same bug fixed in
-        // `allocate_page`).
-        if let Some(dirty_page) = self.cache.insert_dirty(page_id, page) {
-            self.write_evicted_dirty_page(dirty_page, Some(page_id))?;
+        // Add to cache and mark dirty. If the cache had to evict one or more
+        // dirty entries, write them through immediately — evicted dirty pages
+        // will never be flushed otherwise (same bug fixed in `allocate_page`).
+        match strategy {
+            Some(ctx) => {
+                for dirty_page in self.cache.insert_dirty_with_strategy(page_id, page, ctx) {
+                    self.write_evicted_dirty_page(dirty_page, Some(page_id))?;
+                }
+            }
+            None => {
+                if let Some(dirty_page) = self.cache.insert_dirty(page_id, page) {
+                    self.write_evicted_dirty_page(dirty_page, Some(page_id))?;
+                }
+            }
         }
 
         Ok(())

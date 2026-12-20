@@ -166,7 +166,21 @@ pub struct Pager {
 }
 
 #[doc(hidden)]
-pub struct NativePagerFile(File);
+pub struct NativePagerFile(
+    pub(super) File,
+    std::sync::atomic::AtomicU64,
+    std::sync::atomic::AtomicU64,
+);
+
+impl NativePagerFile {
+    pub(super) fn new(file: File) -> Self {
+        Self(
+            file,
+            std::sync::atomic::AtomicU64::new(0),
+            std::sync::atomic::AtomicU64::new(0),
+        )
+    }
+}
 
 #[cfg(test)]
 thread_local! {
@@ -230,10 +244,23 @@ impl reddb_file::VfsFile for NativePagerFile {
                 ));
             }
         }
-        std::io::Write::write_all(&mut self.0, bytes)
+        std::io::Write::write_all(&mut self.0, bytes)?;
+        let len = bytes.len() as u64;
+        let offset = self.1.fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+        self.2.fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+        let action = reddb_file::global_write_governor().record_file_write(&self.0, offset, len);
+        if matches!(
+            action,
+            reddb_file::WriteGovernorAction::BackpressureSynced { .. }
+        ) {
+            self.2.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(())
     }
     fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
         let count = std::io::Read::read(&mut self.0, bytes)?;
+        self.1
+            .fetch_add(count as u64, std::sync::atomic::Ordering::Relaxed);
         #[cfg(test)]
         PAGER_READ_BYTES.with(|bytes| {
             let Some(current) = bytes.get() else {
@@ -265,7 +292,9 @@ impl reddb_file::VfsFile for NativePagerFile {
         Some(result)
     }
     fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
-        std::io::Seek::seek(&mut self.0, pos)
+        let pos = std::io::Seek::seek(&mut self.0, pos)?;
+        self.1.store(pos, std::sync::atomic::Ordering::Relaxed);
+        Ok(pos)
     }
     fn sync_all(&self) -> std::io::Result<()> {
         #[cfg(test)]
@@ -281,7 +310,12 @@ impl reddb_file::VfsFile for NativePagerFile {
                 *remaining -= 1;
             }
         }
-        self.0.sync_all()
+        self.0.sync_all()?;
+        let synced = self.2.swap(0, std::sync::atomic::Ordering::Relaxed);
+        if synced > 0 {
+            reddb_file::global_write_governor().record_explicit_sync(synced);
+        }
+        Ok(())
     }
 }
 
@@ -497,6 +531,49 @@ impl Pager {
         }
         Ok(page)
     }
+
+    /// Strategy-aware [`Self::read_page`] (`256 KiB` `BulkRead` ring) with
+    /// hot-hit read-stream decay wiring.
+    pub fn read_page_with_strategy(
+        &self,
+        id: u32,
+        strategy: &mut reddb_engine::storage::page_cache::RingBufferContext,
+    ) -> Result<Page, PagerError> {
+        let (page, was_hit) = self.core.read_page_with_strategy_observed(id, strategy)?;
+        if was_hit {
+            self.on_page_cache_hit();
+        }
+        Ok(page)
+    }
+
+    /// Strategy-aware non-blocking [`Self::try_read_page`] with hot-hit
+    /// read-stream decay wiring.
+    pub fn try_read_page_with_strategy(
+        &self,
+        id: u32,
+        strategy: &mut reddb_engine::storage::page_cache::RingBufferContext,
+    ) -> Result<Option<Page>, PagerError> {
+        let Some((page, was_hit)) = self
+            .core
+            .try_read_page_with_strategy_observed(id, strategy)?
+        else {
+            return Ok(None);
+        };
+        if was_hit {
+            self.on_page_cache_hit();
+        }
+        Ok(Some(page))
+    }
+
+    /// Strategy-aware [`Self::write_page`] (`16 MiB` `BulkWrite` ring).
+    pub fn write_page_with_strategy(
+        &self,
+        id: u32,
+        page: Page,
+        strategy: &mut reddb_engine::storage::page_cache::RingBufferContext,
+    ) -> Result<(), PagerError> {
+        self.core.write_page_with_strategy(id, page, strategy)
+    }
 }
 
 impl std::ops::Deref for Pager {
@@ -510,11 +587,33 @@ impl reddb_engine::storage::page_store::PageStore for Pager {
     fn read_page(&self, id: u32) -> Result<Page, PagerError> {
         Pager::read_page(self, id)
     }
+    fn read_page_with_strategy(
+        &self,
+        id: u32,
+        strategy: &mut reddb_engine::storage::page_cache::RingBufferContext,
+    ) -> Result<Page, PagerError> {
+        Pager::read_page_with_strategy(self, id, strategy)
+    }
     fn write_page(&self, id: u32, page: Page) -> Result<(), PagerError> {
         self.core.write_page(id, page)
     }
+    fn write_page_with_strategy(
+        &self,
+        id: u32,
+        page: Page,
+        strategy: &mut reddb_engine::storage::page_cache::RingBufferContext,
+    ) -> Result<(), PagerError> {
+        Pager::write_page_with_strategy(self, id, page, strategy)
+    }
     fn try_read_page(&self, id: u32) -> Result<Option<Page>, PagerError> {
         Pager::try_read_page(self, id)
+    }
+    fn try_read_page_with_strategy(
+        &self,
+        id: u32,
+        strategy: &mut reddb_engine::storage::page_cache::RingBufferContext,
+    ) -> Result<Option<Page>, PagerError> {
+        Pager::try_read_page_with_strategy(self, id, strategy)
     }
     fn wait_to_retry_read(&self) {
         self.core.wait_to_retry_read()
@@ -599,7 +698,7 @@ mod tests {
             .open(&path)
             .expect("owner file");
         file.try_lock().expect("owner lock");
-        let owner = NativePagerFile(file);
+        let owner = NativePagerFile::new(file);
         // dup and fork retain the same open file description. A concurrent
         // spawn may hold this non-owner descriptor until the child execs,
         // even though Rust opens it with CLOEXEC.

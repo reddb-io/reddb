@@ -157,6 +157,22 @@ fn verified_page<P: PageStore>(
     Ok(page)
 }
 
+fn verified_page_with_strategy<P: PageStore>(
+    pager: &P,
+    expected: [u8; 32],
+    page_id: u32,
+    strategy: &mut RingBufferContext,
+) -> Result<Page, PagerError> {
+    let page = pager.read_page_with_strategy(page_id, strategy)?;
+    if page.page_id() != page_id || page_proof::page_digest(page.as_bytes()) != expected {
+        return Err(invalid(
+            page_id,
+            "page image differs from its published generation",
+        ));
+    }
+    Ok(page)
+}
+
 /// Copy a path on its first mutation after sealing. Later edits reuse private
 /// nodes of this generation; the pager's existing cache bounds dirty images.
 fn replace_entries<'a, P: PageStore>(
@@ -290,6 +306,18 @@ impl ProofState {
 
     fn verified_page<P: PageStore>(&self, pager: &P, page_id: u32) -> Result<Page, PagerError> {
         verified_page(pager, self.expected(pager, page_id)?, page_id)
+    }
+
+    fn verified_page_with_strategy<P: PageStore>(
+        &self,
+        pager: &P,
+        page_id: u32,
+        strategy: &mut RingBufferContext,
+    ) -> Result<Page, PagerError> {
+        // Keep proof interior nodes on stock SIEVE while routing the scanned
+        // data leaf itself through `strategy` (`BulkRead` ring).
+        let expected = self.expected(pager, page_id)?;
+        verified_page_with_strategy(pager, expected, page_id, strategy)
     }
 
     fn set<P: PageStore>(
@@ -523,6 +551,19 @@ impl<P: PageStore> PageStore for WithoutWaiting<'_, P> {
             }
         }
     }
+    fn read_page_with_strategy(
+        &self,
+        page_id: u32,
+        strategy: &mut RingBufferContext,
+    ) -> Result<Page, PagerError> {
+        match self.inner.try_read_page_with_strategy(page_id, strategy)? {
+            Some(page) => Ok(page),
+            None => {
+                self.would_wait.set(true);
+                Err(invalid(page_id, "page read would wait for a publication"))
+            }
+        }
+    }
     fn write_page(&self, page_id: u32, page: Page) -> Result<(), PagerError> {
         self.inner.write_page(page_id, page)
     }
@@ -567,6 +608,31 @@ impl<P: PageStore> PageStore for TreePageStore<P> {
         }
     }
 
+    fn read_page_with_strategy(
+        &self,
+        page_id: u32,
+        strategy: &mut RingBufferContext,
+    ) -> Result<Page, PagerError> {
+        let Some(proof) = &self.proof else {
+            return self.inner.read_page_with_strategy(page_id, strategy);
+        };
+        loop {
+            {
+                let state = proof.read();
+                self.available()?;
+                let cached = WithoutWaiting {
+                    inner: self.inner.as_ref(),
+                    would_wait: std::cell::Cell::new(false),
+                };
+                let result = state.verified_page_with_strategy(&cached, page_id, strategy);
+                if !cached.would_wait.get() {
+                    return self.finish(result);
+                }
+            }
+            self.inner.wait_to_retry_read();
+        }
+    }
+
     fn write_page(&self, page_id: u32, mut page: Page) -> Result<(), PagerError> {
         let Some(proof) = &self.proof else {
             return self.inner.write_page(page_id, page);
@@ -582,6 +648,32 @@ impl<P: PageStore> PageStore for TreePageStore<P> {
             page.update_checksum();
             let digest = page_proof::page_digest(page.as_bytes());
             self.inner.write_page(page_id, page)?;
+            state.set(self.inner.as_ref(), page_id, digest)
+        })();
+        self.finish(result)
+    }
+
+    fn write_page_with_strategy(
+        &self,
+        page_id: u32,
+        mut page: Page,
+        strategy: &mut RingBufferContext,
+    ) -> Result<(), PagerError> {
+        let Some(proof) = &self.proof else {
+            return self.inner.write_page_with_strategy(page_id, page, strategy);
+        };
+        let _ownership = self.inner.ownership_guard();
+        let mut state = proof.write();
+        self.available()?;
+        let result = (|| {
+            state.verified_page(self.inner.as_ref(), page_id)?;
+            if page.page_id() != page_id {
+                return Err(invalid(page_id, "write address mismatch"));
+            }
+            page.update_checksum();
+            let digest = page_proof::page_digest(page.as_bytes());
+            self.inner
+                .write_page_with_strategy(page_id, page, strategy)?;
             state.set(self.inner.as_ref(), page_id, digest)
         })();
         self.finish(result)
