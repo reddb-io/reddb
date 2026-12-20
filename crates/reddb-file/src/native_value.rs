@@ -76,6 +76,20 @@ impl DecodeBudget {
     }
 }
 
+/// Zero-allocation borrowed scalar group key decoded straight from a B-tree
+/// leaf slice for streaming `GROUP BY` projection (`B-35c`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BorrowedGroupValue<'a> {
+    Null,
+    Bool(bool),
+    Int(i64),
+    BigInt(i64),
+    UInt(u64),
+    Uuid([u8; 16]),
+    Text(&'a str),
+    Unsupported,
+}
+
 /// Checked cursor shared by value decoding and the logical entity adapter.
 pub struct NativeReader<'a, 'p> {
     data: &'a [u8],
@@ -206,6 +220,252 @@ impl<'a, 'p> NativeReader<'a, 'p> {
         let bytes = NativeReader::new(self.reference_names, &mut at).bytes()?;
         self.reserve_bytes(bytes.len())?;
         std::str::from_utf8(bytes).map_err(invalid)
+    }
+    pub fn reference_names(&self) -> &'a [u8] {
+        self.reference_names
+    }
+    pub fn str_slice(&mut self) -> RdbFileResult<&'a str> {
+        std::str::from_utf8(self.bytes()?).map_err(invalid)
+    }
+    /// Skip one native value in place without allocating or decompressing
+    /// unused columns during projected streaming scans.
+    #[inline]
+    pub fn skip_value(&mut self) -> RdbFileResult<()> {
+        let tag = self.byte()?;
+        self.skip_value_after_tag(tag)
+    }
+    /// Read a native value directly as the `f64` consumed by `SUM`/`AVG`
+    /// (`aggregate_value_to_f64`), skipping non-numeric values with zero heap
+    /// allocations.
+    #[inline]
+    pub fn read_aggregate_f64(&mut self) -> RdbFileResult<Option<f64>> {
+        let tag = self.byte()?;
+        match tag {
+            1 => Ok(Some(if self.byte()? != 0 { 1.0 } else { 0.0 })),
+            2 => Ok(Some(i64::from_le_bytes(self.fixed()?) as f64)),
+            3 => Ok(Some(u64::from_le_bytes(self.fixed()?) as f64)),
+            4 => Ok(Some(f64::from_le_bytes(self.fixed()?))),
+            26 => Ok(Some(reddb_types::types::decimal_to_f64(
+                i64::from_le_bytes(self.fixed()?),
+            ))),
+            43 => Ok(Some(i64::from_le_bytes(self.fixed()?) as f64)),
+            0xd9 | 0xda => {
+                let n = self.variable_u64()?;
+                Ok(Some((((n >> 1) as i64) ^ -((n & 1) as i64)) as f64))
+            }
+            0xdb => Ok(Some(self.variable_u64()? as f64)),
+            other => {
+                self.skip_value_after_tag(other)?;
+                Ok(None)
+            }
+        }
+    }
+    /// Read a native value directly into a borrowed group key without heap
+    /// allocation. Compressed text (`0x85`) and non-scalar types are skipped
+    /// and returned as [`BorrowedGroupValue::Unsupported`] so callers fall back
+    /// to full decoding seamlessly.
+    #[inline]
+    pub fn read_borrowed_group_value(&mut self) -> RdbFileResult<BorrowedGroupValue<'a>> {
+        let tag = self.byte()?;
+        match tag {
+            0 => Ok(BorrowedGroupValue::Null),
+            1 => Ok(BorrowedGroupValue::Bool(self.byte()? != 0)),
+            2 => Ok(BorrowedGroupValue::Int(i64::from_le_bytes(self.fixed()?))),
+            3 => Ok(BorrowedGroupValue::UInt(u64::from_le_bytes(self.fixed()?))),
+            5 => Ok(BorrowedGroupValue::Text(self.str_slice()?)),
+            13 => Ok(BorrowedGroupValue::Uuid(self.fixed()?)),
+            43 => Ok(BorrowedGroupValue::BigInt(i64::from_le_bytes(
+                self.fixed()?,
+            ))),
+            0xd9 => {
+                let n = self.variable_u64()?;
+                Ok(BorrowedGroupValue::BigInt(
+                    ((n >> 1) as i64) ^ -((n & 1) as i64),
+                ))
+            }
+            0xda => {
+                let n = self.variable_u64()?;
+                Ok(BorrowedGroupValue::Int(
+                    ((n >> 1) as i64) ^ -((n & 1) as i64),
+                ))
+            }
+            0xdb => Ok(BorrowedGroupValue::UInt(self.variable_u64()?)),
+            other => {
+                self.skip_value_after_tag(other)?;
+                Ok(BorrowedGroupValue::Unsupported)
+            }
+        }
+    }
+    fn skip_value_after_tag(&mut self, first_tag: u8) -> RdbFileResult<()> {
+        if first_tag != 28 {
+            return self.skip_atom(first_tag);
+        }
+        let max_depth = reddb_types::utils::json::JSON_MAX_NESTING_DEPTH as usize;
+        let first_count = self.count(1)?;
+        if first_count == 0 {
+            return Ok(());
+        }
+        let mut inline_stack = [0usize; 16];
+        inline_stack[0] = first_count;
+        let mut inline_len = 1usize;
+        let mut heap_stack: Vec<usize> = Vec::new();
+        loop {
+            let tag = self.byte()?;
+            let depth = inline_len + heap_stack.len();
+            if (tag == 28 || (0xdc..=0xdf).contains(&tag)) && depth >= max_depth {
+                return Err(invalid("native value array nesting limit exceeded"));
+            }
+            if tag == 28 {
+                let count = self.count(1)?;
+                if count != 0 {
+                    if heap_stack.is_empty() && inline_len < inline_stack.len() {
+                        inline_stack[inline_len] = count;
+                        inline_len += 1;
+                    } else {
+                        heap_stack.push(count);
+                    }
+                    continue;
+                }
+            } else {
+                self.skip_atom(tag)?;
+            }
+            loop {
+                if let Some(rem) = heap_stack.last_mut() {
+                    *rem -= 1;
+                    if *rem != 0 {
+                        break;
+                    }
+                    heap_stack.pop();
+                } else if inline_len > 0 {
+                    inline_stack[inline_len - 1] -= 1;
+                    if inline_stack[inline_len - 1] != 0 {
+                        break;
+                    }
+                    inline_len -= 1;
+                } else {
+                    return Ok(());
+                }
+                if inline_len == 0 && heap_stack.is_empty() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    #[inline]
+    fn skip_atom(&mut self, tag: u8) -> RdbFileResult<()> {
+        match tag {
+            0 => Ok(()),
+            1 | 27 => {
+                let _ = self.take(1)?;
+                Ok(())
+            }
+            2 | 3 | 4 | 7 | 8 | 21 | 26 | 29 | 32 | 36 | 43 => {
+                let _ = self.take(8)?;
+                Ok(())
+            }
+            5 | 6 | 12 | 14 | 15 | 19 | 20 | 46 | 48 | 49 | 50 | 52 | 54 => {
+                let _ = self.bytes()?;
+                Ok(())
+            }
+            9 => {
+                if self.byte()? == 4 {
+                    let _ = self.take(4)?;
+                } else {
+                    let _ = self.take(16)?;
+                }
+                Ok(())
+            }
+            10 => {
+                let _ = self.take(6)?;
+                Ok(())
+            }
+            11 => {
+                let count = self.count(4)?;
+                let bytes = count
+                    .checked_mul(4)
+                    .ok_or_else(|| invalid("native vector length overflow"))?;
+                let _ = self.take(bytes)?;
+                Ok(())
+            }
+            13 | 31 => {
+                let _ = self.take(16)?;
+                Ok(())
+            }
+            16 | 17 | 45 => {
+                let _ = self.bytes()?;
+                let _ = self.take(8)?;
+                Ok(())
+            }
+            18 | 38 | 41 => {
+                let _ = self.take(3)?;
+                Ok(())
+            }
+            22 | 24 | 25 | 30 | 34 | 35 | 42 | 47 => {
+                let _ = self.take(4)?;
+                Ok(())
+            }
+            23 | 40 => {
+                let _ = self.take(5)?;
+                Ok(())
+            }
+            33 | 37 | 39 => {
+                let _ = self.take(2)?;
+                Ok(())
+            }
+            44 => {
+                let _ = self.bytes()?;
+                let _ = self.bytes()?;
+                Ok(())
+            }
+            51 => {
+                let _ = self.bytes()?;
+                let _ = self.take(9)?;
+                Ok(())
+            }
+            53 => {
+                let _ = self.take(10)?;
+                Ok(())
+            }
+            0x85 | 0x86 => {
+                let _ = self.length()?;
+                let _ = self.bytes()?;
+                Ok(())
+            }
+            0xd0..=0xd5 => {
+                let _ = self.variable_u32()?;
+                if tag & 1 != 0 {
+                    let _ = self.variable_u64()?;
+                } else {
+                    let _ = self.take(8)?;
+                }
+                Ok(())
+            }
+            0xd6..=0xd8 => {
+                let _ = self.bytes()?;
+                let _ = self.variable_u64()?;
+                Ok(())
+            }
+            0xd9..=0xdb => {
+                let _ = self.variable_u64()?;
+                Ok(())
+            }
+            0xdc | 0xdd => {
+                let count = self.count(1)?;
+                for _ in 0..count {
+                    let _ = self.variable_u64()?;
+                }
+                Ok(())
+            }
+            0xde | 0xdf => {
+                let count = self.count(8)?;
+                let bytes = count
+                    .checked_mul(8)
+                    .ok_or_else(|| invalid("native array length overflow"))?;
+                let _ = self.take(bytes)?;
+                Ok(())
+            }
+            _ => Err(invalid(format!("Unknown Value type: {tag}"))),
+        }
     }
     pub fn value(&mut self) -> RdbFileResult<Value> {
         read_native_value_from_reader(self)
@@ -729,4 +989,175 @@ pub fn read_native_value_with_budget(
     ))?;
     *position = next;
     Ok(value)
+}
+
+#[cfg(test)]
+mod skip_and_project_tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use std::sync::Arc;
+
+    #[test]
+    fn skip_value_matches_full_decode_position_for_every_variant() {
+        let mut writer = StorageValueWriter::default();
+        let samples = vec![
+            Value::Null,
+            Value::Boolean(false),
+            Value::Boolean(true),
+            Value::Integer(0),
+            Value::Integer(42),
+            Value::Integer(-123456),
+            Value::Integer(i64::MAX),
+            Value::UnsignedInteger(0),
+            Value::UnsignedInteger(99),
+            Value::UnsignedInteger(u64::MAX),
+            Value::BigInt(123),
+            Value::BigInt(i64::MIN),
+            Value::Float(3.5),
+            Value::text("tenant-07"),
+            Value::text("compressed-".repeat(300)),
+            Value::Blob(vec![1, 2, 3, 4]),
+            Value::Blob(vec![7u8; 4096]),
+            Value::Timestamp(1_700_000_000),
+            Value::Duration(500),
+            Value::IpAddr(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
+            Value::IpAddr(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+            Value::MacAddr([1, 2, 3, 4, 5, 6]),
+            Value::Vector(vec![0.1, 0.2, 0.3, 0.4]),
+            Value::Json(br#"{"k":1}"#.to_vec()),
+            Value::Uuid([9u8; 16]),
+            Value::NodeRef("n1".into()),
+            Value::EdgeRef("e1".into()),
+            Value::VectorRef(Arc::from("vecs"), 42),
+            Value::RowRef(Arc::from("accounts"), 7),
+            Value::RowRef(Arc::from("accounts"), u64::MAX),
+            Value::DocRef(Arc::from("docs"), 11),
+            Value::Color([10, 20, 30]),
+            Value::Email("a@b.c".into()),
+            Value::Url("https://reddb.io".into()),
+            Value::Phone(15551234567),
+            Value::Semver(0x010203),
+            Value::Cidr(0x0a000000, 8),
+            Value::Date(19000),
+            Value::Time(3600),
+            Value::Decimal(12345),
+            Value::EnumValue(2),
+            Value::Array(vec![]),
+            Value::Array(vec![
+                Value::Integer(1),
+                Value::Integer(-2),
+                Value::Integer(3),
+            ]),
+            Value::Array(vec![
+                Value::UnsignedInteger(u64::MAX),
+                Value::UnsignedInteger(1),
+            ]),
+            Value::Array(vec![
+                Value::text("nested"),
+                Value::Array(vec![Value::Boolean(true), Value::Null]),
+            ]),
+            Value::TimestampMs(1_700_000_000_000),
+            Value::Ipv4(0x7f000001),
+            Value::Ipv6([1u8; 16]),
+            Value::Subnet(0x0a000000, 0xff000000),
+            Value::Port(5432),
+            Value::Latitude(100),
+            Value::Longitude(-200),
+            Value::GeoPoint(100, -200),
+            Value::Country2(*b"US"),
+            Value::Country3(*b"USA"),
+            Value::Lang2(*b"en"),
+            Value::Lang5(*b"en-US"),
+            Value::Currency(*b"USD"),
+            Value::ColorAlpha([1, 2, 3, 255]),
+            Value::key_ref("ns".to_string(), "k".to_string()),
+            Value::TableRef("accounts".into()),
+            Value::PageRef(99),
+            Value::Secret(vec![5, 6, 7]),
+            Value::Password("hash".into()),
+            Value::AssetCode("BTC".into()),
+            Value::money("USD".to_string(), 1999, 2),
+            Value::DecimalText("123.45".into()),
+            Value::Temperature(
+                reddb_types::Temperature::new(225, 1, reddb_types::TemperatureUnit::Celsius)
+                    .unwrap(),
+            ),
+            Value::Cron(Arc::new(
+                reddb_types::CronSchedule::parse("0 * * * *", "UTC").unwrap(),
+            )),
+        ];
+
+        let mut raw_buf = Vec::new();
+        let mut compact_buf = Vec::new();
+        for v in &samples {
+            write_native_value(&mut raw_buf, v);
+            writer.write(&mut compact_buf, v);
+        }
+        let ref_names = writer.names();
+
+        for (label, buf, names) in [
+            ("raw", &raw_buf, &[][..]),
+            ("compact", &compact_buf, ref_names),
+        ] {
+            let mut pos_read = 0usize;
+            let mut pos_skip = 0usize;
+            let mut pos_f64 = 0usize;
+            let mut pos_grp = 0usize;
+            for (i, expected) in samples.iter().enumerate() {
+                let decoded = NativeReader::new(buf, &mut pos_read)
+                    .with_reference_names(names)
+                    .value()
+                    .unwrap_or_else(|e| panic!("{label} decode idx={i} failed: {e}"));
+                assert_eq!(&decoded, expected, "{label} decoded mismatch idx={i}");
+
+                NativeReader::new(buf, &mut pos_skip)
+                    .with_reference_names(names)
+                    .skip_value()
+                    .unwrap_or_else(|e| panic!("{label} skip idx={i} failed: {e}"));
+                assert_eq!(
+                    pos_skip, pos_read,
+                    "{label} skip offset mismatch idx={i} ({expected:?})"
+                );
+
+                let got_f64 = NativeReader::new(buf, &mut pos_f64)
+                    .with_reference_names(names)
+                    .read_aggregate_f64()
+                    .unwrap_or_else(|e| panic!("{label} agg_f64 idx={i} failed: {e}"));
+                assert_eq!(pos_f64, pos_read, "{label} agg_f64 offset mismatch idx={i}");
+                let exp_f64 = match expected {
+                    Value::Integer(n) => Some(*n as f64),
+                    Value::UnsignedInteger(n) => Some(*n as f64),
+                    Value::BigInt(n) => Some(*n as f64),
+                    Value::Float(f) => Some(*f),
+                    Value::Decimal(d) => Some(reddb_types::types::decimal_to_f64(*d)),
+                    Value::Boolean(b) => Some(if *b { 1.0 } else { 0.0 }),
+                    _ => None,
+                };
+                assert_eq!(
+                    got_f64, exp_f64,
+                    "{label} agg_f64 value mismatch idx={i} ({expected:?})"
+                );
+
+                let got_grp = NativeReader::new(buf, &mut pos_grp)
+                    .with_reference_names(names)
+                    .read_borrowed_group_value()
+                    .unwrap_or_else(|e| panic!("{label} grp idx={i} failed: {e}"));
+                assert_eq!(pos_grp, pos_read, "{label} grp offset mismatch idx={i}");
+                match expected {
+                    Value::Null => assert_eq!(got_grp, BorrowedGroupValue::Null),
+                    Value::Boolean(b) => assert_eq!(got_grp, BorrowedGroupValue::Bool(*b)),
+                    Value::Integer(n) => assert_eq!(got_grp, BorrowedGroupValue::Int(*n)),
+                    Value::BigInt(n) => assert_eq!(got_grp, BorrowedGroupValue::BigInt(*n)),
+                    Value::UnsignedInteger(n) => assert_eq!(got_grp, BorrowedGroupValue::UInt(*n)),
+                    Value::Uuid(u) => assert_eq!(got_grp, BorrowedGroupValue::Uuid(*u)),
+                    Value::Text(s) if s.len() < NATIVE_COMPRESS_THRESHOLD => {
+                        assert_eq!(got_grp, BorrowedGroupValue::Text(s.as_ref()))
+                    }
+                    _ => assert_eq!(got_grp, BorrowedGroupValue::Unsupported),
+                }
+            }
+            assert_eq!(pos_read, buf.len());
+            assert_eq!(pos_skip, buf.len());
+        }
+    }
 }

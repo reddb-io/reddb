@@ -1683,6 +1683,23 @@ impl RuntimeHashIndex {
                 if !self.overlay.is_authoritative() {
                     return Ok(Unfenced::Fenced);
                 }
+                // Snapshot `retired` BEFORE probing `overlay.with_postings(key)`:
+                // an update inserts `new_id` into the overlay BEFORE calling
+                // `note_retired(old_id)`. Therefore any `old_id` already retired
+                // here has its replacement already visible in `with_postings`; if
+                // a candidate disappears from `manager` because it was retired
+                // AFTER this point, we must retry rather than return an empty hit.
+                let retired_before: Vec<EntityId> =
+                    if self.retired_count.0.load(Ordering::Acquire) == 0 || candidates.is_empty() {
+                        Vec::new()
+                    } else {
+                        let retired = self.retired.read();
+                        candidates
+                            .iter()
+                            .copied()
+                            .filter(|id| retired.contains(id))
+                            .collect()
+                    };
                 candidates.retain(|id| !self.overlay.is_touched(*id));
                 let untouched_published = candidates.len();
                 let mut reserve_err = None;
@@ -1696,18 +1713,7 @@ impl RuntimeHashIndex {
                 if let Some(err) = reserve_err {
                     return Err(read_error(err));
                 }
-                let retired: Vec<EntityId> =
-                    if self.retired_count.0.load(Ordering::Acquire) == 0 || candidates.is_empty() {
-                        Vec::new()
-                    } else {
-                        let retired = self.retired.read();
-                        candidates
-                            .iter()
-                            .copied()
-                            .filter(|id| retired.contains(id))
-                            .collect()
-                    };
-                (untouched_published, retired)
+                (untouched_published, retired_before)
             };
         if self.generation.0.load(Ordering::Acquire) != generation {
             return Ok(Unfenced::Retry);
@@ -1751,7 +1757,13 @@ impl RuntimeHashIndex {
                             ids.push(entity.id);
                         }
                     }
-                    None if retired.contains(id) => {}
+                    None if position < untouched_published && retired.contains(id) => {}
+                    None if position >= untouched_published
+                        || (self.retired_count.0.load(Ordering::Acquire) > 0
+                            && self.retired.read().contains(id)) =>
+                    {
+                        return Ok(Unfenced::Retry);
+                    }
                     None => return Ok(Unfenced::Fenced),
                 },
             }

@@ -575,6 +575,61 @@ pub(super) fn deserialize_entity_record_with_sealed_cache(
     Ok((entity, metadata))
 }
 
+/// Zero-allocation projected decode for streaming backed `GROUP BY` scans
+/// (`B-35c`), operating directly on a leaf-borrowed record payload without
+/// materializing `RER2` bytes, `UnifiedEntity`, `HashMap`, or unused columns.
+#[cfg(feature = "full")]
+pub(super) fn project_borrowed_entity_record<'a>(
+    payload: &'a super::collection_read::BorrowedRecordPayload<'a>,
+    expected_id: EntityId,
+    format_version: u32,
+    limit_bytes: usize,
+    spec: &super::entity_codec::GroupAggProjectionSpec<'_>,
+    vocab_cache: &mut super::entity_codec::LeafVocabCache,
+) -> Result<super::entity_codec::ProjectedRowOutcome<'a>, super::error::StoreError> {
+    let encoded_len = payload.encoded_len();
+    if encoded_len > limit_bytes {
+        return Err(super::error::StoreError::ReadLimitExceeded {
+            required_bytes: encoded_len,
+            limit_bytes,
+        });
+    }
+    let (entity_bytes, names) = match payload {
+        super::collection_read::BorrowedRecordPayload::Framed(data) => {
+            let frame =
+                reddb_file::decode_native_entity_record_frame(data).map_err(decode_error)?;
+            if let Some(frame) = frame {
+                if sealed_series::is_sealed(&frame) {
+                    return Ok(super::entity_codec::ProjectedRowOutcome::NeedFullDecode);
+                }
+                (frame.entity, frame.reference_names)
+            } else {
+                (*data, &[][..])
+            }
+        }
+        super::collection_read::BorrowedRecordPayload::SharedVocab {
+            names_with_len,
+            body,
+        } => {
+            let frame =
+                reddb_file::decode_native_entity_record_body_with_vocab(names_with_len, body)
+                    .map_err(decode_error)?;
+            if sealed_series::is_sealed(&frame) {
+                return Ok(super::entity_codec::ProjectedRowOutcome::NeedFullDecode);
+            }
+            (frame.entity, frame.reference_names)
+        }
+    };
+    super::entity_codec::project_table_row_for_group_agg(
+        entity_bytes,
+        names,
+        expected_id,
+        format_version,
+        spec,
+        vocab_cache,
+    )
+}
+
 pub(super) fn decode_error(error: reddb_file::RdbFileError) -> super::error::StoreError {
     match error {
         reddb_file::RdbFileError::ReadLimitExceeded {

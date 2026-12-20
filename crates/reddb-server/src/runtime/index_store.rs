@@ -5213,6 +5213,110 @@ impl IndexStore {
         Ok(())
     }
 
+    /// Insert `new_id` into all non-PK single-column `Hash`/`BTree` secondary
+    /// indexes whose columns were untouched by a fast-path versioned `UPDATE`
+    /// (`B-35c`), called BEFORE `snap_mgr.commit(xid)` so secondary index
+    /// readers never observe an empty candidate gap.
+    pub fn insert_unmodified_secondary_version(
+        &self,
+        collection: &str,
+        skip_index_name: &str,
+        new_id: EntityId,
+        fields: &[(String, Value)],
+    ) -> Result<(), String> {
+        if fields.is_empty() {
+            return Ok(());
+        }
+        self.paged_btree_overlay_insert(collection, new_id, fields)?;
+        self.hash.paged_overlay_insert(collection, new_id, fields);
+        let registry = self.registry.read();
+        let mut stack = [0u8; 16];
+        let mut name_buf = [0u8; 128];
+        for idx in registry.values() {
+            if idx.collection != collection
+                || idx.name == skip_index_name
+                || self.index_is_paged(idx)
+                || idx.columns.len() != 1
+            {
+                continue;
+            }
+            let col = idx.columns[0].as_str();
+            let Some(val) = index_field_value(fields, col) else {
+                continue;
+            };
+            match idx.method {
+                IndexMethodKind::Hash => {
+                    let key = value_to_bytes_cow(val.as_ref(), &mut stack);
+                    self.hash
+                        .insert_slice(collection, &idx.name, &key, new_id)
+                        .map_err(|err| err.to_string())?;
+                }
+                IndexMethodKind::BTree => {
+                    if self.sorted.has_index(collection, col) {
+                        self.sorted
+                            .insert_one(collection, col, val.as_ref(), new_id);
+                    }
+                    let pocket = hash_pocket_name_cow(&idx.name, &mut name_buf);
+                    let key = value_to_bytes_cow(val.as_ref(), &mut stack);
+                    self.hash
+                        .insert_slice(collection, &pocket, &key, new_id)
+                        .map_err(|err| err.to_string())?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Retire `old_id` from all non-PK single-column `Hash`/`BTree` secondary
+    /// indexes after `snap_mgr.commit(xid)` in a fast-path versioned `UPDATE`
+    /// (`B-35c`).
+    pub fn remove_unmodified_secondary_version(
+        &self,
+        collection: &str,
+        skip_index_name: &str,
+        old_id: EntityId,
+        fields: &[(String, Value)],
+    ) -> Result<(), String> {
+        if fields.is_empty() {
+            return Ok(());
+        }
+        self.paged_btree_overlay_delete(collection, old_id, fields)?;
+        self.hash.paged_overlay_delete(collection, old_id, fields);
+        self.hash.note_paged_retired(collection, old_id);
+        let registry = self.registry.read();
+        let mut stack = [0u8; 16];
+        let mut name_buf = [0u8; 128];
+        for idx in registry.values() {
+            if idx.collection != collection
+                || idx.name == skip_index_name
+                || self.index_is_paged(idx)
+                || idx.columns.len() != 1
+            {
+                continue;
+            }
+            let col = idx.columns[0].as_str();
+            let Some(val) = index_field_value(fields, col) else {
+                continue;
+            };
+            match idx.method {
+                IndexMethodKind::Hash => {
+                    let key = value_to_bytes_cow(val.as_ref(), &mut stack);
+                    let _ = self.hash.remove(collection, &idx.name, &key, old_id);
+                }
+                IndexMethodKind::BTree => {
+                    self.sorted
+                        .delete_one(collection, col, val.as_ref(), old_id);
+                    let pocket = hash_pocket_name_cow(&idx.name, &mut name_buf);
+                    let key = value_to_bytes_cow(val.as_ref(), &mut stack);
+                    let _ = self.hash.remove(collection, &pocket, &key, old_id);
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     /// Apply an update to every secondary index registered on the
     /// collection. For each indexed column, if the value changed, deletes
     /// the entry under the old key and inserts under the new key. Columns

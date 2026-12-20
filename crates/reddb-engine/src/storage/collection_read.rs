@@ -3,7 +3,7 @@
 //! Hosts own publication: a base tree must remain immutable while a view uses it.
 //! No reader hydrates the complete collection or treats failed I/O as a missing row.
 
-use super::btree::{BTree, BTreeCursor, BTreeError};
+use super::btree::{BTree, BTreeCursor, BTreeError, BorrowedLeafValue};
 use super::entity::{EntityId, UnifiedEntity};
 use super::error::{StorageIntegrityError, StoreError};
 use super::metadata::Metadata;
@@ -71,10 +71,66 @@ impl EncodedRecord {
     }
 }
 
+/// Borrowed encoded record payload yielded by [`CollectionCursor::visit_next_record_payload`].
+pub enum BorrowedRecordPayload<'a> {
+    Framed(&'a [u8]),
+    SharedVocab {
+        names_with_len: &'a [u8],
+        body: &'a [u8],
+    },
+}
+
+impl BorrowedRecordPayload<'_> {
+    /// Materialize an [`EncodedRecord`] when a row requires the full fallback
+    /// decoder (e.g. compressed text group key, branch provenance, or sealed block).
+    pub fn to_owned_record(&self, id: EntityId) -> EncodedRecord {
+        match self {
+            Self::Framed(bytes) => EncodedRecord {
+                id,
+                bytes: bytes.to_vec(),
+            },
+            Self::SharedVocab {
+                names_with_len,
+                body,
+            } => {
+                let mut out = Vec::with_capacity(4 + names_with_len.len() + body.len());
+                out.extend_from_slice(b"RER2");
+                out.extend_from_slice(names_with_len);
+                out.extend_from_slice(body);
+                EncodedRecord { id, bytes: out }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn encoded_len(&self) -> usize {
+        match self {
+            Self::Framed(bytes) => bytes.len(),
+            Self::SharedVocab {
+                names_with_len,
+                body,
+            } => 4 + names_with_len.len() + body.len(),
+        }
+    }
+}
+
 pub trait CollectionCursor {
     fn peek_id(&mut self) -> Result<Option<EntityId>, StoreError>;
     fn next_record(&mut self, limit_bytes: usize) -> Result<Option<EncodedRecord>, StoreError>;
     fn skip_record(&mut self) -> Result<bool, StoreError>;
+    /// Visit the next record without copying its payload out of the leaf page
+    /// when backed by a native paged B-tree cursor (`B-35c`).
+    fn visit_next_record_payload(
+        &mut self,
+        limit_bytes: usize,
+        visit: &mut dyn FnMut(EntityId, BorrowedRecordPayload<'_>) -> Result<(), StoreError>,
+    ) -> Result<bool, StoreError> {
+        let Some(record) = self.next_record(limit_bytes)? else {
+            return Ok(false);
+        };
+        visit(record.id, BorrowedRecordPayload::Framed(&record.bytes))?;
+        Ok(true)
+    }
     /// Trusted leaf boundary `(leaf_page_id, leaf_cell_count, slot_index)` for
     /// an immutable published cursor positioned at the next record. Returns
     /// `Ok(None)` at EOF or for cursors without immutable leaf boundaries.
@@ -113,6 +169,17 @@ pub trait CollectionRead {
         None
     }
     fn cursor(&self) -> Result<Box<dyn CollectionCursor + '_>, StoreError>;
+    /// Optional leaf-batched zero-copy scan visiting all base records in
+    /// leaf-chain order without cloning 16 KiB pages or per-row payloads
+    /// (`B-35c`). Returns `Ok(true)` if handled or `Ok(false)` if the caller
+    /// should fall back to cursor iteration.
+    fn try_visit_all_borrowed_records(
+        &self,
+        _limit_bytes: usize,
+        _visit: &mut dyn FnMut(EntityId, BorrowedRecordPayload<'_>) -> Result<bool, StoreError>,
+    ) -> Result<bool, StoreError> {
+        Ok(false)
+    }
     /// Seek an immutable primary by physical ID without walking its prefix.
     fn cursor_from_id(&self, _id: u64) -> Option<Box<dyn CollectionCursor + '_>> {
         None
@@ -234,6 +301,54 @@ impl<P: PageStore + 'static> CollectionRead for PagedCollection<P> {
         Ok(Box::new(self.scan()?))
     }
 
+    fn try_visit_all_borrowed_records(
+        &self,
+        limit_bytes: usize,
+        visit: &mut dyn FnMut(EntityId, BorrowedRecordPayload<'_>) -> Result<bool, StoreError>,
+    ) -> Result<bool, StoreError> {
+        let mut visitor_err: Option<StoreError> = None;
+        self.tree
+            .visit_all_borrowed_records(limit_bytes, |key, value| {
+                let id = match physical_id(key) {
+                    Ok(id) => id,
+                    Err(err) => {
+                        visitor_err = Some(err);
+                        return Ok(false);
+                    }
+                };
+                let res = match value {
+                    BorrowedLeafValue::Raw(bytes) => {
+                        visit(id, BorrowedRecordPayload::Framed(bytes))
+                    }
+                    BorrowedLeafValue::SharedVocab {
+                        names_with_len,
+                        body,
+                    } => visit(
+                        id,
+                        BorrowedRecordPayload::SharedVocab {
+                            names_with_len,
+                            body,
+                        },
+                    ),
+                    BorrowedLeafValue::Owned(bytes) => {
+                        visit(id, BorrowedRecordPayload::Framed(&bytes))
+                    }
+                };
+                match res {
+                    Ok(keep) => Ok(keep),
+                    Err(err) => {
+                        visitor_err = Some(err);
+                        Ok(false)
+                    }
+                }
+            })
+            .map_err(read_error)?;
+        if let Some(err) = visitor_err {
+            return Err(err);
+        }
+        Ok(true)
+    }
+
     fn cursor_from_id(&self, id: u64) -> Option<Box<dyn CollectionCursor + '_>> {
         let cursor = self.tree.cursor_seek(&id.to_be_bytes()).ok()?;
         Some(Box::new(PagedCursor {
@@ -283,11 +398,11 @@ impl<P: PageStore> PagedCursor<P> {
 
 impl<P: PageStore> CollectionCursor for PagedCursor<P> {
     fn peek_id(&mut self) -> Result<Option<EntityId>, StoreError> {
-        self.cursor
-            .peek_key()
-            .map_err(read_error)?
-            .map(|key| physical_id(&key))
-            .transpose()
+        match self.cursor.peek_fixed_key::<8>().map_err(read_error)? {
+            None => Ok(None),
+            Some(Some(bytes)) => Ok(Some(EntityId::new(u64::from_be_bytes(bytes)))),
+            Some(None) => physical_id(&[]).map(Some),
+        }
     }
 
     fn next_record(&mut self, limit_bytes: usize) -> Result<Option<EncodedRecord>, StoreError> {
@@ -301,6 +416,44 @@ impl<P: PageStore> CollectionCursor for PagedCursor<P> {
                 })
             })
             .transpose()
+    }
+
+    fn visit_next_record_payload(
+        &mut self,
+        limit_bytes: usize,
+        visit: &mut dyn FnMut(EntityId, BorrowedRecordPayload<'_>) -> Result<(), StoreError>,
+    ) -> Result<bool, StoreError> {
+        let outcome = self
+            .cursor
+            .visit_next_borrowed(limit_bytes, |key, value| {
+                let id = physical_id(key)?;
+                match value {
+                    BorrowedLeafValue::Raw(bytes) => {
+                        visit(id, BorrowedRecordPayload::Framed(bytes))
+                    }
+                    BorrowedLeafValue::SharedVocab {
+                        names_with_len,
+                        body,
+                    } => visit(
+                        id,
+                        BorrowedRecordPayload::SharedVocab {
+                            names_with_len,
+                            body,
+                        },
+                    ),
+                    BorrowedLeafValue::Owned(bytes) => {
+                        visit(id, BorrowedRecordPayload::Framed(&bytes))
+                    }
+                }
+            })
+            .map_err(read_error)?;
+        match outcome {
+            None => Ok(false),
+            Some(res) => {
+                res?;
+                Ok(true)
+            }
+        }
     }
 
     fn skip_record(&mut self) -> Result<bool, StoreError> {

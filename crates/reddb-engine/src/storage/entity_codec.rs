@@ -838,3 +838,389 @@ fn read_vector(reader: &mut NativeReader<'_, '_>) -> RdbFileResult<Vec<f32>> {
 fn invalid(error: impl std::fmt::Display) -> RdbFileError {
     RdbFileError::InvalidOperation(error.to_string())
 }
+
+/// Maximum number of inline numeric aggregate slots projected directly from a
+/// backed B-tree leaf payload without materializing `UnifiedEntity` (`B-35c`).
+#[cfg(feature = "full")]
+pub const MAX_PROJECTED_AGG_SLOTS: usize = 4;
+
+/// Column projection specification for zero-allocation streaming `GROUP BY`
+/// scans over paged B-tree backing (`B-35c`).
+#[cfg(feature = "full")]
+pub struct GroupAggProjectionSpec<'a> {
+    pub group_col_name: &'a str,
+    pub group_col_idx: Option<usize>,
+    pub agg_col_names: [&'a str; MAX_PROJECTED_AGG_SLOTS],
+    pub agg_col_indices: [Option<usize>; MAX_PROJECTED_AGG_SLOTS],
+    pub agg_slot_count: usize,
+}
+
+/// Zero-allocation projected row decoded straight from a pinned B-tree leaf
+/// slice.
+#[cfg(feature = "full")]
+pub struct ProjectedGroupRow<'a> {
+    pub id: EntityId,
+    pub logical_id: EntityId,
+    pub xmin: u64,
+    pub xmax: u64,
+    pub group_value: reddb_file::native_value::BorrowedGroupValue<'a>,
+    pub agg_values: [Option<f64>; MAX_PROJECTED_AGG_SLOTS],
+}
+
+/// Result of attempting zero-allocation group-aggregate projection on a single
+/// backed record.
+#[cfg(feature = "full")]
+pub enum ProjectedRowOutcome<'a> {
+    Projected(ProjectedGroupRow<'a>),
+    ModerationHidden,
+    NeedFullDecode,
+}
+
+/// Stack-resident vocabulary cache reused across all rows in a streaming scan.
+/// Keyed by exact byte equality (<= 160 B covers all leaf-shared vocabularies)
+/// so matching interned column names across 56k+ rows parses the vocabulary
+/// once per distinct vocabulary instead of once per row.
+#[cfg(feature = "full")]
+pub struct LeafVocabCache {
+    cached_names: [u8; 160],
+    cached_len: usize,
+    cached_valid: bool,
+    group_offset: Option<u32>,
+    agg_offsets: [Option<u32>; MAX_PROJECTED_AGG_SLOTS],
+    moderation_offset: Option<u32>,
+}
+
+#[cfg(feature = "full")]
+impl Default for LeafVocabCache {
+    fn default() -> Self {
+        Self {
+            cached_names: [0u8; 160],
+            cached_len: 0,
+            cached_valid: false,
+            group_offset: None,
+            agg_offsets: [None; MAX_PROJECTED_AGG_SLOTS],
+            moderation_offset: None,
+        }
+    }
+}
+
+#[cfg(feature = "full")]
+impl LeafVocabCache {
+    #[inline]
+    fn resolve(&mut self, names: &[u8], spec: &GroupAggProjectionSpec<'_>) {
+        if self.cached_valid
+            && self.cached_len == names.len()
+            && &self.cached_names[..self.cached_len] == names
+        {
+            return;
+        }
+        self.group_offset = None;
+        self.agg_offsets = [None; MAX_PROJECTED_AGG_SLOTS];
+        self.moderation_offset = None;
+        let mut pos = 0usize;
+        while pos < names.len() {
+            let offset = pos as u32;
+            let Ok(name) = NativeReader::new(names, &mut pos).str_slice() else {
+                break;
+            };
+            if name == spec.group_col_name {
+                self.group_offset = Some(offset);
+            }
+            for i in 0..spec.agg_slot_count {
+                if name == spec.agg_col_names[i] {
+                    self.agg_offsets[i] = Some(offset);
+                }
+            }
+            if name == super::visibility::MODERATION_STATUS_FIELD {
+                self.moderation_offset = Some(offset);
+            }
+        }
+        if names.len() <= self.cached_names.len() {
+            self.cached_names[..names.len()].copy_from_slice(names);
+            self.cached_len = names.len();
+            self.cached_valid = true;
+        } else {
+            self.cached_valid = false;
+        }
+    }
+}
+
+#[cfg(feature = "full")]
+#[inline]
+fn borrowed_group_value_to_agg_f64(
+    value: reddb_file::native_value::BorrowedGroupValue<'_>,
+) -> Option<f64> {
+    use reddb_file::native_value::BorrowedGroupValue;
+    match value {
+        BorrowedGroupValue::Bool(b) => Some(if b { 1.0 } else { 0.0 }),
+        BorrowedGroupValue::Int(n) | BorrowedGroupValue::BigInt(n) => Some(n as f64),
+        BorrowedGroupValue::UInt(u) => Some(u as f64),
+        BorrowedGroupValue::Null
+        | BorrowedGroupValue::Uuid(_)
+        | BorrowedGroupValue::Text(_)
+        | BorrowedGroupValue::Unsupported => None,
+    }
+}
+
+/// Project only the group column, up to `MAX_PROJECTED_AGG_SLOTS` numeric
+/// aggregate columns, moderation state, and MVCC header fields directly out of
+/// an encoded entity byte slice with zero heap allocations (`B-35c`).
+///
+/// Any non-table entity, branch-provenance row, row with embeddings/cross-refs,
+/// compressed group key, or missing group column returns `NeedFullDecode` so
+/// the caller seamlessly falls back to full entity decoding with 100% parity.
+#[cfg(feature = "full")]
+pub(super) fn project_table_row_for_group_agg<'a>(
+    entity_bytes: &'a [u8],
+    reference_names: &'a [u8],
+    expected_id: EntityId,
+    format_version: u32,
+    spec: &GroupAggProjectionSpec<'_>,
+    vocab_cache: &mut LeafVocabCache,
+) -> Result<ProjectedRowOutcome<'a>, super::error::StoreError> {
+    use super::error::{StorageIntegrityError, StoreError};
+    use reddb_file::native_value::BorrowedGroupValue;
+
+    let mut pos = 0usize;
+    let mut reader =
+        NativeReader::new(entity_bytes, &mut pos).with_reference_names(reference_names);
+    let id = EntityId::new(
+        reader
+            .variable_u64()
+            .map_err(super::metadata_codec::decode_error)?,
+    );
+    if id != expected_id {
+        return Err(StoreError::StorageIntegrity(StorageIntegrityError::new(
+            "collection-record",
+            expected_id.raw().to_string(),
+            None,
+            "entity identity differs from its physical key",
+        )));
+    }
+    let kind_tag = reader.byte().map_err(super::metadata_codec::decode_error)?;
+    match kind_tag {
+        0 => {
+            let _ = reader
+                .bytes()
+                .map_err(super::metadata_codec::decode_error)?;
+            let _ = reader
+                .variable_u64()
+                .map_err(super::metadata_codec::decode_error)?;
+        }
+        6 => {
+            let _ = reader
+                .variable_u32()
+                .map_err(super::metadata_codec::decode_error)?;
+            let _ = reader
+                .variable_u64()
+                .map_err(super::metadata_codec::decode_error)?;
+        }
+        _ => return Ok(ProjectedRowOutcome::NeedFullDecode),
+    }
+
+    let mut group_val: Option<BorrowedGroupValue<'a>> = None;
+    let mut agg_vals = [None; MAX_PROJECTED_AGG_SLOTS];
+    let mut moderation_hidden = false;
+    let agg_count = spec.agg_slot_count;
+
+    macro_rules! project_column {
+        ($is_group:expr, $agg_mask:expr, $is_mod:expr) => {{
+            if $is_mod {
+                if $is_group || $agg_mask != 0 {
+                    return Ok(ProjectedRowOutcome::NeedFullDecode);
+                }
+                match reader
+                    .read_borrowed_group_value()
+                    .map_err(super::metadata_codec::decode_error)?
+                {
+                    BorrowedGroupValue::Text(s)
+                        if s == super::visibility::MODERATION_STATUS_PENDING
+                            || s == super::visibility::MODERATION_STATUS_REJECTED =>
+                    {
+                        moderation_hidden = true;
+                    }
+                    BorrowedGroupValue::Unsupported => {
+                        return Ok(ProjectedRowOutcome::NeedFullDecode);
+                    }
+                    _ => {}
+                }
+            } else if $is_group && $agg_mask != 0 {
+                let gv = reader
+                    .read_borrowed_group_value()
+                    .map_err(super::metadata_codec::decode_error)?;
+                if gv == BorrowedGroupValue::Unsupported {
+                    return Ok(ProjectedRowOutcome::NeedFullDecode);
+                }
+                let f = borrowed_group_value_to_agg_f64(gv);
+                group_val = Some(gv);
+                for slot in 0..agg_count {
+                    if ($agg_mask & (1u8 << slot)) != 0 {
+                        agg_vals[slot] = f;
+                    }
+                }
+            } else if $is_group {
+                let gv = reader
+                    .read_borrowed_group_value()
+                    .map_err(super::metadata_codec::decode_error)?;
+                if gv == BorrowedGroupValue::Unsupported {
+                    return Ok(ProjectedRowOutcome::NeedFullDecode);
+                }
+                group_val = Some(gv);
+            } else if $agg_mask != 0 {
+                let f = reader
+                    .read_aggregate_f64()
+                    .map_err(super::metadata_codec::decode_error)?;
+                for slot in 0..agg_count {
+                    if ($agg_mask & (1u8 << slot)) != 0 {
+                        agg_vals[slot] = f;
+                    }
+                }
+            } else {
+                reader
+                    .skip_value()
+                    .map_err(super::metadata_codec::decode_error)?;
+            }
+        }};
+    }
+
+    let data_tag = reader.byte().map_err(super::metadata_codec::decode_error)?;
+    match data_tag {
+        7 => {
+            vocab_cache.resolve(reference_names, spec);
+            let count = reader
+                .count(2)
+                .map_err(super::metadata_codec::decode_error)?;
+            let g_off = vocab_cache.group_offset;
+            let a_offs = vocab_cache.agg_offsets;
+            let m_off = vocab_cache.moderation_offset;
+            for _ in 0..count {
+                let off = reader
+                    .variable_u32()
+                    .map_err(super::metadata_codec::decode_error)?;
+                let is_group = g_off == Some(off);
+                let mut agg_mask = 0u8;
+                for (slot, a_off) in a_offs.iter().enumerate().take(agg_count) {
+                    if *a_off == Some(off) {
+                        agg_mask |= 1u8 << slot;
+                    }
+                }
+                let is_mod = m_off == Some(off);
+                project_column!(is_group, agg_mask, is_mod);
+            }
+        }
+        6 => {
+            let count = reader
+                .count(2)
+                .map_err(super::metadata_codec::decode_error)?;
+            for _ in 0..count {
+                let name = reader
+                    .str_slice()
+                    .map_err(super::metadata_codec::decode_error)?;
+                let is_group = name == spec.group_col_name;
+                let mut agg_mask = 0u8;
+                for slot in 0..agg_count {
+                    if name == spec.agg_col_names[slot] {
+                        agg_mask |= 1u8 << slot;
+                    }
+                }
+                let is_mod = name == super::visibility::MODERATION_STATUS_FIELD;
+                project_column!(is_group, agg_mask, is_mod);
+            }
+        }
+        0 => {
+            let Some(g_idx) = spec.group_col_idx else {
+                return Ok(ProjectedRowOutcome::NeedFullDecode);
+            };
+            for slot in 0..agg_count {
+                if spec.agg_col_indices[slot].is_none() {
+                    return Ok(ProjectedRowOutcome::NeedFullDecode);
+                }
+            }
+            let count = reader
+                .count(1)
+                .map_err(super::metadata_codec::decode_error)?;
+            for col_i in 0..count {
+                let is_group = col_i == g_idx;
+                let mut agg_mask = 0u8;
+                for slot in 0..agg_count {
+                    if spec.agg_col_indices[slot] == Some(col_i) {
+                        agg_mask |= 1u8 << slot;
+                    }
+                }
+                project_column!(is_group, agg_mask, false);
+            }
+        }
+        _ => return Ok(ProjectedRowOutcome::NeedFullDecode),
+    }
+
+    // Trailing metadata: created_at, updated_at, embeddings, cross_refs,
+    // sequence_id, optional logical_id (V8+), xmin/xmax (V9+), branch (V14+).
+    let _ = reader
+        .variable_u64()
+        .map_err(super::metadata_codec::decode_error)?;
+    let _ = reader
+        .variable_u64()
+        .map_err(super::metadata_codec::decode_error)?;
+    if reader
+        .count(3)
+        .map_err(super::metadata_codec::decode_error)?
+        != 0
+    {
+        return Ok(ProjectedRowOutcome::NeedFullDecode);
+    }
+    if reader
+        .count(3)
+        .map_err(super::metadata_codec::decode_error)?
+        != 0
+    {
+        return Ok(ProjectedRowOutcome::NeedFullDecode);
+    }
+    let _ = reader
+        .variable_u64()
+        .map_err(super::metadata_codec::decode_error)?;
+    let logical_id = if format_version >= STORE_VERSION_V8
+        && reader.remaining() != 0
+        && reader.byte().map_err(super::metadata_codec::decode_error)? != 0
+    {
+        EntityId::new(
+            reader
+                .variable_u64()
+                .map_err(super::metadata_codec::decode_error)?,
+        )
+    } else {
+        id
+    };
+    let (xmin, xmax) = if format_version >= STORE_VERSION_V9 && reader.remaining() != 0 {
+        (
+            reader
+                .variable_u64()
+                .map_err(super::metadata_codec::decode_error)?,
+            reader
+                .variable_u64()
+                .map_err(super::metadata_codec::decode_error)?,
+        )
+    } else {
+        (0, 0)
+    };
+    if format_version >= STORE_VERSION_V14
+        && reader.remaining() != 0
+        && reader.byte().map_err(super::metadata_codec::decode_error)? != 0
+    {
+        return Ok(ProjectedRowOutcome::NeedFullDecode);
+    }
+
+    if moderation_hidden {
+        return Ok(ProjectedRowOutcome::ModerationHidden);
+    }
+    let Some(group_value) = group_val else {
+        return Ok(ProjectedRowOutcome::NeedFullDecode);
+    };
+    Ok(ProjectedRowOutcome::Projected(ProjectedGroupRow {
+        id,
+        logical_id,
+        xmin,
+        xmax,
+        group_value,
+        agg_values: agg_vals,
+    }))
+}

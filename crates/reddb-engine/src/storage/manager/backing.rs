@@ -2,12 +2,16 @@
 
 use super::*;
 use crate::storage::collection_read::{
-    CollectionCursor, CollectionRead, EncodedRecord, FrozenOverlay, MergedCollection,
+    BorrowedRecordPayload, CollectionCursor, CollectionRead, EncodedRecord, FrozenOverlay,
+    MergedCollection,
+};
+use crate::storage::entity_codec::{
+    GroupAggProjectionSpec, LeafVocabCache, ProjectedGroupRow, ProjectedRowOutcome,
 };
 use crate::storage::error::StoreError;
 use crate::storage::metadata_codec::{
-    sealed_record_outside_time_range, serialize_paged_entity_record, SealedBlockCache,
-    SealedTimeFilter,
+    project_borrowed_entity_record, sealed_record_outside_time_range,
+    serialize_paged_entity_record, SealedBlockCache, SealedTimeFilter,
 };
 use std::collections::HashSet;
 
@@ -19,6 +23,15 @@ const UNSHARED_BACKING_WAIT: std::time::Duration = std::time::Duration::from_mil
 /// stake, up to a bound a caller holding a publication fence can afford.
 const UNSHARED_BACKING_WAIT_PER_ROW: std::time::Duration = std::time::Duration::from_micros(25);
 const UNSHARED_BACKING_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Item yielded by [`SegmentManager::try_scan_projected_for_group_agg`] (`B-35c`).
+/// Resident overlay rows and fallback backed rows are yielded as `&UnifiedEntity`;
+/// hot backed table rows are yielded as zero-allocation [`ProjectedGroupRow`] slices
+/// borrowed straight from the pinned B-tree leaf page.
+pub enum ProjectedGroupScanItem<'a> {
+    Projected(ProjectedGroupRow<'a>),
+    Entity(&'a UnifiedEntity),
+}
 
 /// A collection's base locked for writing by a host that will install a new
 /// base under it; see `SegmentManager::reserve_backing`.
@@ -1024,6 +1037,49 @@ impl SegmentManager {
         })
     }
 
+    /// Fetch a cold (non-resident) entity together with its persisted metadata
+    /// and the pinned `backing_revision` under a single B-tree lookup (`B-35c`).
+    ///
+    /// Callers must check resident segments first (`get_with`) and pass the
+    /// returned revision to [`Self::is_cold_unchanged`] /
+    /// [`Self::update_replacing_backed`] to guarantee no concurrent checkpoint
+    /// or deletion invalidated the cached cold image.
+    pub fn try_get_cold_with_metadata(
+        &self,
+        id: EntityId,
+        limit_bytes: usize,
+    ) -> Result<Option<(UnifiedEntity, Option<Metadata>, u64)>, StoreError> {
+        let backing_guard = self.backing.read();
+        let Some(backing) = backing_guard.as_ref() else {
+            return Ok(None);
+        };
+        let rev = self.backing_revision.load(Ordering::Acquire);
+        if backing.removed.contains(&id) {
+            return Ok(None);
+        }
+        let limit_bytes = limit_bytes.min(backing.read_bytes_max);
+        let Some(record) = backing.source.get_record(id, limit_bytes)? else {
+            return Ok(None);
+        };
+        let (mut entity, metadata) = record.decode_with_budget(
+            backing.format_version,
+            limit_bytes.min(backing.read_bytes_max),
+        )?;
+        self.restore_owned_row_schemas(std::iter::once(&mut entity));
+        Ok(Some((entity, metadata, rev)))
+    }
+
+    /// Verify that a previously fetched cold entity's backing generation is
+    /// still active and the physical ID has not been tombstoned in `removed`.
+    #[inline]
+    pub fn is_cold_unchanged(&self, id: EntityId, expected_backing_rev: u64) -> bool {
+        let backing_guard = self.backing.read();
+        backing_guard.as_ref().is_some_and(|backing| {
+            self.backing_revision.load(Ordering::Acquire) == expected_backing_rev
+                && !backing.removed.contains(&id)
+        })
+    }
+
     fn try_get_with_base(
         &self,
         id: EntityId,
@@ -1213,6 +1269,313 @@ impl SegmentManager {
             projected,
             visit,
         )
+    }
+
+    /// Streaming zero-allocation projected scan over resident overlay + paged
+    /// B-tree backing for single-column `GROUP BY` numeric aggregates (`B-35c`).
+    ///
+    /// Preserves exact base/overlay `EntityId` shadowing, `backing.removed`
+    /// tombstones, MVCC snapshot visibility, moderation hiding, SSI tracking,
+    /// and `ReadLimitExceeded` guards, while projecting only the requested
+    /// group and numeric columns straight out of pinned leaf pages.
+    pub fn try_scan_projected_for_group_agg(
+        &self,
+        snapshot: Option<&SnapshotContext>,
+        limit_bytes: usize,
+        spec: &GroupAggProjectionSpec<'_>,
+        mut visit: impl FnMut(ProjectedGroupScanItem<'_>) -> bool,
+    ) -> Result<(), StoreError> {
+        let backing_guard = self.backing.read();
+        let Some(backing) = backing_guard.as_ref() else {
+            self.scan_for_each(snapshot, |entity| {
+                visit(ProjectedGroupScanItem::Entity(entity))
+            });
+            return Ok(());
+        };
+        let limit_bytes = limit_bytes.min(backing.read_bytes_max);
+        let format_version = backing.format_version;
+        let table_name = self.collection.as_str();
+
+        let mut identities = Vec::new();
+        self.for_each_entity(|entity| {
+            identities.push(entity.id);
+            true
+        });
+
+        let mut vocab_cache = LeafVocabCache::default();
+        let mut sealed_cache = Some(SealedBlockCache::default());
+        let mut stopped = false;
+
+        // Primary fast path: leaf-batched zero-copy borrowed scan directly via
+        // `PageStore::with_read_page` (zero 16 KiB page clones, zero 256 KiB
+        // ring-buffer self-eviction, one dictionary decode per leaf). Any
+        // `NeedFullDecode` row or resident overlay row is processed AFTER
+        // `with_read_page` releases its PageCache shard lock so no locks ever nest.
+        let overlay_set: HashSet<EntityId> = if identities.is_empty() {
+            HashSet::new()
+        } else {
+            identities.iter().copied().collect()
+        };
+        let mut deferred_fallback: Vec<EncodedRecord> = Vec::new();
+        let mut leaf_cb =
+            |rec_id: EntityId, payload: BorrowedRecordPayload<'_>| -> Result<bool, StoreError> {
+                if (!overlay_set.is_empty() && overlay_set.contains(&rec_id))
+                    || (!backing.removed.is_empty() && backing.removed.contains(&rec_id))
+                {
+                    return Ok(true);
+                }
+                match project_borrowed_entity_record(
+                    &payload,
+                    rec_id,
+                    format_version,
+                    limit_bytes,
+                    spec,
+                    &mut vocab_cache,
+                )? {
+                    ProjectedRowOutcome::ModerationHidden => Ok(true),
+                    ProjectedRowOutcome::Projected(row) => {
+                        let visible = match snapshot {
+                            Some(ctx) => {
+                                if row.xmax != 0 && ctx.hides_contested_predecessor(row.id) {
+                                    false
+                                } else if crate::transaction::read::visibility_check(
+                                    ctx, row.xmin, row.xmax,
+                                ) {
+                                    if let Some(reader) = ctx.serializable_reader {
+                                        ctx.manager.record_serializable_read(
+                                            reader,
+                                            table_name,
+                                            row.logical_id,
+                                        );
+                                    }
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            None => row.xmax == 0,
+                        };
+                        if visible && !visit(ProjectedGroupScanItem::Projected(row)) {
+                            stopped = true;
+                            return Ok(false);
+                        }
+                        Ok(true)
+                    }
+                    ProjectedRowOutcome::NeedFullDecode => {
+                        deferred_fallback.push(payload.to_owned_record(rec_id));
+                        Ok(true)
+                    }
+                }
+            };
+        if backing
+            .source
+            .try_visit_all_borrowed_records(limit_bytes, &mut leaf_cb)?
+        {
+            if stopped {
+                return Ok(());
+            }
+            for record in deferred_fallback {
+                let (mut entity, _) = record.decode_with_sealed_cache(
+                    format_version,
+                    limit_bytes,
+                    sealed_cache.as_mut(),
+                )?;
+                self.restore_owned_row_schemas(std::iter::once(&mut entity));
+                if Self::scan_entity_visible(snapshot, &entity)
+                    && !visit(ProjectedGroupScanItem::Entity(&entity))
+                {
+                    return Ok(());
+                }
+            }
+            if !identities.is_empty() {
+                identities.sort_unstable();
+                identities.dedup();
+                for id in identities {
+                    let result = self.get_with(id, |entity| {
+                        if !Self::scan_entity_visible(snapshot, entity) {
+                            return Ok(true);
+                        }
+                        let required_bytes = if limit_bytes == usize::MAX {
+                            0
+                        } else {
+                            crate::storage::memory_size::entity_bytes(entity)
+                        };
+                        if required_bytes > limit_bytes {
+                            return Err(StoreError::ReadLimitExceeded {
+                                required_bytes,
+                                limit_bytes,
+                            });
+                        }
+                        Ok(visit(ProjectedGroupScanItem::Entity(entity)))
+                    });
+                    if result.transpose()? == Some(false) {
+                        return Ok(());
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        let mut cursor = backing.source.cursor()?;
+
+        if identities.is_empty() && backing.removed.is_empty() {
+            // Fast path: 0 overlay rows & 0 tombstones -> single cursor pass
+            // without per-row `peek_id` or overlay merge overhead.
+            while !stopped {
+                let mut cb = |rec_id: EntityId, payload: BorrowedRecordPayload<'_>| {
+                    self.visit_backed_projected_payload(
+                        rec_id,
+                        &payload,
+                        snapshot,
+                        table_name,
+                        format_version,
+                        limit_bytes,
+                        spec,
+                        &mut vocab_cache,
+                        &mut sealed_cache,
+                        &mut visit,
+                        &mut stopped,
+                    )
+                };
+                if !cursor.visit_next_record_payload(limit_bytes, &mut cb)? {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+
+        identities.sort_unstable();
+        identities.dedup();
+        let mut identities = identities.into_iter().peekable();
+
+        while !stopped {
+            let base = cursor.peek_id()?;
+            let resident = identities.peek().copied();
+            if let Some(id) = resident.filter(|id| base.is_none_or(|base| *id <= base)) {
+                if base == Some(id) {
+                    cursor.skip_record()?;
+                }
+                identities.next();
+                let result = self.get_with(id, |entity| {
+                    if !Self::scan_entity_visible(snapshot, entity) {
+                        return Ok(true);
+                    }
+                    let required_bytes = if limit_bytes == usize::MAX {
+                        0
+                    } else {
+                        crate::storage::memory_size::entity_bytes(entity)
+                    };
+                    if required_bytes > limit_bytes {
+                        return Err(StoreError::ReadLimitExceeded {
+                            required_bytes,
+                            limit_bytes,
+                        });
+                    }
+                    Ok(visit(ProjectedGroupScanItem::Entity(entity)))
+                });
+                if result.transpose()? == Some(false) {
+                    return Ok(());
+                }
+                continue;
+            }
+            let Some(base_id) = base else {
+                break;
+            };
+            if backing.removed.contains(&base_id) {
+                cursor.skip_record()?;
+                continue;
+            }
+            let mut cb = |rec_id: EntityId, payload: BorrowedRecordPayload<'_>| {
+                self.visit_backed_projected_payload(
+                    rec_id,
+                    &payload,
+                    snapshot,
+                    table_name,
+                    format_version,
+                    limit_bytes,
+                    spec,
+                    &mut vocab_cache,
+                    &mut sealed_cache,
+                    &mut visit,
+                    &mut stopped,
+                )
+            };
+            if !cursor.visit_next_record_payload(limit_bytes, &mut cb)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_backed_projected_payload<F>(
+        &self,
+        rec_id: EntityId,
+        payload: &BorrowedRecordPayload<'_>,
+        snapshot: Option<&SnapshotContext>,
+        table_name: &str,
+        format_version: u32,
+        limit_bytes: usize,
+        spec: &GroupAggProjectionSpec<'_>,
+        vocab_cache: &mut LeafVocabCache,
+        sealed_cache: &mut Option<SealedBlockCache>,
+        visit: &mut F,
+        stopped: &mut bool,
+    ) -> Result<(), StoreError>
+    where
+        F: FnMut(ProjectedGroupScanItem<'_>) -> bool,
+    {
+        match project_borrowed_entity_record(
+            payload,
+            rec_id,
+            format_version,
+            limit_bytes,
+            spec,
+            vocab_cache,
+        )? {
+            ProjectedRowOutcome::ModerationHidden => Ok(()),
+            ProjectedRowOutcome::Projected(row) => {
+                let visible = match snapshot {
+                    Some(ctx) => {
+                        if row.xmax != 0 && ctx.hides_contested_predecessor(row.id) {
+                            false
+                        } else if crate::transaction::read::visibility_check(
+                            ctx, row.xmin, row.xmax,
+                        ) {
+                            if let Some(reader) = ctx.serializable_reader {
+                                ctx.manager.record_serializable_read(
+                                    reader,
+                                    table_name,
+                                    row.logical_id,
+                                );
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    None => row.xmax == 0,
+                };
+                if visible && !visit(ProjectedGroupScanItem::Projected(row)) {
+                    *stopped = true;
+                }
+                Ok(())
+            }
+            ProjectedRowOutcome::NeedFullDecode => {
+                let record = payload.to_owned_record(rec_id);
+                let (mut entity, _) = record.decode_with_sealed_cache(
+                    format_version,
+                    limit_bytes,
+                    sealed_cache.as_mut(),
+                )?;
+                self.restore_owned_row_schemas(std::iter::once(&mut entity));
+                if Self::scan_entity_visible(snapshot, &entity)
+                    && !visit(ProjectedGroupScanItem::Entity(&entity))
+                {
+                    *stopped = true;
+                }
+                Ok(())
+            }
+        }
     }
 
     /// Count the physical sources at the visitor boundary, after base/overlay reconciliation.
@@ -1850,8 +2213,65 @@ impl SegmentManager {
         Ok(())
     }
 
-    pub(super) fn remember_backing_delete(&self, id: EntityId) {
-        if let Some(backing) = self.backing.write().as_mut() {
+    /// Replace a cold backed entity directly with its updated postimage
+    /// without re-reading and decoding the superseded preimage from the B-tree
+    /// under the host's publication lock (`B-35c`).
+    ///
+    /// Falls back transparently to [`Self::update`] if the entity became
+    /// resident in the meantime or if `backing_revision` / `removed` changed.
+    pub fn update_replacing_backed(
+        &self,
+        mut entity: UnifiedEntity,
+        known_backed_metadata: Option<Metadata>,
+        expected_backing_rev: u64,
+    ) -> Result<(), SegmentError> {
+        let entity_id = entity.id;
+        if self.get_with(entity_id, |_| ()).is_some() {
+            return self.update(entity);
+        }
+        let cold_valid = {
+            let backing_guard = self.backing.read();
+            backing_guard.as_ref().is_some_and(|backing| {
+                self.backing_revision.load(Ordering::Acquire) == expected_backing_rev
+                    && !backing.removed.contains(&entity_id)
+            })
+        };
+        if !cold_valid {
+            return self.update(entity);
+        }
+
+        self.record_observed_row_fields(&entity);
+        self.restore_snapshot_row_layout(&mut entity);
+        self.maybe_seal_growing()?;
+        if self.get_with(entity_id, |_| ()).is_some() {
+            return self.update(entity);
+        }
+        let deadline_ms = known_backed_metadata
+            .as_ref()
+            .and_then(|meta| metadata_expiry_deadline_ms(&entity, meta));
+        self.next_entity_id
+            .fetch_max(entity_id.raw().saturating_add(1), Ordering::SeqCst);
+        self.with_restoration_segment(entity_id, |segment| {
+            let segment_id = segment.id();
+            // This row was already included in persisted backing cardinality,
+            // so adopting it directly without incrementing `total_entities_atomic`
+            // preserves exact count parity with `materialize_backing_entity` + `update`.
+            segment.adopt_dirty_entity(entity, known_backed_metadata);
+            self.emit(LifecycleEvent::EntityInserted(entity_id, segment_id));
+            Ok(())
+        })?;
+        if deadline_ms.is_some() {
+            self.metadata_expiry.write().replace(entity_id, deadline_ms);
+        }
+        Ok(())
+    }
+
+    pub(super) fn remember_backing_delete_locked(
+        &self,
+        backing: &mut Option<BackingRead>,
+        id: EntityId,
+    ) {
+        if let Some(backing) = backing.as_mut() {
             backing.removed.insert(id);
             backing.logged_removals.remove(&id);
             // A confirmation still waiting belongs to an earlier removal of this row.
@@ -1859,6 +2279,12 @@ impl SegmentManager {
                 .lock()
                 .retain(|other| *other != id);
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn remember_backing_delete(&self, id: EntityId) {
+        let mut backing = self.backing.write();
+        self.remember_backing_delete_locked(&mut backing, id);
     }
 
     /// Called under the publication fence after a successful WAL append.

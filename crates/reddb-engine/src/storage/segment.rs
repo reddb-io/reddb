@@ -1679,6 +1679,16 @@ impl GrowingSegment {
         self.publish_count();
     }
 
+    /// Adopt a freshly materialized-and-updated backed entity directly into
+    /// this writable segment while marking it dirty for sparse checkpoints
+    /// (`B-35c`), avoiding a throwaway cold decode + insert + overwrite cycle.
+    pub fn adopt_dirty_entity(&mut self, entity: UnifiedEntity, metadata: Option<Metadata>) {
+        let id = entity.id;
+        self.mark_checkpoint_entity_dirty(id);
+        self.adopt_entity(entity, metadata);
+        self.last_write_at = current_unix_secs();
+    }
+
     /// Physically remove an entity without leaving a tombstone.
     ///
     /// Only legal on a segment nobody can see yet — the half-built merged

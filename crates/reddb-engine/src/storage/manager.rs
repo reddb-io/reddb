@@ -17,6 +17,7 @@
 mod backing;
 pub use backing::{
     BackingRefusal, BackingReservation, CleanBackingCut, PagedEntityCursor, PinnedBackingView,
+    ProjectedGroupScanItem,
 };
 mod graph_index_merge;
 
@@ -2413,9 +2414,23 @@ impl SegmentManager {
     /// Delete an entity
     pub fn delete(&self, id: EntityId) -> Result<bool, SegmentError> {
         self.materialize_backing_entity(id)?;
-        let deleted = self.delete_resident(id)?;
+        let deleted = if self.has_backing() {
+            // Fence resident removal and `backing.removed` publication under the
+            // same `backing.write()` lock (preserving canonical `backing -> segment`
+            // lock order) so a concurrent backed scan holding `backing.read()` can
+            // never observe `id` gone from the resident overlay before it is
+            // recorded in `backing.removed`, which would otherwise resurrect the
+            // superseded cold base row alongside its live replacement.
+            let mut backing = self.backing.write();
+            let deleted = self.delete_resident(id)?;
+            if deleted {
+                self.remember_backing_delete_locked(&mut backing, id);
+            }
+            deleted
+        } else {
+            self.delete_resident(id)?
+        };
         if deleted {
-            self.remember_backing_delete(id);
             self.metadata_expiry.write().replace(id, None);
         }
         Ok(deleted)
@@ -2495,12 +2510,19 @@ impl SegmentManager {
             return self.delete_batch(ids);
         }
         let mut deleted = Vec::new();
-        for id in ids {
-            if self.backing.try_write_for(wait).is_none() {
+        for &id in ids {
+            self.materialize_backing_entity(id)?;
+            let Some(mut backing) = self.backing.try_write_for(wait) else {
                 break;
+            };
+            let removed = self.delete_resident(id)?;
+            if removed {
+                self.remember_backing_delete_locked(&mut backing, id);
             }
-            if self.delete(*id)? {
-                deleted.push(*id);
+            drop(backing);
+            if removed {
+                self.metadata_expiry.write().replace(id, None);
+                deleted.push(id);
             }
         }
         Ok(deleted)

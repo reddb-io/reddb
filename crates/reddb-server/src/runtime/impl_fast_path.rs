@@ -101,8 +101,14 @@ pub(crate) struct FastParamUpdatePlan {
     expected_row_schema: Arc<Vec<String>>,
     manager: Arc<crate::storage::SegmentManager>,
     schema_epoch: u64,
+    pk_index_name: String,
     pk_hash_index: Arc<crate::storage::unified::hash_index::ShardedHashIndex>,
     pk_hash_index_gen: u64,
+    /// Single-column non-unique `Hash`/`BTree` secondary indexes whose columns
+    /// are strictly untouched by `assignments` (`B-35c`), so physical version
+    /// ID replacement stays on the fast path instead of falling back to generic
+    /// UPDATE whenever a table carries e.g. `idx_accounts_tenant`.
+    unmodified_secondary_cols: Vec<(String, usize)>,
 }
 
 pub(crate) struct FastParamInsertPlan {
@@ -1751,12 +1757,15 @@ impl RedDBRuntime {
                 .collection_mutation
                 .generation()
                 .wrapping_add(plan.unscoped_mutation.generation());
+            // Never accept an empty unique-key result on `attempt == 0` without
+            // proving `gen_after == gen_before`: if a concurrent hot-row UPDATE
+            // ran and completed before this check, `attempt == 1` captures
+            // `gen_before` prior to probing and verifies no mutation overlapped.
             let clean_read = snap_mgr.is_idle_for_point_read()
                 && !plan.collection_mutation.has_pending_inserts()
                 && !plan.collection_mutation.is_active()
                 && !plan.unscoped_mutation.is_active()
-                && ((plan.is_unique_index && attempt == 0 && candidates.is_empty())
-                    || gen_after == gen_before);
+                && gen_after == gen_before;
             if clean_read {
                 break;
             }
@@ -3230,12 +3239,36 @@ impl RedDBRuntime {
         if !pk_idx.is_hash() {
             return None;
         }
-        // Only bypass full index maintenance if NO other index (e.g. a secondary
-        // B-tree index) also indexes the PK column or any non-PK column would
-        // require entity-ID replacement when the MVCC physical row ID changes.
+        // Allow additional non-unique single-column Hash/BTree secondary
+        // indexes on non-PK columns that are untouched by `assignments` (`B-35c`)
+        // so MVCC version replacement stays on the lock-free-fdatasync fast path.
         let all_table_indices = idx_store.list_indices(&uq.table);
-        if all_table_indices.len() != 1 || all_table_indices[0].name != pk_idx.name {
-            return None;
+        let mut unmodified_secondary_cols: Vec<(String, usize)> = Vec::new();
+        for idx in &all_table_indices {
+            if idx.name == pk_idx.name {
+                continue;
+            }
+            if idx.unique
+                || idx.columns.len() != 1
+                || !matches!(
+                    idx.method,
+                    crate::runtime::index_store::IndexMethodKind::Hash
+                        | crate::runtime::index_store::IndexMethodKind::BTree
+                )
+            {
+                return None;
+            }
+            let sec_col = &idx.columns[0];
+            if sec_col == pk_col {
+                return None;
+            }
+            let sec_slot = row_schema.iter().position(|c| c == sec_col)?;
+            if !unmodified_secondary_cols
+                .iter()
+                .any(|(_, s)| *s == sec_slot)
+            {
+                unmodified_secondary_cols.push((sec_col.clone(), sec_slot));
+            }
         }
         let pk_hash_name = pk_idx.hash_lookup_name();
         let pk_hash_index_gen = idx_store.hash.topology_generation();
@@ -3347,8 +3380,10 @@ impl RedDBRuntime {
             expected_row_schema: row_schema,
             schema_epoch: manager.column_schema_epoch(),
             manager,
+            pk_index_name: pk_idx.name,
             pk_hash_index,
             pk_hash_index_gen,
+            unmodified_secondary_cols,
         })))
     }
 
@@ -3442,13 +3477,25 @@ impl RedDBRuntime {
             Some(PkCandidates::Owned(owned))
         };
 
+        let pk_gen_before = idx_store.indexed_mutation_generation_for(&plan.table);
+        let pk_active_before = idx_store.indexed_mutation_active_for(&plan.table);
         let first_cands = probe_pk()?;
         if first_cands.as_slice().is_empty() {
             return None;
         }
 
-        // Resolve logical_id for per-row RMW serialization.
+        // Resolve logical_id for per-row RMW serialization. For cold (backed)
+        // rows, retain the decoded `(entity, metadata, backing_revision)` from
+        // this single B-tree lookup so the locked re-check, version builder,
+        // and publication-lock install avoid 3 redundant B-tree lookups + decodes
+        // (`B-35c`).
         let mut target_logical: Option<crate::storage::unified::EntityId> = None;
+        let mut cached_cold: Option<(
+            crate::storage::unified::EntityId,
+            crate::storage::UnifiedEntity,
+            Option<crate::storage::Metadata>,
+            u64,
+        )> = None;
         let snap_mgr = self.snapshot_manager();
         for &cand_id in first_cands.as_slice() {
             let check = |e: &crate::storage::UnifiedEntity| {
@@ -3460,12 +3507,21 @@ impl RedDBRuntime {
             };
             let found = match plan.manager.get_with(cand_id, check) {
                 Some(lid) => lid,
-                None => plan
+                None => match plan
                     .manager
-                    .try_get(cand_id, usize::MAX)
+                    .try_get_cold_with_metadata(cand_id, usize::MAX)
                     .ok()
                     .flatten()
-                    .and_then(|e| check(&e)),
+                {
+                    Some((entity, meta, rev)) => {
+                        let lid = check(&entity);
+                        if lid.is_some() {
+                            cached_cold = Some((cand_id, entity, meta, rev));
+                        }
+                        lid
+                    }
+                    None => None,
+                },
             };
             if let Some(lid) = found {
                 target_logical = Some(lid);
@@ -3477,9 +3533,17 @@ impl RedDBRuntime {
         let _rmw_guard = rmw_lock.lock();
 
         // Re-read the live physical head under the per-row RMW lock so
-        // concurrent same-PK updates are strictly serialized (copy candidate IDs
-        // out first so segment read locks never nest inside hash shard locks).
-        let live_cands = probe_pk()?;
+        // concurrent same-PK updates are strictly serialized. If no index
+        // mutation ran on this table while acquiring `_rmw_guard`, reuse
+        // `first_cands` to avoid a second paged PK-hash B-tree probe (`B-35c`).
+        let live_cands = if !pk_active_before
+            && !idx_store.indexed_mutation_active_for(&plan.table)
+            && idx_store.indexed_mutation_generation_for(&plan.table) == pk_gen_before
+        {
+            first_cands
+        } else {
+            probe_pk()?
+        };
         if live_cands.as_slice().is_empty() {
             return None;
         }
@@ -3489,13 +3553,52 @@ impl RedDBRuntime {
                 e.logical_id() == logical_id && e.xmax == 0 && e.branch_version().is_none()
             };
             let matched = match plan.manager.get_with(id, is_live) {
-                Some(ok) => ok,
-                None => plan
-                    .manager
-                    .try_get(id, usize::MAX)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|e| is_live(&e)),
+                Some(ok) => {
+                    if ok {
+                        cached_cold = None;
+                    }
+                    ok
+                }
+                None => {
+                    if let Some((cached_id, ref cached_entity, _, cached_rev)) = cached_cold {
+                        if cached_id == id && plan.manager.is_cold_unchanged(id, cached_rev) {
+                            is_live(cached_entity)
+                        } else {
+                            cached_cold = None;
+                            match plan
+                                .manager
+                                .try_get_cold_with_metadata(id, usize::MAX)
+                                .ok()
+                                .flatten()
+                            {
+                                Some((entity, meta, rev)) => {
+                                    let ok = is_live(&entity);
+                                    if ok {
+                                        cached_cold = Some((id, entity, meta, rev));
+                                    }
+                                    ok
+                                }
+                                None => false,
+                            }
+                        }
+                    } else {
+                        match plan
+                            .manager
+                            .try_get_cold_with_metadata(id, usize::MAX)
+                            .ok()
+                            .flatten()
+                        {
+                            Some((entity, meta, rev)) => {
+                                let ok = is_live(&entity);
+                                if ok {
+                                    cached_cold = Some((id, entity, meta, rev));
+                                }
+                                ok
+                            }
+                            None => false,
+                        }
+                    }
+                }
             };
             if matched {
                 live_id = Some(id);
@@ -3505,92 +3608,110 @@ impl RedDBRuntime {
         let old_id = live_id?;
         let store = self.inner.db.snapshot().store();
 
-        let build_versions = |entity: &crate::storage::UnifiedEntity| -> Option<_> {
-            if entity.xmax != 0 || entity.branch_version().is_some() {
-                return None;
-            }
-            let row = entity.data.as_row()?;
-            let filter_val = row_col_val(row, &plan.expected_row_schema, plan.pk_col_idx)?;
-            if !crate::runtime::join_filter::compare_runtime_values(
-                filter_val,
-                coerced_pk.as_ref(),
-                CompareOp::Eq,
-            ) {
-                return None;
-            }
-            let mut next = entity.clone();
-            let next_row = match &mut next.data {
-                EntityData::Row(r) => r,
-                _ => return None,
-            };
-            if let Some(mut named) = next_row.named.take() {
-                if named.len() != plan.expected_row_schema.len()
-                    || plan
+        let build_next =
+            |entity: &crate::storage::UnifiedEntity| -> Option<crate::storage::UnifiedEntity> {
+                if entity.xmax != 0 || entity.branch_version().is_some() {
+                    return None;
+                }
+                let row = entity.data.as_row()?;
+                let filter_val = row_col_val(row, &plan.expected_row_schema, plan.pk_col_idx)?;
+                if !crate::runtime::join_filter::compare_runtime_values(
+                    filter_val,
+                    coerced_pk.as_ref(),
+                    CompareOp::Eq,
+                ) {
+                    return None;
+                }
+                let mut next = entity.clone();
+                let next_row = match &mut next.data {
+                    EntityData::Row(r) => r,
+                    _ => return None,
+                };
+                if let Some(mut named) = next_row.named.take() {
+                    if named.len() != plan.expected_row_schema.len()
+                        || plan
+                            .expected_row_schema
+                            .iter()
+                            .any(|c| !named.contains_key(c))
+                    {
+                        return None;
+                    }
+                    next_row.columns = plan
                         .expected_row_schema
                         .iter()
-                        .any(|c| !named.contains_key(c))
-                {
+                        .map(|c| named.remove(c).expect("validated schema column"))
+                        .collect();
+                    next_row.schema = Some(Arc::clone(&plan.expected_row_schema));
+                } else if next_row.columns.len() != plan.expected_row_schema.len() {
                     return None;
                 }
-                next_row.columns = plan
-                    .expected_row_schema
-                    .iter()
-                    .map(|c| named.remove(c).expect("validated schema column"))
-                    .collect();
-                next_row.schema = Some(Arc::clone(&plan.expected_row_schema));
-            } else if next_row.columns.len() != plan.expected_row_schema.len() {
-                return None;
-            }
-            for assign in &plan.assignments {
-                let computed = match &assign.rhs {
-                    FastUpdateRhs::Param(pi) => {
-                        let raw = params.get(*pi)?;
-                        coerce_point_param(raw, assign.col_type)?.into_owned()
-                    }
-                    FastUpdateRhs::Literal(v) => {
-                        coerce_point_param(v, assign.col_type)?.into_owned()
-                    }
-                    FastUpdateRhs::ColAddDelta {
-                        col_slot,
-                        delta_param,
-                        delta_lit,
-                        subtract,
-                    } => {
-                        let delta: i64 = match delta_param {
-                            Some(pi) => match params.get(*pi)? {
-                                Value::Integer(d) => *d,
-                                Value::BigInt(d) => *d,
-                                _ => return None,
-                            },
-                            None => *delta_lit,
-                        };
-                        let signed_delta = if *subtract {
-                            delta.checked_neg()?
-                        } else {
-                            delta
-                        };
-                        match row_col_val(row, &plan.expected_row_schema, *col_slot)? {
-                            Value::BigInt(v) => Value::BigInt(v.checked_add(signed_delta)?),
-                            Value::Integer(v) => Value::Integer(v.checked_add(signed_delta)?),
-                            _ => return None,
+                for assign in &plan.assignments {
+                    let computed = match &assign.rhs {
+                        FastUpdateRhs::Param(pi) => {
+                            let raw = params.get(*pi)?;
+                            coerce_point_param(raw, assign.col_type)?.into_owned()
                         }
+                        FastUpdateRhs::Literal(v) => {
+                            coerce_point_param(v, assign.col_type)?.into_owned()
+                        }
+                        FastUpdateRhs::ColAddDelta {
+                            col_slot,
+                            delta_param,
+                            delta_lit,
+                            subtract,
+                        } => {
+                            let delta: i64 = match delta_param {
+                                Some(pi) => match params.get(*pi)? {
+                                    Value::Integer(d) => *d,
+                                    Value::BigInt(d) => *d,
+                                    _ => return None,
+                                },
+                                None => *delta_lit,
+                            };
+                            let signed_delta = if *subtract {
+                                delta.checked_neg()?
+                            } else {
+                                delta
+                            };
+                            match row_col_val(row, &plan.expected_row_schema, *col_slot)? {
+                                Value::BigInt(v) => Value::BigInt(v.checked_add(signed_delta)?),
+                                Value::Integer(v) => Value::Integer(v.checked_add(signed_delta)?),
+                                _ => return None,
+                            }
+                        }
+                    };
+                    if matches!(computed, Value::Null) && !assign.nullable {
+                        return None;
                     }
-                };
-                if matches!(computed, Value::Null) && !assign.nullable {
-                    return None;
+                    *next_row.columns.get_mut(assign.col_slot)? = computed;
                 }
-                *next_row.columns.get_mut(assign.col_slot)? = computed;
-            }
-            Some((entity.clone(), next))
-        };
-        let (mut old_version, mut new_version) = match plan.manager.get_with(old_id, build_versions)
-        {
-            Some(pair) => pair?,
-            None => {
-                let cold = plan.manager.try_get(old_id, usize::MAX).ok().flatten()?;
-                build_versions(&cold)?
-            }
-        };
+                Some(next)
+            };
+        let (mut old_version, mut new_version, cold_old_hint) =
+            match plan.manager.get_with(old_id, |entity| {
+                build_next(entity).map(|next| (entity.clone(), next))
+            }) {
+                Some(pair) => {
+                    let (old, next) = pair?;
+                    (old, next, None)
+                }
+                None => {
+                    let (cold_entity, cold_meta, cold_rev) = match cached_cold {
+                        Some((id, entity, meta, rev))
+                            if id == old_id && plan.manager.is_cold_unchanged(old_id, rev) =>
+                        {
+                            (entity, meta, rev)
+                        }
+                        _ => plan
+                            .manager
+                            .try_get_cold_with_metadata(old_id, usize::MAX)
+                            .ok()
+                            .flatten()?,
+                    };
+                    let next = build_next(&cold_entity)?;
+                    (cold_entity, next, Some((cold_meta, cold_rev)))
+                }
+            };
 
         let xid = snap_mgr.begin_in(&plan.table);
         let new_id = store.next_entity_id();
@@ -3600,16 +3721,32 @@ impl RedDBRuntime {
         new_version.set_xmax(0);
         new_version.set_logical_id(logical_id);
 
+        // Extract only the unmodified secondary-index column values (if any)
+        // before moving `new_version` into the segment/WAL installer.
+        let secondary_fields: Vec<(String, Value)> = if plan.unmodified_secondary_cols.is_empty() {
+            Vec::new()
+        } else {
+            let mut fields = Vec::with_capacity(plan.unmodified_secondary_cols.len());
+            let new_row = new_version.data.as_row()?;
+            for (col_name, col_slot) in &plan.unmodified_secondary_cols {
+                if let Some(val) = new_row.columns.get(*col_slot) {
+                    fields.push((col_name.clone(), val.clone()));
+                }
+            }
+            fields
+        };
+
         // Install into SegmentManager & enqueue into WAL under `vault_publication_lock`,
         // then IMMEDIATELY drop `vault_publication_lock` BEFORE waiting on `fdatasync`
         // so concurrent writers coalesce into `XLogFlushPipelined` (`M-14`).
         let persist_res = {
             let publication = store.vault_publication_lock.lock();
-            match store.install_versioned_table_row_update_enqueued(
+            match store.install_versioned_table_row_update_enqueued_with_cold_hint(
                 &plan.table,
                 old_version,
                 new_version,
                 None,
+                cold_old_hint,
             ) {
                 Ok(Some((mut pending, actions))) => {
                     drop(publication);
@@ -3640,9 +3777,25 @@ impl RedDBRuntime {
             let _ = plan
                 .pk_hash_index
                 .insert_for_update(pk_key.as_bytes(), new_id);
+            if !secondary_fields.is_empty() {
+                let _ = idx_store.insert_unmodified_secondary_version(
+                    &plan.table,
+                    &plan.pk_index_name,
+                    new_id,
+                    &secondary_fields,
+                );
+            }
             snap_mgr.commit(xid);
             plan.pk_hash_index
                 .remove_for_update(pk_key.as_bytes(), old_id);
+            if !secondary_fields.is_empty() {
+                let _ = idx_store.remove_unmodified_secondary_version(
+                    &plan.table,
+                    &plan.pk_index_name,
+                    old_id,
+                    &secondary_fields,
+                );
+            }
         }
         drop(topology_guard);
 

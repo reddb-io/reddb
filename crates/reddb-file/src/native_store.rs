@@ -357,6 +357,26 @@ pub fn decode_native_entity_record_frame(
     decode_record_body(data, pos, reference_names).map(Some)
 }
 
+/// Decode a shared-vocabulary leaf cell directly from its borrowed
+/// `[varu32(names_len)][names...]` vocabulary slice and post-header body slice,
+/// matching `decode_native_entity_record_frame` on the expanded `RER2` bytes
+/// without allocating or copying a `Vec<u8>`.
+pub fn decode_native_entity_record_body_with_vocab<'a>(
+    names_with_len: &'a [u8],
+    body: &'a [u8],
+) -> RdbFileResult<NativeEntityRecordFrame<'a>> {
+    let mut pos = 0usize;
+    let len =
+        read_native_varu32(names_with_len, &mut pos, "truncated reference vocabulary")? as usize;
+    if len == 0 || len > u16::MAX as usize || pos.checked_add(len) != Some(names_with_len.len()) {
+        return Err(RdbFileError::InvalidOperation(
+            "invalid reference vocabulary size".into(),
+        ));
+    }
+    let reference_names = &names_with_len[pos..];
+    decode_record_body(body, 0, reference_names)
+}
+
 fn decode_record_body<'a>(
     data: &'a [u8],
     mut pos: usize,

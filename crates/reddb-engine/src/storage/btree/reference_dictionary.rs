@@ -204,6 +204,28 @@ pub(super) fn expand(
     Ok(out)
 }
 
+/// Borrow the leaf vocabulary (`[varu32(len)][names...]`) and record body
+/// (`&value[3..]`) straight from a pinned leaf page without allocating or
+/// copying, preserving the exact expanded-length read-budget guard (`B-35c`).
+pub(super) fn borrowed_parts<'a>(
+    page: &'a Page,
+    value: &'a [u8],
+    limit: usize,
+) -> BTreeResult<(&'a [u8], &'a [u8])> {
+    let offset = value.get(1..3).ok_or_else(corrupt)?;
+    let at = u16::from_le_bytes([offset[0], offset[1]]);
+    let (_, names) = entry(page, usize::from(at))?;
+    let size = 4 + names.len() + value.len() - 3;
+    if size > limit {
+        return Err(value_layout::ValueLayoutError::ReadLimitExceeded {
+            required_bytes: size,
+            limit_bytes: limit,
+        }
+        .into());
+    }
+    Ok((names, &value[3..]))
+}
+
 pub(super) fn shared(stored: &[u8]) -> bool {
     stored.first() == Some(&BTREE_REFERENCE_VOCABULARY)
 }

@@ -523,6 +523,69 @@ impl<P: PageStore> BTreeCursor<P> {
         Ok(Some(read_leaf_cell(&page, self.position)?.0))
     }
 
+    /// Peek the current key as a fixed-size byte array without allocating a `Vec<u8>`.
+    /// Returns `Ok(None)` at EOF, `Ok(Some(Some(bytes)))` if the key has length `N`,
+    /// or `Ok(Some(None))` if a key exists with a different length.
+    pub fn peek_fixed_key<const N: usize>(&mut self) -> BTreeResult<Option<Option<[u8; N]>>> {
+        if self.immutable {
+            if !self.prepare_immutable_leaf()? {
+                return Ok(None);
+            }
+            let page = self.immutable_leaf.as_ref().expect("loaded immutable leaf");
+            let key = read_leaf_cell_borrowed(page, self.position)?.0;
+            return Ok(Some(key.try_into().ok()));
+        }
+        let Some(page) = self.prepare_next_leaf()? else {
+            return Ok(None);
+        };
+        let key = read_leaf_cell_borrowed(&page, self.position)?.0;
+        Ok(Some(key.try_into().ok()))
+    }
+
+    /// Visit the next leaf entry while borrowing its key and inline/shared-vocab
+    /// payload directly from the pinned leaf page, avoiding per-row `Vec<u8>`
+    /// allocations during streaming scans (`B-35c`).
+    pub fn visit_next_borrowed<R>(
+        &mut self,
+        limit_bytes: usize,
+        visit: impl FnOnce(&[u8], BorrowedLeafValue<'_>) -> R,
+    ) -> BTreeResult<Option<R>> {
+        if self.immutable {
+            if !self.prepare_immutable_leaf()? {
+                return Ok(None);
+            }
+            let page = self.immutable_leaf.as_ref().expect("loaded immutable leaf");
+            if !self.prefetched_next && self.position >= usize::from(page.cell_count()) / 2 {
+                let next = read_next_leaf(page);
+                if next != 0 {
+                    self.pager.prefetch_hint(next);
+                }
+                self.prefetched_next = true;
+            }
+            let (key, stored) = read_leaf_cell_borrowed(page, self.position)?;
+            let val = borrow_leaf_value(self.pager.as_ref(), page, stored, limit_bytes)?;
+            let result = visit(key, val);
+            self.position += 1;
+            return Ok(Some(result));
+        }
+        let Some(page) = self.prepare_next_leaf()? else {
+            return Ok(None);
+        };
+        let cell_count = page.cell_count() as usize;
+        if !self.prefetched_next && self.position >= cell_count / 2 && cell_count > 0 {
+            let next_leaf = read_next_leaf(&page);
+            if next_leaf != 0 {
+                self.pager.prefetch_hint(next_leaf);
+            }
+            self.prefetched_next = true;
+        }
+        let (key, stored) = read_leaf_cell_borrowed(&page, self.position)?;
+        let val = borrow_leaf_value(self.pager.as_ref(), &page, stored, limit_bytes)?;
+        let result = visit(key, val);
+        self.position += 1;
+        Ok(Some(result))
+    }
+
     /// Trusted leaf boundary for an immutable published cursor positioned at the
     /// next record: returns `(leaf_page_id, leaf_cell_count, slot_index)`.
     /// Returns `Ok(None)` at EOF or on non-immutable cursors.
@@ -742,6 +805,157 @@ pub struct BTree<P: PageStore> {
     /// public mutators call each other (`upsert` -> `insert`, the bulk
     /// paths -> `insert_encoded`). Readers do not take it.
     writer: parking_lot::ReentrantMutex<()>,
+}
+
+impl<P: PageStore> BTree<P> {
+    /// Walk every leaf page of an immutable published tree directly through
+    /// [`PageStore::with_read_page`], caching each leaf's shared reference
+    /// vocabulary once per leaf and avoiding per-leaf 16 KiB `Page` copies,
+    /// 256 KiB ring-buffer self-eviction, and per-row cursor dispatch (`B-35c`).
+    ///
+    /// Overflow-pointer cells are deferred until the leaf's `PageCache` borrow
+    /// releases so nested cache shard locks can never occur.
+    pub fn visit_all_borrowed_records(
+        &self,
+        limit_bytes: usize,
+        mut visit: impl FnMut(&[u8], BorrowedLeafValue<'_>) -> BTreeResult<bool>,
+    ) -> BTreeResult<bool> {
+        let mut leaf_id = self.cursor_first()?.leaf_page_id;
+        let mut prev_high_key: Option<Vec<u8>> = None;
+        let mut keep_going = true;
+        while leaf_id != 0 && keep_going {
+            let (next_leaf, leaf_high, overflow_keys) = self.pager.with_read_page(
+                leaf_id,
+                |page| -> BTreeResult<(u32, Option<Vec<u8>>, Vec<Vec<u8>>)> {
+                    if page.page_type()? != PageType::BTreeLeaf {
+                        return Err(BTreeError::Corrupted(
+                            "cursor reached a non-leaf page".into(),
+                        ));
+                    }
+                    let next_leaf = read_next_leaf(page);
+                    if next_leaf != 0 {
+                        self.pager.prefetch_hint(next_leaf);
+                    }
+                    let cell_count = usize::from(page.cell_count());
+                    if cell_count == 0 {
+                        return Ok((next_leaf, None, Vec::new()));
+                    }
+                    let first_key = read_leaf_cell_borrowed(page, 0)?.0;
+                    if prev_high_key
+                        .as_ref()
+                        .is_some_and(|prev| first_key <= prev.as_slice())
+                    {
+                        return Err(BTreeError::Corrupted(
+                            "leaf chain does not advance its key range".into(),
+                        ));
+                    }
+                    let mut last_dict: Option<(u16, &[u8])> = None;
+                    let mut overflow_keys = Vec::new();
+                    for slot in 0..cell_count {
+                        let (key, stored) = read_leaf_cell_borrowed(page, slot)?;
+                        if reference_dictionary::shared(stored) {
+                            let offset = stored.get(1..3).ok_or_else(|| {
+                                BTreeError::Corrupted("invalid leaf reference vocabulary".into())
+                            })?;
+                            let at = u16::from_le_bytes([offset[0], offset[1]]);
+                            let names = match last_dict {
+                                Some((cached_at, cached_names)) if cached_at == at => cached_names,
+                                _ => {
+                                    let (n, _) = reference_dictionary::borrowed_parts(
+                                        page,
+                                        stored,
+                                        limit_bytes,
+                                    )?;
+                                    last_dict = Some((at, n));
+                                    n
+                                }
+                            };
+                            let size = 4 + names.len() + stored.len() - 3;
+                            if size > limit_bytes {
+                                return Err(value_layout::ValueLayoutError::ReadLimitExceeded {
+                                    required_bytes: size,
+                                    limit_bytes,
+                                }
+                                .into());
+                            }
+                            if !visit(
+                                key,
+                                BorrowedLeafValue::SharedVocab {
+                                    names_with_len: names,
+                                    body: &stored[3..],
+                                },
+                            )? {
+                                keep_going = false;
+                                break;
+                            }
+                        } else {
+                            match reddb_file::decode_btree_value_cell(stored)
+                                .map_err(value_layout::ValueLayoutError::from)?
+                            {
+                                reddb_file::BTreeValueCell::Inline {
+                                    is_compressed: false,
+                                    payload,
+                                } => {
+                                    if payload.len() > limit_bytes {
+                                        return Err(
+                                            value_layout::ValueLayoutError::ReadLimitExceeded {
+                                                required_bytes: payload.len(),
+                                                limit_bytes,
+                                            }
+                                            .into(),
+                                        );
+                                    }
+                                    if !visit(key, BorrowedLeafValue::Raw(payload))? {
+                                        keep_going = false;
+                                        break;
+                                    }
+                                }
+                                reddb_file::BTreeValueCell::Inline {
+                                    is_compressed: true,
+                                    ..
+                                } => {
+                                    let owned = value_layout::decode_with_budget(
+                                        self.pager.as_ref(),
+                                        stored,
+                                        limit_bytes,
+                                    )?;
+                                    if !visit(key, BorrowedLeafValue::Owned(owned))? {
+                                        keep_going = false;
+                                        break;
+                                    }
+                                }
+                                reddb_file::BTreeValueCell::Pointer { .. } => {
+                                    overflow_keys.push(key.to_vec());
+                                }
+                            }
+                        }
+                    }
+                    let leaf_high = if keep_going && next_leaf != 0 {
+                        leaf_high_key(page)?
+                    } else {
+                        None
+                    };
+                    Ok((next_leaf, leaf_high, overflow_keys))
+                },
+            )??;
+            for key in overflow_keys {
+                if !keep_going {
+                    break;
+                }
+                if let Some(owned) = self.get_with_budget(&key, limit_bytes)? {
+                    if !visit(&key, BorrowedLeafValue::Owned(owned))? {
+                        keep_going = false;
+                        break;
+                    }
+                }
+            }
+            if let Some(high) = leaf_high {
+                prev_high_key = Some(high);
+            }
+            leaf_id = next_leaf;
+        }
+        Ok(keep_going)
+    }
 }
 
 #[path = "btree/impl.rs"]
@@ -1027,6 +1241,51 @@ fn read_leaf_cell(page: &Page, index: usize) -> BTreeResult<(Vec<u8>, Vec<u8>)> 
         value.to_vec()
     };
     Ok((key.to_vec(), value))
+}
+
+/// Leaf cell payload yielded by [`BTreeCursor::visit_next_borrowed`].
+pub enum BorrowedLeafValue<'a> {
+    Raw(&'a [u8]),
+    SharedVocab {
+        names_with_len: &'a [u8],
+        body: &'a [u8],
+    },
+    Owned(Vec<u8>),
+}
+
+fn borrow_leaf_value<'a, P: PageStore>(
+    pager: &P,
+    page: &'a Page,
+    stored: &'a [u8],
+    limit: usize,
+) -> BTreeResult<BorrowedLeafValue<'a>> {
+    if reference_dictionary::shared(stored) {
+        let (names_with_len, body) = reference_dictionary::borrowed_parts(page, stored, limit)?;
+        return Ok(BorrowedLeafValue::SharedVocab {
+            names_with_len,
+            body,
+        });
+    }
+    match reddb_file::decode_btree_value_cell(stored)
+        .map_err(value_layout::ValueLayoutError::from)?
+    {
+        reddb_file::BTreeValueCell::Inline {
+            is_compressed: false,
+            payload,
+        } => {
+            if payload.len() > limit {
+                return Err(value_layout::ValueLayoutError::ReadLimitExceeded {
+                    required_bytes: payload.len(),
+                    limit_bytes: limit,
+                }
+                .into());
+            }
+            Ok(BorrowedLeafValue::Raw(payload))
+        }
+        _ => Ok(BorrowedLeafValue::Owned(value_layout::decode_with_budget(
+            pager, stored, limit,
+        )?)),
+    }
 }
 
 fn decode_leaf_value<P: PageStore>(
