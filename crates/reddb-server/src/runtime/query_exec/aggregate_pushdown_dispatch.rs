@@ -130,36 +130,158 @@ pub(super) fn try_execute_pushdown_aggregate(
     let mut planner = AggregateQueryPlanner::new(&ast, groups_max).map_err(planner_error)?;
     let mut agg_inputs = Vec::with_capacity(input_kinds.len());
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
-    crate::runtime::function_budget::try_scan_result(
-        |visit| manager.try_scan_for_each(snapshot.as_ref(), usize::MAX, visit),
-        |entity| {
-            if !db.entity_visible_at_read(table_name, entity) {
-                return Ok(true);
-            }
-            if let Some(f) = compiled_filter.as_ref() {
-                if f.try_evaluate(entity)? != CompiledEntityFilterDecision::Match {
-                    return Ok(true);
+
+    // Stage 2 Elastic Journal-Repaired Narrow SQL Projection (`M-14`):
+    // Accelerates repeated unfiltered backed pushdown aggregates (e.g., MIN/MAX,
+    // COUNT(col), OFFSET/LIMIT shapes) with exact `i64`/`f64`/`NULL` parity.
+    let mut elastic_handled = false;
+    if manager.has_backing()
+        && compiled_filter.is_none()
+        && !db.collection_has_timed_visibility(table_name)
+        && !crate::runtime::masking::active_table_has_masking(table_name)
+    {
+        if let Some(rt) = db.runtime.get().and_then(|weak| weak.upgrade()) {
+            if !rt.is_rls_enabled(table_name) {
+                fn row_col_name(kind: &EntityFieldKind) -> Option<&str> {
+                    match kind {
+                        EntityFieldKind::RowField(name) => Some(name.as_str()),
+                        EntityFieldKind::RowFieldFast { name, .. } => Some(name.as_str()),
+                        _ => None,
+                    }
+                }
+                let schema_cols = manager.column_schema();
+                let col_idx = |name: &str| -> Option<usize> {
+                    schema_cols
+                        .as_ref()
+                        .and_then(|cols| cols.iter().position(|c| c == name))
+                };
+                if let Some(g_name) = row_col_name(&group_kind) {
+                    // Deduplicate projected value columns so queries like
+                    // `COUNT(x), MIN(x), MAX(x), SUM(x)` share one slot and hit
+                    // the same cached projection generation as `SUM(x)`.
+                    let mut agg_names: Vec<&str> = Vec::with_capacity(input_kinds.len());
+                    let mut agg_indices: Vec<Option<usize>> = Vec::with_capacity(input_kinds.len());
+                    let mut input_to_slot: Vec<usize> = Vec::with_capacity(input_kinds.len());
+                    let mut all_row_cols = true;
+                    for kind in &input_kinds {
+                        if let Some(name) = row_col_name(kind) {
+                            if let Some(existing) = agg_names.iter().position(|&n| n == name) {
+                                input_to_slot.push(existing);
+                            } else {
+                                input_to_slot.push(agg_names.len());
+                                agg_names.push(name);
+                                agg_indices.push(col_idx(name));
+                            }
+                        } else {
+                            all_row_cols = false;
+                            break;
+                        }
+                    }
+                    if all_row_cols
+                        && agg_names.len()
+                            <= crate::storage::elastic_projection::MAX_ELASTIC_AGG_SLOTS
+                    {
+                        let proj_cache =
+                            Arc::clone(&rt.inner.memory_accounting).elastic_sql_projections();
+                        let req = crate::storage::elastic_projection::ElasticProjectionRequest {
+                            collection: table_name,
+                            group_col_name: g_name,
+                            group_col_idx: col_idx(g_name),
+                            agg_col_names: &agg_names,
+                            agg_col_indices: &agg_indices,
+                            schema_fingerprint:
+                                crate::storage::elastic_projection::schema_fingerprint(
+                                    schema_cols.as_deref().map(|cols| cols.as_slice()),
+                                ),
+                            ddl_epoch: rt.ddl_epoch(),
+                        };
+                        let budget_active = crate::runtime::function_budget::active();
+                        if budget_active {
+                            crate::runtime::function_budget::charge(0)?;
+                        }
+                        let cancel =
+                            crate::runtime::query_budget::QueryCancellationHandle::capture();
+                        let mut scanned = 0u32;
+                        let mut elastic_planner =
+                            AggregateQueryPlanner::new(&ast, groups_max).map_err(planner_error)?;
+                        if matches!(
+                            proj_cache.try_scan_projected(
+                                &manager,
+                                snapshot.as_ref(),
+                                &req,
+                                |row| {
+                                    if budget_active {
+                                        crate::runtime::function_budget::charge(1)?;
+                                    }
+                                    if cancel.is_active() && (scanned & 255) == 0 {
+                                        cancel.check()?;
+                                    }
+                                    scanned = scanned.wrapping_add(1);
+                                    let group_key = match row.group_value {
+                                        reddb_file::native_value::BorrowedGroupValue::Null => Value::Null,
+                                        reddb_file::native_value::BorrowedGroupValue::Bool(b) => Value::Boolean(b),
+                                        reddb_file::native_value::BorrowedGroupValue::Int(n) => Value::Integer(n),
+                                        reddb_file::native_value::BorrowedGroupValue::BigInt(n) => Value::BigInt(n),
+                                        reddb_file::native_value::BorrowedGroupValue::UInt(u) => Value::UnsignedInteger(u),
+                                        reddb_file::native_value::BorrowedGroupValue::Text(s) => Value::Text(Arc::from(s)),
+                                        _ => return Ok(false),
+                                    };
+                                    agg_inputs.clear();
+                                    for &slot in &input_to_slot {
+                                        agg_inputs.push(row.raw.agg_as_value(slot));
+                                    }
+                                    elastic_planner
+                                        .push_inputs(group_key, &agg_inputs)
+                                        .map_err(planner_error)?;
+                                    Ok(true)
+                                },
+                            )?,
+                            crate::storage::elastic_projection::ElasticProjectionScanOutcome::Handled(())
+                        ) {
+                            if budget_active {
+                                crate::runtime::function_budget::charge(0)?;
+                            }
+                            planner = elastic_planner;
+                            elastic_handled = true;
+                        }
+                    }
                 }
             }
-            // A row without the column holds NULL in it: the NULL group.
-            let group_key = match resolve_kind(&group_kind, entity) {
-                Some(v) => v.into_owned(),
-                None => Value::Null,
-            };
-            agg_inputs.clear();
-            for kind in &input_kinds {
-                let value = match resolve_kind(kind, entity) {
+        }
+    }
+
+    if !elastic_handled {
+        crate::runtime::function_budget::try_scan_result(
+            |visit| manager.try_scan_for_each(snapshot.as_ref(), usize::MAX, visit),
+            |entity| {
+                if !db.entity_visible_at_read(table_name, entity) {
+                    return Ok(true);
+                }
+                if let Some(f) = compiled_filter.as_ref() {
+                    if f.try_evaluate(entity)? != CompiledEntityFilterDecision::Match {
+                        return Ok(true);
+                    }
+                }
+                // A row without the column holds NULL in it: the NULL group.
+                let group_key = match resolve_kind(&group_kind, entity) {
                     Some(v) => v.into_owned(),
                     None => Value::Null,
                 };
-                agg_inputs.push(value);
-            }
-            planner
-                .push_inputs(group_key, &agg_inputs)
-                .map_err(planner_error)?;
-            Ok(true)
-        },
-    )?;
+                agg_inputs.clear();
+                for kind in &input_kinds {
+                    let value = match resolve_kind(kind, entity) {
+                        Some(v) => v.into_owned(),
+                        None => Value::Null,
+                    };
+                    agg_inputs.push(value);
+                }
+                planner
+                    .push_inputs(group_key, &agg_inputs)
+                    .map_err(planner_error)?;
+                Ok(true)
+            },
+        )?;
+    }
 
     // ── Project planner output back into UnifiedRecord ──────────
     let mut columns: Vec<String> = Vec::with_capacity(1 + ast.aggregates.len());

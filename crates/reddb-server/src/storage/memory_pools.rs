@@ -25,7 +25,7 @@
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Once;
+use std::sync::{Arc, Once, OnceLock};
 
 /// Per-thread batched accounting slack (`1 MiB`, `Wave 5F-A / M-12B`).
 ///
@@ -514,6 +514,15 @@ pub struct MemoryAccounting {
     pressure_bytes_reclaimed: PaddedAtomicU64,
     high_water_bytes: PaddedAtomicU64,
     ledger_flushes_total: PaddedAtomicU64,
+    // Owned disposable elastic acceleration bytes (live + free + retired/pinned
+    // tiles + auxiliary metadata/scratch). Charged before allocation, released
+    // exactly once, and never overwritten by sampled storage refreshes (`M-14` S3).
+    elastic_accel_bytes: PaddedAtomicU64,
+    // Lazily initialized unified disposable `64 KiB` slab pool and SQL
+    // projection accelerator, linked back via `Weak<MemoryAccounting>` (acyclic).
+    elastic_slab_pool: OnceLock<Arc<crate::storage::elastic_slab::ElasticSlabPool>>,
+    elastic_sql_projections:
+        OnceLock<Arc<crate::storage::elastic_projection::ElasticSqlProjectionCache>>,
     // Sampled storage plus outstanding mutation growth. This short ledger lock
     // never covers sampling or storage access: read callbacks can admit output
     // while a sampler waits for their segment lock without an ABBA deadlock.
@@ -558,6 +567,9 @@ impl MemoryAccounting {
             pressure_bytes_reclaimed: PaddedAtomicU64::new(0),
             high_water_bytes: PaddedAtomicU64::new(0),
             ledger_flushes_total: PaddedAtomicU64::new(0),
+            elastic_accel_bytes: PaddedAtomicU64::new(0),
+            elastic_slab_pool: OnceLock::new(),
+            elastic_sql_projections: OnceLock::new(),
             admission_non_query_bytes: parking_lot::Mutex::new(0),
         }
     }
@@ -668,7 +680,8 @@ impl MemoryAccounting {
 
     /// Atomically attempt to charge `bytes` to `pool` using elastic borrowing
     /// from idle sibling pools while strictly maintaining
-    /// `Σ(used) ≤ budget - elastic_reserve_bytes`.
+    /// `Σ(used) ≤ budget - elastic_reserve_bytes` and respecting outstanding
+    /// admission reservations and owned elastic acceleration bytes.
     pub fn try_borrow_elastic(&self, pool: MemoryPool, bytes: u64) -> bool {
         if bytes == 0 {
             return true;
@@ -676,7 +689,7 @@ impl MemoryAccounting {
         if self.elastic_borrowing_paused() {
             return false;
         }
-        let _guard = self.admission_non_query_bytes.lock();
+        let non_query = self.admission_non_query_bytes.lock();
         let usable_global = self
             .budget
             .resolved_bytes
@@ -687,7 +700,11 @@ impl MemoryAccounting {
         if projected_pool > self.elastic_ceiling_bytes(pool) {
             return false;
         }
-        let Some(projected_total) = self.total_used_bytes().checked_add(bytes) else {
+        let Some(committed) = self.committed_bytes_locked(*non_query) else {
+            return false;
+        };
+        let baseline = self.total_used_bytes().max(committed);
+        let Some(projected_total) = baseline.checked_add(bytes) else {
             return false;
         };
         if projected_total > usable_global {
@@ -696,6 +713,158 @@ impl MemoryAccounting {
         self.charge(pool, bytes);
         self.observe_total_used(projected_total);
         true
+    }
+
+    /// Live owned bytes charged to disposable elastic accelerators (slab tiles,
+    /// free-list slabs, retired/pinned tiles, metadata, and scratch).
+    #[inline]
+    pub fn elastic_accel_bytes(&self) -> u64 {
+        self.elastic_accel_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Lazily-initialized unified disposable `64 KiB` elastic slab pool bound to
+    /// this accounting instance via a non-owning `Weak` reference.
+    pub fn elastic_slab_pool(
+        self: &Arc<Self>,
+    ) -> Arc<crate::storage::elastic_slab::ElasticSlabPool> {
+        Arc::clone(
+            self.elastic_slab_pool
+                .get_or_init(|| Arc::new(crate::storage::elastic_slab::ElasticSlabPool::new(self))),
+        )
+    }
+
+    /// Lazily-initialized journal-repaired narrow SQL projection cache backed
+    /// by [`Self::elastic_slab_pool`].
+    pub fn elastic_sql_projections(
+        self: &Arc<Self>,
+    ) -> Arc<crate::storage::elastic_projection::ElasticSqlProjectionCache> {
+        Arc::clone(self.elastic_sql_projections.get_or_init(|| {
+            Arc::new(
+                crate::storage::elastic_projection::ElasticSqlProjectionCache::new(
+                    self.elastic_slab_pool(),
+                ),
+            )
+        }))
+    }
+
+    /// Atomically reserve `bytes` of owned disposable elastic acceleration
+    /// memory strictly BEFORE allocation, under the authoritative admission
+    /// ledger lock without re-acquiring it.
+    ///
+    /// Enforces:
+    /// - Elastic borrowing is active and not paused by the governor.
+    /// - `elastic_accel_bytes + bytes <= cap_bytes`.
+    /// - Total committed + sampled bytes + `bytes` stays strictly within
+    ///   `budget - elastic_reserve_bytes`.
+    /// - Every sibling pool's guaranteed floor remains protected.
+    pub(crate) fn try_reserve_elastic_accel(&self, bytes: u64, cap_bytes: u64) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        if cap_bytes == 0 || self.elastic_borrowing_paused() {
+            return false;
+        }
+        let non_query = self.admission_non_query_bytes.lock();
+        let current_accel = self.elastic_accel_bytes.load(Ordering::Relaxed);
+        let Some(projected_accel) = current_accel.checked_add(bytes) else {
+            return false;
+        };
+        if projected_accel > cap_bytes {
+            return false;
+        }
+        let usable_global = self
+            .budget
+            .resolved_bytes
+            .saturating_sub(self.elastic_reserve_bytes());
+        let Some(committed) = self.committed_bytes_locked(*non_query) else {
+            return false;
+        };
+        let baseline = self.total_used_bytes().max(committed);
+        let Some(projected_total) = baseline.checked_add(bytes) else {
+            return false;
+        };
+        if projected_total > usable_global {
+            return false;
+        }
+        let sibling_floors: u64 = MEMORY_POOLS
+            .iter()
+            .map(|&pool| self.used_bytes(pool).max(self.floor_bytes(pool)))
+            .fold(0, u64::saturating_add);
+        if sibling_floors.saturating_add(projected_accel) > usable_global {
+            return false;
+        }
+        self.elastic_accel_bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.observe_total_used(projected_total);
+        true
+    }
+
+    /// Release `bytes` of owned disposable elastic acceleration memory.
+    /// Charged once before allocation and released strictly once on free/drop.
+    pub(crate) fn release_elastic_accel(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        self.elastic_accel_bytes
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                Some(
+                    used.checked_sub(bytes)
+                        .expect("elastic acceleration credit released once"),
+                )
+            })
+            .expect("elastic acceleration counter update cannot be rejected");
+    }
+
+    /// Snapshot live telemetry from the unified elastic slab pool without
+    /// initializing it when unused.
+    pub fn elastic_slab_pool_stats(
+        &self,
+    ) -> Option<crate::storage::elastic_slab::ElasticSlabPoolStats> {
+        self.elastic_slab_pool.get().map(|pool| pool.stats())
+    }
+
+    /// Snapshot live telemetry from the elastic SQL projection cache without
+    /// initializing it when unused.
+    pub fn elastic_sql_projection_stats(
+        &self,
+    ) -> Option<crate::storage::elastic_projection::ElasticSqlProjectionStats> {
+        self.elastic_sql_projections
+            .get()
+            .map(|cache| cache.stats())
+    }
+
+    /// Apply a live pressure/headroom update to any initialized disposable
+    /// elastic accelerators without initializing them when unused.
+    ///
+    /// When nominal RAM is healthy (`quarters == 4`, `!governor_trim`,
+    /// `!paused`) but Linux cgroup v2 `workingset_refault_file` advanced,
+    /// idle/free `64 KiB` slabs are returned to the OS FIRST before evicting
+    /// any live hot projections.
+    pub(crate) fn shed_elastic_accelerators_under_pressure(
+        &self,
+        quarters: u64,
+        external_usage: Option<(u64, u64)>,
+        governor_trim: bool,
+        file_refault_delta: u64,
+    ) -> u64 {
+        let paused = self.elastic_borrowing_paused();
+        let hard_pressure = governor_trim || paused || quarters < 4;
+        if hard_pressure {
+            if let Some(projections) = self.elastic_sql_projections.get() {
+                projections.shed_under_pressure(quarters, governor_trim || paused);
+            }
+        }
+        let Some(pool) = self.elastic_slab_pool.get() else {
+            return 0;
+        };
+        let reclaimed = if !hard_pressure && file_refault_delta > 0 {
+            pool.shed_free_slabs_on_file_refault()
+        } else {
+            pool.apply_pressure(quarters, external_usage, governor_trim, paused)
+        };
+        if reclaimed > 0 {
+            self.record_pressure_reclamation(reclaimed);
+        }
+        reclaimed
     }
 
     /// Snapshot every pool's nominal share, floor, live usage, borrowed surplus,
@@ -915,19 +1084,32 @@ impl MemoryAccounting {
         }
     }
 
+    /// Non-locking committed-bytes sum called strictly while holding
+    /// `self.admission_non_query_bytes.lock()`. Counts sampled/reserved
+    /// storage (`non_query`), owned `QueryBuffers`, and owned disposable
+    /// `elastic_accel_bytes` exactly once without reacquiring the mutex.
+    #[inline]
+    fn committed_bytes_locked(&self, non_query: u64) -> Option<u64> {
+        non_query
+            .checked_add(self.used_bytes(MemoryPool::QueryBuffers))?
+            .checked_add(self.elastic_accel_bytes.load(Ordering::Relaxed))
+    }
+
     /// Publish a completed storage sample and its still-outstanding mutation
-    /// reservations. The runtime serializes samplers; owned query charges are
-    /// read under this ledger lock and can never be overwritten by a sample.
+    /// reservations. The runtime serializes samplers; owned query buffers and
+    /// owned elastic acceleration reservations are read under this ledger lock
+    /// and can never be overwritten by a sample.
     pub(crate) fn reconcile_non_query_admission(&self, bytes: u64) {
         let mut non_query = self.admission_non_query_bytes.lock();
         *non_query = bytes;
-        self.observe_total_used(bytes.saturating_add(self.used_bytes(MemoryPool::QueryBuffers)));
+        let total = self.committed_bytes_locked(bytes).unwrap_or(u64::MAX);
+        self.observe_total_used(total);
     }
 
     pub(crate) fn try_charge_query_buffer(&self, bytes: u64) -> bool {
         let non_query = self.admission_non_query_bytes.lock();
-        let Some(projected) = non_query
-            .checked_add(self.used_bytes(MemoryPool::QueryBuffers))
+        let Some(projected) = self
+            .committed_bytes_locked(*non_query)
             .and_then(|used| used.checked_add(bytes))
         else {
             return false;
@@ -943,8 +1125,8 @@ impl MemoryAccounting {
     /// Hold growth until a later sample observes its completed publication.
     pub(crate) fn try_reserve_mutation_growth(&self, bytes: u64) -> bool {
         let mut non_query = self.admission_non_query_bytes.lock();
-        let Some(projected) = non_query
-            .checked_add(self.used_bytes(MemoryPool::QueryBuffers))
+        let Some(projected) = self
+            .committed_bytes_locked(*non_query)
             .and_then(|used| used.checked_add(bytes))
         else {
             return false;
@@ -977,12 +1159,13 @@ impl MemoryAccounting {
         self.shares.share_bytes(pool)
     }
 
-    /// Σ(used) across every pool — the number the enforcement slice will gate on.
+    /// Σ(used) across every pool plus owned elastic acceleration bytes — the
+    /// single process total the enforcement slice gates on.
     pub fn total_used_bytes(&self) -> u64 {
-        MEMORY_POOLS
-            .iter()
-            .map(|pool| self.used_bytes(*pool))
-            .fold(0, u64::saturating_add)
+        MEMORY_POOLS.iter().map(|pool| self.used_bytes(*pool)).fold(
+            self.elastic_accel_bytes.load(Ordering::Relaxed),
+            u64::saturating_add,
+        )
     }
 
     /// Σ(shares). Never exceeds the budget.
@@ -1506,5 +1689,49 @@ mod tests {
                 prop_assert!(accounting.total_used_bytes() <= budget);
             }
         }
+    }
+
+    #[test]
+    fn elastic_accel_integrates_exact_once_with_authoritative_admission_ledger() {
+        let acc = MemoryAccounting::new(budget(GIB), DeployProfile::Cluster);
+        let reserve = acc.elastic_reserve_bytes();
+        let usable = GIB - reserve;
+
+        // Reserve 64 MiB for elastic acceleration.
+        assert!(acc.try_reserve_elastic_accel(64 * MIB, 128 * MIB));
+        assert_eq!(acc.elastic_accel_bytes(), 64 * MIB);
+        assert_eq!(acc.total_used_bytes(), 64 * MIB);
+
+        // Storage sample reconciliation NEVER erases owned elastic acceleration
+        // or query buffer reservations.
+        assert!(acc.try_charge_query_buffer(32 * MIB));
+        acc.report(MemoryPool::SegmentArena, 128 * MIB);
+        acc.reconcile_non_query_admission(128 * MIB);
+        assert_eq!(acc.elastic_accel_bytes(), 64 * MIB);
+        assert_eq!(acc.used_bytes(MemoryPool::QueryBuffers), 32 * MIB);
+        assert_eq!(acc.total_used_bytes(), (128 + 32 + 64) * MIB);
+
+        // Mutation growth + query buffer checks see elastic_accel_bytes ONCE:
+        // trying to push total committed past `budget` is rejected.
+        let remaining_to_budget = GIB - (128 + 32 + 64) * MIB;
+        assert!(!acc.try_reserve_mutation_growth(remaining_to_budget + 1));
+        assert!(!acc.try_charge_query_buffer(remaining_to_budget + 1));
+        assert!(acc.try_reserve_mutation_growth(remaining_to_budget));
+        // Now committed == GIB, so further elastic reservation must fail closed.
+        assert!(!acc.try_reserve_elastic_accel(64 * 1024, 128 * MIB));
+
+        // Reset sample to modest usage; elastic borrowing respects usable_global
+        // (never consuming elastic_reserve_bytes) and sibling pool floors.
+        acc.report(MemoryPool::SegmentArena, 0);
+        acc.reconcile_non_query_admission(0);
+        let huge = usable;
+        assert!(!acc.try_reserve_elastic_accel(huge, GIB));
+        assert!(!acc.try_borrow_elastic(MemoryPool::SegmentArena, huge));
+
+        // Exact-once release restores zero balance cleanly.
+        acc.release_elastic_accel(64 * MIB);
+        acc.release_query_buffer(32 * MIB);
+        assert_eq!(acc.elastic_accel_bytes(), 0);
+        assert_eq!(acc.total_used_bytes(), 0);
     }
 }

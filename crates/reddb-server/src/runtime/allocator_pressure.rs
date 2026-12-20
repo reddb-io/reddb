@@ -87,6 +87,7 @@ pub(super) struct AllocatorPressure {
     low_samples: u8,
     retry_checkpoint: Option<Instant>,
     next_proactive_checkpoint: Option<Instant>,
+    last_workingset_refault_file: Option<u64>,
 }
 
 impl AllocatorPressure {
@@ -107,7 +108,13 @@ impl AllocatorPressure {
         }
         runtime.refresh_memory_accounting();
         let external_usage = external.or_else(host_usage);
-        self.adjust_with_pressure(runtime, external_usage, governor_trim);
+        let file_refault_delta = self.sample_file_refault_delta(cgroup_workingset_refault_file());
+        self.adjust_with_pressure_and_refaults(
+            runtime,
+            external_usage,
+            governor_trim,
+            file_refault_delta,
+        );
         let accounting = runtime.memory_accounting();
         let store = runtime.db().store();
         if store.config().resident_memory_bytes_max.is_none()
@@ -196,11 +203,33 @@ impl AllocatorPressure {
         }
     }
 
+    fn sample_file_refault_delta(&mut self, current: Option<u64>) -> u64 {
+        let Some(now_count) = current else {
+            return 0;
+        };
+        let delta = self
+            .last_workingset_refault_file
+            .map_or(0, |prev| now_count.saturating_sub(prev));
+        self.last_workingset_refault_file = Some(now_count);
+        delta
+    }
+
+    #[cfg(test)]
     fn adjust_with_pressure(
         &mut self,
         runtime: &RedDBRuntime,
         external: Option<(u64, u64)>,
         governor_trim: bool,
+    ) {
+        self.adjust_with_pressure_and_refaults(runtime, external, governor_trim, 0);
+    }
+
+    fn adjust_with_pressure_and_refaults(
+        &mut self,
+        runtime: &RedDBRuntime,
+        external: Option<(u64, u64)>,
+        governor_trim: bool,
+        file_refault_delta: u64,
     ) {
         let accounting = runtime.memory_accounting();
         let previous = accounting.working_set_quarters();
@@ -249,6 +278,16 @@ impl AllocatorPressure {
         if vector_sq8_freed > 0 {
             accounting.record_pressure_reclamation(vector_sq8_freed as u64);
         }
+        // Coordinate unified disposable elastic slab pool & SQL projection
+        // caches with memory/governor pressure (and give back free slabs first
+        // on Linux cgroup v2 `workingset_refault_file` thrashing) without
+        // initializing unused pools (`M-14` Stage 3).
+        accounting.shed_elastic_accelerators_under_pressure(
+            quarters,
+            external,
+            governor_trim,
+            file_refault_delta,
+        );
 
         let cache = runtime.result_blob_cache();
         cache.retarget_l1(
@@ -399,8 +438,49 @@ fn release_unused_pages(used: u64, limit: u64) {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn cgroup_workingset_refault_file() -> Option<u64> {
+    let membership = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    workingset_refault_file_at(std::path::Path::new("/sys/fs/cgroup"), &membership)
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn workingset_refault_file_at(root: &std::path::Path, membership: &str) -> Option<u64> {
+    let relative = membership
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))?;
+    let relative = relative.strip_prefix('/')?;
+    if std::path::Path::new(relative)
+        .components()
+        .any(|part| !matches!(part, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    root.join(relative)
+        .ancestors()
+        .take_while(|directory| directory.starts_with(root))
+        .filter_map(read_workingset_refault_file)
+        .max()
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn read_workingset_refault_file(directory: &std::path::Path) -> Option<u64> {
+    let stats = std::fs::read_to_string(directory.join("memory.stat")).ok()?;
+    stats.lines().find_map(|line| {
+        line.strip_prefix("workingset_refault_file ")?
+            .trim()
+            .parse::<u64>()
+            .ok()
+    })
+}
+
 #[cfg(not(target_os = "linux"))]
 fn cgroup_usage() -> Option<(u64, u64)> {
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn cgroup_workingset_refault_file() -> Option<u64> {
     None
 }
 
@@ -614,5 +694,55 @@ mod tests {
             proactive_checkpoint_cooldown(Duration::from_secs(10), 100 * MIB, 99 * MIB),
             Duration::from_secs(60)
         );
+    }
+
+    #[test]
+    fn workingset_refault_file_gives_back_free_elastic_slabs_before_evicting_live_tiles() {
+        let temp = tempfile::tempdir().expect("cgroup refault fixture");
+        let root = temp.path();
+        let own = root.join("user.slice/reddb.service");
+        fs::create_dir_all(&own).expect("membership");
+        fs::write(
+            own.join("memory.stat"),
+            "anon 100\ninactive_file 200\nworkingset_refault_file 42\n",
+        )
+        .expect("memory.stat");
+        assert_eq!(
+            workingset_refault_file_at(root, "0::/user.slice/reddb.service\n"),
+            Some(42)
+        );
+
+        let mut pressure = AllocatorPressure::default();
+        // First sample establishes baseline (0 delta); subsequent increase triggers give-back.
+        assert_eq!(pressure.sample_file_refault_delta(Some(42)), 0);
+        assert_eq!(pressure.sample_file_refault_delta(Some(42)), 0);
+        assert_eq!(pressure.sample_file_refault_delta(Some(57)), 15);
+
+        let dir = tempfile::tempdir().expect("runtime fixture");
+        let options = crate::RedDBOptions::persistent(dir.path().join("refault.rdb"))
+            .with_memory_budget(512 * 1024 * 1024);
+        let mut runtime = RedDBRuntime::with_options(options).expect("runtime");
+        runtime.stop_background_tasks_for_test();
+        let pool = std::sync::Arc::clone(&runtime.inner.memory_accounting).elastic_slab_pool();
+        let tag = crate::storage::elastic_slab::ElasticBoundaryTag::new(
+            crate::storage::elastic_slab::ElasticModelKind::Sql,
+            1,
+        );
+        let live_tile = pool.try_acquire_tile(tag).expect("live tile").freeze();
+        let idle_tile = pool.try_acquire_tile(tag).expect("idle tile").freeze();
+        pool.retire_tile(idle_tile);
+        assert_eq!(pool.stats().free_tiles, 1);
+        assert_eq!(pool.stats().live_tiles, 2);
+
+        // Healthy nominal RAM (20%) + non-zero workingset_refault_file delta:
+        // gives back idle free slab while keeping live tile intact and pool unfrozen.
+        pressure.adjust_with_pressure_and_refaults(&runtime, Some((20, 100)), false, 15);
+        assert_eq!(pool.stats().free_tiles, 0);
+        assert_eq!(pool.stats().live_tiles, 1);
+        assert!(!pool.stats().frozen);
+        assert!(live_tile.len() == crate::storage::elastic_slab::ELASTIC_TILE_BYTES);
+
+        pool.retire_tile(live_tile);
+        pool.drain_all_unpinned();
     }
 }

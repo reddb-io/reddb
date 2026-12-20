@@ -116,6 +116,8 @@ pub mod signed_writes;
 // and the query executor lands in follow-up slices.
 pub mod columnar_projection;
 pub mod doc_bitmap_cache;
+pub mod elastic_projection;
+pub mod elastic_slab;
 pub mod geo_envelope;
 
 // Public surface re-used by the rest of the codebase.
