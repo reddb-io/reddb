@@ -1524,6 +1524,20 @@ impl<'rt> MutationEngine<'rt> {
             .runtime
             .index_store_ref()
             .begin_insert_publication(&collection, current_xid);
+        // When any row carries metadata (e.g. `WITH TTL` / `WITH METADATA` on a
+        // multi-row KV or table insert), capture `bulk_insert` and all per-row
+        // `set_metadata` writes into ONE single WAL commit (`B-59`) instead of
+        // issuing `1 + N` separate WAL `fdatasync`s.
+        let metadata_wal_capture = if any_metadata
+            && !self.store.is_read_only()
+            && !crate::storage::UnifiedStore::deferred_store_wal_capture_active()
+        {
+            let pub_guard = self.store.vault_publication_lock.lock();
+            let capture = crate::storage::unified::store::StoreWalCaptureGuard::begin(None);
+            Some((pub_guard, capture))
+        } else {
+            None
+        };
         // Single lock acquisition for the entire batch.
         let ids = self
             .store
@@ -1564,6 +1578,20 @@ impl<'rt> MutationEngine<'rt> {
                         }
                     }
                 }
+            }
+        }
+
+        if let Some((pub_guard, capture)) = metadata_wal_capture {
+            let captured = capture.finish();
+            let pending = self
+                .store
+                .enqueue_deferred_store_wal_actions(captured)
+                .map_err(|e| RedDBError::Internal(format!("{e:?}")))?;
+            drop(pub_guard);
+            if let Some((mut wal_pending, fallback)) = pending {
+                self.store
+                    .complete_grouped_actions(&mut wal_pending, &fallback)
+                    .map_err(|e| RedDBError::Internal(format!("{e:?}")))?;
             }
         }
 

@@ -1223,9 +1223,11 @@ impl RedDB {
             return Ok(false);
         };
         let _publication = self.store.vault_publication_lock.lock();
+        let snap_fence = self.store.begin_embedded_snapshot_fence();
         let _ = self.ec_consolidate_all();
         let snapshot = self.embedded_snapshot_bytes()?;
         let _ = crate::storage::EmbeddedRdbArtifact::compact_snapshot(path, &snapshot)?;
+        snap_fence.commit_snapshot();
         Ok(true)
     }
 
@@ -1235,9 +1237,11 @@ impl RedDB {
         reason: &'static str,
     ) -> crate::RedDBResult<()> {
         let started = std::time::Instant::now();
+        let snap_fence = self.store.begin_embedded_snapshot_fence();
         let snapshot = self.embedded_snapshot_bytes()?;
         let serialized = std::time::Instant::now();
         let published = crate::storage::EmbeddedRdbArtifact::write_snapshot(path, &snapshot)?;
+        snap_fence.commit_snapshot();
         tracing::debug!(
             target: "reddb::embedded_checkpoint",
             path = %path.display(),
@@ -1289,7 +1293,7 @@ impl RedDB {
         let path = self.path.as_ref()?;
         let artifact = crate::storage::EmbeddedRdbArtifact::open(path).ok()?;
         let payloads = crate::storage::EmbeddedRdbArtifact::read_wal_payloads(&artifact).ok()?;
-        Some(payloads.len() as u64)
+        Some((payloads.len() as u64).saturating_add(self.store.embedded_async_buffered_count()))
     }
 
     /// Walk the registered `vector.turbo` collections and trigger one

@@ -30,6 +30,64 @@ pub(crate) fn create(
     })
 }
 
+/// Insert a multi-row `INSERT INTO <kv> KV (key, value) VALUES ...` batch in a
+/// single `MutationEngine::apply` / `bulk_insert` WAL commit (`B-59`) instead
+/// of issuing one WAL `fdatasync` per row.
+pub(crate) fn create_batch(
+    runtime: &RedDBRuntime,
+    collection: &str,
+    inputs: Vec<CreateKvInput>,
+    need_entities: bool,
+) -> RedDBResult<Vec<CreateEntityOutput>> {
+    if inputs.is_empty() {
+        return Ok(Vec::new());
+    }
+    super::impl_kv::reject_red_config_kv(collection)?;
+    let db = runtime.db();
+    let contract = CollectionContractWriteEnforcer::new(runtime, &db, collection);
+    let vault = db
+        .collection_contract_arc(collection)
+        .is_some_and(|contract| contract.declared_model == CollectionModel::VAULT);
+    if vault {
+        contract.ensure_model(CollectionModel::VAULT)?;
+    } else {
+        contract.ensure_model(CollectionModel::KV)?;
+    }
+    let mut rows = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        let value = if vault {
+            runtime.seal_vault_value(collection, input.value)?
+        } else {
+            input.value
+        };
+        rows.push(super::mutation::MutationRow {
+            fields: vec![
+                ("key".to_string(), Value::text(input.key)),
+                ("value".to_string(), value),
+            ],
+            metadata: input.metadata,
+            node_links: Vec::new(),
+            vector_links: Vec::new(),
+        });
+    }
+    let result = runtime
+        .mutation_engine()
+        .apply(collection.to_string(), rows)?;
+    let store = db.store();
+    Ok(result
+        .ids
+        .into_iter()
+        .map(|id| CreateEntityOutput {
+            id,
+            entity: if need_entities {
+                store.get(collection, id)
+            } else {
+                None
+            },
+        })
+        .collect())
+}
+
 pub(super) fn create_returning_id(
     runtime: &RedDBRuntime,
     input: CreateKvInput,
