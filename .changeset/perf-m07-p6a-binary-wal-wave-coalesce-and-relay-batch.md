@@ -1,5 +1,0 @@
----
-"@reddb-io/cli": patch
----
-
-Accelerate Primary+Replica replication (`M-07` Part 6A) and harden async projection error recovery: introduce `RCB1`-prefixed compact binary `ChangeRecord::encode_compact()` transparently decoded by `ChangeRecord::decode()` (eliminating JSON + 2x hex expansion across Primary outbox, `wal/<seg>`, `logical.wal`, gRPC `StreamWalBidi`, Replica `wal_stage.bin`, and relay segments), add adaptive `has_inflight_primary_outboxes()` wave coalescing (up to 150 us when concurrent writers share a `.rdb` WAL fsync, 0 us for lone writers) + 64-slot channel in `start_wal_stream_sender`, raise Replica relay coalescing ceilings (`64` records / `64 KiB`) and `wal_stage.bin` truncation threshold (`16 MiB`), coalesce Stage-2 `PipelinedReplicaApplier` writes (3 ms / 64 records, 512-slot channel, non-blocking `stage_wal.try_lock()`, lock-free `WAIT FOR LSN` immediate wakeup), and latch background `PrimaryProjectionWorker` I/O errors with `ActiveWalStreamGuard` gating so failed projections always reconcile in exact LSN order.

@@ -2855,7 +2855,7 @@ dependencies = [
 
 [[package]]
 name = "reddb-io"
-version = "1.62.10"
+version = "1.62.11"
 dependencies = [
  "agent-client-protocol-schema",
  "jsonwebtoken",
@@ -2886,7 +2886,7 @@ dependencies = [
 
 [[package]]
 name = "reddb-io-client"
-version = "1.62.10"
+version = "1.62.11"
 dependencies = [
  "async-trait",
  "blake3",
@@ -2918,14 +2918,14 @@ dependencies = [
 
 [[package]]
 name = "reddb-io-client-connector"
-version = "1.62.10"
+version = "1.62.11"
 dependencies = [
  "reddb-io-grpc-proto",
 ]
 
 [[package]]
 name = "reddb-io-crypto"
-version = "1.62.10"
+version = "1.62.11"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -2936,7 +2936,7 @@ dependencies = [
 
 [[package]]
 name = "reddb-io-engine"
-version = "1.62.10"
+version = "1.62.11"
 dependencies = [
  "crc32fast",
  "parking_lot",
@@ -2962,7 +2962,7 @@ dependencies = [
 
 [[package]]
 name = "reddb-io-file"
-version = "1.62.10"
+version = "1.62.11"
 dependencies = [
  "blake3",
  "crc32fast",
@@ -2983,7 +2983,7 @@ dependencies = [
 
 [[package]]
 name = "reddb-io-grpc-proto"
-version = "1.62.10"
+version = "1.62.11"
 dependencies = [
  "bytes",
  "prost",
@@ -2996,7 +2996,7 @@ dependencies = [
 
 [[package]]
 name = "reddb-io-mcu"
-version = "1.62.10"
+version = "1.62.11"
 dependencies = [
  "reddb-io-engine",
  "reddb-io-file",
@@ -3006,7 +3006,7 @@ dependencies = [
 
 [[package]]
 name = "reddb-io-rql"
-version = "1.62.10"
+version = "1.62.11"
 dependencies = [
  "proptest",
  "reddb-io-types",
@@ -3015,7 +3015,7 @@ dependencies = [
 
 [[package]]
 name = "reddb-io-server"
-version = "1.62.10"
+version = "1.62.11"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -3086,7 +3086,7 @@ dependencies = [
 
 [[package]]
 name = "reddb-io-types"
-version = "1.62.10"
+version = "1.62.11"
 dependencies = [
  "criterion",
  "jiff",
@@ -3108,7 +3108,7 @@ dependencies = [
 
 [[package]]
 name = "reddb-io-wire"
-version = "1.62.10"
+version = "1.62.11"
 dependencies = [
  "hmac",
  "insta",
