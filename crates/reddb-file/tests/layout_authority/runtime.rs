@@ -690,7 +690,8 @@ fn server_primary_replica_wal_segments_are_file_owned() {
 
     let primary = read(root.join("crates/reddb-server/src/replication/primary.rs"));
     assert!(
-        primary.contains("plan.append_wal_records("),
+        primary.contains("plan.append_wal_records(")
+            || primary.contains("plan.append_wal_records_buffered("),
         "primary runtime should append primary-replica WAL through reddb-file"
     );
 
@@ -709,6 +710,7 @@ fn server_primary_replica_wal_segments_are_file_owned() {
     let file_wal = read(root.join("crates/reddb-file/src/primary_replica/wal.rs"));
     for required in [
         "pub fn append_wal_record",
+        "pub fn append_wal_records_buffered",
         "pub fn plan_wal_retention",
         "pub fn prune_wal_segments",
         "fn existing_wal_segments",
