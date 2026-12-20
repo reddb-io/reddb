@@ -2637,6 +2637,64 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         self.config.read_only
     }
 
+    /// Snapshot up to `max_pages` allocatable hot resident page IDs sorted
+    /// ascending for cold-start working-set warmup manifests (`M-19`).
+    pub fn hot_page_ids(&self, max_pages: usize) -> Vec<u32> {
+        let total_pages = self.page_count().unwrap_or(0);
+        if total_pages <= FIRST_ALLOCATABLE_PAGE || max_pages == 0 {
+            return Vec::new();
+        }
+        let mut ids = self
+            .cache
+            .hot_page_ids(max_pages.saturating_add(FIRST_ALLOCATABLE_PAGE as usize));
+        ids.retain(|&id| id >= FIRST_ALLOCATABLE_PAGE && id < total_pages);
+        if ids.len() > max_pages {
+            ids.truncate(max_pages);
+        }
+        ids
+    }
+
+    /// Validate and install a clean page into the page cache during cold-start
+    /// pre-warming without evicting or overwriting existing resident entries.
+    ///
+    /// Enforces the exact same checksum, page-identity, WAL-LSN authority, and
+    /// read-only DWB overlay precedence checks as [`Self::read_page_raw`],
+    /// silently skipping any page that fails validation so cold-start pre-warming
+    /// can never fail `Pager::open` or bypass integrity/LSN checks.
+    pub fn install_prewarmed_page(&self, page_id: u32, raw_bytes: [u8; PAGE_SIZE]) -> bool {
+        let total_pages = self.page_count().unwrap_or(0);
+        if page_id < FIRST_ALLOCATABLE_PAGE || page_id >= total_pages {
+            return false;
+        }
+        if self.config.read_only {
+            let shadowed = self
+                .read_only_recovery
+                .read()
+                .map(|overlay| overlay.contains_key(&page_id))
+                .unwrap_or(true);
+            if shadowed {
+                return false;
+            }
+        }
+        let Ok(page) = pager_io::decode_page(raw_bytes, page_id, self.config.verify_checksums)
+        else {
+            return false;
+        };
+        if self.config.verify_checksums && page.lsn() != 0 {
+            let Ok(checkpoint_lsn) = self.header_read().map(|h| h.checkpoint_lsn) else {
+                return false;
+            };
+            if self
+                .wal
+                .validate_page_lsn(page.lsn(), checkpoint_lsn)
+                .is_err()
+            {
+                return false;
+            }
+        }
+        self.cache.insert_prewarmed(page_id, page)
+    }
+
     /// Get file size in bytes
     pub fn file_size(&self) -> Result<u64, PagerError> {
         let file = self.file_read()?;

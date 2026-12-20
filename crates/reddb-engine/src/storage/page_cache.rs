@@ -1729,6 +1729,61 @@ impl PageCacheShard {
             .take(max)
             .collect()
     }
+
+    /// Collect resident page IDs partitioned into SIEVE `visited` (hot) and
+    /// unvisited (warm) sets using only a read lock + lock-free atomic reads.
+    fn collect_hot_and_warm_page_ids(&self, hot: &mut Vec<u32>, warm: &mut Vec<u32>) {
+        let index = cache_read(&self.index);
+        for (&page_id, &slot) in index.iter() {
+            if self.meta.is_visited(slot) {
+                hot.push(page_id);
+            } else {
+                warm.push(page_id);
+            }
+        }
+    }
+
+    /// Install a clean pre-warmed page only if the shard has spare capacity and
+    /// does not already hold `page_id` (never evicts or overwrites existing pages,
+    /// and never perturbs SIEVE refault training).
+    fn insert_prewarmed(&self, page_id: u32, page: Page) -> bool {
+        let _structure = cache_lock(&self.structure);
+        if cache_read(&self.index).contains_key(&page_id) {
+            return false;
+        }
+        if self.len() >= self.target.load(Ordering::Relaxed) {
+            return false;
+        }
+        let slot = {
+            let mut free_slots = cache_lock(&self.free_slots);
+            if let Some(slot) = free_slots.pop() {
+                slot
+            } else {
+                drop(free_slots);
+                let mut entries = cache_write(&self.entries);
+                let slot = entries.len();
+                entries.push(None);
+                slot
+            }
+        };
+        {
+            let mut entries = cache_write(&self.entries);
+            while entries.len() <= slot {
+                entries.push(None);
+            }
+            entries[slot] = Some(CacheEntry::new(page_id, page, false));
+        }
+        {
+            let mut index = cache_write(&self.index);
+            index.insert(page_id, slot);
+        }
+        self.meta.occupy(slot, page_id);
+        {
+            let mut fifo = cache_lock(&self.fifo);
+            fifo.push_back(page_id);
+        }
+        true
+    }
 }
 
 impl Default for PageCacheShard {
@@ -2159,6 +2214,44 @@ impl PageCache {
             ids.extend(shard.dirty_page_ids(max - ids.len()));
         }
         ids
+    }
+
+    /// Snapshot up to `max_pages` hot resident page IDs for the Serverless
+    /// Cold-Start Working-Set Warmup Manifest (`M-19`).
+    ///
+    /// Prioritizes SIEVE `visited` (actively reused) pages first, fills any
+    /// remaining budget from warm resident pages, and returns the resulting IDs
+    /// sorted ascending so cold reopen `read_stream` coalesces contiguous runs.
+    pub fn hot_page_ids(&self, max_pages: usize) -> Vec<u32> {
+        if max_pages == 0 {
+            return Vec::new();
+        }
+        let mut hot = Vec::new();
+        let mut warm = Vec::new();
+        for shard in self.shards.iter() {
+            shard.collect_hot_and_warm_page_ids(&mut hot, &mut warm);
+        }
+        hot.sort_unstable();
+        hot.dedup();
+        if hot.len() > max_pages {
+            hot.truncate(max_pages);
+            return hot;
+        }
+        let remaining = max_pages - hot.len();
+        if remaining > 0 && !warm.is_empty() {
+            warm.sort_unstable();
+            warm.dedup();
+            hot.extend(warm.into_iter().take(remaining));
+            hot.sort_unstable();
+            hot.dedup();
+        }
+        hot
+    }
+
+    /// Install a clean pre-warmed page if its target shard has spare capacity
+    /// and does not already hold `page_id` (zero eviction, zero overwrite).
+    pub fn insert_prewarmed(&self, page_id: u32, page: Page) -> bool {
+        self.shard_for(page_id).insert_prewarmed(page_id, page)
     }
 }
 
@@ -3921,5 +4014,51 @@ mod tests {
         TEST_BORROWED_PAGE_HITS_DISABLED.with(|cell| cell.set(Some(false)));
         assert!(borrowed_page_hits_enabled());
         assert!(borrowed_page_stats_snapshot().enabled);
+    }
+
+    #[test]
+    fn hot_page_ids_prioritizes_visited_and_insert_prewarmed_never_evicts_or_overwrites() {
+        let cache = PageCache::new(16);
+        for id in 10..26u32 {
+            assert!(cache.insert(id, make_page(id)).is_none());
+        }
+        // Touch a specific non-contiguous subset so SIEVE marks them visited (hot).
+        let hot_set = [23u32, 11, 19, 14];
+        for &id in &hot_set {
+            assert!(cache.get(id).is_some());
+        }
+        // Requesting exactly 4 hot pages must return those 4 visited pages sorted ascending.
+        assert_eq!(cache.hot_page_ids(4), vec![11, 14, 19, 23]);
+        // Requesting more fills the remainder from warm resident pages, still sorted & bounded.
+        let top_eight = cache.hot_page_ids(8);
+        assert_eq!(top_eight.len(), 8);
+        assert!(top_eight.windows(2).all(|w| w[0] < w[1]));
+        for &id in &hot_set {
+            assert!(top_eight.contains(&id));
+        }
+
+        // `insert_prewarmed` fills spare capacity, never overwrites existing pages,
+        // and never evicts once full.
+        let cold = PageCache::new(4);
+        assert!(cold.insert_prewarmed(10, make_page(10)));
+        assert!(cold.insert_prewarmed(11, make_page(11)));
+        // Duplicate insert must not overwrite an existing entry.
+        let mut modified = make_page(10);
+        modified.set_lsn(999);
+        assert!(!cold.insert_prewarmed(10, modified));
+        assert_eq!(cold.with_page(10, Page::lsn), Some(0));
+        // Fill remaining slots (single-shard or multi-shard capacity = 4).
+        let mut inserted = 2usize;
+        for id in 12..32u32 {
+            if cold.insert_prewarmed(id, make_page(id)) {
+                inserted += 1;
+            }
+        }
+        assert!(inserted <= 4);
+        assert_eq!(cold.len(), inserted);
+        // Existing prewarmed pages were never evicted.
+        assert!(cold.contains(10));
+        assert!(cold.contains(11));
+        assert_eq!(cold.stats().evictions, 0);
     }
 }

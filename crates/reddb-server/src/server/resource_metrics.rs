@@ -1123,6 +1123,82 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         bp.miss_fallbacks_total
     );
 
+    let wm = crate::storage::engine::pager_warmup::warmup_manifest_stats_snapshot();
+    let _ = writeln!(
+        body,
+        "# HELP reddb_warmup_manifest_enabled Whether cold-start working-set warmup manifests are enabled (1) or disabled via REDDB_DISABLE_WARMUP_MANIFEST (0)."
+    );
+    let _ = writeln!(body, "# TYPE reddb_warmup_manifest_enabled gauge");
+    let _ = writeln!(
+        body,
+        "reddb_warmup_manifest_enabled {}",
+        u8::from(wm.enabled)
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_warmup_manifest_saves_total Cumulative cold-start warmup manifests persisted atomically."
+    );
+    let _ = writeln!(body, "# TYPE reddb_warmup_manifest_saves_total counter");
+    let _ = writeln!(body, "reddb_warmup_manifest_saves_total {}", wm.saves_total);
+    let _ = writeln!(
+        body,
+        "# HELP reddb_warmup_manifest_loads_total Cumulative cold-start warmup manifests loaded on pager open."
+    );
+    let _ = writeln!(body, "# TYPE reddb_warmup_manifest_loads_total counter");
+    let _ = writeln!(body, "reddb_warmup_manifest_loads_total {}", wm.loads_total);
+    let _ = writeln!(
+        body,
+        "# HELP reddb_warmup_manifest_pages_prewarmed_total Cumulative hot database pages pre-warmed into PageCache on cold start."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_warmup_manifest_pages_prewarmed_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_warmup_manifest_pages_prewarmed_total {}",
+        wm.pages_prewarmed_total
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_warmup_manifest_bytes_prewarmed_total Cumulative bytes pre-warmed via coalesced read_stream on cold start."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_warmup_manifest_bytes_prewarmed_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_warmup_manifest_bytes_prewarmed_total {}",
+        wm.bytes_prewarmed_total
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_warmup_manifest_corrupt_fallbacks_total Cumulative corrupt or unreadable warmup manifests safely ignored on cold start."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_warmup_manifest_corrupt_fallbacks_total counter"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_warmup_manifest_corrupt_fallbacks_total {}",
+        wm.corrupt_fallbacks_total
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_warmup_manifest_last_prewarm_microseconds Duration in microseconds of the most recent cold-start warmup manifest pre-warm pass."
+    );
+    let _ = writeln!(
+        body,
+        "# TYPE reddb_warmup_manifest_last_prewarm_microseconds gauge"
+    );
+    let _ = writeln!(
+        body,
+        "reddb_warmup_manifest_last_prewarm_microseconds {}",
+        wm.last_prewarm_us
+    );
+
     let tsc = crate::storage::timeseries::chunk::ts_clock_count_stats_snapshot();
     let tsc_proof_bytes = runtime.db().hypertables().clock_proof_bytes_in_use();
     let _ = writeln!(
@@ -2153,5 +2229,80 @@ mod tests {
         assert_eq!(parse_prometheus_u64(&after, "reddb_vector_sq8_entries"), 0);
         assert_eq!(parse_prometheus_u64(&after, "reddb_vector_sq8_vectors"), 0);
         assert!(parse_prometheus_u64(&after, "reddb_vector_sq8_evictions_total") > 0);
+    }
+
+    #[test]
+    fn runtime_exports_warmup_manifest_live_metrics() {
+        let _lock = crate::storage::engine::pager_warmup::warmup_manifest_override_lock();
+        let dir = tempfile::tempdir().expect("warmup metrics dir");
+        let db_path = dir.path().join("serverless-metrics.rdb");
+        let opts = RedDBOptions::persistent(&db_path)
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_bounded_disk_residency(true)
+            .with_auto_checkpoint(0);
+
+        let before = crate::storage::engine::pager_warmup::warmup_manifest_stats_snapshot();
+        {
+            let seed = RedDBRuntime::with_options(opts.clone()).expect("seed runtime");
+            seed.execute_query("CREATE TABLE warmup_items (id INT, val TEXT)")
+                .expect("create table");
+            for i in 0..120i64 {
+                seed.execute_query(&format!(
+                    "INSERT INTO warmup_items (id, val) VALUES ({i}, 'payload_{i}')"
+                ))
+                .expect("insert row");
+            }
+            seed.checkpoint().expect("checkpoint warmup_items");
+            // Warm read so SIEVE marks pages hot before graceful drop persists the manifest.
+            let res = seed
+                .execute_query("SELECT COUNT(*) AS n FROM warmup_items")
+                .expect("warm query");
+            assert_eq!(
+                res.result.records[0].get("n"),
+                Some(&reddb_types::Value::Integer(120))
+            );
+        }
+        assert!(
+            crate::storage::engine::pager_warmup::warmup_manifest_path(&db_path).exists(),
+            "graceful shutdown must persist <db>.warmup manifest"
+        );
+
+        let runtime = RedDBRuntime::with_options(opts).expect("cold reopen runtime");
+        let res = runtime
+            .execute_query("SELECT COUNT(*) AS n FROM warmup_items")
+            .expect("cold query");
+        assert_eq!(
+            res.result.records[0].get("n"),
+            Some(&reddb_types::Value::Integer(120))
+        );
+
+        let mut metrics = String::new();
+        render_resource_metrics(&mut metrics, &runtime);
+        assert_eq!(
+            parse_prometheus_u64(&metrics, "reddb_warmup_manifest_enabled"),
+            1
+        );
+        assert!(
+            parse_prometheus_u64(&metrics, "reddb_warmup_manifest_saves_total")
+                > before.saves_total,
+            "expected warmup manifest saves_total to increment:\n{metrics}"
+        );
+        assert!(
+            parse_prometheus_u64(&metrics, "reddb_warmup_manifest_loads_total")
+                > before.loads_total,
+            "expected warmup manifest loads_total to increment on cold open:\n{metrics}"
+        );
+        assert!(
+            parse_prometheus_u64(&metrics, "reddb_warmup_manifest_pages_prewarmed_total")
+                > before.pages_prewarmed_total,
+            "expected nonzero pages pre-warmed on cold open:\n{metrics}"
+        );
+        assert!(
+            parse_prometheus_u64(&metrics, "reddb_warmup_manifest_bytes_prewarmed_total")
+                > before.bytes_prewarmed_total,
+            "expected nonzero bytes pre-warmed on cold open:\n{metrics}"
+        );
+        assert!(metrics.contains("reddb_warmup_manifest_corrupt_fallbacks_total "));
+        assert!(metrics.contains("reddb_warmup_manifest_last_prewarm_microseconds "));
     }
 }

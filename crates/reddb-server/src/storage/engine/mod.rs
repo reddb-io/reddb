@@ -39,6 +39,7 @@ pub mod hybrid;
 pub mod ivf;
 pub mod overflow;
 pub mod pager;
+pub mod pager_warmup;
 pub mod pathfinding;
 pub(crate) mod prefetch;
 pub mod projection;
