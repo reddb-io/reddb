@@ -334,7 +334,9 @@ impl UnifiedStore {
                         let mut data_deletes = Vec::new();
                         let mut postings = PostingPlan::default();
                         // `ids` ascend, and so do their keys: one leaf answers
-                        // for the rows that follow it.
+                        // for the rows that follow it. Any append-only insert
+                        // strictly above `base_max_id` has no published predecessor.
+                        let base_max_id = source.max_entity_id().map(|id| id.raw());
                         let mut published = tree.sorted_probe();
                         let mut secondary_after: Vec<Option<Vec<u8>>> =
                             Vec::with_capacity(keys.secondary.len());
@@ -399,29 +401,37 @@ impl UnifiedStore {
                             }
                             // Keep the old image only while comparing this row's projections.
                             let limit = 1024 * 1024;
-                            let old = match published.get(&id.raw().to_be_bytes(), limit) {
-                                Ok(Some(bytes)) => {
-                                    let record = EncodedRecord { id: *id, bytes };
-                                    match record.decode_with_budget(self.format_version(), limit) {
-                                        Ok((entity, _)) if classified_row(&entity) => Some(entity),
-                                        Ok(_) | Err(StoreError::ReadLimitExceeded { .. }) => {
-                                            return super::checkpoint_delta::declined(
-                                                "a published row is unclassified or over 1 MiB",
-                                            )
+                            let old = if base_max_id.is_some_and(|max_id| id.raw() > max_id) {
+                                None
+                            } else {
+                                match published.get(&id.raw().to_be_bytes(), limit) {
+                                    Ok(Some(bytes)) => {
+                                        let record = EncodedRecord { id: *id, bytes };
+                                        match record
+                                            .decode_with_budget(self.format_version(), limit)
+                                        {
+                                            Ok((entity, _)) if classified_row(&entity) => {
+                                                Some(entity)
+                                            }
+                                            Ok(_) | Err(StoreError::ReadLimitExceeded { .. }) => {
+                                                return super::checkpoint_delta::declined(
+                                                    "a published row is unclassified or over 1 MiB",
+                                                )
+                                            }
+                                            Err(error) => return Err(error),
                                         }
-                                        Err(error) => return Err(error),
                                     }
-                                }
-                                Ok(None) => None,
-                                Err(BTreeError::ReadLimitExceeded { .. }) => {
-                                    return super::checkpoint_delta::declined(
-                                        "a published row is over 1 MiB",
-                                    )
-                                }
-                                Err(error) => {
-                                    return Err(StoreError::Io(std::io::Error::other(
-                                        error.to_string(),
-                                    )))
+                                    Ok(None) => None,
+                                    Err(BTreeError::ReadLimitExceeded { .. }) => {
+                                        return super::checkpoint_delta::declined(
+                                            "a published row is over 1 MiB",
+                                        )
+                                    }
+                                    Err(error) => {
+                                        return Err(StoreError::Io(std::io::Error::other(
+                                            error.to_string(),
+                                        )))
+                                    }
                                 }
                             };
                             if deleting && old.is_some() {

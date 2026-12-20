@@ -3657,6 +3657,11 @@ impl RedDBRuntime {
                 .collect::<Vec<_>>()
         });
 
+        // Pre-probe the published disk base for PK disjointness OUTSIDE
+        // `row_constraint_lock` (`B-35a`) so post-checkpoint batches never hold
+        // table locks across B-tree seeks or pin index trees during checkpoints.
+        let pk_published_precheck = pk_hash_index.precheck_published_packed(&pk_buf, &pk_ranges);
+
         // ── PHASE 2: MICRO-CRITICAL SECTION (~20 µs) ────────────────────────
         let constraint_lock =
             crate::application::collection_contract_enforcer::row_constraint_lock_for_manager(
@@ -3676,7 +3681,13 @@ impl RedDBRuntime {
                     store.config().auto_index_id,
                 )
                 || (is_primary && !self.can_fuse_autocommit_primary_insert());
-            if drifted || pk_hash_index.any_key_present_packed(&pk_buf, &pk_ranges) {
+            if drifted
+                || pk_hash_index.any_key_present_packed_with_precheck(
+                    &pk_buf,
+                    &pk_ranges,
+                    pk_published_precheck,
+                )
+            {
                 let recovered: Vec<Vec<Value>> = entities
                     .into_iter()
                     .map(|e| match e.data {

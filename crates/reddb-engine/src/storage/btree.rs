@@ -252,6 +252,40 @@ impl<P: PageStore> SortedProbe<'_, P> {
         })
     }
 
+    /// Whether any key starting with `prefix` (not lower than the previous
+    /// call's prefix) exists in the tree, reusing the pinned leaf across
+    /// neighbouring sorted probes (`B-35a`).
+    pub fn has_prefix(&mut self, prefix: &[u8]) -> BTreeResult<bool> {
+        if !self.holds(prefix)? {
+            self.leaf = self.tree.leaf_for(prefix)?;
+        }
+        let Some(page) = &self.leaf else {
+            return Ok(false);
+        };
+        match search_leaf(page, prefix)? {
+            SearchResult::Found(_) => Ok(true),
+            SearchResult::NotFound(pos) => {
+                let cells = usize::from(page.cell_count());
+                if pos < cells {
+                    let (candidate, _) = read_leaf_cell_borrowed(page, pos)?;
+                    return Ok(candidate.starts_with(prefix));
+                }
+                if leaf_right_sibling(page) == 0 {
+                    return Ok(false);
+                }
+                match next_occupied_leaf(self.tree.pager.as_ref(), page)? {
+                    Some((_, following)) => {
+                        let (candidate, _) = read_leaf_cell_borrowed(&following, 0)?;
+                        let matched = candidate.starts_with(prefix);
+                        self.leaf = Some(following);
+                        Ok(matched)
+                    }
+                    None => Ok(false),
+                }
+            }
+        }
+    }
+
     /// Whether the leaf in hand is the only one `key` can be in. Keys ascend,
     /// so `key` is not before this leaf; it is not after it if the leaf holds
     /// a key at least as high, or is the last one. A key that does not ascend
@@ -264,6 +298,96 @@ impl<P: PageStore> SortedProbe<'_, P> {
             Some(page) if ascends => leaf_holds_ascending(page, key),
             _ => Ok(false),
         }
+    }
+}
+
+impl<P: PageStore> BTree<P> {
+    /// Return the highest key stored in the tree in O(height) page reads, or
+    /// `Ok(None)` when the tree is proven empty (`B-35a`).
+    ///
+    /// Returns `Err` if a corrupt cycle or an unreachable legacy empty
+    /// rightmost chain prevents proving the maximum key.
+    pub fn last_key(&self) -> BTreeResult<Option<Vec<u8>>> {
+        let root_id = self.root_page_id();
+        if root_id == 0 {
+            return Ok(None);
+        }
+        let mut current_id = root_id;
+        let mut leaf = None;
+        for _ in 0..64 {
+            let page = self.pager.read_page(current_id)?;
+            match page.page_type()? {
+                PageType::BTreeLeaf => {
+                    leaf = Some(page);
+                    break;
+                }
+                PageType::BTreeInterior => {
+                    let right_child = page.right_child();
+                    if right_child == 0 {
+                        return Ok(None);
+                    }
+                    current_id = right_child;
+                }
+                other => {
+                    return Err(BTreeError::Corrupted(format!(
+                        "Unexpected page type in B-tree last_key descent: {:?}",
+                        other
+                    )));
+                }
+            }
+        }
+        let mut page = leaf.ok_or_else(|| {
+            BTreeError::Corrupted("rightmost-leaf descent exceeds maximum depth".into())
+        })?;
+        const MAX_SIBLING_HOPS: usize = 32;
+        for _ in 0..MAX_SIBLING_HOPS {
+            let right = read_next_leaf(&page);
+            if right == 0 {
+                break;
+            }
+            page = self.pager.read_page(right)?;
+            if page.page_type()? != PageType::BTreeLeaf {
+                return Err(BTreeError::Corrupted(
+                    "invalid right-sibling page type in last_key".into(),
+                ));
+            }
+        }
+        if read_next_leaf(&page) != 0 {
+            return Err(BTreeError::Corrupted(
+                "rightmost leaf hop limit exceeded in last_key".into(),
+            ));
+        }
+        let cells = usize::from(page.cell_count());
+        if cells > 0 {
+            return Ok(Some(read_leaf_cell_borrowed(&page, cells - 1)?.0.to_vec()));
+        }
+        let mut prev = read_prev_leaf(&page);
+        if prev == 0 {
+            return Ok(None);
+        }
+        for _ in 0..MAX_SIBLING_HOPS {
+            let prev_page = self.pager.read_page(prev)?;
+            if prev_page.page_type()? != PageType::BTreeLeaf {
+                return Err(BTreeError::Corrupted(
+                    "invalid prev-sibling page type in last_key".into(),
+                ));
+            }
+            let prev_cells = usize::from(prev_page.cell_count());
+            if prev_cells > 0 {
+                return Ok(Some(
+                    read_leaf_cell_borrowed(&prev_page, prev_cells - 1)?
+                        .0
+                        .to_vec(),
+                ));
+            }
+            prev = read_prev_leaf(&prev_page);
+            if prev == 0 {
+                return Ok(None);
+            }
+        }
+        Err(BTreeError::Corrupted(
+            "could not prove maximum key across emptied leaf chain".into(),
+        ))
     }
 }
 
@@ -1122,7 +1246,6 @@ fn init_leaf_links(page: &mut Page, prev: u32, next: u32) {
     data[LEAF_NEXT_OFFSET..LEAF_NEXT_OFFSET + 4].copy_from_slice(&next.to_le_bytes());
 }
 
-#[cfg(test)]
 fn read_prev_leaf(page: &Page) -> u32 {
     let data = page.as_bytes();
     u32::from_le_bytes([

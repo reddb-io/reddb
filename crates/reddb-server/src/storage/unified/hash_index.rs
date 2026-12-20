@@ -125,6 +125,20 @@ pub(crate) fn deferred_rows_of<'a>(
     }
 }
 
+/// Result of an off-lock Phase-1 published-base disjointness probe (`B-35a`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PublishedPackedPrecheck {
+    /// Index is purely in-memory (`paged.is_none()`): check resident shards under lock.
+    NotPaged,
+    /// Published disk base is proven disjoint from every packed key in the batch
+    /// at seqlock `generation`. Phase 2 under `row_constraint_lock` only needs to
+    /// verify the generation is unchanged and probe the sharded in-memory overlay.
+    CleanAtGeneration(u64),
+    /// At least one key may exist in the published base (or the overlay is not
+    /// authoritative / raced a checkpoint): caller must run the full check or fallback.
+    MaybePresent,
+}
+
 /// The source store owns all mutations. This provider resolves physical
 /// candidates; snapshot visibility and logical uniqueness remain runtime work.
 pub(crate) trait PagedHashIndex: Send + Sync {
@@ -181,6 +195,27 @@ pub(crate) trait PagedHashIndex: Send + Sync {
     fn try_any_key_present_packed(&self, _buf: &[u8], _ranges: &[(usize, usize)]) -> Option<bool> {
         None
     }
+    /// Off-lock Phase-1 published-base disjointness probe (`B-35a`). Runs
+    /// outside `row_constraint_lock` so concurrent batch writers never hold
+    /// locks across B-tree probes or pin index trees during checkpoints.
+    fn precheck_published_packed(
+        &self,
+        _buf: &[u8],
+        _ranges: &[(usize, usize)],
+    ) -> PublishedPackedPrecheck {
+        PublishedPackedPrecheck::MaybePresent
+    }
+    /// Phase-2 overlay-only disjointness check paired with a `CleanAtGeneration`
+    /// Phase-1 precheck (`B-35a`). Returns `None` if a checkpoint raced since
+    /// `expected_generation` or the overlay became non-authoritative.
+    fn try_any_key_present_packed_overlay_at(
+        &self,
+        _buf: &[u8],
+        _ranges: &[(usize, usize)],
+        _expected_generation: u64,
+    ) -> Option<bool> {
+        None
+    }
     /// Insert a pre-encoded raw single-column key directly into the sharded
     /// overlay (`M-14` fast update path).
     fn overlay_insert_raw(&self, _key: &[u8], _entity_id: EntityId) {}
@@ -193,6 +228,17 @@ pub(crate) trait PagedHashIndex: Send + Sync {
         _ranges: &[(usize, usize)],
         _ids: &[EntityId],
     ) {
+    }
+    /// Zero-clone columnar batch insert into the sharded overlay (`B-35a`).
+    /// Returns `true` when handled directly; `false` when the caller should
+    /// fall back to named-field snapshots for this provider (e.g. dot-path keys).
+    fn overlay_insert_columnar_batch(
+        &self,
+        _ids: &[EntityId],
+        _schema: &[String],
+        _rows: &[Vec<reddb_types::Value>],
+    ) -> bool {
+        false
     }
 }
 
@@ -1181,6 +1227,41 @@ impl ShardedHashIndex {
         Ok(shard.get(key).to_vec().into())
     }
 
+    /// Off-lock Phase-1 published-base precheck for parallel batch inserts (`B-35a`).
+    pub(crate) fn precheck_published_packed(
+        &self,
+        buf: &[u8],
+        ranges: &[(usize, usize)],
+    ) -> PublishedPackedPrecheck {
+        match &self.paged {
+            Some(provider) => provider.precheck_published_packed(buf, ranges),
+            None => PublishedPackedPrecheck::NotPaged,
+        }
+    }
+
+    /// Check whether ANY packed key in `ranges` already has a posting, reusing
+    /// a Phase-1 [`PublishedPackedPrecheck`] when available (`B-35a`).
+    pub(crate) fn any_key_present_packed_with_precheck(
+        &self,
+        buf: &[u8],
+        ranges: &[(usize, usize)],
+        precheck: PublishedPackedPrecheck,
+    ) -> bool {
+        if let Some(provider) = &self.paged {
+            if let PublishedPackedPrecheck::CleanAtGeneration(expected_gen) = precheck {
+                if let Some(present) =
+                    provider.try_any_key_present_packed_overlay_at(buf, ranges, expected_gen)
+                {
+                    return present;
+                }
+            }
+            return provider
+                .try_any_key_present_packed(buf, ranges)
+                .unwrap_or(true);
+        }
+        self.any_key_present_packed(buf, ranges)
+    }
+
     /// Check whether ANY packed key in `ranges` already has a posting in this
     /// sharded hash index (or its paged provider), locking each touched shard's
     /// read lock at most once (`M-14`). Returns `true` if any key is present or
@@ -1687,6 +1768,42 @@ impl HashIndexManager {
     ) {
         for provider in self.paged_providers(Some(collection)) {
             provider.overlay_insert(entity_id, fields);
+        }
+    }
+
+    /// Zero-clone columnar batch insert into every paged HASH overlay of
+    /// `collection` (`B-35a`). Falls back to named-field snapshots only for an
+    /// individual provider whose projection cannot be encoded directly (e.g.
+    /// dot-path document body keys).
+    pub(crate) fn paged_overlay_insert_columnar_batch(
+        &self,
+        collection: &str,
+        ids: &[EntityId],
+        schema: &[String],
+        rows: &[Vec<reddb_types::Value>],
+    ) {
+        let providers = self.paged_providers(Some(collection));
+        if providers.is_empty() {
+            return;
+        }
+        let mut materialized: Option<Vec<(EntityId, Vec<(String, reddb_types::Value)>)>> = None;
+        for provider in providers {
+            if !provider.overlay_insert_columnar_batch(ids, schema, rows) {
+                let fallback = materialized.get_or_insert_with(|| {
+                    ids.iter()
+                        .zip(rows.iter())
+                        .map(|(&id, vals)| {
+                            (
+                                id,
+                                schema.iter().cloned().zip(vals.iter().cloned()).collect(),
+                            )
+                        })
+                        .collect()
+                });
+                for (entity_id, fields) in fallback.iter() {
+                    provider.overlay_insert(*entity_id, fields);
+                }
+            }
         }
     }
 

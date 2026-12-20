@@ -10,6 +10,7 @@ use super::index_store::{
 use super::{RedDBRuntime, RuntimeInner};
 use crate::storage::unified::hash_index::{
     HashCandidates, HashIndexError, JoinHashCandidates, JoinHashKey, PagedHashIndex,
+    PublishedPackedPrecheck,
 };
 use crate::storage::unified::store::secondary_index::{
     SecondaryIndexIdentity, SecondaryIndexProjector, SECONDARY_KEY_BYTES_MAX,
@@ -162,6 +163,38 @@ fn sub_atomic_sat(atom: &std::sync::atomic::AtomicUsize, delta: usize) {
     );
 }
 
+/// Conservative lock-free 8-byte `i64` key bounds for the published disk base
+/// and live overlay (`B-35a`).
+///
+/// `published_exact` is `true` iff every raw key ever present in the published
+/// disk base has length 8 and its `i64::from_le_bytes` value lies inside
+/// `[published_min, published_max]` (or the base is empty when
+/// `published_min > published_max`). Any non-8-byte key, scan-required row,
+/// overflow, or reopen over an existing non-empty disk base permanently clears
+/// `published_exact` so callers conservatively fall back to the published tree.
+#[repr(align(128))]
+struct OverlayI64Bounds {
+    published_exact: std::sync::atomic::AtomicBool,
+    overlay_exact: std::sync::atomic::AtomicBool,
+    published_min: std::sync::atomic::AtomicI64,
+    published_max: std::sync::atomic::AtomicI64,
+    overlay_min: std::sync::atomic::AtomicI64,
+    overlay_max: std::sync::atomic::AtomicI64,
+}
+
+impl Default for OverlayI64Bounds {
+    fn default() -> Self {
+        Self {
+            published_exact: std::sync::atomic::AtomicBool::new(false),
+            overlay_exact: std::sync::atomic::AtomicBool::new(true),
+            published_min: std::sync::atomic::AtomicI64::new(i64::MAX),
+            published_max: std::sync::atomic::AtomicI64::new(i64::MIN),
+            overlay_min: std::sync::atomic::AtomicI64::new(i64::MAX),
+            overlay_max: std::sync::atomic::AtomicI64::new(i64::MIN),
+        }
+    }
+}
+
 /// Resident changes since the published index was built, keyed like the
 /// lookup: the full raw key, not its digest. Sharded across 64 cache-line-padded
 /// buckets (`M-14`) so concurrent point reads, single writes, updates, and
@@ -184,6 +217,8 @@ struct OverlayHash {
     near_cap: CacheAligned<std::sync::atomic::AtomicBool>,
     /// Total rows across all shards in `scan_required`.
     scan_required_count: CacheAligned<std::sync::atomic::AtomicUsize>,
+    /// Conservative published/overlay 8-byte key envelope (`B-35a`).
+    i64_bounds: OverlayI64Bounds,
     /// Serializes the rare overflow transition across all 64 shards.
     overflow_lock: parking_lot::Mutex<()>,
 }
@@ -211,6 +246,7 @@ impl Default for OverlayHash {
             overflowed: CacheAligned(std::sync::atomic::AtomicBool::new(false)),
             near_cap: CacheAligned(std::sync::atomic::AtomicBool::new(false)),
             scan_required_count: CacheAligned(std::sync::atomic::AtomicUsize::new(0)),
+            i64_bounds: OverlayI64Bounds::default(),
             overflow_lock: parking_lot::Mutex::new(()),
         }
     }
@@ -243,9 +279,136 @@ impl OverlayHash {
 
     #[inline]
     fn set_holds_every_row(&self, value: bool) {
-        self.holds_every_row
-            .0
-            .store(value, std::sync::atomic::Ordering::Release);
+        use std::sync::atomic::Ordering;
+        self.holds_every_row.0.store(value, Ordering::Release);
+        if value && self.i64_bounds.overlay_exact.load(Ordering::Acquire) {
+            // Disk base is empty right now; every subsequent publication folds
+            // `overlay_min..=overlay_max` into `published_min..=published_max`.
+            self.i64_bounds
+                .published_exact
+                .store(true, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn note_overlay_key(&self, key: &[u8]) {
+        use std::sync::atomic::Ordering;
+        if !self.i64_bounds.overlay_exact.load(Ordering::Relaxed) {
+            return;
+        }
+        if key.len() == 8 {
+            let v = i64::from_le_bytes([
+                key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7],
+            ]);
+            if v < self.i64_bounds.overlay_min.load(Ordering::Relaxed) {
+                self.i64_bounds.overlay_min.fetch_min(v, Ordering::Release);
+            }
+            if v > self.i64_bounds.overlay_max.load(Ordering::Relaxed) {
+                self.i64_bounds.overlay_max.fetch_max(v, Ordering::Release);
+            }
+        } else {
+            self.i64_bounds
+                .overlay_exact
+                .store(false, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn note_overlay_packed_batch(&self, buf: &[u8], ranges: &[(usize, usize)]) {
+        use std::sync::atomic::Ordering;
+        if ranges.is_empty() || !self.i64_bounds.overlay_exact.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut bmin = i64::MAX;
+        let mut bmax = i64::MIN;
+        for &(start, end) in ranges {
+            if end - start != 8 {
+                self.i64_bounds
+                    .overlay_exact
+                    .store(false, Ordering::Release);
+                return;
+            }
+            let slice = &buf[start..end];
+            let v = i64::from_le_bytes([
+                slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+            ]);
+            bmin = bmin.min(v);
+            bmax = bmax.max(v);
+        }
+        if bmin < self.i64_bounds.overlay_min.load(Ordering::Relaxed) {
+            self.i64_bounds
+                .overlay_min
+                .fetch_min(bmin, Ordering::Release);
+        }
+        if bmax > self.i64_bounds.overlay_max.load(Ordering::Relaxed) {
+            self.i64_bounds
+                .overlay_max
+                .fetch_max(bmax, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn invalidate_i64_bounds(&self) {
+        use std::sync::atomic::Ordering;
+        self.i64_bounds
+            .overlay_exact
+            .store(false, Ordering::Release);
+        self.i64_bounds
+            .published_exact
+            .store(false, Ordering::Release);
+    }
+
+    /// Fold conservative overlay 8-byte key bounds into published bounds while
+    /// the seqlock `generation` is odd (called from `clear_all` / `retain_deferred`).
+    #[inline]
+    fn fold_overlay_bounds_into_published(&self) {
+        use std::sync::atomic::Ordering;
+        if !self.i64_bounds.overlay_exact.load(Ordering::Acquire) {
+            self.i64_bounds
+                .published_exact
+                .store(false, Ordering::Release);
+            return;
+        }
+        if self.i64_bounds.published_exact.load(Ordering::Acquire) {
+            let omin = self.i64_bounds.overlay_min.load(Ordering::Acquire);
+            let omax = self.i64_bounds.overlay_max.load(Ordering::Acquire);
+            if omin <= omax {
+                self.i64_bounds
+                    .published_min
+                    .fetch_min(omin, Ordering::Release);
+                self.i64_bounds
+                    .published_max
+                    .fetch_max(omax, Ordering::Release);
+            }
+        }
+    }
+
+    /// Return `true` iff every packed key in `ranges` is mathematically proven
+    /// absent from the published disk base by the exact 8-byte key envelope.
+    #[inline]
+    fn published_disjoint_from_packed_i64(&self, buf: &[u8], ranges: &[(usize, usize)]) -> bool {
+        use std::sync::atomic::Ordering;
+        if !self.i64_bounds.published_exact.load(Ordering::Acquire) {
+            return false;
+        }
+        let pmin = self.i64_bounds.published_min.load(Ordering::Acquire);
+        let pmax = self.i64_bounds.published_max.load(Ordering::Acquire);
+        if pmin > pmax {
+            return self.i64_bounds.published_exact.load(Ordering::Acquire);
+        }
+        for &(start, end) in ranges {
+            if end - start != 8 {
+                return false;
+            }
+            let slice = &buf[start..end];
+            let v = i64::from_le_bytes([
+                slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+            ]);
+            if v >= pmin && v <= pmax {
+                return false;
+            }
+        }
+        self.i64_bounds.published_exact.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -267,6 +430,7 @@ impl OverlayHash {
         if self.overflowed.0.swap(true, Ordering::AcqRel) {
             return;
         }
+        self.invalidate_i64_bounds();
         self.holds_every_row.0.store(false, Ordering::Release);
         self.near_cap.0.store(false, Ordering::Relaxed);
         for t in self.touched.iter() {
@@ -339,6 +503,9 @@ impl OverlayHash {
         if self.overflowed.0.load(Ordering::Acquire) {
             return;
         }
+        // Record bounds BEFORE publishing into `postings`/`touched` so any
+        // concurrent checkpoint that captures this row observes its key range.
+        self.note_overlay_key(&key);
         let t_shard = &self.touched[overlay_id_shard(entity_id)];
         let mut t_inner = t_shard.inner.write();
         if self.overflowed.0.load(Ordering::Acquire) {
@@ -409,6 +576,7 @@ impl OverlayHash {
         if self.overflowed.0.load(Ordering::Acquire) {
             return;
         }
+        self.invalidate_i64_bounds();
         let t_shard = &self.touched[overlay_id_shard(entity_id)];
         let mut t_inner = t_shard.inner.write();
         if self.overflowed.0.load(Ordering::Acquire) {
@@ -451,6 +619,7 @@ impl OverlayHash {
         if ranges.is_empty() || self.overflowed.0.load(Ordering::Acquire) {
             return;
         }
+        self.note_overlay_packed_batch(buf, ranges);
         // Check if any key exceeds key_bytes_max or would approach the global cap;
         // if so, fall back to per-row insert/require_scan for exact cap semantics.
         if self.near_cap.0.load(Ordering::Relaxed)
@@ -617,6 +786,7 @@ impl OverlayHash {
 
     fn clear_all(&self) {
         use std::sync::atomic::Ordering;
+        self.fold_overlay_bounds_into_published();
         self.holds_every_row.0.store(false, Ordering::Release);
         self.overflowed.0.store(false, Ordering::Release);
         self.near_cap.0.store(false, Ordering::Relaxed);
@@ -637,6 +807,7 @@ impl OverlayHash {
     fn retain_deferred(&self, rows: &std::collections::HashSet<EntityId>) {
         use std::sync::atomic::Ordering;
         let was_overflowed = self.overflowed.0.load(Ordering::Acquire);
+        self.fold_overlay_bounds_into_published();
         self.holds_every_row.0.store(false, Ordering::Release);
         let mut retained_touched: Vec<(EntityId, Option<Vec<u8>>)> = Vec::new();
         let mut retained_scan: Vec<EntityId> = Vec::new();
@@ -1080,14 +1251,97 @@ impl PagedHashIndex for RuntimeHashIndex {
     fn try_contains_key(&self, key: &[u8]) -> Option<bool> {
         use std::sync::atomic::Ordering;
         let g1 = self.generation.0.load(Ordering::Acquire);
-        if (g1 & 1) != 0 || !self.overlay.holds_every_row() || !self.overlay.is_authoritative() {
+        if (g1 & 1) != 0 || !self.overlay.is_authoritative() {
             return None;
         }
-        let present = self.overlay.contains_key(key);
+        if self.overlay.contains_key(key) {
+            return Some(true);
+        }
+        let published_disjoint = self.overlay.holds_every_row()
+            || self
+                .overlay
+                .published_disjoint_from_packed_i64(key, &[(0, key.len())]);
+        if !published_disjoint {
+            return None;
+        }
         if self.generation.0.load(Ordering::Acquire) != g1 {
             return None;
         }
-        Some(present)
+        Some(false)
+    }
+
+    fn precheck_published_packed(
+        &self,
+        buf: &[u8],
+        ranges: &[(usize, usize)],
+    ) -> PublishedPackedPrecheck {
+        use std::sync::atomic::Ordering;
+        let g1 = self.generation.0.load(Ordering::Acquire);
+        if (g1 & 1) != 0 || !self.overlay.is_authoritative() {
+            return PublishedPackedPrecheck::MaybePresent;
+        }
+        if ranges.is_empty()
+            || self.overlay.holds_every_row()
+            || self.overlay.published_disjoint_from_packed_i64(buf, ranges)
+        {
+            return if self.generation.0.load(Ordering::Acquire) == g1
+                && self.overlay.is_authoritative()
+            {
+                PublishedPackedPrecheck::CleanAtGeneration(g1)
+            } else {
+                PublishedPackedPrecheck::MaybePresent
+            };
+        }
+        // Overlapping keys or cold reopen: compute & sort digests and probe the
+        // published secondary B-tree OFF-LOCK via `SortedProbe::has_prefix`,
+        // dropping the `Arc<BTree>` immediately before acquiring any write lock.
+        let Some(inner) = self.runtime.upgrade() else {
+            return PublishedPackedPrecheck::MaybePresent;
+        };
+        let runtime = RedDBRuntime {
+            inner,
+            background_tasks: None,
+        };
+        let store = runtime.db().store();
+        let Some(index) =
+            store.secondary_index_unfenced(&self.collection, &self.name, &self.identity)
+        else {
+            return PublishedPackedPrecheck::MaybePresent;
+        };
+        let mut digests: Vec<[u8; 32]> = Vec::with_capacity(ranges.len());
+        for &(start, end) in ranges {
+            digests.push(self.projection.digest(&buf[start..end]));
+        }
+        digests.sort_unstable();
+        digests.dedup();
+        let present = index.any_digest_present_sorted(&digests);
+        drop(index);
+        match present {
+            Ok(false)
+                if self.generation.0.load(Ordering::Acquire) == g1
+                    && self.overlay.is_authoritative() =>
+            {
+                PublishedPackedPrecheck::CleanAtGeneration(g1)
+            }
+            _ => PublishedPackedPrecheck::MaybePresent,
+        }
+    }
+
+    fn try_any_key_present_packed_overlay_at(
+        &self,
+        buf: &[u8],
+        ranges: &[(usize, usize)],
+        expected_generation: u64,
+    ) -> Option<bool> {
+        use std::sync::atomic::Ordering;
+        let g1 = self.generation.0.load(Ordering::Acquire);
+        if g1 != expected_generation || (g1 & 1) != 0 || !self.overlay.is_authoritative() {
+            return None;
+        }
+        if self.overlay.any_key_present_packed(buf, ranges) {
+            return Some(true);
+        }
+        (self.generation.0.load(Ordering::Acquire) == g1).then_some(false)
     }
 
     fn try_any_key_present_packed(&self, buf: &[u8], ranges: &[(usize, usize)]) -> Option<bool> {
@@ -1099,11 +1353,13 @@ impl PagedHashIndex for RuntimeHashIndex {
         if self.overlay.any_key_present_packed(buf, ranges) {
             return Some(true);
         }
-        if self.overlay.holds_every_row() {
+        if self.overlay.holds_every_row()
+            || self.overlay.published_disjoint_from_packed_i64(buf, ranges)
+        {
             return (self.generation.0.load(Ordering::Acquire) == g1).then_some(false);
         }
-        // Post-checkpoint: pin the published secondary index once for the batch
-        // and verify none of the packed keys collide in the published tree.
+        // Post-checkpoint fallback when keys overlap the published range or on
+        // cold reopen: pin once and probe sorted digests via `SortedProbe`.
         let inner = self.runtime.upgrade()?;
         let runtime = RedDBRuntime {
             inner,
@@ -1111,15 +1367,113 @@ impl PagedHashIndex for RuntimeHashIndex {
         };
         let store = runtime.db().store();
         let index = store.secondary_index_unfenced(&self.collection, &self.name, &self.identity)?;
+        let mut digests: Vec<[u8; 32]> = Vec::with_capacity(ranges.len());
         for &(start, end) in ranges {
-            let digest = self.projection.digest(&buf[start..end]);
-            let mut cursor = index.candidates(&digest).ok()?;
-            if cursor.next_id().ok()?.is_some() {
-                return Some(true);
+            digests.push(self.projection.digest(&buf[start..end]));
+        }
+        digests.sort_unstable();
+        digests.dedup();
+        let present = index.any_digest_present_sorted(&digests).ok()?;
+        drop(index);
+        if present {
+            return Some(true);
+        }
+        (self.generation.0.load(Ordering::Acquire) == g1).then_some(false)
+    }
+
+    fn overlay_insert_columnar_batch(
+        &self,
+        ids: &[EntityId],
+        schema: &[String],
+        rows: &[Vec<reddb_types::Value>],
+    ) -> bool {
+        if ids.is_empty() || rows.is_empty() {
+            return true;
+        }
+        if self.projection.columns.is_empty()
+            || self.projection.columns.iter().any(|c| c.contains('.'))
+        {
+            return false;
+        }
+        let mut slots = Vec::with_capacity(self.projection.columns.len());
+        for col in &self.projection.columns {
+            let Some(pos) = schema.iter().position(|s| s == col) else {
+                // Column absent from this batch's schema: matches `raw_key_from_fields -> Ok(None)`.
+                return true;
+            };
+            slots.push(pos);
+        }
+        let mut buf = Vec::with_capacity(ids.len() * 16);
+        let mut ranges = Vec::with_capacity(ids.len());
+        let mut valid_ids = Vec::with_capacity(ids.len());
+        if slots.len() == 1 {
+            let col = &self.projection.columns[0];
+            let slot = slots[0];
+            let has_uuid_col = self.projection.uuid_columns.iter().any(|u| u == col);
+            let mut stack = [0u8; 16];
+            for (&entity_id, vals) in ids.iter().zip(rows.iter()) {
+                let Some(raw_val) = vals.get(slot) else {
+                    continue;
+                };
+                let legacy = if has_uuid_col {
+                    super::index_store::legacy_index_uuid(
+                        &self.projection.uuid_columns,
+                        col,
+                        raw_val,
+                    )
+                } else {
+                    None
+                };
+                let val = legacy.as_ref().unwrap_or(raw_val);
+                let key = super::index_store::value_to_bytes_cow(val, &mut stack);
+                if key.len() > self.projection.key_bytes_max {
+                    self.overlay.require_scan(entity_id);
+                } else {
+                    let start = buf.len();
+                    buf.extend_from_slice(&key);
+                    ranges.push((start, buf.len()));
+                    valid_ids.push(entity_id);
+                }
+            }
+        } else {
+            for (&entity_id, vals) in ids.iter().zip(rows.iter()) {
+                match bounded_hash_index_key_from(
+                    &self.projection.columns,
+                    self.projection.key_bytes_max,
+                    |column| {
+                        let idx = self.projection.columns.iter().position(|c| c == column)?;
+                        let raw_val = vals.get(slots[idx])?;
+                        Some(
+                            super::index_store::legacy_index_uuid(
+                                &self.projection.uuid_columns,
+                                column,
+                                raw_val,
+                            )
+                            .map(std::borrow::Cow::Owned)
+                            .unwrap_or(std::borrow::Cow::Borrowed(raw_val)),
+                        )
+                    },
+                ) {
+                    Ok(Some(key)) => {
+                        let start = buf.len();
+                        buf.extend_from_slice(&key);
+                        ranges.push((start, buf.len()));
+                        valid_ids.push(entity_id);
+                    }
+                    Ok(None) => {}
+                    Err(_) => self.overlay.require_scan(entity_id),
+                }
             }
         }
-        drop(index);
-        (self.generation.0.load(Ordering::Acquire) == g1).then_some(false)
+        if !ranges.is_empty() {
+            self.overlay.insert_packed_batch(
+                &buf,
+                &ranges,
+                &valid_ids,
+                self.projection.key_bytes_max,
+            );
+        }
+        true
     }
 
     fn overlay_insert_raw(&self, key: &[u8], entity_id: EntityId) {

@@ -84,6 +84,10 @@ pub(super) struct BackingRead {
     pub source: Arc<dyn CollectionRead + Send + Sync>,
     pub root_page: u32,
     pub total_entities: u64,
+    /// Highest physical entity ID proven present in `source`, or `Some(0)` when
+    /// `source` is proven empty. `None` when `source` cannot prove a bound
+    /// (`B-35a`).
+    pub max_entity_id: Option<u64>,
     pub format_version: u32,
     pub read_bytes_max: usize,
     pub removed: HashSet<EntityId>,
@@ -676,10 +680,12 @@ impl SegmentManager {
         self.entity_segment.write().clear();
         self.total_entities_atomic
             .store(total_entities, Ordering::Relaxed);
+        let max_entity_id = source.max_entity_id().map(|id| id.raw());
         *backing = Some(BackingRead {
             source,
             root_page,
             total_entities,
+            max_entity_id,
             format_version,
             read_bytes_max,
             removed: HashSet::new(),
@@ -775,6 +781,7 @@ impl SegmentManager {
         if let Some((root_page, total_entities)) = published {
             backing.root_page = root_page;
             backing.total_entities = total_entities;
+            backing.max_entity_id = backing.source.max_entity_id().map(|id| id.raw());
             backing.removed.clear();
             backing.logged_removals.clear();
             self.unconfirmed_removals.lock().clear();
@@ -1554,6 +1561,12 @@ impl SegmentManager {
         let Some(backing) = backing.as_ref() else {
             return Ok(());
         };
+        if backing
+            .max_entity_id
+            .is_some_and(|max_id| id.raw() > max_id)
+        {
+            return Ok(());
+        }
         if !backing.removed.contains(&id)
             && backing
                 .source
@@ -1562,6 +1575,62 @@ impl SegmentManager {
                 .is_some()
         {
             return Err(SegmentError::AlreadyExists(id));
+        }
+        Ok(())
+    }
+
+    /// Batch counterpart of [`reject_backing_duplicate`] (`B-35a`): acquires
+    /// `self.backing.read()` once for the whole batch and elides every B-tree
+    /// seek in O(1) when all explicit IDs lie strictly above `backing.max_entity_id`.
+    /// When any explicit ID may overlap the published base, probes only those IDs
+    /// (sharing leaves via `sorted_record_probe` when `strictly_ascending`).
+    pub(super) fn reject_backing_duplicates_batch(
+        &self,
+        entities: &[UnifiedEntity],
+        min_explicit_id: u64,
+        strictly_ascending: bool,
+    ) -> Result<(), SegmentError> {
+        let backing = self.backing.read();
+        let Some(backing) = backing.as_ref() else {
+            return Ok(());
+        };
+        if backing
+            .max_entity_id
+            .is_some_and(|max_id| min_explicit_id > max_id)
+        {
+            return Ok(());
+        }
+        let max_id = backing.max_entity_id.unwrap_or(u64::MAX);
+        if strictly_ascending {
+            if let Some(mut probe) = backing.source.sorted_record_probe() {
+                for entity in entities {
+                    let raw = entity.id.raw();
+                    if raw == 0 || raw > max_id || backing.removed.contains(&entity.id) {
+                        continue;
+                    }
+                    if probe(entity.id, backing.read_bytes_max)
+                        .map_err(|error| SegmentError::BackingRead(error.to_string()))?
+                        .is_some()
+                    {
+                        return Err(SegmentError::AlreadyExists(entity.id));
+                    }
+                }
+                return Ok(());
+            }
+        }
+        for entity in entities {
+            let raw = entity.id.raw();
+            if raw == 0 || raw > max_id || backing.removed.contains(&entity.id) {
+                continue;
+            }
+            if backing
+                .source
+                .get_record(entity.id, backing.read_bytes_max)
+                .map_err(|error| SegmentError::BackingRead(error.to_string()))?
+                .is_some()
+            {
+                return Err(SegmentError::AlreadyExists(entity.id));
+            }
         }
         Ok(())
     }

@@ -1404,14 +1404,56 @@ impl SegmentManager {
         mut entities: Vec<UnifiedEntity>,
         preserve_sequence: bool,
     ) -> Result<Vec<EntityId>, SegmentError> {
-        // Reject the complete cold batch before publishing any of it.
+        // Reject the complete cold batch before publishing any of it (`B-35a`):
+        // acquire `backing`, `growing`, and `sealed` locks once per batch and
+        // elide published B-tree seeks when all explicit IDs exceed `max_entity_id`.
         if self.has_backing() {
-            let mut identities = std::collections::HashSet::with_capacity(entities.len());
+            let mut any_explicit = false;
+            let mut strictly_ascending = true;
+            let mut min_explicit_id = u64::MAX;
+            let mut prev_id = 0u64;
             for entity in &entities {
-                if entity.id.raw() != 0 {
-                    self.reject_backing_duplicate(entity.id)?;
-                    if self.get_with(entity.id, |_| ()).is_some() || !identities.insert(entity.id) {
-                        return Err(SegmentError::AlreadyExists(entity.id));
+                let raw = entity.id.raw();
+                if raw != 0 {
+                    if any_explicit && raw <= prev_id {
+                        strictly_ascending = false;
+                    }
+                    any_explicit = true;
+                    min_explicit_id = min_explicit_id.min(raw);
+                    prev_id = raw;
+                }
+            }
+            if any_explicit {
+                self.reject_backing_duplicates_batch(
+                    &entities,
+                    min_explicit_id,
+                    strictly_ascending,
+                )?;
+                if !strictly_ascending {
+                    let mut identities = std::collections::HashSet::with_capacity(entities.len());
+                    for entity in &entities {
+                        if entity.id.raw() != 0 && !identities.insert(entity.id) {
+                            return Err(SegmentError::AlreadyExists(entity.id));
+                        }
+                    }
+                }
+                if let Some(growing_arc) = self.growing.read().as_ref() {
+                    let growing = growing_arc.read();
+                    for entity in &entities {
+                        if entity.id.raw() != 0 && growing.get(entity.id).is_some() {
+                            return Err(SegmentError::AlreadyExists(entity.id));
+                        }
+                    }
+                }
+                let sealed = self.sealed.read();
+                if !sealed.is_empty() {
+                    for segment in sealed.iter() {
+                        let seg = segment.read();
+                        for entity in &entities {
+                            if entity.id.raw() != 0 && seg.get(entity.id).is_some() {
+                                return Err(SegmentError::AlreadyExists(entity.id));
+                            }
+                        }
                     }
                 }
             }
