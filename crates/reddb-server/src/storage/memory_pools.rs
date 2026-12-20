@@ -64,6 +64,11 @@ impl PaddedAtomicU64 {
     }
 
     #[inline]
+    fn fetch_sub(&self, value: u64, order: Ordering) -> u64 {
+        self.0.fetch_sub(value, order)
+    }
+
+    #[inline]
     fn fetch_update<F>(&self, set_order: Ordering, fetch_order: Ordering, f: F) -> Result<u64, u64>
     where
         F: FnMut(u64) -> Option<u64>,
@@ -523,9 +528,18 @@ pub struct MemoryAccounting {
     elastic_slab_pool: OnceLock<Arc<crate::storage::elastic_slab::ElasticSlabPool>>,
     elastic_sql_projections:
         OnceLock<Arc<crate::storage::elastic_projection::ElasticSqlProjectionCache>>,
+    // Single authoritative lock-free committed-bytes ledger equal to
+    // `admission_non_query_bytes + used_bytes[QueryBuffers] + elastic_accel_bytes`
+    // (`M-14` Part 3). `try_charge_query_buffer` / `release_query_buffer`
+    // linearize directly on this 128-byte-padded atomic without acquiring
+    // `admission_non_query_bytes`, eliminating global mutex contention across
+    // concurrent read threads while remaining strictly exact with mutations,
+    // storage sample reconciliations, and elastic acceleration reservations.
+    admission_committed_bytes: PaddedAtomicU64,
     // Sampled storage plus outstanding mutation growth. This short ledger lock
-    // never covers sampling or storage access: read callbacks can admit output
-    // while a sampler waits for their segment lock without an ABBA deadlock.
+    // serializes storage sample reconciliations and mutation/elastic writers;
+    // it never covers sampling or storage access, and read-side query buffer
+    // admission never acquires it.
     admission_non_query_bytes: parking_lot::Mutex<u64>,
 }
 
@@ -570,6 +584,7 @@ impl MemoryAccounting {
             elastic_accel_bytes: PaddedAtomicU64::new(0),
             elastic_slab_pool: OnceLock::new(),
             elastic_sql_projections: OnceLock::new(),
+            admission_committed_bytes: PaddedAtomicU64::new(0),
             admission_non_query_bytes: parking_lot::Mutex::new(0),
         }
     }
@@ -689,7 +704,7 @@ impl MemoryAccounting {
         if self.elastic_borrowing_paused() {
             return false;
         }
-        let non_query = self.admission_non_query_bytes.lock();
+        let _non_query = self.admission_non_query_bytes.lock();
         let usable_global = self
             .budget
             .resolved_bytes
@@ -700,9 +715,7 @@ impl MemoryAccounting {
         if projected_pool > self.elastic_ceiling_bytes(pool) {
             return false;
         }
-        let Some(committed) = self.committed_bytes_locked(*non_query) else {
-            return false;
-        };
+        let committed = self.admission_committed_bytes.load(Ordering::Acquire);
         let baseline = self.total_used_bytes().max(committed);
         let Some(projected_total) = baseline.checked_add(bytes) else {
             return false;
@@ -764,7 +777,7 @@ impl MemoryAccounting {
         if cap_bytes == 0 || self.elastic_borrowing_paused() {
             return false;
         }
-        let non_query = self.admission_non_query_bytes.lock();
+        let _non_query = self.admission_non_query_bytes.lock();
         let current_accel = self.elastic_accel_bytes.load(Ordering::Relaxed);
         let Some(projected_accel) = current_accel.checked_add(bytes) else {
             return false;
@@ -776,16 +789,6 @@ impl MemoryAccounting {
             .budget
             .resolved_bytes
             .saturating_sub(self.elastic_reserve_bytes());
-        let Some(committed) = self.committed_bytes_locked(*non_query) else {
-            return false;
-        };
-        let baseline = self.total_used_bytes().max(committed);
-        let Some(projected_total) = baseline.checked_add(bytes) else {
-            return false;
-        };
-        if projected_total > usable_global {
-            return false;
-        }
         let sibling_floors: u64 = MEMORY_POOLS
             .iter()
             .map(|&pool| self.used_bytes(pool).max(self.floor_bytes(pool)))
@@ -793,7 +796,30 @@ impl MemoryAccounting {
         if sibling_floors.saturating_add(projected_accel) > usable_global {
             return false;
         }
-        self.elastic_accel_bytes.fetch_add(bytes, Ordering::Relaxed);
+        let total_used = self.total_used_bytes();
+        let mut committed = self.admission_committed_bytes.load(Ordering::Acquire);
+        let projected_total = loop {
+            let baseline = total_used.max(committed);
+            let Some(projected_total) = baseline.checked_add(bytes) else {
+                return false;
+            };
+            if projected_total > usable_global {
+                return false;
+            }
+            let Some(next_committed) = committed.checked_add(bytes) else {
+                return false;
+            };
+            match self.admission_committed_bytes.compare_exchange_weak(
+                committed,
+                next_committed,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break projected_total,
+                Err(actual) => committed = actual,
+            }
+        };
+        self.elastic_accel_bytes.fetch_add(bytes, Ordering::Release);
         self.observe_total_used(projected_total);
         true
     }
@@ -804,14 +830,18 @@ impl MemoryAccounting {
         if bytes == 0 {
             return;
         }
-        self.elastic_accel_bytes
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                Some(
-                    used.checked_sub(bytes)
-                        .expect("elastic acceleration credit released once"),
-                )
-            })
-            .expect("elastic acceleration counter update cannot be rejected");
+        let prev_accel = self.elastic_accel_bytes.fetch_sub(bytes, Ordering::AcqRel);
+        assert!(
+            prev_accel >= bytes,
+            "elastic acceleration credit released once"
+        );
+        let prev_committed = self
+            .admission_committed_bytes
+            .fetch_sub(bytes, Ordering::Release);
+        debug_assert!(
+            prev_committed >= bytes,
+            "admission committed ledger underflow on elastic accel release"
+        );
     }
 
     /// Snapshot live telemetry from the unified elastic slab pool without
@@ -1084,56 +1114,97 @@ impl MemoryAccounting {
         }
     }
 
-    /// Non-locking committed-bytes sum called strictly while holding
-    /// `self.admission_non_query_bytes.lock()`. Counts sampled/reserved
-    /// storage (`non_query`), owned `QueryBuffers`, and owned disposable
-    /// `elastic_accel_bytes` exactly once without reacquiring the mutex.
-    #[inline]
-    fn committed_bytes_locked(&self, non_query: u64) -> Option<u64> {
-        non_query
-            .checked_add(self.used_bytes(MemoryPool::QueryBuffers))?
-            .checked_add(self.elastic_accel_bytes.load(Ordering::Relaxed))
-    }
-
     /// Publish a completed storage sample and its still-outstanding mutation
     /// reservations. The runtime serializes samplers; owned query buffers and
-    /// owned elastic acceleration reservations are read under this ledger lock
-    /// and can never be overwritten by a sample.
+    /// owned elastic acceleration reservations remain accounted in
+    /// `admission_committed_bytes` and can never be overwritten by a sample.
     pub(crate) fn reconcile_non_query_admission(&self, bytes: u64) {
         let mut non_query = self.admission_non_query_bytes.lock();
+        let old_bytes = *non_query;
         *non_query = bytes;
-        let total = self.committed_bytes_locked(bytes).unwrap_or(u64::MAX);
+        let total = if bytes >= old_bytes {
+            let delta = bytes - old_bytes;
+            self.admission_committed_bytes
+                .fetch_add(delta, Ordering::AcqRel)
+                .saturating_add(delta)
+        } else {
+            let delta = old_bytes - bytes;
+            let prev = self
+                .admission_committed_bytes
+                .fetch_sub(delta, Ordering::AcqRel);
+            debug_assert!(
+                prev >= delta,
+                "admission committed ledger underflow on storage reconciliation"
+            );
+            prev.saturating_sub(delta)
+        };
         self.observe_total_used(total);
     }
 
+    /// Lock-free query-buffer admission (`M-14` Part 3).
+    ///
+    /// Atomically reserves `bytes` on `admission_committed_bytes`
+    /// (`non_query + QueryBuffers + elastic_accel <= budget.resolved_bytes`)
+    /// without acquiring `admission_non_query_bytes`, eliminating global mutex
+    /// contention across concurrent read threads while remaining strictly
+    /// linearizable with mutations, sample reconciliations, and elastic
+    /// acceleration reservations.
+    #[inline]
     pub(crate) fn try_charge_query_buffer(&self, bytes: u64) -> bool {
-        let non_query = self.admission_non_query_bytes.lock();
-        let Some(projected) = self
-            .committed_bytes_locked(*non_query)
-            .and_then(|used| used.checked_add(bytes))
-        else {
-            return false;
-        };
-        if projected > self.budget.resolved_bytes {
-            return false;
+        if bytes == 0 {
+            return true;
         }
-        self.charge(MemoryPool::QueryBuffers, bytes);
-        self.observe_total_used(projected);
-        true
+        let budget = self.budget.resolved_bytes;
+        let mut committed = self.admission_committed_bytes.load(Ordering::Acquire);
+        loop {
+            let Some(projected) = committed.checked_add(bytes) else {
+                return false;
+            };
+            if projected > budget {
+                return false;
+            }
+            match self.admission_committed_bytes.compare_exchange_weak(
+                committed,
+                projected,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    self.used_bytes[MemoryPool::QueryBuffers.index()]
+                        .fetch_add(bytes, Ordering::Release);
+                    self.observe_total_used(projected);
+                    return true;
+                }
+                Err(actual) => committed = actual,
+            }
+        }
     }
 
     /// Hold growth until a later sample observes its completed publication.
     pub(crate) fn try_reserve_mutation_growth(&self, bytes: u64) -> bool {
-        let mut non_query = self.admission_non_query_bytes.lock();
-        let Some(projected) = self
-            .committed_bytes_locked(*non_query)
-            .and_then(|used| used.checked_add(bytes))
-        else {
-            return false;
-        };
-        if projected > self.budget.resolved_bytes {
-            return false;
+        if bytes == 0 {
+            return true;
         }
+        let mut non_query = self.admission_non_query_bytes.lock();
+        let budget = self.budget.resolved_bytes;
+        let mut committed = self.admission_committed_bytes.load(Ordering::Acquire);
+        let projected = loop {
+            let Some(projected) = committed.checked_add(bytes) else {
+                return false;
+            };
+            if projected > budget {
+                return false;
+            }
+            match self.admission_committed_bytes.compare_exchange_weak(
+                committed,
+                projected,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break projected,
+                Err(actual) => committed = actual,
+            }
+        };
         *non_query += bytes;
         self.observe_total_used(projected);
         true
@@ -1141,12 +1212,21 @@ impl MemoryAccounting {
 
     /// Owned buffers must be charged once and released once. A mismatch is an
     /// ownership bug, not a sampled counter that can safely saturate.
+    #[inline]
     pub(crate) fn release_query_buffer(&self, bytes: u64) {
-        self.used_bytes[MemoryPool::QueryBuffers.index()]
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                Some(used.checked_sub(bytes).expect("query buffer released once"))
-            })
-            .expect("query buffer counter update cannot be rejected");
+        if bytes == 0 {
+            return;
+        }
+        let prev_pool =
+            self.used_bytes[MemoryPool::QueryBuffers.index()].fetch_sub(bytes, Ordering::AcqRel);
+        assert!(prev_pool >= bytes, "query buffer released once");
+        let prev_committed = self
+            .admission_committed_bytes
+            .fetch_sub(bytes, Ordering::Release);
+        debug_assert!(
+            prev_committed >= bytes,
+            "admission committed ledger underflow on query buffer release"
+        );
     }
 
     /// This pool's live usage.
@@ -1733,5 +1813,104 @@ mod tests {
         acc.release_query_buffer(32 * MIB);
         assert_eq!(acc.elastic_accel_bytes(), 0);
         assert_eq!(acc.total_used_bytes(), 0);
+        assert_eq!(acc.admission_committed_bytes.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn lockfree_query_buffer_charge_never_blocks_on_non_query_mutex_and_stays_exact() {
+        let acc = Arc::new(MemoryAccounting::new(
+            budget(64 * MIB),
+            DeployProfile::Cluster,
+        ));
+        // Zero-byte charge/release no-ops cleanly.
+        assert!(acc.try_charge_query_buffer(0));
+        acc.release_query_buffer(0);
+        assert_eq!(acc.used_bytes(MemoryPool::QueryBuffers), 0);
+        assert_eq!(acc.admission_committed_bytes.load(Ordering::Acquire), 0);
+
+        // Proof of lock-freedom: while `admission_non_query_bytes` is held by
+        // this thread, another thread MUST complete `try_charge_query_buffer`
+        // and `release_query_buffer` without ever blocking on the mutex.
+        {
+            let _held = acc.admission_non_query_bytes.lock();
+            let acc_clone = Arc::clone(&acc);
+            let handle = std::thread::spawn(move || {
+                assert!(acc_clone.try_charge_query_buffer(16 * MIB));
+                assert_eq!(acc_clone.used_bytes(MemoryPool::QueryBuffers), 16 * MIB);
+                acc_clone.release_query_buffer(16 * MIB);
+                assert_eq!(acc_clone.used_bytes(MemoryPool::QueryBuffers), 0);
+            });
+            handle
+                .join()
+                .expect("lock-free query buffer charge/release must not block on non-query mutex");
+        }
+
+        // High-concurrency linearizability stress across 16 threads:
+        // 12 query-buffer reader threads + 2 mutation/reconcile threads + 2 elastic-accel threads
+        // all racing against a tight 4 MiB budget.
+        let tight = Arc::new(MemoryAccounting::new(
+            budget(4 * MIB),
+            DeployProfile::Cluster,
+        ));
+        let budget_bytes = tight.budget().resolved_bytes;
+        let max_observed = Arc::new(AtomicU64::new(0));
+        let mut handles = Vec::new();
+
+        for _ in 0..12 {
+            let a = Arc::clone(&tight);
+            let peak = Arc::clone(&max_observed);
+            handles.push(std::thread::spawn(move || {
+                for i in 0..4_000u64 {
+                    let req = ((i % 16) + 1) * 16 * 1024;
+                    if a.try_charge_query_buffer(req) {
+                        let cur = a.admission_committed_bytes.load(Ordering::Acquire);
+                        peak.fetch_max(cur, Ordering::Relaxed);
+                        a.release_query_buffer(req);
+                    }
+                }
+            }));
+        }
+        for _ in 0..2 {
+            let a = Arc::clone(&tight);
+            let peak = Arc::clone(&max_observed);
+            handles.push(std::thread::spawn(move || {
+                for i in 0..1_000u64 {
+                    let req = ((i % 8) + 1) * 64 * 1024;
+                    if a.try_reserve_mutation_growth(req) {
+                        let cur = a.admission_committed_bytes.load(Ordering::Acquire);
+                        peak.fetch_max(cur, Ordering::Relaxed);
+                        // Reconcile drops outstanding mutation growth cleanly.
+                        a.reconcile_non_query_admission(0);
+                    }
+                }
+            }));
+        }
+        for _ in 0..2 {
+            let a = Arc::clone(&tight);
+            let peak = Arc::clone(&max_observed);
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..1_000u64 {
+                    if a.try_reserve_elastic_accel(64 * 1024, 512 * 1024) {
+                        let cur = a.admission_committed_bytes.load(Ordering::Acquire);
+                        peak.fetch_max(cur, Ordering::Relaxed);
+                        a.release_elastic_accel(64 * 1024);
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("stress worker");
+        }
+        tight.reconcile_non_query_admission(0);
+
+        assert!(
+            max_observed.load(Ordering::Acquire) <= budget_bytes,
+            "committed ledger must never exceed budget ({} > {budget_bytes})",
+            max_observed.load(Ordering::Acquire)
+        );
+        assert_eq!(tight.used_bytes(MemoryPool::QueryBuffers), 0);
+        assert_eq!(tight.elastic_accel_bytes(), 0);
+        assert_eq!(tight.admission_committed_bytes.load(Ordering::Acquire), 0);
+        assert_eq!(tight.total_used_bytes(), 0);
     }
 }
