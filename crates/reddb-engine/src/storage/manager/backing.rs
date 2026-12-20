@@ -85,7 +85,7 @@ impl BorrowedDocumentScanMetrics {
 /// A collection's base locked for writing by a host that will install a new
 /// base under it; see `SegmentManager::reserve_backing`.
 pub struct BackingReservation<'a> {
-    guard: parking_lot::RwLockWriteGuard<'a, Option<BackingRead>>,
+    guard: ShardedRwLockWriteGuard<'a, Option<BackingRead>>,
     manager: &'a SegmentManager,
 }
 
@@ -1103,7 +1103,7 @@ impl SegmentManager {
             return Ok(None);
         };
         let rev = self.backing_revision.load(Ordering::Acquire);
-        if backing.removed.contains(&id) {
+        if !backing.removed.is_empty() && backing.removed.contains(&id) {
             return Ok(None);
         }
         let limit_bytes = limit_bytes.min(backing.read_bytes_max);
@@ -1161,7 +1161,7 @@ impl SegmentManager {
         let Some(backing) = backing.as_ref() else {
             return Ok(None);
         };
-        if backing.removed.contains(&id) {
+        if !backing.removed.is_empty() && backing.removed.contains(&id) {
             return Ok(None);
         }
         let Some(record) = read_base(backing, limit_bytes)? else {
@@ -2773,7 +2773,7 @@ impl SegmentManager {
         let Some(backing) = backing.as_ref() else {
             return Ok(None);
         };
-        if backing.removed.contains(&id) {
+        if !backing.removed.is_empty() && backing.removed.contains(&id) {
             return Ok(None);
         }
         backing

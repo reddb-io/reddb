@@ -19,12 +19,10 @@ impl PageStore for PublishingPages {
         // root at the final hop so the retry must descend through that root.
         if self.reads.fetch_add(1, AtomicOrdering::Relaxed) == 32 {
             if let Some((tree, root)) = self.publication.lock().expect("publication").take() {
-                *tree
-                    .upgrade()
+                tree.upgrade()
                     .expect("live tree")
                     .root_page_id
-                    .write()
-                    .expect("root") = root;
+                    .store(root, AtomicOrdering::Release);
             }
         }
         let page = self.pages.lock().expect("pages")[&id].clone();
@@ -130,7 +128,7 @@ fn root_retry_preserves_read_budget_before_overflow_or_decompression() {
         );
 
         let arm_retry = || {
-            *tree.root_page_id.write().expect("root") = first_leaf;
+            tree.root_page_id.store(first_leaf, AtomicOrdering::Release);
             *pages.publication.lock().expect("publication") =
                 Some((Arc::downgrade(&tree), current_root));
             pages.reads.store(0, AtomicOrdering::Relaxed);
@@ -1843,4 +1841,233 @@ fn b35a_last_key_and_sorted_probe_has_prefix() {
     let mut above_max = [0xFFu8; 32];
     above_max[0] = 0xFF;
     assert!(!probe.has_prefix(&above_max).expect("above max"));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct TempPagerFileGuard(std::path::PathBuf);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl TempPagerFileGuard {
+    fn new(tag: &str) -> Self {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let n = COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("reddb-m14-{tag}-{}-{n}.rdb", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        Self(path)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for TempPagerFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn m14_cursor_seek_and_first_leaf_next_zero_page_clones_on_verified_pager() {
+    use crate::storage::page_cache::borrowed_page_stats_snapshot;
+    use crate::storage::pager::{NoWal, Pager, PagerConfig};
+    use reddb_file::{OpenMode, StdVfs, Vfs};
+
+    let guard = TempPagerFileGuard::new("cursor-zero-clone");
+    let file = StdVfs
+        .open(&guard.0, OpenMode::create_keep())
+        .expect("create db file");
+    let pager = Arc::new(
+        Pager::open_owned(
+            file,
+            guard.0.clone(),
+            PagerConfig {
+                cache_size: 4096,
+                ..Default::default()
+            },
+            NoWal,
+            true,
+        )
+        .expect("open pager"),
+    );
+
+    const KEYS: u64 = 2_048;
+    let payload = vec![0x5Au8; 96];
+    let entries: Vec<(Vec<u8>, Vec<u8>)> = (0..KEYS)
+        .map(|k| ((k * 2).to_be_bytes().to_vec(), payload.clone()))
+        .collect();
+    let writer = BTree::new_verified(Arc::clone(&pager)).expect("verified tree");
+    writer.bulk_insert_sorted(&entries).expect("bulk load");
+    let (root_id, proof) = writer
+        .seal_page_proofs()
+        .expect("seal proofs")
+        .expect("proof root");
+    let verified =
+        BTree::with_verified_root(Arc::clone(&pager), root_id, proof).expect("open verified");
+
+    // Warm all B-tree pages and proof metadata in `PageCache`.
+    for k in 0..KEYS {
+        assert_eq!(
+            verified.get(&(k * 2).to_be_bytes()).expect("warm get"),
+            Some(payload.clone())
+        );
+    }
+
+    // Measure `cursor_seek` + `cursor.next()` (the exact secondary hash-index
+    // point lookup access pattern) using this pager's isolated `cache_stats()`
+    // and prove ZERO 16 KiB `Page::clone` hits on every single seek+next lookup.
+    let stats_before = pager.cache_stats();
+    let borrowed_before = borrowed_page_stats_snapshot();
+    for k in 0..512u64 {
+        let key = (k * 4).to_be_bytes();
+        let mut cursor = verified.cursor_seek(&key).expect("cursor_seek");
+        let (got_key, got_val) = cursor.next().expect("cursor next").expect("present entry");
+        assert_eq!(got_key.as_slice(), &key);
+        assert_eq!(got_val, payload);
+    }
+    let stats_after = pager.cache_stats();
+    let borrowed_after = borrowed_page_stats_snapshot();
+    assert!(
+        borrowed_after.borrowed_hits_total > borrowed_before.borrowed_hits_total,
+        "cursor_seek + first-leaf next must serve hits through zero-clone with_read_page"
+    );
+    assert!(
+        stats_after.hits > stats_before.hits,
+        "expected warm cache hits on verified pager"
+    );
+    assert_eq!(
+        stats_after
+            .owned_clone_hits
+            .saturating_sub(stats_before.owned_clone_hits),
+        0,
+        "cursor_seek + single-leaf next must perform 0 owned 16 KiB Page::clone hits on warm cache"
+    );
+
+    // Also verify cross-leaf continuation after a zero-clone first-leaf `next()`
+    // returns the exact next key across every leaf boundary.
+    for k in 0..512u64 {
+        let key = (k * 4).to_be_bytes();
+        let mut cursor = verified.cursor_seek(&key).expect("cursor_seek cross");
+        let (k1, _) = cursor.next().expect("first").expect("entry 1");
+        assert_eq!(k1.as_slice(), &key);
+        let (k2, v2) = cursor.next().expect("second").expect("entry 2");
+        assert_eq!(k2.as_slice(), &(k * 4 + 2).to_be_bytes());
+        assert_eq!(v2, payload);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn m14_published_verified_btree_concurrent_point_reads_and_scaling() {
+    use crate::storage::collection_read::PagedCollection;
+    use crate::storage::entity::{EntityId, UnifiedEntity};
+    use crate::storage::manager::SegmentManager;
+    use crate::storage::metadata_codec::serialize_entity_record;
+    use crate::storage::pager::{NoWal, Pager, PagerConfig};
+    use reddb_file::{OpenMode, StdVfs, Vfs};
+
+    let guard = TempPagerFileGuard::new("published-scale");
+    let file = StdVfs
+        .open(&guard.0, OpenMode::create_keep())
+        .expect("create db file");
+    let pager = Arc::new(
+        Pager::open_owned(
+            file,
+            guard.0.clone(),
+            PagerConfig {
+                cache_size: 4096,
+                ..Default::default()
+            },
+            NoWal,
+            true,
+        )
+        .expect("open pager"),
+    );
+
+    const ROWS: u64 = 4_096;
+    let mut entries = Vec::with_capacity(ROWS as usize);
+    for id in 1..=ROWS {
+        let entity = UnifiedEntity::table_row(
+            EntityId::new(id),
+            "m14_published_scale",
+            id,
+            vec![
+                reddb_types::Value::Integer(id as i64),
+                reddb_types::Value::text(format!("payload-value-{id:08}")),
+            ],
+        );
+        let bytes = serialize_entity_record(&entity, None, crate::storage::page::DB_VERSION);
+        entries.push((id.to_be_bytes().to_vec(), bytes));
+    }
+
+    let writer = BTree::new_verified(Arc::clone(&pager)).expect("verified tree");
+    writer.bulk_insert_sorted(&entries).expect("bulk load");
+    let (root_id, proof) = writer.seal_page_proofs().expect("seal").expect("proof");
+    let verified = Arc::new(
+        BTree::with_verified_root(Arc::clone(&pager), root_id, proof).expect("open verified"),
+    );
+
+    let manager = Arc::new(SegmentManager::new("m14_published_scale"));
+    manager.install_paged_backing(
+        PagedCollection::new(Arc::clone(&verified)),
+        root_id,
+        crate::storage::page::DB_VERSION,
+        usize::MAX,
+        ROWS,
+    );
+
+    // Warm all pages and digests once.
+    for id in 1..=ROWS {
+        let entity = manager
+            .try_get(EntityId::new(id), usize::MAX)
+            .expect("warm try_get")
+            .expect("row exists");
+        assert_eq!(entity.id, EntityId::new(id));
+    }
+
+    let bench_threads = |threads: usize, ops_per_thread: usize| -> f64 {
+        let barrier = Arc::new(std::sync::Barrier::new(threads));
+        let start = std::time::Instant::now();
+        let handles: Vec<_> = (0..threads)
+            .map(|tid| {
+                let mgr = Arc::clone(&manager);
+                let b = Arc::clone(&barrier);
+                std::thread::Builder::new()
+                    .stack_size(4 * 1024 * 1024)
+                    .spawn(move || {
+                        b.wait();
+                        let mut x = (tid as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                        for _ in 0..ops_per_thread {
+                            x ^= x << 13;
+                            x ^= x >> 7;
+                            x ^= x << 17;
+                            let id = (x % ROWS) + 1;
+                            let row = mgr
+                                .try_get(EntityId::new(id), usize::MAX)
+                                .expect("try_get")
+                                .expect("row present");
+                            assert_eq!(row.id.raw(), id);
+                        }
+                    })
+                    .expect("spawn worker")
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("worker join");
+        }
+        let elapsed = start.elapsed().as_secs_f64();
+        (threads * ops_per_thread) as f64 / elapsed
+    };
+
+    let ops_1t = bench_threads(1, 2_000);
+    let ops_4t = bench_threads(4, 2_000);
+    let ops_8t = bench_threads(8, 2_000);
+    eprintln!(
+        "M-14 published SegmentManager::try_get (verified BTree + Pager): 1t={:.0} ops/s, 4t={:.0} ops/s ({:.2}x), 8t={:.0} ops/s ({:.2}x)",
+        ops_1t,
+        ops_4t,
+        ops_4t / ops_1t,
+        ops_8t,
+        ops_8t / ops_1t
+    );
+    assert!(ops_4t > 0.0 && ops_8t > 0.0);
 }

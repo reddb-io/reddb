@@ -30,6 +30,7 @@
 //! ```
 
 use std::cmp::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 use std::sync::{Arc, RwLock};
 
 use super::page::{Page, PageType, HEADER_SIZE, PAGE_SIZE};
@@ -679,6 +680,134 @@ impl<P: PageStore> BTreeCursor<P> {
             return Ok(None);
         }
 
+        // Zero-clone borrowed leaf path for freshly seeked cursors (e.g.,
+        // secondary hash-index point lookups) before promoting multi-leaf scans
+        // onto the `BulkRead` scan ring (`M-14`). Eliminates per-call 16 KiB
+        // `Page::clone()` on single-leaf inline lookups while keeping overflow
+        // I/O and prefetch hints strictly outside all `PageCache` read guards.
+        if self.scan_ring.is_none() {
+            enum BorrowedNextStep {
+                FoundInline {
+                    key: Vec<u8>,
+                    value: Vec<u8>,
+                    prefetch_next: Option<u32>,
+                },
+                FoundOverflow {
+                    key: Vec<u8>,
+                    stored: Vec<u8>,
+                    prefetch_next: Option<u32>,
+                },
+                NeedNextLeaf,
+            }
+            let pos = self.position;
+            let already_prefetched = self.prefetched_next;
+            let step = self.pager.with_read_page(self.leaf_page_id, |page| {
+                if page.page_type()? != PageType::BTreeLeaf {
+                    return Err(BTreeError::Corrupted(
+                        "cursor reached a non-leaf page".into(),
+                    ));
+                }
+                let cell_count = page.cell_count() as usize;
+                let prefetch_next =
+                    if !already_prefetched && pos >= cell_count / 2 && cell_count > 0 {
+                        Some(read_next_leaf(page))
+                    } else {
+                        None
+                    };
+                if pos >= cell_count {
+                    return Ok(BorrowedNextStep::NeedNextLeaf);
+                }
+                let (key, stored) = read_leaf_cell_borrowed(page, pos)?;
+                if reference_dictionary::shared(stored) {
+                    let value = reference_dictionary::expand(page, stored, false, limit_bytes)?;
+                    return Ok(BorrowedNextStep::FoundInline {
+                        key: key.to_vec(),
+                        value,
+                        prefetch_next,
+                    });
+                }
+                match reddb_file::decode_btree_value_cell(stored)
+                    .map_err(value_layout::ValueLayoutError::from)?
+                {
+                    reddb_file::BTreeValueCell::Inline {
+                        is_compressed: false,
+                        payload,
+                    } => {
+                        if payload.len() > limit_bytes {
+                            return Err(value_layout::ValueLayoutError::ReadLimitExceeded {
+                                required_bytes: payload.len(),
+                                limit_bytes,
+                            }
+                            .into());
+                        }
+                        Ok(BorrowedNextStep::FoundInline {
+                            key: key.to_vec(),
+                            value: payload.to_vec(),
+                            prefetch_next,
+                        })
+                    }
+                    reddb_file::BTreeValueCell::Inline {
+                        is_compressed: true,
+                        ..
+                    } => {
+                        let value = value_layout::decode_with_budget(
+                            &btree_impl::NoIoPageStore,
+                            stored,
+                            limit_bytes,
+                        )?;
+                        Ok(BorrowedNextStep::FoundInline {
+                            key: key.to_vec(),
+                            value,
+                            prefetch_next,
+                        })
+                    }
+                    reddb_file::BTreeValueCell::Pointer { .. } => {
+                        Ok(BorrowedNextStep::FoundOverflow {
+                            key: key.to_vec(),
+                            stored: stored.to_vec(),
+                            prefetch_next,
+                        })
+                    }
+                }
+            })??;
+            match step {
+                BorrowedNextStep::FoundInline {
+                    key,
+                    value,
+                    prefetch_next,
+                } => {
+                    if let Some(next_leaf) = prefetch_next {
+                        if next_leaf != 0 {
+                            self.pager.prefetch_hint(next_leaf);
+                        }
+                        self.prefetched_next = true;
+                    }
+                    self.position += 1;
+                    return Ok(Some((key, value)));
+                }
+                BorrowedNextStep::FoundOverflow {
+                    key,
+                    stored,
+                    prefetch_next,
+                } => {
+                    if let Some(next_leaf) = prefetch_next {
+                        if next_leaf != 0 {
+                            self.pager.prefetch_hint(next_leaf);
+                        }
+                        self.prefetched_next = true;
+                    }
+                    let value = value_layout::decode_with_budget(
+                        self.pager.as_ref(),
+                        &stored,
+                        limit_bytes,
+                    )?;
+                    self.position += 1;
+                    return Ok(Some((key, value)));
+                }
+                BorrowedNextStep::NeedNextLeaf => {}
+            }
+        }
+
         let page = self.read_cursor_page(self.leaf_page_id)?;
         if page.page_type()? != PageType::BTreeLeaf {
             return Err(BTreeError::Corrupted(
@@ -786,8 +915,10 @@ pub struct BTree<P: PageStore> {
     retirement_pin: Arc<()>,
     /// Pager for page I/O
     pager: Arc<page_proofs::TreePageStore<P>>,
-    /// Root page ID (0 = empty tree)
-    root_page_id: RwLock<u32>,
+    /// Root page ID (0 = empty tree), read lock-free via Acquire/Release
+    /// atomics (`M-14` published point-read scaling). Writers remain serialized
+    /// under `self.writer`.
+    root_page_id: AtomicU32,
     /// D2 fastpath: cached rightmost leaf (page_id, high_key).
     ///
     /// When the next key to insert is strictly greater than `high_key`,
