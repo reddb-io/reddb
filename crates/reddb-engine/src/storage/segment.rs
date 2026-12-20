@@ -1526,20 +1526,63 @@ impl GrowingSegment {
     /// Boot-time representation compaction. The manager proves exclusive
     /// ownership before calling this; published segments are never rewritten.
     pub(crate) fn compact_recovered_rows(&mut self, schema: &std::sync::Arc<Vec<String>>) -> usize {
+        enum CachedAlign {
+            SameOrder,
+            Permute(Vec<usize>),
+            Incompatible,
+        }
         let mut removed = 0usize;
         let mut added = 0usize;
         let mut compacted = 0;
+        let mut cached: Option<(*const Vec<String>, CachedAlign)> = None;
         for entity in self
             .entities
             .values_mut()
             .chain(self.flat_entities.iter_mut())
         {
-            let before = super::memory_size::entity_bytes(entity);
+            if matches!(&entity.data, EntityData::Row(row) if row.named.is_some()) {
+                let before = super::memory_size::entity_bytes(entity);
+                if let EntityData::Row(row) = &mut entity.data {
+                    if row.compact_with_schema(schema) {
+                        removed = removed.saturating_add(before);
+                        added = added.saturating_add(super::memory_size::entity_bytes(entity));
+                        compacted += 1;
+                    }
+                }
+                continue;
+            }
             if let EntityData::Row(row) = &mut entity.data {
-                if row.compact_with_schema(schema) {
-                    removed = removed.saturating_add(before);
-                    added = added.saturating_add(super::memory_size::entity_bytes(entity));
-                    compacted += 1;
+                let Some(existing) = &row.schema else {
+                    continue;
+                };
+                if row.columns.len() != schema.len() || std::sync::Arc::ptr_eq(existing, schema) {
+                    continue;
+                }
+                let existing_ptr = std::sync::Arc::as_ptr(existing);
+                let align = match &cached {
+                    Some((ptr, align)) if *ptr == existing_ptr => align,
+                    _ => {
+                        let computed = if existing.as_slice() == schema.as_slice() {
+                            CachedAlign::SameOrder
+                        } else if let Some(perm) =
+                            super::entity::RowData::schema_permutation(existing, schema)
+                        {
+                            CachedAlign::Permute(perm)
+                        } else {
+                            CachedAlign::Incompatible
+                        };
+                        cached = Some((existing_ptr, computed));
+                        &cached.as_ref().expect("just inserted").1
+                    }
+                };
+                match align {
+                    CachedAlign::SameOrder => {
+                        row.schema = Some(std::sync::Arc::clone(schema));
+                    }
+                    CachedAlign::Permute(perm) => {
+                        row.realign_columns_with_permutation(schema, perm);
+                    }
+                    CachedAlign::Incompatible => {}
                 }
             }
         }
