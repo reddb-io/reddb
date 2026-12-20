@@ -7682,8 +7682,17 @@ impl LiveClusterCoordinator {
             Some(QueryExpr::Table(tq)) => Some(tq.clone()),
             _ => None,
         };
-        let agg_spec = if !is_count_star {
-            parsed_tq.as_ref().and_then(extract_distributed_agg_spec)
+        let count_star_col = count_star_output_name(parsed_tq.as_ref());
+        let agg_spec = if is_count_star {
+            None
+        } else if let Some(ref tq) = parsed_tq {
+            match plan_distributed_agg(tq) {
+                DistributedAggPlan::NotAggregate => None,
+                DistributedAggPlan::Supported(spec) => Some(spec),
+                DistributedAggPlan::Unsupported(reason) => {
+                    return Err(RedDBError::InvalidOperation(reason));
+                }
+            }
         } else {
             None
         };
@@ -7716,7 +7725,7 @@ impl LiveClusterCoordinator {
                 } else {
                     self.count_local_owned_rows(runtime, coll_id, &shard_col, time_bucket_ns)?
                 };
-                build_count_star_result(sql, count)
+                build_count_star_result_with_name(sql, count_star_col, count)
             } else if let Some(ref spec) = agg_spec {
                 let tq = parsed_tq.as_ref().expect("agg_spec derived from parsed_tq");
                 let partials = self.compute_local_partial_agg(
@@ -7864,7 +7873,7 @@ impl LiveClusterCoordinator {
                     continue;
                 }
                 if let Some(ref spec) = agg_spec {
-                    let merged = merge_partial_agg_results(sql, spec, vec![local_result]);
+                    let merged = merge_partial_agg_results(sql, spec, vec![local_result])?;
                     return Ok(merged);
                 }
                 let mut single = local_result;
@@ -8069,7 +8078,19 @@ impl LiveClusterCoordinator {
                     .filter(|n| *n <= i64::MAX as u64)
                     .ok_or_else(|| RedDBError::Query(SCATTER_UNAVAILABLE.into()))?;
             }
-            return Ok(build_count_star_result(sql, total));
+            let mut merged = build_count_star_result_with_name(sql, count_star_col, total);
+            if let Some(ref tq) = parsed_tq {
+                apply_scatter_order_offset_limit(
+                    &mut merged.result.records,
+                    &tq.order_by,
+                    tq.offset,
+                    limit,
+                );
+            } else if let Some(lim) = limit {
+                merged.result.records.truncate(lim as usize);
+            }
+            merged.result.pre_serialized_json = None;
+            return Ok(merged);
         }
 
         if let Some(ref spec) = agg_spec {
@@ -8078,7 +8099,7 @@ impl LiveClusterCoordinator {
             for reply in remote_replies {
                 legs.push(decode_forward_reply_to_runtime_result(sql, reply)?);
             }
-            return Ok(merge_partial_agg_results(sql, spec, legs));
+            return merge_partial_agg_results(sql, spec, legs);
         }
 
         let mut merged = local_result;
@@ -8229,14 +8250,16 @@ impl LiveClusterCoordinator {
             let group_key: Vec<OrdGroupValue> = spec
                 .group_cols
                 .iter()
-                .map(|g| OrdGroupValue::from_value(rec.get(g).cloned().unwrap_or(Value::Null)))
+                .map(|g| {
+                    OrdGroupValue::from_value(record_get_ci(rec, g).cloned().unwrap_or(Value::Null))
+                })
                 .collect();
             let states = groups
                 .entry(group_key)
                 .or_insert_with(|| spec.init_states());
             for (item_idx, item) in spec.items.iter().enumerate() {
                 if let DistAggItem::Agg { kind, arg_col, .. } = item {
-                    let val = arg_col.as_deref().and_then(|c| rec.get(c));
+                    let val = arg_col.as_deref().and_then(|c| record_get_ci(rec, c));
                     states[item_idx].accumulate(*kind, val);
                 }
             }
@@ -12240,27 +12263,68 @@ fn is_cluster_hypertable_maintenance_select(tq: &TableQuery) -> bool {
     false
 }
 
-fn is_count_star_query(tq: &TableQuery) -> bool {
-    if !tq.group_by.is_empty() || !tq.group_by_exprs.is_empty() {
+fn is_literal_count_star_call(name: &str, args: &[Expr]) -> bool {
+    if !name.eq_ignore_ascii_case("count") {
         return false;
     }
-    if tq.select_items.len() == 1 {
-        if let SelectItem::Expr { expr, .. } = &tq.select_items[0] {
-            if let Expr::FunctionCall { name, .. } = expr {
-                if name.eq_ignore_ascii_case("count") {
-                    return true;
-                }
-            }
+    match args {
+        [] => true,
+        [Expr::Column { field, .. }] => field_ref_column_name(field).as_deref() == Some("*"),
+        _ => false,
+    }
+}
+
+fn is_count_star_query(tq: &TableQuery) -> bool {
+    if tq.distinct
+        || !tq.distinct_on.is_empty()
+        || !tq.group_by.is_empty()
+        || !tq.group_by_exprs.is_empty()
+        || !tq.grouping_sets.is_empty()
+        || tq.having_expr.is_some()
+        || tq.having.is_some()
+        || tq.sessionize.is_some()
+        || tq.expand.is_some()
+        || !tq.order_by.is_empty()
+    {
+        return false;
+    }
+    if !tq.select_items.is_empty() {
+        if tq.select_items.len() != 1 {
+            return false;
         }
+        return matches!(
+            &tq.select_items[0],
+            SelectItem::Expr {
+                expr: Expr::FunctionCall { name, args, .. },
+                ..
+            } if is_literal_count_star_call(name, args)
+        );
     }
     if tq.columns.len() == 1 {
-        if let Projection::Function(func, _) = &tq.columns[0] {
-            if func.eq_ignore_ascii_case("count") {
-                return true;
-            }
+        if let Projection::Function(func, args) = &tq.columns[0] {
+            return func.eq_ignore_ascii_case("count")
+                && (args.is_empty()
+                    || matches!(args.as_slice(), [Projection::All])
+                    || matches!(args.as_slice(), [Projection::Column(c)] if c == "*"));
         }
     }
     false
+}
+
+fn count_star_output_name(tq: Option<&TableQuery>) -> &str {
+    let Some(tq) = tq else {
+        return "count";
+    };
+    if let [SelectItem::Expr {
+        alias: Some(alias), ..
+    }] = tq.select_items.as_slice()
+    {
+        return alias.as_str();
+    }
+    if let [Projection::Alias(_, alias)] = tq.columns.as_slice() {
+        return alias.as_str();
+    }
+    "count"
 }
 
 fn is_system_collection(name: &str) -> bool {
@@ -13076,10 +13140,14 @@ fn decode_forward_reply_to_runtime_result(
     })
 }
 
-fn build_count_star_result(sql: &str, count: u64) -> RuntimeQueryResult {
-    let mut unified = UnifiedResult::with_columns(vec!["count".to_string()]);
+fn build_count_star_result_with_name(
+    sql: &str,
+    column_name: &str,
+    count: u64,
+) -> RuntimeQueryResult {
+    let mut unified = UnifiedResult::with_columns(vec![column_name.to_string()]);
     let mut rec = UnifiedRecord::new();
-    rec.set("count", Value::Integer(count as i64));
+    rec.set(column_name, Value::Integer(count as i64));
     unified.push(rec);
     RuntimeQueryResult {
         query: sql.to_string(),
@@ -13092,6 +13160,11 @@ fn build_count_star_result(sql: &str, count: u64) -> RuntimeQueryResult {
         bookmark: None,
         notice: None,
     }
+}
+
+#[cfg(test)]
+fn build_count_star_result(sql: &str, count: u64) -> RuntimeQueryResult {
+    build_count_star_result_with_name(sql, "count", count)
 }
 
 fn evict_range_if_unowned_impl(
@@ -13226,6 +13299,10 @@ fn extract_count_star(res: &RuntimeQueryResult) -> Option<u64> {
 enum DistAggKind {
     CountStar,
     CountCol,
+    /// `COUNT(NULL)` — always evaluates to `0`, never misclassified as `COUNT(*)`.
+    CountNull,
+    /// `COUNT(<non-null literal>)` — counts every matching row without being `COUNT(*)`.
+    CountNonNullLit,
     Sum,
     Avg,
     Min,
@@ -13240,10 +13317,33 @@ enum DistAggKind {
     ApproxTopK(usize),
 }
 
+impl DistAggKind {
+    fn contract_tag(self) -> String {
+        match self {
+            Self::CountStar => "count_star".to_string(),
+            Self::CountCol => "count_col".to_string(),
+            Self::CountNull => "count_null".to_string(),
+            Self::CountNonNullLit => "count_non_null_lit".to_string(),
+            Self::Sum => "sum".to_string(),
+            Self::Avg => "avg".to_string(),
+            Self::Min => "min".to_string(),
+            Self::Max => "max".to_string(),
+            Self::ApproxCountDistinct => "approx_cd".to_string(),
+            Self::HllState => "hll_state".to_string(),
+            Self::HllMerge => "hll_merge".to_string(),
+            Self::ApproxPercentile(bits) => format!("approx_pct:{bits:016x}"),
+            Self::TDigestState => "td_state".to_string(),
+            Self::TDigestMerge => "td_merge".to_string(),
+            Self::ApproxTopK(k) => format!("approx_topk:{k}"),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 enum DistAggItem {
     GroupKey {
         group_idx: usize,
+        source_col: String,
         output_name: String,
     },
     Agg {
@@ -13253,11 +13353,26 @@ enum DistAggItem {
     },
 }
 
+impl DistAggItem {
+    fn output_name(&self) -> &str {
+        match self {
+            Self::GroupKey { output_name, .. } | Self::Agg { output_name, .. } => output_name,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedAggOrderBy {
+    item_idx: usize,
+    ascending: bool,
+    nulls_first: bool,
+}
+
 #[derive(Debug, Clone)]
 struct DistributedAggSpec {
     group_cols: Vec<String>,
     items: Vec<DistAggItem>,
-    order_by: Vec<reddb_rql::ast::OrderByClause>,
+    resolved_order_by: Vec<ResolvedAggOrderBy>,
     limit: Option<u64>,
     offset: Option<u64>,
 }
@@ -13269,6 +13384,129 @@ impl DistributedAggSpec {
             .map(|_| PartialAggState::default())
             .collect()
     }
+
+    fn partial_wire_columns(&self) -> Vec<String> {
+        let mut cols = Vec::with_capacity(self.group_cols.len() + self.items.len() * 2);
+        for gi in 0..self.group_cols.len() {
+            cols.push(format!("__g_{gi}"));
+        }
+        for (ii, item) in self.items.iter().enumerate() {
+            let DistAggItem::Agg { kind, .. } = item else {
+                continue;
+            };
+            match kind {
+                DistAggKind::CountStar
+                | DistAggKind::CountCol
+                | DistAggKind::CountNull
+                | DistAggKind::CountNonNullLit => {
+                    cols.push(format!("__c_{ii}"));
+                }
+                DistAggKind::Sum => {
+                    cols.push(format!("__c_{ii}"));
+                    cols.push(format!("__s_{ii}"));
+                    cols.push(format!("__si_{ii}"));
+                    cols.push(format!("__sint_{ii}"));
+                }
+                DistAggKind::Avg => {
+                    cols.push(format!("__c_{ii}"));
+                    cols.push(format!("__s_{ii}"));
+                }
+                DistAggKind::Min | DistAggKind::Max => {
+                    cols.push(format!("__m_{ii}"));
+                }
+                DistAggKind::ApproxCountDistinct
+                | DistAggKind::HllState
+                | DistAggKind::HllMerge => {
+                    cols.push(format!("__hll_{ii}"));
+                }
+                DistAggKind::ApproxPercentile(_)
+                | DistAggKind::TDigestState
+                | DistAggKind::TDigestMerge => {
+                    cols.push(format!("__td_{ii}"));
+                }
+                DistAggKind::ApproxTopK(_) => {
+                    cols.push(format!("__tk_{ii}"));
+                }
+            }
+        }
+        cols
+    }
+
+    /// Canonical wire contract signature covering schema, aliases, resolved
+    /// `ORDER BY` slots, and pagination so mismatched partial legs fail closed.
+    fn partial_contract_tag(&self) -> String {
+        use std::fmt::Write;
+        let mut out = String::from("dist_agg_v1|g=");
+        for (idx, col) in self.group_cols.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "{}:{}", col.len(), col.to_ascii_lowercase());
+        }
+        out.push_str("|i=");
+        for (idx, item) in self.items.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            match item {
+                DistAggItem::GroupKey {
+                    group_idx,
+                    source_col,
+                    output_name,
+                } => {
+                    let _ = write!(
+                        out,
+                        "G:{group_idx}:{}:{}->{}:{}",
+                        source_col.len(),
+                        source_col.to_ascii_lowercase(),
+                        output_name.len(),
+                        output_name
+                    );
+                }
+                DistAggItem::Agg {
+                    kind,
+                    arg_col,
+                    output_name,
+                } => {
+                    let arg = arg_col.as_deref().unwrap_or("");
+                    let _ = write!(
+                        out,
+                        "A:{}:{}:{}->{}:{}",
+                        kind.contract_tag(),
+                        arg.len(),
+                        arg.to_ascii_lowercase(),
+                        output_name.len(),
+                        output_name
+                    );
+                }
+            }
+        }
+        out.push_str("|o=");
+        for (idx, ord) in self.resolved_order_by.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            let _ = write!(
+                out,
+                "{}:{}:{}",
+                ord.item_idx,
+                if ord.ascending { 'a' } else { 'd' },
+                if ord.nulls_first { 'f' } else { 'l' }
+            );
+        }
+        let _ = write!(out, "|l={:?}|off={:?}", self.limit, self.offset);
+        out
+    }
+}
+
+enum DistributedAggPlan {
+    /// Not an aggregate/grouped query; use standard row scatter-gather.
+    NotAggregate,
+    /// Supported two-phase partial-state distributed aggregation.
+    Supported(DistributedAggSpec),
+    /// Aggregate/grouped query shape not supported across distributed ranges;
+    /// must fail closed with an explicit error.
+    Unsupported(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -13422,9 +13660,10 @@ impl PartialAggState {
         use reddb_engine::query::runtime::sketches::{HyperLogLog, SpaceSavingTopK, TDigest};
 
         match kind {
-            DistAggKind::CountStar => {
+            DistAggKind::CountStar | DistAggKind::CountNonNullLit => {
                 self.count = self.count.saturating_add(1);
             }
+            DistAggKind::CountNull => {}
             DistAggKind::CountCol => {
                 if let Some(v) = val {
                     if !matches!(v, Value::Null) {
@@ -13563,7 +13802,10 @@ impl PartialAggState {
 
     fn merge(&mut self, kind: DistAggKind, other: &PartialAggState) {
         match kind {
-            DistAggKind::CountStar | DistAggKind::CountCol => {
+            DistAggKind::CountStar
+            | DistAggKind::CountCol
+            | DistAggKind::CountNull
+            | DistAggKind::CountNonNullLit => {
                 self.count = self.count.saturating_add(other.count);
             }
             DistAggKind::Sum | DistAggKind::Avg => {
@@ -13623,7 +13865,10 @@ impl PartialAggState {
 
     fn finalize(&self, kind: DistAggKind) -> Value {
         match kind {
-            DistAggKind::CountStar | DistAggKind::CountCol => Value::Integer(self.count as i64),
+            DistAggKind::CountStar
+            | DistAggKind::CountCol
+            | DistAggKind::CountNull
+            | DistAggKind::CountNonNullLit => Value::Integer(self.count as i64),
             DistAggKind::Sum => {
                 if self.count == 0 {
                     Value::Null
@@ -13683,29 +13928,455 @@ fn field_ref_column_name(field: &reddb_rql::ast::FieldRef) -> Option<String> {
     }
 }
 
-fn extract_distributed_agg_spec(tq: &TableQuery) -> Option<DistributedAggSpec> {
-    if tq.distinct
-        || !tq.distinct_on.is_empty()
+fn is_sql_aggregate_fn_name(upper: &str) -> bool {
+    matches!(
+        upper,
+        "COUNT"
+            | "AVG"
+            | "SUM"
+            | "MIN"
+            | "MAX"
+            | "STDDEV"
+            | "VARIANCE"
+            | "MEDIAN"
+            | "PERCENTILE"
+            | "GROUP_CONCAT"
+            | "STRING_AGG"
+            | "FIRST"
+            | "LAST"
+            | "ARRAY_AGG"
+            | "COUNT_DISTINCT"
+            | "SUM_DISTINCT"
+            | "APPROX_COUNT_DISTINCT"
+            | "APPROX_PERCENTILE"
+            | "APPROX_TOP_K"
+            | "HLL_STATE"
+            | "HLL_MERGE"
+            | "TDIGEST_STATE"
+            | "TDIGEST_MERGE"
+    )
+}
+
+fn expr_contains_aggregate(expr: &Expr) -> bool {
+    match expr {
+        Expr::FunctionCall { name, args, .. } => {
+            is_sql_aggregate_fn_name(&name.to_ascii_uppercase())
+                || args.iter().any(expr_contains_aggregate)
+        }
+        Expr::BinaryOp { lhs, rhs, .. } => {
+            expr_contains_aggregate(lhs) || expr_contains_aggregate(rhs)
+        }
+        Expr::UnaryOp { operand, .. } | Expr::IsNull { operand, .. } => {
+            expr_contains_aggregate(operand)
+        }
+        Expr::Cast { inner, .. } => expr_contains_aggregate(inner),
+        Expr::Case {
+            branches, else_, ..
+        } => {
+            branches
+                .iter()
+                .any(|(c, v)| expr_contains_aggregate(c) || expr_contains_aggregate(v))
+                || else_.as_deref().is_some_and(expr_contains_aggregate)
+        }
+        Expr::InList { target, values, .. } => {
+            expr_contains_aggregate(target) || values.iter().any(expr_contains_aggregate)
+        }
+        Expr::Between {
+            target, low, high, ..
+        } => {
+            expr_contains_aggregate(target)
+                || expr_contains_aggregate(low)
+                || expr_contains_aggregate(high)
+        }
+        Expr::Literal { .. }
+        | Expr::Column { .. }
+        | Expr::Parameter { .. }
+        | Expr::Subquery { .. }
+        | Expr::WindowFunctionCall { .. } => false,
+    }
+}
+
+fn projection_contains_aggregate(proj: &Projection) -> bool {
+    match proj {
+        Projection::Function(name, args) => {
+            is_sql_aggregate_fn_name(&name.to_ascii_uppercase())
+                || args.iter().any(projection_contains_aggregate)
+        }
+        _ => false,
+    }
+}
+
+fn query_has_aggregation(tq: &TableQuery) -> bool {
+    if !tq.group_by.is_empty()
+        || !tq.group_by_exprs.is_empty()
         || !tq.grouping_sets.is_empty()
         || tq.having_expr.is_some()
         || tq.having.is_some()
-        || tq.sessionize.is_some()
-        || tq.expand.is_some()
-        || tq.select_items.is_empty()
     {
-        return None;
+        return true;
+    }
+    if tq.select_items.iter().any(|item| match item {
+        SelectItem::Expr { expr, .. } => expr_contains_aggregate(expr),
+        SelectItem::Wildcard => false,
+    }) {
+        return true;
+    }
+    if tq
+        .order_by
+        .iter()
+        .any(|c| c.expr.as_ref().is_some_and(expr_contains_aggregate))
+    {
+        return true;
+    }
+    if tq.select_items.is_empty() && tq.columns.iter().any(projection_contains_aggregate) {
+        return true;
+    }
+    false
+}
+
+fn parse_supported_dist_agg_call(
+    name: &str,
+    args: &[Expr],
+) -> Result<(DistAggKind, Option<String>, String), String> {
+    let upper = name.to_ascii_uppercase();
+    match upper.as_str() {
+        "COUNT" => {
+            if args.is_empty() {
+                Ok((DistAggKind::CountStar, None, "COUNT(*)".to_string()))
+            } else if args.len() == 1 {
+                match &args[0] {
+                    Expr::Column { field, .. } => {
+                        let c = field_ref_column_name(field).ok_or_else(|| {
+                            "distributed aggregate query does not support complex COUNT(...) target"
+                                .to_string()
+                        })?;
+                        if c == "*" {
+                            Ok((DistAggKind::CountStar, None, "COUNT(*)".to_string()))
+                        } else {
+                            let lbl = format!("COUNT({c})");
+                            Ok((DistAggKind::CountCol, Some(c), lbl))
+                        }
+                    }
+                    Expr::Literal {
+                        value: Value::Null, ..
+                    } => Ok((DistAggKind::CountNull, None, "COUNT(NULL)".to_string())),
+                    Expr::Literal { value, .. } => Ok((
+                        DistAggKind::CountNonNullLit,
+                        None,
+                        format!("COUNT({})", value.display_string()),
+                    )),
+                    _ => Err(
+                        "distributed aggregate query does not support complex COUNT(...) expressions"
+                            .to_string(),
+                    ),
+                }
+            } else {
+                Err("distributed aggregate query expects at most one COUNT(...) argument"
+                    .to_string())
+            }
+        }
+        "SUM" | "AVG" | "MIN" | "MAX" => {
+            if args.len() != 1 {
+                return Err(format!(
+                    "distributed aggregate query expects exactly one {upper}(...) argument"
+                ));
+            }
+            let Expr::Column { field, .. } = &args[0] else {
+                return Err(format!(
+                    "distributed aggregate query does not support non-column {upper}(...) expressions"
+                ));
+            };
+            let col = field_ref_column_name(field).ok_or_else(|| {
+                format!("distributed aggregate query does not support {upper}(...) field reference")
+            })?;
+            let kind = match upper.as_str() {
+                "SUM" => DistAggKind::Sum,
+                "AVG" => DistAggKind::Avg,
+                "MIN" => DistAggKind::Min,
+                _ => DistAggKind::Max,
+            };
+            let lbl = format!("{upper}({col})");
+            Ok((kind, Some(col), lbl))
+        }
+        "APPROX_COUNT_DISTINCT"
+        | "HLL_STATE"
+        | "HLL_MERGE"
+        | "TDIGEST_STATE"
+        | "TDIGEST_MERGE" => {
+            if args.len() != 1 {
+                return Err(format!(
+                    "distributed aggregate query expects exactly one {upper}(...) argument"
+                ));
+            }
+            let Expr::Column { field, .. } = &args[0] else {
+                return Err(format!(
+                    "distributed aggregate query does not support non-column {upper}(...) expressions"
+                ));
+            };
+            let col = field_ref_column_name(field).ok_or_else(|| {
+                format!("distributed aggregate query does not support {upper}(...) field reference")
+            })?;
+            let kind = match upper.as_str() {
+                "APPROX_COUNT_DISTINCT" => DistAggKind::ApproxCountDistinct,
+                "HLL_STATE" => DistAggKind::HllState,
+                "HLL_MERGE" => DistAggKind::HllMerge,
+                "TDIGEST_STATE" => DistAggKind::TDigestState,
+                _ => DistAggKind::TDigestMerge,
+            };
+            let lbl = format!("{upper}({col})");
+            Ok((kind, Some(col), lbl))
+        }
+        "APPROX_PERCENTILE" => {
+            if args.is_empty() || args.len() > 2 {
+                return Err(
+                    "distributed aggregate query expects 1 or 2 APPROX_PERCENTILE(...) arguments"
+                        .to_string(),
+                );
+            }
+            let Expr::Column { field, .. } = &args[0] else {
+                return Err(
+                    "distributed aggregate query requires a column argument for APPROX_PERCENTILE"
+                        .to_string(),
+                );
+            };
+            let col = field_ref_column_name(field).ok_or_else(|| {
+                "distributed aggregate query does not support APPROX_PERCENTILE field reference"
+                    .to_string()
+            })?;
+            let q = match args.get(1) {
+                None => 0.5,
+                Some(Expr::Literal { value, .. }) => {
+                    value_as_finite_f64(value).ok_or_else(|| {
+                        "distributed aggregate query requires a finite numeric quantile for APPROX_PERCENTILE"
+                            .to_string()
+                    })?
+                }
+                Some(_) => {
+                    return Err(
+                        "distributed aggregate query requires a literal quantile for APPROX_PERCENTILE"
+                            .to_string(),
+                    )
+                }
+            }
+            .clamp(0.0, 1.0);
+            let lbl = format!("APPROX_PERCENTILE({col})");
+            Ok((DistAggKind::ApproxPercentile(q.to_bits()), Some(col), lbl))
+        }
+        "APPROX_TOP_K" => {
+            if args.is_empty() || args.len() > 2 {
+                return Err(
+                    "distributed aggregate query expects 1 or 2 APPROX_TOP_K(...) arguments"
+                        .to_string(),
+                );
+            }
+            let Expr::Column { field, .. } = &args[0] else {
+                return Err(
+                    "distributed aggregate query requires a column argument for APPROX_TOP_K"
+                        .to_string(),
+                );
+            };
+            let col = field_ref_column_name(field).ok_or_else(|| {
+                "distributed aggregate query does not support APPROX_TOP_K field reference"
+                    .to_string()
+            })?;
+            let k = match args.get(1) {
+                None => 10usize,
+                Some(Expr::Literal { value, .. }) => value_as_finite_f64(value)
+                    .ok_or_else(|| {
+                        "distributed aggregate query requires a finite numeric k for APPROX_TOP_K"
+                            .to_string()
+                    })?
+                    .max(1.0) as usize,
+                Some(_) => {
+                    return Err(
+                        "distributed aggregate query requires a literal k for APPROX_TOP_K"
+                            .to_string(),
+                    )
+                }
+            };
+            let lbl = format!("APPROX_TOP_K({col})");
+            Ok((DistAggKind::ApproxTopK(k), Some(col), lbl))
+        }
+        "COUNT_DISTINCT" => Err(
+            "unsupported distributed aggregate query: COUNT(DISTINCT ...) is not yet supported across sharded ranges"
+                .to_string(),
+        ),
+        "SUM_DISTINCT" => Err(
+            "unsupported distributed aggregate query: SUM(DISTINCT ...) is not yet supported across sharded ranges"
+                .to_string(),
+        ),
+        other if is_sql_aggregate_fn_name(other) => Err(format!(
+            "unsupported distributed aggregate query: {other}(...) is not yet supported across sharded ranges"
+        )),
+        _ => Err(format!(
+            "unsupported distributed aggregate query: expression `{name}(...)` is not supported in distributed aggregate projection"
+        )),
+    }
+}
+
+fn resolve_distributed_agg_order_by(
+    order_by: &[reddb_rql::ast::OrderByClause],
+    items: &[DistAggItem],
+) -> Result<Vec<ResolvedAggOrderBy>, String> {
+    let mut resolved = Vec::with_capacity(order_by.len());
+    for clause in order_by {
+        let item_idx = match &clause.expr {
+            Some(Expr::FunctionCall { name, args, .. }) => {
+                let (kind, arg_col, default_label) = parse_supported_dist_agg_call(name, args)
+                    .map_err(|msg| {
+                        format!(
+                            "unsupported distributed aggregate ORDER BY expression `{name}(...)`: {msg}"
+                        )
+                    })?;
+                items
+                    .iter()
+                    .position(|item| match item {
+                        DistAggItem::Agg {
+                            kind: item_kind,
+                            arg_col: item_arg,
+                            ..
+                        } => {
+                            *item_kind == kind
+                                && match (item_arg.as_deref(), arg_col.as_deref()) {
+                                    (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                                    (None, None) => true,
+                                    _ => false,
+                                }
+                        }
+                        DistAggItem::GroupKey { .. } => false,
+                    })
+                    .ok_or_else(|| {
+                        format!(
+                            "unsupported distributed aggregate ORDER BY `{default_label}`: expression is not present in the SELECT projection"
+                        )
+                    })?
+            }
+            Some(Expr::Literal {
+                value: Value::Integer(pos) | Value::BigInt(pos),
+                ..
+            }) => {
+                if *pos >= 1 && (*pos as usize) <= items.len() {
+                    (*pos - 1) as usize
+                } else {
+                    return Err(format!(
+                        "unsupported distributed aggregate ORDER BY ordinal {pos}: out of range 1..={}",
+                        items.len()
+                    ));
+                }
+            }
+            Some(Expr::Column { field, .. }) => {
+                let col = field_ref_column_name(field).ok_or_else(|| {
+                    "unsupported distributed aggregate ORDER BY: unrecognized column reference"
+                        .to_string()
+                })?;
+                items
+                    .iter()
+                    .position(|item| item.output_name().eq_ignore_ascii_case(&col))
+                    .or_else(|| {
+                        items.iter().position(|item| match item {
+                            DistAggItem::GroupKey { source_col, .. } => {
+                                source_col.eq_ignore_ascii_case(&col)
+                            }
+                            DistAggItem::Agg { .. } => false,
+                        })
+                    })
+                    .ok_or_else(|| {
+                        format!(
+                            "unsupported distributed aggregate ORDER BY `{col}`: does not match any projected group key or aggregate alias"
+                        )
+                    })?
+            }
+            None => {
+                let col = field_ref_column_name(&clause.field).ok_or_else(|| {
+                    "unsupported distributed aggregate ORDER BY: unrecognized sort field"
+                        .to_string()
+                })?;
+                items
+                    .iter()
+                    .position(|item| item.output_name().eq_ignore_ascii_case(&col))
+                    .or_else(|| {
+                        items.iter().position(|item| match item {
+                            DistAggItem::GroupKey { source_col, .. } => {
+                                source_col.eq_ignore_ascii_case(&col)
+                            }
+                            DistAggItem::Agg { .. } => false,
+                        })
+                    })
+                    .ok_or_else(|| {
+                        format!(
+                            "unsupported distributed aggregate ORDER BY `{col}`: does not match any projected group key or aggregate alias"
+                        )
+                    })?
+            }
+            Some(_) => {
+                return Err(
+                    "unsupported distributed aggregate ORDER BY expression: only projected group keys, aliases, ordinals, and projected aggregates are supported"
+                        .to_string(),
+                );
+            }
+        };
+        resolved.push(ResolvedAggOrderBy {
+            item_idx,
+            ascending: clause.ascending,
+            nulls_first: clause.nulls_first,
+        });
+    }
+    Ok(resolved)
+}
+
+fn plan_distributed_agg(tq: &TableQuery) -> DistributedAggPlan {
+    if !query_has_aggregation(tq) {
+        return DistributedAggPlan::NotAggregate;
+    }
+    if tq.having_expr.is_some() || tq.having.is_some() {
+        return DistributedAggPlan::Unsupported(
+            "unsupported distributed aggregate query: HAVING is not yet supported across sharded ranges"
+                .to_string(),
+        );
+    }
+    if !tq.grouping_sets.is_empty() {
+        return DistributedAggPlan::Unsupported(
+            "unsupported distributed aggregate query: GROUPING SETS / ROLLUP / CUBE are not yet supported across sharded ranges"
+                .to_string(),
+        );
+    }
+    if tq.distinct || !tq.distinct_on.is_empty() {
+        return DistributedAggPlan::Unsupported(
+            "unsupported distributed aggregate query: SELECT DISTINCT over aggregates is not yet supported across sharded ranges"
+                .to_string(),
+        );
+    }
+    if tq.sessionize.is_some() || tq.expand.is_some() {
+        return DistributedAggPlan::Unsupported(
+            "unsupported distributed aggregate query: SESSIONIZE/EXPAND with aggregation is not supported across sharded ranges"
+                .to_string(),
+        );
+    }
+    if tq.select_items.is_empty() {
+        return DistributedAggPlan::Unsupported(
+            "unsupported distributed aggregate query: empty or legacy aggregate projection is not supported across sharded ranges"
+                .to_string(),
+        );
     }
 
     let mut group_cols: Vec<String> = Vec::new();
     if !tq.group_by_exprs.is_empty() {
         for expr in &tq.group_by_exprs {
             if let Expr::Column { field, .. } = expr {
-                let col = field_ref_column_name(field)?;
+                let Some(col) = field_ref_column_name(field) else {
+                    return DistributedAggPlan::Unsupported(
+                        "unsupported distributed aggregate query: complex GROUP BY field is not supported across sharded ranges"
+                            .to_string(),
+                    );
+                };
                 if !group_cols.iter().any(|g| g.eq_ignore_ascii_case(&col)) {
                     group_cols.push(col);
                 }
             } else {
-                return None;
+                return DistributedAggPlan::Unsupported(
+                    "unsupported distributed aggregate query: expression GROUP BY is not yet supported across sharded ranges"
+                        .to_string(),
+                );
             }
         }
     } else {
@@ -13720,121 +14391,37 @@ fn extract_distributed_agg_spec(tq: &TableQuery) -> Option<DistributedAggSpec> {
     let mut has_agg = false;
     for sel in &tq.select_items {
         let SelectItem::Expr { expr, alias } = sel else {
-            return None;
+            return DistributedAggPlan::Unsupported(
+                "unsupported distributed aggregate query: wildcard projection is not supported with aggregation across sharded ranges"
+                    .to_string(),
+            );
         };
         match expr {
             Expr::Column { field, .. } => {
-                let col = field_ref_column_name(field)?;
-                let group_idx = group_cols
-                    .iter()
-                    .position(|g| g.eq_ignore_ascii_case(&col))?;
-                let output_name = alias.clone().unwrap_or(col);
+                let Some(col) = field_ref_column_name(field) else {
+                    return DistributedAggPlan::Unsupported(
+                        "unsupported distributed aggregate query: complex column reference in aggregate projection"
+                            .to_string(),
+                    );
+                };
+                let Some(group_idx) = group_cols.iter().position(|g| g.eq_ignore_ascii_case(&col))
+                else {
+                    return DistributedAggPlan::Unsupported(format!(
+                        "unsupported distributed aggregate query: non-grouped column `{col}` in aggregate projection"
+                    ));
+                };
+                let output_name = alias.clone().unwrap_or_else(|| col.clone());
                 items.push(DistAggItem::GroupKey {
                     group_idx,
+                    source_col: col,
                     output_name,
                 });
             }
             Expr::FunctionCall { name, args, .. } => {
-                let upper = name.to_ascii_uppercase();
-                let (kind, arg_col, default_label) = match upper.as_str() {
-                    "COUNT" => {
-                        if args.is_empty() {
-                            (DistAggKind::CountStar, None, "COUNT(*)".to_string())
-                        } else if args.len() == 1 {
-                            match &args[0] {
-                                Expr::Column { field, .. } => {
-                                    let c = field_ref_column_name(field)?;
-                                    if c == "*" {
-                                        (DistAggKind::CountStar, None, "COUNT(*)".to_string())
-                                    } else {
-                                        let lbl = format!("COUNT({c})");
-                                        (DistAggKind::CountCol, Some(c), lbl)
-                                    }
-                                }
-                                Expr::Literal { .. } => {
-                                    (DistAggKind::CountStar, None, "COUNT(*)".to_string())
-                                }
-                                _ => return None,
-                            }
-                        } else {
-                            return None;
-                        }
-                    }
-                    "SUM" | "AVG" | "MIN" | "MAX" => {
-                        if args.len() != 1 {
-                            return None;
-                        }
-                        let Expr::Column { field, .. } = &args[0] else {
-                            return None;
-                        };
-                        let col = field_ref_column_name(field)?;
-                        let kind = match upper.as_str() {
-                            "SUM" => DistAggKind::Sum,
-                            "AVG" => DistAggKind::Avg,
-                            "MIN" => DistAggKind::Min,
-                            _ => DistAggKind::Max,
-                        };
-                        let lbl = format!("{upper}({col})");
-                        (kind, Some(col), lbl)
-                    }
-                    "APPROX_COUNT_DISTINCT"
-                    | "HLL_STATE"
-                    | "HLL_MERGE"
-                    | "TDIGEST_STATE"
-                    | "TDIGEST_MERGE" => {
-                        if args.len() != 1 {
-                            return None;
-                        }
-                        let Expr::Column { field, .. } = &args[0] else {
-                            return None;
-                        };
-                        let col = field_ref_column_name(field)?;
-                        let kind = match upper.as_str() {
-                            "APPROX_COUNT_DISTINCT" => DistAggKind::ApproxCountDistinct,
-                            "HLL_STATE" => DistAggKind::HllState,
-                            "HLL_MERGE" => DistAggKind::HllMerge,
-                            "TDIGEST_STATE" => DistAggKind::TDigestState,
-                            _ => DistAggKind::TDigestMerge,
-                        };
-                        let lbl = format!("{upper}({col})");
-                        (kind, Some(col), lbl)
-                    }
-                    "APPROX_PERCENTILE" => {
-                        if args.is_empty() || args.len() > 2 {
-                            return None;
-                        }
-                        let Expr::Column { field, .. } = &args[0] else {
-                            return None;
-                        };
-                        let col = field_ref_column_name(field)?;
-                        let q = match args.get(1) {
-                            None => 0.5,
-                            Some(Expr::Literal { value, .. }) => value_as_finite_f64(value)?,
-                            Some(_) => return None,
-                        }
-                        .clamp(0.0, 1.0);
-                        let lbl = format!("APPROX_PERCENTILE({col})");
-                        (DistAggKind::ApproxPercentile(q.to_bits()), Some(col), lbl)
-                    }
-                    "APPROX_TOP_K" => {
-                        if args.is_empty() || args.len() > 2 {
-                            return None;
-                        }
-                        let Expr::Column { field, .. } = &args[0] else {
-                            return None;
-                        };
-                        let col = field_ref_column_name(field)?;
-                        let k = match args.get(1) {
-                            None => 10usize,
-                            Some(Expr::Literal { value, .. }) => {
-                                value_as_finite_f64(value)?.max(1.0) as usize
-                            }
-                            Some(_) => return None,
-                        };
-                        let lbl = format!("APPROX_TOP_K({col})");
-                        (DistAggKind::ApproxTopK(k), Some(col), lbl)
-                    }
-                    _ => return None,
+                let (kind, arg_col, default_label) = match parse_supported_dist_agg_call(name, args)
+                {
+                    Ok(parsed) => parsed,
+                    Err(reason) => return DistributedAggPlan::Unsupported(reason),
                 };
                 has_agg = true;
                 items.push(DistAggItem::Agg {
@@ -13843,21 +14430,42 @@ fn extract_distributed_agg_spec(tq: &TableQuery) -> Option<DistributedAggSpec> {
                     output_name: alias.clone().unwrap_or(default_label),
                 });
             }
-            _ => return None,
+            _ => {
+                return DistributedAggPlan::Unsupported(
+                    "unsupported distributed aggregate query: computed expressions in aggregate SELECT list are not yet supported across sharded ranges"
+                        .to_string(),
+                );
+            }
         }
     }
 
-    if !has_agg {
-        return None;
+    if !has_agg && group_cols.is_empty() {
+        return DistributedAggPlan::Unsupported(
+            "unsupported distributed aggregate query: aggregate ORDER BY without projected aggregates is not supported across sharded ranges"
+                .to_string(),
+        );
     }
 
-    Some(DistributedAggSpec {
+    let resolved_order_by = match resolve_distributed_agg_order_by(&tq.order_by, &items) {
+        Ok(resolved) => resolved,
+        Err(reason) => return DistributedAggPlan::Unsupported(reason),
+    };
+
+    DistributedAggPlan::Supported(DistributedAggSpec {
         group_cols,
         items,
-        order_by: tq.order_by.clone(),
+        resolved_order_by,
         limit: tq.limit,
         offset: tq.offset,
     })
+}
+
+#[cfg(test)]
+fn extract_distributed_agg_spec(tq: &TableQuery) -> Option<DistributedAggSpec> {
+    match plan_distributed_agg(tq) {
+        DistributedAggPlan::Supported(spec) => Some(spec),
+        DistributedAggPlan::NotAggregate | DistributedAggPlan::Unsupported(_) => None,
+    }
 }
 
 fn encode_partial_agg_result(
@@ -13865,7 +14473,7 @@ fn encode_partial_agg_result(
     spec: &DistributedAggSpec,
     partials: &BTreeMap<Vec<OrdGroupValue>, Vec<PartialAggState>>,
 ) -> RuntimeQueryResult {
-    let mut unified = UnifiedResult::empty();
+    let mut unified = UnifiedResult::with_columns(spec.partial_wire_columns());
     for (gkey, states) in partials {
         let mut rec = UnifiedRecord::new();
         for (gi, gv) in gkey.iter().enumerate() {
@@ -13877,7 +14485,10 @@ fn encode_partial_agg_result(
             };
             let st = &states[ii];
             match kind {
-                DistAggKind::CountStar | DistAggKind::CountCol => {
+                DistAggKind::CountStar
+                | DistAggKind::CountCol
+                | DistAggKind::CountNull
+                | DistAggKind::CountNonNullLit => {
                     rec.set(&format!("__c_{ii}"), Value::Integer(st.count as i64));
                 }
                 DistAggKind::Sum => {
@@ -13930,33 +14541,76 @@ fn encode_partial_agg_result(
         result: unified,
         affected_rows: 0,
         statement_type: "select",
-        bookmark: None,
+        bookmark: Some(spec.partial_contract_tag()),
         notice: None,
     }
 }
 
-fn value_as_u64(val: Option<&Value>) -> u64 {
-    match val {
-        Some(Value::Integer(i) | Value::BigInt(i)) if *i >= 0 => *i as u64,
-        Some(Value::UnsignedInteger(u)) => *u,
-        _ => 0,
+fn malformed_partial_err(leg_idx: usize, detail: impl std::fmt::Display) -> RedDBError {
+    RedDBError::Query(format!(
+        "malformed distributed partial aggregate in leg {leg_idx}: {detail}"
+    ))
+}
+
+fn require_partial_field<'a>(
+    rec: &'a UnifiedRecord,
+    field: &str,
+    leg_idx: usize,
+) -> RedDBResult<&'a Value> {
+    rec.get(field)
+        .ok_or_else(|| malformed_partial_err(leg_idx, format!("missing required field `{field}`")))
+}
+
+fn require_partial_u64(rec: &UnifiedRecord, field: &str, leg_idx: usize) -> RedDBResult<u64> {
+    match require_partial_field(rec, field, leg_idx)? {
+        Value::Integer(i) | Value::BigInt(i) if *i >= 0 => Ok(*i as u64),
+        Value::UnsignedInteger(u) if *u <= i64::MAX as u64 => Ok(*u),
+        other => Err(malformed_partial_err(
+            leg_idx,
+            format!("field `{field}` expected non-negative integer, got {other:?}"),
+        )),
     }
 }
 
-fn value_as_i64(val: Option<&Value>) -> i64 {
-    match val {
-        Some(Value::Integer(i) | Value::BigInt(i)) => *i,
-        Some(Value::UnsignedInteger(u)) => *u as i64,
-        _ => 0,
+fn require_partial_i64(rec: &UnifiedRecord, field: &str, leg_idx: usize) -> RedDBResult<i64> {
+    match require_partial_field(rec, field, leg_idx)? {
+        Value::Integer(i) | Value::BigInt(i) => Ok(*i),
+        Value::UnsignedInteger(u) => i64::try_from(*u).map_err(|_| {
+            malformed_partial_err(
+                leg_idx,
+                format!("field `{field}` unsigned integer {u} overflows i64"),
+            )
+        }),
+        other => Err(malformed_partial_err(
+            leg_idx,
+            format!("field `{field}` expected integer, got {other:?}"),
+        )),
     }
 }
 
-fn value_as_f64(val: Option<&Value>) -> f64 {
-    match val {
-        Some(Value::Float(f)) => *f,
-        Some(Value::Integer(i) | Value::BigInt(i)) => *i as f64,
-        Some(Value::UnsignedInteger(u)) => *u as f64,
-        _ => 0.0,
+fn require_partial_finite_f64(
+    rec: &UnifiedRecord,
+    field: &str,
+    leg_idx: usize,
+) -> RedDBResult<f64> {
+    match require_partial_field(rec, field, leg_idx)? {
+        Value::Float(f) if f.is_finite() => Ok(*f),
+        Value::Integer(i) | Value::BigInt(i) => Ok(*i as f64),
+        Value::UnsignedInteger(u) => Ok(*u as f64),
+        other => Err(malformed_partial_err(
+            leg_idx,
+            format!("field `{field}` expected finite number, got {other:?}"),
+        )),
+    }
+}
+
+fn require_partial_bool(rec: &UnifiedRecord, field: &str, leg_idx: usize) -> RedDBResult<bool> {
+    match require_partial_field(rec, field, leg_idx)? {
+        Value::Boolean(b) => Ok(*b),
+        other => Err(malformed_partial_err(
+            leg_idx,
+            format!("field `{field}` expected boolean, got {other:?}"),
+        )),
     }
 }
 
@@ -13964,66 +14618,140 @@ fn merge_partial_agg_results(
     sql: &str,
     spec: &DistributedAggSpec,
     legs: Vec<RuntimeQueryResult>,
-) -> RuntimeQueryResult {
+) -> RedDBResult<RuntimeQueryResult> {
+    let expected_cols = spec.partial_wire_columns();
+    let expected_contract = spec.partial_contract_tag();
     let mut merged: BTreeMap<Vec<OrdGroupValue>, Vec<PartialAggState>> = BTreeMap::new();
-    for leg in legs {
+
+    for (leg_idx, leg) in legs.into_iter().enumerate() {
+        if leg.bookmark.as_deref() != Some(expected_contract.as_str()) {
+            return Err(malformed_partial_err(
+                leg_idx,
+                "partial contract metadata mismatch",
+            ));
+        }
+        if leg.result.columns != expected_cols {
+            return Err(malformed_partial_err(
+                leg_idx,
+                format!(
+                    "partial schema mismatch (expected {:?}, got {:?})",
+                    expected_cols, leg.result.columns
+                ),
+            ));
+        }
         for rec in &leg.result.records {
-            let group_key: Vec<OrdGroupValue> = (0..spec.group_cols.len())
-                .map(|gi| {
-                    OrdGroupValue::from_value(
-                        rec.get(&format!("__g_{gi}"))
-                            .cloned()
-                            .unwrap_or(Value::Null),
-                    )
-                })
-                .collect();
-            let accs = merged
-                .entry(group_key)
-                .or_insert_with(|| spec.init_states());
+            let field_count = rec.iter_fields().count();
+            if field_count != expected_cols.len() {
+                return Err(malformed_partial_err(
+                    leg_idx,
+                    format!(
+                        "expected {} partial fields, got {field_count}",
+                        expected_cols.len()
+                    ),
+                ));
+            }
+            let mut group_key = Vec::with_capacity(spec.group_cols.len());
+            for gi in 0..spec.group_cols.len() {
+                let gv = require_partial_field(rec, &format!("__g_{gi}"), leg_idx)?;
+                group_key.push(OrdGroupValue::from_value(gv.clone()));
+            }
+            let mut partials = Vec::with_capacity(spec.items.len());
             for (ii, item) in spec.items.iter().enumerate() {
                 let DistAggItem::Agg { kind, .. } = item else {
+                    partials.push(None);
                     continue;
                 };
                 let partial = match kind {
-                    DistAggKind::CountStar | DistAggKind::CountCol => PartialAggState {
-                        count: value_as_u64(rec.get(&format!("__c_{ii}"))),
+                    DistAggKind::CountStar
+                    | DistAggKind::CountCol
+                    | DistAggKind::CountNonNullLit => PartialAggState {
+                        count: require_partial_u64(rec, &format!("__c_{ii}"), leg_idx)?,
                         ..Default::default()
                     },
-                    DistAggKind::Sum => PartialAggState {
-                        count: value_as_u64(rec.get(&format!("__c_{ii}"))),
-                        sum_f64: value_as_f64(rec.get(&format!("__s_{ii}"))),
-                        sum_i64: value_as_i64(rec.get(&format!("__si_{ii}"))),
-                        all_int: matches!(
-                            rec.get(&format!("__sint_{ii}")),
-                            Some(Value::Boolean(true))
-                        ),
-                        ..Default::default()
-                    },
-                    DistAggKind::Avg => PartialAggState {
-                        count: value_as_u64(rec.get(&format!("__c_{ii}"))),
-                        sum_f64: value_as_f64(rec.get(&format!("__s_{ii}"))),
-                        all_int: false,
-                        ..Default::default()
-                    },
-                    DistAggKind::Min | DistAggKind::Max => {
-                        let ext = rec
-                            .get(&format!("__m_{ii}"))
-                            .filter(|v| !matches!(v, Value::Null))
-                            .cloned();
+                    DistAggKind::CountNull => {
+                        let count = require_partial_u64(rec, &format!("__c_{ii}"), leg_idx)?;
+                        if count != 0 {
+                            return Err(malformed_partial_err(
+                                leg_idx,
+                                format!("field `__c_{ii}` for COUNT(NULL) must be 0, got {count}"),
+                            ));
+                        }
+                        PartialAggState::default()
+                    }
+                    DistAggKind::Sum => {
+                        let count = require_partial_u64(rec, &format!("__c_{ii}"), leg_idx)?;
+                        let sum_f64 =
+                            require_partial_finite_f64(rec, &format!("__s_{ii}"), leg_idx)?;
+                        let all_int = require_partial_bool(rec, &format!("__sint_{ii}"), leg_idx)?;
+                        let sum_i64 = require_partial_i64(rec, &format!("__si_{ii}"), leg_idx)?;
+                        if count == 0 && (sum_i64 != 0 || sum_f64 != 0.0) {
+                            return Err(malformed_partial_err(
+                                leg_idx,
+                                format!(
+                                    "zero-count SUM slot {ii} has non-zero partial sum ({sum_i64}, {sum_f64})"
+                                ),
+                            ));
+                        }
                         PartialAggState {
-                            extrema: ext,
+                            count,
+                            sum_f64,
+                            sum_i64,
+                            all_int,
+                            ..Default::default()
+                        }
+                    }
+                    DistAggKind::Avg => {
+                        let count = require_partial_u64(rec, &format!("__c_{ii}"), leg_idx)?;
+                        let sum_f64 =
+                            require_partial_finite_f64(rec, &format!("__s_{ii}"), leg_idx)?;
+                        if count == 0 && sum_f64 != 0.0 {
+                            return Err(malformed_partial_err(
+                                leg_idx,
+                                format!(
+                                    "zero-count AVG slot {ii} has non-zero partial sum {sum_f64}"
+                                ),
+                            ));
+                        }
+                        PartialAggState {
+                            count,
+                            sum_f64,
+                            all_int: false,
+                            ..Default::default()
+                        }
+                    }
+                    DistAggKind::Min | DistAggKind::Max => {
+                        let raw = require_partial_field(rec, &format!("__m_{ii}"), leg_idx)?;
+                        let extrema = (!matches!(raw, Value::Null)).then(|| raw.clone());
+                        PartialAggState {
+                            extrema,
                             ..Default::default()
                         }
                     }
                     DistAggKind::ApproxCountDistinct
                     | DistAggKind::HllState
                     | DistAggKind::HllMerge => {
-                        let hll = rec
-                            .get(&format!("__hll_{ii}"))
-                            .and_then(decode_blob_from_value)
-                            .and_then(
-                                reddb_engine::query::runtime::sketches::HyperLogLog::from_bytes,
-                            );
+                        let raw = require_partial_field(rec, &format!("__hll_{ii}"), leg_idx)?;
+                        let hll = if matches!(raw, Value::Null) {
+                            None
+                        } else {
+                            let bytes = decode_blob_from_value(raw).ok_or_else(|| {
+                                malformed_partial_err(
+                                    leg_idx,
+                                    format!("field `__hll_{ii}` has invalid blob encoding"),
+                                )
+                            })?;
+                            let parsed =
+                                reddb_engine::query::runtime::sketches::HyperLogLog::from_bytes(
+                                    bytes,
+                                )
+                                .ok_or_else(|| {
+                                    malformed_partial_err(
+                                        leg_idx,
+                                        format!("field `__hll_{ii}` has corrupt HyperLogLog state"),
+                                    )
+                                })?;
+                            Some(parsed)
+                        };
                         PartialAggState {
                             hll,
                             ..Default::default()
@@ -14032,33 +14760,71 @@ fn merge_partial_agg_results(
                     DistAggKind::ApproxPercentile(_)
                     | DistAggKind::TDigestState
                     | DistAggKind::TDigestMerge => {
-                        let tdigest = rec
-                            .get(&format!("__td_{ii}"))
-                            .and_then(decode_blob_from_value)
-                            .and_then(|bytes| {
+                        let raw = require_partial_field(rec, &format!("__td_{ii}"), leg_idx)?;
+                        let tdigest = if matches!(raw, Value::Null) {
+                            None
+                        } else {
+                            let bytes = decode_blob_from_value(raw).ok_or_else(|| {
+                                malformed_partial_err(
+                                    leg_idx,
+                                    format!("field `__td_{ii}` has invalid blob encoding"),
+                                )
+                            })?;
+                            let parsed =
                                 reddb_engine::query::runtime::sketches::TDigest::from_bytes(&bytes)
-                            });
+                                    .ok_or_else(|| {
+                                        malformed_partial_err(
+                                            leg_idx,
+                                            format!("field `__td_{ii}` has corrupt TDigest state"),
+                                        )
+                                    })?;
+                            Some(parsed)
+                        };
                         PartialAggState {
                             tdigest,
                             ..Default::default()
                         }
                     }
                     DistAggKind::ApproxTopK(_) => {
-                        let top_k = rec
-                            .get(&format!("__tk_{ii}"))
-                            .and_then(decode_blob_from_value)
-                            .and_then(|bytes| {
+                        let raw = require_partial_field(rec, &format!("__tk_{ii}"), leg_idx)?;
+                        let top_k = if matches!(raw, Value::Null) {
+                            None
+                        } else {
+                            let bytes = decode_blob_from_value(raw).ok_or_else(|| {
+                                malformed_partial_err(
+                                    leg_idx,
+                                    format!("field `__tk_{ii}` has invalid blob encoding"),
+                                )
+                            })?;
+                            let parsed =
                                 reddb_engine::query::runtime::sketches::SpaceSavingTopK::from_bytes(
                                     &bytes,
                                 )
-                            });
+                                .ok_or_else(|| {
+                                    malformed_partial_err(
+                                        leg_idx,
+                                        format!(
+                                            "field `__tk_{ii}` has corrupt SpaceSavingTopK state"
+                                        ),
+                                    )
+                                })?;
+                            Some(parsed)
+                        };
                         PartialAggState {
                             top_k,
                             ..Default::default()
                         }
                     }
                 };
-                accs[ii].merge(*kind, &partial);
+                partials.push(Some((*kind, partial)));
+            }
+            let accs = merged
+                .entry(group_key)
+                .or_insert_with(|| spec.init_states());
+            for (ii, maybe_partial) in partials.into_iter().enumerate() {
+                if let Some((kind, partial)) = maybe_partial {
+                    accs[ii].merge(kind, &partial);
+                }
             }
         }
     }
@@ -14069,43 +14835,82 @@ fn merge_partial_agg_results(
         merged.insert(Vec::new(), spec.init_states());
     }
 
-    let columns: Vec<String> =
-        spec.items
-            .iter()
-            .map(|item| match item {
-                DistAggItem::GroupKey { output_name, .. }
-                | DistAggItem::Agg { output_name, .. } => output_name.clone(),
-            })
-            .collect();
-    let mut unified = UnifiedResult::with_columns(columns);
+    let mut finalized_rows: Vec<Vec<Value>> = Vec::with_capacity(merged.len());
     for (gkey, states) in merged {
-        let mut rec = UnifiedRecord::new();
+        let mut row = Vec::with_capacity(spec.items.len());
         for (ii, item) in spec.items.iter().enumerate() {
-            match item {
-                DistAggItem::GroupKey {
-                    group_idx,
-                    output_name,
-                } => {
-                    rec.set(output_name.as_str(), gkey[*group_idx].to_value());
-                }
-                DistAggItem::Agg {
-                    kind, output_name, ..
-                } => {
-                    rec.set(output_name.as_str(), states[ii].finalize(*kind));
+            let value = match item {
+                DistAggItem::GroupKey { group_idx, .. } => gkey[*group_idx].to_value(),
+                DistAggItem::Agg { kind, .. } => states[ii].finalize(*kind),
+            };
+            row.push(value);
+        }
+        finalized_rows.push(row);
+    }
+
+    if !spec.resolved_order_by.is_empty() {
+        finalized_rows.sort_by(|a, b| {
+            for ord_spec in &spec.resolved_order_by {
+                let va = &a[ord_spec.item_idx];
+                let vb = &b[ord_spec.item_idx];
+                let ord = match (matches!(va, Value::Null), matches!(vb, Value::Null)) {
+                    (true, true) => std::cmp::Ordering::Equal,
+                    (true, false) => {
+                        if ord_spec.nulls_first {
+                            std::cmp::Ordering::Less
+                        } else {
+                            std::cmp::Ordering::Greater
+                        }
+                    }
+                    (false, true) => {
+                        if ord_spec.nulls_first {
+                            std::cmp::Ordering::Greater
+                        } else {
+                            std::cmp::Ordering::Less
+                        }
+                    }
+                    (false, false) => {
+                        let base = compare_values_for_sort(va, vb);
+                        if ord_spec.ascending {
+                            base
+                        } else {
+                            base.reverse()
+                        }
+                    }
+                };
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
                 }
             }
+            std::cmp::Ordering::Equal
+        });
+    }
+
+    if let Some(off) = spec.offset {
+        let off = (off as usize).min(finalized_rows.len());
+        if off > 0 {
+            finalized_rows.drain(0..off);
+        }
+    }
+    if let Some(lim) = spec.limit {
+        finalized_rows.truncate(lim as usize);
+    }
+
+    let columns: Vec<String> = spec
+        .items
+        .iter()
+        .map(|item| item.output_name().to_string())
+        .collect();
+    let mut unified = UnifiedResult::with_columns(columns);
+    for row_vals in finalized_rows {
+        let mut rec = UnifiedRecord::new();
+        for (item, val) in spec.items.iter().zip(row_vals) {
+            rec.set(item.output_name(), val);
         }
         unified.push(rec);
     }
 
-    apply_scatter_order_offset_limit(
-        &mut unified.records,
-        &spec.order_by,
-        spec.offset,
-        spec.limit,
-    );
-
-    RuntimeQueryResult {
+    Ok(RuntimeQueryResult {
         query: sql.to_string(),
         mode: QueryMode::Sql,
         statement: "select",
@@ -14115,7 +14920,7 @@ fn merge_partial_agg_results(
         statement_type: "select",
         bookmark: None,
         notice: None,
-    }
+    })
 }
 
 fn compare_values_for_sort(a: &Value, b: &Value) -> std::cmp::Ordering {
@@ -17726,7 +18531,8 @@ mod tests {
         p2.insert(Vec::new(), leg2_states);
         let r1 = encode_partial_agg_result(sql, &spec, &p1);
         let r2 = encode_partial_agg_result(sql, &spec, &p2);
-        let merged = merge_partial_agg_results(sql, &spec, vec![r1, r2]);
+        let merged =
+            merge_partial_agg_results(sql, &spec, vec![r1, r2]).expect("merge partial agg");
         assert_eq!(merged.result.records.len(), 1);
         let row = &merged.result.records[0];
         let approx_tenants = match row.get("approx_tenants") {
@@ -20366,6 +21172,734 @@ mod tests {
         assert_eq!(owner_tel.local_waves_executed, 0);
         assert_eq!(owner_tel.local_reads_coalesced, 0);
         assert_eq!(owner_tel.local_direct, fwd_tel.forward_waves_executed);
+
+        for task in servers {
+            task.abort();
+        }
+    }
+
+    #[test]
+    fn b69_count_star_and_agg_spec_classification_invariants() {
+        let parse_tq = |sql: &str| match parse_multi(sql).expect("parse sql") {
+            QueryExpr::Table(tq) => tq,
+            other => panic!("expected TableQuery for {sql}, got {other:?}"),
+        };
+
+        // Literal COUNT(*) (with or without alias/LIMIT/OFFSET) uses the COUNT(*) shortcut
+        // and preserves explicit output aliases.
+        let tq_star = parse_tq("SELECT COUNT(*) FROM orders");
+        assert!(is_count_star_query(&tq_star));
+        assert_eq!(count_star_output_name(Some(&tq_star)), "count");
+
+        let tq_star_alias = parse_tq("SELECT COUNT(*) AS n FROM orders");
+        assert!(is_count_star_query(&tq_star_alias));
+        assert_eq!(count_star_output_name(Some(&tq_star_alias)), "n");
+
+        let tq_star_lim = parse_tq("SELECT COUNT(*) AS n FROM orders LIMIT 1 OFFSET 1");
+        assert!(is_count_star_query(&tq_star_lim));
+        assert_eq!(count_star_output_name(Some(&tq_star_lim)), "n");
+
+        // Non-`*` COUNT variants MUST NOT take the COUNT(*) shortcut and MUST NOT
+        // be misclassified as `DistAggKind::CountStar`.
+        let tq_col = parse_tq("SELECT COUNT(amount) FROM orders");
+        assert!(!is_count_star_query(&tq_col));
+        let spec_col = extract_distributed_agg_spec(&tq_col).expect("COUNT(amount) spec");
+        assert!(matches!(
+            spec_col.items.as_slice(),
+            [DistAggItem::Agg {
+                kind: DistAggKind::CountCol,
+                arg_col: Some(col),
+                ..
+            }] if col == "amount"
+        ));
+
+        let tq_null = parse_tq("SELECT COUNT(NULL) FROM orders");
+        assert!(!is_count_star_query(&tq_null));
+        let spec_null = extract_distributed_agg_spec(&tq_null).expect("COUNT(NULL) spec");
+        assert!(matches!(
+            spec_null.items.as_slice(),
+            [DistAggItem::Agg {
+                kind: DistAggKind::CountNull,
+                arg_col: None,
+                ..
+            }]
+        ));
+
+        let tq_lit = parse_tq("SELECT COUNT(1) FROM orders");
+        assert!(!is_count_star_query(&tq_lit));
+        let spec_lit = extract_distributed_agg_spec(&tq_lit).expect("COUNT(1) spec");
+        assert!(matches!(
+            spec_lit.items.as_slice(),
+            [DistAggItem::Agg {
+                kind: DistAggKind::CountNonNullLit,
+                arg_col: None,
+                ..
+            }]
+        ));
+
+        let tq_mixed = parse_tq("SELECT COUNT(NULL), COUNT(amount), SUM(amount) FROM orders");
+        assert!(!is_count_star_query(&tq_mixed));
+        let spec_mixed = extract_distributed_agg_spec(&tq_mixed).expect("mixed spec");
+        assert_eq!(spec_mixed.items.len(), 3);
+        assert!(matches!(
+            spec_mixed.items[0],
+            DistAggItem::Agg {
+                kind: DistAggKind::CountNull,
+                ..
+            }
+        ));
+        assert!(matches!(
+            spec_mixed.items[1],
+            DistAggItem::Agg {
+                kind: DistAggKind::CountCol,
+                ..
+            }
+        ));
+        assert!(matches!(
+            spec_mixed.items[2],
+            DistAggItem::Agg {
+                kind: DistAggKind::Sum,
+                ..
+            }
+        ));
+
+        // ORDER BY over aliased aggregate binds BEFORE display aliases are applied.
+        let tq_ord_expr = parse_tq(
+            "SELECT tenant_id, SUM(amount) AS total FROM orders GROUP BY tenant_id ORDER BY SUM(amount) DESC LIMIT 1",
+        );
+        let spec_ord_expr = extract_distributed_agg_spec(&tq_ord_expr).expect("ORDER BY expr spec");
+        assert_eq!(
+            spec_ord_expr.resolved_order_by,
+            vec![ResolvedAggOrderBy {
+                item_idx: 1,
+                ascending: false,
+                nulls_first: true,
+            }]
+        );
+
+        let tq_ord_alias = parse_tq(
+            "SELECT tenant_id, SUM(amount) AS total FROM orders GROUP BY tenant_id ORDER BY total DESC LIMIT 1",
+        );
+        let spec_ord_alias =
+            extract_distributed_agg_spec(&tq_ord_alias).expect("ORDER BY alias spec");
+        assert_eq!(spec_ord_alias.resolved_order_by[0].item_idx, 1);
+
+        // Unresolved ORDER BY, COUNT(DISTINCT ...), and HAVING MUST fail closed with
+        // explicit unsupported reasons (never silently sorting as NULL or falling through).
+        for bad_sql in [
+            "SELECT COUNT(DISTINCT amount) FROM orders",
+            "SELECT tenant_id, SUM(amount) AS total FROM orders GROUP BY tenant_id HAVING SUM(amount) > 12",
+            "SELECT tenant_id, SUM(amount) AS total FROM orders GROUP BY tenant_id ORDER BY missing_col DESC LIMIT 1",
+            "SELECT tenant_id, SUM(amount) AS total FROM orders GROUP BY tenant_id ORDER BY AVG(amount) DESC LIMIT 1",
+        ] {
+            let tq = parse_tq(bad_sql);
+            assert!(!is_count_star_query(&tq), "must not use count(*) for {bad_sql}");
+            match plan_distributed_agg(&tq) {
+                DistributedAggPlan::Unsupported(reason) => {
+                    assert!(
+                        reason.to_ascii_lowercase().contains("unsupported"),
+                        "expected explicit unsupported reason for {bad_sql}, got: {reason}"
+                    );
+                }
+                DistributedAggPlan::Supported(_) => {
+                    panic!("expected Unsupported for {bad_sql}, got Supported")
+                }
+                DistributedAggPlan::NotAggregate => {
+                    panic!("expected Unsupported for {bad_sql}, got NotAggregate")
+                }
+            }
+        }
+
+        // Plain non-aggregate row queries still classify as `NotAggregate`.
+        let tq_plain = parse_tq("SELECT id, amount FROM orders WHERE tenant_id = 1 ORDER BY id");
+        assert!(matches!(
+            plan_distributed_agg(&tq_plain),
+            DistributedAggPlan::NotAggregate
+        ));
+    }
+
+    #[test]
+    fn b69_malformed_partial_agg_legs_fail_closed() {
+        let sql = "SELECT tenant_id, COUNT(*) AS n, COUNT(amount) AS nn, SUM(amount) AS total, \
+                   AVG(amount) AS mean, MIN(amount) AS lo, MAX(amount) AS hi \
+                   FROM orders GROUP BY tenant_id ORDER BY SUM(amount) DESC";
+        let QueryExpr::Table(tq) = parse_multi(sql).expect("parse sql") else {
+            panic!("expected TableQuery");
+        };
+        let spec = extract_distributed_agg_spec(&tq).expect("agg spec");
+
+        let make_leg = |rows: &[(i64, Option<i64>)]| {
+            let mut partials: BTreeMap<Vec<OrdGroupValue>, Vec<PartialAggState>> = BTreeMap::new();
+            for &(tenant, amount) in rows {
+                let states = partials
+                    .entry(vec![OrdGroupValue::Int(tenant)])
+                    .or_insert_with(|| spec.init_states());
+                let val = amount.map(Value::Integer).unwrap_or(Value::Null);
+                for (ii, item) in spec.items.iter().enumerate() {
+                    if let DistAggItem::Agg { kind, arg_col, .. } = item {
+                        let input = arg_col.as_ref().map(|_| &val);
+                        states[ii].accumulate(*kind, input);
+                    }
+                }
+            }
+            encode_partial_agg_result(sql, &spec, &partials)
+        };
+
+        // Baseline: two clean legs merge to exact total=120, mean=24.0, n=8, nn=5, lo=2, hi=100.
+        let leg1 = make_leg(&[(7, Some(100)), (7, None), (7, Some(2)), (7, None)]);
+        let leg2 = make_leg(&[(7, Some(8)), (7, Some(4)), (7, Some(6)), (7, None)]);
+        let clean = merge_partial_agg_results(sql, &spec, vec![leg1.clone(), leg2.clone()])
+            .expect("valid partial legs must merge");
+        assert_eq!(clean.result.records.len(), 1);
+        let row = &clean.result.records[0];
+        assert_eq!(row.get("tenant_id"), Some(&Value::Integer(7)));
+        assert_eq!(row.get("n"), Some(&Value::Integer(8)));
+        assert_eq!(row.get("nn"), Some(&Value::Integer(5)));
+        assert_eq!(row.get("total"), Some(&Value::Integer(120)));
+        assert_eq!(row.get("mean"), Some(&Value::Float(24.0)));
+        assert_eq!(row.get("lo"), Some(&Value::Integer(2)));
+        assert_eq!(row.get("hi"), Some(&Value::Integer(100)));
+        assert!(
+            clean.bookmark.is_none(),
+            "internal partial contract bookmark must not leak to finalized result"
+        );
+
+        // 1. Exact regression case: deleting `__si_3` on one leg while `__sint_3=true`
+        //    previously yielded total=100, mean=24.0 instead of failing closed!
+        let mut missing_si = leg2.clone();
+        missing_si.result.records[0].remove_column("__si_3");
+        let err = merge_partial_agg_results(sql, &spec, vec![leg1.clone(), missing_si])
+            .expect_err("deleted __si_3 while __sint_3=true must fail closed");
+        assert!(
+            err.to_string()
+                .contains("malformed distributed partial aggregate"),
+            "unexpected error: {err}"
+        );
+
+        // 2. Wrong type in `__si_3` (Null / Text) while `__sint_3=true` fails closed.
+        let mut null_si = leg2.clone();
+        null_si.result.records[0].set("__si_3", Value::Null);
+        assert!(merge_partial_agg_results(sql, &spec, vec![leg1.clone(), null_si]).is_err());
+
+        let mut bad_sint = leg2.clone();
+        bad_sint.result.records[0].set("__sint_3", Value::Integer(1));
+        assert!(merge_partial_agg_results(sql, &spec, vec![leg1.clone(), bad_sint]).is_err());
+
+        // 3. Missing group key `__g_0` or unexpected stray field fails closed.
+        let mut missing_g = leg2.clone();
+        missing_g.result.records[0].remove_column("__g_0");
+        assert!(merge_partial_agg_results(sql, &spec, vec![leg1.clone(), missing_g]).is_err());
+
+        let mut extra_field = leg2.clone();
+        extra_field.result.records[0].set("__unexpected", Value::Integer(1));
+        assert!(merge_partial_agg_results(sql, &spec, vec![leg1.clone(), extra_field]).is_err());
+
+        // 4. Mismatched schema columns / swapped order fails closed.
+        let mut swapped_cols = leg2.clone();
+        swapped_cols.result.columns.swap(0, 1);
+        assert!(merge_partial_agg_results(sql, &spec, vec![leg1.clone(), swapped_cols]).is_err());
+
+        // 5. Missing contract bookmark or mismatched alias / ORDER BY / LIMIT contract fails closed.
+        let mut no_bookmark = leg2.clone();
+        no_bookmark.bookmark = None;
+        assert!(merge_partial_agg_results(sql, &spec, vec![leg1.clone(), no_bookmark]).is_err());
+
+        let other_alias_sql = "SELECT tenant_id, COUNT(*) AS n, COUNT(amount) AS nn, \
+                               SUM(amount) AS renamed_total, AVG(amount) AS mean, \
+                               MIN(amount) AS lo, MAX(amount) AS hi \
+                               FROM orders GROUP BY tenant_id ORDER BY SUM(amount) DESC";
+        let QueryExpr::Table(other_tq) = parse_multi(other_alias_sql).unwrap() else {
+            panic!("expected TableQuery");
+        };
+        let other_spec = extract_distributed_agg_spec(&other_tq).unwrap();
+        let mut wrong_alias_leg = leg2.clone();
+        wrong_alias_leg.bookmark = Some(other_spec.partial_contract_tag());
+        assert!(
+            merge_partial_agg_results(sql, &spec, vec![leg1.clone(), wrong_alias_leg]).is_err(),
+            "mismatched alias contract must fail closed"
+        );
+
+        let other_order_sql = "SELECT tenant_id, COUNT(*) AS n, COUNT(amount) AS nn, \
+                               SUM(amount) AS total, AVG(amount) AS mean, \
+                               MIN(amount) AS lo, MAX(amount) AS hi \
+                               FROM orders GROUP BY tenant_id ORDER BY SUM(amount) ASC";
+        let QueryExpr::Table(other_order_tq) = parse_multi(other_order_sql).unwrap() else {
+            panic!("expected TableQuery");
+        };
+        let other_order_spec = extract_distributed_agg_spec(&other_order_tq).unwrap();
+        let mut wrong_order_leg = leg2.clone();
+        wrong_order_leg.bookmark = Some(other_order_spec.partial_contract_tag());
+        assert!(
+            merge_partial_agg_results(sql, &spec, vec![leg1.clone(), wrong_order_leg]).is_err(),
+            "mismatched ORDER BY contract must fail closed"
+        );
+
+        // 6. Non-zero COUNT(NULL) partial state fails closed.
+        let cnull_sql = "SELECT COUNT(NULL) AS cn FROM orders";
+        let QueryExpr::Table(cnull_tq) = parse_multi(cnull_sql).unwrap() else {
+            panic!("expected TableQuery");
+        };
+        let cnull_spec = extract_distributed_agg_spec(&cnull_tq).unwrap();
+        let mut cnull_partials = BTreeMap::new();
+        cnull_partials.insert(Vec::new(), cnull_spec.init_states());
+        let mut bad_cnull = encode_partial_agg_result(cnull_sql, &cnull_spec, &cnull_partials);
+        bad_cnull.result.records[0].set("__c_0", Value::Integer(4));
+        assert!(
+            merge_partial_agg_results(cnull_sql, &cnull_spec, vec![bad_cnull]).is_err(),
+            "non-zero COUNT(NULL) partial leg must fail closed"
+        );
+
+        // 7. Corrupt HLL sketch state fails closed instead of silently dropping to None.
+        let hll_sql = "SELECT APPROX_COUNT_DISTINCT(tenant_id) AS approx_t FROM orders";
+        let QueryExpr::Table(hll_tq) = parse_multi(hll_sql).unwrap() else {
+            panic!("expected TableQuery");
+        };
+        let hll_spec = extract_distributed_agg_spec(&hll_tq).unwrap();
+        let mut hll_partials = BTreeMap::new();
+        hll_partials.insert(Vec::new(), hll_spec.init_states());
+        let mut bad_hll = encode_partial_agg_result(hll_sql, &hll_spec, &hll_partials);
+        bad_hll.result.records[0].set("__hll_0", Value::text("not-valid-base64!!!"));
+        assert!(
+            merge_partial_agg_results(hll_sql, &hll_spec, vec![bad_hll]).is_err(),
+            "corrupt sketch payload must fail closed"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn b69_standalone_vs_one_owner_and_3n_rf3_cluster_agg_parity() {
+        use crate::auth::{AuthConfig, AuthStore};
+        use crate::grpc::{GrpcServerOptions, RedDBGrpcServer};
+        use crate::replication::supervisor::{
+            SupervisorConfig, SupervisorMode, SupervisorNode, SupervisorPeer,
+        };
+        use crate::replication::FailoverProfile;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let n_ranges: u16 = 3;
+        let stride = PRODUCTION_HASH_SLOT_COUNT / n_ranges;
+
+        // Pick 4 integer primary keys deterministically so rows span ALL 3 owners
+        // (1 on n1, 1 on n2, 2 on n3), guaranteeing real 3-way multi-owner scatter-gather
+        // while every node stores RF=3 copies of all 4 rows.
+        let owner_for_id = |id: i64| -> usize {
+            let key_bytes = value_to_shard_key_bytes_bucketed(&Value::Integer(id), None);
+            let slot = hash_shard_key_to_slot(&key_bytes).value();
+            if slot < stride {
+                0
+            } else if slot < stride * 2 {
+                1
+            } else {
+                2
+            }
+        };
+        let id_n1 = (1i64..500).find(|&id| owner_for_id(id) == 0).unwrap();
+        let id_n2 = (1i64..500).find(|&id| owner_for_id(id) == 1).unwrap();
+        let ids_n3: Vec<i64> = (1i64..500)
+            .filter(|&id| owner_for_id(id) == 2)
+            .take(2)
+            .collect();
+        let seed_rows: [(i64, i64, Option<i64>); 4] = [
+            (id_n1, 1, Some(10)),
+            (id_n2, 1, None),
+            (ids_n3[0], 2, Some(15)),
+            (ids_n3[1], 2, Some(25)),
+        ];
+
+        let seed_table = |rt: &RedDBRuntime| {
+            let _guard = LocalExecGuard::enter();
+            rt.execute_query("CREATE TABLE orders (id INT PRIMARY KEY, tenant_id INT, amount INT)")
+                .expect("create orders");
+            for &(id, tenant_id, amount) in &seed_rows {
+                let sql = match amount {
+                    Some(v) => format!(
+                        "INSERT INTO orders (id, tenant_id, amount) VALUES ({id}, {tenant_id}, {v})"
+                    ),
+                    None => format!(
+                        "INSERT INTO orders (id, tenant_id, amount) VALUES ({id}, {tenant_id}, NULL)"
+                    ),
+                };
+                rt.execute_query(&sql).expect("seed row");
+            }
+        };
+
+        // 1. Standalone runtime (ground truth).
+        let standalone = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(
+            dir.path().join("standalone.rdb"),
+        ))
+        .expect("open standalone");
+        seed_table(&standalone);
+
+        // 2. Single-owner cluster coordinator (`remote_owners.is_empty()`).
+        let one_rt = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(
+            dir.path().join("one-owner.rdb"),
+        ))
+        .expect("open one-owner");
+        seed_table(&one_rt);
+        let one_sup = SupervisorNode::new_data(
+            one_rt.clone(),
+            SupervisorConfig::from_failover_profile(
+                "solo",
+                "http://127.0.0.1:19801",
+                vec![SupervisorPeer::data("solo", "http://127.0.0.1:19801")],
+                FailoverProfile::AGGRESSIVE,
+            )
+            .with_mode(SupervisorMode::ShardedCluster),
+        );
+        let one_coord = LiveClusterCoordinator::new(
+            ClusterConfig::new(
+                "b69-one",
+                "solo",
+                "http://127.0.0.1:19801",
+                "",
+                "",
+                vec![ClusterPeerInfo::data(
+                    "solo",
+                    "http://127.0.0.1:19801",
+                    "",
+                    "",
+                )],
+            ),
+            one_sup,
+        );
+        one_coord
+            .attach_runtime(one_rt.clone(), tokio::runtime::Handle::current())
+            .expect("attach one_rt");
+        one_rt.attach_cluster_coordinator(Arc::clone(&one_coord));
+        let coll = CollectionId::new("orders").unwrap();
+        let solo_range = RangeOwnership::establish(
+            coll.clone(),
+            RangeId::new(1),
+            ShardKeyMode::Hash,
+            RangeBounds::new(RangeBound::Min, RangeBound::Max).expect("bounds"),
+            node_identity_for_id("solo"),
+            [],
+            PlacementMetadata::with_replication_factor(1),
+        );
+        one_coord.apply_catalog_event(ClusterCatalogEvent::EstablishCollection {
+            collection: "orders".into(),
+            shard_column: "id".into(),
+            shard_key_mode: "hash".into(),
+            ranges: vec![WireRangeOwnership::from_range(&solo_range)],
+            time_bucket_ns: None,
+        });
+
+        // 3. Live 3-node RF=3 cluster with 3 disjoint ranges owned by n1, n2, n3.
+        let listeners: Vec<std::net::TcpListener> = (0..3)
+            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port"))
+            .collect();
+        let addrs: Vec<String> = listeners
+            .iter()
+            .map(|l| l.local_addr().expect("local_addr").to_string())
+            .collect();
+        let urls: Vec<String> = addrs.iter().map(|a| format!("http://{a}")).collect();
+        let node_ids = ["n1", "n2", "n3"];
+        let sup_peers: Vec<SupervisorPeer> = (0..3)
+            .map(|i| SupervisorPeer::data(node_ids[i], &urls[i]))
+            .collect();
+        let cluster_peers: Vec<ClusterPeerInfo> = (0..3)
+            .map(|i| ClusterPeerInfo::data(node_ids[i], &urls[i], "", ""))
+            .collect();
+
+        let mut coords3 = Vec::new();
+        let mut servers = Vec::new();
+        for (i, listener) in listeners.into_iter().enumerate() {
+            let rt = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(
+                dir.path().join(format!("c3-n{i}.rdb")),
+            ))
+            .expect("open node rt");
+            rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+                .expect("disable result cache");
+            let sup = SupervisorNode::new_data(
+                rt.clone(),
+                SupervisorConfig::from_failover_profile(
+                    node_ids[i],
+                    &urls[i],
+                    sup_peers.clone(),
+                    FailoverProfile::AGGRESSIVE,
+                )
+                .with_mode(SupervisorMode::ShardedCluster),
+            );
+            let coord = LiveClusterCoordinator::new(
+                ClusterConfig::new(
+                    "b69-3n",
+                    node_ids[i],
+                    &urls[i],
+                    "",
+                    "",
+                    cluster_peers.clone(),
+                ),
+                Arc::clone(&sup),
+            );
+            coord
+                .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
+                .expect("attach rt");
+            rt.attach_cluster_coordinator(Arc::clone(&coord));
+            seed_table(&rt);
+
+            let server = RedDBGrpcServer::with_options(
+                rt,
+                GrpcServerOptions {
+                    bind_addr: addrs[i].clone(),
+                    tls: None,
+                },
+                Arc::new(AuthStore::new(AuthConfig {
+                    require_auth: false,
+                    ..AuthConfig::default()
+                })),
+            )
+            .with_supervisor(sup);
+            let task = tokio::spawn(async move {
+                let _ = server.serve_on(listener).await;
+            });
+            coords3.push(coord);
+            servers.push(task);
+        }
+
+        let mut ranges3 = Vec::new();
+        for idx in 0..n_ranges {
+            let lo = if idx == 0 {
+                RangeBound::Min
+            } else {
+                RangeBound::Key((idx * stride).to_be_bytes().to_vec())
+            };
+            let hi = if idx + 1 == n_ranges {
+                RangeBound::Max
+            } else {
+                RangeBound::Key(((idx + 1) * stride).to_be_bytes().to_vec())
+            };
+            let owner_idx = idx as usize;
+            let r1 = (owner_idx + 1) % 3;
+            let r2 = (owner_idx + 2) % 3;
+            let range = RangeOwnership::establish(
+                coll.clone(),
+                RangeId::new(u64::from(idx) + 1),
+                ShardKeyMode::Hash,
+                RangeBounds::new(lo, hi).expect("bounds"),
+                node_identity_for_id(node_ids[owner_idx]),
+                [
+                    node_identity_for_id(node_ids[r1]),
+                    node_identity_for_id(node_ids[r2]),
+                ],
+                PlacementMetadata::with_replication_factor(3),
+            );
+            ranges3.push(WireRangeOwnership::from_range(&range));
+        }
+        let establish3 = ClusterCatalogEvent::EstablishCollection {
+            collection: "orders".into(),
+            shard_column: "id".into(),
+            shard_key_mode: "hash".into(),
+            ranges: ranges3,
+            time_bucket_ns: None,
+        };
+        for coord in &coords3 {
+            coord.apply_catalog_event(establish3.clone());
+        }
+
+        let run_coord = |coord: Arc<LiveClusterCoordinator>, sql: &str| {
+            let sql_owned = sql.to_string();
+            tokio::task::spawn_blocking(move || {
+                coord
+                    .intercept_query(&sql_owned, &[], None, 0, false)
+                    .map(|opt| opt.expect("query intercepted by cluster coordinator"))
+            })
+        };
+
+        let ordered_values = |res: &RuntimeQueryResult| -> Vec<Vec<Value>> {
+            res.result
+                .records
+                .iter()
+                .map(|rec| {
+                    if !res.result.columns.is_empty() {
+                        res.result
+                            .columns
+                            .iter()
+                            .map(|c| record_get_ci(rec, c).cloned().unwrap_or(Value::Null))
+                            .collect()
+                    } else {
+                        rec.iter_fields().map(|(_, v)| v.clone()).collect()
+                    }
+                })
+                .collect()
+        };
+
+        // Parity matrix: exact same ordered row values across standalone, 1-owner cluster,
+        // and 3N RF=3 cluster (queried from n1 spanning n1+n2+n3!).
+        let parity_queries: &[(&str, Vec<Vec<Value>>, Option<&[&str]>)] = &[
+            ("SELECT COUNT(*) FROM orders", vec![vec![Value::Integer(4)]], None),
+            (
+                "SELECT COUNT(*) AS n FROM orders",
+                vec![vec![Value::Integer(4)]],
+                Some(&["n"]),
+            ),
+            (
+                "SELECT COUNT(amount) FROM orders",
+                vec![vec![Value::Integer(3)]],
+                None,
+            ),
+            (
+                "SELECT COUNT(amount) FROM orders WHERE tenant_id = 1",
+                vec![vec![Value::Integer(1)]],
+                None,
+            ),
+            (
+                "SELECT COUNT(amount) AS nn FROM orders WHERE tenant_id = 1",
+                vec![vec![Value::Integer(1)]],
+                Some(&["nn"]),
+            ),
+            (
+                "SELECT COUNT(NULL) FROM orders",
+                vec![vec![Value::Integer(0)]],
+                None,
+            ),
+            (
+                "SELECT COUNT(NULL), COUNT(amount), SUM(amount) FROM orders",
+                vec![vec![
+                    Value::Integer(0),
+                    Value::Integer(3),
+                    Value::Integer(50),
+                ]],
+                None,
+            ),
+            (
+                "SELECT COUNT(NULL) AS cn, COUNT(amount) AS nn, SUM(amount) AS total FROM orders",
+                vec![vec![
+                    Value::Integer(0),
+                    Value::Integer(3),
+                    Value::Integer(50),
+                ]],
+                Some(&["cn", "nn", "total"]),
+            ),
+            (
+                "SELECT SUM(amount) AS s, COUNT(amount) AS c, MIN(amount) AS lo, MAX(amount) AS hi, AVG(amount) AS a FROM orders WHERE tenant_id = 99",
+                vec![vec![
+                    Value::Null,
+                    Value::Integer(0),
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                ]],
+                Some(&["s", "c", "lo", "hi", "a"]),
+            ),
+            (
+                "SELECT SUM(amount) AS s, COUNT(amount) AS c, MIN(amount) AS lo, MAX(amount) AS hi, AVG(amount) AS a FROM orders WHERE amount IS NULL",
+                vec![vec![
+                    Value::Null,
+                    Value::Integer(0),
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                ]],
+                Some(&["s", "c", "lo", "hi", "a"]),
+            ),
+            ("SELECT COUNT(*) FROM orders LIMIT 0", vec![], None),
+            (
+                "SELECT COUNT(*) FROM orders LIMIT 1",
+                vec![vec![Value::Integer(4)]],
+                None,
+            ),
+            ("SELECT COUNT(*) FROM orders LIMIT 1 OFFSET 1", vec![], None),
+            ("SELECT COUNT(*) AS n FROM orders LIMIT 0", vec![], Some(&["n"])),
+            (
+                "SELECT COUNT(*) AS n FROM orders LIMIT 1",
+                vec![vec![Value::Integer(4)]],
+                Some(&["n"]),
+            ),
+            (
+                "SELECT COUNT(*) AS n FROM orders LIMIT 1 OFFSET 1",
+                vec![],
+                Some(&["n"]),
+            ),
+            (
+                "SELECT tenant_id, SUM(amount) AS total FROM orders GROUP BY tenant_id ORDER BY SUM(amount) DESC LIMIT 1",
+                vec![vec![Value::Integer(2), Value::Integer(40)]],
+                Some(&["tenant_id", "total"]),
+            ),
+            (
+                "SELECT tenant_id, SUM(amount) AS total FROM orders GROUP BY tenant_id ORDER BY total DESC LIMIT 1",
+                vec![vec![Value::Integer(2), Value::Integer(40)]],
+                Some(&["tenant_id", "total"]),
+            ),
+            (
+                "SELECT tenant_id, SUM(amount) AS total FROM orders GROUP BY tenant_id ORDER BY total DESC LIMIT 1 OFFSET 1",
+                vec![vec![Value::Integer(1), Value::Integer(10)]],
+                Some(&["tenant_id", "total"]),
+            ),
+            (
+                "SELECT tenant_id AS tid, SUM(amount) AS total FROM orders GROUP BY tenant_id ORDER BY tenant_id ASC",
+                vec![
+                    vec![Value::Integer(1), Value::Integer(10)],
+                    vec![Value::Integer(2), Value::Integer(40)],
+                ],
+                Some(&["tid", "total"]),
+            ),
+        ];
+
+        for &(sql, ref expected_rows, expected_cols) in parity_queries {
+            let st_res = standalone
+                .execute_query(sql)
+                .unwrap_or_else(|e| panic!("standalone failed for `{sql}`: {e}"));
+            let one_res = run_coord(Arc::clone(&one_coord), sql)
+                .await
+                .expect("join one")
+                .unwrap_or_else(|e| panic!("1-owner cluster failed for `{sql}`: {e}"));
+            let c3_res = run_coord(Arc::clone(&coords3[0]), sql)
+                .await
+                .expect("join 3n")
+                .unwrap_or_else(|e| panic!("3N RF=3 cluster failed for `{sql}`: {e}"));
+
+            let st_vals = ordered_values(&st_res);
+            let one_vals = ordered_values(&one_res);
+            let c3_vals = ordered_values(&c3_res);
+            assert_eq!(st_vals, *expected_rows, "standalone mismatch for `{sql}`");
+            assert_eq!(one_vals, *expected_rows, "1-owner mismatch for `{sql}`");
+            assert_eq!(c3_vals, *expected_rows, "3N RF=3 mismatch for `{sql}`");
+
+            if let Some(cols) = expected_cols {
+                let expected_vec: Vec<String> = cols.iter().map(|s| (*s).to_string()).collect();
+                assert_eq!(
+                    one_res.result.columns, expected_vec,
+                    "1-owner columns for `{sql}`"
+                );
+                assert_eq!(
+                    c3_res.result.columns, expected_vec,
+                    "3N columns for `{sql}`"
+                );
+                if !c3_res.result.records.is_empty() {
+                    for &col in cols {
+                        assert!(
+                            c3_res.result.records[0].get(col).is_some(),
+                            "3N record missing alias `{col}` for `{sql}`: {:?}",
+                            c3_res.result.records[0]
+                        );
+                    }
+                }
+            }
+        }
+
+        // Unsupported distributed shapes & unresolved ORDER BY MUST fail closed with explicit
+        // unsupported errors (NEVER misleading `range ownership changed during distributed read`).
+        for unsupported_sql in [
+            "SELECT COUNT(DISTINCT amount) FROM orders",
+            "SELECT tenant_id, SUM(amount) AS total FROM orders GROUP BY tenant_id HAVING SUM(amount) > 12",
+            "SELECT tenant_id, SUM(amount) AS total FROM orders GROUP BY tenant_id ORDER BY unknown_col DESC LIMIT 1",
+            "SELECT tenant_id, SUM(amount) AS total FROM orders GROUP BY tenant_id ORDER BY AVG(amount) DESC LIMIT 1",
+        ] {
+            for (label, coord) in [("1-owner", &one_coord), ("3N-RF3", &coords3[0])] {
+                let err = run_coord(Arc::clone(coord), unsupported_sql)
+                    .await
+                    .expect("join unsupported")
+                    .expect_err(&format!("{label} must reject `{unsupported_sql}`"));
+                let msg = err.to_string();
+                assert!(
+                    !msg.contains(SCATTER_UNAVAILABLE),
+                    "{label} returned misleading ownership error for `{unsupported_sql}`: {msg}"
+                );
+                assert!(
+                    msg.to_ascii_lowercase().contains("unsupported"),
+                    "{label} expected explicit unsupported error for `{unsupported_sql}`, got: {msg}"
+                );
+            }
+        }
 
         for task in servers {
             task.abort();
