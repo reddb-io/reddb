@@ -147,21 +147,11 @@ footer { margin-top: 3rem; padding-top: 1rem; border-top: 1px solid var(--line);
   nav.rail a { min-width: 4.5rem; }
   .sidebar { width: min(23rem,100%); box-shadow: 1rem 0 2rem #07080a18; }
 }
-#docs-search, #docs-search pagefind-modal-trigger { display: flex; align-items: center; }
+#docs-search { display: flex; align-items: center; }
 #docs-search .DocSearch-Button { margin: 0; }
-#docs-search, pagefind-modal {
-  --pf-font: var(--reddb-font-family-sans);
-  --pf-background: var(--page);
-  --pf-text: var(--ink);
-  --pf-text-muted: var(--muted);
-  --pf-border: var(--line);
-  --pf-border-focus: var(--accent);
-  --pf-input-height: var(--reddb-spatial-control-height-md);
-}
 body { --docsearch-primary-color: var(--accent); }
 @media (max-width: 32rem) {
-  #docs-search .pf-trigger-text, #docs-search .pf-trigger-shortcut, #docs-search .DocSearch-Button-Keys { display: none !important; }
-  #docs-search .pf-trigger-btn { width: max(2.25rem, var(--reddb-spatial-target-min)) !important; padding: 0 !important; justify-content: center !important; }
+  #docs-search .DocSearch-Button-Keys { display: none !important; }
 }
 @media (max-width: 23rem) { .brand span { display: none; } }
 @media (max-width: 32rem) {

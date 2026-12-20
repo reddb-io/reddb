@@ -9,6 +9,10 @@
 @import '../../../vendor/ds/tokens/density-tiny.css';
 @import '../../../vendor/ds/tokens/density-compact.css';
 @source './QuickPreferences.svelte';
+@source './DocsSearch.svelte';
+@source '../../../vendor/ds/kits/app/src/composites/{CommandPalette.svelte,command-palette.variants.ts}';
+@source '../../../vendor/ds/kits/base/src/{Dialog,Field,Kbd,Label}.svelte';
+@source '../../../vendor/ds/kits/base/src/{dialog,field,kbd,combobox,quiet-control}.{variants,spec-recipe}.ts';
 @source '../../../vendor/ds/kits/base/src/{Popover,Button,ToggleGroup,Icon,Stack}.svelte';
 @source '../../../vendor/ds/kits/base/src/{popover,button,toggle-group,icon,stack}*.ts';
 @source '../../../vendor/ds/kits/base/src/{Prose,Highlight,Blockquote,Callout}.svelte';

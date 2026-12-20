@@ -91,9 +91,11 @@ document.addEventListener('click', event => {
   }
 })
 mobile.addEventListener('change', () => { mobileMenu = false; syncPanels() })
-document.addEventListener('reddb:open-console', () => {
+function closeMobileMenu() {
   if (mobile.matches && mobileMenu) { mobileMenu = false; syncPanels() }
-})
+}
+document.addEventListener('reddb:open-console', closeMobileMenu)
+document.addEventListener('reddb:open-search', closeMobileMenu)
 if (openOnArrival) setMenu(true)
 else syncPanels()
 document.addEventListener('keydown', event => {
