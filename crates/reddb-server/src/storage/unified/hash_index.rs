@@ -437,7 +437,7 @@ impl TailBoundedPostings {
 }
 
 /// Heap allocation size charged when a resident [`HashIndex`] key promotes from
-/// inline `One(EntityId)` to boxed `Many(Box<TailBoundedPostings>)` (40 B).
+/// inline `One(EntityId)` to boxed `Many(Box<TailBoundedPostings>)`.
 const MANY_POSTING_BOX_BYTES: usize = std::mem::size_of::<TailBoundedPostings>();
 
 /// Compact posting list for resident hash and sorted secondary indexes.
@@ -461,7 +461,8 @@ pub(crate) enum CompactPostings<M = Vec<EntityId>> {
 
 const _: () = assert!(std::mem::size_of::<CompactPostings>() == 16);
 const _: () = assert!(std::mem::size_of::<CompactPostings<TailBoundedPostings>>() == 16);
-const _: () = assert!(std::mem::size_of::<TailBoundedPostings>() == 40);
+// Budget one Vec and two bounds, including target-specific padding (32 B on wasm32, 40 B on x64).
+const _: () = assert!(MANY_POSTING_BOX_BYTES == std::mem::size_of::<(Vec<EntityId>, u64, u64)>());
 
 impl CompactPostings<Vec<EntityId>> {
     #[inline]
@@ -2952,7 +2953,10 @@ mod tests {
             std::mem::size_of::<CompactPostings<TailBoundedPostings>>(),
             16
         );
-        assert_eq!(std::mem::size_of::<TailBoundedPostings>(), 40);
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(MANY_POSTING_BOX_BYTES, 40);
+        #[cfg(target_arch = "wasm32")]
+        assert_eq!(MANY_POSTING_BOX_BYTES, 32);
 
         let mut stock: Vec<EntityId> = Vec::new();
         let mut bounded: CompactPostings<TailBoundedPostings> = CompactPostings::Empty;
@@ -3090,7 +3094,7 @@ mod tests {
             assert_eq!(idx.get(key)[32_767], EntityId::new(ids[32_767]));
             assert_memory_accounting(&idx);
 
-            // Demoting Many -> One refunds the exact 40 B TailBoundedPostings box.
+            // Demoting Many -> One refunds the full TailBoundedPostings allocation.
             for &id in &ids[1..] {
                 assert!(idx.remove(key, EntityId::new(id)));
             }
