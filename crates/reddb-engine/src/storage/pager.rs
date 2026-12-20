@@ -491,6 +491,34 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         self.read_page_now(page_id, true, Some(strategy))
     }
 
+    /// Zero-clone non-blocking counterpart of [`Self::try_read_page`] (`M-15` Slice 1).
+    pub fn try_with_read_page<R>(
+        &self,
+        page_id: u32,
+        read: impl for<'p> FnOnce(&'p Page) -> R,
+    ) -> Result<Option<R>, PagerError> {
+        Ok(self
+            .try_with_read_page_observed(page_id, read)?
+            .map(|(value, _)| value))
+    }
+
+    /// Zero-clone non-blocking counterpart of [`Self::try_read_page_observed`]
+    /// (`M-15` Slice 1).
+    pub fn try_with_read_page_observed<R>(
+        &self,
+        page_id: u32,
+        read: impl for<'p> FnOnce(&'p Page) -> R,
+    ) -> Result<Option<(R, bool)>, PagerError> {
+        if !super::page_cache::borrowed_page_hits_enabled() {
+            return Ok(self
+                .try_read_page_observed(page_id)?
+                .map(|(page, was_hit)| (read(&page), was_hit)));
+        }
+        super::scan_metrics::record(|m| m.logical_page_reads += 1);
+        let mut read = Some(read);
+        self.with_read_page_now(page_id, &mut read)
+    }
+
     /// Between two [`Self::try_read_page`] calls that declined. An eviction
     /// write is a few file syncs.
     pub fn wait_to_retry_read(&self) {
@@ -1197,6 +1225,81 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         }
     }
 
+    /// Inspect a page without cloning its 16 KiB buffer on resident hits
+    /// (`M-15` Slice 1). Preserves read-only recovery precedence, checksum
+    /// verification, dirty eviction, SIEVE touch policy, and single-count
+    /// `logical_page_reads` metrics.
+    pub fn with_read_page<R>(
+        &self,
+        page_id: u32,
+        read: impl for<'p> FnOnce(&'p Page) -> R,
+    ) -> Result<R, PagerError> {
+        Ok(self.with_read_page_observed(page_id, read)?.0)
+    }
+
+    /// Like [`Self::with_read_page`], additionally reporting whether the page
+    /// was served from resident cache/overlay (`true`) or loaded from storage (`false`).
+    pub fn with_read_page_observed<R>(
+        &self,
+        page_id: u32,
+        read: impl for<'p> FnOnce(&'p Page) -> R,
+    ) -> Result<(R, bool), PagerError> {
+        if !super::page_cache::borrowed_page_hits_enabled() {
+            let (page, was_hit) = self.read_page_observed(page_id)?;
+            return Ok((read(&page), was_hit));
+        }
+        super::scan_metrics::record(|m| m.logical_page_reads += 1);
+        let mut read = Some(read);
+        loop {
+            if let Some(found) = self.with_read_page_now(page_id, &mut read)? {
+                return Ok(found);
+            }
+            self.wait_to_retry_read();
+        }
+    }
+
+    fn with_read_page_now<R, C>(
+        &self,
+        page_id: u32,
+        read: &mut Option<C>,
+    ) -> Result<Option<(R, bool)>, PagerError>
+    where
+        C: for<'p> FnOnce(&'p Page) -> R,
+    {
+        // 1. Read-only recovery overlay has priority over the cache.
+        if self.config.read_only {
+            let overlay = self
+                .read_only_recovery
+                .read()
+                .map_err(|_| PagerError::LockPoisoned)?;
+            if let Some(page) = overlay.get(&page_id) {
+                if self.config.verify_checksums {
+                    page.verify_checksum()?;
+                }
+                let value = (read.take().expect("borrowed page callback runs once"))(page);
+                drop(overlay);
+                super::page_cache::record_borrowed_page_hit(PAGE_SIZE as u64);
+                return Ok(Some((value, true)));
+            }
+        }
+        // 2. Zero-clone PageCache fast hit (releases shard guards before stats/touch).
+        if let Some(value) = self.cache.with_page(page_id, |page| {
+            (read.take().expect("borrowed page callback runs once"))(page)
+        }) {
+            super::scan_metrics::record(|m| m.page_cache_hits += 1);
+            super::page_cache::record_borrowed_page_hit(PAGE_SIZE as u64);
+            return Ok(Some((value, true)));
+        }
+        // 3. Cache miss — all cache guards are released; fall back to ordinary I/O
+        //    without retrying the initial cache probe or double-counting reads.
+        super::page_cache::record_borrowed_page_miss_fallback();
+        let Some((page, was_hit)) = self.read_page_after_cache_miss(page_id, true, None)? else {
+            return Ok(None);
+        };
+        let value = (read.take().expect("borrowed page callback runs once"))(&page);
+        Ok(Some((value, was_hit)))
+    }
+
     /// Read a page using a bounded [`RingBufferContext`] (`256 KiB` `BulkRead`
     /// ring for sequential scans, preventing cache-pollution eviction of hot
     /// OLTP working sets).
@@ -1260,6 +1363,15 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             super::scan_metrics::record(|m| m.page_cache_hits += 1);
             return Ok(Some((page, true)));
         }
+        self.read_page_after_cache_miss(page_id, verify, strategy)
+    }
+
+    fn read_page_after_cache_miss(
+        &self,
+        page_id: u32,
+        verify: bool,
+        mut strategy: Option<&mut RingBufferContext>,
+    ) -> Result<Option<(Page, bool)>, PagerError> {
         let read = || {
             super::scan_metrics::record(|m| m.file_page_reads += 1);
             if verify {

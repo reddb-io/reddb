@@ -153,59 +153,79 @@ impl<P: PageStore> BTree<P> {
             return Ok(None);
         }
 
-        // Descend from root to the target leaf and reuse the already-fetched
-        // (and proof-verified, when backed by a verified PageStore) leaf image
-        // instead of discarding it and immediately re-reading the same page ID
-        // (`M-15` Slice 0).
-        let (_, mut page) = self.find_leaf_page(root_id, key)?;
+        // Descend from root to target leaf and probe inline cells directly on
+        // borrowed `&Page` references (`M-15` Slice 0 + Slice 1), eliminating
+        // every 16 KiB `Page::clone()` on hot interior and inline leaf hits.
+        let mut outcome = self.descend_and_probe_borrowed(root_id, key, limit_bytes)?;
 
-        // D3 — Lehman-Yao right-link traversal.
-        //
-        // A concurrent insert may have split the leaf between our descent
-        // and this read. If the key we're searching for is greater than the
-        // current page's high_key (max stored key), the key lives on a
-        // right-sibling page — follow the right-link instead of re-descending
-        // from the root. Cap at MAX_RIGHTLINK_HOPS to guard against corrupt
-        // link chains.
+        // D3 — Lehman-Yao right-link traversal (also zero-clone on cache hits).
         const MAX_RIGHTLINK_HOPS: usize = 32;
         for hops in 0..=MAX_RIGHTLINK_HOPS {
-            match search_leaf(&page, key)? {
-                SearchResult::Found(pos) => {
-                    let (_, stored) = read_leaf_cell_borrowed(&page, pos)?;
-                    let value = decode_leaf_value(self.pager.as_ref(), &page, stored, limit_bytes)?;
+            match outcome {
+                BorrowedLeafLookup::FoundInline(value) => return Ok(Some(value)),
+                BorrowedLeafLookup::FoundOverflow(stored) => {
+                    // Decode overflow chain outside all PageCache read guards.
+                    let value = value_layout::decode_with_budget(
+                        self.pager.as_ref(),
+                        &stored,
+                        limit_bytes,
+                    )?;
                     return Ok(Some(value));
                 }
-                SearchResult::NotFound(_) => {
-                    // Check if a split pushed our key to the right sibling
-                    let right = leaf_right_sibling(&page);
-                    if right != 0 {
-                        if let Some(high_key) = leaf_high_key(&page)? {
-                            if key > high_key.as_slice() {
-                                if hops == MAX_RIGHTLINK_HOPS {
-                                    break;
-                                }
-                                // Key belongs on a right sibling — follow link
-                                page = self.pager.read_page(right)?;
-                                continue;
-                            }
-                        }
+                BorrowedLeafLookup::NotFound => return Ok(None),
+                BorrowedLeafLookup::FollowRight(right) => {
+                    if hops == MAX_RIGHTLINK_HOPS {
+                        break;
                     }
-                    // Key genuinely not present
-                    return Ok(None);
+                    outcome = self.pager.with_read_page(right, |page| {
+                        probe_borrowed_leaf(page, key, limit_bytes)
+                    })??;
                 }
             }
         }
 
         // Exhausted hop limit — fall back to root descent (corrupt link chain)
-        let (_, page) = self.find_leaf_page(self.root_page_id(), key)?;
-        match search_leaf(&page, key)? {
-            SearchResult::Found(pos) => {
-                let (_, stored) = read_leaf_cell_borrowed(&page, pos)?;
-                let value = decode_leaf_value(self.pager.as_ref(), &page, stored, limit_bytes)?;
-                Ok(Some(value))
-            }
-            SearchResult::NotFound(_) => Ok(None),
+        match self.descend_and_probe_borrowed(self.root_page_id(), key, limit_bytes)? {
+            BorrowedLeafLookup::FoundInline(value) => Ok(Some(value)),
+            BorrowedLeafLookup::FoundOverflow(stored) => Ok(Some(
+                value_layout::decode_with_budget(self.pager.as_ref(), &stored, limit_bytes)?,
+            )),
+            BorrowedLeafLookup::FollowRight(_) | BorrowedLeafLookup::NotFound => Ok(None),
         }
+    }
+
+    fn descend_and_probe_borrowed(
+        &self,
+        page_id: u32,
+        key: &[u8],
+        limit_bytes: usize,
+    ) -> BTreeResult<BorrowedLeafLookup> {
+        let mut current_id = page_id;
+        for _ in 0..64 {
+            let step =
+                self.pager
+                    .with_read_page(current_id, |page| match page.page_type()? {
+                        PageType::BTreeLeaf => Ok(BorrowedGetStep::Leaf(probe_borrowed_leaf(
+                            page,
+                            key,
+                            limit_bytes,
+                        )?)),
+                        PageType::BTreeInterior => {
+                            Ok(BorrowedGetStep::Child(find_child(page, key)?))
+                        }
+                        other => Err(BTreeError::Corrupted(format!(
+                            "Unexpected page type in B-tree: {:?}",
+                            other
+                        ))),
+                    })??;
+            match step {
+                BorrowedGetStep::Leaf(outcome) => return Ok(outcome),
+                BorrowedGetStep::Child(child_id) => current_id = child_id,
+            }
+        }
+        Err(BTreeError::Corrupted(
+            "B-tree descent exceeds maximum depth".into(),
+        ))
     }
 
     /// Insert a key-value pair.
@@ -1132,28 +1152,30 @@ impl<P: PageStore> BTree<P> {
 
     /// Read-only descent from `page_id` returning the leaf ID together with
     /// the already-fetched (and verified, on proof-backed pagers) [`Page`],
-    /// avoiding an unused path allocation and duplicate leaf fetch (`M-15` Slice 0).
+    /// avoiding 16 KiB interior clones (`M-15` Slice 1) and duplicate leaf fetches.
     fn find_leaf_page(&self, page_id: u32, key: &[u8]) -> BTreeResult<(u32, Page)> {
         let mut current_id = page_id;
 
         // A u32 page address space cannot contain a valid B-tree this deep.
         // Bound corrupt child cycles before looping indefinitely.
         for _ in 0..64 {
-            let page = self.pager.read_page(current_id)?;
-
-            match page.page_type()? {
-                PageType::BTreeLeaf => {
-                    return Ok((current_id, page));
-                }
-                PageType::BTreeInterior => {
-                    current_id = find_child(&page, key)?;
-                }
-                other => {
-                    return Err(BTreeError::Corrupted(format!(
-                        "Unexpected page type in B-tree: {:?}",
-                        other
-                    )));
-                }
+            enum Step {
+                Leaf(Box<Page>),
+                Child(u32),
+            }
+            let step =
+                self.pager
+                    .with_read_page(current_id, |page| match page.page_type()? {
+                        PageType::BTreeLeaf => Ok(Step::Leaf(Box::new(page.clone()))),
+                        PageType::BTreeInterior => Ok(Step::Child(find_child(page, key)?)),
+                        other => Err(BTreeError::Corrupted(format!(
+                            "Unexpected page type in B-tree: {:?}",
+                            other
+                        ))),
+                    })??;
+            match step {
+                Step::Leaf(page) => return Ok((current_id, *page)),
+                Step::Child(child_id) => current_id = child_id,
             }
         }
         Err(BTreeError::Corrupted(
@@ -1161,7 +1183,7 @@ impl<P: PageStore> BTree<P> {
         ))
     }
 
-    /// Find the leaf page containing the key
+    /// Find the leaf page containing the key (zero-clone on interior nodes).
     fn find_leaf(&self, page_id: u32, key: &[u8]) -> BTreeResult<(u32, Vec<u32>)> {
         let mut current_id = page_id;
         let mut path = Vec::new();
@@ -1169,21 +1191,21 @@ impl<P: PageStore> BTree<P> {
         // A u32 page address space cannot contain a valid B-tree this deep.
         // Bound corrupt child cycles before they grow the descent path.
         for _ in 0..64 {
-            let page = self.pager.read_page(current_id)?;
-
-            match page.page_type()? {
-                PageType::BTreeLeaf => {
-                    return Ok((current_id, path));
-                }
-                PageType::BTreeInterior => {
+            let child =
+                self.pager
+                    .with_read_page(current_id, |page| match page.page_type()? {
+                        PageType::BTreeLeaf => Ok(None),
+                        PageType::BTreeInterior => Ok(Some(find_child(page, key)?)),
+                        other => Err(BTreeError::Corrupted(format!(
+                            "Unexpected page type in B-tree: {:?}",
+                            other
+                        ))),
+                    })??;
+            match child {
+                None => return Ok((current_id, path)),
+                Some(child_id) => {
                     path.push(current_id);
-                    current_id = find_child(&page, key)?;
-                }
-                other => {
-                    return Err(BTreeError::Corrupted(format!(
-                        "Unexpected page type in B-tree: {:?}",
-                        other
-                    )));
+                    current_id = child_id;
                 }
             }
         }
@@ -1192,22 +1214,21 @@ impl<P: PageStore> BTree<P> {
         ))
     }
 
-    /// Find the leftmost leaf page
+    /// Find the leftmost leaf page (zero-clone on interior nodes).
     pub(crate) fn find_first_leaf(&self, page_id: u32) -> BTreeResult<u32> {
         let mut current_id = page_id;
 
         for _ in 0..64 {
-            let page = self.pager.read_page(current_id)?;
-
-            match page.page_type()? {
-                PageType::BTreeLeaf => return Ok(current_id),
-                PageType::BTreeInterior => {
-                    // Go to leftmost child
-                    current_id = find_first_child(&page)?;
-                }
-                _ => {
-                    return Err(BTreeError::Corrupted("Invalid page type".into()));
-                }
+            let child =
+                self.pager
+                    .with_read_page(current_id, |page| match page.page_type()? {
+                        PageType::BTreeLeaf => Ok(None),
+                        PageType::BTreeInterior => Ok(Some(find_first_child(page)?)),
+                        _ => Err(BTreeError::Corrupted("Invalid page type".into())),
+                    })??;
+            match child {
+                None => return Ok(current_id),
+                Some(child_id) => current_id = child_id,
             }
         }
         Err(BTreeError::Corrupted(
@@ -2026,5 +2047,73 @@ impl<P: PageStore> BTree<P> {
             BTreeError::LockPoisoned(format!("delete: root_page_id write lock: {e}"))
         })? = 0;
         Ok(())
+    }
+}
+
+/// Zero-sized guard ensuring inline leaf-cell decoding inside a borrowed
+/// `PageCache` read guard can never perform I/O or re-enter the cache.
+struct NoIoPageStore;
+
+impl PageStore for NoIoPageStore {
+    fn read_page(&self, _page_id: u32) -> Result<Page, PagerError> {
+        Err(PagerError::InvalidDatabase(
+            "unexpected page I/O during inline borrowed leaf decode".into(),
+        ))
+    }
+    fn write_page(&self, _page_id: u32, _page: Page) -> Result<(), PagerError> {
+        Err(PagerError::ReadOnly)
+    }
+    fn allocate_page(&self, _page_type: PageType) -> Result<Page, PagerError> {
+        Err(PagerError::ReadOnly)
+    }
+    fn free_page(&self, _page_id: u32) -> Result<(), PagerError> {
+        Err(PagerError::ReadOnly)
+    }
+    fn page_count(&self) -> Result<u32, PagerError> {
+        Ok(0)
+    }
+}
+
+enum BorrowedLeafLookup {
+    FoundInline(Vec<u8>),
+    FoundOverflow(Vec<u8>),
+    FollowRight(u32),
+    NotFound,
+}
+
+enum BorrowedGetStep {
+    Child(u32),
+    Leaf(BorrowedLeafLookup),
+}
+
+fn probe_borrowed_leaf(
+    page: &Page,
+    key: &[u8],
+    limit_bytes: usize,
+) -> BTreeResult<BorrowedLeafLookup> {
+    match search_leaf(page, key)? {
+        SearchResult::Found(pos) => {
+            let (_, stored) = read_leaf_cell_borrowed(page, pos)?;
+            if reference_dictionary::shared(stored) {
+                let value = reference_dictionary::expand(page, stored, false, limit_bytes)?;
+                Ok(BorrowedLeafLookup::FoundInline(value))
+            } else if value_layout::pointer_head(stored).is_some() {
+                Ok(BorrowedLeafLookup::FoundOverflow(stored.to_vec()))
+            } else {
+                let value = value_layout::decode_with_budget(&NoIoPageStore, stored, limit_bytes)?;
+                Ok(BorrowedLeafLookup::FoundInline(value))
+            }
+        }
+        SearchResult::NotFound(_) => {
+            let right = leaf_right_sibling(page);
+            if right != 0 {
+                if let Some(high_key) = leaf_high_key(page)? {
+                    if key > high_key.as_slice() {
+                        return Ok(BorrowedLeafLookup::FollowRight(right));
+                    }
+                }
+            }
+            Ok(BorrowedLeafLookup::NotFound)
+        }
     }
 }

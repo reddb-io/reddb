@@ -320,6 +320,31 @@ impl ProofState {
         verified_page_with_strategy(pager, expected, page_id, strategy)
     }
 
+    fn with_verified_page<P: PageStore, R, F>(
+        &self,
+        pager: &P,
+        page_id: u32,
+        read: &mut Option<F>,
+    ) -> Result<R, PagerError>
+    where
+        F: for<'p> FnOnce(&'p Page) -> R,
+    {
+        let expected = self.expected(pager, page_id)?;
+        pager.with_read_page(page_id, |page| {
+            if page.page_id() != page_id || page_proof::page_digest(page.as_bytes()) != expected {
+                return Err(invalid(
+                    page_id,
+                    "page image differs from its published generation",
+                ));
+            }
+            Ok((read
+                .take()
+                .expect("verified borrowed page callback runs once"))(
+                page
+            ))
+        })?
+    }
+
     fn set<P: PageStore>(
         &mut self,
         pager: &P,
@@ -551,6 +576,19 @@ impl<P: PageStore> PageStore for WithoutWaiting<'_, P> {
             }
         }
     }
+    fn with_read_page<R>(
+        &self,
+        page_id: u32,
+        read: impl for<'p> FnOnce(&'p Page) -> R,
+    ) -> Result<R, PagerError> {
+        match self.inner.try_with_read_page(page_id, read)? {
+            Some(value) => Ok(value),
+            None => {
+                self.would_wait.set(true);
+                Err(invalid(page_id, "page read would wait for a publication"))
+            }
+        }
+    }
     fn read_page_with_strategy(
         &self,
         page_id: u32,
@@ -600,6 +638,32 @@ impl<P: PageStore> PageStore for TreePageStore<P> {
                     would_wait: std::cell::Cell::new(false),
                 };
                 let result = state.verified_page(&cached, page_id);
+                if !cached.would_wait.get() {
+                    return self.finish(result);
+                }
+            }
+            self.inner.wait_to_retry_read();
+        }
+    }
+
+    fn with_read_page<R>(
+        &self,
+        page_id: u32,
+        read: impl for<'p> FnOnce(&'p Page) -> R,
+    ) -> Result<R, PagerError> {
+        let Some(proof) = &self.proof else {
+            return self.inner.with_read_page(page_id, read);
+        };
+        let mut read = Some(read);
+        loop {
+            {
+                let state = proof.read();
+                self.available()?;
+                let cached = WithoutWaiting {
+                    inner: self.inner.as_ref(),
+                    would_wait: std::cell::Cell::new(false),
+                };
+                let result = state.with_verified_page(&cached, page_id, &mut read);
                 if !cached.would_wait.get() {
                     return self.finish(result);
                 }

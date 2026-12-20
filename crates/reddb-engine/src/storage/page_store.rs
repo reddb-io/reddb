@@ -6,6 +6,19 @@ use reddb_file::VfsFile;
 
 pub trait PageStore {
     fn read_page(&self, page_id: u32) -> Result<Page, PagerError>;
+    /// Inspect a page by shared reference without cloning its 16 KiB buffer on
+    /// resident hits (`M-15` Slice 1). Default falls back to [`Self::read_page`].
+    fn with_read_page<R>(
+        &self,
+        page_id: u32,
+        read: impl for<'p> FnOnce(&'p Page) -> R,
+    ) -> Result<R, PagerError>
+    where
+        Self: Sized,
+    {
+        let page = self.read_page(page_id)?;
+        Ok(read(&page))
+    }
     fn read_page_with_strategy(
         &self,
         page_id: u32,
@@ -46,6 +59,17 @@ pub trait PageStore {
     ) -> Result<Option<Page>, PagerError> {
         self.read_page_with_strategy(page_id, strategy).map(Some)
     }
+    /// Non-blocking zero-clone counterpart of [`Self::try_read_page`] (`M-15` Slice 1).
+    fn try_with_read_page<R>(
+        &self,
+        page_id: u32,
+        read: impl for<'p> FnOnce(&'p Page) -> R,
+    ) -> Result<Option<R>, PagerError>
+    where
+        Self: Sized,
+    {
+        Ok(self.try_read_page(page_id)?.map(|page| read(&page)))
+    }
     /// Between two [`Self::try_read_page`] calls that declined. The caller
     /// holds nothing the store's writers need.
     fn wait_to_retry_read(&self) {}
@@ -60,6 +84,13 @@ pub trait PageStore {
 impl<F: VfsFile, W: WalBarrier> PageStore for Pager<F, W> {
     fn read_page(&self, id: u32) -> Result<Page, PagerError> {
         self.read_page(id)
+    }
+    fn with_read_page<R>(
+        &self,
+        id: u32,
+        read: impl for<'p> FnOnce(&'p Page) -> R,
+    ) -> Result<R, PagerError> {
+        self.with_read_page(id, read)
     }
     fn read_page_with_strategy(
         &self,
@@ -97,6 +128,13 @@ impl<F: VfsFile, W: WalBarrier> PageStore for Pager<F, W> {
         strategy: &mut RingBufferContext,
     ) -> Result<Option<Page>, PagerError> {
         self.try_read_page_with_strategy(id, strategy)
+    }
+    fn try_with_read_page<R>(
+        &self,
+        id: u32,
+        read: impl for<'p> FnOnce(&'p Page) -> R,
+    ) -> Result<Option<R>, PagerError> {
+        self.try_with_read_page(id, read)
     }
     fn wait_to_retry_read(&self) {
         self.wait_to_retry_read()
