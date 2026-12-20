@@ -744,6 +744,276 @@ impl RedDBRuntime {
         }
     }
 
+    /// Enqueue a multi-row autocommit Primary `INSERT` batch (`BulkUpsertEntityRecords`)
+    /// together with ONE `RBO1` `Value::Blob` replication outbox row containing
+    /// all `N` `RCB1` compact binary `ChangeRecord`s and O(1) retired-outbox
+    /// deletes as ONE atomic `TxCommitBatch` (`M-07` Part 6B).
+    ///
+    /// Caller MUST hold `store.vault_publication_lock` continuously from
+    /// `UnifiedStore::bulk_insert_preserialized_staged` through this call so no
+    /// checkpoint can observe the `N` user rows without their matching outbox.
+    pub(crate) fn enqueue_autocommit_primary_batch_outbox_with_actions(
+        &self,
+        collection: &str,
+        entity_ids: &[EntityId],
+        entity_kind: &str,
+        entity_bytes_batch: Vec<Vec<u8>>,
+        row_action: Option<StoreWalAction>,
+    ) -> RedDBResult<(Vec<u64>, StagedPrimaryOutbox)> {
+        let count = entity_ids.len();
+        if count == 0 || count != entity_bytes_batch.len() {
+            return Err(RedDBError::Internal(
+                "primary batch outbox entity count mismatch".into(),
+            ));
+        }
+        if count > MAX_PENDING_RECORDS {
+            return Err(RedDBError::Internal(format!(
+                "transaction exceeds replication buffer limit ({MAX_PENDING_RECORDS} records, {MAX_PENDING_BYTES} bytes)"
+            )));
+        }
+
+        let term = self.current_replication_term();
+        let now_ms = crate::utils::now_unix_millis();
+        let mut cdc_lsns = Vec::with_capacity(count);
+        for &eid in entity_ids {
+            cdc_lsns.push(self.inner.cdc.emit(
+                ChangeOperation::Insert,
+                collection,
+                eid.raw(),
+                entity_kind,
+            ));
+        }
+        let last_cdc_lsn = *cdc_lsns.last().expect("non-empty batch");
+        self.invalidate_result_cache_for_table(collection);
+
+        // Capture publication metadata once for the whole collection batch.
+        let mut pub_probe = ChangeRecord {
+            term,
+            lsn: 0,
+            timestamp: now_ms,
+            operation: ChangeOperation::Insert,
+            collection: collection.to_string(),
+            entity_id: 0,
+            entity_kind: entity_kind.to_string(),
+            entity_bytes: None,
+            metadata: None,
+            publication: None,
+            old_key: None,
+            refresh_records: None,
+            range_id: None,
+            ownership_epoch: None,
+        };
+        self.capture_publication(&mut pub_probe);
+        let shared_publication = pub_probe.publication;
+
+        let store = self.inner.db.snapshot().store();
+        let _storage = store.vault_publication_lock.lock();
+        let _publication = self.inner.logical_publication.lock();
+
+        let prev_lsn = self.inner.logical_allocated_lsn.load(Ordering::Acquire);
+        let first_lsn = prev_lsn
+            .checked_add(1)
+            .ok_or_else(|| RedDBError::Internal("logical replication LSN exhausted".into()))?;
+        let last_lsn = prev_lsn
+            .checked_add(count as u64)
+            .ok_or_else(|| RedDBError::Internal("logical replication LSN exhausted".into()))?;
+
+        let mut durable_records = Vec::with_capacity(count);
+        let mut total_encoded_bytes = 0usize;
+        for (idx, (&eid, bytes)) in entity_ids
+            .iter()
+            .zip(entity_bytes_batch.into_iter())
+            .enumerate()
+        {
+            let record = ChangeRecord {
+                term,
+                lsn: first_lsn + idx as u64,
+                timestamp: now_ms,
+                operation: ChangeOperation::Insert,
+                collection: collection.to_string(),
+                entity_id: eid.raw(),
+                entity_kind: entity_kind.to_string(),
+                entity_bytes: Some(bytes),
+                metadata: None,
+                publication: shared_publication.clone(),
+                old_key: None,
+                refresh_records: None,
+                range_id: None,
+                ownership_epoch: None,
+            };
+            let durable = DurableLogicalRecord::from_record(&record);
+            total_encoded_bytes = total_encoded_bytes.saturating_add(durable.bytes.len());
+            if total_encoded_bytes > MAX_PENDING_BYTES {
+                return Err(RedDBError::Internal(format!(
+                    "transaction exceeds replication buffer limit ({MAX_PENDING_RECORDS} records, {MAX_PENDING_BYTES} bytes)"
+                )));
+            }
+            durable_records.push(durable);
+        }
+
+        let payload_bytes = encode_outbox_payload_binary(&durable_records);
+        let outbox_id = store.next_entity_id();
+        let mut outbox = UnifiedEntity::new(
+            outbox_id,
+            EntityKind::TableRow {
+                table: Arc::from(OUTBOX_COLLECTION),
+                row_id: 0,
+            },
+            EntityData::Row(RowData {
+                columns: Vec::new(),
+                named: Some(Box::new(
+                    [
+                        ("key".into(), reddb_types::Value::text(OUTBOX_KEY)),
+                        ("value".into(), reddb_types::Value::Blob(payload_bytes)),
+                        (
+                            "cdc_lsn".into(),
+                            reddb_types::Value::UnsignedInteger(self.inner.cdc.current_lsn()),
+                        ),
+                        (
+                            "last_lsn".into(),
+                            reddb_types::Value::UnsignedInteger(last_lsn),
+                        ),
+                    ]
+                    .into_iter()
+                    .collect(),
+                )),
+                schema: None,
+            }),
+        );
+        outbox.set_xmin(0);
+        let outbox_action =
+            StoreWalAction::upsert_entity(OUTBOX_COLLECTION, &outbox, None, store.format_version());
+        let mut retired_deletes = Vec::new();
+        if let Some(primary) = self.primary_replication() {
+            let durable_head = primary.durable_projection_lsn();
+            let mut tracker = self.inner.outbox_tracker.lock();
+            if tracker.seeded {
+                while retired_deletes.len() < 64
+                    && tracker
+                        .unretired
+                        .front()
+                        .is_some_and(|&(old_lsn, _)| old_lsn <= durable_head)
+                {
+                    let (_, old_id) = tracker.unretired.pop_front().expect("checked");
+                    retired_deletes.push(StoreWalAction::DeleteEntityRecord {
+                        collection: OUTBOX_COLLECTION.into(),
+                        entity_id: old_id.raw(),
+                    });
+                }
+            } else {
+                drop(tracker);
+                if let Some(manager) = store.get_collection(OUTBOX_COLLECTION) {
+                    let _ =
+                        manager.try_for_each_entity(usize::MAX, &mut |entity: &UnifiedEntity| {
+                            if !self.snapshot_manager().is_active(entity.xmin) {
+                                if let EntityData::Row(row) = &entity.data {
+                                    let is_outbox = row.get_field("key").and_then(|v| v.as_text())
+                                        == Some(OUTBOX_KEY);
+                                    let old_last_lsn =
+                                        row.get_field("last_lsn").and_then(|v| match v {
+                                            reddb_types::Value::UnsignedInteger(v) => Some(*v),
+                                            _ => None,
+                                        });
+                                    if is_outbox
+                                        && old_last_lsn
+                                            .is_some_and(|old_lsn| old_lsn <= durable_head)
+                                    {
+                                        retired_deletes.push(StoreWalAction::DeleteEntityRecord {
+                                            collection: OUTBOX_COLLECTION.into(),
+                                            entity_id: entity.id.raw(),
+                                        });
+                                    }
+                                }
+                            }
+                            true
+                        });
+                }
+            }
+        }
+
+        store.get_or_create_collection(OUTBOX_COLLECTION);
+        store
+            .apply_replayed_action(&outbox_action, true)
+            .map_err(|error| RedDBError::Internal(error.to_string()))?;
+
+        let mut actions = DeferredStoreWalActions::default();
+        if let Some(row_action) = row_action {
+            actions.push(row_action);
+        }
+        actions.push(outbox_action);
+        for delete_action in &retired_deletes {
+            actions.push(delete_action.clone());
+        }
+
+        replication_crash_point("before_wal");
+        self.inner.pending_outbox_lsns.lock().insert(last_lsn);
+        let pending_wal = match store.enqueue_deferred_store_wal_actions(actions) {
+            Ok(pending) => pending,
+            Err(error) => {
+                self.inner.outbox_tracker.lock().invalidate();
+                self.inner.pending_outbox_lsns.lock().remove(&last_lsn);
+                self.inner.pending_outbox_cv.notify_all();
+                store
+                    .apply_replayed_action(
+                        &StoreWalAction::DeleteEntityRecord {
+                            collection: OUTBOX_COLLECTION.into(),
+                            entity_id: outbox_id.raw(),
+                        },
+                        true,
+                    )
+                    .map_err(|undo| RedDBError::Internal(undo.to_string()))?;
+                return Err(RedDBError::Internal(error.to_string()));
+            }
+        };
+        self.inner
+            .logical_allocated_lsn
+            .store(last_lsn, Ordering::Release);
+        COMMIT_RECEIPTS.with(|frames| {
+            for (runtime, receipt, _) in frames.borrow_mut().iter_mut() {
+                if *runtime == Arc::as_ptr(&self.inner) as usize {
+                    *receipt = Some(last_lsn);
+                }
+            }
+        });
+
+        let staged = match pending_wal {
+            Some((wal_pending, wal_actions)) => StagedPrimaryOutbox::PendingFsync {
+                wal_pending,
+                wal_actions,
+                outbox: PendingPrimaryOutbox {
+                    cdc_lsn: last_cdc_lsn,
+                    first_lsn,
+                    last_lsn,
+                    outbox_id,
+                    durable_records,
+                    retired_deletes,
+                },
+            },
+            None => {
+                for delete_action in &retired_deletes {
+                    let _ = store.apply_replayed_action(delete_action, true);
+                }
+                {
+                    let mut tracker = self.inner.outbox_tracker.lock();
+                    if tracker.seeded {
+                        tracker.unretired.push_back((last_lsn, outbox_id));
+                        tracker
+                            .ready_to_publish
+                            .insert(first_lsn, (outbox_id, last_lsn, durable_records));
+                    }
+                }
+                self.inner.pending_outbox_lsns.lock().remove(&last_lsn);
+                self.inner.pending_outbox_cv.notify_all();
+                replication_crash_point("after_wal");
+                StagedPrimaryOutbox::AlreadyDurable {
+                    cdc_lsn: last_cdc_lsn,
+                    last_lsn,
+                }
+            }
+        };
+        Ok((cdc_lsns, staged))
+    }
+
     /// Complete or roll back a fused Primary outbox after the caller has
     /// released all collection/stripe locks and awaited the single coalesced
     /// `.rdb` WAL `fdatasync`.
@@ -810,6 +1080,53 @@ impl RedDBRuntime {
                 "commit is locally durable; replication publication is pending: {error}"
             ))
         })
+    }
+
+    /// Abort a staged Primary outbox before fsync (e.g., if secondary-index
+    /// update fails after WAL enqueue), cleaning up `outbox_tracker` and
+    /// `pending_outbox_lsns`.
+    pub(crate) fn abort_staged_primary_outbox(&self, staged: StagedPrimaryOutbox, reason: &str) {
+        if let StagedPrimaryOutbox::PendingFsync { outbox, .. } = staged {
+            let _ = self.finalize_staged_primary_outbox(
+                outbox,
+                Err(crate::storage::unified::store::StoreError::Io(
+                    std::io::Error::other(reason.to_string()),
+                )),
+            );
+        }
+    }
+
+    /// Await the single coalesced `.rdb` WAL `fdatasync` for a staged Primary
+    /// outbox (after all collection/publication locks are dropped), invoking
+    /// `on_fsync_err` before returning if disk durability fails.
+    pub(crate) fn complete_staged_primary_outbox_with_rollback(
+        &self,
+        staged: StagedPrimaryOutbox,
+        on_fsync_err: impl FnOnce(),
+    ) -> RedDBResult<()> {
+        match staged {
+            StagedPrimaryOutbox::PendingFsync {
+                mut wal_pending,
+                wal_actions,
+                outbox,
+            } => {
+                let store = self.inner.db.snapshot().store();
+                let fsync_res = store.complete_grouped_actions_with_resident(
+                    &mut wal_pending,
+                    &wal_actions,
+                    true,
+                );
+                drop(wal_pending);
+                if fsync_res.is_err() {
+                    on_fsync_err();
+                }
+                self.finalize_staged_primary_outbox(outbox, fsync_res)?;
+                Ok(())
+            }
+            StagedPrimaryOutbox::AlreadyDurable { last_lsn, .. } => {
+                self.publish_staged_primary_outbox_already_durable(last_lsn)
+            }
+        }
     }
 
     /// Returns `true` when at least one Primary writer has staged a logical
@@ -2075,5 +2392,100 @@ mod receipt_tests {
             .execute_query("SELECT id FROM items")
             .expect("select items");
         assert_eq!(res.result.records.len(), 1 + rows);
+    }
+
+    #[test]
+    fn primary_autocommit_multi_row_batch_insert_uses_single_wal_fsync_and_replicates_all_rows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("primary_fused_batch.rdb");
+        let opts = RedDBOptions::persistent(&path)
+            .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
+            .with_replication(crate::replication::ReplicationConfig::primary());
+        let rt = RedDBRuntime::with_options(opts).expect("open paged primary");
+        rt.execute_query(
+            "CREATE TABLE accounts (id INT PRIMARY KEY, tenant TEXT, balance INT, payload TEXT)",
+        )
+        .expect("create table");
+        rt.execute_query("CREATE INDEX idx_accounts_tenant ON accounts (tenant)")
+            .expect("create secondary index");
+        // Warm up once so boot reconciliation and metadata settle.
+        rt.execute_query(
+            "INSERT INTO accounts (id, tenant, balance, payload) VALUES (1, 't-01', 100, 'warm')",
+        )
+        .expect("warmup insert");
+
+        let primary = rt.primary_replication().expect("primary replication");
+        let base_lsn = primary.current_logical_lsn();
+        let store = rt.db().store();
+        let fsyncs_before = store.wal_fsync_count();
+
+        let batch_size = 100usize;
+        let vals = (2..=(1 + batch_size))
+            .map(|i| format!("({i}, 't-{:02}', {}, 'payload-{i}')", i % 10, i * 13))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let res = rt
+            .execute_query(&format!(
+                "INSERT INTO accounts (id, tenant, balance, payload) VALUES {vals}"
+            ))
+            .expect("fused 100-row batch insert");
+        assert_eq!(res.affected_rows, batch_size as u64);
+
+        let fsyncs_after = store.wal_fsync_count();
+        let delta = fsyncs_after.saturating_sub(fsyncs_before);
+        assert!(
+            delta <= 1,
+            "M-07 Part 6B expected <= 1 .rdb WAL fsync for 100-row Primary batch INSERT (got {delta})"
+        );
+        assert_eq!(
+            primary.current_logical_lsn(),
+            base_lsn + batch_size as u64,
+            "all 100 rows must publish contiguous logical LSNs"
+        );
+        primary
+            .sync_durable_projections()
+            .expect("sync durable projections");
+        let spool = primary.logical_wal_spool.as_ref().expect("spool");
+        let records = spool.read_since(base_lsn, 200).expect("read spool");
+        assert_eq!(records.len(), batch_size);
+        for (idx, (lsn, raw)) in records.iter().enumerate() {
+            assert_eq!(*lsn, base_lsn + 1 + idx as u64);
+            assert!(
+                raw.starts_with(
+                    &reddb_wire::replication::change_record::CHANGE_RECORD_BINARY_MAGIC
+                ),
+                "batch records must use RCB1 compact binary encoding"
+            );
+            let decoded = ChangeRecord::decode(raw).expect("decode batch record");
+            assert_eq!(decoded.lsn, *lsn);
+            assert_eq!(decoded.collection, "accounts");
+        }
+
+        // Duplicate PK inside a subsequent batch must fall back/reject cleanly
+        // without corrupting existing rows or advancing logical LSN.
+        let lsn_before_dup = primary.current_logical_lsn();
+        let dup_err = rt.execute_query(
+            "INSERT INTO accounts (id, tenant, balance, payload) VALUES (200, 't-00', 1, 'ok'), (2, 't-02', 2, 'dup')",
+        );
+        assert!(dup_err.is_err(), "duplicate PK batch must fail");
+        assert_eq!(primary.current_logical_lsn(), lsn_before_dup);
+
+        // Reopen to confirm all 101 rows + secondary index survive cleanly.
+        drop(store);
+        drop(rt);
+        let reopened = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&path)
+                .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
+                .with_replication(crate::replication::ReplicationConfig::primary()),
+        )
+        .expect("reopen paged primary");
+        let all = reopened
+            .execute_query("SELECT id FROM accounts")
+            .expect("select all after reopen");
+        assert_eq!(all.result.records.len(), 1 + batch_size);
+        let by_tenant = reopened
+            .execute_query("SELECT id FROM accounts WHERE tenant = 't-02'")
+            .expect("secondary index query after reopen");
+        assert!(!by_tenant.result.records.is_empty());
     }
 }

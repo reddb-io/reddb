@@ -1568,6 +1568,53 @@ impl UnifiedStore {
         }
     }
 
+    /// Stage a pre-serialized multi-row batch into the resident segment (and
+    /// mutable B-tree when applicable) WITHOUT enqueueing or fsyncing the WAL
+    /// yet (`M-07` Part 6B).
+    ///
+    /// Caller MUST hold `self.vault_publication_lock` continuously from this
+    /// call through `RedDBRuntime::enqueue_autocommit_primary_batch_outbox_with_actions`
+    /// so user rows and their `RBO1`/`RCB1` replication outbox land atomically
+    /// in ONE `.rdb` WAL `TxCommitBatch` and ONE coalesced `fdatasync`.
+    pub(crate) fn bulk_insert_preserialized_staged(
+        &self,
+        collection: &str,
+        manager: &Arc<SegmentManager>,
+        entities: Vec<UnifiedEntity>,
+        pre_serialized: Option<Vec<Vec<u8>>>,
+    ) -> Result<(Vec<EntityId>, Option<StoreWalAction>), StoreError> {
+        let collection = Self::canonical_collection(collection);
+        let ids = manager.bulk_insert_preserving_sequence(entities)?;
+        let immutable_base = self.immutable_paged_base()?;
+        let needs_btree =
+            !Self::deferred_store_wal_capture_active() && !immutable_base && self.pager.is_some();
+
+        if needs_btree {
+            if let (Some(pager), Some(records)) = (&self.pager, pre_serialized.as_ref()) {
+                let batch: Vec<(Vec<u8>, Vec<u8>)> = ids
+                    .iter()
+                    .zip(records.iter())
+                    .map(|(id, rec)| (id.raw().to_be_bytes().to_vec(), rec.clone()))
+                    .collect();
+                let mut btree_indices = self.btree_indices.write();
+                let btree = btree_indices
+                    .entry(collection.to_string())
+                    .or_insert_with(|| Arc::new(BTree::new(Arc::clone(pager))));
+                let root_before = btree.root_page_id();
+                let _ = btree.bulk_insert_sorted(&batch);
+                if root_before != btree.root_page_id() {
+                    self.mark_paged_registry_dirty();
+                }
+            }
+        }
+
+        let row_action = pre_serialized.map(|records| StoreWalAction::BulkUpsertEntityRecords {
+            collection: collection.to_string(),
+            records,
+        });
+        Ok((ids, row_action))
+    }
+
     /// Complete the coalesced group-commit `fdatasync` for a batch enqueued by
     /// [`Self::bulk_insert_preserialized_enqueued`] AFTER collection constraint
     /// and publication locks have been dropped, rolling back resident rows on I/O
