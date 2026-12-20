@@ -147,6 +147,19 @@ impl PublishedKeyIndex {
     }
 }
 
+/// Compare a `Weak<T>` against a live `&Arc<T>` by allocation pointer without
+/// bouncing `Arc`'s weak refcount (`Arc::downgrade` would perform two atomic
+/// RMWs per published point read).
+///
+/// Soundness: while `weak` is live (even after its strong count reaches 0),
+/// it keeps the `ArcInner<T>` allocation alive so no newly allocated `Arc<T>`
+/// can share the same address; and `Weak::new()`'s dangling sentinel never
+/// equals a live heap `Arc::as_ptr(arc)`.
+#[inline]
+fn weak_matches_arc<T>(weak: &std::sync::Weak<T>, arc: &Arc<T>) -> bool {
+    std::ptr::eq(weak.as_ptr(), Arc::as_ptr(arc))
+}
+
 impl UnifiedStore {
     #[cfg(test)]
     pub(crate) fn rebuild_secondary_indices_on_next_checkpoint(
@@ -202,7 +215,7 @@ impl UnifiedStore {
         let keys = self.key_indices.read();
         let index = keys
             .get(collection)
-            .filter(|generation| generation.source.ptr_eq(&Arc::downgrade(data)))
+            .filter(|generation| weak_matches_arc(&generation.source, data))
             .and_then(|generation| generation.secondary.get(name))
             .filter(|index| index.identity == spec.identity);
         let Some(index) = index else {
@@ -417,7 +430,7 @@ impl UnifiedStore {
             let keys = self.key_indices.read();
             let same_gen = keys
                 .get(collection)
-                .filter(|generation| generation.source.ptr_eq(&Arc::downgrade(data)));
+                .filter(|generation| weak_matches_arc(&generation.source, data));
             collection_specs.iter().any(|(name, spec)| {
                 !spec.deferred
                     && !same_gen
@@ -446,7 +459,7 @@ impl UnifiedStore {
             let prev = self.key_indices.read().get(collection).cloned();
             let same_gen = prev
                 .as_ref()
-                .filter(|index| index.source.ptr_eq(&Arc::downgrade(&data)));
+                .filter(|index| weak_matches_arc(&index.source, &data));
             let next_secondary =
                 self.checkpoint_secondary_indices(collection, &data, same_gen, pager, limit)?;
             let updated = if let Some(existing) = same_gen {
@@ -498,33 +511,32 @@ impl UnifiedStore {
     ) -> Option<SecondaryIndexRead> {
         let collection = Self::canonical_collection(collection);
         let _publication = self.vault_publication_lock.lock();
-        let (published, tree, data) = {
+        let (mismatch_published, tree, data) = {
             let trees = self.btree_indices.read();
             let data = trees.get(collection)?;
             let keys = self.key_indices.read();
             let generation = keys.get(collection)?;
-            if !generation.source.ptr_eq(&Arc::downgrade(data)) {
+            if !weak_matches_arc(&generation.source, data) {
                 return None;
             }
             let index = generation.secondary.get(name)?;
-            (
-                index.identity.clone(),
-                Arc::clone(&index.tree),
-                Arc::clone(data),
-            )
+            let mismatch = (index.identity != *identity).then(|| index.identity.clone());
+            (mismatch, Arc::clone(&index.tree), Arc::clone(data))
         };
         // The publication lock keeps the registration and the published
         // generation consistent. The spec table is read on its own, so this
         // path adds no ordering between it and the generation locks.
-        let readable = published == *identity
-            || self
+        let readable = match mismatch_published {
+            None => true,
+            Some(published) => self
                 .secondary_index_specs
                 .read()
                 .get(collection)
                 .and_then(|indices| indices.get(name))
                 .is_some_and(|spec| {
                     spec.identity == *identity && spec.predecessors.contains(&published)
-                });
+                }),
+        };
         readable.then(|| SecondaryIndexRead::with_source(tree, data))
     }
 
@@ -541,22 +553,21 @@ impl UnifiedStore {
         identity: &SecondaryIndexIdentity,
     ) -> Option<SecondaryIndexRead> {
         let collection = Self::canonical_collection(collection);
-        let (published, tree, data) = {
-            let trees = self.btree_indices.read();
-            let data = trees.get(collection)?;
-            let keys = self.key_indices.read();
-            let generation = keys.get(collection)?;
-            if !generation.source.ptr_eq(&Arc::downgrade(data)) {
-                return None;
-            }
-            let index = generation.secondary.get(name)?;
-            (
-                index.identity.clone(),
-                Arc::clone(&index.tree),
-                Arc::clone(data),
-            )
-        };
-        (published == *identity).then(|| SecondaryIndexRead::with_source(tree, data))
+        let trees = self.btree_indices.read();
+        let data = trees.get(collection)?;
+        let keys = self.key_indices.read();
+        let generation = keys.get(collection)?;
+        if !weak_matches_arc(&generation.source, data) {
+            return None;
+        }
+        let index = generation.secondary.get(name)?;
+        if index.identity != *identity {
+            return None;
+        }
+        Some(SecondaryIndexRead::with_source(
+            Arc::clone(&index.tree),
+            Arc::clone(data),
+        ))
     }
 
     /// The next checkpoint publishes the removal. Already-pinned readers keep
@@ -589,7 +600,7 @@ impl UnifiedStore {
         limit_bytes: usize,
     ) -> Result<BTreeMap<String, PublishedSecondaryIndex>, StoreError> {
         use reddb_engine::storage::collection_read::{CollectionCursor, PagedCollection};
-        let same_generation = previous.filter(|index| index.source.ptr_eq(&Arc::downgrade(data)));
+        let same_generation = previous.filter(|index| weak_matches_arc(&index.source, data));
         let mut next = same_generation
             .map(|index| index.secondary.clone())
             .unwrap_or_default();
@@ -806,3 +817,29 @@ thread_local! {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod weak_ptr_match_tests {
+    use super::weak_matches_arc;
+    use std::sync::{Arc, Weak};
+
+    #[test]
+    fn weak_matches_arc_parity_without_bouncing_weak_count() {
+        let a = Arc::new(11u64);
+        let b = Arc::new(11u64);
+        let weak_a = Arc::downgrade(&a);
+        let weak_empty: Weak<u64> = Weak::new();
+
+        assert!(weak_matches_arc(&weak_a, &a));
+        assert!(!weak_matches_arc(&weak_a, &b));
+        assert!(!weak_matches_arc(&weak_empty, &a));
+        assert_eq!(Arc::weak_count(&a), 1);
+
+        let c = Arc::new(22u64);
+        let weak_c = Arc::downgrade(&c);
+        drop(c);
+        assert!(weak_c.upgrade().is_none());
+        let d = Arc::new(22u64);
+        assert!(!weak_matches_arc(&weak_c, &d));
+    }
+}

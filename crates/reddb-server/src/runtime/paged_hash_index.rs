@@ -1120,6 +1120,14 @@ enum Unfenced {
     Fenced,
 }
 
+enum UnfencedEntities {
+    Done,
+    /// A checkpoint reset the overlay during the reads: try again.
+    Retry,
+    /// Caller should fall back to `lookup` + `try_get` (fenced path or large bucket).
+    Fallback,
+}
+
 /// True while no row of the collection is on disk: it has no base, or the
 /// empty one the catalog records for a table when it is created. A table that
 /// crashes before its first checkpoint reopens with that empty base and every
@@ -1512,6 +1520,29 @@ impl PagedHashIndex for RuntimeHashIndex {
             + self.overlay.memory_bytes()
     }
 
+    fn try_lookup_entities_with(
+        &self,
+        runtime: &RedDBRuntime,
+        manager: &crate::storage::unified::SegmentManager,
+        key: &[u8],
+        visit: &mut dyn FnMut(&UnifiedEntity) -> bool,
+    ) -> Result<Option<()>, HashIndexError> {
+        let ceiling = usize::try_from(runtime.memory_accounting().budget().resolved_bytes / 4)
+            .unwrap_or(usize::MAX)
+            .max(1);
+        let mut limit = ceiling.min(64 * 1024);
+        loop {
+            match self.try_lookup_entities_with_limit(runtime, manager, key, limit, visit) {
+                Err(HashIndexError::ReadLimit { required_bytes, .. })
+                    if required_bytes > limit && required_bytes <= ceiling =>
+                {
+                    limit = required_bytes;
+                }
+                result => return result,
+            }
+        }
+    }
+
     fn lookup(&self, key: &[u8]) -> Result<HashCandidates, HashIndexError> {
         let inner = self
             .runtime
@@ -1771,6 +1802,295 @@ impl RuntimeHashIndex {
         Ok(Unfenced::Found(ids))
     }
 
+    /// Lock-free-fingerprint probe scratch reservation (`M-14`).
+    ///
+    /// Avoids acquiring the global `memory_reservations` mutex and walking all
+    /// collections/indexes on steady-state reads when no non-query memory pool
+    /// or pending mutation reservation changed since the last exact sample,
+    /// falling back to full `reserve_index_probe_with_limit` whenever anything
+    /// changed or headroom is tight.
+    fn reserve_index_probe_fast(
+        &self,
+        runtime: &RedDBRuntime,
+        limit: usize,
+    ) -> Result<(super::memory_admission::QueryBufferReservation, usize), HashIndexError> {
+        use std::sync::atomic::Ordering;
+        let scratch = limit.saturating_mul(self.projection.probe_workspace_factor());
+        if !runtime
+            .inner
+            .accounting_has_pending_reservations
+            .load(Ordering::Acquire)
+        {
+            let cached = runtime
+                .inner
+                .last_accounting_fingerprint
+                .load(Ordering::Acquire);
+            if cached != 0 && cached == runtime.accounting_state_fingerprint() {
+                if let Some(reservation) = runtime.try_reserve_query_buffer_from_sample(scratch) {
+                    return Ok((reservation, limit));
+                }
+            }
+        }
+        runtime
+            .reserve_index_probe_with_limit(limit, self.projection.probe_workspace_factor())
+            .map_err(read_error)
+    }
+
+    /// Reserve candidate output bytes right after `reserve_index_probe_fast`
+    /// already validated accounting in this call, falling back to a full
+    /// refresh only when sampled headroom is tight.
+    fn reserve_output_buffer_fast(
+        runtime: &RedDBRuntime,
+        bytes: usize,
+    ) -> Option<super::memory_admission::QueryBufferReservation> {
+        runtime
+            .try_reserve_query_buffer_from_sample(bytes)
+            .or_else(|| runtime.try_reserve_query_buffer(bytes))
+    }
+
+    /// Single-pass unfenced point lookup delivering verified matching entities
+    /// straight to `visit` in ascending `EntityId` order (`M-14`).
+    fn try_lookup_entities_with_limit(
+        &self,
+        runtime: &RedDBRuntime,
+        manager: &crate::storage::unified::SegmentManager,
+        key: &[u8],
+        limit: usize,
+        visit: &mut dyn FnMut(&UnifiedEntity) -> bool,
+    ) -> Result<Option<()>, HashIndexError> {
+        let store = runtime.db().store();
+        let (_scratch, read_bytes_max) = self.reserve_index_probe_fast(runtime, limit)?;
+        let matches = |entity: &UnifiedEntity| self.matches_probe_key(entity, key, read_bytes_max);
+        for _ in 0..UNFENCED_ATTEMPTS {
+            match self.unfenced_lookup_entities(
+                &store,
+                manager,
+                key,
+                &matches,
+                read_bytes_max,
+                visit,
+            )? {
+                UnfencedEntities::Done => return Ok(Some(())),
+                UnfencedEntities::Retry => continue,
+                UnfencedEntities::Fallback => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+
+    fn unfenced_lookup_entities(
+        &self,
+        store: &crate::storage::unified::UnifiedStore,
+        manager: &crate::storage::unified::SegmentManager,
+        key: &[u8],
+        matches: &dyn Fn(&UnifiedEntity) -> Result<bool, HashIndexError>,
+        read_bytes_max: usize,
+        visit: &mut dyn FnMut(&UnifiedEntity) -> bool,
+    ) -> Result<UnfencedEntities, HashIndexError> {
+        use std::sync::atomic::Ordering;
+        const MULTI_CANDIDATE_INLINE_MAX: usize = 8;
+
+        let generation = self.generation.0.load(Ordering::Acquire);
+        if (generation & 1) != 0 {
+            return Ok(UnfencedEntities::Retry);
+        }
+        let mut candidates = Vec::new();
+        let (untouched_published, retired) =
+            if self.overlay.holds_every_row() && no_rows_on_disk(manager) {
+                if !self.overlay.is_authoritative() {
+                    return Ok(UnfencedEntities::Fallback);
+                }
+                let mut reserve_err = None;
+                self.overlay.with_postings(key, |ids| {
+                    if let Err(err) = candidates.try_reserve(ids.len()) {
+                        reserve_err = Some(err);
+                    } else {
+                        candidates.extend_from_slice(ids);
+                    }
+                });
+                if let Some(err) = reserve_err {
+                    return Err(read_error(err));
+                }
+                (0usize, Vec::new())
+            } else {
+                let Some(index) =
+                    store.secondary_index_unfenced(&self.collection, &self.name, &self.identity)
+                else {
+                    return Ok(UnfencedEntities::Fallback);
+                };
+                {
+                    let mut cursor = index
+                        .candidates(&self.projection.digest(key))
+                        .map_err(storage_error)?;
+                    while let Some(id) = cursor.next_id().map_err(storage_error)? {
+                        candidates.try_reserve(1).map_err(read_error)?;
+                        candidates.push(id);
+                    }
+                }
+                drop(index);
+                if !self.overlay.is_authoritative() {
+                    return Ok(UnfencedEntities::Fallback);
+                }
+                let retired_before: Vec<EntityId> =
+                    if self.retired_count.0.load(Ordering::Acquire) == 0 || candidates.is_empty() {
+                        Vec::new()
+                    } else {
+                        let retired = self.retired.read();
+                        candidates
+                            .iter()
+                            .copied()
+                            .filter(|id| retired.contains(id))
+                            .collect()
+                    };
+                candidates.retain(|id| !self.overlay.is_touched(*id));
+                let untouched_published = candidates.len();
+                let mut reserve_err = None;
+                self.overlay.with_postings(key, |ids| {
+                    if let Err(err) = candidates.try_reserve(ids.len()) {
+                        reserve_err = Some(err);
+                    } else {
+                        candidates.extend_from_slice(ids);
+                    }
+                });
+                if let Some(err) = reserve_err {
+                    return Err(read_error(err));
+                }
+                (untouched_published, retired_before)
+            };
+        if self.generation.0.load(Ordering::Acquire) != generation {
+            return Ok(UnfencedEntities::Retry);
+        }
+        if candidates.is_empty() {
+            return Ok(UnfencedEntities::Done);
+        }
+
+        // Common single-candidate path (PK / unique point lookups): verify and
+        // deliver `&UnifiedEntity` directly with zero extra `Vec` allocation,
+        // zero cloning, and zero second primary B-tree lookup.
+        if candidates.len() == 1 {
+            let id = candidates[0];
+            let is_published = untouched_published == 1;
+            enum SingleOutcome {
+                Fallback,
+                Done,
+            }
+            let resident = manager.get_with(id, |entity| {
+                if is_published && entity.xmax != 0 {
+                    Ok(SingleOutcome::Fallback)
+                } else {
+                    if matches(entity)? {
+                        let _ = visit(entity);
+                    }
+                    Ok(SingleOutcome::Done)
+                }
+            });
+            return match resident {
+                Some(Ok(SingleOutcome::Fallback)) => Ok(UnfencedEntities::Fallback),
+                Some(Ok(SingleOutcome::Done)) => Ok(UnfencedEntities::Done),
+                Some(Err(err)) => Err(err),
+                None => match manager.try_get(id, read_bytes_max).map_err(storage_error)? {
+                    Some(entity) if is_published && entity.xmax != 0 => {
+                        Ok(UnfencedEntities::Fallback)
+                    }
+                    Some(entity) => {
+                        if matches(&entity)? {
+                            let _ = visit(&entity);
+                        }
+                        Ok(UnfencedEntities::Done)
+                    }
+                    None if is_published && retired.contains(&id) => Ok(UnfencedEntities::Done),
+                    None if !is_published
+                        || (self.retired_count.0.load(Ordering::Acquire) > 0
+                            && self.retired.read().contains(&id)) =>
+                    {
+                        Ok(UnfencedEntities::Retry)
+                    }
+                    None => Ok(UnfencedEntities::Fallback),
+                },
+            };
+        }
+
+        // Large non-unique buckets fall back cleanly to the standard bounded
+        // `HashCandidates` path so retained entity memory stays strictly capped.
+        if candidates.len() > MULTI_CANDIDATE_INLINE_MAX {
+            return Ok(UnfencedEntities::Fallback);
+        }
+
+        // Small multi-candidate buckets (2..=8): verify every candidate in
+        // ascending `EntityId` order BEFORE invoking `visit`, so any mid-loop
+        // `Retry`/`Fallback` never delivers partial or duplicate rows.
+        let mut tagged: Vec<(EntityId, bool)> = candidates
+            .into_iter()
+            .enumerate()
+            .map(|(pos, id)| (id, pos < untouched_published))
+            .collect();
+        tagged.sort_unstable_by_key(|&(id, is_pub)| (id, is_pub));
+        tagged.dedup_by_key(|(id, _)| *id);
+
+        let mut verified: Vec<UnifiedEntity> = Vec::with_capacity(tagged.len());
+        let mut retained_bytes = 0usize;
+        for (id, is_published) in tagged {
+            enum MultiOutcome {
+                Fallback,
+                Matched(UnifiedEntity),
+                Skipped,
+            }
+            let resident = manager.get_with(id, |entity| {
+                if is_published && entity.xmax != 0 {
+                    Ok(MultiOutcome::Fallback)
+                } else if matches(entity)? {
+                    Ok(MultiOutcome::Matched(entity.clone()))
+                } else {
+                    Ok(MultiOutcome::Skipped)
+                }
+            });
+            match resident {
+                Some(Ok(MultiOutcome::Fallback)) => return Ok(UnfencedEntities::Fallback),
+                Some(Ok(MultiOutcome::Matched(entity))) => {
+                    retained_bytes = retained_bytes.saturating_add(
+                        crate::storage::unified::memory_size::entity_bytes(&entity),
+                    );
+                    if retained_bytes > read_bytes_max {
+                        return Ok(UnfencedEntities::Fallback);
+                    }
+                    verified.push(entity);
+                }
+                Some(Ok(MultiOutcome::Skipped)) => {}
+                Some(Err(err)) => return Err(err),
+                None => match manager.try_get(id, read_bytes_max).map_err(storage_error)? {
+                    Some(entity) if is_published && entity.xmax != 0 => {
+                        return Ok(UnfencedEntities::Fallback);
+                    }
+                    Some(entity) => {
+                        if matches(&entity)? {
+                            retained_bytes = retained_bytes.saturating_add(
+                                crate::storage::unified::memory_size::entity_bytes(&entity),
+                            );
+                            if retained_bytes > read_bytes_max {
+                                return Ok(UnfencedEntities::Fallback);
+                            }
+                            verified.push(entity);
+                        }
+                    }
+                    None if is_published && retired.contains(&id) => {}
+                    None if !is_published
+                        || (self.retired_count.0.load(Ordering::Acquire) > 0
+                            && self.retired.read().contains(&id)) =>
+                    {
+                        return Ok(UnfencedEntities::Retry);
+                    }
+                    None => return Ok(UnfencedEntities::Fallback),
+                },
+            }
+        }
+        for entity in &verified {
+            if !visit(entity) {
+                break;
+            }
+        }
+        Ok(UnfencedEntities::Done)
+    }
+
     fn lookup_with_limit(
         &self,
         runtime: &RedDBRuntime,
@@ -1783,9 +2103,7 @@ impl RuntimeHashIndex {
             .ok_or_else(|| read_error("indexed collection missing"))?;
         // Admission samples managers; finish it before taking publication or
         // source locks. The output owner outlives both scanning and this runtime.
-        let (_scratch, read_bytes_max) = runtime
-            .reserve_index_probe_with_limit(limit, self.projection.probe_workspace_factor())
-            .map_err(read_error)?;
+        let (_scratch, read_bytes_max) = self.reserve_index_probe_fast(runtime, limit)?;
         let matches = |entity: &UnifiedEntity| self.matches_probe_key(entity, key, read_bytes_max);
         // A lookup by key does not wait for a checkpoint: it reads the
         // published postings and the overlay without the publication lock and
@@ -1793,11 +2111,11 @@ impl RuntimeHashIndex {
         for _ in 0..UNFENCED_ATTEMPTS {
             match self.unfenced_lookup(&store, &manager, key, &matches, read_bytes_max)? {
                 Unfenced::Found(mut ids) => {
-                    let output = runtime
-                        .try_reserve_query_buffer(
-                            ids.len().saturating_mul(std::mem::size_of::<EntityId>()),
-                        )
-                        .ok_or_else(|| read_error("HASH candidates exceed shared memory budget"))?;
+                    let output = Self::reserve_output_buffer_fast(
+                        runtime,
+                        ids.len().saturating_mul(std::mem::size_of::<EntityId>()),
+                    )
+                    .ok_or_else(|| read_error("HASH candidates exceed shared memory budget"))?;
                     ids.sort_unstable();
                     ids.dedup();
                     return Ok(HashCandidates::owned(ids, Box::new(output)));
@@ -1933,11 +2251,11 @@ impl RuntimeHashIndex {
                 }
             }
             if authoritative {
-                let output = runtime
-                    .try_reserve_query_buffer(
-                        ids.len().saturating_mul(std::mem::size_of::<EntityId>()),
-                    )
-                    .ok_or_else(|| read_error("HASH candidates exceed shared memory budget"))?;
+                let output = Self::reserve_output_buffer_fast(
+                    runtime,
+                    ids.len().saturating_mul(std::mem::size_of::<EntityId>()),
+                )
+                .ok_or_else(|| read_error("HASH candidates exceed shared memory budget"))?;
                 ids.sort_unstable();
                 ids.dedup();
                 return Ok(HashCandidates::owned(ids, Box::new(output)));

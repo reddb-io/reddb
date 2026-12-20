@@ -1689,6 +1689,9 @@ impl RedDBRuntime {
                     )
                     .ok()?
             };
+            records.clear();
+            let mut fallback = false;
+            let mut handled_direct_paged = false;
             if resident_ok.is_some() {
                 if let Some(v) = spill_ids.as_mut() {
                     if v.len() > 1 {
@@ -1698,90 +1701,135 @@ impl RedDBRuntime {
                     stack_ids[..stack_len].sort_unstable();
                 }
             } else {
-                let mut owned = idx_store
-                    .hash
-                    .lookup_owned(&plan.table, &plan.hash_index_name, key.as_bytes())
-                    .ok()?;
-                if owned.len() > 1 {
-                    owned.as_mut_slice().sort_unstable();
+                // Single-pass published point lookup (`M-14`): probe the cached
+                // `Arc<ShardedHashIndex>` directly without acquiring the global
+                // `idx_store.hash.indices` read lock and project each verified
+                // `&UnifiedEntity` directly without a second `manager.try_get`.
+                #[cfg(all(test, not(target_family = "wasm")))]
+                let sim_hook_active = self.inner.fast_lookup_sim_hook.lock().is_some();
+                #[cfg(not(all(test, not(target_family = "wasm"))))]
+                let sim_hook_active = false;
+
+                if use_cached_hash && !sim_hook_active {
+                    let direct = plan
+                        .hash_index
+                        .try_lookup_paged_entities_direct(
+                            self,
+                            manager.as_ref(),
+                            key.as_bytes(),
+                            |entity| {
+                                if records.len() >= row_limit {
+                                    return false;
+                                }
+                                scanned += 1;
+                                match project_entity(entity) {
+                                    Ok(Some(rec)) => {
+                                        records.push(rec);
+                                        !(plan.is_unique_index || records.len() >= row_limit)
+                                    }
+                                    Ok(None) => true,
+                                    Err(()) => {
+                                        fallback = true;
+                                        false
+                                    }
+                                }
+                            },
+                        )
+                        .ok()?;
+                    if direct.is_some() {
+                        handled_direct_paged = true;
+                    }
                 }
-                owned_candidates = Some(owned);
+                if !handled_direct_paged {
+                    let mut owned = if use_cached_hash {
+                        plan.hash_index.lookup_owned_direct(key.as_bytes()).ok()?
+                    } else {
+                        idx_store
+                            .hash
+                            .lookup_owned(&plan.table, &plan.hash_index_name, key.as_bytes())
+                            .ok()?
+                    };
+                    if owned.len() > 1 {
+                        owned.as_mut_slice().sort_unstable();
+                    }
+                    owned_candidates = Some(owned);
+                }
             }
 
-            let candidates: &[crate::storage::unified::EntityId] =
-                if let Some(owned) = owned_candidates.as_deref() {
-                    owned
-                } else if let Some(v) = spill_ids.as_deref() {
-                    v
-                } else {
-                    &stack_ids[..stack_len]
-                };
+            if !handled_direct_paged {
+                let candidates: &[crate::storage::unified::EntityId] =
+                    if let Some(owned) = owned_candidates.as_deref() {
+                        owned
+                    } else if let Some(v) = spill_ids.as_deref() {
+                        v
+                    } else {
+                        &stack_ids[..stack_len]
+                    };
 
-            records.clear();
-            records.reserve(candidates.len().min(row_limit).min(4));
-            let mut fallback = false;
-            #[cfg(all(test, not(target_family = "wasm")))]
-            let stale_has_backing_before_loop = manager.has_backing();
-
-            for &id in candidates {
-                if records.len() >= row_limit {
-                    break;
-                }
+                records.reserve(candidates.len().min(row_limit).min(4));
                 #[cfg(all(test, not(target_family = "wasm")))]
-                let _ = self.fast_lookup_sim_arrive(
-                    crate::cluster::live_coordinator::deterministic_sim::Point::CandidateReady,
-                );
-                let outcome = if let Some(outcome) = manager.get_with(id, |entity| {
-                    scanned += 1;
-                    project_entity(entity)
-                }) {
-                    // Zero-copy resident borrow: handles both in-memory tables
-                    // and backed persistent tables whose hot row is resident in
-                    // RAM without cloning the full `UnifiedEntity`.
-                    outcome
-                } else {
+                let stale_has_backing_before_loop = manager.has_backing();
+
+                for &id in candidates {
+                    if records.len() >= row_limit {
+                        break;
+                    }
                     #[cfg(all(test, not(target_family = "wasm")))]
-                    {
-                        let _ = self.fast_lookup_sim_arrive(
-                            crate::cluster::live_coordinator::deterministic_sim::Point::ResidentMiss,
-                        );
-                        let retry_decision = self.fast_lookup_sim_arrive(
-                            crate::cluster::live_coordinator::deterministic_sim::Point::BeforeBackingRetry,
-                        );
-                        if retry_decision
-                            == crate::cluster::live_coordinator::deterministic_sim::Decision::StopBeforeNextStage
-                            && !stale_has_backing_before_loop
+                    let _ = self.fast_lookup_sim_arrive(
+                        crate::cluster::live_coordinator::deterministic_sim::Point::CandidateReady,
+                    );
+                    let outcome = if let Some(outcome) = manager.get_with(id, |entity| {
+                        scanned += 1;
+                        project_entity(entity)
+                    }) {
+                        // Zero-copy resident borrow: handles both in-memory tables
+                        // and backed persistent tables whose hot row is resident in
+                        // RAM without cloning the full `UnifiedEntity`.
+                        outcome
+                    } else {
+                        #[cfg(all(test, not(target_family = "wasm")))]
                         {
-                            // M-18 B-34 negative control: reproduces the pre-fix stale
-                            // pre-loop `has_backing == false` skip of `manager.try_get`.
-                            continue;
+                            let _ = self.fast_lookup_sim_arrive(
+                                crate::cluster::live_coordinator::deterministic_sim::Point::ResidentMiss,
+                            );
+                            let retry_decision = self.fast_lookup_sim_arrive(
+                                crate::cluster::live_coordinator::deterministic_sim::Point::BeforeBackingRetry,
+                            );
+                            if retry_decision
+                                == crate::cluster::live_coordinator::deterministic_sim::Decision::StopBeforeNextStage
+                                && !stale_has_backing_before_loop
+                            {
+                                // M-18 B-34 negative control: reproduces the pre-fix stale
+                                // pre-loop `has_backing == false` skip of `manager.try_get`.
+                                continue;
+                            }
                         }
-                    }
-                    // B-34: never rely on a pre-loop `has_backing` boolean.
-                    // A concurrent background checkpoint can drain `growing`/
-                    // `sealed` and install `backing` mid-lookup. `manager.try_get`
-                    // acquires `backing.read()`, re-checks resident segments, and
-                    // reads the newly installed paged base atomically.
-                    match manager.try_get(id, usize::MAX) {
-                        Ok(Some(entity)) => {
-                            scanned += 1;
-                            project_entity(&entity)
+                        // B-34: never rely on a pre-loop `has_backing` boolean.
+                        // A concurrent background checkpoint can drain `growing`/
+                        // `sealed` and install `backing` mid-lookup. `manager.try_get`
+                        // acquires `backing.read()`, re-checks resident segments, and
+                        // reads the newly installed paged base atomically.
+                        match manager.try_get(id, usize::MAX) {
+                            Ok(Some(entity)) => {
+                                scanned += 1;
+                                project_entity(&entity)
+                            }
+                            Ok(None) => continue,
+                            Err(_) => Err(()),
                         }
-                        Ok(None) => continue,
-                        Err(_) => Err(()),
-                    }
-                };
-                match outcome {
-                    Ok(Some(rec)) => {
-                        records.push(rec);
-                        if plan.is_unique_index {
+                    };
+                    match outcome {
+                        Ok(Some(rec)) => {
+                            records.push(rec);
+                            if plan.is_unique_index {
+                                break;
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(()) => {
+                            fallback = true;
                             break;
                         }
-                    }
-                    Ok(None) => {}
-                    Err(()) => {
-                        fallback = true;
-                        break;
                     }
                 }
             }
@@ -8135,6 +8183,204 @@ mod tests {
                 Some(&Value::text("payload-42"))
             );
             eprintln!("B44 [{label}] before={before_us:.1}us after={after_us:.1}us");
+        }
+    }
+
+    #[test]
+    fn m14_published_single_pass_point_read_eliminates_duplicate_primary_btree_lookup() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("m14_part2_published.rdb");
+        let open_opts = || {
+            let mut o =
+                crate::api::RedDBOptions::persistent(&path).with_memory_budget(64 * 1024 * 1024);
+            o.bounded_disk_residency = true;
+            o
+        };
+
+        // 1. Seed 1,200 rows + unique PK (`id`) + non-unique HASH index (`grp`,
+        //    with small buckets of 4 rows and one large bucket > 8 rows) + one
+        //    oversized (> 64 KiB) row to exercise `ReadLimit` retry.
+        {
+            let rt = RedDBRuntime::with_options(open_opts()).expect("open");
+            rt.execute_query(
+                "CREATE TABLE items (id INTEGER PRIMARY KEY, grp INTEGER, payload TEXT)",
+            )
+            .expect("create table");
+            rt.execute_query("CREATE INDEX idx_items_grp ON items USING HASH (grp)")
+                .expect("create hash idx");
+
+            for batch in 0..12 {
+                let mut rows = Vec::with_capacity(100);
+                for j in 0..100 {
+                    let id = batch * 100 + j + 1;
+                    // grp = 9000 gets 12 rows (> 8 fallback); other groups get 4 rows (<= 8 inline).
+                    let grp = if id <= 12 { 9000 } else { (id - 13) / 4 + 1 };
+                    rows.push(format!("({id}, {grp}, 'item-payload-{id:04}')"));
+                }
+                rt.execute_query(&format!(
+                    "INSERT INTO items (id, grp, payload) VALUES {}",
+                    rows.join(", ")
+                ))
+                .expect("insert batch");
+            }
+            // Insert one > 64 KiB payload to verify `ReadLimit` retry on single-pass path.
+            let big = "Z".repeat(80 * 1024);
+            rt.execute_query_with_params(
+                "INSERT INTO items (id, grp, payload) VALUES ($1, $2, $3)",
+                &[Value::Integer(5000), Value::Integer(5000), Value::text(big)],
+            )
+            .expect("insert oversized");
+            rt.checkpoint().expect("checkpoint");
+        }
+
+        let rt = std::sync::Arc::new(RedDBRuntime::with_options(open_opts()).expect("reopen"));
+        let pk_sql = "SELECT id, grp, payload FROM items WHERE id = $1";
+        let grp_sql = "SELECT id, grp, payload FROM items WHERE grp = $1";
+
+        // Warm plan cache, page cache, and accounting fingerprint.
+        let warm = rt
+            .try_fast_param_indexed_lookup(pk_sql, &[Value::Integer(420)])
+            .expect("warm fast hit")
+            .expect("warm ok");
+        assert_eq!(warm.result.records.len(), 1);
+        assert_eq!(warm.result.records[0].get("id"), Some(&Value::Integer(420)));
+
+        // Measure logical page reads of ONE published PK lookup vs ONE raw
+        // `lookup_owned_direct` + `manager.try_get` (pre-Part-2 double probe):
+        // single-pass MUST perform strictly fewer logical page reads!
+        let (fast_res, fast_metrics) = reddb_engine::storage::scan_metrics::capture(|| {
+            rt.try_fast_param_indexed_lookup(pk_sql, &[Value::Integer(420)])
+                .expect("fast hit")
+                .expect("fast ok")
+        });
+        assert_eq!(fast_res.result.records.len(), 1);
+        assert_eq!(
+            fast_res.result.records[0].get("payload"),
+            Some(&Value::text("item-payload-0420"))
+        );
+
+        let manager = rt.db().store().get_collection("items").expect("items");
+        let pk_idx_name = rt
+            .index_store_ref()
+            .find_hash_index_for_column("items", "id")
+            .expect("pk hash idx")
+            .hash_lookup_name()
+            .to_string();
+        let pk_handle = rt
+            .index_store_ref()
+            .hash
+            .index_handle("items", &pk_idx_name)
+            .expect("pk handle");
+        let (_, double_probe_metrics) = reddb_engine::storage::scan_metrics::capture(|| {
+            let ids = pk_handle
+                .lookup_owned_direct(&420i64.to_le_bytes())
+                .expect("legacy lookup_owned_direct");
+            assert_eq!(ids.len(), 1);
+            let row = manager
+                .try_get(ids[0], usize::MAX)
+                .expect("second try_get")
+                .expect("row");
+            assert_eq!(row.id, ids[0]);
+        });
+        eprintln!(
+            "M-14 Part 2 published PK logical_page_reads: single_pass={} vs double_probe={}",
+            fast_metrics.logical_page_reads, double_probe_metrics.logical_page_reads
+        );
+        assert!(
+            fast_metrics.logical_page_reads < double_probe_metrics.logical_page_reads,
+            "single-pass lookup ({}) must do strictly fewer page reads than double lookup ({})",
+            fast_metrics.logical_page_reads,
+            double_probe_metrics.logical_page_reads
+        );
+
+        // Oversized (> 64 KiB) row succeeds via `ReadLimit` retry.
+        let big_res = rt
+            .try_fast_param_indexed_lookup(pk_sql, &[Value::Integer(5000)])
+            .expect("oversized fast hit")
+            .expect("oversized ok");
+        assert_eq!(big_res.result.records.len(), 1);
+        assert_eq!(
+            big_res.result.records[0]
+                .get("payload")
+                .and_then(|v| match v {
+                    Value::Text(s) => Some(s.len()),
+                    _ => None,
+                }),
+            Some(80 * 1024)
+        );
+
+        // Missing key returns 0 rows cleanly.
+        let miss = rt
+            .try_fast_param_indexed_lookup(pk_sql, &[Value::Integer(999_999)])
+            .expect("miss fast hit")
+            .expect("miss ok");
+        assert!(miss.result.records.is_empty());
+
+        // Non-unique small bucket (4 rows, inline multi-candidate) & large bucket
+        // (12 rows, fallback) return exact sorted results.
+        let small_grp = rt
+            .try_fast_param_indexed_lookup(grp_sql, &[Value::Integer(10)])
+            .expect("small grp fast hit")
+            .expect("small grp ok");
+        assert_eq!(small_grp.result.records.len(), 4);
+        let large_grp = rt
+            .try_fast_param_indexed_lookup(grp_sql, &[Value::Integer(9000)])
+            .expect("large grp fast hit")
+            .expect("large grp ok");
+        assert_eq!(large_grp.result.records.len(), 12);
+
+        // Overlay mutations (UPDATE, DELETE, INSERT) stay 100% consistent.
+        rt.execute_query("UPDATE items SET payload = 'updated-420' WHERE id = 420")
+            .expect("update 420");
+        rt.execute_query("DELETE FROM items WHERE id = 421")
+            .expect("delete 421");
+        rt.execute_query("INSERT INTO items (id, grp, payload) VALUES (6000, 10, 'new-6000')")
+            .expect("insert 6000");
+
+        let upd_res = rt
+            .try_fast_param_indexed_lookup(pk_sql, &[Value::Integer(420)])
+            .expect("updated fast hit")
+            .expect("updated ok");
+        assert_eq!(
+            upd_res.result.records[0].get("payload"),
+            Some(&Value::text("updated-420"))
+        );
+        let del_res = rt
+            .try_fast_param_indexed_lookup(pk_sql, &[Value::Integer(421)])
+            .expect("deleted fast hit")
+            .expect("deleted ok");
+        assert!(del_res.result.records.is_empty());
+        let new_grp = rt
+            .try_fast_param_indexed_lookup(grp_sql, &[Value::Integer(10)])
+            .expect("grp with overlay insert")
+            .expect("grp ok");
+        assert_eq!(new_grp.result.records.len(), 5);
+
+        // 8-thread concurrent published point-read hammer.
+        let handles: Vec<_> = (0..8usize)
+            .map(|tid| {
+                let rt = std::sync::Arc::clone(&rt);
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn(move || {
+                        for i in 0..200i64 {
+                            let id = ((tid as i64 * 131 + i * 7) % 1000) + 1;
+                            if id == 420 || id == 421 {
+                                continue;
+                            }
+                            let res = rt
+                                .try_fast_param_indexed_lookup(pk_sql, &[Value::Integer(id)])
+                                .expect("concurrent fast hit")
+                                .expect("concurrent ok");
+                            assert_eq!(res.result.records.len(), 1);
+                            assert_eq!(res.result.records[0].get("id"), Some(&Value::Integer(id)));
+                        }
+                    })
+                    .expect("spawn reader")
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("reader join");
         }
     }
 }
