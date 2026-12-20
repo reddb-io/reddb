@@ -1,11 +1,11 @@
 {
-  "release": "https://github.com/reddb-io/design-system/releases/tag/v2026.12.44",
+  "release": "https://github.com/reddb-io/design-system/releases/tag/v2026.12.69",
   "bundle": "bundle.tar.gz",
-  "sha256": "243d809cab0d7e22bf3d0f215ae90b66066c8479db7c6217ba104081f9506b60",
+  "sha256": "aa637a27105db4be648c086b0dd138f3412da6b7979d8eb073ead2ec65b25589",
   "files": {
     "tokens.css": {
       "source": "packages/tokens/dist/tokens.css",
-      "sha256": "5261c2fde7c2a016558c13ffe92b18de8597ac6e434c94382aa14c2cce3e1055"
+      "sha256": "332fca1d7b7e3c15430517e61a46dab9f4f5345445f5af6b0e445fc75116b429"
     },
     "fonts.css": {
       "source": "packages/assets/dist/fonts.css",
@@ -29,11 +29,11 @@
     },
     "density-comfortable.css": {
       "source": "packages/tokens/dist/density-comfortable.css",
-      "sha256": "84a6890f62f7e602507fce49e61c1856649f5586255e5c60f1bb7a50280fc241"
+      "sha256": "87240edb9d1f73d44386cae3011f880f02c07ca331189015c3a86ff93bacdac5"
     },
     "density-spacious.css": {
       "source": "packages/tokens/dist/density-spacious.css",
-      "sha256": "bdb1db4f19647b6964d3c7df1111bbb1f402da77677d6fc0ce459a994e47fe4c"
+      "sha256": "5b319d96b45666acd7f8cea226ec91ae63f5efc1ad091e12d7364d9808f85684"
     }
   }
 }

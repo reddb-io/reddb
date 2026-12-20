@@ -198,23 +198,43 @@ export interface StateTimelineRow {
   readonly segments: readonly StateTimelineSegment[];
 }
 
+const DANGER_STATES = ["unhealthy", "offline", "error", "fail", "down", "broken", "critical", "unavailable"];
+const WARNING_STATES = ["degraded", "warn", "sync", "resync", "unstable"];
+const SUCCESS_STATES = ["healthy", "leader", "online", "okay"];
+const INFO_STATES = ["follower", "standby", "replica"];
+const NEGATIONS = ["not", "no", "non", "without"];
+
+type StateTone = "danger" | "warning" | "success" | "info" | "unknown";
+
+const STATE_FILL: Record<StateTone, string> = {
+  danger: "var(--reddb-color-feedback-danger-fill)",
+  warning: "var(--reddb-color-feedback-warning-fill)",
+  success: "var(--reddb-color-feedback-success-fill)",
+  info: "var(--reddb-color-feedback-info-fill)",
+  unknown: "var(--reddb-color-series-1)",
+};
+
+/**
+ * Reads a state by whole words, so "unhealthy" is not "healthy" and "broken" is
+ * not "ok". The native `state_tone` follows the same table.
+ */
+export function stateTone(state: string): StateTone {
+  const words = state.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  const says = (stems: readonly string[]) => words.some((word) => stems.some((stem) => word.startsWith(stem)));
+  const good = says(SUCCESS_STATES) || words.includes("ok");
+  if (words.some((word) => NEGATIONS.includes(word))) {
+    return good && !says(DANGER_STATES) && !says(WARNING_STATES) ? "danger" : "unknown";
+  }
+  if (says(DANGER_STATES)) return "danger";
+  if (says(WARNING_STATES)) return "warning";
+  if (good) return "success";
+  return says(INFO_STATES) ? "info" : "unknown";
+}
+
 export function stateSegmentColor(seg: StateTimelineSegment): string {
   if (seg.color) return resolveChartColor(seg.color, "var(--reddb-color-ink-muted)");
   if (seg.tone) return semanticColor(seg.tone);
-  const key = seg.state.toLowerCase();
-  if (key.includes("healthy") || key.includes("leader") || key.includes("ok") || key.includes("online")) {
-    return "var(--reddb-color-feedback-success-fill)";
-  }
-  if (key.includes("degraded") || key.includes("warn") || key.includes("sync")) {
-    return "var(--reddb-color-feedback-warning-fill)";
-  }
-  if (key.includes("offline") || key.includes("error") || key.includes("fail") || key.includes("down")) {
-    return "var(--reddb-color-feedback-danger-fill)";
-  }
-  if (key.includes("follower") || key.includes("standby") || key.includes("replica")) {
-    return "var(--reddb-color-feedback-info-fill)";
-  }
-  return "var(--reddb-color-series-1)";
+  return STATE_FILL[stateTone(seg.state)];
 }
 
 export function stateTimelineDomain(rows: readonly StateTimelineRow[]): Domain {
@@ -306,24 +326,25 @@ export interface FunnelStageModel {
   readonly label: string;
   readonly value: number;
   readonly color: string;
+  /** The stage's true share of the first one. It may pass 1, and only the drawing is bounded. */
   readonly ratioOfTop: number;
   readonly stepConversion: number;
   readonly dropOffPercent: number;
 }
 
 export function buildFunnelModel(stages: readonly FunnelStage[]): FunnelStageModel[] {
-  const top = Math.max(1e-9, stages[0]?.value ?? 1);
+  const top = stages[0]?.value ?? 0;
   return stages.map((stage, i) => {
-    const prev = i === 0 ? stage.value : Math.max(1e-9, stages[i - 1]!.value);
-    const stepConversion = i === 0 ? 100 : (stage.value / prev) * 100;
+    const prev = i === 0 ? stage.value : stages[i - 1]!.value;
+    const stepConversion = i === 0 ? 100 : prev > 0 ? (stage.value / prev) * 100 : 0;
     return {
       id: stage.id,
       label: stage.label,
       value: stage.value,
       color: resolveChartColor(stage.color, seriesColor(i)),
-      ratioOfTop: Math.max(0.06, Math.min(1, stage.value / top)),
+      ratioOfTop: top > 0 ? stage.value / top : 0,
       stepConversion,
-      dropOffPercent: Math.max(0, 100 - stepConversion),
+      dropOffPercent: prev > 0 ? Math.max(0, 100 - stepConversion) : 0,
     };
   });
 }
@@ -358,17 +379,16 @@ export function buildFunnelTrapezoids(
   const safeW = Math.max(80, svgWidth);
   const cx = safeW / 2;
   const maxHalfW = Math.max(24, (safeW - 12) / 2);
+  // A stage too small to see keeps one pixel on each side of the centre.
+  const halfWidth = (share: number) => Math.max(1, Math.max(0, Math.min(1, share)) * maxHalfW);
 
   return stages.map((stage, i) => {
     const y0 = i * rowHeight;
     const y1 = y0 + rowHeight;
     const midY = (y0 + y1) / 2;
-    const topRatio = stage.ratioOfTop;
     const nextStage = stages[i + 1];
-    const bottomRatio = nextStage ? nextStage.ratioOfTop : Math.max(0.05, topRatio * 0.82);
-
-    const topHalfWidth = topRatio * maxHalfW;
-    const bottomHalfWidth = bottomRatio * maxHalfW;
+    const topHalfWidth = halfWidth(stage.ratioOfTop);
+    const bottomHalfWidth = nextStage ? halfWidth(nextStage.ratioOfTop) : Math.max(1, topHalfWidth * 0.82);
     const midHalfWidth = (topHalfWidth + bottomHalfWidth) / 2;
 
     const xTopL = cx - topHalfWidth;

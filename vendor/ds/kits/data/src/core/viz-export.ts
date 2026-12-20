@@ -1,4 +1,4 @@
-// Portable CSV / JSON / SVG export helpers for VizFrame (ADR 0065).
+// Portable CSV / JSON / SVG export helpers for VizFrame.
 
 export interface VizTableRow {
   readonly label: string;

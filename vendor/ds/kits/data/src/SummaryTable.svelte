@@ -16,7 +16,7 @@
     /** Additional root classes. */
     class?: string;
   }
-  let { caption, columns, rows, rowKey, selectionMode, selectedRows, cell, bulkActions, onselect, onselectedrowschange, class: extra }: Props = $props();
+  let { caption, columns, rows, rowKey, selectionMode, selectedRows, size, cell, bulkActions, onselect, onselectedrowschange, class: extra }: Props = $props();
   let root: HTMLDivElement;
   let tier = $state<SummaryTier>("wide");
   onMount(() => observeSummary(root, next => tier = next));
@@ -27,7 +27,7 @@
 {/snippet}
 
 <div bind:this={root} data-summary-table={tier} class={[summaryStyles.root, extra]}>
-  <DataTable {caption} captionHidden columns={summaryColumns(columns, tier)} {rows} {rowKey} {selectionMode}
+  <DataTable {caption} captionHidden columns={summaryColumns(columns, tier)} {rows} {rowKey} {selectionMode} {size}
     {selectedRows} cell={cell ? adaptiveCell : undefined} {bulkActions} {onselect} {onselectedrowschange} columnVisibility={false}
     summary class={summaryStyles.table} />
 </div>

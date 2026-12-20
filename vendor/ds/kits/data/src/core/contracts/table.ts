@@ -15,14 +15,17 @@ import type {
   TableSort,
   VirtualWindowOptions,
 } from "../../table";
+import type { DataTableSize } from "../../data-table.variants";
 interface TableVirtualization extends Omit<VirtualWindowOptions, "scrollTop"> {
 }
-/** Portable Table properties shared by native adapters; its state follows the shared collection contract (ADR 0056). */
+/** Portable Table properties shared by native adapters; its state follows the shared collection contract. */
 export interface TableContract extends CollectionStateContract {
     /** Required visible name for the grid. */
     caption: string;
     /** Row and column border treatment (`"none"` negative-space lines, `"horizontal"` clean rows, or `"grid"`). Defaults to `"horizontal"`. */
     dividers?: TableDividers;
+    /** Row height on the Density row roles: `"xs"` (row-xs) and `"sm"` (row-sm) for a dense table beside a list or inspector, `"md"` (the table row) or `"lg"` (control-2xl) for a roomy overview. Defaults to `"md"`. */
+    size?: DataTableSize;
     /** Alternates the background of displayed body rows with a subtle tint. Defaults to false. */
     striped?: boolean;
     /** Shows a single clean global search field that filters across all visible columns. Defaults to false. */
@@ -79,7 +82,11 @@ export interface TableContract extends CollectionStateContract {
          * sorting, paging and staged edits all work on copies.
          */
     rows: readonly TableRow[];
-    /** Stable row property or resolver. Falls back to the row's current data index. */
+    /**
+     * Stable row property or resolver. Falls back to the row's current data index.
+     * Rows added to the page after it first loads rise in on the motion level's
+     * settle spring, one stagger step apart; the key tells them from rows that stayed.
+     */
     rowKey?: string | ((row: TableRow, index: number) => TableRowKey);
     /** Editing capability. Columns must also opt in with `editable: true`. */
     editable?: boolean | ((row: TableRow, column: TableColumn) => boolean);

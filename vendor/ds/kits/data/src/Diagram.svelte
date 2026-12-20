@@ -18,7 +18,7 @@
   function select(id: string) { selected = id; onselectedchange?.(id); }
   const scale = $derived(({ sm: .875, md: 1, lg: 1.125 })[size]);
   const dimensions = $derived(diagramDimensions(data, direction));
-  const rows=$derived([...data.nodes.map(n=>({...n,value:n.description??n.kind??"process"})),...data.edges.map(e=>({...e,value:`${e.source} → ${e.target}`}))]);
+  const rows=$derived([...data.nodes.map(n=>({...n,value:n.description??n.kind??"process"})),...data.edges.map(e=>({...e,value:`${e.source} to ${e.target}`}))]);
 </script>
 <Frame kind="Diagram" {label} {description} {width} {height} {size} widthUnits={dimensions.widthUnits * scale} heightUnits={dimensions.heightUnits * scale} {selected} {detailHref} rows={rows} onselect={interactive ? select : undefined} class={className} >
   {#snippet children({ width: w, height: h, unit })}

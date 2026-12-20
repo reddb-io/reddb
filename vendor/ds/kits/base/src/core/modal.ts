@@ -17,10 +17,37 @@ export interface ModalOptions {
   dismissible(): boolean;
   requestOpen(open: boolean): void;
 }
+/**
+ * How long a dialog that has just closed keeps drawing its exit, in ms: its
+ * longest transition (the Tokens Layer's presence rules, the settle spring's
+ * felt duration × tempo). 0 when nothing transitions (calm, reduced motion, an
+ * engine without `overlay`).
+ */
+export function exitDuration(element: Element): number {
+  const style = element.ownerDocument.defaultView?.getComputedStyle(element);
+  if (!style) return 0;
+  const times = (value: string) => value.split(",").map((part) => {
+    const amount = Number.parseFloat(part);
+    return Number.isFinite(amount) ? (part.trim().endsWith("ms") ? amount : amount * 1000) : 0;
+  });
+  const durations = times(style.transitionDuration);
+  const delays = times(style.transitionDelay);
+  return Math.max(0, ...durations.map((duration, i) => duration + (delays[i % delays.length] ?? 0)));
+}
+
 export function createModalController(dialog: HTMLDialogElement, options: ModalOptions) {
   const document = dialog.ownerDocument;
   const activeElement = () => (dialog.getRootNode() as Document | ShadowRoot).activeElement;
   let active = false, returnFocus: HTMLElement | null = null;
+  // Nothing waits on an exit: a closed dialog that still draws its exit is
+  // inert, so Tab and assistive technology pass it by, until it is gone.
+  let exiting: ReturnType<typeof setTimeout> | undefined;
+  function settleExit() {
+    if (exiting !== undefined) clearTimeout(exiting);
+    exiting = undefined;
+    dialog.inert = false;
+    delete dialog.dataset.exiting;
+  }
   function focusables() {
     return [...dialog.querySelectorAll<HTMLElement>(modalFocusable)].filter(element => {
       if (element.tabIndex < 0 || element.matches(':disabled,input[type="hidden"]') ||
@@ -41,11 +68,19 @@ export function createModalController(dialog: HTMLDialogElement, options: ModalO
     const lock = locks.get(document);
     if (lock && --lock.count === 0) { document.documentElement.style.overflow = lock.overflow; locks.delete(document); }
     if (close && dialog.open) { if (typeof dialog.close === "function") dialog.close(); else dialog.removeAttribute("open"); }
+    // However it closed (here, Escape, a `method="dialog"` form), it draws its exit inert.
+    const exit = dialog.open ? 0 : exitDuration(dialog);
+    if (exit > 0) {
+      dialog.inert = true;
+      dialog.dataset.exiting = "";
+      exiting = setTimeout(settleExit, exit);
+    }
     if (returnFocus?.isConnected) returnFocus.focus();
     returnFocus = null;
   }
   function sync(open: boolean) {
     if (open && !active) {
+      settleExit();
       const invoker = activeElement();
       returnFocus = invoker instanceof HTMLElement ? invoker : null;
       if (!dialog.open) {
@@ -85,5 +120,5 @@ export function createModalController(dialog: HTMLDialogElement, options: ModalO
   function closed() { if (active && !dialog.open) { release(); options.requestOpen(false); } }
   document.defaultView?.addEventListener("keydown", escape);
   dialog.addEventListener("keydown", keydown); dialog.addEventListener("click", click); dialog.addEventListener("cancel", cancel); dialog.addEventListener("close", closed);
-  return { sync, destroy() { release(true); document.defaultView?.removeEventListener("keydown", escape); dialog.removeEventListener("keydown", keydown); dialog.removeEventListener("click", click); dialog.removeEventListener("cancel", cancel); dialog.removeEventListener("close", closed); } };
+  return { sync, destroy() { release(true); settleExit(); document.defaultView?.removeEventListener("keydown", escape); dialog.removeEventListener("keydown", keydown); dialog.removeEventListener("click", click); dialog.removeEventListener("cancel", cancel); dialog.removeEventListener("close", closed); } };
 }

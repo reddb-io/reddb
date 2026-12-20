@@ -37,9 +37,10 @@ export const drawer = tv({
     // An over-tall sheet scrolls inside the viewport instead of running past it.
     "fixed m-0 max-h-full overflow-y-auto rounded-none",
     // `display` and `overlay` change discretely, so the panel stays painted in
-    // the top layer until its slide out has finished.
+    // the top layer until its slide out has finished: the settle spring's felt
+    // duration × tempo, as every leaving surface (0 at calm).
     "motion-safe:transition-[translate,display,overlay] motion-safe:transition-discrete",
-    "motion-safe:duration-[var(--reddb-duration-normal)] motion-safe:ease-exit motion-safe:open:ease-entrance",
+    "motion-safe:duration-[calc(var(--reddb-motion-settle-feel,0ms)*var(--reddb-motion-tempo,1))] motion-safe:ease-exit motion-safe:open:ease-entrance",
   ].join(" "),
   variants: { side: SIDE },
   defaultVariants: { side: "right" },

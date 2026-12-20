@@ -14,7 +14,7 @@ export const productList = tv({
     media: "overflow-hidden rounded-md bg-muted",
     identity: "flex min-w-0 items-baseline justify-between gap-[var(--reddb-spatial-gap-md)]",
     // The product's name reads in the Theme's `heading` role, through the
-    // Base Heading (ADR 0025).
+    // Base Heading.
     name: "min-w-0",
     price: "shrink-0 text-label text-foreground",
     description: "text-body text-ink-muted",

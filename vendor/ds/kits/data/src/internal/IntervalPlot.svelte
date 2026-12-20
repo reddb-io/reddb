@@ -1,7 +1,7 @@
 <script lang="ts">
   import { scheduleOverlays, clippedWindow, markerPaint } from "../core/schedule-overlays";
   import type { IntervalPlotContract } from "../core/contracts/intervalplot";
-  import { quietControl } from "@reddb-io/design-system/base";
+  import { Icon, quietControl } from "@reddb-io/design-system/base";
   import { visualizationControls } from "../visualization-controls.variants";
   import Frame from "./VisualizationFrame.svelte";
   import Canvas from "./ChartCanvas.svelte";
@@ -17,7 +17,7 @@
   const visible=$derived(intervalRows(data,collapsed));
   const full=$derived(intervalDomain(data,timeDomain));
   const view=$derived([full[0]+(full[1]-full[0])*(1-1/zoom)*offset,full[0]+(full[1]-full[0])*(1-1/zoom)*offset+(full[1]-full[0])/zoom] as const);
-  const rows=$derived(visible.map(d=>({...d,value:formatDuration(d.end-d.start),description:`${formatTime(d.start)} → ${formatTime(d.end)} · ${d.tone??"neutral"}`})));
+  const rows=$derived(visible.map(d=>({...d,value:formatDuration(d.end-d.start),description:`${formatTime(d.start)} to ${formatTime(d.end)} · ${d.tone??"neutral"}`})));
   const active=$derived(data.find(d=>d.id===selected));
   const parents=$derived(data.filter(d=>data.some(c=>c.parentId===d.id)));
   function select(id:string){selected=id;onselectedchange?.(id);}
@@ -35,7 +35,7 @@
         {#if range && (window.intervalId === undefined || row >= 0)}
           {@const wx = project(range[0], view, left, w - 12)}
           {@const ww = project(range[1], view, left, w - 12) - wx}
-          <rect data-schedule-window={window.id} x={wx} y={row < 0 ? 28 : 32 + row * rowHeight} width={ww} height={row < 0 ? actualHeight - 28 : rowHeight} fill="var(--reddb-color-muted)" stroke={edge} stroke-dasharray="3 3"><title>{window.label}: {formatTime(window.start)} → {formatTime(window.end)}</title></rect>
+          <rect data-schedule-window={window.id} x={wx} y={row < 0 ? 28 : 32 + row * rowHeight} width={ww} height={row < 0 ? actualHeight - 28 : rowHeight} fill="var(--reddb-color-muted)" stroke={edge} stroke-dasharray="3 3"><title>{window.label}: {formatTime(window.start)} to {formatTime(window.end)}</title></rect>
         {/if}
       {/each}
       {#each ticks(view) as tick}
@@ -81,7 +81,7 @@
 {#if overlays.markers.length || overlays.windows.length}
   <ul aria-label={`${label} schedule references`} class="m-0 mt-[var(--reddb-spatial-gap-sm)] flex list-none flex-wrap gap-[var(--reddb-spatial-gap-md)] p-0 text-caption text-ink-muted">
     {#each overlays.markers as marker (marker.id)}<li>{marker.label}: {formatTime(marker.time)}</li>{/each}
-    {#each overlays.windows as window (window.id)}<li>{window.label}: {formatTime(window.start)} → {formatTime(window.end)}</li>{/each}
+    {#each overlays.windows as window (window.id)}<li>{window.label}: {formatTime(window.start)} <Icon icon="arrow-right" size="text" class="inline-block align-middle rtl:-scale-x-100" aria-hidden="true" /><span class="sr-only">to</span> {formatTime(window.end)}</li>{/each}
   </ul>
 {/if}
 {#if interactive}

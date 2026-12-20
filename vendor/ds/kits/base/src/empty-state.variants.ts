@@ -1,42 +1,25 @@
 // EmptyState's appearance is one coordinated slot contract. The size axis
 // changes typography and Density-owned space together; bordered only decides
 // whether the otherwise empty region needs to draw its own boundary.
+// The Spec (empty-state.spec.json) owns the column, the dashed boundary, the
+// sizes and every ink; the web adds the prose measure and the hint's and
+// actions' fixed insets, which the Spec's vocabulary does not carry.
+import { EMPTY_STATE_SPEC_SIZE_OPTIONS, emptyStateSpec } from "./empty-state.spec-recipe";
 import { tv, type VariantProps } from "./tv";
 import { typeRoleMerge } from "./type-roles";
 
-const SIZE = {
-  sm: {
-    root: "gap-[var(--reddb-spatial-gap-md)] px-[var(--reddb-spatial-inset-md)] py-[var(--reddb-spatial-inset-lg)]",
-    title: "text-label",
-    description: "text-caption",
-    hint: "text-caption",
-  },
-  md: {
-    root: "gap-[var(--reddb-spatial-gap-lg)] px-[var(--reddb-spatial-inset-lg)] py-10",
-    title: "text-heading",
-    description: "text-body",
-    hint: "text-caption",
-  },
-} as const;
-
-const BORDERED = {
-  true: { root: "border-dashed border-muted" },
-  false: { root: "border-transparent" },
-} as const;
-
 export const emptyState = tv({
+  extend: emptyStateSpec,
   slots: {
-    root: "flex flex-col items-center justify-center rounded-lg border text-center",
-    media: "text-ink-muted",
-    title: "font-medium leading-tight text-foreground",
-    description: "max-w-prose text-ink-muted",
-    hint: "max-w-full rounded-md border border-muted px-2 py-1 font-code text-ink-muted",
-    actions: "flex flex-wrap items-center justify-center gap-[var(--reddb-spatial-gap-md)] pt-1",
+    root: "",
+    media: "",
+    title: "",
+    description: "max-w-prose",
+    hint: "max-w-full px-2 py-1",
+    actions: "pt-1",
   },
-  variants: { size: SIZE, bordered: BORDERED },
-  defaultVariants: { size: "md", bordered: true },
 }, typeRoleMerge);
 
 export type EmptyStateVariants = VariantProps<typeof emptyState>;
-export type EmptyStateSize = NonNullable<EmptyStateVariants["size"]>;
-export const EMPTY_STATE_SIZES = Object.keys(SIZE) as readonly EmptyStateSize[];
+export type EmptyStateSize = (typeof EMPTY_STATE_SPEC_SIZE_OPTIONS)[number];
+export const EMPTY_STATE_SIZES: readonly EmptyStateSize[] = EMPTY_STATE_SPEC_SIZE_OPTIONS;

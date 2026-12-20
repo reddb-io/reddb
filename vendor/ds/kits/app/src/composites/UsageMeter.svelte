@@ -1,6 +1,6 @@
 <!--
   UsageMeter — how much of a limit is used: a context window, a token or
-  spend budget (ADR 0059). Composes the canonical Meter; the tone turns
+  spend budget. Composes the canonical Meter; the tone turns
   warning and danger at the caller's thresholds, and the reading is text.
 -->
 <script lang="ts">

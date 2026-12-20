@@ -1,4 +1,4 @@
-<!-- A heading whose outline level and type role are separate decisions (ADR 0025). -->
+<!-- A heading whose outline level and type role are separate decisions. -->
 <script lang="ts">
   import type { Snippet } from "svelte";
   import type { HTMLAttributes } from "svelte/elements";

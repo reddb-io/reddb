@@ -10,7 +10,7 @@ export interface MenubarContract {
      * `disabled`.
      */
     menus?: readonly MenubarMenu[];
-/** The open menu's id, `""` when none is open: `bind:value` (ADR 0026). */
+/** The open menu's id, `""` when none is open: `bind:value`. */
     value?: string;
 /** Size of the trigger buttons and the menu rows: `sm`, `md` or `lg`. Defaults to `md`. */
     size?: MenubarSize;

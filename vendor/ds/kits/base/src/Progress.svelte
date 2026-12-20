@@ -26,7 +26,7 @@
     summary?: boolean;
     /** Audible value text; receives the clamped value. */
     formatValue?: (value: number) => string;
-    /** What the progress means: the shared tone vocabulary (ADR 0026). Defaults to `neutral` (ink). */
+    /** What the progress means: the shared tone vocabulary. Defaults to `neutral` (ink). */
     tone?: Tone;
     /** Decorative divisions, bounded to 128; omitted, uses the continuous track. The exact value remains accessible. */
     segments?: number;

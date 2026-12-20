@@ -1,14 +1,18 @@
 <!-- Accessible tab selection and keyboard navigation over caller-owned panel content. -->
 <script lang="ts">
   import { enabledChoiceValue } from "./core/choices";
+  import { tabsIndicator } from "./core/tabs-indicator";
+  import { tabsPanelMotion } from "./core/tabs-panel-motion";
   import type { TabsContract } from "./core/contracts/tabs";
   import { tick, type Snippet } from "svelte";
   import { Tabs as Bits } from "bits-ui";
   import Button from "./Button.svelte";
-  import { tabs, type TabItem } from "./tabs.variants";
+  import { tabs, tabsButtonSize, type TabItem } from "./tabs.variants";
+  import { getQuietDefaults } from "./quiet-defaults";
+  import { isQuiet, tabsAccent, tabsDefaultVariant } from "./core/quiet-defaults";
 
   interface Props extends TabsContract {
-    /** Called with the newly selected value (ADR 0026's value dialect). */
+    /** Called with the newly selected value. */
     onvaluechange?: (value: string) => void;
     /**
      * Panel content, rendered once per item inside that tab's panel; receives `{ value }`, the
@@ -31,6 +35,9 @@
     disabled = false,
     followHash = false,
     size = "sm",
+    variant: ownVariant,
+    listOnly = false,
+    fill = false,
     onvaluechange,
     children,
     actions,
@@ -43,8 +50,11 @@
     triggerClass,
     contentClass,
   }: Props = $props();
+  const quietRegion = getQuietDefaults();
+  const variant = $derived(ownVariant ?? tabsDefaultVariant(isQuiet(quietRegion)));
 
-  const styles = $derived(tabs({ size, overflow }));
+  const accent = $derived(tabsAccent(isQuiet(quietRegion), variant));
+  const styles = $derived(tabs({ size, overflow, fill, variant, orientation, accent }));
   const ownerId = $props.id();
   let root = $state<HTMLElement>();
   const selected = $derived(enabledChoiceValue(items, value));
@@ -80,6 +90,24 @@
     }
   }
 
+  // The active edge slides between tabs on the motion level's settle spring,
+  // and the panel follows it in from that side.
+  $effect(() => {
+    const host = root;
+    const list = host && [...host.querySelectorAll<HTMLElement>('[role="tablist"]')].find((candidate) => candidate.closest("[data-tabs]") === host);
+    if (!host || !list) return;
+    const stopEdge = tabsIndicator(list);
+    const stopPanel = tabsPanelMotion(list, (tab) =>
+      [...host.querySelectorAll<HTMLElement>("[data-tabs-owner]")].find(
+        (panel) => panel.dataset.tabsOwner === ownerId && panel.dataset.tabValue === tab.dataset.value,
+      ),
+    );
+    return () => {
+      stopEdge();
+      stopPanel();
+    };
+  });
+
   $effect(() => {
     if (!followHash || !root || typeof window === "undefined") return;
     const handleHash = () => void selectFragment();
@@ -91,10 +119,13 @@
 
 {#snippet tabList()}
   <Bits.List aria-label={label} data-overflow={overflow} class={styles.list({ class: `${actions || leading ? "min-w-0 flex-1 border-b-0" : ""} ${listClass ?? ""}` })}>
-    {#each items as item (item.value)}
+    {#each items as item, index (item.value)}
+      {#if item.group && item.group !== items[index - 1]?.group}
+        <div class={styles.group()} aria-hidden="true" data-tabs-group>{item.group}</div>
+      {/if}
       <Bits.Trigger value={tabKey(item.value)} disabled={item.disabled}>
         {#snippet child({ props })}
-          <Button {...props} data-value={item.value} variant="ghost" {size} class={styles.trigger({ class: triggerClass })}>{item.label}</Button>
+          <Button {...props} data-value={item.value} variant="ghost" size={tabsButtonSize(size)} class={styles.trigger({ class: triggerClass })}>{item.label}</Button>
         {/snippet}
       </Bits.Trigger>
     {/each}
@@ -104,6 +135,9 @@
 <div
   bind:this={root}
   data-tabs
+  data-size={size}
+  data-variant={variant}
+  data-fill={fill || undefined}
   aria-label={label}
   class={styles.root({ class: className })}
 >
@@ -118,12 +152,12 @@
     class={styles.inner({ class: innerClass })}
   >
     {#if actions || leading}
-      <div data-tabs-header class={styles.bar({ class: headerClass })}>{@render leading?.()}{@render tabList()}{@render actions?.()}</div>
+      <div data-tabs-header class={styles.header({ class: headerClass })}>{@render leading?.()}{@render tabList()}{@render actions?.()}</div>
     {:else}
       {@render tabList()}
     {/if}
 
-    {#each items as item (item.value)}
+    {#each listOnly ? [] : items as item (item.value)}
       <Bits.Content
         value={tabKey(item.value)}
         data-value={item.value}

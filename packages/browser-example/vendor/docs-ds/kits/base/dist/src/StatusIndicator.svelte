@@ -13,7 +13,7 @@
   interface Props extends Omit<HTMLAttributes<HTMLSpanElement>, "class"> {
     /** Consumer-owned status text; this is the semantic carrier. */
     label: string;
-    /** What the status means: the shared tone vocabulary (ADR 0026). Defaults to `neutral`. */
+    /** What the status means: the shared tone vocabulary. Defaults to `neutral`. */
     tone?: Tone;
     /** Draw the label beside the mark. Hidden labels remain screen-reader text. */
     showLabel?: boolean;

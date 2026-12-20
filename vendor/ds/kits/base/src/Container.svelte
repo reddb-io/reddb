@@ -1,5 +1,5 @@
 <!--
-  A universal content boundary at a DS-named width (ADR 0021) whose inline
+  A universal content boundary at a DS-named width whose inline
   inset follows local Density.
 -->
 <script lang="ts">

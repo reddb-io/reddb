@@ -41,7 +41,7 @@ export const combobox = tv({
       "text-foreground data-[highlighted]:bg-state-selected data-[selected]:font-medium",
       "data-[disabled]:cursor-not-allowed data-[disabled]:opacity-50",
     ].join(" "),
-    indicator: "font-medium",
+    indicator: "inline-flex shrink-0",
     empty: "block px-[var(--reddb-spatial-inset-sm)] py-[var(--reddb-spatial-inset-sm)] text-body text-ink-muted",
   },
   variants: {

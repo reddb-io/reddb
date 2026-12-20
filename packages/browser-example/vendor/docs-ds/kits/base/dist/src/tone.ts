@@ -1,4 +1,4 @@
-// The one semantic vocabulary every Kit speaks (ADR 0026).
+// The one semantic vocabulary every Kit speaks.
 //
 // A component that expresses meaning takes `tone`, and every value resolves to
 // the same Feedback Role in every component: `info` is feedback-info on a Card
@@ -14,7 +14,7 @@
 export const TONES = ["neutral", "info", "success", "warning", "danger"] as const;
 export type Tone = (typeof TONES)[number];
 
-/** The tones that name a Feedback Role (ADR 0009) — every tone except neutral. */
+/** The tones that name a Feedback Role — every tone except neutral. */
 export const FEEDBACK_TONES = ["info", "success", "warning", "danger"] as const satisfies readonly Tone[];
 export type FeedbackTone = (typeof FEEDBACK_TONES)[number];
 

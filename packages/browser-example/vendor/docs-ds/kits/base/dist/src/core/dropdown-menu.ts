@@ -8,7 +8,13 @@ export interface DropdownMenuItem<Glyph = unknown> {
   /** A keyboard shortcut rendered as semantic key caps after the label. */
   shortcut?: readonly string[];
   href?: string;
+  /** Shows the row unavailable: it is skipped by selection and dimmed. */
   disabled?: boolean;
+  /**
+   * Makes the row a checkable option (`menuitemcheckbox`) and marks it when `true`, for a menu
+   * that picks a value or toggles a setting. Leave it unset for a plain action.
+   */
+  checked?: boolean;
   onselect?: () => void;
 }
 

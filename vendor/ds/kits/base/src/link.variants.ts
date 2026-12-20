@@ -3,7 +3,7 @@ import { typeRoleMerge } from "./type-roles";
 
 // A link that stands on its own — a call to action, a card's title, a list of
 // destinations — is a pointer target, so its hit area reaches the target floor
-// (ADR 0022: 24px, 44px under a coarse pointer), centred on the words and
+// (24px, 44px under a coarse pointer), centred on the words and
 // drawn by a transparent ::before so the line keeps its height. A link set
 // inside running text keeps its line box: WCAG 2.5.8 exempts it, and a 44px
 // band there would cover half of the lines above and below, links included.

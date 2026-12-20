@@ -1,6 +1,6 @@
 // The Logo's physics: clearspace and minimum size, as arithmetic.
 //
-// ADR 0004 settled that these are the component's physics and not its
+// These are the component's physics and not its
 // documentation — "the Logo's box includes the clearspace intrinsically and
 // below-minimum is a dev error. No opt-out prop; a legitimate exception must
 // be written by the Brand first." That has one mechanical consequence, and it
@@ -16,13 +16,13 @@
 //
 // These are lengths in CSS pixels rather than tokens, and deliberately so. A
 // Theme reassigns colour; a density stop reassigns the space a component holds
-// inside itself (ADR 0003). Clearspace is neither — it is a proportion of the
+// inside itself. Clearspace is neither — it is a proportion of the
 // Brand's drawing, fixed by the licence, and a stop that shrank it would be
 // shrinking the Brand's own margin.
 
 import type { Mark } from "./logo.marks";
 
-/** Clearspace is 25% of the symbol's height (ADR 0004). */
+/** Clearspace is 25% of the symbol's height. */
 export const CLEARSPACE_RATIO = 0.25;
 
 /**
@@ -52,7 +52,7 @@ export interface LogoBox {
 /**
  * The refusal for a Logo asked to render below the minimum.
  *
- * ADR 0004 calls it a dev error, and an error is what it is: a Logo that
+ * It is a dev error, and an error is what it throws: a Logo that
  * renders illegibly is worse than a page with a hole in it, because nobody
  * files the second one as a bug against the DS.
  */
@@ -65,7 +65,7 @@ export class LogoTooSmallError extends Error {
   constructor(size: number, minimum: number = MINIMUM_SYMBOL_PX) {
     super(
       `Logo: size=${size} would render the symbol at ${size}px, below the ${minimum}px minimum.\n` +
-        "Minimum size is the component's physics, not its documentation (ADR 0004): there is no " +
+        "Minimum size is the component's physics, not its documentation: there is no " +
         "opt-out prop, because a legitimate exception has to be written by the Brand first.\n" +
         `Ask for size=${minimum} or larger, or use a layout whose symbol carries at this size.`,
     );

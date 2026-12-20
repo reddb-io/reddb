@@ -4,6 +4,7 @@
 
 <script lang="ts">
   import type { StepItem, StepState } from "./core/steps";
+  import Icon from "./Icon.svelte";
   import Link from "./Link.svelte";
   import { steps } from "./steps.variants";
 
@@ -34,13 +35,13 @@
           </span>
         {:else if item.href !== undefined}
           <Link href={item.href} class={styles.content()}>
-            <span aria-hidden="true" class={styles.marker()}>{item.state === "complete" ? "✓" : index + 1}</span>
+            <span aria-hidden="true" class={styles.marker()}>{#if item.state === "complete"}<Icon icon="check" size="xs" />{:else}{index + 1}{/if}</span>
             <span>{item.label}</span>
             {#if item.state === "complete"}<span class={styles.status()}>Completed</span>{/if}
           </Link>
         {:else}
           <span class={styles.content()}>
-            <span aria-hidden="true" class={styles.marker()}>{item.state === "complete" ? "✓" : index + 1}</span>
+            <span aria-hidden="true" class={styles.marker()}>{#if item.state === "complete"}<Icon icon="check" size="xs" />{:else}{index + 1}{/if}</span>
             <span>{item.label}</span>
             {#if item.state === "complete"}<span class={styles.status()}>Completed</span>{/if}
           </span>

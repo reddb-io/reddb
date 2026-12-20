@@ -4,6 +4,7 @@
   import { afterFormReset, ratingStops } from "./core/native-controls";
   import type { HTMLFieldsetAttributes } from "svelte/elements";
   import Fieldset from "./Fieldset.svelte";
+  import Icon from "./Icon.svelte";
   import Label from "./Label.svelte";
   import { rating } from "./rating.variants";
 
@@ -18,7 +19,7 @@
     defaultValue?: number;
     /** The native fieldset for imperative focus or inspection. */
     ref?: HTMLFieldSetElement;
-    /** Called with the newly chosen value (ADR 0026's value dialect). */
+    /** Called with the newly chosen value. */
     onvaluechange?: (value: number) => void;
     /** Number of stops, floored to at least one; non-finite values use five. */
     max?: number;
@@ -113,7 +114,7 @@
             class={styles.control({ class: controlClass })}
           />
           <span class={styles.mark({ class: markClass })} data-rating-mark aria-hidden="true">
-            {stop <= selected ? "★" : "☆"}
+            <Icon icon={stop <= selected ? "star-filled" : "star"} size="md" />
           </span>
           <span class="sr-only">{stop} of {stops.length}</span>
         </Label>

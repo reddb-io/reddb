@@ -4,6 +4,8 @@ import { typeRoleMerge } from "./type-roles";
 export const inlineEdit = tv({
   slots: {
     root: "group/inline-edit flex min-w-0 flex-col gap-[var(--reddb-spatial-gap-sm)] text-foreground",
+    // Only the row layout renders this: it lays out label and value against the component's own width.
+    columns: "grid min-w-0 grid-cols-1 gap-[var(--reddb-spatial-gap-sm)] @lg/inline-edit:grid-cols-[minmax(11rem,16rem)_minmax(0,1fr)] @lg/inline-edit:items-start @lg/inline-edit:gap-[var(--reddb-spatial-gap-lg)]",
     meta: "flex min-w-0 flex-col gap-[var(--reddb-spatial-gap-sm)]",
     label: "text-caption text-ink-muted",
     description: "m-0 text-caption text-ink-muted",
@@ -21,7 +23,7 @@ export const inlineEdit = tv({
     status: "m-0 wrap-break-word text-caption text-ink-muted",
     edit: "shrink-0",
     error: "m-0 text-caption text-feedback-danger-foreground",
-    fieldTrigger: "group/trigger -mx-[var(--reddb-spatial-inset-sm)] flex min-h-[var(--reddb-spatial-control-height-md)] w-[calc(100%+var(--reddb-spatial-inset-sm)*2)] min-w-0 cursor-pointer items-center justify-between gap-[var(--reddb-spatial-gap-md)] rounded-md border border-transparent px-[var(--reddb-spatial-inset-sm)] py-[var(--reddb-spatial-gap-sm)] text-left text-body hover:border-muted/70",
+    fieldTrigger: "group/trigger -mx-[var(--reddb-spatial-inset-sm)] flex min-h-[var(--reddb-spatial-control-height-md)] w-[calc(100%+var(--reddb-spatial-inset-sm)*2)] min-w-0 cursor-pointer items-center justify-between gap-[var(--reddb-spatial-gap-md)] rounded-md border border-transparent px-[var(--reddb-spatial-inset-sm)] py-[var(--reddb-spatial-gap-sm)] text-left text-body hover:border-muted",
     fieldStatic: "flex min-h-[var(--reddb-spatial-control-height-md)] w-full min-w-0 items-center justify-between gap-[var(--reddb-spatial-gap-md)] rounded-md border border-transparent px-0 py-[var(--reddb-spatial-gap-sm)] text-left text-body text-foreground",
     fieldValue: "flex min-w-0 flex-1 items-center gap-[var(--reddb-spatial-gap-sm)]",
     fieldTrailing: "inline-flex shrink-0 items-center gap-[var(--reddb-spatial-gap-sm)]",
@@ -45,9 +47,11 @@ export const inlineEdit = tv({
     },
     layout: {
       stacked: {},
+      // The label moves beside the value when the row itself is wide enough,
+      // so the same row works in a page, a narrow panel and a dialog.
       row: {
-        root: "grid grid-cols-1 gap-[var(--reddb-spatial-gap-sm)] sm:grid-cols-[minmax(11rem,16rem)_minmax(0,1fr)] sm:items-start sm:gap-[var(--reddb-spatial-gap-lg)]",
-        meta: "sm:pt-[var(--reddb-spatial-gap-sm)]",
+        root: "@container/inline-edit w-full",
+        meta: "@lg/inline-edit:pt-[var(--reddb-spatial-gap-sm)]",
       },
     },
     empty: {
@@ -84,7 +88,7 @@ export const inlineEdit = tv({
       empty: true,
       class: {
         fieldTrigger:
-          "border-dashed border-muted/60 hover:border-solid hover:border-muted",
+          "border-dashed border-muted hover:border-solid",
         pencil: "opacity-50 group-hover/inline-edit:opacity-100",
       },
     },

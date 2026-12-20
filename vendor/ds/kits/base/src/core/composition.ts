@@ -1,4 +1,4 @@
-// Global Composition Protocol (ADR 0061).
+// Global Composition Protocol.
 //
 // Defines the renderer-agnostic vocabulary that lets enclosing containers
 // communicate context (embedded chrome, elevation surface, inherited control

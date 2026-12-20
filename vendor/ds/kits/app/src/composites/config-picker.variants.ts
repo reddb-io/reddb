@@ -23,7 +23,7 @@ export const configPicker = tv(
       itemTrailing: "inline-flex shrink-0 items-center gap-[var(--reddb-spatial-gap-sm)] text-ink-muted",
       iconSlot: "inline-flex size-4 shrink-0 items-center justify-center font-code text-caption",
       empty: "px-[var(--reddb-spatial-inset-md)] py-[var(--reddb-spatial-inset-md)] text-center text-caption text-ink-muted",
-      footer: "mt-[var(--reddb-spatial-gap-sm)] border-t border-muted/60 pt-[var(--reddb-spatial-gap-sm)]",
+      footer: "mt-[var(--reddb-spatial-gap-sm)] border-t border-muted pt-[var(--reddb-spatial-gap-sm)]",
       flyout: "absolute z-[var(--reddb-layer-dropdown)] flex min-w-56 flex-col gap-0.5 rounded-lg border border-elevation-overlay-border bg-elevation-overlay-surface p-[var(--reddb-spatial-gap-sm)] text-elevation-overlay-foreground shadow-elevation-overlay",
       metricsFlyout: "absolute z-[var(--reddb-layer-dropdown)] flex min-w-72 flex-col gap-[var(--reddb-spatial-gap-md)] rounded-lg border border-elevation-overlay-border bg-elevation-overlay-surface p-[var(--reddb-spatial-inset-md)] text-elevation-overlay-foreground shadow-elevation-overlay",
       metricGroup: "flex flex-col gap-[var(--reddb-spatial-gap-sm)]",
@@ -53,8 +53,9 @@ export const configPicker = tv(
           metricsFlyout: "end-full me-[var(--reddb-spatial-gap-sm)] bottom-0",
         },
       },
+      // The accent paints an aria-hidden glyph such as ✦, a mark rather than copy.
       accent: {
-        primary: { iconSlot: "text-primary" },
+        primary: { iconSlot: "text-primary reddb-mark" },
         "series-1": { iconSlot: "text-series-1" },
         "series-2": { iconSlot: "text-series-2" },
         "series-3": { iconSlot: "text-series-3" },

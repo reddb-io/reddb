@@ -1,4 +1,5 @@
 // ToggleGroup's public option contract and token-only group appearance seam.
+import { toggleGroupSpec } from "./toggle-group.spec-recipe";
 import { tv, type VariantProps } from "./tv";
 import { typeRoleMerge } from "./type-roles";
 
@@ -9,6 +10,10 @@ export interface ToggleGroupOption {
 }
 
 export const toggleGroup = tv({
+  // The Spec owns the contour (one Button tall, its edge and radius), each
+  // size's segment inset and type role, and the emphasis; the web keeps the
+  // dividers, the pressed edge, the scrolling and the touch target.
+  extend: toggleGroupSpec,
   slots: {
     root: "min-w-0",
     // The standard segmented control (maintainer decision, 2026-10-06): the
@@ -16,10 +21,7 @@ export const toggleGroup = tv({
     // its border included — and its segments sit flush, split by control-edge
     // dividers. This deliberately drops the inset the group carried since
     // issue 423.
-    list: [
-      "box-border inline-flex w-fit max-w-full flex-nowrap items-stretch gap-0 rounded-md",
-      "border border-control-edge",
-    ].join(" "),
+    list: "box-border w-fit max-w-full flex-nowrap",
     // Every option carries the 2px bottom edge the pressed indicator paints,
     // transparent until pressed, so choosing an option moves nothing. Each
     // option but the last draws the divider on its inline end; the outer
@@ -33,35 +35,40 @@ export const toggleGroup = tv({
       // Drawn inside the segment: the scrolling list would clip an outer ring.
       "focus-visible:-outline-offset-2",
       // The list's 1px border sits outside the stretched segment; the hit area
-      // reaches over it so a segment keeps the full touch target (ADR 0054).
+      // reaches over it so a segment keeps the full touch target.
       "relative before:absolute before:inset-x-0 before:top-1/2 before:h-[max(100%,var(--reddb-spatial-target-min))] before:-translate-y-1/2 before:content-['']",
     ].join(" "),
   },
   variants: {
-    // Peers share a size (ADR 0054): the group takes the same sm | md | lg
-    // steps as Button and the fields (ADR 0026), so a ToggleGroup sits level
+    // Peers share a size: the group takes the same eight steps, 3xs–2xl,
+    // as Button and the fields, so a ToggleGroup sits level
     // with an Input or Select of the same size. The contour is one step's
     // control height at 100% text (`min-h`, so enlarged text grows it); the
     // segments stretch to it with the step's inset and Button's text size.
     // The line height comes last: a text size would otherwise merge it away.
     size: {
-      sm: {
-        list: "min-h-[var(--reddb-spatial-control-height-sm)]",
-        option: "px-[var(--reddb-spatial-inset-sm)] text-caption font-medium leading-tight",
-      },
-      md: {
-        list: "min-h-[var(--reddb-spatial-control-height-md)]",
-        option: "px-[var(--reddb-spatial-inset-md)] text-label leading-tight",
-      },
-      lg: {
-        list: "min-h-[var(--reddb-spatial-control-height-lg)]",
-        option: "px-[var(--reddb-spatial-inset-lg)] text-label leading-tight",
-      },
+      "3xs": { option: "font-medium leading-tight" },
+      "2xs": { option: "font-medium leading-tight" },
+      xs: { option: "font-medium leading-tight" },
+      sm: { option: "font-medium leading-tight" },
+      md: { option: "leading-tight" },
+      lg: { option: "leading-tight" },
+      xl: { option: "leading-tight" },
+      "2xl": { option: "leading-tight" },
+    },
+    // `outline`, the default, is the edged contour split by control-edge
+    // dividers, the pressed option marked by a 2px ink edge. `filled` is the
+    // quiet one for a dense tool: a muted track with no outer edge, no
+    // dividers and no pressed edge; the pressed option's selected fill alone
+    // marks it.
+    variant: {
+      outline: {},
+      filled: { option: "border-e-0 aria-pressed:border-b-transparent" },
     },
     // An error edges the whole group in the danger role, as an invalid Input
     // is edged; the separators between options keep the control edge.
     invalid: { true: { list: "border-feedback-danger-border" } },
-    // What a group wider than its container does (ADR 0053). `scroll`, the
+    // What a group wider than its container does. `scroll`, the
     // default, keeps one line that scrolls inside its own contour, and a
     // focused segment scrolls itself into view; `wrap` adds lines and keeps
     // every segment whole. `min-h` keeps either one Button tall at 100% text.
@@ -77,11 +84,18 @@ export const toggleGroup = tv({
     },
   },
   compoundVariants: [
+    { overflow: "wrap", size: "3xs", class: { option: "min-h-[var(--reddb-spatial-control-height-3xs)]" } },
+    { overflow: "wrap", size: "2xs", class: { option: "min-h-[var(--reddb-spatial-control-height-2xs)]" } },
+    { overflow: "wrap", size: "xs", class: { option: "min-h-[var(--reddb-spatial-control-height-xs)]" } },
     { overflow: "wrap", size: "sm", class: { option: "min-h-[var(--reddb-spatial-control-height-sm)]" } },
     { overflow: "wrap", size: "md", class: { option: "min-h-[var(--reddb-spatial-control-height-md)]" } },
     { overflow: "wrap", size: "lg", class: { option: "min-h-[var(--reddb-spatial-control-height-lg)]" } },
+    { overflow: "wrap", size: "xl", class: { option: "min-h-[var(--reddb-spatial-control-height-xl)]" } },
+    { overflow: "wrap", size: "2xl", class: { option: "min-h-[var(--reddb-spatial-control-height-2xl)]" } },
+    // Wrapped filled chips each take the muted fill instead of an edge.
+    { overflow: "wrap", variant: "filled", class: { option: "border-0 bg-muted" } },
   ],
-  defaultVariants: { size: "md", overflow: "scroll" },
+  defaultVariants: { size: "md", overflow: "scroll", variant: "outline" },
 }, typeRoleMerge);
 
 export const TOGGLE_GROUP_OVERFLOWS = ["scroll", "wrap"] as const;
@@ -90,4 +104,7 @@ export type ToggleGroupOverflow = (typeof TOGGLE_GROUP_OVERFLOWS)[number];
 export type ToggleGroupVariants = VariantProps<typeof toggleGroup>;
 /** A ToggleGroup's height step: Button's and the fields' `sm | md | lg`. */
 export type ToggleGroupSize = NonNullable<ToggleGroupVariants["size"]>;
-export const TOGGLE_GROUP_SIZES = ["sm", "md", "lg"] as const satisfies readonly ToggleGroupSize[];
+export const TOGGLE_GROUP_SIZES = ["3xs", "2xs", "xs", "sm", "md", "lg", "xl", "2xl"] as const satisfies readonly ToggleGroupSize[];
+/** A ToggleGroup's emphasis: `outline` (default) or the quiet `filled`. */
+export type ToggleGroupVariant = NonNullable<ToggleGroupVariants["variant"]>;
+export const TOGGLE_GROUP_VARIANTS = ["outline", "filled"] as const satisfies readonly ToggleGroupVariant[];

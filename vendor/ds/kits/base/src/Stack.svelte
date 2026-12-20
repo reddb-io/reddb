@@ -1,6 +1,6 @@
 <!--
   Token-backed flow that inherits the nearest Density scope. The Stack owns the
-  rhythm between its own children (ADR 0024); its direction, alignment and
+  rhythm between its own children; its direction, alignment and
   wrapping are props, so a caller never overrides the flow with classes.
 -->
 <script lang="ts">

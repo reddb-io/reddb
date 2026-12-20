@@ -1,4 +1,5 @@
 import type { StatusCount } from "../status-breakdown";
+import type { StatusBreakdownSize } from "../../status-breakdown.variants";
 export interface StatusBreakdownContract {
   /** Visible and accessible name of the state summary. */
   label: string;
@@ -12,4 +13,6 @@ export interface StatusBreakdownContract {
   onselectedchange?: (id: string | null) => void;
   /** Explanation shown when the total count is zero. */
   emptyLabel?: string;
+  /** Each legend entry's height and type, `xs` to `lg`, relative to Density. Defaults to `sm`. */
+  size?: StatusBreakdownSize;
 }

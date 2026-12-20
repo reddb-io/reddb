@@ -1,7 +1,7 @@
 import type { ToastQueue } from "../toast-queue";
 import type { ToasterPosition } from "../../toaster.variants";
 
-/** The Toaster's shared props: one region per page that shows a queue's toasts (ADR 0056). */
+/** The Toaster's shared props: one region per page that shows a queue's toasts. */
 export interface ToasterContract {
   /** The queue whose shown toasts this region renders; create it once with `createToastQueue`. */
   queue: ToastQueue;

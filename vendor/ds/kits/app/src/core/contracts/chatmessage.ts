@@ -1,10 +1,10 @@
 
 
-/** Who speaks in a turn (ADR 0059). */
+/** Who speaks in a turn. */
 export const CHAT_MESSAGE_SPEAKERS = ["user", "assistant", "system"] as const;
 export type ChatMessageSpeaker = (typeof CHAT_MESSAGE_SPEAKERS)[number];
 
-/** Where a turn stands (ADR 0059). */
+/** Where a turn stands. */
 export const CHAT_MESSAGE_STATUSES = ["complete", "streaming", "error", "cancelled"] as const;
 export type ChatMessageStatus = (typeof CHAT_MESSAGE_STATUSES)[number];
 

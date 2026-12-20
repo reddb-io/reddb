@@ -31,7 +31,7 @@ export const radialProgress = tv({
   },
   variants: {
     size: SIZE,
-    // What the progress means (ADR 0026): ink unless a tone is given, as Meter.
+    // What the progress means: ink unless a tone is given, as Meter.
     tone: {
       neutral: { indicator: "stroke-foreground" },
       info: { indicator: "stroke-feedback-info-foreground" },
@@ -40,7 +40,7 @@ export const radialProgress = tv({
       danger: { indicator: "stroke-feedback-danger-foreground" },
     },
     indeterminate: {
-      true: { svg: "motion-safe:animate-spin reddb-motion-loop", value: "sr-only" },
+      true: { svg: "motion-safe:animate-spin reddb-activity-loop motion-reduce:animate-pulse", value: "sr-only" },
       false: { svg: "", value: "" },
     },
   },

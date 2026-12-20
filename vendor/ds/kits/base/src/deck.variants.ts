@@ -1,5 +1,5 @@
-// Deck: slides stacked in reading order (ADR 0027). The space between slides
-// is page layout, so it follows Density from the layout tier (ADR 0024); the
+// Deck: slides stacked in reading order. The space between slides
+// is page layout, so it follows Density from the layout tier; the
 // rhythm inside each slide is the SlideFrame's own.
 import { tv, type VariantProps } from "./tv";
 

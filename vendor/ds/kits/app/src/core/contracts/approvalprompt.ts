@@ -12,7 +12,7 @@ export interface ApprovalDecision {
   primary?: boolean;
 }
 
-/** Portable ApprovalPrompt properties shared by native adapters (ADR 0059). */
+/** Portable ApprovalPrompt properties shared by native adapters. */
 export interface ApprovalPromptContract {
   /** What is being asked, e.g. "Run `rm -rf dist`?". Names the region and is announced on arrival. */
   title: string;

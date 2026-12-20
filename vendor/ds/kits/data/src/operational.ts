@@ -16,6 +16,8 @@ export interface LogEvent {
   message: string;
   source?: string;
   tone?: Tone;
+  /** How long the event took, as displayed (`"38 ms"`); the line layout shows it before the time. */
+  duration?: string;
 }
 export function uniqueEntities<T extends { id: string }>(
   items: readonly T[],

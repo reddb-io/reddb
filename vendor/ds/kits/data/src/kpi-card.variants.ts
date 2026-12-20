@@ -1,29 +1,37 @@
 import { TONES, type Tone, typeRoleMerge } from "@reddb-io/design-system/base/recipes";
 import { tv, type VariantProps } from "@reddb-io/design-system/base/recipes";
+import { KPI_CARD_SPEC_SIZE_OPTIONS, kpiCardSpec } from "./kpi-card.spec-recipe";
 
+/** A KpiCard's four sizes, each relative to Density; `md` is the default card. */
+export const KPI_CARD_SIZES = KPI_CARD_SPEC_SIZE_OPTIONS;
+export type KpiCardSize = (typeof KPI_CARD_SIZES)[number];
+
+// The neutral card in its default layout is the Spec's (kpi-card.spec.json):
+// the root's grid, spacing, surface and lift, the label's and the figure's
+// type roles, the bare sparkline, and each size's inset, gap and figure role. `tone` and `layout` replace what they
+// change; everything else here belongs to the web.
 export const kpiCard = tv({
+  extend: kpiCardSpec,
   slots: {
-    root: [
-      "grid w-full min-w-0 gap-[var(--reddb-spatial-gap-md)] rounded-lg border",
-      "p-[var(--reddb-spatial-inset-md)]",
-      "transition-[transform,translate,box-shadow] duration-[var(--reddb-motion-slide-duration)] ease-[var(--reddb-easing-spring)] hover:translate-y-[var(--reddb-motion-hover-lift)]",
-    ].join(" "),
+    // The Spec's slots, named so the variants below may address them. In a
+    // MetricStrip the card spans the strip's rows through a subgrid, so labels,
+    // figures and actions sit level across a row: the card reads its parent,
+    // the strip never reaches into the card.
+    root: "[[data-metric-strip]>&]:row-span-2 [[data-metric-strip]>&]:grid-rows-subgrid [[data-metric-strip]:has([data-kpi-action])>&]:row-span-3",
+    sparkline: "",
     reading: "flex min-w-0 flex-col justify-between",
     details:
       "col-span-full grid content-start gap-[var(--reddb-spatial-gap-md)]",
-    label: "m-0 wrap-break-word text-caption",
-    // The figure reads in the Theme's title role (ADR 0025): its size, weight,
-    // tracking and line height follow the Theme, never a raw step.
-    value: "m-0 wrap-break-word text-title numeric",
+    label: "m-0 wrap-break-word",
+    // The figure reads in the Theme's title role: its size, weight, tracking
+    // and line height follow the Theme, never a raw step.
+    value: "m-0 wrap-break-word numeric",
     delta:
       "m-0 inline-flex items-center gap-[var(--reddb-spatial-gap-sm)] text-label numeric",
     context:
       "col-span-full flex min-w-0 flex-wrap items-baseline justify-between gap-x-[var(--reddb-spatial-gap-md)] gap-y-[var(--reddb-spatial-gap-sm)]",
     description: "m-0 text-caption",
-    action: "col-span-full self-end",
-    // ADR 0061: communicate bare embedded chrome via inheritable composition context,
-    // never via `[&_[data-chart-kind=sparkline]]` child DOM invasion.
-    sparkline: "min-w-0 [--reddb-composition-inset:0px]",
+    action: "col-span-full self-end [[data-metric-strip]_&]:row-start-3",
   },
   variants: {
     layout: {
@@ -47,7 +55,6 @@ export const kpiCard = tv({
       neutral: {
         // A neutral card leaves its chart in the Series Role the chart names:
         // a measurement on a quiet ground is never the Brand red.
-        root: "border-muted bg-elevation-raised-surface text-foreground",
         label: "text-ink-muted",
         description: "text-ink-muted",
       },
@@ -112,11 +119,11 @@ export const kpiCard = tv({
       class: { delta: "text-ink-muted" },
     },
   ],
-  defaultVariants: { tone: "neutral", layout: "default" },
+  defaultVariants: { tone: "neutral", layout: "default", size: "md" },
 }, typeRoleMerge);
 
 export type KpiCardVariants = VariantProps<typeof kpiCard>;
-/** The tones a KpiCard accepts: the shared vocabulary Base exports (ADR 0026). */
+/** The tones a KpiCard accepts: the shared vocabulary Base exports. */
 export type KpiCardTone = Tone;
 /** The tones a KpiCard accepts, in the shared order. */
 export const KPI_CARD_TONES = TONES satisfies readonly NonNullable<

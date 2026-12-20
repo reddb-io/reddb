@@ -1,6 +1,6 @@
-// Overflow is a named policy (ADR 0053): what a component does when its
+// Overflow is a named policy: what a component does when its
 // content does not fit. Framework-independent; both adapters render the
-// policy as `data-overflow` so the composition gate (ADR 0052) can read it.
+// policy as `data-overflow` so the composition gate can read it.
 
 /** How text that does not fit its box behaves. */
 export const TEXT_OVERFLOWS = ["wrap", "truncate", "anywhere"] as const;

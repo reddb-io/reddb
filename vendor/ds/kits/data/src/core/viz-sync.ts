@@ -1,4 +1,4 @@
-// Framework-agnostic linked multi-chart synchronization store (ADR 0065).
+// Framework-agnostic linked multi-chart synchronization store.
 // Coordinates synced crosshairs, brush-to-zoom time ranges, legend series focus,
 // categorical cross-filtering, Pin A -> Compare B anchors, and analytical scale mode
 // across any number of sibling charts inside a VizSyncGroup (Svelte, React, and GPUI).

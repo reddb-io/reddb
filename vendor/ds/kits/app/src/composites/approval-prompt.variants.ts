@@ -1,7 +1,7 @@
 import { tv } from "@reddb-io/design-system/base/recipes";
 import { typeRoleMerge } from "@reddb-io/design-system/base/recipes";
 
-/** ApprovalPrompt: a non-modal request for a decision (ADR 0059). */
+/** ApprovalPrompt: a non-modal request for a decision. */
 export const approvalPrompt = tv({
   slots: {
     root: "grid min-w-0 gap-[var(--reddb-spatial-gap-md)] rounded-lg border border-feedback-warning-border bg-feedback-warning-surface p-[var(--reddb-spatial-inset-md)] text-foreground",

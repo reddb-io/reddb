@@ -45,11 +45,11 @@ export const splitView = tv({
     // its content, and the divider stops halfway through a drag for reasons
     // nothing on screen explains.
     //
-    // Each pane is a named size container (ADR 0021): what it holds lays out
+    // Each pane is a named size container: what it holds lays out
     // against the pane it was given, not the window, so a GridList in a narrow
     // pane steps down even on a wide screen.
     pane: "@container/split-pane min-h-0 min-w-0 grow-0 overflow-auto",
-    // Focus is the ink focus outline every DS control draws (ADR 0023).
+    // Focus is the ink focus outline every DS control draws.
     divider:
       "shrink-0 touch-none select-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",
   },

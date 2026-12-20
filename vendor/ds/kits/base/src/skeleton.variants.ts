@@ -1,7 +1,8 @@
 import { tv, type VariantProps } from "./tv";
 
 const SHAPE = {
-  text: "h-4 w-full rounded-md",
+  // One text line: the 3xs control height, 16px at comfortable, as before.
+  text: "h-[var(--reddb-spatial-control-height-3xs)] w-full rounded-md",
   rectangle: "min-h-[var(--reddb-spatial-control-height-lg)] w-full rounded-md",
   circle: "aspect-square size-12 rounded-full",
   table: "grid w-full overflow-hidden",
@@ -27,7 +28,7 @@ export const skeleton = tv({
   base: "relative min-w-0",
   variants: {
     shape: SHAPE,
-    animated: { true: "motion-safe:animate-pulse reddb-motion-loop motion-reduce:opacity-75", false: "" },
+    animated: { true: "motion-safe:animate-pulse reddb-activity-loop motion-reduce:opacity-75", false: "" },
   },
   compoundVariants: [{ shape: ["text", "rectangle", "circle"], class: "bg-muted" }],
   defaultVariants: { shape: "text", animated: true },

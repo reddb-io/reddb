@@ -1,5 +1,5 @@
 <!--
-  Linked multi-chart coordination container (ADR 0065).
+  Linked multi-chart coordination container.
   Synchronizes crosshairs, brush-to-zoom ranges, legend focus, categorical
   cross-filters, Pin A -> Compare B anchors, and analytical scale modes across
   all descendant charts without manual callback plumbing.

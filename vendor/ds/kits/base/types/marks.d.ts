@@ -3,8 +3,8 @@
 //
 // The Logo reaches a Mark the way every bundler already understands: it
 // imports the file and gets back the URL the bundler emitted for it. That
-// keeps the drawing opaque bytes the whole way through, which is what ADR 0004
-// asks — the Brand owns the Mark, the DS places it and never reads it.
+// keeps the drawing opaque bytes the whole way through, which is what the
+// Brand asks — the Brand owns the Mark, the DS places it and never reads it.
 //
 // The declaration lives in `types/`, outside `src/`, so it is NOT vendored
 // with the Kit. A wildcard ambient module can only be declared once in a

@@ -475,6 +475,16 @@
   {/if}
 {/snippet}
 
+{#snippet columns()}
+  <div class={styles.meta()}>
+    <span id={`${id}-label`} class={styles.label()}>{label}</span>
+    {#if description}<p class={styles.description()}>{description}</p>{/if}
+  </div>
+  <div class={styles.controlColumn()}>
+    {#if active}{@render editorBlock()}{:else}{@render readBlock()}{/if}
+  </div>
+{/snippet}
+
 <div
   role="group"
   aria-labelledby={`${id}-label`}
@@ -486,14 +496,10 @@
   data-empty={isEmpty ? "true" : undefined}
   data-state={active ? (draftState.saving ? "saving" : "editing") : "saved"}
 >
-  {#if needsColumnWrapper}
-    <div class={styles.meta()}>
-      <span id={`${id}-label`} class={styles.label()}>{label}</span>
-      {#if description}<p class={styles.description()}>{description}</p>{/if}
-    </div>
-    <div class={styles.controlColumn()}>
-      {#if active}{@render editorBlock()}{:else}{@render readBlock()}{/if}
-    </div>
+  {#if layout === "row"}
+    <div data-inline-edit-columns class={styles.columns()}>{@render columns()}</div>
+  {:else if needsColumnWrapper}
+    {@render columns()}
   {:else}
     <span id={`${id}-label`} class={styles.label()}>{label}</span>
     {#if active}{@render editorBlock()}{:else}{@render readBlock()}{/if}

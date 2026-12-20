@@ -1,5 +1,5 @@
 // The explorers' view switches, shared by both native adapters. Each switch is
-// a Base ToggleGroup (ADR 0054: peers share a size), so its options keep the
+// a Base ToggleGroup (peers share a size), so its options keep the
 // words the hand-rolled buttons showed.
 import type { ToggleGroupOption } from "@reddb-io/design-system/base";
 

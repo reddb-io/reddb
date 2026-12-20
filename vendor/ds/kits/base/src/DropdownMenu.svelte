@@ -1,6 +1,6 @@
 <script lang="ts">
   import { getContext } from "svelte";
-  import { CONTROL_SIZE_CONTEXT, resolveControlSize, type ControlSize } from "./core/control-size";
+  import { CONTROL_SIZE_CONTEXT, coreControlSize, buttonStep, resolveControlSize, type ControlSize } from "./core/control-size";
   import { portalAppearance } from "./portal-appearance.svelte";
   import type { Snippet } from "svelte";
   import { DropdownMenu as Bits, Toolbar } from "bits-ui";
@@ -35,11 +35,11 @@
     items?: readonly DropdownMenuEntry[];
     /** Whether the menu is open, bindable. Defaults to closed. */
     open?: boolean;
-    /** Called with the next open state (ADR 0026's open dialect). */
+    /** Called with the next open state. */
     onopenchange?: (open: boolean) => void;
     /** Button emphasis for the trigger. Defaults to `secondary`. */
     variant?: ButtonVariant;
-    /** Size step for the trigger Button and the menu rows: `sm`, `md` (the default) or `lg`. */
+    /** Size for the trigger Button and the menu rows, relative to Density: `xs`, `sm`, `md` (the default) or `lg`. */
     size?: DropdownMenuSize;
     /**
      * Preferred side of the trigger for the menu; collision handling may flip it. Defaults to
@@ -82,7 +82,7 @@
   }: Props = $props();
 
   const groupSize = getContext<ControlSize | undefined>(CONTROL_SIZE_CONTEXT);
-  const resolvedSize = $derived(resolveControlSize(ownSize, groupSize));
+  const resolvedSize = $derived(coreControlSize(resolveControlSize(ownSize, groupSize), "xs"));
   const uid = $props.id();
   const contentId = `${uid}-menu`;
   const groups = $derived(dropdownMenuGroups(items));
@@ -105,6 +105,9 @@
   {#if item.shortcut !== undefined}
     <span class={slots.shortcut()}><Kbd keys={item.shortcut} size="sm" /></span>
   {/if}
+  {#if item.checked}
+    <span data-menu-item-check aria-hidden="true" class={slots.check()}><Icon icon="check" size="text" aria-hidden="true" /></span>
+  {/if}
 {/snippet}
 
 {#snippet triggerButton(props: Record<string, unknown>)}
@@ -114,7 +117,7 @@
     data-dropdown-menu-trigger
     aria-label={triggerLabel}
     {variant}
-    size={resolvedSize}
+    size={buttonStep(resolvedSize)}
   >
     {#if trigger}{@render trigger()}{:else}{triggerLabel}{/if}
   </Button>
@@ -193,6 +196,8 @@
                     {#snippet child({ props: itemProps })}
                       {#if item.href !== undefined}
                         <a {...itemProps} href={item.href} class={slots.item()}>{@render row(item)}</a>
+                      {:else if item.checked !== undefined}
+                        <div {...itemProps} role="menuitemcheckbox" aria-checked={item.checked} class={slots.item()}>{@render row(item)}</div>
                       {:else}
                         <div {...itemProps} class={slots.item()}>{@render row(item)}</div>
                       {/if}

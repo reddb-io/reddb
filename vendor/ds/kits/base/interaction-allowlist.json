@@ -45,7 +45,7 @@
     {
       "file": "src/Logo.svelte",
       "element": "svelte:element",
-      "reason": "The Logo places a Brand Mark inside its clear space. The DS draws nothing behind or over a Mark (ADR 0004), so a linked Logo answers the pointer with the cursor and the ink focus outline, never a fill."
+      "reason": "The Logo places a Brand Mark inside its clear space. The DS draws nothing behind or over a Mark, so a linked Logo answers the pointer with the cursor and the ink focus outline, never a fill."
     },
     {
       "file": "src/SearchSelect.svelte",
@@ -60,7 +60,7 @@
     {
       "file": "react/src/Logo.tsx",
       "element": "a",
-      "reason": "Native React Logo places an unaltered Brand Mark inside mandatory clearspace. Only cursor and the shared ink focus outline may answer interaction; a fill would draw over the Mark (ADR 0004)."
+      "reason": "Native React Logo places an unaltered Brand Mark inside mandatory clearspace. Only cursor and the shared ink focus outline may answer interaction; a fill would draw over the Mark."
     },
     {
       "file": "react/src/Link.tsx",

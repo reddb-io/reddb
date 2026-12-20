@@ -1,6 +1,6 @@
 <!--
-  Rendered long-form HTML — CommonMark and GFM — on the Theme's type roles
-  (ADR 0025, 0027). It styles its children from the outside, so a Markdown
+  Rendered long-form HTML — CommonMark and GFM — on the Theme's type roles.
+  It styles its children from the outside, so a Markdown
   renderer's output (or `{@html}` the caller has sanitised) reads as a document.
 -->
 <script lang="ts">

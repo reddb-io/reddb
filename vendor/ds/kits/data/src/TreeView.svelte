@@ -12,7 +12,8 @@
 <script lang="ts">
   import type { TreeViewContract } from "./core/contracts/treeview";
   import { onDestroy, tick, type Snippet } from "svelte";
-  import { Alert, Button, ContentState, LoadingIndicator, collectionView, quietControl } from "@reddb-io/design-system/base";
+  import { Alert, Button, ContentState, Icon, LoadingIndicator, collectionView, quietControl } from "@reddb-io/design-system/base";
+  import { treeView } from "./tree-view.variants";
   import { flattenTree as flatten, findTreeNode as findNode, treeContains as contains, treeDropPosition, type VisibleTreeNode as VisibleNode, type TreeNode, type TreeReorder, type TreeReorderPosition } from "./tree";
 
   interface Props extends TreeViewContract {
@@ -52,10 +53,12 @@
     errorMessage = "Could not load the tree.",
     retryLabel = "Retry",
     loadingRows = 5,
+    size = "sm",
     onretry,
     class: className = "",
   }: Props = $props();
 
+  const slots = $derived(treeView({ size }));
   let tree = $state<HTMLUListElement>();
   let localExpanded = $state<readonly string[]>([]);
   let localSelected = $state<string | null>(null);
@@ -73,7 +76,7 @@
   );
   const expandedIds = $derived(new Set(activeExpanded));
   const visible = $derived(flatten(nodes, expandedIds));
-  // Only the tree itself follows the state (ADR 0056).
+  // Only the tree itself follows the state.
   const view = $derived(collectionView(collectionState, nodes.length));
 
   $effect(() => {
@@ -263,7 +266,8 @@
   aria-busy={view.busy ? "true" : undefined}
   data-tree-view
   data-state={collectionState ?? "ready"}
-  class={`m-0 grid list-none gap-[var(--reddb-spatial-gap-sm)] p-0 text-body text-foreground ${className}`.trim()}
+  data-size={size}
+  class={slots.root({ class: className })}
 >
   {#each visible as entry (entry.node.id)}
     <li
@@ -277,7 +281,7 @@
       data-tree-id={entry.node.id}
       data-tree-reorderable={canReorder(entry.node) ? "" : undefined}
       draggable={canReorder(entry.node)}
-      class="cursor-default rounded-sm px-[var(--reddb-spatial-inset-sm)] py-[var(--reddb-spatial-gap-sm)] hover:bg-state-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus aria-selected:bg-state-selected aria-selected:font-medium"
+      class={slots.row()}
       style:padding-inline-start={`calc(var(--reddb-spatial-inset-sm) + ${(entry.level - 1)} * var(--reddb-spatial-inset-md))`}
       onclick={(event) => {
         activeId = entry.node.id;
@@ -290,17 +294,17 @@
       ondrop={(event) => handleDrop(event, entry.node)}
       ondragend={() => (draggedId = null)}
     >
-      <span class="flex min-w-0 items-center gap-[var(--reddb-spatial-gap-sm)]">
+      <span class={slots.content()}>
         {#if canReorder(entry.node)}
           <span
             data-tree-drag-handle
             aria-hidden="true"
             title={`Drag ${entry.node.label} to reorder`}
-            class="cursor-grab text-ink-muted"
-          >⋮⋮</span>
+            class="inline-flex cursor-grab text-ink-muted"
+          ><Icon icon="grip-vertical" size="text" /></span>
         {/if}
-        <span aria-hidden="true" class="inline-block w-[1em] shrink-0 text-ink-muted">
-          {entry.node.children.length > 0 ? (expandedIds.has(entry.node.id) ? "▾" : "▸") : ""}
+        <span aria-hidden="true" class="inline-flex w-[1em] shrink-0 text-ink-muted">
+          {#if entry.node.children.length > 0}<Icon icon={expandedIds.has(entry.node.id) ? "chevron-down" : "chevron-right"} size="text" class="rtl:-scale-x-100" />{/if}
         </span>
         {#if renamingId === entry.node.id}
           <input

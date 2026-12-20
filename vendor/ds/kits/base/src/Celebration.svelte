@@ -1,4 +1,4 @@
-<!-- Semantic positive-feedback and milestone celebration wrapper (ADR 0064). -->
+<!-- Semantic positive-feedback and milestone celebration wrapper. -->
 <script lang="ts">
   import type { Snippet } from "svelte";
   import type { CelebrationContract } from "./core/contracts/celebration";

@@ -1,11 +1,11 @@
 import { tv, type VariantProps } from "@reddb-io/design-system/base/recipes";
 
-// Container-first (ADR 0021): the two columns answer to the quickview's own
+// Container-first: the two columns answer to the quickview's own
 // width, never the window's. The content is the grid, and an element cannot
 // query its own size, so the step is intrinsic, as Base GridList's: each
 // track's minimum is half the row (two columns) from the DS's `3xl` container
 // step (48rem) up, and the whole row below it (one column). The gutter is the
-// Density layout tier (ADR 0024), and the step subtracts that gutter, so the
+// Density layout tier, and the step subtracts that gutter, so the
 // count is exact at every stop.
 
 export const productQuickview = tv({

@@ -1,31 +1,21 @@
-// Heading: a document level and a type role, decided separately (ADR 0025).
+// Heading: a document level and a type role, decided separately.
 //
 // The level is the outline (`h1`…`h6`); the role is the look, and it is one of
 // the Theme's heading roles. Every size, line height, tracking and weight
 // comes from the role's own text utility, so a Marketing island renders
 // larger type than the Application page around it without the Heading
 // knowing either direction exists.
+import { HEADING_SPEC_ROLE_OPTIONS, headingSpec } from "./heading.spec-recipe";
 import { tv, type VariantProps } from "./tv";
 import { typeRoleMerge } from "./type-roles";
 
-const ROLE = {
-  display: "text-display",
-  title: "text-title",
-  heading: "text-heading",
-} as const;
-
-export const heading = tv(
-  {
-    base: "text-foreground text-balance",
-    variants: { role: ROLE },
-    defaultVariants: { role: "heading" },
-  },
-  typeRoleMerge,
-);
+// The roles and the ink are the Spec's (heading.spec.json). Balancing the
+// lines is the web's own: it has no counterpart outside CSS.
+export const heading = tv({ extend: headingSpec, base: "text-balance" }, typeRoleMerge);
 
 export type HeadingVariants = VariantProps<typeof heading>;
 export type HeadingRole = NonNullable<HeadingVariants["role"]>;
-export const HEADING_ROLES = Object.keys(ROLE) as readonly HeadingRole[];
+export const HEADING_ROLES = [...HEADING_SPEC_ROLE_OPTIONS] as readonly HeadingRole[];
 export const HEADING_LEVELS = [1, 2, 3, 4, 5, 6] as const;
 export type HeadingLevel = (typeof HEADING_LEVELS)[number];
 

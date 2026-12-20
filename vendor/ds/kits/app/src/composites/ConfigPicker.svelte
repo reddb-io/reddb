@@ -5,7 +5,7 @@
 -->
 <script lang="ts">
   import { tick, untrack } from "svelte";
-  import { Badge, Input, RadialProgress, quietControl } from "@reddb-io/design-system/base";
+  import { Badge, Icon, Input, RadialProgress, quietControl } from "@reddb-io/design-system/base";
   import {
     filterConfigPickerItems,
     resolveConfigPickerDetail,
@@ -232,18 +232,12 @@
     {#if triggerDetail}
       <span class={styles.triggerDetail()}>{triggerDetail}</span>
     {/if}
-    <svg
+    <Icon
+      icon="chevron-down"
+      size="xs"
       aria-hidden="true"
-      viewBox="0 0 12 12"
-      fill="none"
-      stroke="currentColor"
-      stroke-width="1.6"
-      stroke-linecap="round"
-      stroke-linejoin="round"
       class={`${styles.triggerChevron()} ${isOpen ? "rotate-180" : ""}`}
-    >
-      <path d="M3 4.5L6 7.5L9 4.5" />
-    </svg>
+    />
   </button>
 
   {#if isOpen}
@@ -336,7 +330,7 @@
             </span>
             <span class={styles.itemTrailing()}>
               {#if selected}
-                <span aria-hidden="true" class="text-foreground">✓</span>
+                <span aria-hidden="true" class="inline-flex text-foreground"><Icon icon="check" size="xs" /></span>
               {:else if hasSub}
                 <span aria-hidden="true">›</span>
               {/if}
@@ -435,7 +429,7 @@
                 {/if}
               </span>
               {#if subSelected}
-                <span aria-hidden="true" class="shrink-0 text-foreground">✓</span>
+                <span aria-hidden="true" class="inline-flex shrink-0 text-foreground"><Icon icon="check" size="xs" /></span>
               {/if}
             </button>
           {/each}

@@ -1,5 +1,5 @@
 <!--
-  Connected Tapered Conversion Funnel Chart (ADR 0065).
+  Connected Tapered Conversion Funnel Chart.
   Draws continuous trapezoid stages whose bottom edge flows seamlessly into the
   next stage, with adaptive inside/outside value labels (never truncated or
   hidden on narrow stages), VizSyncGroup cross-filtering, and frosted tooltips.

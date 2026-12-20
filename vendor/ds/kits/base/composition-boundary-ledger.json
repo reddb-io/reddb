@@ -3,7 +3,7 @@
     {
       "file": "src/phone-input.variants.ts",
       "count": 1,
-      "reason": "Pre-ADR 0061 cross-component descendant selector debt; migrate to composition context or explicit child contract."
+      "reason": "Older cross-component descendant selector debt; migrate to composition context or explicit child contract."
     }
   ]
 }

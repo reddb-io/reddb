@@ -1,11 +1,12 @@
 import { tv, type VariantProps } from "@reddb-io/design-system/base/recipes";
+import { actionPanelSpec } from "./action-panel.spec-recipe";
 
+// The content column and the actions row are the Spec's (action-panel.spec.json);
+// the Card owns the frame. Only the heading's alignment belongs to the web.
 export const actionPanel = tv({
+  extend: actionPanelSpec,
   slots: {
-    root: "w-full",
     heading: "items-start pb-0",
-    content: "flex flex-col gap-[var(--reddb-spatial-gap-md)]",
-    actions: "flex w-full flex-wrap items-center justify-end gap-[var(--reddb-spatial-gap-md)]",
   },
 });
 

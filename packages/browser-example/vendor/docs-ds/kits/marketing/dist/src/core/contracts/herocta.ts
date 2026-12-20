@@ -1,3 +1,4 @@
+import type { MarketingSectionSize } from "../models/section-size";
 import type { ButtonVariant } from "@reddb-io/design-system/base";
 /** Portable HeroCta properties shared by native adapters. */
 export interface HeroCtaContract {
@@ -11,4 +12,9 @@ export interface HeroCtaContract {
     disabled?: boolean;
     /** Fill the page-owned action column when requested. */
     block?: boolean;
+    /**
+         * Size relative to Density, on the control heights: `xs` a small Button, `sm` medium, `md`
+         * (default) large, `lg` extra large.
+         */
+    size?: MarketingSectionSize;
 }

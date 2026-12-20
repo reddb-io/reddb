@@ -1,5 +1,5 @@
-// SlideFrame: a fixed 16:9 frame for presentations (ADR 0027), a fixed-aspect
-// size container (ADR 0021) whose content scales with the frame's own width.
+// SlideFrame: a fixed 16:9 frame for presentations, a fixed-aspect
+// size container whose content scales with the frame's own width.
 //
 // HOW CONTENT SCALES — A ZOOMED CANVAS, NOT A TRANSFORM AND NOT PER-ROLE cqi.
 //
@@ -36,7 +36,7 @@
 // RHYTHM IS PINNED TO THE FRAME, NOT TO DENSITY. A slide is a fixed
 // composition like a printed page: the deck an author fitted at one Density
 // must not overflow at `spacious` on a reader's machine. The stage re-declares
-// the layout and section tiers (ADR 0024) at the neutral stop's Brand steps,
+// the layout and section tiers at the neutral stop's Brand steps,
 // so the safe area and every layout inside a slide keep the same proportions
 // at every Density. The component tier is not pinned: a Badge or a Button
 // placed on a slide still follows the surrounding Density, scaled with the
@@ -50,7 +50,7 @@ export const SLIDE_CANVAS_WIDTH_REM = 60;
 
 /**
  * The layout and section tiers on a slide, pinned to the `comfortable` stop's
- * Brand steps (ADR 0024) so slide rhythm is the frame's, not the Density's.
+ * Brand steps so slide rhythm is the frame's, not the Density's.
  */
 const PINNED_RHYTHM = [
   "[--reddb-spatial-layout-gap-sm:var(--reddb-spacing-4)]",
@@ -70,13 +70,13 @@ export const slideFrame = tv(
   {
     slots: {
       // The size container the stage measures. `w-full` because a size
-      // container takes its width from its parent (ADR 0021); the aspect ratio
+      // container takes its width from its parent; the aspect ratio
       // and clip hold the frame even if the zoom is unsupported. The hairline
       // edge is drawn on an overlay, not as a border, so the frame's content
       // box is exactly 16:9 and the canvas fills it without a sliver.
       root: "@container/slide-frame relative block w-full min-w-0 aspect-video overflow-hidden rounded-lg text-foreground break-inside-avoid after:pointer-events-none after:absolute after:inset-0 after:rounded-lg after:border after:content-['']",
       // The canvas, zoomed to the frame. It is itself a container, so anything
-      // composed on a slide lays out against the slide (ADR 0021).
+      // composed on a slide lays out against the slide.
       stage: `@container/slide relative box-border flex w-[60rem] aspect-video flex-col [zoom:tan(atan2(100cqi,60rem))] p-[var(--reddb-spatial-section-inset)] text-body ${PINNED_RHYTHM}`,
       // The safe title area: everything a layout places stays inside it.
       safeArea: "relative flex min-h-0 min-w-0 flex-1 flex-col",

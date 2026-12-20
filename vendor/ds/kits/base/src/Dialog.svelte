@@ -1,5 +1,5 @@
 <!--
-  A modal Dialog on the platform's top-layer <dialog> (ADR 0017).
+  A modal Dialog on the platform's top-layer <dialog>.
 
   `showModal()` already renders above every stacking context and makes the rest
   of the document inert, so the DS owns only what the platform leaves open: a
@@ -17,7 +17,7 @@
   import type { HTMLDialogAttributes } from "svelte/elements";
   import { button } from "./button.variants";
   import Icon from "./Icon.svelte";
-  import { dialog as dialogAppearance, dialogClose, type DialogSize } from "./dialog.variants";
+  import { dialog as dialogAppearance, dialogClose, dialogParts, type DialogSize } from "./dialog.variants";
 
   interface Props extends DialogContract, Omit<HTMLDialogAttributes, keyof DialogContract | "aria-describedby" | "aria-labelledby" | "class"> {
     /** Replaces the visible title and default close control with a caller-owned header. The required title remains the accessible name; the header receives the canonical close operation. A custom header keeps the body in its own scrolling region. */
@@ -60,6 +60,7 @@
   setContext(CONTROL_SIZE_CONTEXT, untrack(() => "data-drawer" in rest ? "md" : "sm"));
   const titleId = `${uid}-title`;
   const descriptionId = `${uid}-description`;
+  const parts = dialogParts();
 
   let dialog: HTMLDialogElement | undefined = $state();
   let controller = $state<ReturnType<typeof createModalController>>();
@@ -112,36 +113,42 @@
   aria-modal="true"
   aria-labelledby={titleId}
   aria-describedby={description ? descriptionId : undefined}
-  class={dialogAppearance({ size, class: [header ? "open:flex open:flex-col overflow-hidden" : "", className].filter(Boolean).join(" ") })}
+  class={dialogAppearance({ size, class: [header ? "gap-0 overflow-hidden" : "", className].filter(Boolean).join(" ") })}
   tabindex="-1"
 >
-  <h2
-    id={titleId}
-    data-dialog-title
-    class={[
-      header ? "sr-only" : "text-heading",
-      showClose && "pr-[var(--reddb-spatial-control-height-md)]",
-    ]}
-  >{title}</h2>
-  {#if header}<div data-dialog-header class="shrink-0">{@render header({ close })}</div>{/if}
-  {#if description}
-    <p id={descriptionId} data-dialog-description class="mt-[var(--reddb-spatial-gap-sm)] text-ink-muted">
-      {description}
-    </p>
-  {/if}
-  {#if showClose && !header}
-    <button
-      type="button"
-      data-dialog-close
-      aria-label={`Close ${title}`}
-      class={button({ variant: "ghost", size: "sm", class: dialogClose() })}
-      onclick={close}><Icon icon="x" size="lg" aria-hidden="true" /></button
-    >
+  {#if header}
+    <h2 id={titleId} data-dialog-title class="sr-only">{title}</h2>
+    <div data-dialog-header class="shrink-0">{@render header({ close })}</div>
+    {#if description}
+      <p id={descriptionId} data-dialog-description class="mt-[var(--reddb-spatial-gap-sm)] text-ink-muted">
+        {description}
+      </p>
+    {/if}
+  {:else}
+    <div data-dialog-heading class={parts.header()}>
+      <h2
+        id={titleId}
+        data-dialog-title
+        class={parts.title({ class: showClose ? "pr-[var(--reddb-spatial-control-height-md)]" : "" })}
+      >{title}</h2>
+      {#if description}
+        <p id={descriptionId} data-dialog-description class={parts.description()}>{description}</p>
+      {/if}
+    </div>
+    {#if showClose}
+      <button
+        type="button"
+        data-dialog-close
+        aria-label={`Close ${title}`}
+        class={button({ variant: "ghost", size: "sm", class: dialogClose() })}
+        onclick={close}><Icon icon="x" size="lg" aria-hidden="true" /></button
+      >
+    {/if}
   {/if}
   {#if children}
-    <div data-dialog-body class={header ? "min-h-0 flex-1 overflow-y-auto" : "mt-[var(--reddb-spatial-gap-lg)]"}>{@render children()}</div>
+    <div data-dialog-body class={header ? "min-h-0 flex-1 overflow-y-auto" : parts.body()}>{@render children()}</div>
   {/if}
   {#if actions}
-    <div data-dialog-actions>{@render actions({ close })}</div>
+    <div data-dialog-actions class={parts.actions()}>{@render actions({ close })}</div>
   {/if}
 </dialog>

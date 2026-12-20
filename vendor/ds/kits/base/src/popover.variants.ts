@@ -17,7 +17,7 @@ export const popover = tv({
 export type PopoverVariants = VariantProps<typeof popover>;
 
 /**
- * The stacking layer of an anchored surface's positioned wrapper (ADR 0057).
+ * The stacking layer of an anchored surface's positioned wrapper.
  * A floating surface is positioned by a wrapper, so its layer belongs there: a
  * z-index on the static surface inside does not stack, and a sticky header or
  * a raised region would paint over the open menu.

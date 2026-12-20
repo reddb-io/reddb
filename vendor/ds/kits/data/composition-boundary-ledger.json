@@ -3,17 +3,17 @@
     {
       "file": "src/dashboard-period.variants.ts",
       "count": 29,
-      "reason": "Pre-ADR 0061 cross-component descendant selector debt; migrate to composition context or explicit child contract."
+      "reason": "Older cross-component descendant selector debt; migrate to composition context or explicit child contract."
     },
     {
       "file": "src/developer-panel.variants.ts",
       "count": 2,
-      "reason": "Pre-ADR 0061 cross-component descendant selector debt; migrate to composition context or explicit child contract."
+      "reason": "Older cross-component descendant selector debt; migrate to composition context or explicit child contract."
     },
     {
       "file": "src/operational.variants.ts",
       "count": 3,
-      "reason": "Pre-ADR 0061 cross-component descendant selector debt; migrate to composition context or explicit child contract."
+      "reason": "Older cross-component descendant selector debt; migrate to composition context or explicit child contract."
     }
   ]
 }

@@ -14,7 +14,7 @@ export interface ContextMenuContract {
      * a separator.
      */
     items?: readonly ContextMenuEntry[];
-/** Whether the menu is open: `bind:open` (ADR 0026). */
+/** Whether the menu is open: `bind:open`. */
     open?: boolean;
 /**
      * Disables the trigger, so the menu cannot be opened by pointer or keyboard. Defaults to

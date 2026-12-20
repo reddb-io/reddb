@@ -1,4 +1,4 @@
-// The Theme's type roles as the Kit's class merger must see them (ADR 0025).
+// The Theme's type roles as the Kit's class merger must see them.
 //
 // tailwind-variants resolves conflicting classes with tailwind-merge, which
 // only knows Tailwind's default type scale. To it, `text-display` is an
@@ -7,8 +7,8 @@
 // keeps both, and lets a caller's `class="text-caption"` replace a role
 // rather than stack on it.
 
-/** The Theme's type role utilities (text-display … text-eyebrow), by role name. */
-export const TYPE_ROLE_UTILITIES = ["display", "title", "heading", "body", "label", "code", "caption", "eyebrow"] as const;
+/** The Theme's type role utilities (text-display … text-tag), by role name. */
+export const TYPE_ROLE_UTILITIES = ["display", "title", "heading", "body", "label", "code", "caption", "eyebrow", "tag"] as const;
 
 /** The tailwind-variants config every type-role recipe passes as its second argument. */
 export const typeRoleMerge = {

@@ -16,7 +16,7 @@
   import { quietControl } from "./quiet-control.variants";
 
   interface Props extends NavigationMenuContract {
-    /** Called with the open item's id ("" when none) after it changes (ADR 0026's value dialect). */
+    /** Called with the open item's id ("" when none) after it changes. */
     onvaluechange?: (value: string) => void;
     /** Extra classes, merged onto each section's anchored surface, not the landmark. */
     class?: string;

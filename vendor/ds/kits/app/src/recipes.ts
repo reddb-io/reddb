@@ -34,7 +34,7 @@ export * from "./composites/store-navigation.variants";
 export * from "./composites/task-list.variants";
 export * from "./composites/toolbar.variants";
 export * from "./operational.variants";
-export * from "./primitives/list-row.variants";
+export * from "./composites/list-row.variants";
 export * from "./primitives/nav-item.variants";
 export * from "./primitives/node-badge.variants";
 export * from "./primitives/pill.variants";

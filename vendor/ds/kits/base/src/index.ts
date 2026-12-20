@@ -1,6 +1,6 @@
 // The Base Kit's public surface.
 //
-// The Base Kit is the parent every other Kit declares (ADR 0004): a consumer
+// The Base Kit is the parent every other Kit declares: a consumer
 // that declares any Kit receives this one too, so a component here reaches
 // every application without it pulling a sibling Kit. That makes the bar for
 // entry higher than the application Kit's, not lower — what belongs here is
@@ -37,6 +37,8 @@ export { default as Combobox } from "./Combobox.svelte";
 export { default as Container } from "./Container.svelte";
 export { default as ContentMask } from "./ContentMask.svelte";
 export { default as ControlGroup } from "./ControlGroup.svelte";
+export { default as AppearanceRegion } from "./AppearanceRegion.svelte";
+export { getQuietDefaults, setQuietDefaults } from "./quiet-defaults";
 export { default as Countdown } from "./Countdown.svelte";
 export { default as DateField } from "./DateField.svelte";
 export { default as DatePicker } from "./DatePicker.svelte";
@@ -76,6 +78,8 @@ export type {
   InlineEditPresentation,
 } from "./core/inline-edit";
 export { default as Input } from "./Input.svelte";
+export { default as InputGroup } from "./InputGroup.svelte";
+export type { InputGroupContract } from "./core/contracts/inputgroup";
 export { default as Kbd } from "./Kbd.svelte";
 export { default as Label } from "./Label.svelte";
 export { default as Link } from "./Link.svelte";
@@ -87,6 +91,8 @@ export { default as Logo } from "./Logo.svelte";
 export { default as MediaObject } from "./MediaObject.svelte";
 export { default as Meter } from "./Meter.svelte";
 export { default as Navbar } from "./Navbar.svelte";
+export { default as WindowControls } from "./WindowControls.svelte";
+export { type WindowControlAction, type WindowControlsContract, windowControlButtons } from "./core/contracts/windowcontrols";
 export { default as NavigationMenu } from "./NavigationMenu.svelte";
 export { default as NavigationScope } from "./NavigationScope.svelte";
 export { default as PhoneInput } from "./PhoneInput.svelte";
@@ -98,6 +104,10 @@ export { default as Snackbar } from "./Snackbar.svelte";
 export { snackbar } from "./snackbar.variants";
 export type { SnackbarContract, SnackbarAction, SnackbarMotion } from "./core/contracts/snackbar";
 export { default as Notification } from "./Notification.svelte";
+export { default as NumberTicker } from "./NumberTicker.svelte";
+export type { NumberTickerContract, NumberTickerFamily, NumberTickerFormat } from "./core/contracts/numberticker";
+export { formatTickerValue, NUMBER_TICKER_FORMATS } from "./core/number-ticker";
+export { numberTicker, type NumberTickerVariants } from "./number-ticker.variants";
 export { COLLECTION_STATES, collectionView, type CollectionState, type CollectionStateContract, type CollectionView } from "./core/collection-state";
 export { default as Toaster } from "./Toaster.svelte";
 export { createToastQueue, toastRole, type Toast, type ToastAction, type ToastInput, type ToastQueue, type ToastQueueOptions } from "./core/toast-queue";
@@ -155,7 +165,7 @@ export { default as Tooltip } from "./Tooltip.svelte";
 export { default as TwoColumnSlide } from "./TwoColumnSlide.svelte";
 export { default as WindowMockup } from "./WindowMockup.svelte";
 
-// The one semantic vocabulary (ADR 0026): every Kit imports `tone` from here.
+// The one semantic vocabulary: every Kit imports `tone` from here.
 export {
   FEEDBACK_TONES,
   TONES,
@@ -164,13 +174,13 @@ export {
   type Tone,
 } from "./tone";
 // The deprecation window and the type-role merger, for child Kits that wear
-// them too (ADR 0025, 0026): one copy, reached through the public barrel.
+// them too: one copy, reached through the public barrel.
 export { warnDeprecated } from "./deprecation";
 // Its sibling for the accessible-name contract (wave 5A): one dev-only warning
 // per broken contract, the same voice, reachable by every child Kit.
 export { warnA11y } from "./a11y";
 export { TYPE_ROLE_UTILITIES, typeRoleMerge } from "./type-roles";
-// Structured Data (ADR 0028): the safe JSON-LD serializer and the
+// Structured Data: the safe JSON-LD serializer and the
 // BreadcrumbList builder Breadcrumbs emits through. The Marketing Kit builds
 // every other schema.org entity on the same serializer.
 export {
@@ -212,6 +222,7 @@ export const BASE_COMPONENTS = [
   "Accordion",
   "Alert",
   "AlertDialog",
+  "AppearanceRegion",
   "AppearanceSwitch",
   "AspectRatio",
   "AudioMeter",
@@ -262,6 +273,7 @@ export const BASE_COMPONENTS = [
   "Indicator",
   "InlineEdit",
   "Input",
+  "InputGroup",
   "Kbd",
   "Label",
   "Link",
@@ -277,8 +289,8 @@ export const BASE_COMPONENTS = [
   "NavigationMenu",
   "NavigationScope",
   "Notification",
-  "Snackbar",
   "NumberField",
+  "NumberTicker",
   "OneTimeCodeInput",
   "Pagination",
   "PhoneInput",
@@ -303,6 +315,7 @@ export const BASE_COMPONENTS = [
   "SkipLink",
   "SlideFrame",
   "Slider",
+  "Snackbar",
   "Stack",
   "StateIllustration",
   "Statistic",
@@ -325,6 +338,7 @@ export const BASE_COMPONENTS = [
   "Transfer",
   "TwoColumnSlide",
   "VoiceInput",
+  "WindowControls",
   "WindowMockup",
 ] as const;
 
@@ -372,6 +386,7 @@ export const BASE_COMPONENT_PURPOSES = {
   Accordion: "Data display",
   Alert: "Feedback",
   AlertDialog: "Actions",
+  AppearanceRegion: "Layout",
   AppearanceSwitch: "Actions",
   AspectRatio: "Layout",
   AudioMeter: "Data display",
@@ -425,6 +440,7 @@ export const BASE_COMPONENT_PURPOSES = {
   Indicator: "Layout",
   InlineEdit: "Data input",
   Input: "Data input",
+  InputGroup: "Data input",
   Kbd: "Data display",
   Label: "Data input",
   Link: "Navigation",
@@ -436,12 +452,14 @@ export const BASE_COMPONENT_PURPOSES = {
   MediaObject: "Layout",
   Meter: "Data display",
   Navbar: "Navigation",
+  WindowControls: "Navigation",
   NavigationMenu: "Navigation",
   NavigationScope: "Navigation",
   Notification: "Feedback",
   Snackbar: "Feedback",
   Toaster: "Feedback",
   NumberField: "Data input",
+  NumberTicker: "Data display",
   PhoneInput: "Data input",
   OneTimeCodeInput: "Data input",
   Pagination: "Navigation",
@@ -590,6 +608,7 @@ export const BASE_COMPOSITES = [
   "ToggleGroup",
   "TwoColumnSlide",
   "VoiceInput",
+  "WindowControls",
   "WindowMockup",
 ] as const satisfies readonly BaseComponentName[];
 export type BaseCompositeName = (typeof BASE_COMPOSITES)[number];
@@ -740,7 +759,7 @@ export {
   type MediaObjectGap,
   type MediaObjectVariants,
 } from "./media-object.variants";
-export { tabs, type TabItem, type TabsSize, type TabsVariants } from "./tabs.variants";
+export { TABS_VARIANTS, tabs, type TabItem, type TabsSize, type TabsVariant, type TabsVariants } from "./tabs.variants";
 export { disclosure, type DisclosureVariants } from "./disclosure.variants";
 
 export {
@@ -786,8 +805,12 @@ export {
 } from "./meter.variants";
 export {
   LOADING_INDICATOR_SIZES,
+  LOADING_INDICATOR_VARIANTS,
+  LOADING_INDICATOR_BEATS,
+  LOADING_INDICATOR_FIELD,
   loadingIndicator,
   type LoadingIndicatorSize,
+  type LoadingIndicatorVariant,
   type LoadingIndicatorVariants,
 } from "./loading-indicator.variants";
 export {
@@ -798,19 +821,27 @@ export {
 } from "./skeleton.variants";
 
 export {
+  ALERT_SIZES,
   ALERT_TONES,
   alert,
+  type AlertSize,
   type AlertTone,
   type AlertVariants,
 } from "./alert.variants";
 
 export {
+  BADGE_SERIES,
+  BADGE_SIZES,
   BADGE_VARIANTS,
   badge,
+  type BadgeSeries,
+  type BadgeSize,
   type BadgeTone,
   type BadgeVariant,
   type BadgeVariants,
 } from "./badge.variants";
+
+export { icon, type IconVariants } from "./icon.variants";
 
 // Button's variants and enumerated axes are Extension Seams: a consumer can
 // compose the canonical appearance onto its own element or build a local
@@ -820,6 +851,7 @@ export {
   BUTTON_TONES,
   BUTTON_VARIANTS,
   button,
+  buttonDone,
   buttonSpinner,
   type ButtonSize,
   type ButtonTone,
@@ -852,8 +884,12 @@ export { checkbox, type CheckboxVariants } from "./checkbox.variants";
 export {
   CODE_TOKEN_CLASSES,
   codeBlock,
+  codeMatchRanges,
   codeTokens,
+  markCodeTokens,
   type CodeBlockVariants,
+  type CodeRange,
+  type MarkedCodeToken,
   type CodeToken,
   type CodeTokenizer,
 } from "./code-block.variants";
@@ -872,10 +908,12 @@ export {
 } from "./dialog.variants";
 export {
   DESCRIPTION_LIST_GAPS,
+  DESCRIPTION_LIST_SIZES,
   descriptionList,
   type DescriptionListContent,
   type DescriptionListGap,
   type DescriptionListItem,
+  type DescriptionListSize,
   type DescriptionListVariants,
 } from "./description-list.variants";
 export {
@@ -955,7 +993,8 @@ export {
 } from "./fieldset.variants";
 export { fileInput, type FileInputVariants } from "./file-input.variants";
 export { form, type FormVariants } from "./form.variants";
-export { input, type InputVariants } from "./input.variants";
+export { INPUT_VARIANTS, input, type InputVariant, type InputVariants } from "./input.variants";
+export { INPUT_GROUP_SIZES, inputGroup, type InputGroupSize, type InputGroupVariants } from "./input-group.variants";
 export {
   INDICATOR_POSITIONS,
   indicator,
@@ -989,7 +1028,7 @@ export {
   type SectionHeadingSize,
   type SectionHeadingVariants,
 } from "./section-heading.variants";
-export { select, type SelectVariants } from "./select.variants";
+export { select, selectEmphasisClass, selectSeriesClass, type SelectEmphasis, type SelectSeries, type SelectVariants } from "./select.variants";
 export { slider, type SliderVariants } from "./slider.variants";
 export {
   STATUS_INDICATOR_TONES,
@@ -1009,9 +1048,11 @@ export {
 } from "./toggle-button.variants";
 export { swap, type SwapVariants } from "./swap.variants";
 export {
+  TOGGLE_GROUP_VARIANTS,
   toggleGroup,
   type ToggleGroupOption,
   type ToggleGroupSize,
+  type ToggleGroupVariant,
   type ToggleGroupVariants,
 } from "./toggle-group.variants";
 export { tooltip, type TooltipVariants } from "./tooltip.variants";
@@ -1053,7 +1094,7 @@ export {
 } from "./logo.surface";
 export { logo, logoMark } from "./logo.variants";
 
-// The type Primitives (ADR 0025): they consume only the Theme's type roles.
+// The type Primitives: they consume only the Theme's type roles.
 export {
   HEADING_LEVELS,
   HEADING_ROLES,
@@ -1067,11 +1108,13 @@ export {
   TEXT_ELEMENTS,
   TEXT_INKS,
   TEXT_ROLES,
+  TEXT_TONES,
   defaultTextInk,
   text,
   type TextElement,
   type TextInk,
   type TextRole,
+  type TextTone,
   type TextVariants,
 } from "./text.variants";
 export {
@@ -1116,4 +1159,6 @@ export type { StateIllustrationAsset } from "./core/state-illustration";
 
 export { default as ContentState } from "./ContentState.svelte";
 export { CONTENT_STATES, type ContentLoadState } from "./core/contracts/contentstate";
-export { CONTROL_SIZES, CONTROL_SIZE_CONTEXT, resolveControlSize, type ControlSize } from "./core/control-size";
+export { QUIET_DEFAULTS_CONTEXT, REGION_DENSITIES, REGION_THEMES, quietDefaultsFor, type QuietDefaults, type RegionDensity, type RegionTheme } from "./core/quiet-defaults";
+export { CONTROL_SIZES, CONTROL_SIZE_CONTEXT, buttonStep, coreControlSize, resolveControlSize, type ControlSize, type CoreControlSize } from "./core/control-size";
+export type { BuiltinIconName } from "./core/icon";

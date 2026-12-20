@@ -17,7 +17,7 @@ export const chatMessage = tv({
   },
   variants: {
     // An assistant's turn reads on a quiet surface so a long exchange keeps
-    // its speakers apart without colour carrying the meaning (ADR 0059).
+    // its speakers apart without colour carrying the meaning.
     speaker: {
       user: {},
       assistant: { root: "rounded-md bg-muted p-[var(--reddb-spatial-inset-sm)]" },

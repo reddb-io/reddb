@@ -2,11 +2,14 @@ import { tv, type VariantProps } from "./tv";
 import { typeRoleMerge } from "./type-roles";
 
 const SIZE = {
-  sm: "h-4 min-w-4 px-1 text-caption leading-tight",
-  md: "h-5 min-w-5 px-1.5 text-caption leading-tight",
+  // The 3xs control height: 16px at comfortable, as before, following the other stops.
+  sm: "h-[var(--reddb-spatial-control-height-3xs)] min-w-4 px-1 text-caption leading-tight",
+  // The xs control height: 20px at comfortable, as before, and it follows the
+  // other Density stops like every sized part.
+  md: "h-[var(--reddb-spatial-control-height-xs)] min-w-5 px-1.5 text-caption leading-tight",
 } as const;
 
-/** Key-cap size follows its surrounding typography, not page Density. */
+/** Key-cap size pairs with caption type; `md` steps with Density through the xs control height. */
 export const kbd = tv({
   base: "inline-flex items-center justify-center rounded-sm border border-muted bg-transparent font-code text-foreground whitespace-nowrap",
   variants: { size: SIZE },

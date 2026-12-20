@@ -5,7 +5,8 @@ export const bottomNavigation = tv({
   slots: {
     root: "@container/dock w-full border-t border-muted bg-elevation-sunken-surface pb-[env(safe-area-inset-bottom)] text-foreground",
     face: "inline-flex size-[var(--reddb-spatial-icon-size-md)] items-center justify-center",
-    badge: "h-[var(--reddb-spatial-icon-size-md)] min-w-[var(--reddb-spatial-icon-size-md)] justify-center rounded-full p-0 numeric",
+    // Sit outside the glyph, which is as small as the badge itself.
+    badge: "translate-x-1/2 rtl:-translate-x-1/2 h-[var(--reddb-spatial-icon-size-md)] min-w-[var(--reddb-spatial-icon-size-md)] justify-center rounded-full p-0 numeric",
     list: [
       "m-0 flex list-none items-stretch gap-[var(--reddb-spatial-gap-sm)] overflow-x-auto p-0",
       "px-[var(--reddb-spatial-inset-sm)] @max-lg/dock:gap-0 @max-lg/dock:px-0",

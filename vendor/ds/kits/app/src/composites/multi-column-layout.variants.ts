@@ -1,12 +1,12 @@
 import { tv, type VariantProps } from "@reddb-io/design-system/base/recipes";
 
-// Container-first (ADR 0021): the layout is a named size container, and its
+// Container-first: the layout is a named size container, and its
 // columns step against the width it was given, never the window's — so a
 // MultiColumnLayout in a pane or beside a sidebar stacks where it is narrow.
 // The root cannot query its own width, so the steps are on the columns: a
 // flex-wrap row whose columns are a full line each, until the container is
 // wide enough for them to share one line in proportion (1 : 2, then 1 : 2 : 1).
-// The gutter between columns is the Density layout tier (ADR 0024). A size
+// The gutter between columns is the Density layout tier. A size
 // container takes its width from its parent, never its content, so the root
 // is `w-full`: inside a shrink-to-fit parent it would otherwise collapse.
 const COLUMNS = {

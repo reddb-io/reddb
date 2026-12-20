@@ -9,7 +9,7 @@
 // fill, the invalid edge, the focus ring. The drawn box is a glyph, sized by
 // the icon role, so a spacious stop gives it room instead of ballooning it.
 // The check is two token-coloured strokes, not an icon: a Base component never
-// imports a glyph (ADR 0015), exactly as the Switch's thumb is drawn. A mixed
+// imports a glyph, exactly as the Switch's thumb is drawn. A mixed
 // (`indeterminate`) checkbox draws a dash instead, as the native one did, and
 // the dash wins over a check exactly as it does natively.
 //
@@ -18,6 +18,7 @@
 // is no outline at all until forced colors, where it becomes a system-coloured
 // one.
 
+import { checkboxSpec } from "./checkbox.spec-recipe";
 import { tv, type VariantProps } from "./tv";
 
 /**
@@ -36,7 +37,11 @@ export const choiceBox = [
   "forced-colors:hidden",
 ].join(" ");
 
+// The Spec (checkbox.spec.json) owns the target square and the box at rest:
+// its glyph size, radius and control edge. The box keeps the web's
+// `bg-background`, the page ground GPUI's `canvas` (the Spec's `base`) draws.
 export const checkbox = tv({
+  extend: checkboxSpec,
   slots: {
     root: [
       "inline-grid size-[var(--reddb-spatial-control-height-sm)] shrink-0 place-items-center",
@@ -46,12 +51,23 @@ export const checkbox = tv({
       "peer col-start-1 row-start-1 m-0 size-full cursor-pointer appearance-none",
       "focus-visible:outline-hidden disabled:cursor-not-allowed forced-colors:appearance-auto",
     ].join(" "),
-    box: [choiceBox, "rounded-sm peer-indeterminate:border-primary peer-indeterminate:bg-primary"].join(" "),
+    box: [
+      choiceBox,
+      "rounded-sm peer-indeterminate:border-primary peer-indeterminate:bg-primary",
+      // Checked, the box pops (1.06 at tactile) and settles on the level's
+      // spring. Filling backwards only, so a later press still compresses it.
+      "peer-checked:animate-[reddb-check-pop_calc(var(--reddb-motion-settle-duration)*var(--reddb-motion-tempo,1))_var(--reddb-motion-settle)_backwards]",
+      "motion-reduce:peer-checked:animate-none",
+    ].join(" "),
     // A short and a long stroke at right angles, turned 45°: the box's centre
     // sits a tenth of the glyph below the check's, so it rises by as much.
     // Mixed, the long stroke alone lies flat across the middle: a dash.
     mark: [
       "pointer-events-none invisible scale-0 col-start-1 row-start-1 peer-checked:visible peer-checked:scale-100",
+      // Checked, the mark draws itself (short leg, then long leg) over the
+      // settle time instead of popping; calm and reduced motion show it at once.
+      "peer-checked:animate-[reddb-check-draw_calc(var(--reddb-motion-settle-duration)*var(--reddb-motion-tempo,1))_cubic-bezier(0.16,1,0.3,1)_both]",
+      "motion-reduce:peer-checked:animate-none",
       "transition-[transform,scale,opacity] duration-[var(--reddb-motion-press-duration)] ease-[var(--reddb-easing-spring)]",
       "aspect-[1/2] w-[calc(var(--reddb-spatial-icon-size-md)*0.3)]",
       "-translate-y-[calc(var(--reddb-spatial-icon-size-md)*0.1)] rotate-45",

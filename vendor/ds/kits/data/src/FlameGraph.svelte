@@ -1,5 +1,5 @@
 <!--
-  Chrome DevTools-precision Interactive FlameGraph (ADR 0065).
+  Chrome DevTools-precision Interactive FlameGraph.
   Density-aware stack frames with 1px grid, top time ruler, trace minimap,
   clickable breadcrumb trail, async/wait/GC hatch styling, self-time accent bar,
   search match summary, and frosted inclusive/self tooltips.
@@ -91,7 +91,7 @@
       containerWidth: hovered.w,
       containerHeight: hovered.h,
       title: f.name,
-      subtitle: `${f.category ? `${f.category} · ` : ""}${fmt(f.startTime)} → ${fmt(f.endTime)}`,
+      subtitle: `${f.category ? `${f.category} · ` : ""}${fmt(f.startTime)} to ${fmt(f.endTime)}`,
       items: [
         {
           id: "total",
@@ -198,7 +198,7 @@
   <div
     data-flame-ruler
     aria-hidden="true"
-    class="relative flex h-4 w-full items-end justify-between border-b border-muted font-code text-caption numeric text-ink-muted"
+    class="relative flex h-[var(--reddb-spatial-control-height-3xs)] w-full items-end justify-between border-b border-muted font-code text-caption numeric text-ink-muted"
   >
     {#each layout.ticks as tick (tick.frac)}
       <span>{fmt(tick.time)}</span>
@@ -215,7 +215,7 @@
       <div
         aria-hidden="true"
         style:left={`${gridFrac * 100}%`}
-        class="pointer-events-none absolute inset-y-0 w-px bg-muted/60"
+        class="pointer-events-none absolute inset-y-0 w-px bg-muted"
       ></div>
     {/each}
 

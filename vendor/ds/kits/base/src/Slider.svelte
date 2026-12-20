@@ -22,7 +22,7 @@
     value?: number;
     /** Initial uncontrolled value, restored by native form reset. Defaults to 0. */
     defaultValue?: number;
-    /** Called with the newly chosen value (ADR 0026's value dialect). */
+    /** Called with the newly chosen value. */
     onvaluechange?: (value: number) => void;
     /** Lowest selectable value; defaults to `0`. */
     min?: number;
@@ -69,6 +69,7 @@
   const current = $derived(rangeValue(value ?? local, min, max, step));
   const styles = slider();
   const formatted = $derived(formatValue ? formatValue(current) : String(current));
+  const fraction = $derived(max > min ? (current - min) / (max - min) : 0);
   $effect(() => { if (input && input.valueAsNumber !== current) input.value = String(current); });
   $effect(() => {
     return afterFormReset(associatedForm(input, rest.form), () => {
@@ -81,6 +82,7 @@
 <div class={styles.root()} data-slider>
   <Field {label} {help} {error} {required} {id} class={fieldClass}>
     {#snippet children(control)}
+      <span class={styles.track()} style:--reddb-slider-fraction={fraction}>
       <input
         {...rest}
         {...control}
@@ -99,6 +101,12 @@
         aria-valuetext={formatValue ? formatted : undefined}
         class={styles.control({ class: className })}
       />
+      <span class={styles.rail()} aria-hidden="true" data-slider-rail><span class={styles.fill()}></span></span>
+      <span class={styles.thumb()} aria-hidden="true" data-slider-thumb></span>
+      <span class={styles.bubble()} aria-hidden="true" data-slider-bubble>
+        <span class={styles.anchor()}><span class={styles.pill()}>{formatted}</span></span>
+      </span>
+      </span>
       <output class={styles.output({ class: outputClass })} for={control.id} aria-live="polite">
         {formatted}
       </output>

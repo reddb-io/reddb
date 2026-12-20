@@ -2,11 +2,12 @@
 <script lang="ts">
   import { afterFormReset } from "./core/native-controls";
   import { getContext, untrack } from "svelte";
-  import { CONTROL_SIZE_CONTEXT, resolveControlSize, type ControlSize } from "./core/control-size";
+  import { CONTROL_SIZE_CONTEXT, coreControlSize, resolveControlSize, type ControlSize } from "./core/control-size";
   import { portalAppearance } from "./portal-appearance.svelte";
   import type { ComboboxContract } from "./core/contracts/combobox";
   import { Combobox as Bits } from "bits-ui";
   import Field from "./Field.svelte";
+  import Icon from "./Icon.svelte";
   import { input } from "./input.variants";
   import { comboboxValue, mergeChoices, requestChoices, searchChoices, validateCombobox, type SearchResult } from "./core/choice-search";
   import { combobox, type ComboboxOption, type ComboboxSize } from "./combobox.variants";
@@ -49,7 +50,7 @@
   }: Props = $props();
 
   const groupSize = getContext<ControlSize | undefined>(CONTROL_SIZE_CONTEXT);
-  const fieldSize = $derived(resolveControlSize(ownSize, groupSize));
+  const fieldSize = $derived(coreControlSize(resolveControlSize(ownSize, groupSize)));
   const styles = $derived(combobox({ size: fieldSize }));
   let remote = $state<SearchResult>();
   let remembered = $state<ComboboxOption>();
@@ -153,7 +154,7 @@
               >
                 <span class="min-w-0 wrap-break-word">{option.label}</span>
                 {#if option.value === value}
-                  <span class={styles.indicator()} aria-hidden="true">✓</span>
+                  <span class={styles.indicator()} aria-hidden="true"><Icon icon="check" size="md" /></span>
                   <span class="sr-only">Selected</span>
                 {/if}
               </Bits.Item>

@@ -1,7 +1,7 @@
 import { tv } from "@reddb-io/design-system/base/recipes";
 import { typeRoleMerge } from "@reddb-io/design-system/base/recipes";
 
-/** UsageMeter: used against a limit, with an optional breakdown (ADR 0059). */
+/** UsageMeter: used against a limit, with an optional breakdown. */
 export const usageMeter = tv({
   slots: {
     root: "grid min-w-0 gap-[var(--reddb-spatial-gap-sm)]",

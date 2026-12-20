@@ -13,7 +13,7 @@
   each application.
 
   `fraction` is bindable, and every move the user makes is reported through
-  `onfractionchange` (ADR 0026): an application that wants to persist the
+  `onfractionchange`: an application that wants to persist the
   split reads it, and one that does not can ignore it entirely.
 -->
 <script lang="ts">

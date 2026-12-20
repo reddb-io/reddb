@@ -13,8 +13,8 @@ export interface BottomNavigationContract {
 /** Destinations, native links or section buttons in the given order; each `id` must be unique. */
     items: readonly BottomNavigationItem[];
 /**
-     * The `id` of the item for the current page. It must match exactly one entry in `items`, or the
-     * component throws.
+     * The `id` of the item for the current page. When given, it must match exactly one entry in
+     * `items`, or the component throws. Omit it on a page that is none of these destinations.
      */
-    currentId: string;
+    currentId?: string;
 }

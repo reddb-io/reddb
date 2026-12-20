@@ -6,12 +6,9 @@ export const alertDialog = tv({
   base: [dialog(), "max-w-md"].join(" "),
 });
 
-/** Token-backed arrangement for the canonical decision controls. */
+/** Token-backed arrangement for the canonical decision controls; the Dialog Spec's root gap spaces it from the body. */
 export const alertDialogActions = tv({
-  base: [
-    "mt-[var(--reddb-spatial-gap-lg)]",
-    "flex flex-wrap justify-end gap-[var(--reddb-spatial-gap-md)]",
-  ].join(" "),
+  base: "flex flex-wrap justify-end gap-[var(--reddb-spatial-gap-md)]",
 });
 
 export type AlertDialogVariants = VariantProps<typeof alertDialog>;

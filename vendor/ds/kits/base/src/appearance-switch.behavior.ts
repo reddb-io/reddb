@@ -1,4 +1,4 @@
-/** The independently selectable appearance axes established by ADRs 0003 and 0008. */
+/** The independently selectable appearance axes. */
 export const APPEARANCE_AXES = ["theme", "color-scheme", "density"] as const;
 export type AppearanceAxis = (typeof APPEARANCE_AXES)[number];
 

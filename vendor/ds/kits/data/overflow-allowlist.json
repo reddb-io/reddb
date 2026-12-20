@@ -1,5 +1,5 @@
 {
-  "$comment": "kit-lint rule 9 (ADR 0053): files that break opaque tokens anywhere with wrap-anywhere, each with the token it breaks. Prose wraps whole words with wrap-break-word. An entry whose file breaks nothing anywhere fails as stale.",
+  "$comment": "kit-lint rule 9: files that break opaque tokens anywhere with wrap-anywhere, each with the token it breaks. Prose wraps whole words with wrap-break-word. An entry whose file breaks nothing anywhere fails as stale.",
   "allow": [
     {
       "file": "src/developer-panel.variants.ts",

@@ -1,4 +1,5 @@
 import type { TableColumn, TableRow, TableRowKey, TableSelectionMode } from "../../table";
+import type { DataTableSize } from "../../data-table.variants";
 
 /** A DataTable column with a minimum container tier. */
 export interface SummaryColumn extends TableColumn {
@@ -20,4 +21,6 @@ export interface SummaryTableContract {
   selectionMode?: TableSelectionMode;
   /** Controlled selection across display widths. */
   selectedRows?: readonly TableRowKey[];
+  /** Row height, as DataTable's: `"xs"`, `"sm"`, `"md"` (the table row) or `"lg"`. Defaults to `"md"`. */
+  size?: DataTableSize;
 }

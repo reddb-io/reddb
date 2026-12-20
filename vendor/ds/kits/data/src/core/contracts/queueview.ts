@@ -8,7 +8,7 @@ export interface QueueSlot {
   /** Actual occupant; omit for an empty slot. */
   item?: StateCell;
 }
-/** The ordered slot collection; its state follows the shared collection contract (ADR 0056). */
+/** The ordered slot collection; its state follows the shared collection contract. */
 export interface QueueViewContract extends CollectionStateContract {
   /** Accessible name of the ordered slot collection. */
   label: string;

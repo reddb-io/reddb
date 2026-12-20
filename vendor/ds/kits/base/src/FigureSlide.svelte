@@ -1,6 +1,6 @@
 <!--
   A titled slide whose remaining height holds one caller-owned figure — a chart,
-  a diagram, an image or a table (ADR 0027). Charts live in the Data Kit, so
+  a diagram, an image or a table. Charts live in the Data Kit, so
   the figure arrives as a snippet and Base imports no chart engine.
 -->
 <script lang="ts">

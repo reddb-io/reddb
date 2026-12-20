@@ -28,7 +28,7 @@
     class?: string;
     /** Called with the click event on activation, before `onswappedchange`. */
     onclick?: HTMLButtonAttributes["onclick"];
-    /** Reports the next state after activation (ADR 0026: `on<state>change` for `bind:<state>`). */
+    /** Reports the next state after activation (`on<state>change` for `bind:<state>`). */
     onswappedchange?: (swapped: boolean) => void;
   }
 

@@ -2,9 +2,9 @@
 
 ## Density in a panel or section
 
-Load the synced DS stylesheet in your app's Tailwind entry. Its document
-default is `comfortable`. Inside the page, a region inherits the nearest
-ancestor's Density. Set `data-density` once on the panel to size its controls.
+Load the synced DS stylesheet in your app's Tailwind entry. An Application page
+starts at `compact` and any other at `comfortable`. Inside the page, a region
+inherits the nearest ancestor's Density. Set `data-density` once on the panel to size its controls.
 
 | Panel setting | Web attribute on the panel | When the page changes from `spacious` to `compact` |
 | --- | --- | --- |
@@ -64,6 +64,41 @@ export function QueryReference() {
 To check your integration, inspect the panel while toggling the switch.
 The attribute disappears when inheritance is active. Changing an ancestor's
 Density then updates the panel's control heights, gaps and insets.
+
+### Quiet defaults at Tiny in the Application Theme
+
+Inside a region at Tiny in the Application Theme, a control with no emphasis
+set draws its quiet form:
+
+- Tabs: `text`.
+- ToggleGroup and Input: `filled`.
+- Disclosure: `flush`.
+- Badge: a toned Badge is `neutral` (its ink on the shared muted fill), and a
+  neutral Badge is `text`.
+- Button at `xs` and below with no `variant`: `text`. An explicit `ghost` stays
+  ghost, and IconButton keeps its ghost, because its hover fill is the only
+  affordance an icon-only button has.
+
+An explicit prop always wins. Other Theme × Density cells keep their defaults.
+
+A raw `data-density="tiny"` attribute alone styles the region but does not
+switch these defaults. Components can't read the DOM while they render on the
+server, and no class may select an appearance axis. Set the region with
+`AppearanceRegion`, which writes `data-theme`/`data-density` and tells the
+components inside. A nested region resets the defaults from its own axes.
+A product that writes the attributes itself can opt in beside them:
+`setQuietDefaults({ theme, density })` in Svelte, or `<QuietDefaultsProvider
+theme density>` in React. Components read the region through
+`getQuietDefaults()` (Svelte) or `useQuietDefaults()` (React). In GPUI, an
+unset variant reads `Appearance::quiet_defaults()`, which is the region's
+Density and Theme.
+
+```svelte
+<AppearanceRegion theme="application" density="tiny">
+  <Input aria-label="Filter rows" />  <!-- filled -->
+  <Button size="xs">Copy</Button>     <!-- text -->
+</AppearanceRegion>
+```
 
 ## Request state around real components
 
@@ -192,7 +227,7 @@ remains their accessible name. A custom header keeps the body in one scrolling
 region. The Drawer showcase demonstrates summaries, member search,
 shared-content tabs, previews, return navigation and a persistent footer.
 
-The parent Kit every other Kit inherits, routed to every consumer (ADR 0004).
+The parent Kit every other Kit inherits, routed to every consumer.
 Its `kit.json` declares `audience: "*"` and no `parents` — it is the root of
 the Kit graph, and every other Kit in `kits/` declares it as a parent.
 
@@ -536,7 +571,7 @@ Dialog owns the complete modal lifecycle behind one Base API. Its visible
 it, focus enters the modal and cannot Tab outside it, Escape and the visible
 close control dismiss it, and focus returns to the invoking trigger. The
 trigger's `triggerLabel` remains its accessible name when custom trigger
-content is rendered. Dialog uses the platform's modal top layer (ADR 0017)
+content is rendered. Dialog uses the platform's modal top layer
 while keeping these observable behaviors in the DS contract.
 
 `open` is bindable and `onopenchange` reports every open and close, whatever
@@ -648,6 +683,36 @@ APIs; spatial values remain live Density roles in nested scopes.
   Healthy in sa-east-1
 </LinkPreview>
 ```
+
+## WindowControls
+
+A desktop application (Tauri, Electron) draws its own title bar: put
+`WindowControls` in the trailing actions of the `Navbar` and wire each callback
+to the host window through `onaction`. Minimize, maximize and close use thin title-bar glyphs;
+close turns to the danger fill on hover. While `maximized` is true, the middle
+button restores the window. Hide minimize or maximize for dialog windows. A page
+in the browser never shows these buttons.
+
+```svelte
+<script lang="ts">
+  import { Navbar, WindowControls } from "@reddb-io/design-system/base";
+  import { getCurrentWindow } from "@tauri-apps/api/window";
+  const appWindow = getCurrentWindow();
+  let maximized = $state(false);
+</script>
+
+<Navbar logo label="Red UI">
+  {#snippet actions()}
+    <WindowControls {maximized} onaction={async action => {
+      if (action === "minimize") await appWindow.minimize();
+      else if (action === "close") await appWindow.close();
+      else { await appWindow.toggleMaximize(); maximized = await appWindow.isMaximized(); }
+    }} />
+  {/snippet}
+</Navbar>
+```
+
+React uses the same props, with `onAction`.
 
 ## DropdownMenu and NavigationMenu
 
@@ -1213,6 +1278,63 @@ their optional appearance Extension Seams. Every spatial value resolves from
 the active Density scope, and none of the components select Theme, Color
 Scheme, or Density for the consumer.
 
+## InputGroup
+
+InputGroup joins one row of controls, such as an address bar: a leading
+Select, the Input that takes the rest of the row and a trailing Button. Its
+required label names a native `role="group"`. Every part keeps its own native
+element, frame, focus and validation; the group provides the size (`xs`, `sm`,
+`md` by default, or `lg`) and squares the corners where neighbours meet, so
+the row stays level with a peer control of the same size. A Button stops at
+`sm` and takes the field's height at `xs`.
+
+```svelte
+<InputGroup label="Request">
+  <Select aria-label="Method" options={methods} value="GET" />
+  <Input aria-label="URL" type="url" placeholder="https://" />
+  <Button variant="primary" icon="send">Send</Button>
+</InputGroup>
+```
+
+React takes the same children. In GPUI, `InputGroup::new(appearance, id,
+label)` takes the parts by kind: `.addon(select_field)`, `.field(input)` and
+`.action(button)`, with `.size(..)`. The exported `inputGroup` function is its
+appearance Extension Seam, extending the shared Component Spec.
+
+## NumberTicker
+
+NumberTicker is a number inside a line of text: a query's row count, a
+response's time or size. When `value` changes, it counts from the number on
+screen to the new one on the settle spring, two settle times long and scaled
+by the Density tempo. When the value moves again mid-count, it keeps its speed.
+Calm, reduced motion, a hidden tab or an off-screen reading shows the new value
+at once. The counting digits are paint only. Assistive technology reads the
+final value, and the root `<data>` element carries the machine value.
+
+`format` writes the number:
+- `count` (the default) rounds it and groups the digits: "1,204".
+- `duration` reads milliseconds: "38 ms", "<1 ms", "1.24 s".
+- `bytes` reads a size in 1024 steps: "813 B", "1.5 KB", "12 MB".
+
+`formatTickerValue(value, format)` writes the same text outside the component.
+The number is set in tabular figures (the font's `tnum`), so every digit has
+the same width and the reading doesn't jitter while it counts. `family` picks
+the face: `code` (the default) sets the code family; `inherit` keeps the
+surrounding text's, for a sans line such as "3 ms · 813 B". It takes the text
+size and ink of the line around it.
+
+```svelte
+<Text role="code" ink="muted">
+  200 OK · <NumberTicker value={elapsedMs} format="duration" /> ·
+  <NumberTicker value={responseBytes} format="bytes" />
+</Text>
+```
+
+React takes the same props. In GPUI, it's
+`NumberTicker::new(appearance, id, value).format(NumberTickerFormat::Duration)`,
+with `.family(NumberTickerFamily::Inherit)` for the surrounding family, and `format_ticker_value` writes the text. App's StatusBar draws a reading's
+`value` with it.
+
 ## DateField and DateRangeField
 
 DateField composes the canonical Field and Input contracts into year, month,
@@ -1357,6 +1479,14 @@ of the three selects Theme, Color Scheme, or Density.
 With `followHash`, Tabs also selects the panel containing a same-page fragment,
 including nested tab sets, then focuses the exact linked target. Product links
 remain ordinary anchors rather than page-local tab-control scripts.
+
+When the selection moves, the active edge slides to the new tab on the motion
+level's settle spring, and the new panel follows it in: it starts 8px toward the
+side the edge moved, at 0.6 opacity, and settles in place. Only its paint moves
+(transform and opacity), never its layout box. Tactile settles flush; Expressive
+and Playful overshoot a little. A switch made mid-slide starts from what is
+drawn, so quick switches never stack offsets or leave a panel half-faded. Calm
+and reduced motion swap at once. GPUI draws the same motion.
 
 ## Avatar, MediaObject, and Carousel
 
@@ -1503,7 +1633,7 @@ Density role.
 
 ## The Logo
 
-The Brand owns the Mark; the DS owns the component that places it (ADR 0004).
+The Brand owns the Mark; the DS owns the component that places it.
 So the Logo does four things and improvises at none of them.
 
 **It selects.** `layout` is `horizontal`, `stacked` or `icon`; `on` is `light`
@@ -1566,7 +1696,7 @@ For native React, see the [React implementation](react/README.md). Its initial
 coverage is twelve components; Svelte remains the default Sync framework.
 
 Same as any Kit: `ds-sync` lands it as vendorable Svelte 5 source at a pinned
-DS release (ADR 0002), inside the one package it assembles
+DS release, inside the one package it assembles
 (`scripts/producer/README.md`), where this Kit is the `./base` subpath:
 
 ```ts
@@ -1651,7 +1781,7 @@ cannot regress unnoticed.
 
 ## Minimum configuration
 
-Button defaults to secondary emphasis; the leading action selects `variant="primary"`. Stack spaces blocks with `layout-md` by default; use a component gap for small internal groups and `gap="none"` for contiguous content. Card owns the layout-sm rhythm between body blocks. These defaults inherit the selected Theme, Color Scheme and Density. Controls consume pointer-aware editable text, so touch entry is at least 16px without per-component touch overrides. See ADR 0029 and the first specimens in the showcase.
+Button defaults to secondary emphasis; the leading action selects `variant="primary"`. Stack spaces blocks with `layout-md` by default; use a component gap for small internal groups and `gap="none"` for contiguous content. Card owns the layout-sm rhythm between body blocks. These defaults inherit the selected Theme, Color Scheme and Density. Controls consume pointer-aware editable text, so touch entry is at least 16px without per-component touch overrides. See the first specimens in the showcase.
 
 ### Inline measurements
 
@@ -2045,7 +2175,7 @@ See the [Rust example](../../native/gpui/README.md#texto-de-documentação) for 
   - timers pause while the person is reading or acting: hover, focus, or the
     window losing focus;
   - inside an open modal dialog, the region moves into the dialog so it stays
-    reachable (ADR 0056).
+    reachable.
 
 ## Celebration
 

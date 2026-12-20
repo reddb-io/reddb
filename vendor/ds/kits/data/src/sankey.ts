@@ -27,7 +27,7 @@ export function sankeyData(data:SankeyData) {
  */
 export function sankeyRows(data:SankeyData, format:(value:number)=>string) {
   const label=(id:string)=>data.nodes.find(n=>n.id===id)?.label;
-  const flows=data.links.map(l=>({...l,value:format(l.value),description:`${label(l.source)} → ${label(l.target)}`}));
+  const flows=data.links.map(l=>({...l,value:format(l.value),description:`${label(l.source)} to ${label(l.target)}`}));
   const drawn=data.links.filter(l=>l.value>0);
   const throughput=(id:string)=>Math.max(...(["source","target"] as const).map(end=>drawn.filter(l=>l[end]===id).reduce((sum,l)=>sum+l.value,0)));
   const stages=data.nodes.filter(n=>drawn.some(l=>l.source===n.id||l.target===n.id)).map(n=>({id:n.id,label:n.label,value:format(throughput(n.id))}));

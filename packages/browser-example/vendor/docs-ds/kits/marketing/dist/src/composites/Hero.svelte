@@ -17,6 +17,7 @@ import type {HeroEyebrowStyle,HeroMediaSpan,HeroMediaFrame,HeroScale} from "../c
   } from "@reddb-io/design-system/base";
   import type { Snippet } from "svelte";
   import type { HTMLAttributes } from "svelte/elements";
+  import { hero } from "./hero.variants";
 
   const HERO_LEVELS = [1, 2, 3, 4, 5, 6] as const;
   type HeroLevel = (typeof HERO_LEVELS)[number];
@@ -36,17 +37,6 @@ import type {HeroEyebrowStyle,HeroMediaSpan,HeroMediaFrame,HeroScale} from "../c
     class?: string;
   }
 
-  // The media split answers to the Hero's own width, not the window's
-  // (ADR 0021): a Hero in a narrow column or a mockup frame stacks its media
-  // exactly as it does on a phone. `3xl` (48rem) and `5xl` (64rem) are the
-  // container steps at the lengths of the viewport steps they replace.
-  const mediaSpanClasses: Record<HeroMediaSpan, string> = {
-    full: "@3xl/hero:grid-cols-1",
-    half: "@3xl/hero:grid-cols-2",
-    third: "@3xl/hero:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]",
-    balanced: "@5xl/hero:grid-cols-[minmax(0,1fr)_minmax(0,0.86fr)]",
-  };
-
   const instanceId = $props.id();
   const headingId = `${instanceId}-title`;
   const {
@@ -65,37 +55,41 @@ import type {HeroEyebrowStyle,HeroMediaSpan,HeroMediaFrame,HeroScale} from "../c
     mediaSpan = "half",
     mediaFrame = "rounded",
     scale = "standard",
+    size = "md",
     class: className,
     ...rest
   }: Props = $props();
   const hasMedia = $derived(Boolean(media ?? image));
+  // The media split applies only when there is media to split against.
+  const styles = $derived(hero({ size, scale, mediaFrame, mediaSpan: hasMedia ? mediaSpan : undefined }));
 </script>
 
 <!-- The section is the Hero's size container: its media split and its display
-     type, which the Marketing Theme grows with the container (ADR 0025), both
+     type, which the Marketing Theme grows with the container, both
      answer to the Hero's width. `display` alone measures the viewport: a
      full-screen opening is the document shell's first screen, so its height is
-     page chrome (ADR 0021), and it is a height, never a layout step. -->
+     page chrome, and it is a height, never a layout step. -->
 <section
   {...(rest as Record<string, unknown>)}
   data-hero
   data-hero-scale={scale}
+  data-size={size}
   aria-labelledby={headingId}
-  class={`@container/hero relative w-full isolate overflow-hidden ${scale === "display" ? "min-h-svh" : ""} ${className ?? ""}`}
+  class={styles.root({ class: className })}
 >
   {#if background}
-    <div data-hero-background class="absolute inset-0">{@render background()}</div>
+    <div data-hero-background class={styles.background()}>{@render background()}</div>
   {/if}
   <!-- The content column keeps the Container's width at every scale so the Hero
        aligns with the SiteHeader and the sections that follow it. The Hero owns
-       its section inset and the rhythm between its parts (ADR 0024). -->
-  <Container class={`relative py-[var(--reddb-spatial-section-inset)] ${scale === "display" ? "flex min-h-svh items-center" : ""}`}>
+       its section inset and the rhythm between its parts. -->
+  <Container class={styles.container()}>
     <div
       data-hero-layout
       data-hero-media-span={hasMedia ? mediaSpan : undefined}
-      class={`grid w-full items-center gap-[var(--reddb-spatial-layout-gap-lg)] ${hasMedia ? mediaSpanClasses[mediaSpan] : ""}`}
+      class={styles.layout()}
     >
-      <Stack gap={scale === "standard" ? "layout-sm" : "layout-md"} class="min-w-0">
+      <Stack data-hero-content class={styles.content()}>
         {#if eyebrow}
           <Eyebrow
             data-hero-eyebrow
@@ -115,11 +109,11 @@ import type {HeroEyebrowStyle,HeroMediaSpan,HeroMediaFrame,HeroScale} from "../c
           role={scale === "standard" ? "title" : "display"}
           id={headingId}
           data-hero-title
-          class={scale === "standard" ? "" : "max-w-4xl"}
+          class={styles.title()}
         >{#if titleContent}{@render titleContent()}{:else}{title}{/if}</Heading>
-        {#if description}<Text data-hero-description ink="muted" class="m-0 max-w-prose">{description}</Text>{/if}
+        {#if description}<Text data-hero-description ink="muted" class={styles.description()}>{description}</Text>{/if}
         {#if actions}
-          <div data-hero-actions class="flex flex-wrap items-center gap-[var(--reddb-spatial-gap-md)]">
+          <div data-hero-actions class={styles.actions()}>
             {@render actions()}
           </div>
         {/if}
@@ -131,7 +125,7 @@ import type {HeroEyebrowStyle,HeroMediaSpan,HeroMediaFrame,HeroScale} from "../c
         <div
           data-hero-media
           data-hero-media-frame={mediaFrame}
-          class={`min-w-0 overflow-hidden ${mediaFrame === "rounded" ? "rounded-lg" : ""}`}
+          class={styles.media()}
         >{#if media}{@render media()}{:else if image}<Image {...image} {priority} class="w-full" />{/if}</div>
       {/if}
     </div>

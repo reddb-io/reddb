@@ -1,4 +1,4 @@
-// The DS deprecation window, as code (ADR 0026).
+// The DS deprecation window, as code.
 //
 // A public rename keeps the old name as a working alias for exactly one CalVer
 // release, and that release's notes carry a **BREAKING:** line. While the

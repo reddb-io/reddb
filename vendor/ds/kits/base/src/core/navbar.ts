@@ -23,6 +23,10 @@ export interface NavbarLogo {
 // The horizontal Mark and its licensed clearspace fit the smallest masthead row.
 export const NAVBAR_LOGO_SYMBOL_PX = 20;
 
+// A product's compact brand: the symbol at the Brand's minimum, so with its
+// clearspace (16 + 2 × 4 = 24px) a title bar holds row-md, 28px at Tiny.
+export const NAVBAR_PRODUCT_SYMBOL_PX = 16;
+
 export function navbarLogo(logo: boolean | NavbarLogo): NavbarLogo | undefined {
   return logo === true ? {} : logo || undefined;
 }

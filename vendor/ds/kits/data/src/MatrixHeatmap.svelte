@@ -39,7 +39,7 @@
           </Mark>
         {/each}
       {/each}
-      <text x={left} y={h-4} fill={mutedInk} class="text-caption">{format(scale[0])} → {format(scale[1])} · intensity</text>
+      <text x={left} y={h-4} fill={mutedInk} class="text-caption">{format(scale[0])} to {format(scale[1])} · intensity</text>
     </Canvas>
   {/snippet}
 </Frame>

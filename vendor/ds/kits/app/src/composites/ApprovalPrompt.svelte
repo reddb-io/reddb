@@ -1,5 +1,5 @@
 <!--
-  ApprovalPrompt — an agent asks before it acts (ADR 0059). A non-modal
+  ApprovalPrompt — an agent asks before it acts. A non-modal
   region: it is announced when it arrives and never takes focus, so the
   person decides when to answer.
 -->

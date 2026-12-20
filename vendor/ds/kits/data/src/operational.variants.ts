@@ -21,13 +21,9 @@ export const operationalView = tv({
       "m-0 grid list-none grid-cols-[repeat(auto-fit,minmax(min(100%,12ch),1fr))] gap-[var(--reddb-spatial-gap-md)] p-0",
     queueSlot: cellItem,
     stateItem: cellItem,
-    eventBody:
-      "grid min-w-0 w-full gap-[var(--reddb-spatial-gap-sm)] text-caption",
-    eventMeta: "flex min-w-0 [&>time]:shrink-0 [&>span]:min-w-0 [&>span]:truncate gap-[var(--reddb-spatial-gap-md)] text-ink-muted",
-    eventMessage: "m-0 truncate text-foreground",
     note: "text-caption text-ink-muted",
     // A diagram's data explorer: a disclosure whose row buttons are the
-    // floor-sized equivalent of marks drawn under it (WCAG 2.5.8, ADR 0022).
+    // floor-sized equivalent of marks drawn under it (WCAG 2.5.8).
     data: "mt-[var(--reddb-spatial-gap-md)] text-caption text-ink-muted",
     dataSummary:
       "w-fit min-h-[var(--reddb-spatial-control-height-sm)] content-center cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus",

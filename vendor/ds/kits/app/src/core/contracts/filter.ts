@@ -15,7 +15,7 @@ export interface FilterContract {
     disabled?: boolean;
 /**
      * The height step of the underlying ToggleGroup, matching Button's and the fields' `size`
-     * (default `md`), so the filter sits level with peers of the same size (ADR 0054).
+     * (default `md`), so the filter sits level with peers of the same size.
      */
     size?: ToggleGroupSize;
 /**

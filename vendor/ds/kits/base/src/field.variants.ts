@@ -4,6 +4,7 @@
 // accessible contract for the canonical Input or for a consumer's explicitly
 // named local control without either implementation reaching into the other.
 
+import { fieldSpec } from "./field.spec-recipe";
 import { tv, type VariantProps } from "./tv";
 import { typeRoleMerge } from "./type-roles";
 import type { FieldLayout } from "./core/field";
@@ -36,7 +37,11 @@ const LAYOUT = {
 // The error is set in the danger feedback foreground, which the contrast
 // contract holds at AA on every ground; the message text, not the colour,
 // carries the meaning (WCAG 1.4.1).
+//
+// The parts' type and ink, and the root's rhythm, come from the Field Spec; the
+// root fills its line and may shrink (`w-full min-w-0`).
 export const field = tv({
+  extend: fieldSpec,
   slots: {
     root: "group/field grid content-start gap-[var(--reddb-spatial-gap-sm)]",
     label: [
@@ -47,7 +52,8 @@ export const field = tv({
     required: "ms-[var(--reddb-spatial-gap-sm)]",
     // Help reads at the label's size in every direction, in the regular
     // weight: `body` would set it larger than its label outside Application.
-    help: "text-label font-regular text-ink-muted",
+    // Its ink is the hint's, which the plane under the Field picks.
+    help: "text-label font-regular text-ink-hint",
     error: "text-label text-feedback-danger-foreground",
   },
   variants: { layout: LAYOUT },

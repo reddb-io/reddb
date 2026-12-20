@@ -1,6 +1,7 @@
 import type { CollectionStateContract } from "@reddb-io/design-system/base";
 import type { TreeNode } from "../../tree";
-/** Portable TreeView properties shared by native adapters; its state follows the shared collection contract (ADR 0056). */
+import type { TreeViewSize } from "../../tree-view.variants";
+/** Portable TreeView properties shared by native adapters; its state follows the shared collection contract. */
 export interface TreeViewContract extends CollectionStateContract {
     /** Required visible name for the tree. */
     label: string;
@@ -17,4 +18,6 @@ export interface TreeViewContract extends CollectionStateContract {
     renamable?: boolean | ((node: TreeNode) => boolean);
     /** Drag-and-drop reorder capability, offered when `onreorder` is given. A predicate can limit draggable nodes. */
     reorderable?: boolean | ((node: TreeNode) => boolean);
+    /** Row height on the row-height roles: `2xs` (a dense inspector), `xs` or `sm` (the default). */
+    size?: TreeViewSize;
 }

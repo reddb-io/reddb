@@ -1,4 +1,4 @@
-import type { DropdownMenuEntry } from "@reddb-io/design-system/base";
+import type { BuiltinIconName, DropdownMenuEntry, IconGlyph } from "@reddb-io/design-system/base";
 
 /** One top-level menu in an application Menubar. */
 export interface MenubarMenu {
@@ -11,8 +11,8 @@ export interface MenubarMenu {
 /** Context menus share the canonical DropdownMenu row contract. */
 export type ContextMenuEntry = DropdownMenuEntry;
 
-/** One action or destination in a Toolbar. */
-export interface ToolbarItem {
+/** One named action or destination in a command surface. */
+export interface CommandItem {
   id: string;
   label: string;
   href?: string;
@@ -20,7 +20,28 @@ export interface ToolbarItem {
   onselect?: () => void;
 }
 
-/** The row policy a Toolbar applies: only a horizontal toolbar collapses; a vertical one stacks (ADR 0053). */
+/** One action or destination in a Toolbar. */
+export interface ToolbarItem extends CommandItem {
+  /** Glyph drawn through the Base Icon contract. The label becomes its accessible name and tooltip. */
+  icon?: IconGlyph | BuiltinIconName;
+  /** Draw the label beside the glyph. Items without a glyph always show it. */
+  showLabel?: boolean;
+  /** On or off state of a toggle, such as bulk edit. */
+  pressed?: boolean;
+  /** Whether the region this item shows or hides is open. */
+  expanded?: boolean;
+  /** Id of the region this item shows or hides. */
+  controls?: string;
+  /** Draw a divider before this item to separate groups. It adds no focus stop. */
+  separatorBefore?: boolean;
+}
+
+/** A glyph alone needs a tooltip: the label is then only its accessible name. */
+export function toolbarIconOnly(item: ToolbarItem): boolean {
+  return item.icon !== undefined && !item.showLabel;
+}
+
+/** The row policy a Toolbar applies: only a horizontal toolbar collapses; a vertical one stacks. */
 export function toolbarOverflow(
   orientation: "horizontal" | "vertical",
   overflow: "wrap" | "collapse",
@@ -37,6 +58,7 @@ export function toolbarMenuItems(items: readonly ToolbarItem[]): ToolbarMenuItem
   return items.map((item) => ({
     id: item.id,
     label: item.label,
+    ...(item.icon !== undefined ? { icon: item.icon } : {}),
     ...(item.href !== undefined && !item.disabled ? { href: item.href } : {}),
     ...(item.disabled ? { disabled: true } : {}),
     ...(item.onselect !== undefined ? { onselect: item.onselect } : {}),
@@ -74,4 +96,4 @@ interface ToolbarMenuItem {
 }
 
 /** One action or destination revealed by a SpeedDial. */
-export type SpeedDialAction = ToolbarItem;
+export type SpeedDialAction = CommandItem;

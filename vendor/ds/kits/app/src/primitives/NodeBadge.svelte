@@ -11,7 +11,7 @@
   Badge is rectangular and takes no dot.
 
   Its reachability is a domain reading, coloured through the documented
-  `NODE_STATUS_TONES` mapping onto the shared tone vocabulary (ADR 0026), and
+  `NODE_STATUS_TONES` mapping onto the shared tone vocabulary, and
   announced as `data-tone` alongside `data-node-status`.
 
   The status word is always rendered, `sr-only` when it is not drawn: a dot is

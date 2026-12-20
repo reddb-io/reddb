@@ -1,6 +1,6 @@
 <script lang="ts">
   import { getContext, untrack } from "svelte";
-  import { CONTROL_SIZE_CONTEXT, resolveControlSize, type ControlSize } from "./core/control-size";
+  import { CONTROL_SIZE_CONTEXT, buttonStep, resolveControlSize, type ControlSize } from "./core/control-size";
   import type { HTMLInputAttributes } from "svelte/elements";
   import Button from "./Button.svelte";
   import Field from "./Field.svelte";
@@ -96,11 +96,11 @@
 <Field {label} {help} {error} required={!!required} id={id ?? undefined} class={className}>
   {#snippet children(control)}
     <div data-number-field class={slots.root()}>
-      <Button size={fieldSize} variant="secondary" class={slots.step()} aria-label={decrementLabel ?? `Decrease ${label}`}
+      <Button size={buttonStep(fieldSize)} variant="secondary" class={slots.step()} aria-label={decrementLabel ?? `Decrease ${label}`}
         disabled={disabled || readonly || atMinimum} onclick={() => move(-1)}>−</Button>
       <Input {...rest} {...control} type="number" value={current} {...constraints} {disabled} {readonly} size={fieldSize}
         bind:ref={input} onvaluechange={update} class={slots.input()}/>
-      <Button size={fieldSize} variant="secondary" class={slots.step()} aria-label={incrementLabel ?? `Increase ${label}`}
+      <Button size={buttonStep(fieldSize)} variant="secondary" class={slots.step()} aria-label={incrementLabel ?? `Increase ${label}`}
         disabled={disabled || readonly || atMaximum} onclick={() => move(1)}>+</Button>
     </div>
   {/snippet}

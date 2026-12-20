@@ -1,8 +1,9 @@
 // Alert's public appearance seam consumes DS-owned Feedback Roles only. The
 // Theme may remap their Brand materials without changing these names or the
-// component contract (ADR 0009). Meaning is `tone`, the shared vocabulary
-// (ADR 0026): each Feedback Role draws its copy on its tinted surface (ADR
-// 0023), and neutral is ink on the muted surface.
+// component contract. Meaning is `tone`, the shared vocabulary:
+// each Feedback Role draws its copy on its tinted surface,
+// and neutral is ink on the muted surface.
+import { ALERT_SPEC_SIZE_OPTIONS, alertSpec } from "./alert.spec-recipe";
 import { tv, type VariantProps } from "./tv";
 import { typeRoleMerge } from "./type-roles";
 import { TONES, type Tone } from "./tone";
@@ -11,7 +12,12 @@ import { TONES, type Tone } from "./tone";
 export const ALERT_TONES = TONES;
 export type AlertTone = Tone;
 
-const TONE: Record<Tone, string> = {
+/** Every size an Alert accepts, each relative to Density. `md` is the default. */
+export const ALERT_SIZES = ALERT_SPEC_SIZE_OPTIONS;
+export type AlertSize = (typeof ALERT_SIZES)[number];
+
+/** Each tone's surface, edge and ink: Alert's, which Notification shares. */
+export const ALERT_TONE_CLASSES: Record<Tone, string> = {
   neutral: "border-transparent bg-muted text-foreground",
   info: "border-feedback-info-border bg-feedback-info-surface text-feedback-info-foreground",
   success: "border-feedback-success-border bg-feedback-success-surface text-feedback-success-foreground",
@@ -19,17 +25,20 @@ const TONE: Record<Tone, string> = {
   danger: "border-feedback-danger-border bg-feedback-danger-surface text-feedback-danger-foreground",
 };
 
+// A glyph a caller sets beside the message (`Icon size="text"`) follows the
+// size's type role.
+const glyph = (role: "caption" | "label" | "body") =>
+  `[--reddb-glyph-size:var(--reddb-type-${role}-glyph-size)] [--reddb-glyph-gap:var(--reddb-type-${role}-glyph-gap)]`;
+
 export const alert = tv({
-  base: [
-    "rounded-md border",
-    "px-[var(--reddb-spatial-inset-md)] py-[var(--reddb-spatial-inset-sm)]",
-    "text-body",
-    // A glyph a caller sets beside the message (`Icon size="text"`) follows
-    // the body role (ADR 0054).
-    "[--reddb-glyph-size:var(--reddb-type-body-glyph-size)] [--reddb-glyph-gap:var(--reddb-type-body-glyph-gap)]",
-  ].join(" "),
-  variants: { tone: TONE },
-  defaultVariants: { tone: "neutral" },
+  // The Spec owns the radius, the edge and each size's inset and type role;
+  // the web keeps the tone and the glyph pairing.
+  extend: alertSpec,
+  variants: {
+    tone: ALERT_TONE_CLASSES,
+    size: { xs: glyph("caption"), sm: glyph("label"), md: glyph("body"), lg: glyph("body") },
+  },
+  defaultVariants: { tone: "neutral", size: "md" },
 }, typeRoleMerge);
 
 export type AlertVariants = VariantProps<typeof alert>;

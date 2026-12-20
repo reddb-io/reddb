@@ -4,7 +4,7 @@
   import type { SearchSelectContract } from "./core/contracts/searchselect";
   import { afterFormReset, associatedForm } from "./core/native-controls";
   import { getContext, tick, untrack } from "svelte";
-  import { CONTROL_SIZE_CONTEXT, resolveControlSize, type ControlSize } from "./core/control-size";
+  import { CONTROL_SIZE_CONTEXT, buttonStep, resolveControlSize, type ControlSize } from "./core/control-size";
   import { focusMovedOutside } from "./core/focus-scope";
   import { mergeChoices, requestChoices, type SearchResult } from "./core/choice-search";
   import { isFirstInvalidSelect, writeSelectValue } from "./core/choices";
@@ -17,6 +17,7 @@
   import { popover } from "./popover.variants";
   import type { InputSize } from "./input.variants";
   import { searchSelect, searchSelectOptions, type SearchSelectOption } from "./search-select.variants";
+  import { selectSeriesClass } from "./select.variants";
 
   interface Common extends SearchSelectContract {
     /** Extra classes merged onto the Field root. */
@@ -68,6 +69,8 @@
   const available = $derived(searchOptions ? mergeChoices(remembered, options, result?.options ?? []) : options);
   const selectedLabels = $derived(selected.map(id => available.find(option => option.value === id)?.label ?? id));
   const summary = $derived(selectedLabels.length > 1 ? `${selectedLabels.length} selected` : selectedLabels[0] ?? placeholder);
+  // One chosen option that names a kind reads in its series' copy ink, as in the list.
+  const summarySeries = $derived(selected.length === 1 ? available.find(option => option.value === selected[0])?.series : undefined);
   const filtered = $derived(searchOptions ? result?.options ?? (query ? [] : options) : searchSelectOptions(options, query));
   const searchStatus = $derived(searchOptions && !result ? "Searching…" : result?.failed ? "Could not load options" : emptyText);
   const busy = $derived(open && !disabled && searchOptions && !result ? true : undefined);
@@ -172,13 +175,13 @@
         <Popover.Root bind:open onOpenChange={changeOpen}>
           <Popover.Trigger>
             {#snippet child({ props })}
-              <Button {...props} id={control.id} {disabled} size={fieldSize}
+              <Button {...props} id={control.id} {disabled} size={buttonStep(fieldSize)}
                 aria-label={`${summary}, ${label}${required ? ", required" : ""}`} aria-describedby={control["aria-describedby"]}
                 aria-invalid={control["aria-invalid"]} aria-errormessage={control["aria-errormessage"]} 
                 class={input({ size: fieldSize, class: styles.trigger({ class: triggerClass }) })}
                 onkeydown={(event: KeyboardEvent) => { if (event.key === "ArrowDown" || event.key === "ArrowUp") { event.preventDefault(); changeOpen(true); } }}
                 aria-busy={busy} data-search-select-trigger>
-                <span class={styles.summary({ class: !selected.length ? styles.placeholder() : undefined })}>{summary}</span>
+                <span class={styles.summary({ class: !selected.length ? styles.placeholder() : selectSeriesClass(summarySeries) })}>{summary}</span>
                 <Icon icon="chevron-down" size="text" class={styles.chevron({ withClear: clearable && selected.length > 0 })} aria-hidden="true" />
               </Button>
             {/snippet}
@@ -200,7 +203,7 @@
           </Popover.Portal>
         </Popover.Root>
         {#if clearable && selected.length}
-          <Button variant="ghost" size={fieldSize} {disabled} class={styles.clear()} aria-label={`Clear ${label}`} title={`Clear ${label}`} onclick={clear} data-search-select-clear><Icon icon="x" size="text" aria-hidden="true" /></Button>
+          <Button variant="ghost" size={buttonStep(fieldSize)} {disabled} class={styles.clear()} aria-label={`Clear ${label}`} title={`Clear ${label}`} onclick={clear} data-search-select-clear><Icon icon="x" size="text" aria-hidden="true" /></Button>
         {/if}
       </div>
       {#if multiple && selected.length}
@@ -228,8 +231,8 @@
         <Bits.Viewport>
           {#each filtered as option (option.value)}
             <Bits.Item value={option.value} label={option.label} disabled={option.disabled} aria-disabled={option.disabled || undefined} class={styles.item()}>
-              <span class={styles.option()}>{option.label}{#if option.description}<span class={styles.description()}>{option.description}</span>{/if}</span>
-              {#if selected.includes(option.value)}<span aria-hidden="true">✓</span><span class="sr-only">Selected</span>{/if}
+              <span class={styles.option({ class: option.disabled ? undefined : selectSeriesClass(option.series) })}>{option.label}{#if option.description}<span class={styles.description()}>{option.description}</span>{/if}</span>
+              {#if selected.includes(option.value)}<span aria-hidden="true" class="inline-flex shrink-0"><Icon icon="check" size="md" /></span><span class="sr-only">Selected</span>{/if}
             </Bits.Item>
           {/each}
         </Bits.Viewport>

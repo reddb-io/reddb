@@ -5,6 +5,12 @@ export interface NavbarContract {
 /** Shows the standard RedDB Logo with `true`, configures a Logo with an object, or omits it with `false` (default). Custom brand content takes precedence. */
     logo?: boolean | NavbarLogo;
 /**
+     * The product this bar names, such as `Red Request`. With the Logo shown the identity
+     * becomes the compact brand: the RedDB symbol, then this name, never the RedDB wordmark
+     * beside a product name. Without the Logo it is the name alone.
+     */
+    product?: string;
+/**
      * The destinations, in order; shown in the rail and repeated in the compact menu panel. Each
      * entry with an `href` renders a link, one without renders a ghost Button that calls its
      * `onselect`.

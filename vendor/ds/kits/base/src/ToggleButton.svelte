@@ -30,7 +30,7 @@
      * disabled.
      */
     onclick?: HTMLButtonAttributes["onclick"];
-    /** Called with the next pressed state when activation changes it (ADR 0026). */
+    /** Called with the next pressed state when activation changes it. */
     onpressedchange?: (pressed: boolean) => void;
   }
 

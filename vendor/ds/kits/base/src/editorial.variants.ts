@@ -66,7 +66,8 @@ export const blockquote = tv({
 }, typeRoleMerge);
 
 export const calloutHeading = tv({
-  base: "flex min-w-0 items-center gap-[var(--reddb-spatial-gap-md)] font-bold wrap-break-word",
+  // The mark is a body-sized glyph (Icon `text`), centred on the title's line.
+  base: "flex min-w-0 items-center gap-[var(--reddb-spatial-gap-md)] font-bold wrap-break-word [--reddb-glyph-size:var(--reddb-type-body-glyph-size)]",
   variants: { tone: ink },
 });
 

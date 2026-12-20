@@ -18,8 +18,8 @@ const ALIGN = {
   },
 } as const satisfies Record<NavbarAlign, Record<"brand" | "links" | "actions", string>>;
 
-// `responsive` collapses on the Navbar's own width, not the window's (ADR
-// 0021): the root is a named size container, and the rail appears from the
+// `responsive` collapses on the Navbar's own width, not the window's:
+// the root is a named size container, and the rail appears from the
 // DS's `3xl` container step (48rem). A Navbar in a narrow column or a phone
 // mockup therefore shows its compact arrangement on any screen.
 const COLLAPSE = {
@@ -41,22 +41,27 @@ export const navbar = tv({
   slots: {
     root: "@container/navbar flex w-full flex-col border-b border-muted bg-navigation-surface font-sans text-body text-foreground",
     // A rail kept open in a column too narrow for it (`collapse="expanded"`)
-    // wraps its regions and links onto further rows (ADR 0053) instead of
+    // wraps its regions and links onto further rows instead of
     // running past its container.
     rail: [
       "min-h-[var(--reddb-spatial-control-height-lg)] w-full flex-1 flex-wrap items-center gap-[var(--reddb-spatial-gap-lg)]",
       "px-[var(--reddb-spatial-inset-md)]",
+      "has-[[data-window-controls]]:pe-0",
     ].join(" "),
     compact: [
       "min-h-[var(--reddb-spatial-control-height-lg)] w-full flex-1 items-center justify-between gap-[var(--reddb-spatial-gap-md)]",
       "px-[var(--reddb-spatial-inset-md)]",
+      // A title bar's window buttons reach its end and fill its height.
+      "has-[[data-window-controls]]:pe-0",
     ].join(" "),
     brand: "flex items-center gap-[var(--reddb-spatial-gap-md)]",
     logo: "m-0",
+    // The product name beside the compact symbol, in the label role.
+    product: "min-w-0 truncate text-label font-medium text-foreground",
     leading: "min-w-0",
     links: "m-0 flex min-w-0 list-none flex-wrap items-stretch self-stretch gap-[var(--reddb-spatial-gap-sm)] ps-0",
     item: "flex items-stretch",
-    actions: "flex items-center gap-[var(--reddb-spatial-gap-md)]",
+    actions: "flex items-center gap-[var(--reddb-spatial-gap-md)] has-[[data-window-controls]]:self-stretch",
     // Destinations in a masthead read as navigation, not as prose links: muted
     // ink, no underline, and the current one wears the shared selection
     // language — neutral surface, full-weight ink, and a 2px ink

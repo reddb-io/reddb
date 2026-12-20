@@ -1,6 +1,6 @@
 // The Marks the Logo may place, and the refusal when it may not.
 //
-// The Brand owns the drawing; the DS owns only the placement (ADR 0004). So
+// The Brand owns the drawing; the DS owns only the placement. So
 // this module enumerates what the pinned Assets release ships and nothing
 // else: five layouts, two surfaces, and one hole where the release ships no
 // Mark. It never composes, recolors or substitutes a Mark — the asset licence
@@ -15,7 +15,7 @@
 //
 // `on` names the SURFACE behind the Mark, never the Theme: a dark hero on a
 // light marketing page takes `on="dark"` under the light Color Scheme, which is
-// exactly the case ADR 0004 fixed the prop for.
+// exactly the case the prop exists for.
 
 import horizontalColor from "./marks/reddb-horizontal-color.svg";
 import horizontalInverse from "./marks/reddb-horizontal-inverse.svg";
@@ -65,7 +65,7 @@ export interface Mark {
    * How much of that height the SYMBOL — the red glyph — occupies.
    *
    * The symbol is the same drawing in every layout, which is what makes it the
-   * thing to measure: clearspace is 25% of symbol height (ADR 0004), and one
+   * thing to measure: clearspace is 25% of symbol height, and one
    * minimum on the symbol gives every lockup a minimum without several numbers
    * anyone has to keep in step. In the horizontal, icon and symbol Marks the
    * symbol spans the full height; in the stacked one it sits above the
@@ -126,7 +126,7 @@ export const MARKS: Readonly<Record<LogoLayout, Partial<Record<LogoSurface, Mark
       symbolHeight: 100,
     },
     // No `dark`: the pinned release ships no icon inverse. The chatbot avatar
-    // on a dark surface is blocked here until the Brand ships one (ADR 0004).
+    // on a dark surface is blocked here until the Brand ships one.
   },
   symbol: {
     // The Brand names these two single-colour variants by their intended
@@ -218,7 +218,7 @@ export class MarkNotShippedError extends Error {
     super(
       `Logo: the pinned Brand Assets release ${release} ships no ${layout} Mark for a ${on} surface.\n` +
         "The Logo refuses rather than falling back to the other surface's Mark or recoloring one: " +
-        "the Brand owns the drawing and the DS owns only its placement (ADR 0004), so a variant " +
+        "the Brand owns the drawing and the DS owns only its placement, so a variant " +
         "that does not exist upstream is a Brand proposal, not a local file.\n" +
         `Until the Brand ships it, place the ${layout} Mark on the surface it has ` +
         `(on="${on === "dark" ? "light" : "dark"}"), or use ` +

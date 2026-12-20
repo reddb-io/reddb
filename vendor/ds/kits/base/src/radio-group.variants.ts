@@ -9,6 +9,7 @@ import { tv, type VariantProps } from "./tv";
 import { typeRoleMerge } from "./type-roles";
 import { checkbox, choiceBox } from "./checkbox.variants";
 import { fieldset } from "./fieldset.variants";
+import { radioGroupSpec } from "./radio-group.spec-recipe";
 
 export interface RadioGroupOption {
   /** Native submitted value for this choice. */
@@ -23,14 +24,16 @@ export interface RadioGroupOption {
 
 const choice = checkbox();
 
+// The Spec (radio-group.spec.json) owns the resting geometry: the list and
+// option rhythm, the option's label role, the target square, the round box
+// at rest, the description's role and ink, and the cards' frame and label.
+// The box keeps the web's `bg-background`, the page ground GPUI's `canvas`
+// (the Spec's `base`) draws, through `choiceBox`.
 export const radioGroup = tv({
+  extend: radioGroupSpec,
   slots: {
     root: fieldset().root(),
-    list: "grid gap-[var(--reddb-spatial-gap-sm)]",
-    option: [
-      "flex cursor-pointer items-center gap-[var(--reddb-spatial-gap-sm)] text-label font-regular text-foreground",
-      "has-disabled:cursor-not-allowed has-disabled:text-ink-muted",
-    ].join(" "),
+    option: "cursor-pointer has-disabled:cursor-not-allowed has-disabled:text-ink-muted",
     choice: choice.root(),
     control: choice.control(),
     box: [choiceBox, "rounded-full"].join(" "),
@@ -40,9 +43,6 @@ export const radioGroup = tv({
       "size-[calc(var(--reddb-spatial-icon-size-md)*0.4)] rounded-full bg-on-primary",
       "forced-colors:hidden",
     ].join(" "),
-    content: "grid min-w-0 gap-[var(--reddb-spatial-gap-sm)]",
-    label: "",
-    description: "text-caption text-ink-muted",
   },
   variants: {
     variant: {
@@ -50,12 +50,10 @@ export const radioGroup = tv({
       cards: {
         root: "@container/radio-cards",
         list: "grid-cols-1 @lg/radio-cards:grid-cols-2",
-        option: "items-start rounded-md border border-control-edge p-[var(--reddb-spatial-inset-md)] transition-[transform,translate,scale] duration-[var(--reddb-motion-press-duration)] ease-[var(--reddb-easing-spring)] hover:translate-y-[var(--reddb-motion-hover-lift)] active:translate-y-0 active:scale-[var(--reddb-motion-press-scale)] has-checked:bg-state-selected has-checked:border-foreground has-disabled:cursor-not-allowed has-disabled:opacity-50 hover:bg-state-hover has-checked:hover:bg-state-selected active:bg-state-pressed",
-        label: "text-body font-medium",
+        option: "transition-[transform,translate,scale] duration-[var(--reddb-motion-press-duration)] ease-[var(--reddb-easing-spring)] hover:translate-y-[var(--reddb-motion-hover-lift)] active:translate-y-0 active:scale-[var(--reddb-motion-press-scale)] has-checked:bg-state-selected has-checked:border-foreground has-disabled:cursor-not-allowed has-disabled:opacity-50 hover:bg-state-hover has-checked:hover:bg-state-selected active:bg-state-pressed",
       },
     },
   },
-  defaultVariants: { variant: "list" },
 }, typeRoleMerge);
 
 export type RadioGroupVariants = VariantProps<typeof radioGroup>;

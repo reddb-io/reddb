@@ -17,7 +17,7 @@ export const pagination = tv({
   },
   variants: {
     // With Previous/Next or a status, the controls and the list share one row
-    // that wraps (ADR 0053); the list may shrink so its pages wrap, not overflow.
+    // that wraps; the list may shrink so its pages wrap, not overflow.
     stepped: {
       true: {
         root: "flex flex-wrap items-center gap-[var(--reddb-spatial-gap-sm)]",

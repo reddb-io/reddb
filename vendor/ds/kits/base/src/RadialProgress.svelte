@@ -32,7 +32,7 @@
      * percentage.
      */
     formatValue?: (value: number) => string;
-    /** What the progress means: the shared tone vocabulary (ADR 0026). Defaults to `neutral` (ink). */
+    /** What the progress means: the shared tone vocabulary. Defaults to `neutral` (ink). */
     tone?: Tone;
     /** Ring width as a fraction of outer radius, strictly between zero and one. Defaults to the original three-unit stroke. */
     thickness?: number;

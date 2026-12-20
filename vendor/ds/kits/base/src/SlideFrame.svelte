@@ -1,5 +1,5 @@
 <!--
-  A fixed 16:9 slide (ADR 0027): a size container with a safe title area whose
+  A fixed 16:9 slide: a size container with a safe title area whose
   content scales with the frame's own width (see slide-frame.variants.ts).
 -->
 <script lang="ts">

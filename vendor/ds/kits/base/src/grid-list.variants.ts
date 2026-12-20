@@ -1,5 +1,5 @@
-// GridList's columns answer to the width of the list itself, never the window
-// (ADR 0021). The list stays the component's root (`<ul>`, which its child
+// GridList's columns answer to the width of the list itself, never the window.
+// The list stays the component's root (`<ul>`, which its child
 // Kits and their callers address directly), and an element cannot query its
 // own size, so the steps are written intrinsically instead: each track's
 // minimum is a step function of the list's inline size (`100%` in a grid

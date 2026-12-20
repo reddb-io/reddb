@@ -3,7 +3,7 @@ import { tv, type VariantProps } from "@reddb-io/design-system/base/recipes";
 
 /**
  * Token-only arrangement around canonical Base form contracts. Form and
- * Fieldset own the rhythm between their own children (ADR 0024): rows sit
+ * Fieldset own the rhythm between their own children: rows sit
  * `layout-gap-md` apart and a group's fields `layout-gap-sm`, so neither the
  * root nor a section re-spaces them.
  */

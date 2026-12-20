@@ -1,4 +1,4 @@
-<!-- The uppercase micro-label above a heading, in the Theme's eyebrow role (ADR 0025). -->
+<!-- The uppercase micro-label above a heading, in the Theme's eyebrow role. -->
 <script lang="ts">
   import type { Snippet } from "svelte";
   import type { HTMLAttributes } from "svelte/elements";

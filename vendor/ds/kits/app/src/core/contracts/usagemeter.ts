@@ -8,7 +8,7 @@ export interface UsageSegment {
   value: number;
 }
 
-/** Portable UsageMeter properties shared by native adapters (ADR 0059). */
+/** Portable UsageMeter properties shared by native adapters. */
 export interface UsageMeterContract {
   /** Accessible and visible name, e.g. "Context window". */
   label: string;

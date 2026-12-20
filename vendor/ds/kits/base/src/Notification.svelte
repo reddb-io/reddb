@@ -1,15 +1,16 @@
 <!--
-  Notification — transient feedback composed from the canonical Alert and
-  Button contracts. The consumer owns placement and when to create it; this
-  component owns the announcement and an explicit keyboard dismissal path.
+  Notification — transient feedback in one card: the title and an optional
+  description make the announcement, with Alert's urgency and tone, and the
+  dismiss Button sits beside them inside the card, outside the live region so
+  it is never announced. The consumer owns placement and when to create it;
+  this component owns the announcement and an explicit keyboard dismissal path.
 -->
 <script lang="ts">
   import type { Snippet } from "svelte";
   import type { HTMLAttributes } from "svelte/elements";
-  import Alert from "./Alert.svelte";
   import Button from "./Button.svelte";
   import { notification } from "./notification.variants";
-  import { feedbackTone } from "./core/feedback";
+  import { feedbackAnnouncement, feedbackTone } from "./core/feedback";
   import type { Tone } from "./tone";
 
   interface Props extends Omit<HTMLAttributes<HTMLDivElement>, "class" | "title"> {
@@ -38,8 +39,8 @@
   }: Props = $props();
 
   let visible = $state(true);
-  const slots = $derived(notification());
   const resolvedTone = $derived<Tone>(feedbackTone(tone));
+  const slots = $derived(notification({ tone: resolvedTone }));
 
   function dismiss(): void {
     visible = false;
@@ -51,9 +52,13 @@
   <div
     {...(rest as Record<string, unknown>)}
     data-notification
+    data-tone={resolvedTone}
     class={slots.root({ class: className })}
   >
-    <Alert tone={resolvedTone} {title} {children} class={slots.announcement()} />
+    <div role={feedbackAnnouncement(resolvedTone)} class={slots.copy()}>
+      <p class={slots.title()}>{title}</p>
+      {#if children}<div class={slots.description()}>{@render children()}</div>{/if}
+    </div>
     <Button
       variant="ghost"
       size="sm"

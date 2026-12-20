@@ -13,4 +13,4 @@
 @source '../../../vendor/ds/kits/base/src/{Prose,Highlight,Blockquote,Callout}.svelte';
 @source '../../../vendor/ds/kits/base/src/{prose,editorial}.variants.ts';
 @source '../../../vendor/ds/kits/app/src/composites/sidebar-navigation.variants.ts';
-@source '../../../vendor/ds/kits/base/src/{breadcrumbs,link,skip-link,input,select,label}.variants.ts';
+@source '../../../vendor/ds/kits/base/src/{breadcrumbs,link,skip-link,input,select,label}.{variants,spec-recipe}.ts';

@@ -1,4 +1,4 @@
-<!-- Running copy in a Theme reading role: body or caption (ADR 0025). -->
+<!-- Running copy in a Theme reading role: body or caption. -->
 <script lang="ts">
   import type { Snippet } from "svelte";
   import type { HTMLAttributes } from "svelte/elements";
@@ -8,6 +8,7 @@
     type TextElement,
     type TextInk,
     type TextRole,
+    type TextTone,
   } from "./text.variants";
 
   interface Props extends Omit<HTMLAttributes<HTMLElement>, "class" | "role"> {
@@ -15,6 +16,8 @@
     role?: TextRole;
     /** Ink or secondary ink; a caption defaults to muted. */
     ink?: TextInk;
+    /** A status ink that wins over `ink`: the AA text ink of a tone (`success`, `warning`, `danger`, `info`, `neutral`), or `highlight`. */
+    tone?: TextTone;
     /** The element rendered: `p` (default), `span`, `div` or `small`. */
     as?: TextElement;
     /** Extra classes merged onto the rendered element, over its role styles. */
@@ -23,10 +26,10 @@
     children: Snippet;
   }
 
-  const { role = "body", ink, as = "p", class: className, children, ...rest }: Props = $props();
+  const { role = "body", ink, tone, as = "p", class: className, children, ...rest }: Props = $props();
 
   const resolvedInk = $derived(ink ?? defaultTextInk(role));
-  const classes = $derived(text({ role, ink: resolvedInk, class: className }));
+  const classes = $derived(text({ role, ink: resolvedInk, tone, class: className }));
 </script>
 
 <!-- Static elements, never `<svelte:element>`: see Heading — a dynamic element

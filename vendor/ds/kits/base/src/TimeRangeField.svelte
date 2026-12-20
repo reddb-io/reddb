@@ -6,7 +6,7 @@
   import { timeRangeField } from "./time-range-field.variants";
 
   interface Props extends TimeRangeFieldContract {
-    /** Called with both bounds whenever either changes (ADR 0026's value dialect). */
+    /** Called with both bounds whenever either changes. */
     onvaluechange?: (value: { start: string; end: string }) => void;
     /** Extra classes merged onto the canonical Fieldset root. */
     class?: string;

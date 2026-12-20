@@ -6,7 +6,7 @@ import type {
   TableRowKey,
 } from "../../table";
 import type { TableQueryRequest } from "../../table-explorer";
-/** Generic result grid, filtering and caller-owned query projection; its state follows the shared collection contract (ADR 0056). */
+/** Generic result grid, filtering and caller-owned query projection; its state follows the shared collection contract. */
 export interface TableExplorerContract extends CollectionStateContract {
   /** Accessible result name. */
   label: string;

@@ -39,7 +39,7 @@
   interface Props extends DocumentViewerContract {
     /** Custom recovery content when no document matches; receives a clear-and-focus action. */
     empty?: Snippet<[{ clear: () => void }]>;
-    /** Item activation (ADR 0026's sanctioned `onselect`): the document chosen from the list. */
+    /** Item activation: the document chosen from the list. */
     onselect?: (document: DocumentValue, index: number) => void;
     /** Reports the detail mode the reader switched to. */
     onmodechange?: (mode: DocumentMode) => void;
@@ -116,7 +116,7 @@
   aria-label={label}
   class={`@container/document-viewer min-h-0 w-full overflow-hidden rounded-lg border border-muted bg-transparent text-foreground ${className}`.trim()}
 >
-  <!-- Container-first (ADR 0021): the list sits beside the detail once the
+  <!-- Container-first: the list sits beside the detail once the
        viewer itself is 42rem wide, so a narrow pane stacks on any window. -->
   <div data-document-panes class="grid min-h-0 grid-cols-1 @2xl/document-viewer:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
   <div class="min-w-0 border-b border-muted @2xl/document-viewer:border-r">

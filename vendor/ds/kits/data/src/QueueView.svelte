@@ -28,7 +28,7 @@
     class: className,
   }: Props = $props();
   const visual = operationalView();
-  // The title stays; only the slots follow the state (ADR 0056).
+  // The title stays; only the slots follow the state.
   const view = $derived(collectionView(collectionState, slots.length));
 </script>
 

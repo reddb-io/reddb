@@ -13,7 +13,7 @@
       HTMLAnchorAttributes,
       "aria-controls" | "aria-expanded" | "aria-haspopup" | "children" | "class" | "href" | "role"
     > {
-    /** Called with the next open state (ADR 0026's open dialect). */
+    /** Called with the next open state. */
     onopenchange?: (open: boolean) => void;
     /** Optional custom link content. */
     trigger?: Snippet;

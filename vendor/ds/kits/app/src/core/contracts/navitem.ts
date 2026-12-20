@@ -7,7 +7,7 @@ export interface NavItemContract {
 /** Where the item goes. Absent, the item is a <button>. */
     href?: string;
 /**
-     * Is this the current destination (ADR 0026)? `true` announces it as the
+     * Is this the current destination? `true` announces it as the
      * current `page`; a token names what it is current within — `step`
      * inside a wizard, `location` inside a breadcrumb trail. Defaults to false.
      */

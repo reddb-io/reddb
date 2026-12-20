@@ -2,9 +2,10 @@
   import type { SidebarPanelContract } from "../core/contracts/sidebarpanel";
   import { setContext, type Snippet } from "svelte";
   import type { HTMLAttributes } from "svelte/elements";
-  import { Badge, Button, CONTROL_SIZE_CONTEXT, Icon, ScrollArea, StatusIndicator, quietControl } from "@reddb-io/design-system/base";
-  import { panelWidth, resizePanel, sidebarToggleIcon } from "../core/sidebar-panel";
+  import { Badge, Button, CONTROL_SIZE_CONTEXT, Icon, ScrollArea, StatusIndicator, getQuietDefaults, quietControl } from "@reddb-io/design-system/base";
+  import { panelWidth, resizePanel, sidebarPanelSurface, sidebarToggleIcon } from "../core/sidebar-panel";
   import { navigationBadge, navigationMarkerLabel, type NavigationStatus } from "./navigation.behavior";
+  import Toolbar from "./Toolbar.svelte";
   import { sidebarPanel } from "./sidebar-panel.variants";
 
   interface Props extends SidebarPanelContract, Omit<HTMLAttributes<HTMLElement>, keyof SidebarPanelContract | "class" | "title" | "children"> {
@@ -20,21 +21,24 @@
     children?: Snippet;
     /** Optional persistent account or supporting content below the scrolling body. */
     footer?: Snippet;
+    /** Short reading beside the footer commands, such as a result count. */
+    footerStatus?: Snippet;
     /** Extra classes merged onto the panel, including its application-owned height constraint. */
     class?: string;
   }
-  let { title, titleHidden = false, resizable = false, badge, badgeLabel, badgeTone = "neutral", status, headingLevel = 2, backHref, backLabel = "Back", ondismiss, toolbar, actions, controls, children, footer, class: className, ...rest }: Props = $props();
+  let { title, eyebrow, titleHidden = false, size = "md", resizable = false, surface, badge, badgeLabel, badgeTone = "neutral", status, headingLevel = 2, backHref, backLabel = "Back", ondismiss, toolbar, actions, headerItems = [], footerItems = [], moreLabel = "More", controls, children, footer, footerStatus, class: className, ...rest }: Props = $props();
   const contentId = $props.id();
   let collapsed = $state(false);
   let width = $state<number>(panelWidth.initial);
   const resize = resizePanel(next => width = next);
-  const styles = $derived(sidebarPanel({ controlsFirst: titleHidden && !actions && badge === undefined && !status }));
-  // Controls inside a SidebarPanel toolbar, header actions, filters, or footer default to compact `sm` (ADR 0054).
+  const region = getQuietDefaults();
+  const styles = $derived(sidebarPanel({ size, surface: sidebarPanelSurface(surface, region?.theme), controlsFirst: titleHidden && !actions && !headerItems.length && badge === undefined && !status }));
+  // Controls inside a SidebarPanel toolbar, header actions, filters, or footer default to compact `sm`.
   setContext(CONTROL_SIZE_CONTEXT, "sm");
 </script>
 
 {#snippet panel()}
-  <section {...rest} data-sidebar-panel aria-label={navigationMarkerLabel({ badge, badgeLabel, status }, title)} class={styles.root({ class: className })}>
+  <section {...rest} data-sidebar-panel data-size={size} aria-label={navigationMarkerLabel({ badge, badgeLabel, status }, title)} class={styles.root({ class: className })}>
     {#if toolbar || backHref || ondismiss}
       <div data-sidebar-panel-toolbar class={styles.toolbar()}>
         {#if toolbar}{@render toolbar()}
@@ -45,16 +49,34 @@
       </div>
     {/if}
     <div class={styles.header()}>
-      <div class="flex min-w-0 flex-wrap items-center gap-[var(--reddb-spatial-gap-sm)]">
-        <svelte:element this={`h${headingLevel}`} class={titleHidden ? "sr-only" : "m-0 min-w-0 wrap-break-word text-heading"}>{title}</svelte:element>
-        {#if badge !== undefined}<Badge tone={badgeTone} variant="filled" role="img" aria-label={badgeLabel ?? `${badge} notifications`}>{navigationBadge(badge)}</Badge>{/if}
-        {#if status}<StatusIndicator label={status.label} tone={status.tone} showLabel={false} />{/if}
+      <div class={styles.lead()}>
+        <div class="flex min-w-0 flex-wrap items-center gap-[var(--reddb-spatial-gap-sm)]">
+          <svelte:element this={`h${headingLevel}`} data-sidebar-panel-title class={titleHidden ? "sr-only" : styles.title()}>{title}</svelte:element>
+          {#if badge !== undefined}<Badge tone={badgeTone} variant="filled" role="img" aria-label={badgeLabel ?? `${badge} notifications`}>{navigationBadge(badge)}</Badge>{/if}
+          {#if status}<StatusIndicator label={status.label} tone={status.tone} showLabel={false} />{/if}
+        </div>
+        {#if eyebrow && !titleHidden}<p data-sidebar-panel-eyebrow class={styles.eyebrow()}>{eyebrow}</p>{/if}
       </div>
-      {#if actions}<div data-sidebar-panel-actions class={styles.actions()}>{@render actions()}</div>{/if}
+      {#if actions || headerItems.length}
+        <div data-sidebar-panel-actions class={styles.actions()}>
+          {@render actions?.()}
+          {#if headerItems.length}<Toolbar appearance="plain" label={`${title} commands`} items={headerItems} {moreLabel} class={styles.headerTools()} />{/if}
+        </div>
+      {/if}
     </div>
     {#if controls}<div data-sidebar-panel-controls class={styles.controls()}>{@render controls()}</div>{/if}
     <ScrollArea label={`${title} items`} variant="plain" class={styles.body()}>{@render children?.()}</ScrollArea>
-    {#if footer}<div data-sidebar-panel-footer class={styles.footer()}>{@render footer()}</div>{/if}
+    {#if footer || footerStatus || footerItems.length}
+      <div data-sidebar-panel-footer class={styles.footer()}>
+        {#if footerStatus || footerItems.length}
+          <div class={styles.footerRow()}>
+            {#if footerItems.length}<Toolbar appearance="plain" overflow="collapse" label={`${title} tools`} items={footerItems} {moreLabel} class={styles.footerTools()} />{/if}
+            {@render footerStatus?.()}
+          </div>
+        {/if}
+        {@render footer?.()}
+      </div>
+    {/if}
   </section>
 {/snippet}
 
