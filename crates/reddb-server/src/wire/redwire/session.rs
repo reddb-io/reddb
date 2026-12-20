@@ -356,6 +356,7 @@ pub(super) fn execute_with_redwire_context<T>(
 pub(super) enum RedWireExecutionError {
     QueueFull,
     QueueTimeout,
+    TransactionQueueFull,
     Closed,
     Task(tokio::task::JoinError),
 }
@@ -365,6 +366,7 @@ impl RedWireExecutionError {
         match self {
             Self::QueueFull => "execution_queue_full",
             Self::QueueTimeout => "execution_queue_timeout",
+            Self::TransactionQueueFull => "transaction_queue_full",
             Self::Closed => "execution_admission_closed",
             Self::Task(_) => "execution_task_failed",
         }
@@ -377,6 +379,10 @@ impl RedWireExecutionError {
             }
             Self::QueueTimeout => {
                 "execution_queue_timeout: deadline expired while waiting to execute; retryable=true"
+                    .to_string()
+            }
+            Self::TransactionQueueFull => {
+                "transaction_queue_full: transaction admission queue is full; retryable=true"
                     .to_string()
             }
             Self::Closed => {
@@ -469,6 +475,97 @@ where
     // execution behind until the deadline elapses.
     marker.abort();
     result
+}
+
+async fn redwire_pre_auth_permit(
+    runtime: &RedDBRuntime,
+) -> Result<Option<crate::transport::execution_admission::PreAuthPermit>, &'static str> {
+    use crate::transport::execution_admission::ExecutionAdmissionError;
+
+    let admission = runtime.execution_admission();
+    let gate = admission.pre_auth();
+    if !gate.is_enabled() {
+        return Ok(None);
+    }
+    if let Some(permit) = gate.try_acquire() {
+        return Ok(Some(permit));
+    }
+    match tokio::time::timeout(runtime.execution_queue_timeout(), gate.acquire()).await {
+        Ok(Ok(permit)) => Ok(Some(permit)),
+        Ok(Err(ExecutionAdmissionError::QueueFull)) => Err(
+            "pre_auth_storm_shed: too many concurrent authentication handshakes; retryable=true",
+        ),
+        Ok(Err(ExecutionAdmissionError::Closed)) => {
+            Err("execution_admission_closed: pre-auth admission is unavailable")
+        }
+        Err(_) => {
+            gate.record_timeout_shed();
+            Err("pre_auth_storm_shed: deadline expired waiting for authentication handshake slot; retryable=true")
+        }
+    }
+}
+
+async fn redwire_transaction_permit(
+    runtime: &RedDBRuntime,
+) -> Result<Option<crate::transport::execution_admission::TransactionPermit>, RedWireExecutionError>
+{
+    use crate::transport::execution_admission::ExecutionAdmissionError;
+
+    let admission = runtime.execution_admission();
+    let gate = admission.transaction_gate();
+    if !gate.is_enabled() {
+        return Ok(None);
+    }
+    if let Some(permit) = gate.try_acquire() {
+        return Ok(Some(permit));
+    }
+    match tokio::time::timeout(runtime.execution_queue_timeout(), gate.acquire()).await {
+        Ok(Ok(permit)) => Ok(Some(permit)),
+        Ok(Err(ExecutionAdmissionError::QueueFull)) => {
+            Err(RedWireExecutionError::TransactionQueueFull)
+        }
+        Ok(Err(ExecutionAdmissionError::Closed)) => Err(RedWireExecutionError::Closed),
+        Err(_) => {
+            gate.record_timeout_rejection();
+            Err(RedWireExecutionError::TransactionQueueFull)
+        }
+    }
+}
+
+fn redwire_frame_uses_transaction_gate(kind: MessageKind) -> bool {
+    matches!(
+        kind,
+        MessageKind::Query
+            | MessageKind::QueryWithParams
+            | MessageKind::QueryBinary
+            | MessageKind::ExecutePrepared
+            | MessageKind::BulkInsert
+            | MessageKind::TypedInsert
+            | MessageKind::QueuePush
+            | MessageKind::QueueAck
+            | MessageKind::BulkInsertBinary
+            | MessageKind::BulkInsertPrevalidated
+            | MessageKind::BulkStreamRows
+            | MessageKind::BulkStreamCommit
+            | MessageKind::Get
+            | MessageKind::Delete
+    )
+}
+
+fn sync_redwire_txn_permit(
+    runtime: &RedDBRuntime,
+    connection_id: u64,
+    active_txn_permit: &mut Option<crate::transport::execution_admission::TransactionPermit>,
+    stmt_txn_permit: Option<crate::transport::execution_admission::TransactionPermit>,
+) {
+    if runtime.connection_in_transaction(connection_id) {
+        if active_txn_permit.is_none() {
+            *active_txn_permit = stmt_txn_permit;
+        }
+    } else {
+        *active_txn_permit = None;
+        drop(stmt_txn_permit);
+    }
 }
 
 async fn redwire_execution_permit(
@@ -1145,6 +1242,11 @@ where
     // (AC #2/#4) independently of this connection-scoped abort.
     let mut queue_wait_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
     let queue_subs = Arc::new(super::queue_stream::QueueSubscriptionRegistry::new());
+    // Held only while an explicit `BEGIN ... COMMIT/ROLLBACK` block is open;
+    // autocommit statements release their transaction permit immediately on
+    // completion so idle sessions never hold admission slots across socket waits.
+    let mut active_txn_permit: Option<crate::transport::execution_admission::TransactionPermit> =
+        None;
 
     loop {
         while output_stream_tasks.try_join_next().is_some() {}
@@ -1198,6 +1300,22 @@ where
             queue_send(&out_tx, err_frame).await?;
             continue;
         }
+
+        // Acquire transaction-grain admission *before* taking an execution
+        // slot. Sessions already inside an explicit transaction reuse
+        // `active_txn_permit` so active transactions can always finish/COMMIT.
+        let stmt_txn_permit =
+            if redwire_frame_uses_transaction_gate(frame.kind) && active_txn_permit.is_none() {
+                match redwire_transaction_permit(runtime.as_ref()).await {
+                    Ok(permit) => permit,
+                    Err(error) => {
+                        send_execution_error(&out_tx, frame.correlation_id, error).await?;
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
 
         if matches!(
             frame.kind,
@@ -1288,6 +1406,12 @@ where
                         out_tx.send_legacy_response(legacy, corr).await?;
                     }
                 }
+                sync_redwire_txn_permit(
+                    runtime.as_ref(),
+                    connection.id(),
+                    &mut active_txn_permit,
+                    stmt_txn_permit,
+                );
                 continue;
             }
 
@@ -1298,7 +1422,7 @@ where
             // it off Tokio's I/O workers, and install its thread-local
             // security/transaction context on the blocking worker itself.
             let task_runtime = Arc::clone(&runtime);
-            let connection = Arc::clone(&connection);
+            let task_connection = Arc::clone(&connection);
             let statements = std::mem::take(&mut prepared_stmts);
             let browser_login = session.browser_login.clone();
             let result = redwire_spawn_blocking_with_ticket(
@@ -1313,7 +1437,7 @@ where
                     }
                     // A started blocking task cannot be aborted. Retain the
                     // lease until execution ends, even if the session is dropped.
-                    let _connection = connection;
+                    let _connection = task_connection;
                     let response = execute_with_redwire_context(&operation_context, role, || {
                         match frame.kind {
                             MessageKind::Query => QueryResponse::Frame(run_query(
@@ -1393,6 +1517,12 @@ where
                         .await?
                 }
             }
+            sync_redwire_txn_permit(
+                runtime.as_ref(),
+                connection.id(),
+                &mut active_txn_permit,
+                stmt_txn_permit,
+            );
             continue;
         }
 
@@ -2233,6 +2363,12 @@ where
                 queue_send(&out_tx, err_frame).await?;
             }
         }
+        sync_redwire_txn_permit(
+            runtime.as_ref(),
+            connection.id(),
+            &mut active_txn_permit,
+            stmt_txn_permit,
+        );
     }
 }
 
@@ -2290,6 +2426,22 @@ where
                 hello.correlation_id,
                 MessageKind::AuthFail,
                 build_auth_fail_payload(&e),
+            )?);
+            let _ = stream.write_all(&fail).await;
+            return Ok(None);
+        }
+    };
+
+    // Acquire a bounded pre-auth handshake slot before running SCRAM/PBKDF2,
+    // Bearer/Argon2, or OAuth validation so reconnect storms shed cleanly
+    // before starving live authenticated sessions. Released on return.
+    let _pre_auth_permit = match redwire_pre_auth_permit(runtime).await {
+        Ok(permit) => permit,
+        Err(message) => {
+            let fail = encode_frame(&reply_frame_or_io_error(
+                hello.correlation_id,
+                MessageKind::AuthFail,
+                build_auth_fail_payload(message),
             )?);
             let _ = stream.write_all(&fail).await;
             return Ok(None);
@@ -4758,6 +4910,213 @@ mod tests {
             b"INSERT INTO items (id) VALUES (1)".to_vec(),
         );
         assert!(!redwire_is_fast_point_select(&insert_q));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn redwire_wires_pre_auth_and_transaction_admission_gate_with_rollback() {
+        let runtime = Arc::new(RedDBRuntime::in_memory().expect("in-memory runtime"));
+        runtime.set_execution_admission_gate_disabled(false);
+        runtime.configure_transaction_admission(1, 0, 2);
+        runtime.configure_pre_auth_admission(1, 0);
+
+        let hello_frame = |cid: u64, name: &str| {
+            reddb_wire::redwire::build_client_hello_frame(cid, ["anonymous"], 0, Some(name))
+                .expect("build hello frame")
+        };
+        let auth_resp_frame = |cid: u64| {
+            reddb_wire::redwire::build_auth_response_frame(cid, b"{}".to_vec())
+                .expect("build auth response frame")
+        };
+
+        // 1. Pre-auth storm shield: hold the single pre-auth slot and confirm a
+        //    new RedWire handshake sheds cleanly with `AuthFail(pre_auth_storm_shed)`.
+        let held_pre = runtime
+            .execution_admission()
+            .pre_auth()
+            .acquire()
+            .await
+            .expect("hold pre-auth slot");
+        {
+            let (server_io, mut storm_client) = tokio::io::duplex(16 * 1024);
+            let rt_clone = Arc::clone(&runtime);
+            let task =
+                tokio::spawn(async move { handle_session(server_io, rt_clone, None, None).await });
+            storm_client.write_all(&[1u8]).await.expect("minor");
+            storm_client
+                .write_all(&encode_frame(&hello_frame(99, "storm")))
+                .await
+                .expect("hello");
+            let reply = read_frame_async(&mut storm_client)
+                .await
+                .expect("auth fail frame");
+            assert_eq!(reply.kind, MessageKind::AuthFail);
+            assert_eq!(reply.correlation_id, 99);
+            let msg = String::from_utf8_lossy(&reply.payload);
+            assert!(
+                msg.contains("pre_auth_storm_shed"),
+                "shed handshake must report pre_auth_storm_shed: {msg}"
+            );
+            let _ = task.await;
+        }
+        assert_eq!(
+            runtime
+                .execution_admission()
+                .pre_auth()
+                .snapshot()
+                .shed_total,
+            1
+        );
+        drop(held_pre);
+
+        // 2. Normal RedWire handshake admits + releases PreAuthAdmission cleanly.
+        let (server_io, mut client) = tokio::io::duplex(64 * 1024);
+        let rt_clone = Arc::clone(&runtime);
+        let task =
+            tokio::spawn(async move { handle_session(server_io, rt_clone, None, None).await });
+        client.write_all(&[1u8]).await.expect("minor");
+        client
+            .write_all(&encode_frame(&hello_frame(1, "client")))
+            .await
+            .expect("hello");
+        assert_eq!(
+            read_frame_async(&mut client).await.expect("hello ack").kind,
+            MessageKind::HelloAck
+        );
+        client
+            .write_all(&encode_frame(&auth_resp_frame(2)))
+            .await
+            .expect("auth resp");
+        assert_eq!(
+            read_frame_async(&mut client).await.expect("auth ok").kind,
+            MessageKind::AuthOk
+        );
+        let pre_snap = runtime.execution_admission().pre_auth().snapshot();
+        assert_eq!(pre_snap.admitted_total, 2); // held_pre + normal handshake
+        assert_eq!(pre_snap.active, 0);
+
+        // 3. Autocommit Query acquires and immediately releases TransactionPermit.
+        client
+            .write_all(&encode_frame(&Frame::new(
+                MessageKind::Query,
+                10,
+                b"SELECT 1 AS ok".to_vec(),
+            )))
+            .await
+            .expect("select 1");
+        let q1 = read_frame_async(&mut client).await.expect("q1");
+        assert_eq!(q1.kind, MessageKind::Result);
+        let txn_snap = runtime.execution_admission().transaction_gate().snapshot();
+        assert_eq!(txn_snap.admitted_total, 1);
+        assert_eq!(txn_snap.active, 0);
+
+        // 4. Explicit BEGIN -> SELECT -> COMMIT reuses single permit under
+        //    active_max=1, queued_max=0 without deadlock and drops on COMMIT.
+        client
+            .write_all(&encode_frame(&Frame::new(
+                MessageKind::Query,
+                11,
+                b"BEGIN".to_vec(),
+            )))
+            .await
+            .expect("begin");
+        assert_eq!(
+            read_frame_async(&mut client).await.expect("begin res").kind,
+            MessageKind::Result
+        );
+        assert_eq!(
+            runtime
+                .execution_admission()
+                .transaction_gate()
+                .snapshot()
+                .active,
+            1
+        );
+
+        client
+            .write_all(&encode_frame(&Frame::new(
+                MessageKind::Query,
+                12,
+                b"SELECT 2 AS in_tx".to_vec(),
+            )))
+            .await
+            .expect("select 2");
+        assert_eq!(
+            read_frame_async(&mut client).await.expect("q2").kind,
+            MessageKind::Result
+        );
+
+        client
+            .write_all(&encode_frame(&Frame::new(
+                MessageKind::Query,
+                13,
+                b"COMMIT".to_vec(),
+            )))
+            .await
+            .expect("commit");
+        assert_eq!(
+            read_frame_async(&mut client)
+                .await
+                .expect("commit res")
+                .kind,
+            MessageKind::Result
+        );
+        let txn_after_commit = runtime.execution_admission().transaction_gate().snapshot();
+        assert_eq!(txn_after_commit.active, 0);
+        assert_eq!(txn_after_commit.admitted_total, 2);
+
+        // 5. Saturated gate rejects idle Query with `transaction_queue_full`,
+        //    then rollback switch bypasses cleanly.
+        let held_txn = runtime
+            .execution_admission()
+            .transaction_gate()
+            .acquire()
+            .await
+            .expect("saturate txn gate");
+        client
+            .write_all(&encode_frame(&Frame::new(
+                MessageKind::Query,
+                14,
+                b"SELECT 3 AS sat".to_vec(),
+            )))
+            .await
+            .expect("select 3");
+        let sat = read_frame_async(&mut client).await.expect("sat err");
+        assert_eq!(sat.kind, MessageKind::Error);
+        let err_text = String::from_utf8_lossy(&sat.payload);
+        assert!(
+            err_text.contains("transaction_queue_full"),
+            "saturated RedWire query must report transaction_queue_full: {err_text}"
+        );
+        assert_eq!(
+            runtime
+                .execution_admission()
+                .transaction_gate()
+                .snapshot()
+                .rejected_total,
+            1
+        );
+
+        runtime.set_execution_admission_gate_disabled(true);
+        client
+            .write_all(&encode_frame(&Frame::new(
+                MessageKind::Query,
+                15,
+                b"SELECT 4 AS bypassed".to_vec(),
+            )))
+            .await
+            .expect("select 4");
+        assert_eq!(
+            read_frame_async(&mut client).await.expect("q4").kind,
+            MessageKind::Result
+        );
+
+        drop(held_txn);
+        client
+            .write_all(&encode_frame(&Frame::new(MessageKind::Bye, 16, Vec::new())))
+            .await
+            .expect("bye");
+        let _ = read_frame_async(&mut client).await;
+        task.await.expect("session join").expect("session ok");
     }
 }
 

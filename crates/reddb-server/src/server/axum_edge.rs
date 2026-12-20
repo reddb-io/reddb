@@ -47,10 +47,13 @@ use super::transport::{
 use super::RedDBServer;
 use crate::runtime::node_load_telemetry::ConnectionTransport;
 use crate::transport::execution_admission::{
-    ExecutionAdmissionError, ExecutionPermit, Registration,
+    ExecutionAdmissionError, ExecutionPermit, PreAuthPermit, Registration, TransactionPermit,
 };
 use crate::transport::ingress_connection::IngressConnection;
-use crate::transport::overload::{problem_json, OverloadReason, OverloadSnapshot};
+use crate::transport::overload::{
+    problem_json, render_pre_auth_overload_problem, render_transaction_overload_problem,
+    OverloadReason, OverloadSnapshot,
+};
 
 /// Bounded buffer between the sync streaming producer (running on the
 /// `spawn_blocking` pool) and the async hyper body. Small enough to apply
@@ -322,13 +325,43 @@ impl RedDBServer {
                 _connection: telemetry.accept(ConnectionTransport::Https),
             };
             let telemetry = Arc::clone(telemetry);
+            let pre_auth = self.execution_admission.pre_auth().clone();
             tokio::spawn(async move {
+                let pre_auth_permit = match tokio::time::timeout(
+                    TLS_HANDSHAKE_TIMEOUT,
+                    pre_auth.acquire_if_enabled(),
+                )
+                .await
+                {
+                    Ok(Ok(permit)) => permit,
+                    Ok(Err(_)) => {
+                        telemetry.reject(ConnectionTransport::Https);
+                        tracing::warn!(
+                            target: "reddb::http_tls",
+                            "TLS handshake shed by pre-auth admission shield"
+                        );
+                        return;
+                    }
+                    Err(_elapsed) => {
+                        pre_auth.record_timeout_shed();
+                        telemetry.reject(ConnectionTransport::Https);
+                        tracing::warn!(
+                            target: "reddb::http_tls",
+                            timeout_secs = TLS_HANDSHAKE_TIMEOUT.as_secs(),
+                            "TLS pre-auth admission timed out"
+                        );
+                        return;
+                    }
+                };
                 // A peer that opens a socket and then stalls mid-handshake
                 // used to pin this task forever: `accept` has no deadline of
                 // its own, and nothing downstream had started yet, so no
                 // request timeout or in-flight cap applied.
                 let accepted =
                     tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await;
+                // Release pre-auth slot immediately after handshake completes;
+                // never hold it across keep-alive requests on the TLS stream.
+                drop(pre_auth_permit);
                 match accepted {
                     Ok(Ok(tls_stream)) => {
                         let io = TokioIo::new(tls_stream);
@@ -502,6 +535,56 @@ impl RedDBServer {
         is_health_request: bool,
         started: Instant,
     ) -> Response {
+        let is_admin_bypass_request = is_health_request
+            || request.path == "/metrics"
+            || request.path.starts_with("/admin/")
+            || request.path.starts_with("/v1/_admin/");
+        let is_login_request = super::handlers_auth::is_password_login_path(&request.path);
+
+        // Acquire pre-auth or transaction-grain admission permits *before*
+        // taking a blocking execution slot so queued callers wait cheaply on
+        // the async FIFO gate instead of pinning engine worker threads.
+        let mut pre_auth_permit: Option<PreAuthPermit> = None;
+        let mut txn_permit: Option<TransactionPermit> = None;
+        if is_admin_bypass_request {
+            // Health probes and `/metrics` use the reserved admin bypass pool
+            // so saturated tenant queues never starve liveness or scraping.
+            txn_permit = self
+                .execution_admission
+                .transaction_gate()
+                .try_acquire_admin_bypass_if_enabled()
+                .ok()
+                .flatten();
+        } else if is_login_request {
+            let remaining = self.handler_timeout.saturating_sub(started.elapsed());
+            let gate = self.execution_admission.pre_auth();
+            match tokio::time::timeout(remaining, gate.acquire_if_enabled()).await {
+                Ok(Ok(p)) => pre_auth_permit = p,
+                Ok(Err(ExecutionAdmissionError::QueueFull)) => {
+                    return self.reject_pre_auth_storm(transport);
+                }
+                Ok(Err(ExecutionAdmissionError::Closed)) => return internal_error_response(),
+                Err(_) => {
+                    gate.record_timeout_shed();
+                    return self.reject_pre_auth_storm(transport);
+                }
+            }
+        } else {
+            let remaining = self.handler_timeout.saturating_sub(started.elapsed());
+            let gate = self.execution_admission.transaction_gate();
+            match tokio::time::timeout(remaining, gate.acquire_if_enabled()).await {
+                Ok(Ok(p)) => txn_permit = p,
+                Ok(Err(ExecutionAdmissionError::QueueFull)) => {
+                    return self.reject_transaction_gate(transport, false);
+                }
+                Ok(Err(ExecutionAdmissionError::Closed)) => return internal_error_response(),
+                Err(_) => {
+                    gate.record_timeout_rejection();
+                    return self.reject_transaction_gate(transport, true);
+                }
+            }
+        }
+
         let latency_sensitive = self.request_uses_latency_reserve(&request);
         let pool = if is_health_request {
             None
@@ -549,6 +632,8 @@ impl RedDBServer {
             // as long as the request is in flight.
             let _permit = permit;
             let _principal_permit = principal_permit;
+            let _txn_permit = txn_permit;
+            let _pre_auth_permit = pre_auth_permit;
             let _execution_permit = execution_permit;
             // Test-only hook (shared with the retired sync path): a slow
             // injection keeps the request in flight while it sleeps, so an
@@ -632,6 +717,45 @@ impl RedDBServer {
         }
     }
 
+    fn reject_transaction_gate(&self, transport: HttpTransport, timed_out: bool) -> Response {
+        let metric = if timed_out {
+            HttpRejectReason::ExecutionQueueTimeout
+        } else {
+            HttpRejectReason::ExecutionQueueFull
+        };
+        self.http_metrics.record_reject(transport, metric);
+        let body = render_transaction_overload_problem(
+            self.execution_admission.transaction_gate().snapshot(),
+            self.retry_after_secs,
+        );
+        self.overload_503_response(body, true)
+    }
+
+    fn reject_pre_auth_storm(&self, transport: HttpTransport) -> Response {
+        self.http_metrics
+            .record_reject(transport, HttpRejectReason::ExecutionQueueFull);
+        let body = render_pre_auth_overload_problem(
+            self.execution_admission.pre_auth().snapshot(),
+            self.retry_after_secs,
+        );
+        self.overload_503_response(body, true)
+    }
+
+    fn overload_503_response(&self, body: String, include_retry_after: bool) -> Response {
+        let mut builder = Response::builder()
+            .status(503)
+            .header(http::header::CONTENT_TYPE, "application/json");
+        if include_retry_after {
+            builder = builder.header(http::header::RETRY_AFTER, self.retry_after_secs.to_string());
+        }
+        for (name, value) in cors_header_pairs() {
+            builder = builder.header(name, value);
+        }
+        builder
+            .body(Body::from(body))
+            .unwrap_or_else(|_| internal_error_response())
+    }
+
     fn reject_buffered_queue(&self, transport: HttpTransport, timed_out: bool) -> Response {
         let (metric, reason) = if timed_out {
             (
@@ -668,7 +792,23 @@ impl RedDBServer {
         transport: HttpTransport,
         started: Instant,
     ) -> Response {
-        let execution_permit = if self.streaming_request_uses_execution_admission(&request) {
+        let (txn_permit, execution_permit) = if self
+            .streaming_request_uses_execution_admission(&request)
+        {
+            let remaining = self.handler_timeout.saturating_sub(started.elapsed());
+            let txn_gate = self.execution_admission.transaction_gate();
+            let txn_permit =
+                match tokio::time::timeout(remaining, txn_gate.acquire_if_enabled()).await {
+                    Ok(Ok(p)) => p,
+                    Ok(Err(ExecutionAdmissionError::QueueFull)) => {
+                        return self.reject_transaction_gate(transport, false);
+                    }
+                    Ok(Err(ExecutionAdmissionError::Closed)) => return internal_error_response(),
+                    Err(_) => {
+                        txn_gate.record_timeout_rejection();
+                        return self.reject_transaction_gate(transport, true);
+                    }
+                };
             let remaining = self.handler_timeout.saturating_sub(started.elapsed());
             let latency_sensitive = self.request_uses_latency_reserve(&request);
             let acquire = self
@@ -681,6 +821,7 @@ impl RedDBServer {
                     execution_permit
                 }
                 Ok(Err(ExecutionAdmissionError::QueueFull)) => {
+                    drop(txn_permit);
                     self.http_metrics
                         .record_reject(transport, HttpRejectReason::ExecutionQueueFull);
                     let limit = self
@@ -699,6 +840,7 @@ impl RedDBServer {
                 }
                 Ok(Err(ExecutionAdmissionError::Closed)) => return internal_error_response(),
                 Err(_) => {
+                    drop(txn_permit);
                     self.http_metrics
                         .record_reject(transport, HttpRejectReason::ExecutionQueueTimeout);
                     let limit = self
@@ -716,18 +858,19 @@ impl RedDBServer {
                     );
                 }
             };
-            Some(permit)
+            (txn_permit, Some(permit))
         } else {
-            None
+            (None, None)
         };
         let (head_tx, head_rx) = oneshot::channel::<EdgeStreamResponse>();
         let server = self.clone();
         tokio::task::spawn_blocking(move || {
             // Connection/principal permits cover the whole stream. The
-            // execution permit is released by the handler as soon as engine
-            // work ends, before a slow client drains the materialised rows.
+            // execution and transaction permits are released once engine work
+            // finishes, never across idle keep-alive sockets.
             let _permit = permit;
             let _principal_permit = principal_permit;
+            let _txn_permit = txn_permit;
             let mut sink = StreamSink::new(head_tx);
             // Errors here are connection-level (client gone / broken
             // pipe); the sync handler already wrote what it could.
@@ -1862,5 +2005,198 @@ mod tests {
             "HTTP/HTTPS edge sockets must enable TCP_NODELAY"
         );
         let _client_stream = connect.await.expect("join client");
+    }
+
+    fn parse_prom_u64(metrics: &str, name: &str) -> u64 {
+        let prefix = format!("{name} ");
+        let line = metrics
+            .lines()
+            .find(|line| line.starts_with(&prefix))
+            .unwrap_or_else(|| panic!("missing metric `{name}` in /metrics:\n{metrics}"));
+        line[prefix.len()..]
+            .trim()
+            .parse::<u64>()
+            .unwrap_or_else(|err| panic!("invalid u64 for `{name}` in `{line}`: {err}"))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn http_query_wires_execution_admission_gate_admin_bypass_metrics_and_rollback() {
+        let server = Arc::new(RedDBServer::new(
+            crate::runtime::RedDBRuntime::in_memory().unwrap(),
+        ));
+        // Ensure clean enabled state even if caller shell had env set.
+        server.runtime.set_execution_admission_gate_disabled(false);
+
+        let query_req = || {
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/query")
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"query":"SELECT 1 AS admitted_ok"}"#))
+                .unwrap()
+        };
+        let get_req = |uri: &str| {
+            axum::http::Request::builder()
+                .method("GET")
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap()
+        };
+
+        // 1. Live HTTP POST /query passes through TransactionAdmissionGate and
+        //    releases its permit immediately upon completion (zero idle leak).
+        let resp = server
+            .handle_edge_request(query_req(), HttpTransport::Http)
+            .await;
+        assert_eq!(resp.status(), 200);
+
+        let metrics_resp = server
+            .handle_edge_request(get_req("/metrics"), HttpTransport::Http)
+            .await;
+        assert_eq!(metrics_resp.status(), 200);
+        let metrics_bytes = axum::body::to_bytes(metrics_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let metrics_text = String::from_utf8(metrics_bytes.to_vec()).unwrap();
+        assert_eq!(
+            parse_prom_u64(&metrics_text, "reddb_execution_admission_gate_enabled"),
+            1
+        );
+        assert!(
+            parse_prom_u64(&metrics_text, "reddb_execution_admission_admitted_total") >= 1,
+            "live HTTP /query must increment reddb_execution_admission_admitted_total"
+        );
+        assert!(
+            parse_prom_u64(&metrics_text, "reddb_admission_txn_admitted_total") >= 1,
+            "live HTTP /query must increment reddb_admission_txn_admitted_total"
+        );
+        // Zero permit held once request finishes.
+        assert_eq!(
+            server
+                .execution_admission
+                .transaction_gate()
+                .snapshot()
+                .active,
+            0
+        );
+
+        // 2. Low cap saturation (active_max=1, queued_max=0, admin_reserve=2):
+        //    hold the single tenant permit -> POST /query sheds with 503
+        //    `transaction_queue_full`, while GET /health and GET /metrics still
+        //    succeed via reserved admin bypass!
+        server.runtime.configure_transaction_admission(1, 0, 2);
+        let held_tenant = server
+            .execution_admission
+            .transaction_gate()
+            .acquire()
+            .await
+            .expect("hold single tenant slot");
+        assert_eq!(
+            server
+                .execution_admission
+                .transaction_gate()
+                .snapshot()
+                .active,
+            1
+        );
+
+        let rejected = server
+            .handle_edge_request(query_req(), HttpTransport::Http)
+            .await;
+        assert_eq!(rejected.status(), 503);
+        let rej_bytes = axum::body::to_bytes(rejected.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let rej_text = String::from_utf8(rej_bytes.to_vec()).unwrap();
+        assert!(
+            rej_text.contains("transaction_queue_full"),
+            "503 body must carry transaction_queue_full: {rej_text}"
+        );
+
+        let health_ok = server
+            .handle_edge_request(get_req("/health"), HttpTransport::Http)
+            .await;
+        assert_eq!(
+            health_ok.status(),
+            200,
+            "/health must bypass saturated tenant transaction gate via admin reserve"
+        );
+
+        let sat_metrics_resp = server
+            .handle_edge_request(get_req("/metrics"), HttpTransport::Http)
+            .await;
+        assert_eq!(sat_metrics_resp.status(), 200);
+        let sat_metrics_bytes = axum::body::to_bytes(sat_metrics_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let sat_metrics_text = String::from_utf8(sat_metrics_bytes.to_vec()).unwrap();
+        assert!(
+            parse_prom_u64(&sat_metrics_text, "reddb_execution_admission_inflight") >= 1,
+            "inflight must reflect held tenant permit"
+        );
+        assert!(
+            parse_prom_u64(
+                &sat_metrics_text,
+                "reddb_execution_admission_rejected_total"
+            ) >= 1,
+            "saturated POST /query must increment reddb_execution_admission_rejected_total"
+        );
+        assert!(
+            parse_prom_u64(&sat_metrics_text, "reddb_admission_txn_rejected_total") >= 1,
+            "saturated POST /query must increment reddb_admission_txn_rejected_total"
+        );
+
+        // 3. Rollback switch bypass (`REDDB_DISABLE_EXECUTION_ADMISSION_GATE=1`):
+        //    even while the single tenant permit is still held, POST /query
+        //    bypasses the gate cleanly and `/metrics` reports gate_enabled=0.
+        let before_admitted = server
+            .execution_admission
+            .transaction_gate()
+            .snapshot()
+            .admitted_total;
+        let before_rejected = server
+            .execution_admission
+            .transaction_gate()
+            .snapshot()
+            .rejected_total;
+        server.runtime.set_execution_admission_gate_disabled(true);
+
+        let bypassed = server
+            .handle_edge_request(query_req(), HttpTransport::Http)
+            .await;
+        assert_eq!(
+            bypassed.status(),
+            200,
+            "rollback switch must cleanly bypass saturated transaction gate"
+        );
+        let after_snap = server.execution_admission.transaction_gate().snapshot();
+        assert_eq!(after_snap.admitted_total, before_admitted);
+        assert_eq!(after_snap.rejected_total, before_rejected);
+
+        let bypass_metrics_resp = server
+            .handle_edge_request(get_req("/metrics"), HttpTransport::Http)
+            .await;
+        let bypass_metrics_bytes =
+            axum::body::to_bytes(bypass_metrics_resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+        let bypass_metrics_text = String::from_utf8(bypass_metrics_bytes.to_vec()).unwrap();
+        assert_eq!(
+            parse_prom_u64(
+                &bypass_metrics_text,
+                "reddb_execution_admission_gate_enabled"
+            ),
+            0
+        );
+
+        drop(held_tenant);
+        assert_eq!(
+            server
+                .execution_admission
+                .transaction_gate()
+                .snapshot()
+                .active,
+            0
+        );
     }
 }

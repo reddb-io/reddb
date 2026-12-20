@@ -1783,6 +1783,32 @@ impl RedDBRuntime {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn configure_transaction_admission(
+        &self,
+        active_max: usize,
+        queued_max: usize,
+        admin_reserve: usize,
+    ) {
+        self.execution_admission().transaction_gate().reconfigure(
+            active_max,
+            queued_max,
+            admin_reserve,
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn configure_pre_auth_admission(&self, active_max: usize, queued_max: usize) {
+        self.execution_admission()
+            .pre_auth()
+            .reconfigure(active_max, queued_max);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_execution_admission_gate_disabled(&self, disabled: bool) {
+        self.execution_admission().set_gate_disabled(disabled);
+    }
+
     /// Attach a live sharded cluster coordinator to this runtime (Phase C).
     #[cfg(not(target_family = "wasm"))]
     pub fn attach_cluster_coordinator(

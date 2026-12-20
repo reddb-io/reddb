@@ -6,12 +6,35 @@
 //! server-transport boundary, not an engine primitive.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
+
+/// Independent rollback switch (`v1.62.12`) for the transport-wired
+/// transaction-grain and pre-auth admission gates. Defaults to enabled (`false`);
+/// setting `REDDB_DISABLE_EXECUTION_ADMISSION_GATE=1|true|yes|on` bypasses both
+/// gates cleanly with a single relaxed atomic load on the hot path.
+pub const DISABLE_EXECUTION_ADMISSION_GATE_ENV: &str = "REDDB_DISABLE_EXECUTION_ADMISSION_GATE";
+
+#[inline]
+pub(crate) fn parse_gate_disabled_flag(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+/// Returns `true` when `REDDB_DISABLE_EXECUTION_ADMISSION_GATE` is explicitly
+/// set to a truthy value (`1`, `true`, `yes`, `on`).
+pub fn execution_admission_gate_disabled() -> bool {
+    std::env::var(DISABLE_EXECUTION_ADMISSION_GATE_ENV)
+        .map(|raw| parse_gate_disabled_flag(&raw))
+        .unwrap_or(false)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExecutionAdmissionError {
@@ -50,21 +73,27 @@ pub struct AdmissionShieldSnapshot {
     pub pre_auth: PreAuthAdmissionSnapshot,
 }
 
+const WAITER_BIT: u64 = 1u64 << 32;
+const ACTIVE_MASK: u64 = 0xFFFF_FFFF;
+
 struct TxnGateInner {
-    active_max: usize,
-    queued_max: usize,
-    admin_reserve: usize,
+    active_max: AtomicUsize,
+    queued_max: AtomicUsize,
+    admin_reserve: AtomicUsize,
+    disabled: AtomicBool,
+    /// Packed `(waiters: u32 << 32) | (active: u32)` for lock-free uncontended
+    /// fast-path acquire & drop (zero mutex contention on happy path).
+    fast_state: AtomicU64,
+    admin_active: AtomicUsize,
+    admitted_total: AtomicU64,
+    rejected_total: AtomicU64,
     state: Mutex<TxnGateState>,
 }
 
 #[derive(Default)]
 struct TxnGateState {
-    active: usize,
-    admin_active: usize,
     next_id: u64,
     waiting: VecDeque<TxnWaiter>,
-    admitted_total: u64,
-    rejected_total: u64,
 }
 
 struct TxnWaiter {
@@ -73,13 +102,17 @@ struct TxnWaiter {
     tx: oneshot::Sender<TransactionPermit>,
 }
 
-/// FIFO transaction-grain admission gate (`Wave 5F-C`).
+/// FIFO transaction-grain admission gate (`Wave 5F-C` / `v1.62.12` wired).
 ///
 /// Acquires one permit at transaction start (*before* MVCC snapshot or row/table
 /// lock acquisition) and holds it until commit/rollback/disconnect so active
 /// transactions can never deadlock behind newly arriving transactions waiting
 /// on their locks. Dedicated `admin_reserve` slots guarantee health probes,
 /// supervisors, and emergency operator queries bypass saturated tenant queues.
+///
+/// The uncontended fast path (`queued == 0 && active < active_max`) is 100%
+/// lock-free via a packed `AtomicU64`, touching the mutex only when queueing or
+/// waking FIFO waiters.
 #[derive(Clone)]
 pub struct TransactionAdmissionGate {
     inner: Arc<TxnGateInner>,
@@ -95,6 +128,7 @@ impl std::fmt::Debug for TransactionAdmissionGate {
             .field("queued_max", &snap.queued_max)
             .field("admin_active", &snap.admin_active)
             .field("admin_reserve", &snap.admin_reserve)
+            .field("enabled", &self.is_enabled())
             .finish()
     }
 }
@@ -105,6 +139,7 @@ impl std::fmt::Debug for TransactionAdmissionGate {
 pub struct TransactionPermit {
     gate: TransactionAdmissionGate,
     admin_bypass: bool,
+    armed: bool,
     wait: Duration,
 }
 
@@ -120,16 +155,41 @@ impl TransactionPermit {
     pub fn is_admin_bypass(&self) -> bool {
         self.admin_bypass
     }
+
+    #[inline]
+    fn disarm_drop(&mut self) {
+        self.armed = false;
+    }
 }
 
 impl Drop for TransactionPermit {
     fn drop(&mut self) {
-        let mut state = self.gate.inner.state.lock();
-        if self.admin_bypass {
-            state.admin_active = state.admin_active.saturating_sub(1);
+        if !self.armed {
             return;
         }
-        state.active = state.active.saturating_sub(1);
+        if self.admin_bypass {
+            self.gate.inner.admin_active.fetch_sub(1, Ordering::Release);
+            return;
+        }
+        loop {
+            let cur = self.gate.inner.fast_state.load(Ordering::Acquire);
+            let waiters = cur >> 32;
+            if waiters > 0 {
+                break;
+            }
+            debug_assert!((cur & ACTIVE_MASK) > 0);
+            if self
+                .gate
+                .inner
+                .fast_state
+                .compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return;
+            }
+        }
+        let state = self.gate.inner.state.lock();
+        self.gate.inner.fast_state.fetch_sub(1, Ordering::AcqRel);
         self.gate.wake_next_fifo(state);
     }
 }
@@ -153,6 +213,10 @@ impl Drop for TxnWaiterGuard {
         let mut state = self.gate.inner.state.lock();
         if let Some(pos) = state.waiting.iter().position(|w| w.id == id) {
             let removed = state.waiting.remove(pos);
+            self.gate
+                .inner
+                .fast_state
+                .fetch_sub(WAITER_BIT, Ordering::AcqRel);
             drop(state);
             drop(removed);
         }
@@ -163,11 +227,30 @@ impl TransactionAdmissionGate {
     /// Construct a transaction-grain gate with explicit tenant active/queue
     /// bounds and a dedicated admin/health bypass reserve.
     pub fn new(active_max: usize, queued_max: usize, admin_reserve: usize) -> Self {
+        Self::with_disabled(
+            active_max,
+            queued_max,
+            admin_reserve,
+            execution_admission_gate_disabled(),
+        )
+    }
+
+    pub(crate) fn with_disabled(
+        active_max: usize,
+        queued_max: usize,
+        admin_reserve: usize,
+        disabled: bool,
+    ) -> Self {
         Self {
             inner: Arc::new(TxnGateInner {
-                active_max: active_max.max(1),
-                queued_max,
-                admin_reserve: admin_reserve.max(1),
+                active_max: AtomicUsize::new(active_max.max(1)),
+                queued_max: AtomicUsize::new(queued_max),
+                admin_reserve: AtomicUsize::new(admin_reserve.max(1)),
+                disabled: AtomicBool::new(disabled),
+                fast_state: AtomicU64::new(0),
+                admin_active: AtomicUsize::new(0),
+                admitted_total: AtomicU64::new(0),
+                rejected_total: AtomicU64::new(0),
                 state: Mutex::default(),
             }),
         }
@@ -178,43 +261,139 @@ impl TransactionAdmissionGate {
     pub(crate) fn from_tuning_plan(plan: &crate::utils::AutoTuningPlan) -> Self {
         let active_max = plan.io_execution_workers.clamp(8, 128);
         let queued_max = plan.http_max_handlers.saturating_mul(2).clamp(32, 1024);
-        let admin_reserve = (plan.tokio_workers / 2).clamp(2, 8);
+        let admin_reserve = (plan.tokio_workers / 2).clamp(4, 8);
         Self::new(active_max, queued_max, admin_reserve)
     }
 
-    /// Non-blocking attempt to acquire a tenant transaction permit.
+    /// Returns `true` when the gate is active (not bypassed via rollback env).
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        !self.inner.disabled.load(Ordering::Relaxed)
+    }
+
+    /// Enable or disable gate enforcement live (used by tests verifying the
+    /// `REDDB_DISABLE_EXECUTION_ADMISSION_GATE` rollback path without mutating
+    /// process-global environment variables).
+    pub(crate) fn set_disabled(&self, disabled: bool) {
+        self.inner.disabled.store(disabled, Ordering::Release);
+    }
+
+    /// Reconfigure tenant/queue/admin bounds live (waking FIFO waiters if
+    /// capacity increased).
+    pub(crate) fn reconfigure(&self, active_max: usize, queued_max: usize, admin_reserve: usize) {
+        let state = self.inner.state.lock();
+        self.inner
+            .active_max
+            .store(active_max.max(1), Ordering::Release);
+        self.inner.queued_max.store(queued_max, Ordering::Release);
+        self.inner
+            .admin_reserve
+            .store(admin_reserve.max(1), Ordering::Release);
+        self.wake_next_fifo(state);
+    }
+
+    /// Record a rejection caused by a caller-side admission wait timeout.
+    pub(crate) fn record_timeout_rejection(&self) {
+        self.inner.rejected_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Non-blocking attempt to acquire a tenant transaction permit (lock-free).
     pub fn try_acquire(&self) -> Option<TransactionPermit> {
-        let mut state = self.inner.state.lock();
-        if state.active >= self.inner.active_max || !state.waiting.is_empty() {
-            return None;
+        let active_max = self.inner.active_max.load(Ordering::Acquire);
+        loop {
+            let cur = self.inner.fast_state.load(Ordering::Acquire);
+            let active = (cur & ACTIVE_MASK) as usize;
+            let waiters = cur >> 32;
+            if waiters != 0 || active >= active_max {
+                return None;
+            }
+            if self
+                .inner
+                .fast_state
+                .compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                self.inner.admitted_total.fetch_add(1, Ordering::Relaxed);
+                return Some(TransactionPermit {
+                    gate: self.clone(),
+                    admin_bypass: false,
+                    armed: true,
+                    wait: Duration::ZERO,
+                });
+            }
         }
-        state.active += 1;
-        state.admitted_total = state.admitted_total.saturating_add(1);
-        Some(TransactionPermit {
-            gate: self.clone(),
-            admin_bypass: false,
-            wait: Duration::ZERO,
-        })
+    }
+
+    /// Acquire a tenant transaction permit when enabled, or return `Ok(None)`
+    /// immediately with zero contention when bypassed via
+    /// `REDDB_DISABLE_EXECUTION_ADMISSION_GATE=1`.
+    pub async fn acquire_if_enabled(
+        &self,
+    ) -> Result<Option<TransactionPermit>, ExecutionAdmissionError> {
+        if !self.is_enabled() {
+            return Ok(None);
+        }
+        self.acquire().await.map(Some)
     }
 
     /// Acquire a tenant transaction permit in strict FIFO order. Rejects
     /// immediately with [`ExecutionAdmissionError::QueueFull`] when the bounded
     /// queue is saturated.
     pub async fn acquire(&self) -> Result<TransactionPermit, ExecutionAdmissionError> {
+        if let Some(permit) = self.try_acquire() {
+            return Ok(permit);
+        }
         let (rx, mut guard) = {
             let mut state = self.inner.state.lock();
-            if state.active < self.inner.active_max && state.waiting.is_empty() {
-                state.active += 1;
-                state.admitted_total = state.admitted_total.saturating_add(1);
+            let active_max = self.inner.active_max.load(Ordering::Acquire);
+            if state.waiting.is_empty() {
+                loop {
+                    let cur = self.inner.fast_state.load(Ordering::Acquire);
+                    let active = (cur & ACTIVE_MASK) as usize;
+                    if active >= active_max {
+                        break;
+                    }
+                    if self
+                        .inner
+                        .fast_state
+                        .compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        self.inner.admitted_total.fetch_add(1, Ordering::Relaxed);
+                        return Ok(TransactionPermit {
+                            gate: self.clone(),
+                            admin_bypass: false,
+                            armed: true,
+                            wait: Duration::ZERO,
+                        });
+                    }
+                }
+            }
+            let queued_max = self.inner.queued_max.load(Ordering::Acquire);
+            if state.waiting.len() >= queued_max {
+                self.inner.rejected_total.fetch_add(1, Ordering::Relaxed);
+                return Err(ExecutionAdmissionError::QueueFull);
+            }
+            // Publish our waiter increment before checking whether an active
+            // slot freed concurrently. Any concurrent Drop that observes
+            // `waiters > 0` must acquire `state.lock()` before deciding.
+            let prev = self
+                .inner
+                .fast_state
+                .fetch_add(WAITER_BIT, Ordering::AcqRel);
+            let prev_active = (prev & ACTIVE_MASK) as usize;
+            if state.waiting.is_empty() && prev_active < active_max {
+                // Convert our +1 waiter directly into +1 active: net -(1<<32)+1.
+                self.inner
+                    .fast_state
+                    .fetch_sub(WAITER_BIT - 1, Ordering::AcqRel);
+                self.inner.admitted_total.fetch_add(1, Ordering::Relaxed);
                 return Ok(TransactionPermit {
                     gate: self.clone(),
                     admin_bypass: false,
+                    armed: true,
                     wait: Duration::ZERO,
                 });
-            }
-            if state.waiting.len() >= self.inner.queued_max {
-                state.rejected_total = state.rejected_total.saturating_add(1);
-                return Err(ExecutionAdmissionError::QueueFull);
             }
             let id = state.next_id;
             state.next_id = state.next_id.wrapping_add(1);
@@ -238,73 +417,120 @@ impl TransactionAdmissionGate {
     }
 
     /// Acquire a reserved admin/health bypass permit immediately without
-    /// waiting behind saturated tenant transactions.
+    /// waiting behind saturated tenant transactions (lock-free).
     pub fn try_acquire_admin_bypass(&self) -> Option<TransactionPermit> {
-        let mut state = self.inner.state.lock();
-        if state.admin_active >= self.inner.admin_reserve {
-            state.rejected_total = state.rejected_total.saturating_add(1);
-            return None;
+        let reserve = self.inner.admin_reserve.load(Ordering::Acquire);
+        loop {
+            let cur = self.inner.admin_active.load(Ordering::Acquire);
+            if cur >= reserve {
+                self.inner.rejected_total.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            if self
+                .inner
+                .admin_active
+                .compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                self.inner.admitted_total.fetch_add(1, Ordering::Relaxed);
+                return Some(TransactionPermit {
+                    gate: self.clone(),
+                    admin_bypass: true,
+                    armed: true,
+                    wait: Duration::ZERO,
+                });
+            }
         }
-        state.admin_active += 1;
-        state.admitted_total = state.admitted_total.saturating_add(1);
-        Some(TransactionPermit {
-            gate: self.clone(),
-            admin_bypass: true,
-            wait: Duration::ZERO,
-        })
     }
 
-    /// Point-in-time snapshot of transaction-grain admission pressure.
+    /// Acquire a reserved admin/health bypass permit when the gate is enabled,
+    /// or return `Ok(None)` when bypassed via rollback switch.
+    pub fn try_acquire_admin_bypass_if_enabled(
+        &self,
+    ) -> Result<Option<TransactionPermit>, ExecutionAdmissionError> {
+        if !self.is_enabled() {
+            return Ok(None);
+        }
+        self.try_acquire_admin_bypass()
+            .map(Some)
+            .ok_or(ExecutionAdmissionError::QueueFull)
+    }
+
+    /// Lock-free point-in-time snapshot of transaction-grain admission pressure.
     pub fn snapshot(&self) -> TransactionAdmissionSnapshot {
-        let state = self.inner.state.lock();
+        let cur = self.inner.fast_state.load(Ordering::Acquire);
         TransactionAdmissionSnapshot {
-            active: state.active,
-            active_max: self.inner.active_max,
-            queued: state.waiting.len(),
-            queued_max: self.inner.queued_max,
-            admin_active: state.admin_active,
-            admin_reserve: self.inner.admin_reserve,
-            admitted_total: state.admitted_total,
-            rejected_total: state.rejected_total,
+            active: (cur & ACTIVE_MASK) as usize,
+            active_max: self.inner.active_max.load(Ordering::Acquire),
+            queued: (cur >> 32) as usize,
+            queued_max: self.inner.queued_max.load(Ordering::Acquire),
+            admin_active: self.inner.admin_active.load(Ordering::Acquire),
+            admin_reserve: self.inner.admin_reserve.load(Ordering::Acquire),
+            admitted_total: self.inner.admitted_total.load(Ordering::Relaxed),
+            rejected_total: self.inner.rejected_total.load(Ordering::Relaxed),
         }
     }
 
     fn wake_next_fifo<'a>(&'a self, mut state: parking_lot::MutexGuard<'a, TxnGateState>) {
-        while state.active < self.inner.active_max {
+        loop {
+            let active_max = self.inner.active_max.load(Ordering::Acquire);
+            let cur = self.inner.fast_state.load(Ordering::Acquire);
+            let active = (cur & ACTIVE_MASK) as usize;
+            if active >= active_max {
+                return;
+            }
             let Some(waiter) = state.waiting.pop_front() else {
                 return;
             };
-            state.active += 1;
-            state.admitted_total = state.admitted_total.saturating_add(1);
+            if waiter.tx.is_closed() {
+                self.inner
+                    .fast_state
+                    .fetch_sub(WAITER_BIT, Ordering::AcqRel);
+                continue;
+            }
+            // Atomically transfer 1 waiter -> 1 active: net -(1<<32)+1.
+            self.inner
+                .fast_state
+                .fetch_sub(WAITER_BIT - 1, Ordering::AcqRel);
             let permit = TransactionPermit {
                 gate: self.clone(),
                 admin_bypass: false,
+                armed: true,
                 wait: waiter.started.elapsed(),
             };
             drop(state);
-            // If the waiter cancelled right as we popped it, `send` returns
-            // `Err(permit)` whose `Drop` re-runs `wake_next_fifo` cleanly.
-            if waiter.tx.send(permit).is_ok() {
-                return;
+            match waiter.tx.send(permit) {
+                Ok(()) => {
+                    self.inner.admitted_total.fetch_add(1, Ordering::Relaxed);
+                    state = self.inner.state.lock();
+                    if state.waiting.is_empty() {
+                        return;
+                    }
+                }
+                Err(mut unsent) => {
+                    unsent.disarm_drop();
+                    self.inner.fast_state.fetch_sub(1, Ordering::AcqRel);
+                    state = self.inner.state.lock();
+                }
             }
-            state = self.inner.state.lock();
         }
     }
 }
 
 struct PreAuthInner {
-    active_max: usize,
-    queued_max: usize,
+    active_max: AtomicUsize,
+    queued_max: AtomicUsize,
+    disabled: AtomicBool,
+    fast_state: AtomicU64,
+    admitted_total: AtomicU64,
+    shed_total: AtomicU64,
     state: Mutex<PreAuthState>,
 }
 
 #[derive(Default)]
 struct PreAuthState {
-    active: usize,
     next_id: u64,
     waiting: VecDeque<PreAuthWaiter>,
-    admitted_total: u64,
-    shed_total: u64,
 }
 
 struct PreAuthWaiter {
@@ -313,7 +539,7 @@ struct PreAuthWaiter {
     tx: oneshot::Sender<PreAuthPermit>,
 }
 
-/// Bounded FIFO pre-auth handshake admission shield (`Wave 5F-C`).
+/// Bounded FIFO pre-auth handshake admission shield (`Wave 5F-C` / `v1.62.12` wired).
 ///
 /// Caps concurrent TLS/SCRAM/PBKDF2 handshakes and bounds the waiting queue so
 /// 1,000-connection reconnect storms shed cleanly before burning CPU and
@@ -332,6 +558,7 @@ impl std::fmt::Debug for PreAuthAdmission {
             .field("queued", &snap.queued)
             .field("queued_max", &snap.queued_max)
             .field("shed_total", &snap.shed_total)
+            .field("enabled", &self.is_enabled())
             .finish()
     }
 }
@@ -341,6 +568,7 @@ impl std::fmt::Debug for PreAuthAdmission {
 #[derive(Debug)]
 pub struct PreAuthPermit {
     admission: PreAuthAdmission,
+    armed: bool,
     wait: Duration,
 }
 
@@ -350,12 +578,40 @@ impl PreAuthPermit {
     pub fn wait(&self) -> Duration {
         self.wait
     }
+
+    #[inline]
+    fn disarm_drop(&mut self) {
+        self.armed = false;
+    }
 }
 
 impl Drop for PreAuthPermit {
     fn drop(&mut self) {
-        let mut state = self.admission.inner.state.lock();
-        state.active = state.active.saturating_sub(1);
+        if !self.armed {
+            return;
+        }
+        loop {
+            let cur = self.admission.inner.fast_state.load(Ordering::Acquire);
+            let waiters = cur >> 32;
+            if waiters > 0 {
+                break;
+            }
+            debug_assert!((cur & ACTIVE_MASK) > 0);
+            if self
+                .admission
+                .inner
+                .fast_state
+                .compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return;
+            }
+        }
+        let state = self.admission.inner.state.lock();
+        self.admission
+            .inner
+            .fast_state
+            .fetch_sub(1, Ordering::AcqRel);
         self.admission.wake_next_fifo(state);
     }
 }
@@ -379,6 +635,10 @@ impl Drop for PreAuthWaiterGuard {
         let mut state = self.admission.inner.state.lock();
         if let Some(pos) = state.waiting.iter().position(|w| w.id == id) {
             let removed = state.waiting.remove(pos);
+            self.admission
+                .inner
+                .fast_state
+                .fetch_sub(WAITER_BIT, Ordering::AcqRel);
             drop(state);
             drop(removed);
         }
@@ -388,10 +648,18 @@ impl Drop for PreAuthWaiterGuard {
 impl PreAuthAdmission {
     /// Create a bounded pre-auth handshake gate.
     pub fn new(active_max: usize, queued_max: usize) -> Self {
+        Self::with_disabled(active_max, queued_max, execution_admission_gate_disabled())
+    }
+
+    pub(crate) fn with_disabled(active_max: usize, queued_max: usize, disabled: bool) -> Self {
         Self {
             inner: Arc::new(PreAuthInner {
-                active_max: active_max.max(1),
-                queued_max,
+                active_max: AtomicUsize::new(active_max.max(1)),
+                queued_max: AtomicUsize::new(queued_max),
+                disabled: AtomicBool::new(disabled),
+                fast_state: AtomicU64::new(0),
+                admitted_total: AtomicU64::new(0),
+                shed_total: AtomicU64::new(0),
                 state: Mutex::default(),
             }),
         }
@@ -404,36 +672,120 @@ impl PreAuthAdmission {
         Self::new(active_max, queued_max)
     }
 
-    /// Non-blocking attempt to acquire a pre-auth handshake slot.
+    /// Returns `true` when pre-auth storm shielding is active.
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        !self.inner.disabled.load(Ordering::Relaxed)
+    }
+
+    /// Toggle bypass mode live (used for deterministic rollback testing).
+    pub(crate) fn set_disabled(&self, disabled: bool) {
+        self.inner.disabled.store(disabled, Ordering::Release);
+    }
+
+    /// Reconfigure pre-auth bounds live.
+    pub(crate) fn reconfigure(&self, active_max: usize, queued_max: usize) {
+        let state = self.inner.state.lock();
+        self.inner
+            .active_max
+            .store(active_max.max(1), Ordering::Release);
+        self.inner.queued_max.store(queued_max, Ordering::Release);
+        self.wake_next_fifo(state);
+    }
+
+    /// Record a shed handshake caused by a caller-side admission timeout.
+    pub(crate) fn record_timeout_shed(&self) {
+        self.inner.shed_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Non-blocking attempt to acquire a pre-auth handshake slot (lock-free).
     pub fn try_acquire(&self) -> Option<PreAuthPermit> {
-        let mut state = self.inner.state.lock();
-        if state.active >= self.inner.active_max || !state.waiting.is_empty() {
-            return None;
+        let active_max = self.inner.active_max.load(Ordering::Acquire);
+        loop {
+            let cur = self.inner.fast_state.load(Ordering::Acquire);
+            let active = (cur & ACTIVE_MASK) as usize;
+            let waiters = cur >> 32;
+            if waiters != 0 || active >= active_max {
+                return None;
+            }
+            if self
+                .inner
+                .fast_state
+                .compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                self.inner.admitted_total.fetch_add(1, Ordering::Relaxed);
+                return Some(PreAuthPermit {
+                    admission: self.clone(),
+                    armed: true,
+                    wait: Duration::ZERO,
+                });
+            }
         }
-        state.active += 1;
-        state.admitted_total = state.admitted_total.saturating_add(1);
-        Some(PreAuthPermit {
-            admission: self.clone(),
-            wait: Duration::ZERO,
-        })
+    }
+
+    /// Acquire a pre-auth handshake slot when enabled, or return `Ok(None)`
+    /// immediately when bypassed via `REDDB_DISABLE_EXECUTION_ADMISSION_GATE=1`.
+    pub async fn acquire_if_enabled(
+        &self,
+    ) -> Result<Option<PreAuthPermit>, ExecutionAdmissionError> {
+        if !self.is_enabled() {
+            return Ok(None);
+        }
+        self.acquire().await.map(Some)
     }
 
     /// Acquire a pre-auth handshake slot in FIFO order, immediately shedding
     /// excess storm arrivals with [`ExecutionAdmissionError::QueueFull`].
     pub async fn acquire(&self) -> Result<PreAuthPermit, ExecutionAdmissionError> {
+        if let Some(permit) = self.try_acquire() {
+            return Ok(permit);
+        }
         let (rx, mut guard) = {
             let mut state = self.inner.state.lock();
-            if state.active < self.inner.active_max && state.waiting.is_empty() {
-                state.active += 1;
-                state.admitted_total = state.admitted_total.saturating_add(1);
+            let active_max = self.inner.active_max.load(Ordering::Acquire);
+            if state.waiting.is_empty() {
+                loop {
+                    let cur = self.inner.fast_state.load(Ordering::Acquire);
+                    let active = (cur & ACTIVE_MASK) as usize;
+                    if active >= active_max {
+                        break;
+                    }
+                    if self
+                        .inner
+                        .fast_state
+                        .compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        self.inner.admitted_total.fetch_add(1, Ordering::Relaxed);
+                        return Ok(PreAuthPermit {
+                            admission: self.clone(),
+                            armed: true,
+                            wait: Duration::ZERO,
+                        });
+                    }
+                }
+            }
+            let queued_max = self.inner.queued_max.load(Ordering::Acquire);
+            if state.waiting.len() >= queued_max {
+                self.inner.shed_total.fetch_add(1, Ordering::Relaxed);
+                return Err(ExecutionAdmissionError::QueueFull);
+            }
+            let prev = self
+                .inner
+                .fast_state
+                .fetch_add(WAITER_BIT, Ordering::AcqRel);
+            let prev_active = (prev & ACTIVE_MASK) as usize;
+            if state.waiting.is_empty() && prev_active < active_max {
+                self.inner
+                    .fast_state
+                    .fetch_sub(WAITER_BIT - 1, Ordering::AcqRel);
+                self.inner.admitted_total.fetch_add(1, Ordering::Relaxed);
                 return Ok(PreAuthPermit {
                     admission: self.clone(),
+                    armed: true,
                     wait: Duration::ZERO,
                 });
-            }
-            if state.waiting.len() >= self.inner.queued_max {
-                state.shed_total = state.shed_total.saturating_add(1);
-                return Err(ExecutionAdmissionError::QueueFull);
             }
             let id = state.next_id;
             state.next_id = state.next_id.wrapping_add(1);
@@ -456,35 +808,59 @@ impl PreAuthAdmission {
         res.map_err(|_| ExecutionAdmissionError::Closed)
     }
 
-    /// Point-in-time snapshot of pre-auth storm shielding.
+    /// Lock-free point-in-time snapshot of pre-auth storm shielding.
     pub fn snapshot(&self) -> PreAuthAdmissionSnapshot {
-        let state = self.inner.state.lock();
+        let cur = self.inner.fast_state.load(Ordering::Acquire);
         PreAuthAdmissionSnapshot {
-            active: state.active,
-            active_max: self.inner.active_max,
-            queued: state.waiting.len(),
-            queued_max: self.inner.queued_max,
-            admitted_total: state.admitted_total,
-            shed_total: state.shed_total,
+            active: (cur & ACTIVE_MASK) as usize,
+            active_max: self.inner.active_max.load(Ordering::Acquire),
+            queued: (cur >> 32) as usize,
+            queued_max: self.inner.queued_max.load(Ordering::Acquire),
+            admitted_total: self.inner.admitted_total.load(Ordering::Relaxed),
+            shed_total: self.inner.shed_total.load(Ordering::Relaxed),
         }
     }
 
     fn wake_next_fifo<'a>(&'a self, mut state: parking_lot::MutexGuard<'a, PreAuthState>) {
-        while state.active < self.inner.active_max {
+        loop {
+            let active_max = self.inner.active_max.load(Ordering::Acquire);
+            let cur = self.inner.fast_state.load(Ordering::Acquire);
+            let active = (cur & ACTIVE_MASK) as usize;
+            if active >= active_max {
+                return;
+            }
             let Some(waiter) = state.waiting.pop_front() else {
                 return;
             };
-            state.active += 1;
-            state.admitted_total = state.admitted_total.saturating_add(1);
+            if waiter.tx.is_closed() {
+                self.inner
+                    .fast_state
+                    .fetch_sub(WAITER_BIT, Ordering::AcqRel);
+                continue;
+            }
+            self.inner
+                .fast_state
+                .fetch_sub(WAITER_BIT - 1, Ordering::AcqRel);
             let permit = PreAuthPermit {
                 admission: self.clone(),
+                armed: true,
                 wait: waiter.started.elapsed(),
             };
             drop(state);
-            if waiter.tx.send(permit).is_ok() {
-                return;
+            match waiter.tx.send(permit) {
+                Ok(()) => {
+                    self.inner.admitted_total.fetch_add(1, Ordering::Relaxed);
+                    state = self.inner.state.lock();
+                    if state.waiting.is_empty() {
+                        return;
+                    }
+                }
+                Err(mut unsent) => {
+                    unsent.disarm_drop();
+                    self.inner.fast_state.fetch_sub(1, Ordering::AcqRel);
+                    state = self.inner.state.lock();
+                }
             }
-            state = self.inner.state.lock();
         }
     }
 }
@@ -647,7 +1023,7 @@ impl ExecutionAdmission {
             inner: Arc::new(Inner {
                 active_max,
                 queued_max,
-                txn_gate: TransactionAdmissionGate::new(txn_active, txn_queued, 2),
+                txn_gate: TransactionAdmissionGate::new(txn_active, txn_queued, 4),
                 pre_auth: PreAuthAdmission::new(pre_auth_active, pre_auth_queued),
                 state: Mutex::default(),
             }),
@@ -664,12 +1040,98 @@ impl ExecutionAdmission {
         &self.inner.pre_auth
     }
 
+    /// Toggle the `REDDB_DISABLE_EXECUTION_ADMISSION_GATE` rollback bypass live
+    /// on both the transaction-grain and pre-auth gates.
+    pub(crate) fn set_gate_disabled(&self, disabled: bool) {
+        self.inner.txn_gate.set_disabled(disabled);
+        self.inner.pre_auth.set_disabled(disabled);
+    }
+
     /// Snapshot of both transaction-grain and pre-auth admission shields.
     pub(crate) fn shield_snapshot(&self) -> AdmissionShieldSnapshot {
         AdmissionShieldSnapshot {
             transaction: self.transaction_gate().snapshot(),
             pre_auth: self.pre_auth().snapshot(),
         }
+    }
+
+    /// Render live transport admission gate metrics (`v1.62.12`) for `/metrics`
+    /// without duplicating the `reddb_admission_txn_{active,limit,queued,
+    /// admin_active,rejected_total}` and `reddb_admission_pre_auth_{active,
+    /// queued,shed_total}` series already emitted by `resource_metrics.rs`.
+    pub(crate) fn render_gate_metrics(&self, body: &mut String) {
+        use std::fmt::Write as _;
+        let txn = self.transaction_gate().snapshot();
+        let pre_auth = self.pre_auth().snapshot();
+        let enabled = usize::from(self.transaction_gate().is_enabled());
+        let inflight = txn.active.saturating_add(txn.admin_active);
+
+        let _ = writeln!(
+            body,
+            "# HELP reddb_execution_admission_gate_enabled 1 when the transport transaction/pre-auth admission gate is active, 0 when bypassed via REDDB_DISABLE_EXECUTION_ADMISSION_GATE."
+        );
+        let _ = writeln!(body, "# TYPE reddb_execution_admission_gate_enabled gauge");
+        let _ = writeln!(body, "reddb_execution_admission_gate_enabled {enabled}");
+
+        let _ = writeln!(
+            body,
+            "# HELP reddb_execution_admission_inflight Live client queries and transactions currently holding a transport admission gate permit (tenant + admin bypass)."
+        );
+        let _ = writeln!(body, "# TYPE reddb_execution_admission_inflight gauge");
+        let _ = writeln!(body, "reddb_execution_admission_inflight {inflight}");
+
+        let _ = writeln!(
+            body,
+            "# HELP reddb_execution_admission_admitted_total Cumulative client queries and transactions admitted through the transport admission gate."
+        );
+        let _ = writeln!(
+            body,
+            "# TYPE reddb_execution_admission_admitted_total counter"
+        );
+        let _ = writeln!(
+            body,
+            "reddb_execution_admission_admitted_total {}",
+            txn.admitted_total
+        );
+
+        let _ = writeln!(
+            body,
+            "# HELP reddb_execution_admission_rejected_total Cumulative client queries and transactions rejected by the transport admission gate due to saturation."
+        );
+        let _ = writeln!(
+            body,
+            "# TYPE reddb_execution_admission_rejected_total counter"
+        );
+        let _ = writeln!(
+            body,
+            "reddb_execution_admission_rejected_total {}",
+            txn.rejected_total
+        );
+
+        let _ = writeln!(
+            body,
+            "# HELP reddb_admission_txn_admitted_total Cumulative tenant and admin transactions admitted through TransactionAdmissionGate."
+        );
+        let _ = writeln!(body, "# TYPE reddb_admission_txn_admitted_total counter");
+        let _ = writeln!(
+            body,
+            "reddb_admission_txn_admitted_total {}",
+            txn.admitted_total
+        );
+
+        let _ = writeln!(
+            body,
+            "# HELP reddb_admission_pre_auth_admitted_total Cumulative pre-auth handshakes admitted through PreAuthAdmission."
+        );
+        let _ = writeln!(
+            body,
+            "# TYPE reddb_admission_pre_auth_admitted_total counter"
+        );
+        let _ = writeln!(
+            body,
+            "reddb_admission_pre_auth_admitted_total {}",
+            pre_auth.admitted_total
+        );
     }
 
     pub(crate) fn active_max(&self) -> usize {
@@ -1307,5 +1769,124 @@ mod tests {
         assert_eq!((snap.active, snap.queued), (0, 0));
         assert_eq!(snap.shed_total as usize, shed);
         assert_eq!(snap.admitted_total as usize, admitted);
+    }
+
+    #[tokio::test]
+    async fn gate_rollback_switch_parser_and_live_bypass() {
+        for truthy in ["1", "true", "TRUE", "yes", "On", "  1 "] {
+            assert!(
+                parse_gate_disabled_flag(truthy),
+                "{truthy:?} must parse as disabled"
+            );
+        }
+        for falsy in ["", "0", "false", "no", "off", "random"] {
+            assert!(
+                !parse_gate_disabled_flag(falsy),
+                "{falsy:?} must keep gate enabled"
+            );
+        }
+
+        let admission = ExecutionAdmission::new(2, 2);
+        admission.transaction_gate().reconfigure(1, 0, 1);
+        admission.pre_auth().reconfigure(1, 0);
+
+        let held_txn = admission
+            .transaction_gate()
+            .acquire_if_enabled()
+            .await
+            .expect("first txn")
+            .expect("enabled permit");
+        let held_pre = admission
+            .pre_auth()
+            .acquire_if_enabled()
+            .await
+            .expect("first pre-auth")
+            .expect("enabled pre-auth permit");
+
+        // Saturated while enabled -> immediate QueueFull & nonzero rejection counters.
+        assert_eq!(
+            admission
+                .transaction_gate()
+                .acquire_if_enabled()
+                .await
+                .unwrap_err(),
+            ExecutionAdmissionError::QueueFull
+        );
+        assert_eq!(
+            admission.pre_auth().acquire_if_enabled().await.unwrap_err(),
+            ExecutionAdmissionError::QueueFull
+        );
+
+        let mut enabled_metrics = String::new();
+        admission.render_gate_metrics(&mut enabled_metrics);
+        assert!(enabled_metrics.contains("reddb_execution_admission_gate_enabled 1\n"));
+        assert!(enabled_metrics.contains("reddb_execution_admission_inflight 1\n"));
+        assert!(enabled_metrics.contains("reddb_execution_admission_admitted_total 1\n"));
+        assert!(enabled_metrics.contains("reddb_execution_admission_rejected_total 1\n"));
+        assert!(enabled_metrics.contains("reddb_admission_txn_admitted_total 1\n"));
+        assert!(enabled_metrics.contains("reddb_admission_pre_auth_admitted_total 1\n"));
+
+        // Engage rollback switch: bypasses BOTH gates even while permits are held.
+        admission.set_gate_disabled(true);
+        assert!(admission
+            .transaction_gate()
+            .acquire_if_enabled()
+            .await
+            .expect("bypassed txn")
+            .is_none());
+        assert!(admission
+            .pre_auth()
+            .acquire_if_enabled()
+            .await
+            .expect("bypassed pre-auth")
+            .is_none());
+
+        let mut bypassed_metrics = String::new();
+        admission.render_gate_metrics(&mut bypassed_metrics);
+        assert!(bypassed_metrics.contains("reddb_execution_admission_gate_enabled 0\n"));
+        // Bypass did not touch admitted or rejected totals.
+        assert!(bypassed_metrics.contains("reddb_execution_admission_admitted_total 1\n"));
+        assert!(bypassed_metrics.contains("reddb_execution_admission_rejected_total 1\n"));
+
+        drop(held_txn);
+        drop(held_pre);
+        let snap = admission.shield_snapshot();
+        assert_eq!((snap.transaction.active, snap.pre_auth.active), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn lock_free_waiter_cancellation_never_leaks_slots() {
+        let txn = TransactionAdmissionGate::with_disabled(1, 4, 1, false);
+        let pre = PreAuthAdmission::with_disabled(1, 4, false);
+
+        let t1 = txn.acquire().await.expect("t1");
+        let p1 = pre.acquire().await.expect("p1");
+
+        let mut cx = Context::from_waker(Waker::noop());
+        {
+            let g = txn.clone();
+            let mut cancelled_txn = std::pin::pin!(g.acquire());
+            assert!(cancelled_txn.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(txn.snapshot().queued, 1);
+        }
+        {
+            let p = pre.clone();
+            let mut cancelled_pre = std::pin::pin!(p.acquire());
+            assert!(cancelled_pre.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(pre.snapshot().queued, 1);
+        }
+
+        // Dropped futures must immediately decrement queued counters and wake cleanly.
+        assert_eq!(txn.snapshot().queued, 0);
+        assert_eq!(pre.snapshot().queued, 0);
+        drop(t1);
+        drop(p1);
+
+        let t2 = txn.try_acquire().expect("re-acquire txn after cancel");
+        let p2 = pre.try_acquire().expect("re-acquire pre-auth after cancel");
+        drop(t2);
+        drop(p2);
+        assert_eq!((txn.snapshot().active, txn.snapshot().queued), (0, 0));
+        assert_eq!((pre.snapshot().active, pre.snapshot().queued), (0, 0));
     }
 }

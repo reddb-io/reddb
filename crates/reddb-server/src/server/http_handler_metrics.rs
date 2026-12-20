@@ -357,6 +357,7 @@ impl HttpHandlerMetrics {
                 body,
                 "reddb_execution_queue_limit {execution_queue_capacity}"
             );
+            execution.render_gate_metrics(body);
         }
 
         // `http_handler_rejected_total{transport, reason}` — counter.
