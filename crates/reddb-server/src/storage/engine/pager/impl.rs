@@ -266,6 +266,10 @@ impl Pager {
             core,
             config,
             encryption: None,
+            read_stream: parking_lot::Mutex::new(reddb_file::read_stream::ReadStreamPlanner::new(
+                reddb_file::read_stream::ReadStreamConfig::new(8, 8, PAGE_SIZE),
+            )),
+            read_executor: Mutex::new(reddb_file::read_stream::ReadStreamExecutor::new()),
         };
 
         if exists {
@@ -527,11 +531,152 @@ impl Pager {
         Ok(())
     }
 
-    /// Issue a best-effort OS read-ahead hint under the shared file read lock.
+    /// Configure PG 19 split `readahead_distance` / `combine_distance` cold-scan
+    /// tuning (typically sourced from `AutoTuningPlan::read_stream_config`).
+    pub fn configure_read_stream(&self, config: reddb_file::read_stream::ReadStreamConfig) {
+        self.read_stream.lock().reconfigure(config);
+    }
+
+    /// Dynamically adjust the live lookahead ceiling (e.g., halving under
+    /// `HardwarePosture::Yielding` PSI contention) without dropping scan state.
+    pub fn set_readahead_ceiling(&self, max_pages: usize) {
+        self.read_stream
+            .lock()
+            .set_max_readahead_distance(max_pages);
+    }
+
+    /// Record a hot buffer-pool hit so adaptive lookahead decays smoothly (`d/2`,
+    /// min `1`) and avoids wasted prefetch syscalls on resident working sets.
+    pub fn record_read_stream_hit(&self) {
+        self.read_stream.lock().record_hit();
+    }
+
+    /// Snapshot current read-stream planner state and OS batching counters.
+    pub fn read_stream_snapshot(&self) -> reddb_file::read_stream::ReadStreamSnapshot {
+        let planner = self.read_stream.lock();
+        let exec = self
+            .read_executor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        planner.snapshot(Some(&exec))
+    }
+
+    /// Issue an adaptive, coalesced OS read-ahead hint under the shared file read lock.
+    ///
+    /// Consecutive sequential hints ramp lookahead exponentially (`1 -> 2 -> 4 -> ...`
+    /// up to `readahead_distance`) while coalescing contiguous pages into `<= 128 KiB`
+    /// runs; random jumps immediately decay back to a single-page hint (`distance = 1`).
     pub fn prefetch_hint(&self, page_id: u32) {
+        let max_pages = self
+            .page_count()
+            .ok()
+            .map(|total| total.saturating_sub(page_id) as usize)
+            .unwrap_or(1)
+            .max(1);
+        let runs = {
+            let mut planner = self.read_stream.lock();
+            planner.record_miss(u64::from(page_id));
+            planner.plan_sequential_runs(u64::from(page_id), max_pages)
+        };
+        if runs.is_empty() {
+            return;
+        }
+        let mut exec = self
+            .read_executor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let _ = self.core.with_file_shared(|file| {
-            super::super::prefetch::prefetch_page(&file.0, u64::from(page_id), PAGE_SIZE as u32)
+            super::super::prefetch::prefetch_runs_with_executor(
+                &mut exec, &file.0, &runs, PAGE_SIZE,
+            )
         });
+    }
+
+    /// Issue a batched, coalesced prefetch for an explicit lookahead list of
+    /// upcoming page IDs (e.g., B-tree leaf chain or bitmap scan), respecting
+    /// both `readahead_distance` and `combine_distance`.
+    pub fn prefetch_pages(&self, page_ids: &[u32]) {
+        if page_ids.is_empty() {
+            return;
+        }
+        let pages_u64: Vec<u64> = page_ids.iter().map(|&id| u64::from(id)).collect();
+        let runs = {
+            let mut planner = self.read_stream.lock();
+            planner.record_miss(pages_u64[0]);
+            planner.plan_lookahead_runs(&pages_u64)
+        };
+        if runs.is_empty() {
+            return;
+        }
+        let mut exec = self
+            .read_executor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _ = self.core.with_file_shared(|file| {
+            super::super::prefetch::prefetch_runs_with_executor(
+                &mut exec, &file.0, &runs, PAGE_SIZE,
+            )
+        });
+    }
+
+    /// Read a batch of pages in input order using coalesced contiguous runs
+    /// (`io_uring` `IORING_OP_READ` -> `preadv` -> portable fallback), capped at
+    /// `combine_distance` (`<= 128 KiB`).
+    ///
+    /// Automatically falls back to per-page [`Self::read_page_decrypted`] when
+    /// page encryption or uncommitted dirty pages are present so readers never
+    /// observe stale on-disk bytes.
+    pub fn read_pages_coalesced(&self, page_ids: &[u32]) -> Result<Vec<Page>, PagerError> {
+        if page_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let total_pages = self.page_count()?;
+        for &id in page_ids {
+            if id >= total_pages {
+                return Err(PagerError::PageNotFound(id));
+            }
+        }
+        if self.encryption.is_some() || self.dirty_page_count() > 0 {
+            let mut pages = Vec::with_capacity(page_ids.len());
+            for &id in page_ids {
+                pages.push(self.read_page_decrypted(id)?);
+            }
+            return Ok(pages);
+        }
+
+        let stream_cfg = {
+            let mut planner = self.read_stream.lock();
+            for &id in page_ids {
+                planner.record_miss(u64::from(id));
+            }
+            planner.config()
+        };
+        let raw_pages = {
+            let mut exec = self
+                .read_executor
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.core.with_file_shared(|file| {
+                super::super::prefetch::read_pages_coalesced_raw(
+                    &mut exec, &file.0, page_ids, stream_cfg,
+                )
+            })??
+        };
+        let mut pages = Vec::with_capacity(raw_pages.len());
+        for (&id, raw) in page_ids.iter().zip(raw_pages.into_iter()) {
+            let arr: [u8; PAGE_SIZE] = raw.try_into().map_err(|_| {
+                PagerError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    format!("short coalesced read for page {id}"),
+                ))
+            })?;
+            let page = Page::from_bytes(arr);
+            if self.config.verify_checksums {
+                page.verify_checksum()?;
+            }
+            pages.push(page);
+        }
+        Ok(pages)
     }
 
     #[cfg(test)]
@@ -1338,6 +1483,74 @@ mod tests {
             None,
             "the pager must never create a retired phase-1 sidecar"
         );
+        cleanup(&path);
+    }
+
+    #[test]
+    fn coalesced_cold_scan_reads_match_single_page_reads_and_ramp_adaptively() {
+        let path = temp_db_path("wave6a-coalesced");
+        let mut page_ids = Vec::new();
+        {
+            let pager = Pager::open_default(&path).expect("open_default() should succeed");
+            for seq in 0..12u64 {
+                let mut page = pager
+                    .allocate_page(PageType::BTreeLeaf)
+                    .expect("allocate_page() should succeed");
+                let id = page.page_id();
+                page.content_mut()[..8].copy_from_slice(&seq.to_le_bytes());
+                pager
+                    .write_page(id, page)
+                    .expect("write_page() should succeed");
+                page_ids.push(id);
+            }
+            pager.sync().expect("sync() should succeed");
+        }
+
+        // Reopen cold and exercise split readahead_distance / combine_distance.
+        {
+            let pager = Pager::open_default(&path).expect("reopen should succeed");
+            pager.configure_read_stream(reddb_file::read_stream::ReadStreamConfig::new(
+                16, 4, PAGE_SIZE,
+            ));
+
+            // Sequential prefetch hints ramp distance exponentially.
+            for &id in &page_ids[..6] {
+                pager.prefetch_hint(id);
+            }
+            let snap_mid = pager.read_stream_snapshot();
+            assert!(
+                snap_mid.current_distance >= 8,
+                "sequential prefetch hints should ramp lookahead distance, got {}",
+                snap_mid.current_distance
+            );
+            assert!(snap_mid.pages_prefetched >= 6);
+
+            // Governor yielding live cap shrinks lookahead immediately.
+            pager.set_readahead_ceiling(4);
+            assert_eq!(pager.read_stream_snapshot().current_distance, 4);
+
+            // Coalesced multi-page read matches individual read_page byte-for-byte.
+            let batched = pager
+                .read_pages_coalesced(&page_ids)
+                .expect("read_pages_coalesced() should succeed");
+            assert_eq!(batched.len(), page_ids.len());
+            for (idx, (&id, page)) in page_ids.iter().zip(batched.iter()).enumerate() {
+                assert_eq!(page.page_id(), id);
+                assert_eq!(version(page), idx as u64);
+            }
+
+            let snap_end = pager.read_stream_snapshot();
+            assert_eq!(snap_end.pages_read_batched, page_ids.len() as u64);
+            assert!(
+                snap_end.pages_coalesced > 0,
+                "contiguous pages must be coalesced into fewer syscalls"
+            );
+
+            // Hot buffer-pool hit decays distance smoothly.
+            pager.record_read_stream_hit();
+            assert!(pager.read_stream_snapshot().current_distance <= 2);
+        }
+
         cleanup(&path);
     }
 }

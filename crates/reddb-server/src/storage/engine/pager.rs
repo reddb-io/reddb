@@ -157,6 +157,8 @@ pub struct Pager {
         crate::storage::encryption::PageEncryptor,
         crate::storage::encryption::EncryptionHeader,
     )>,
+    read_stream: parking_lot::Mutex<reddb_file::read_stream::ReadStreamPlanner>,
+    read_executor: Mutex<reddb_file::read_stream::ReadStreamExecutor>,
 }
 
 #[doc(hidden)]

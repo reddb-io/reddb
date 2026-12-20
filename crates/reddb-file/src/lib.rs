@@ -76,6 +76,7 @@ pub mod physical_metadata_policy;
 #[cfg(feature = "full")]
 pub mod primary_replica;
 pub mod profile;
+pub mod read_stream;
 #[cfg(all(
     feature = "full",
     any(not(target_arch = "wasm32"), target_os = "wasi"),
@@ -427,6 +428,10 @@ pub use primary_replica::{
     TimelineHistoryEntry, TimelineId, WalPruneResult, WalRetentionPlan, WalRetentionPolicy,
 };
 pub use profile::{FileArtifactKind, FileProfile};
+pub use read_stream::{
+    coalesce_page_runs, ContiguousRun, ReadStreamBackendKind, ReadStreamConfig, ReadStreamExecutor,
+    ReadStreamPlanner, ReadStreamSnapshot, MAX_COMBINE_BYTES,
+};
 #[cfg(all(
     feature = "full",
     any(not(target_arch = "wasm32"), target_os = "wasi"),
