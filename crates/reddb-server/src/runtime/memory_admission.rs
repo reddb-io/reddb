@@ -864,6 +864,7 @@ impl crate::RedDBRuntime {
             );
         } else {
             let paced = store.paced_primary_telemetry();
+            let fp = store.first_publication_telemetry();
             tracing::info!(
                 target: "reddb::checkpoint",
                 elapsed_ms = started.elapsed().as_millis() as u64,
@@ -880,6 +881,7 @@ impl crate::RedDBRuntime {
                 cut_aborted_identity_or_state = paced.cut_aborted_identity_or_state,
                 cut_aborted_uncommitted_xmin = paced.cut_aborted_uncommitted_xmin,
                 final_cut_lock_hold_us_max = paced.final_cut_lock_hold_us_max,
+                watermark_drains = fp.watermark_drains,
                 last_fallback_reason = paced.last_fallback_reason.unwrap_or("none"),
                 "off-lock first publication completed"
             );
@@ -3141,6 +3143,158 @@ mod tests {
             .execute_query("SELECT id FROM items WHERE id = 250")
             .expect("check deleted id");
         assert!(deleted.result.records.is_empty());
+        reopened.graceful_shutdown(true).expect("shutdown reopened");
+    }
+
+    #[test]
+    fn m14_stage1b_high_concurrency_16w_first_publication_never_aborts_to_full_rebuild() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("m14_stage1b_16w.rdb");
+        let mut options = RedDBOptions::persistent(&path)
+            .with_memory_budget(4 * 1024 * 1024 * 1024)
+            .with_bounded_disk_residency(true)
+            .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
+            .with_auto_checkpoint(0);
+        options.group_commit.window_us_override = Some(0);
+        let runtime = RedDBRuntime::with_options(options.clone()).expect("runtime");
+
+        runtime
+            .execute_query(
+                "CREATE TABLE orders (id INTEGER PRIMARY KEY, tenant INTEGER, balance INTEGER, payload TEXT)",
+            )
+            .expect("create orders");
+        runtime
+            .execute_query("CREATE INDEX idx_orders_tenant ON orders (tenant)")
+            .expect("create tenant index");
+
+        // Seed 16,000 initial rows (below 32,768 first-publication trigger),
+        // then hammer with 16 concurrent batch writers (400 x 100 = 40,000 rows
+        // -> 56,000 total) so first publication crosses mid-flood under high
+        // write concurrency without overflowing `CHECKPOINT_MUTATIONS_MAX`.
+        let initial_rows = 16_000i64;
+        for chunk_start in (0..initial_rows).step_by(500) {
+            let values = (chunk_start..chunk_start + 500)
+                .map(|id| format!("({id}, {}, {}, 'seed-{id}')", id % 32, id * 10))
+                .collect::<Vec<_>>()
+                .join(",");
+            runtime
+                .execute_query(&format!(
+                    "INSERT INTO orders (id, tenant, balance, payload) VALUES {values}"
+                ))
+                .expect("seed batch");
+        }
+
+        let threads = 16usize;
+        let batches_per_thread = 25usize; // 16 * 25 * 100 = 40,000 rows -> 56,000 total
+        let started_all = std::time::Instant::now();
+        let mut handles = Vec::with_capacity(threads);
+        for t in 0..threads {
+            let rt = runtime.clone();
+            handles.push(
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn(move || {
+                        let mut lats_us = Vec::with_capacity(batches_per_thread);
+                        for b in 0..batches_per_thread {
+                            let base = initial_rows + ((t * batches_per_thread + b) * 100) as i64;
+                            let values = (0..100i64)
+                                .map(|j| {
+                                    let id = base + j;
+                                    format!("({id}, {}, {}, 'batch-{id}')", id % 32, id * 10)
+                                })
+                                .collect::<Vec<_>>()
+                                .join(",");
+                            let sql = format!(
+                                "INSERT INTO orders (id, tenant, balance, payload) VALUES {values}"
+                            );
+                            let t0 = std::time::Instant::now();
+                            rt.execute_query(&sql).expect("concurrent 16w batch insert");
+                            lats_us.push(t0.elapsed().as_micros() as u64);
+                        }
+                        lats_us
+                    })
+                    .expect("spawn writer"),
+            );
+        }
+
+        let mut all_lats = Vec::with_capacity(threads * batches_per_thread);
+        for h in handles {
+            all_lats.extend(h.join().expect("join writer"));
+        }
+        let total_ms = started_all.elapsed().as_millis() as u64;
+        all_lats.sort_unstable();
+        let p50 = all_lats[all_lats.len() / 2];
+        let p95 = all_lats[(all_lats.len() * 95) / 100];
+        let p99 = all_lats[(all_lats.len() * 99) / 100];
+        let max_lat = *all_lats.last().unwrap_or(&0);
+
+        let store = runtime.db().store();
+        let manager = store.get_collection("orders").expect("orders");
+        let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while (!manager.has_backing() || store.first_publication_telemetry().installed == 0)
+            && std::time::Instant::now() < wait_deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        let fp = store.first_publication_telemetry();
+        let pp = store.paced_primary_telemetry();
+        eprintln!(
+            "[m14_stage1b_16w] total_ms={total_ms} p50_ms={:.2} p95_ms={:.2} p99_ms={:.2} max_ms={:.2} fp={fp:?} pp={pp:?}",
+            p50 as f64 / 1000.0,
+            p95 as f64 / 1000.0,
+            p99 as f64 / 1000.0,
+            max_lat as f64 / 1000.0
+        );
+        assert!(manager.has_backing(), "orders must install paged backing");
+        assert!(fp.installed >= 1, "expected installed >= 1: {fp:?}");
+        assert!(
+            pp.staged_collections >= 1 && pp.cut_accepted >= 1,
+            "16w flood must converge via fused off-lock staging without falling back to full rebuild: {pp:?}"
+        );
+        assert_eq!(
+            pp.cut_aborted_journal_lost, 0,
+            "headroom pacing must prevent mutation journal overflow: {pp:?}"
+        );
+        assert_eq!(
+            pp.cut_aborted_delta_limit, 0,
+            "headroom pacing must prevent delta limit abort: {pp:?}"
+        );
+        assert_eq!(
+            pp.cut_aborted_pass_budget, 0,
+            "catch-up must converge cleanly without aborting: {pp:?}"
+        );
+        drop(manager);
+        drop(store);
+
+        runtime.checkpoint().expect("final checkpoint");
+        runtime.graceful_shutdown(true).expect("graceful shutdown");
+        drop(runtime);
+
+        let scrub = crate::storage::compact::scrub_paged(&path).expect("scrub paged");
+        assert!(
+            scrub.trees.findings.is_empty(),
+            "scrub findings: {:?}",
+            scrub.trees.findings
+        );
+        assert!(scrub.assets_verified);
+        assert_eq!(scrub.unclassified_pages, 0);
+
+        let reopened = RedDBRuntime::with_options(options).expect("reopen");
+        let cnt = reopened
+            .execute_query("SELECT COUNT(*) AS c FROM orders")
+            .expect("count orders");
+        assert_eq!(
+            cnt.result.records[0].get("c"),
+            Some(&Value::Integer(56_000))
+        );
+        let tenant0 = reopened
+            .execute_query("SELECT COUNT(*) AS c FROM orders WHERE tenant = 0")
+            .expect("tenant index count");
+        assert_eq!(
+            tenant0.result.records[0].get("c"),
+            Some(&Value::Integer(56_000 / 32))
+        );
         reopened.graceful_shutdown(true).expect("shutdown reopened");
     }
 }
