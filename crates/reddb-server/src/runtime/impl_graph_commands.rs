@@ -1425,23 +1425,70 @@ fn index_fields_from_entity(entity: &UnifiedEntity) -> Vec<(String, Value)> {
 /// (`Some`), the collection scan is restricted to the candidate entity ids
 /// while preserving `query_all` order, so the downstream stable sort and
 /// early-LIMIT behaviour stay byte-identical to the full scan. Without a
-/// cover (`None`), every row is scanned exactly as before (PRD #1574 slice 3).
+/// cover (`None`), every visible entity across both resident segments and
+/// paged B-tree backing is scanned in ascending `EntityId` order (`B-52`,
+/// PRD #1574 slice 3).
 fn scan_collection_with_candidates(
     store: &std::sync::Arc<crate::storage::unified::store::UnifiedStore>,
     collection: &str,
     candidates: &Option<std::collections::HashSet<u64>>,
 ) -> Vec<UnifiedEntity> {
+    let Some(manager) = store.get_collection(collection) else {
+        return Vec::new();
+    };
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
-    match candidates {
-        Some(ids) => store
-            .get_collection(collection)
-            .map(|manager| manager.scan(snapshot.as_ref(), |e| ids.contains(&e.id.raw())))
-            .unwrap_or_default(),
-        None => store
-            .get_collection(collection)
-            .map(|manager| manager.scan(snapshot.as_ref(), |_| true))
-            .unwrap_or_default(),
+    if let Some(ids) = candidates {
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        // For selective H3 covers, fetch sorted candidate IDs directly across
+        // both resident overlay and paged B-tree backing in ascending EntityId
+        // order instead of scanning the full collection.
+        if ids.len().saturating_mul(4) < manager.count() {
+            let mut sorted_ids: Vec<u64> = ids.iter().copied().collect();
+            sorted_ids.sort_unstable();
+            let mut out = Vec::with_capacity(sorted_ids.len());
+            for raw_id in sorted_ids {
+                if let Ok(Some(entity)) = manager.try_get(EntityId::new(raw_id), usize::MAX) {
+                    if crate::storage::unified::SegmentManager::scan_entity_visible(
+                        snapshot.as_ref(),
+                        &entity,
+                    ) {
+                        out.push(entity);
+                    }
+                }
+            }
+            return out;
+        }
+        if !manager.has_backing() {
+            return manager.scan(snapshot.as_ref(), |e| ids.contains(&e.id.raw()));
+        }
+        let mut out = Vec::new();
+        let _ = manager.try_for_each_entity(usize::MAX, |entity| {
+            if ids.contains(&entity.id.raw())
+                && crate::storage::unified::SegmentManager::scan_entity_visible(
+                    snapshot.as_ref(),
+                    entity,
+                )
+            {
+                out.push(entity.clone());
+            }
+            true
+        });
+        return out;
     }
+
+    if !manager.has_backing() {
+        return manager.scan(snapshot.as_ref(), |_| true);
+    }
+    let mut out = Vec::new();
+    let _ = manager.try_for_each_entity(usize::MAX, |entity| {
+        if crate::storage::unified::SegmentManager::scan_entity_visible(snapshot.as_ref(), entity) {
+            out.push(entity.clone());
+        }
+        true
+    });
+    out
 }
 
 /// Like [`scan_collection_with_candidates`], falling back to the Lazy 32-Byte
@@ -1878,7 +1925,7 @@ impl RedDBRuntime {
                 scan_collection_with_candidates(&store, collection, &candidates)
                     .iter()
                     .filter_map(|e| {
-                        extract_geo_from_entity(e)
+                        self.extract_spatial_column(e, collection, column)
                             .map(|(elat, elon)| crate::geo::haversine_km(lat, lon, elat, elon))
                     })
                     .collect();
@@ -1900,5 +1947,159 @@ impl RedDBRuntime {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod spatial_cold_reopen_tests {
+    use super::*;
+
+    #[test]
+    fn spatial_bbox_nearest_and_h3_cover_all_paged_rows_after_cold_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("b52-spatial-cold-reopen.rdb");
+        let opts = RedDBOptions::persistent(&path)
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_bounded_disk_residency(true)
+            .with_auto_checkpoint(0);
+
+        // Two tight clusters far apart in São Paulo + 15 target points in NE cluster.
+        let sp_nw = (-23.40_f64, -46.80_f64);
+        let sp_se = (-23.70_f64, -46.45_f64);
+        let pad = "x".repeat(256);
+
+        {
+            let seed = RedDBRuntime::with_options(opts.clone()).expect("seed runtime");
+            seed.execute_query("CREATE DOCUMENT places_unindexed")
+                .expect("create unindexed");
+            seed.execute_query("CREATE DOCUMENT places_h3")
+                .expect("create h3");
+
+            for i in 0..240usize {
+                let (lat, lon) = if i < 110 {
+                    sp_nw
+                } else if i < 225 {
+                    sp_se
+                } else {
+                    // 15 distinct points in NE cluster around (-23.42, -46.47)
+                    let step = (i - 225) as f64 * 0.0005;
+                    (-23.42 + step, -46.47 + step)
+                };
+                let body = format!(r#"{{"loc":{{"lat":{lat},"lon":{lon}}},"pad":"{pad}_{i}"}}"#);
+                seed.execute_query(&format!(
+                    "INSERT INTO places_unindexed DOCUMENT VALUES ({body})"
+                ))
+                .expect("insert unindexed");
+                seed.execute_query(&format!("INSERT INTO places_h3 DOCUMENT VALUES ({body})"))
+                    .expect("insert h3");
+            }
+            seed.execute_query("CREATE INDEX idx_places_h3_loc ON places_h3 (loc) USING H3 (7)")
+                .expect("create h3 index");
+            seed.checkpoint().expect("checkpoint");
+        }
+
+        // Cold reopen: all persisted rows reside solely on paged B-tree leaves (0 resident).
+        let mut rt = RedDBRuntime::with_options(opts).expect("cold reopen");
+        rt.stop_background_tasks_for_test();
+        rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .expect("disable result cache");
+
+        for col in ["places_unindexed", "places_h3"] {
+            let mgr = rt.db().store().get_collection(col).expect("collection");
+            assert!(
+                mgr.has_backing(),
+                "{col} must be backed by paged B-tree after cold reopen"
+            );
+            assert!(
+                mgr.scan(None, |_| true).is_empty(),
+                "{col} must have zero in-memory resident rows before queries"
+            );
+        }
+
+        let bbox_unindexed =
+            "SEARCH SPATIAL BBOX -23.44 -46.49 -23.40 -46.45 COLLECTION places_unindexed COLUMN loc LIMIT 50";
+        let bbox_h3 =
+            "SEARCH SPATIAL BBOX -23.44 -46.49 -23.40 -46.45 COLLECTION places_h3 COLUMN loc LIMIT 50";
+        let nearest_unindexed =
+            "SEARCH SPATIAL NEAREST -23.42 -46.47 K 5 COLLECTION places_unindexed COLUMN loc";
+        let nearest_h3 = "SEARCH SPATIAL NEAREST -23.42 -46.47 K 5 COLLECTION places_h3 COLUMN loc";
+        let radius_h3 =
+            "SEARCH SPATIAL RADIUS -23.42 -46.47 2.0 COLLECTION places_h3 COLUMN loc LIMIT 50";
+
+        // 1. First-query unindexed SEARCH SPATIAL BBOX (before lazy geo envelope repeat gate).
+        let q1 = rt.execute_query(bbox_unindexed).expect("unindexed bbox q1");
+        assert_eq!(
+            q1.result.records.len(),
+            15,
+            "first unindexed SEARCH SPATIAL BBOX after cold reopen must return all 15 paged rows"
+        );
+        // Repeat query (with lazy geo envelope active) matches identically.
+        let q2 = rt.execute_query(bbox_unindexed).expect("unindexed bbox q2");
+        assert_eq!(q2.result.records.len(), 15);
+
+        // 2. H3-indexed SEARCH SPATIAL BBOX & RADIUS after cold reopen.
+        let h3_bbox_cands =
+            rt.h3_bbox_candidate_ids("places_h3", "loc", -23.44, -46.49, -23.40, -46.45);
+        assert!(
+            h3_bbox_cands.as_ref().is_some_and(|s| s.len() >= 15),
+            "H3 bbox index must yield candidates after cold reopen: {h3_bbox_cands:?}"
+        );
+        let h3_bbox_res = rt.execute_query(bbox_h3).expect("h3 bbox");
+        assert_eq!(
+            h3_bbox_res.result.records.len(),
+            15,
+            "H3 SEARCH SPATIAL BBOX after cold reopen must return all 15 paged rows"
+        );
+        let h3_rad_res = rt.execute_query(radius_h3).expect("h3 radius");
+        assert_eq!(h3_rad_res.result.records.len(), 15);
+
+        // 3. SEARCH SPATIAL NEAREST K 5 on BOTH unindexed and H3-indexed collections after cold reopen.
+        let nearest_u = rt
+            .execute_query(nearest_unindexed)
+            .expect("nearest unindexed");
+        assert_eq!(
+            nearest_u.result.records.len(),
+            5,
+            "unindexed SEARCH SPATIAL NEAREST after cold reopen must return 5 nearest rows"
+        );
+        let h3_near_cands = rt.h3_nearest_candidate_ids("places_h3", "loc", -23.42, -46.47, 5);
+        assert!(
+            h3_near_cands.as_ref().is_some_and(|s| s.len() >= 5),
+            "H3 NEAREST ring expansion must resolve Document geo column after cold reopen"
+        );
+        let nearest_i = rt.execute_query(nearest_h3).expect("nearest h3");
+        assert_eq!(
+            nearest_i.result.records.len(),
+            5,
+            "H3 SEARCH SPATIAL NEAREST after cold reopen must return 5 nearest rows"
+        );
+        // Distances between unindexed and H3-indexed NEAREST must match identically.
+        let dists_u: Vec<f64> = nearest_u
+            .result
+            .records
+            .iter()
+            .map(|r| match r.get("distance_km") {
+                Some(Value::Float(d)) => *d,
+                other => panic!("expected distance float, got {other:?}"),
+            })
+            .collect();
+        let dists_i: Vec<f64> = nearest_i
+            .result
+            .records
+            .iter()
+            .map(|r| match r.get("distance_km") {
+                Some(Value::Float(d)) => *d,
+                other => panic!("expected distance float, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(dists_u, dists_i);
+
+        // 4. Live overlay insert after cold reopen is visible alongside paged rows.
+        rt.execute_query(
+            r#"INSERT INTO places_h3 DOCUMENT VALUES ({"loc":{"lat":-23.4201,"lon":-46.4701},"pad":"live_overlay"})"#,
+        )
+        .expect("insert live overlay");
+        let h3_bbox_after_live = rt.execute_query(bbox_h3).expect("h3 bbox with live");
+        assert_eq!(h3_bbox_after_live.result.records.len(), 16);
     }
 }
