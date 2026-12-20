@@ -1701,15 +1701,9 @@ impl RuntimeHashIndex {
                 else {
                     return Ok(Unfenced::Fenced);
                 };
-                {
-                    let mut cursor = index
-                        .candidates(&self.projection.digest(key))
-                        .map_err(storage_error)?;
-                    while let Some(id) = cursor.next_id().map_err(storage_error)? {
-                        candidates.try_reserve(1).map_err(read_error)?;
-                        candidates.push(id);
-                    }
-                }
+                index
+                    .collect_candidates_borrowed(&self.projection.digest(key), &mut candidates)
+                    .map_err(storage_error)?;
                 drop(index);
                 if !self.overlay.is_authoritative() {
                     return Ok(Unfenced::Fenced);
@@ -1918,15 +1912,9 @@ impl RuntimeHashIndex {
                 else {
                     return Ok(UnfencedEntities::Fallback);
                 };
-                {
-                    let mut cursor = index
-                        .candidates(&self.projection.digest(key))
-                        .map_err(storage_error)?;
-                    while let Some(id) = cursor.next_id().map_err(storage_error)? {
-                        candidates.try_reserve(1).map_err(read_error)?;
-                        candidates.push(id);
-                    }
-                }
+                index
+                    .collect_candidates_borrowed(&self.projection.digest(key), &mut candidates)
+                    .map_err(storage_error)?;
                 drop(index);
                 if !self.overlay.is_authoritative() {
                     return Ok(UnfencedEntities::Fallback);
@@ -2196,13 +2184,9 @@ impl RuntimeHashIndex {
         if index.is_some() || overlay_alone {
             let mut candidates = Vec::new();
             if let Some(index) = &index {
-                let mut cursor = index
-                    .candidates(&self.projection.digest(key))
+                index
+                    .collect_candidates_borrowed(&self.projection.digest(key), &mut candidates)
                     .map_err(storage_error)?;
-                while let Some(id) = cursor.next_id().map_err(storage_error)? {
-                    candidates.try_reserve(1).map_err(read_error)?;
-                    candidates.push(id);
-                }
             }
             // Published postings the overlay has not seen change come first.
             let mut untouched_published = 0;
@@ -3924,5 +3908,179 @@ mod tests {
         drop(runtime);
         let reopened = replay_runtime(&directory.path().join("hash.rdb"));
         assert_eq!(lookup(&reopened, "alpha").len(), 1);
+    }
+
+    #[test]
+    fn m14_published_point_reads_zero_page_clones_and_zero_blake3_recomputes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("m14-zero-clone-secidx.rdb");
+        let opts = crate::RedDBOptions::persistent(&path)
+            .with_memory_budget(64 * 1024 * 1024)
+            .with_bounded_disk_residency(true)
+            .with_auto_checkpoint(0);
+        let mut runtime = RedDBRuntime::with_options(opts).expect("runtime");
+        runtime.stop_background_tasks_for_test();
+        runtime
+            .execute_query("SET CONFIG runtime.result_cache.enabled = false")
+            .expect("disable result cache");
+        runtime
+            .execute_query(
+                "CREATE TABLE m14_zc (id INTEGER PRIMARY KEY, grp INTEGER, payload BLOB)",
+            )
+            .expect("create table");
+        runtime
+            .execute_query("CREATE INDEX idx_m14_zc_grp ON m14_zc (grp)")
+            .expect("create secondary index");
+
+        let inline_payload: Vec<u8> = (0..128u32).map(|i| (i & 0xFF) as u8).collect();
+        let mut prng: u64 = 0x9E37_79B9_7F4A_7C15;
+        let overflow_payload: Vec<u8> = (0..9_000usize)
+            .map(|_| {
+                prng ^= prng << 13;
+                prng ^= prng >> 7;
+                prng ^= prng << 17;
+                (prng >> 56) as u8
+            })
+            .collect();
+
+        // 200 inline rows, 16 incompressible 9,000 B overflow rows, and 1,200
+        // duplicate-group rows (spanning multiple secondary-index leaves).
+        runtime.execute_query("BEGIN").expect("begin bulk load");
+        for id in 1i64..=200 {
+            runtime
+                .execute_query_with_params(
+                    "INSERT INTO m14_zc (id, grp, payload) VALUES ($1, $2, $3)",
+                    &[
+                        Value::Integer(id),
+                        Value::Integer(id % 10),
+                        Value::Blob(inline_payload.clone()),
+                    ],
+                )
+                .expect("insert inline");
+        }
+        for id in 1_001i64..=1_016 {
+            runtime
+                .execute_query_with_params(
+                    "INSERT INTO m14_zc (id, grp, payload) VALUES ($1, $2, $3)",
+                    &[
+                        Value::Integer(id),
+                        Value::Integer(99),
+                        Value::Blob(overflow_payload.clone()),
+                    ],
+                )
+                .expect("insert overflow");
+        }
+        for id in 2_001i64..=3_200 {
+            runtime
+                .execute_query_with_params(
+                    "INSERT INTO m14_zc (id, grp, payload) VALUES ($1, $2, $3)",
+                    &[
+                        Value::Integer(id),
+                        Value::Integer(777),
+                        Value::Blob(inline_payload.clone()),
+                    ],
+                )
+                .expect("insert multi-leaf dup group");
+        }
+        runtime.execute_query("COMMIT").expect("commit bulk load");
+        runtime.checkpoint().expect("publish paged B-trees");
+
+        let store = runtime.db().store();
+        let pager = store.pager().expect("pager");
+        let inline_sql = "SELECT id, grp, payload FROM m14_zc WHERE id = 42";
+        let overflow_sql = "SELECT id, grp, payload FROM m14_zc WHERE id = 1007";
+        let miss_sql = "SELECT id, grp, payload FROM m14_zc WHERE id = 999999";
+
+        // Warm secondary index, primary B-tree, overflow chain, and proof digests once.
+        let r_inline = runtime.execute_query(inline_sql).expect("warm inline");
+        assert_eq!(r_inline.result.records.len(), 1);
+        assert_eq!(
+            r_inline.result.records[0].get("payload"),
+            Some(&Value::Blob(inline_payload.clone()))
+        );
+        let r_ovf = runtime.execute_query(overflow_sql).expect("warm overflow");
+        assert_eq!(r_ovf.result.records.len(), 1);
+        assert_eq!(
+            r_ovf.result.records[0].get("payload"),
+            Some(&Value::Blob(overflow_payload.clone()))
+        );
+        let r_miss = runtime.execute_query(miss_sql).expect("warm miss");
+        assert!(r_miss.result.records.is_empty());
+
+        let before = pager.cache_stats();
+        for _ in 0..32 {
+            let res = runtime.execute_query(inline_sql).expect("hot inline");
+            assert_eq!(res.result.records.len(), 1);
+            assert_eq!(res.result.records[0].get("id"), Some(&Value::Integer(42)));
+            assert_eq!(
+                res.result.records[0].get("payload"),
+                Some(&Value::Blob(inline_payload.clone()))
+            );
+
+            let res = runtime.execute_query(overflow_sql).expect("hot overflow");
+            assert_eq!(res.result.records.len(), 1);
+            assert_eq!(res.result.records[0].get("id"), Some(&Value::Integer(1007)));
+            assert_eq!(
+                res.result.records[0].get("payload"),
+                Some(&Value::Blob(overflow_payload.clone()))
+            );
+
+            let res = runtime.execute_query(miss_sql).expect("hot miss");
+            assert!(res.result.records.is_empty());
+        }
+        let after = pager.cache_stats();
+        assert_eq!(
+            after
+                .owned_clone_hits
+                .saturating_sub(before.owned_clone_hits),
+            0,
+            "warm published inline, 9 KiB overflow, and miss point reads must perform 0 hot 16 KiB Page::clones"
+        );
+        assert_eq!(
+            after.misses.saturating_sub(before.misses),
+            0,
+            "warm published point reads must incur 0 cache misses / cold BLAKE3 recomputes"
+        );
+        assert!(
+            after.hits.saturating_sub(before.hits) >= 192,
+            "warm lookups must actually traverse borrowed cached B-tree pages: delta={}",
+            after.hits.saturating_sub(before.hits)
+        );
+
+        // Multi-leaf duplicate-group secondary index lookup (1,200 postings) & MVCC update/delete.
+        let dup_grp = runtime
+            .execute_query("SELECT COUNT(*) AS cnt FROM m14_zc WHERE grp = 777")
+            .expect("multi-leaf group count");
+        assert_eq!(
+            dup_grp.result.records[0].get("cnt"),
+            Some(&Value::Integer(1_200))
+        );
+
+        let ovf_grp = runtime
+            .execute_query("SELECT COUNT(*) AS cnt FROM m14_zc WHERE grp = 99")
+            .expect("overflow group count");
+        assert_eq!(
+            ovf_grp.result.records[0].get("cnt"),
+            Some(&Value::Integer(16))
+        );
+
+        runtime
+            .execute_query("UPDATE m14_zc SET grp = 888 WHERE id = 1007")
+            .expect("update published row");
+        runtime
+            .execute_query("DELETE FROM m14_zc WHERE id = 42")
+            .expect("delete published row");
+        assert!(runtime
+            .execute_query(inline_sql)
+            .expect("deleted row")
+            .result
+            .records
+            .is_empty());
+        let updated = runtime.execute_query(overflow_sql).expect("updated row");
+        assert_eq!(updated.result.records.len(), 1);
+        assert_eq!(
+            updated.result.records[0].get("grp"),
+            Some(&Value::Integer(888))
+        );
     }
 }

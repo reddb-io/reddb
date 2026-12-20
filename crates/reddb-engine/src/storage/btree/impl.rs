@@ -1178,6 +1178,188 @@ impl<P: PageStore> BTree<P> {
         ))
     }
 
+    /// Visit keys `>= seek_key` in ascending order while borrowing leaf pages
+    /// directly from [`PageStore::with_read_page`], eliminating 16 KiB leaf
+    /// `Page::clone`s and cold BLAKE3 proof re-hashes on warm index lookups
+    /// (`M-14`).
+    ///
+    /// Callers must guarantee the tree is immutable for the duration of this
+    /// call (e.g. a pinned published generation in `SecondaryIndexRead`).
+    ///
+    /// Returns:
+    /// - `Ok(Ok(true))`: completed cleanly (`visit` returned `Break(())` or
+    ///   reached the end of the rightmost leaf).
+    /// - `Ok(Ok(false))`: hit a legacy emptied leaf or exceeded the bounded
+    ///   inline right-sibling hop budget (`MAX_BORROWED_LEAF_HOPS`); caller
+    ///   should fall back to a streaming cursor.
+    /// - `Ok(Err(e))`: `visit` returned an error (propagated without fallback).
+    /// - `Err(err)`: storage, page-proof, or corruption error (propagated
+    ///   without fallback).
+    #[cfg(feature = "full")]
+    pub(crate) fn try_visit_keys_from_borrowed<E>(
+        &self,
+        seek_key: &[u8],
+        mut visit: impl FnMut(&[u8]) -> Result<std::ops::ControlFlow<()>, E>,
+    ) -> BTreeResult<Result<bool, E>> {
+        // Handle single-leaf and small boundary-straddling buckets zero-clone,
+        // while delegating large multi-leaf scans to `BTreeCursor` so its
+        // `RingBufferContext::bulk_read()` protects hot cache residency.
+        const MAX_BORROWED_LEAF_HOPS: usize = 4;
+
+        let root_id = self.root_page_id();
+        if root_id == 0 {
+            return Ok(Ok(true));
+        }
+
+        enum Step<E> {
+            Child(u32),
+            Done,
+            VisitErr(E),
+            NeedsFallback,
+            Hop { next_leaf: u32, high_key: Vec<u8> },
+        }
+
+        let mut current_id = root_id;
+        let mut visited_leaves = [0u32; MAX_BORROWED_LEAF_HOPS + 1];
+        let mut visited_len = 0usize;
+        let mut next_hop: Option<(u32, Vec<u8>)> = None;
+        let mut reached_leaf = false;
+
+        for _ in 0..64 {
+            let step =
+                self.pager
+                    .with_read_page(current_id, |page| match page.page_type()? {
+                        PageType::BTreeInterior => Ok(Step::Child(find_child(page, seek_key)?)),
+                        PageType::BTreeLeaf => {
+                            let cells = usize::from(page.cell_count());
+                            let next_leaf = leaf_right_sibling(page);
+                            if cells == 0 {
+                                return Ok(if next_leaf == 0 {
+                                    Step::Done
+                                } else {
+                                    Step::NeedsFallback
+                                });
+                            }
+                            let start_pos = match search_leaf(page, seek_key)? {
+                                SearchResult::Found(pos) | SearchResult::NotFound(pos) => pos,
+                            };
+                            for pos in start_pos..cells {
+                                let (cell_key, _) = read_leaf_cell_borrowed(page, pos)?;
+                                match visit(cell_key) {
+                                    Ok(std::ops::ControlFlow::Continue(())) => {}
+                                    Ok(std::ops::ControlFlow::Break(())) => return Ok(Step::Done),
+                                    Err(err) => return Ok(Step::VisitErr(err)),
+                                }
+                            }
+                            if next_leaf == 0 {
+                                Ok(Step::Done)
+                            } else {
+                                let high_key = read_leaf_cell_borrowed(page, cells - 1)?.0.to_vec();
+                                Ok(Step::Hop {
+                                    next_leaf,
+                                    high_key,
+                                })
+                            }
+                        }
+                        other => Err(BTreeError::Corrupted(format!(
+                            "Unexpected page type in B-tree: {:?}",
+                            other
+                        ))),
+                    })??;
+
+            match step {
+                Step::Child(child_id) => current_id = child_id,
+                Step::Done => return Ok(Ok(true)),
+                Step::VisitErr(err) => return Ok(Err(err)),
+                Step::NeedsFallback => return Ok(Ok(false)),
+                Step::Hop {
+                    next_leaf,
+                    high_key,
+                } => {
+                    visited_leaves[visited_len] = current_id;
+                    visited_len += 1;
+                    next_hop = Some((next_leaf, high_key));
+                    reached_leaf = true;
+                    break;
+                }
+            }
+        }
+
+        if !reached_leaf {
+            return Err(BTreeError::Corrupted(
+                "B-tree descent exceeds maximum depth".into(),
+            ));
+        }
+
+        let mut hops = 0usize;
+        while let Some((leaf_id, prev_high_key)) = next_hop.take() {
+            if hops >= MAX_BORROWED_LEAF_HOPS {
+                return Ok(Ok(false));
+            }
+            if visited_leaves[..visited_len].contains(&leaf_id) {
+                return Err(BTreeError::Corrupted("leaf chain contains a cycle".into()));
+            }
+            visited_leaves[visited_len] = leaf_id;
+            visited_len += 1;
+            hops += 1;
+
+            let step = self.pager.with_read_page(leaf_id, |page| {
+                if page.page_type()? != PageType::BTreeLeaf {
+                    return Err(BTreeError::Corrupted(
+                        "cursor reached a non-leaf page".into(),
+                    ));
+                }
+                let cells = usize::from(page.cell_count());
+                let next_leaf = leaf_right_sibling(page);
+                if cells == 0 {
+                    return Ok(if next_leaf == 0 {
+                        Step::Done
+                    } else {
+                        Step::NeedsFallback
+                    });
+                }
+                let (first_key, _) = read_leaf_cell_borrowed(page, 0)?;
+                if first_key <= prev_high_key.as_slice() {
+                    return Err(BTreeError::Corrupted(
+                        "leaf chain does not advance its key range".into(),
+                    ));
+                }
+                for pos in 0..cells {
+                    let (cell_key, _) = read_leaf_cell_borrowed(page, pos)?;
+                    match visit(cell_key) {
+                        Ok(std::ops::ControlFlow::Continue(())) => {}
+                        Ok(std::ops::ControlFlow::Break(())) => return Ok(Step::Done),
+                        Err(err) => return Ok(Step::VisitErr(err)),
+                    }
+                }
+                if next_leaf == 0 {
+                    Ok(Step::Done)
+                } else {
+                    let high_key = read_leaf_cell_borrowed(page, cells - 1)?.0.to_vec();
+                    Ok(Step::Hop {
+                        next_leaf,
+                        high_key,
+                    })
+                }
+            })??;
+
+            match step {
+                Step::Child(_) => unreachable!("leaf hop never returns Child"),
+                Step::Done => return Ok(Ok(true)),
+                Step::VisitErr(err) => return Ok(Err(err)),
+                Step::NeedsFallback => return Ok(Ok(false)),
+                Step::Hop {
+                    next_leaf,
+                    high_key,
+                } => {
+                    next_hop = Some((next_leaf, high_key));
+                }
+            }
+        }
+
+        Ok(Ok(true))
+    }
+
     /// Read-only descent from `page_id` returning the leaf ID together with
     /// the already-fetched (and verified, on proof-backed pagers) [`Page`],
     /// avoiding 16 KiB interior clones (`M-15` Slice 1) and duplicate leaf fetches.
