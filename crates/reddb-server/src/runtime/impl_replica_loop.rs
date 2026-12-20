@@ -18,7 +18,7 @@ pub(super) struct ReplicaReplayWatermark {
 }
 
 impl ReplicaReplayWatermark {
-    fn including(previous: Option<Self>, change: &ChangeRecord) -> Self {
+    pub(super) fn including(previous: Option<Self>, change: &ChangeRecord) -> Self {
         // A newly observed term proves only the WAL we replayed.
         let first_lsn = previous
             .filter(|applied| applied.term == change.term)
@@ -129,12 +129,14 @@ struct ActiveBinaryWalStream {
 }
 
 #[cfg(not(target_family = "wasm"))]
+#[allow(clippy::too_many_arguments)]
 async fn acknowledge_replica_cursor(
     client: &mut crate::grpc::proto::red_db_client::RedDbClient<tonic::transport::Channel>,
     request_auth: &crate::replication::request_auth::ReplicaRequestAuth,
     runtime: &RedDBRuntime,
     replica_id: &str,
     applied_lsn: u64,
+    durable_lsn: u64,
     bidi_ack_tx: Option<&tokio::sync::mpsc::Sender<crate::grpc::proto::WalStreamBidiRequest>>,
 ) -> Result<(), tonic::Status> {
     let apply_errors = runtime.replica_apply_error_counts();
@@ -154,7 +156,7 @@ async fn acknowledge_replica_cursor(
             open: None,
             ack: Some(crate::grpc::proto::WalStreamBidiAck {
                 applied_lsn,
-                durable_lsn: applied_lsn,
+                durable_lsn,
                 apply_errors_total,
                 divergence_total,
             }),
@@ -166,7 +168,7 @@ async fn acknowledge_replica_cursor(
     let ack_payload = reddb_wire::replication::WalStreamAck {
         replica_id: replica_id.to_string(),
         applied_lsn,
-        durable_lsn: applied_lsn,
+        durable_lsn,
         apply_errors_total,
         divergence_total,
     };
@@ -175,6 +177,284 @@ async fn acknowledge_replica_cursor(
             .unwrap_or_else(|_| "{}".to_string()),
     });
     client.ack_replica_lsn(ack_request).await.map(|_| ())
+}
+
+#[cfg(not(target_family = "wasm"))]
+enum StageApplyMsg {
+    Batch {
+        changes: Vec<ChangeRecord>,
+        raw_records: Vec<(u64, Vec<u8>)>,
+        primary_lsn: u64,
+        oldest_available_lsn: Option<u64>,
+        bidi_ack_tx: Option<tokio::sync::mpsc::Sender<crate::grpc::proto::WalStreamBidiRequest>>,
+    },
+    Drain(std::sync::mpsc::SyncSender<Result<u64, String>>),
+    Shutdown,
+}
+
+#[cfg(not(target_family = "wasm"))]
+struct PipelinedReplicaApplier {
+    tx: std::sync::mpsc::SyncSender<StageApplyMsg>,
+    shared_applied_lsn: Arc<std::sync::atomic::AtomicU64>,
+    last_error: Arc<parking_lot::Mutex<Option<String>>>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl PipelinedReplicaApplier {
+    fn start(
+        runtime: RedDBRuntime,
+        replica_id: String,
+        applier: Arc<parking_lot::Mutex<LogicalChangeApplier>>,
+        replayed_wal: Arc<parking_lot::Mutex<Option<ReplicaReplayWatermark>>>,
+        stage_wal: Arc<parking_lot::Mutex<super::impl_primary_replica_file::ReplicaStageWal>>,
+        initial_applied_lsn: u64,
+    ) -> Option<Self> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<StageApplyMsg>(64);
+        let shared_applied_lsn = Arc::new(std::sync::atomic::AtomicU64::new(initial_applied_lsn));
+        let last_error = Arc::new(parking_lot::Mutex::new(None::<String>));
+        let worker_applied = Arc::clone(&shared_applied_lsn);
+        let worker_error = Arc::clone(&last_error);
+        let join = std::thread::Builder::new()
+            .name("reddb-replica-apply".to_string())
+            .spawn(move || {
+                const MAX_COALESCED_RECORDS: usize = 512;
+                let mut current_applied = initial_applied_lsn;
+                let mut has_buffered_relay = false;
+                let mut failed = false;
+
+                let apply_wave = |wave_changes: &[ChangeRecord],
+                                  wave_raw: &[(u64, Vec<u8>)],
+                                  primary_lsn: u64,
+                                  oldest_available_lsn: Option<u64>,
+                                  bidi_ack_tx: Option<
+                    &tokio::sync::mpsc::Sender<crate::grpc::proto::WalStreamBidiRequest>,
+                >,
+                                  current_applied: &mut u64,
+                                  has_buffered_relay: &mut bool|
+                 -> Result<(), String> {
+                    if wave_changes.is_empty() {
+                        return Ok(());
+                    }
+                    let applier_guard = applier.lock();
+                    let mut wm_guard = replayed_wal.lock();
+                    let range_authority =
+                        runtime.inner.write_gate.primary_replica_range_authority();
+                    let mut final_watermark = *wm_guard;
+                    let mut last_lsn = *current_applied;
+                    let mut relay_refs: Vec<(u64, &[u8])> = Vec::with_capacity(wave_raw.len());
+                    for ((_, raw), change) in wave_raw.iter().zip(wave_changes.iter()) {
+                        final_watermark =
+                            Some(ReplicaReplayWatermark::including(final_watermark, change));
+                        last_lsn = last_lsn.max(change.lsn);
+                        relay_refs.push((change.lsn, raw.as_slice()));
+                    }
+                    let mut relay_deferral =
+                        super::impl_primary_replica_file::RelayDeferral::Synced;
+                    let mut publish_progress = |actions: DeferredStoreWalActions| {
+                        let cursor = RedDBRuntime::replica_cursor_config(
+                            last_lsn,
+                            final_watermark,
+                            primary_lsn,
+                            oldest_available_lsn,
+                        )?;
+                        let deferral = runtime.record_replica_relay_batch_with_cursor(
+                            &replica_id,
+                            &relay_refs,
+                            last_lsn,
+                            Some(&cursor),
+                            actions,
+                            true,
+                        )?;
+                        relay_deferral = deferral;
+                        Ok(())
+                    };
+                    applier_guard
+                        .apply_replica_batch_with_progress(
+                            runtime.inner.db.snapshot().as_ref(),
+                            wave_changes,
+                            range_authority.as_ref(),
+                            Some(&mut publish_progress as &mut ReplicaProgressPublisher<'_>),
+                        )
+                        .map_err(|err| err.to_string())?;
+                    for change in wave_changes {
+                        runtime.sync_replicated_aux_state(
+                            &change.collection,
+                            change.entity_id,
+                            &change.entity_kind,
+                            change.operation,
+                        );
+                    }
+                    *wm_guard = final_watermark;
+                    drop(wm_guard);
+                    drop(applier_guard);
+                    if last_lsn > *current_applied {
+                        *current_applied = last_lsn;
+                        worker_applied.store(last_lsn, AtomicOrdering::Release);
+                        runtime.publish_replica_watermark(
+                            final_watermark.filter(|w| w.last_lsn == last_lsn),
+                        );
+                        if let Some(ack_tx) = bidi_ack_tx {
+                            let _ = ack_tx.try_send(crate::grpc::proto::WalStreamBidiRequest {
+                                open: None,
+                                ack: Some(crate::grpc::proto::WalStreamBidiAck {
+                                    applied_lsn: last_lsn,
+                                    durable_lsn: last_lsn,
+                                    apply_errors_total: 0,
+                                    divergence_total: 0,
+                                }),
+                            });
+                        }
+                    }
+                    match relay_deferral {
+                        super::impl_primary_replica_file::RelayDeferral::SealReady => {
+                            *has_buffered_relay = false;
+                            let _ = runtime.materialize_pending_replica_relay(&replica_id);
+                        }
+                        super::impl_primary_replica_file::RelayDeferral::Buffered => {
+                            *has_buffered_relay = true;
+                        }
+                        super::impl_primary_replica_file::RelayDeferral::Synced => {
+                            *has_buffered_relay = false;
+                        }
+                    }
+                    let _ = stage_wal
+                        .lock()
+                        .maybe_truncate_if_caught_up(*current_applied);
+                    Ok(())
+                };
+
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        StageApplyMsg::Batch {
+                            mut changes,
+                            mut raw_records,
+                            mut primary_lsn,
+                            mut oldest_available_lsn,
+                            mut bidi_ack_tx,
+                        } => {
+                            let mut pending_drain = None;
+                            let mut saw_shutdown = false;
+                            while changes.len() < MAX_COALESCED_RECORDS {
+                                match rx.try_recv() {
+                                    Ok(StageApplyMsg::Batch {
+                                        changes: more_changes,
+                                        raw_records: more_raw,
+                                        primary_lsn: more_primary,
+                                        oldest_available_lsn: more_oldest,
+                                        bidi_ack_tx: more_ack,
+                                    }) => {
+                                        changes.extend(more_changes);
+                                        raw_records.extend(more_raw);
+                                        primary_lsn = primary_lsn.max(more_primary);
+                                        oldest_available_lsn = more_oldest.or(oldest_available_lsn);
+                                        if more_ack.is_some() {
+                                            bidi_ack_tx = more_ack;
+                                        }
+                                    }
+                                    Ok(StageApplyMsg::Drain(reply)) => {
+                                        pending_drain = Some(reply);
+                                        break;
+                                    }
+                                    Ok(StageApplyMsg::Shutdown) => {
+                                        saw_shutdown = true;
+                                        break;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            if !failed {
+                                if let Err(err) = apply_wave(
+                                    &changes,
+                                    &raw_records,
+                                    primary_lsn,
+                                    oldest_available_lsn,
+                                    bidi_ack_tx.as_ref(),
+                                    &mut current_applied,
+                                    &mut has_buffered_relay,
+                                ) {
+                                    failed = true;
+                                    *worker_error.lock() = Some(err);
+                                }
+                            }
+                            if let Some(reply) = pending_drain {
+                                if has_buffered_relay && !failed {
+                                    has_buffered_relay = false;
+                                    let _ = runtime.materialize_pending_replica_relay(&replica_id);
+                                }
+                                let _ = stage_wal
+                                    .lock()
+                                    .maybe_truncate_if_caught_up(current_applied);
+                                let err = worker_error.lock().take();
+                                failed = false;
+                                let _ = reply.send(match err {
+                                    Some(msg) => Err(msg),
+                                    None => Ok(current_applied),
+                                });
+                            }
+                            if saw_shutdown {
+                                break;
+                            }
+                        }
+                        StageApplyMsg::Drain(reply) => {
+                            if has_buffered_relay && !failed {
+                                has_buffered_relay = false;
+                                let _ = runtime.materialize_pending_replica_relay(&replica_id);
+                            }
+                            let _ = stage_wal
+                                .lock()
+                                .maybe_truncate_if_caught_up(current_applied);
+                            let err = worker_error.lock().take();
+                            failed = false;
+                            let _ = reply.send(match err {
+                                Some(msg) => Err(msg),
+                                None => Ok(current_applied),
+                            });
+                        }
+                        StageApplyMsg::Shutdown => break,
+                    }
+                }
+                if has_buffered_relay && !failed {
+                    let _ = runtime.materialize_pending_replica_relay(&replica_id);
+                }
+                if !failed {
+                    let _ = stage_wal.lock().truncate_all();
+                }
+            })
+            .ok()?;
+        Some(Self {
+            tx,
+            shared_applied_lsn,
+            last_error,
+            join: Some(join),
+        })
+    }
+
+    async fn drain(&self) -> Result<u64, String> {
+        let tx = self.tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+            if tx.send(StageApplyMsg::Drain(reply_tx)).is_err() {
+                return Err("replica Stage-2 applier stopped".to_string());
+            }
+            reply_rx
+                .recv()
+                .unwrap_or_else(|_| Err("replica Stage-2 applier dropped".to_string()))
+        })
+        .await
+        .unwrap_or_else(|err| Err(err.to_string()))
+    }
+
+    async fn shutdown(mut self) {
+        let _ = self.drain().await;
+        let _ = self.tx.send(StageApplyMsg::Shutdown);
+        if let Some(join) = self.join.take() {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = join.join();
+            })
+            .await;
+        }
+    }
 }
 
 fn catchup_mode_from_wire(
@@ -755,6 +1035,145 @@ mod tests {
         .expect("primary must observe inline bidi ACK");
 
         drop(tx);
+        task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn wal_first_bidi_ack_and_wait_for_lsn_survives_promotion_with_zero_loss() {
+        use crate::auth::{AuthConfig, AuthStore};
+        use crate::replication::{CommitPolicy, ReplicationConfig};
+        use crate::{GrpcServerOptions, RedDBGrpcServer};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let primary_path = dir.path().join("primary.rdb");
+        let replica_path = dir.path().join("replica.rdb");
+
+        let primary_cfg = ReplicationConfig::primary();
+        let primary = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&primary_path).with_replication(primary_cfg),
+        )
+        .expect("primary");
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        let endpoint = format!("http://{address}");
+        let server = RedDBGrpcServer::with_options(
+            primary.clone(),
+            GrpcServerOptions {
+                bind_addr: address.to_string(),
+                tls: None,
+            },
+            Arc::new(AuthStore::new(AuthConfig {
+                enabled: false,
+                require_auth: false,
+                ..AuthConfig::default()
+            })),
+        );
+        let task = tokio::spawn(async move {
+            server.serve_on(listener).await.expect("gRPC server");
+        });
+
+        let mut rep_cfg = ReplicationConfig::replica(endpoint.clone());
+        rep_cfg.poll_interval_ms = 20;
+        let replica = RedDBRuntime::with_options(
+            RedDBOptions::persistent(&replica_path)
+                .with_replication(rep_cfg)
+                .with_replica_loop_enabled(false),
+        )
+        .expect("replica");
+        let replica_id = replica.resolve_replica_id();
+        replica.start_replica_loop(endpoint);
+
+        // Wait for replica to register on primary before synchronous `ack_n=1` writes.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if !primary.primary_replica_snapshots().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("replica connected to primary");
+
+        // DDL barrier + 40 synchronous `ack_n=1` inserts exercising primary async
+        // projection + immediate `wal_buffer` wake + replica WAL-first `durable_lsn`
+        // inline bidi ACK + Stage-2 coalesced apply.
+        let p_clone = primary.clone();
+        let head = tokio::task::spawn_blocking(move || {
+            p_clone
+                .execute_query("CREATE TABLE wf_items (id INTEGER PRIMARY KEY, val INTEGER)")
+                .expect("create table");
+            for i in 1..=40i64 {
+                p_clone
+                    .execute_query(&format!(
+                        "INSERT INTO wf_items (id, val) VALUES ({i}, {})",
+                        i * 3
+                    ))
+                    .expect("sync insert");
+                let lsn = p_clone.primary_logical_head_lsn();
+                p_clone
+                    .enforce_commit_policy_for_policy(lsn, CommitPolicy::AckN(1))
+                    .expect("ack_n=1 must wake on WAL-first durable_lsn");
+            }
+            p_clone.primary_logical_head_lsn()
+        })
+        .await
+        .expect("primary writes");
+        assert!(head >= 41);
+
+        // Causal read-your-writes via PG 19-style `wait_for_lsn` (`LsnWaitRegistry`)
+        // must wait for Stage-2 apply and expose all 40/40 rows.
+        let r_wait = replica.clone();
+        tokio::task::spawn_blocking(move || {
+            r_wait
+                .wait_for_lsn(head, Duration::from_secs(10))
+                .expect("wait_for_lsn runtime")
+                .expect("wait_for_lsn must reach primary head");
+        })
+        .await
+        .expect("wait task");
+
+        let count_res = replica
+            .execute_query("SELECT COUNT(*) AS cnt, SUM(val) AS total FROM wf_items")
+            .expect("replica query");
+        assert_eq!(
+            count_res.result.records[0].get("cnt"),
+            Some(&Value::Integer(40))
+        );
+        assert_eq!(
+            count_res.result.records[0].get("total"),
+            Some(&Value::Integer(3 * (40 * 41 / 2)))
+        );
+
+        // Primary async projection sync barrier must bring durable_projection_lsn to head.
+        primary
+            .primary_replication()
+            .expect("primary repl")
+            .sync_durable_projections()
+            .expect("sync primary projections");
+        assert!(
+            primary
+                .primary_replication()
+                .expect("primary repl")
+                .durable_projection_lsn()
+                >= head
+        );
+
+        // Hot promotion drains Stage 2, validates relay, and preserves 40/40 rows.
+        let promoted = replica
+            .promote_to_primary_in_process(&replica_id, 2, head)
+            .expect("hot promote replica");
+        assert_eq!(promoted.term, 2);
+        let post_promote = replica
+            .execute_query("SELECT COUNT(*) AS cnt FROM wf_items")
+            .expect("post-promote query");
+        assert_eq!(
+            post_promote.result.records[0].get("cnt"),
+            Some(&Value::Integer(40))
+        );
+
         task.abort();
     }
 
@@ -1344,7 +1763,7 @@ impl RedDBRuntime {
         )
     }
 
-    fn replica_cursor_config(
+    pub(super) fn replica_cursor_config(
         lsn: u64,
         applied: Option<ReplicaReplayWatermark>,
         primary_lsn: u64,
@@ -1568,21 +1987,6 @@ impl RedDBRuntime {
             .options()
             .replication
             .max_batch_size;
-        let mut since_lsn = self.config_u64("replication.last_applied_lsn", 0);
-        let force_reclone;
-        match self.replica_rejoin_startup(since_lsn) {
-            ReplicaRejoinStartup::Continue {
-                since_lsn: planned,
-                force_reclone: planned_reclone,
-            } => {
-                since_lsn = planned;
-                force_reclone = planned_reclone;
-            }
-            ReplicaRejoinStartup::Blocked { state, message } => {
-                self.persist_replication_health(state, &message, None, None);
-                return;
-            }
-        }
         // Issue #812 — stable identity sent on every WAL pull so the primary
         // can self-register this replica and attribute pulls to it. When the
         // primary authenticates replication, its principal is also the slot
@@ -1615,12 +2019,38 @@ impl RedDBRuntime {
         } else {
             self.resolve_replica_id()
         };
+        if let Err(err) = self.recover_replica_stage_wal(&replica_id) {
+            self.persist_replication_health(
+                "cursor_error",
+                &format!("failed to replay staged replica WAL: {err}"),
+                None,
+                None,
+            );
+            return;
+        }
+        let mut since_lsn = self.config_u64("replication.last_applied_lsn", 0);
+        let force_reclone;
+        match self.replica_rejoin_startup(since_lsn) {
+            ReplicaRejoinStartup::Continue {
+                since_lsn: planned,
+                force_reclone: planned_reclone,
+            } => {
+                since_lsn = planned;
+                force_reclone = planned_reclone;
+            }
+            ReplicaRejoinStartup::Blocked { state, message } => {
+                self.persist_replication_health(state, &message, None, None);
+                return;
+            }
+        }
         let installed_snapshot_token =
             self.config_string("replication.rebootstrap_snapshot_token", "");
         let mut installed_snapshot_token =
             (!installed_snapshot_token.is_empty()).then_some(installed_snapshot_token);
 
-        let runtime = match tokio::runtime::Builder::new_current_thread()
+        let runtime = match tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("reddb-replica-io")
             .enable_all()
             .build()
         {
@@ -1722,25 +2152,49 @@ impl RedDBRuntime {
             // monotonicity across pulls. Seed with the persisted
             // `last_applied_lsn` so reboots don't lose the chain
             // pointer.
-            let mut replayed_wal = match self.replica_replay_watermark() {
+            let replayed_wal_init = match self.replica_replay_watermark() {
                 Ok(applied) => applied.filter(|applied| applied.last_lsn == since_lsn),
                 Err(err) => {
                     self.persist_replication_health("cursor_error", &err.to_string(), None, None);
                     return;
                 }
             };
-            self.publish_replica_watermark(replayed_wal);
-            let starting_term = replayed_wal
+            self.publish_replica_watermark(replayed_wal_init);
+            let starting_term = replayed_wal_init
                 .map_or(crate::replication::DEFAULT_REPLICATION_TERM, |applied| {
                     applied.term
                 })
                 .max(self.current_replication_term());
-            let mut applier = LogicalChangeApplier::with_watermark_and_term_store(
-                since_lsn,
-                starting_term,
-                self.shared_term_store(),
-                self.inner.replica_apply_metrics.clone(),
-            );
+            let shared_replayed_wal = Arc::new(parking_lot::Mutex::new(replayed_wal_init));
+            let shared_applier = Arc::new(parking_lot::Mutex::new(
+                LogicalChangeApplier::with_watermark_and_term_store(
+                    since_lsn,
+                    starting_term,
+                    self.shared_term_store(),
+                    self.inner.replica_apply_metrics.clone(),
+                ),
+            ));
+            let stage_wal = if std::env::var(REPLICA_LOOP_CRASH_ENV).is_err() {
+                self.replica_stage_wal_path(&replica_id)
+                    .and_then(|path| {
+                        super::impl_primary_replica_file::ReplicaStageWal::open(&path, since_lsn)
+                            .ok()
+                    })
+                    .map(|wal| Arc::new(parking_lot::Mutex::new(wal)))
+            } else {
+                None
+            };
+            let mut pipelined_applier = stage_wal.as_ref().and_then(|wal| {
+                PipelinedReplicaApplier::start(
+                    self.clone(),
+                    replica_id.clone(),
+                    Arc::clone(&shared_applier),
+                    Arc::clone(&shared_replayed_wal),
+                    Arc::clone(wal),
+                    since_lsn,
+                )
+            });
+            let mut has_pipelined_inflight = false;
             // Register the replica and publish a healthy link state before
             // entering the 30-second tail-follow wait on an empty primary.
             // Resume the long wait only after a successful pull, including on reconnect.
@@ -1871,6 +2325,12 @@ impl RedDBRuntime {
                             installed_snapshot_token = None;
                         }
                         if chunk.needs_rebootstrap {
+                            if has_pipelined_inflight {
+                                if let Some(ref pipelined) = pipelined_applier {
+                                    let _ = pipelined.drain().await;
+                                }
+                                has_pipelined_inflight = false;
+                            }
                             active_stream = None;
                             let reason = chunk.invalidation_reason.as_deref().unwrap_or("unknown");
                             let catchup_mode = catchup_mode_from_wire(chunk.catchup.as_ref());
@@ -1918,16 +2378,32 @@ impl RedDBRuntime {
                                 .await
                                 {
                                     Ok(Ok(outcome)) => {
+                                        if let Some(old) = pipelined_applier.take() {
+                                            old.shutdown().await;
+                                        }
                                         since_lsn = outcome.checkpoint_lsn;
                                         installed_snapshot_token = outcome.snapshot_token;
-                                        replayed_wal = None;
+                                        *shared_replayed_wal.lock() = None;
                                         pending_ack_lsn = (since_lsn > 0).then_some(since_lsn);
-                                        applier = LogicalChangeApplier::with_watermark_and_term_store(
-                                            since_lsn,
-                                            self.current_replication_term(),
-                                            self.shared_term_store(),
-                                            self.inner.replica_apply_metrics.clone(),
-                                        );
+                                        *shared_applier.lock() =
+                                            LogicalChangeApplier::with_watermark_and_term_store(
+                                                since_lsn,
+                                                self.current_replication_term(),
+                                                self.shared_term_store(),
+                                                self.inner.replica_apply_metrics.clone(),
+                                            );
+                                        if let Some(ref wal) = stage_wal {
+                                            let _ = wal.lock().truncate_all();
+                                            pipelined_applier = PipelinedReplicaApplier::start(
+                                                self.clone(),
+                                                replica_id.clone(),
+                                                Arc::clone(&shared_applier),
+                                                Arc::clone(&shared_replayed_wal),
+                                                Arc::clone(wal),
+                                                since_lsn,
+                                            );
+                                        }
+                                        has_pipelined_inflight = false;
                                         persist_health_with_catchup(
                                             "healthy",
                                             "",
@@ -2006,6 +2482,12 @@ impl RedDBRuntime {
                                 .map(|oldest| oldest > since_lsn.saturating_add(1))
                                 .unwrap_or(false)
                         {
+                            if has_pipelined_inflight {
+                                if let Some(ref pipelined) = pipelined_applier {
+                                    let _ = pipelined.drain().await;
+                                }
+                                has_pipelined_inflight = false;
+                            }
                             active_stream = None;
                             self.inner.db.begin_rebootstrap();
                             let staged_lsn = if self.config_string("replication.state", "")
@@ -2050,16 +2532,32 @@ impl RedDBRuntime {
                                 .await
                                 {
                                     Ok(Ok(outcome)) => {
+                                        if let Some(old) = pipelined_applier.take() {
+                                            old.shutdown().await;
+                                        }
                                         since_lsn = outcome.checkpoint_lsn;
                                         installed_snapshot_token = outcome.snapshot_token;
-                                        replayed_wal = None;
+                                        *shared_replayed_wal.lock() = None;
                                         pending_ack_lsn = (since_lsn > 0).then_some(since_lsn);
-                                        applier = LogicalChangeApplier::with_watermark_and_term_store(
-                                            since_lsn,
-                                            self.current_replication_term(),
-                                            self.shared_term_store(),
-                                            self.inner.replica_apply_metrics.clone(),
-                                        );
+                                        *shared_applier.lock() =
+                                            LogicalChangeApplier::with_watermark_and_term_store(
+                                                since_lsn,
+                                                self.current_replication_term(),
+                                                self.shared_term_store(),
+                                                self.inner.replica_apply_metrics.clone(),
+                                            );
+                                        if let Some(ref wal) = stage_wal {
+                                            let _ = wal.lock().truncate_all();
+                                            pipelined_applier = PipelinedReplicaApplier::start(
+                                                self.clone(),
+                                                replica_id.clone(),
+                                                Arc::clone(&shared_applier),
+                                                Arc::clone(&shared_replayed_wal),
+                                                Arc::clone(wal),
+                                                since_lsn,
+                                            );
+                                        }
+                                        has_pipelined_inflight = false;
                                         persist_health(
                                             "healthy",
                                             "",
@@ -2153,6 +2651,7 @@ impl RedDBRuntime {
                                 self,
                                 &replica_id,
                                 applied_lsn,
+                                applied_lsn,
                                 None,
                             )
                             .await
@@ -2178,6 +2677,200 @@ impl RedDBRuntime {
                             }
                             pending_ack_lsn = None;
                         }
+                        // M-07 Part 5: PG-style WAL-First Binary ACK-Before-Apply fast path.
+                        // When connected over persistent `StreamWalBidi` with a file-backed
+                        // `ReplicaStageWal`, pre-validated contiguous plain DML chunks are
+                        // sequentially appended + `fdatasync`'d into `wal_stage.bin` off the
+                        // Tokio reactor, IMMEDIATELY ACKed via inline binary `WalStreamBidiAck`
+                        // (`durable_lsn`), and handed over to the dedicated Stage-2 applier
+                        // thread to coalesce & apply into `.rdb` + `LsnWaitRegistry` in parallel.
+                        let wal_first_ack_tx = active_stream
+                            .as_ref()
+                            .and_then(|s| s.bidi_ack_tx.clone());
+                        if !chunk.records.is_empty() {
+                            if let (Some(wal), Some(pipelined), Some(ack_tx)) = (
+                                stage_wal.as_ref(),
+                                pipelined_applier.as_ref(),
+                                wal_first_ack_tx,
+                            ) {
+                                let decoded_plain = if pipelined.last_error.lock().is_none() {
+                                    let current_term = self.current_replication_term();
+                                    let range_authority = self
+                                        .inner
+                                        .write_gate
+                                        .primary_replica_range_authority();
+                                    let mut expected_lsn = since_lsn;
+                                    let mut changes = Vec::with_capacity(chunk.records.len());
+                                    let mut eligible = true;
+                                    for record in &chunk.records {
+                                        let Ok(change) = ChangeRecord::decode(&record.data) else {
+                                            eligible = false;
+                                            break;
+                                        };
+                                        let is_plain = matches!(
+                                            change.operation,
+                                            ChangeOperation::Insert
+                                                | ChangeOperation::Update
+                                                | ChangeOperation::Delete
+                                        );
+                                        let contiguous =
+                                            change.lsn == expected_lsn.saturating_add(1);
+                                        let term_ok = change.term >= current_term;
+                                        let auth_ok = range_authority.as_ref().is_none_or(|auth| {
+                                            change.term >= auth.min_term
+                                                && change.ownership_epoch.unwrap_or(0)
+                                                    >= auth.min_ownership_epoch
+                                        });
+                                        if !is_plain || !contiguous || !term_ok || !auth_ok {
+                                            eligible = false;
+                                            break;
+                                        }
+                                        expected_lsn = change.lsn;
+                                        changes.push(change);
+                                    }
+                                    eligible.then_some((changes, expected_lsn))
+                                } else {
+                                    None
+                                };
+                                if let Some((changes, batch_max_lsn)) = decoded_plain {
+                                    if let Some(result) = relay_files.join_next().await {
+                                        result.expect("invariant: replica relay worker must complete");
+                                    }
+                                    let raw_records: Vec<(u64, Vec<u8>)> = chunk
+                                        .records
+                                        .into_iter()
+                                        .map(|r| (r.lsn, r.data))
+                                        .collect();
+                                    let stage_terms: Vec<u64> =
+                                        changes.iter().map(|c| c.term).collect();
+                                    let wal_for_sync = Arc::clone(wal);
+                                    let stage_res = tokio::task::spawn_blocking(move || {
+                                        let refs: Vec<(u64, u64, &[u8])> = raw_records
+                                            .iter()
+                                            .zip(stage_terms.iter())
+                                            .map(|((lsn, data), &term)| {
+                                                (*lsn, term, data.as_slice())
+                                            })
+                                            .collect();
+                                        let staged_lsn =
+                                            wal_for_sync.lock().append_batch_and_sync(&refs)?;
+                                        Ok::<(u64, Vec<(u64, Vec<u8>)>), std::io::Error>((
+                                            staged_lsn,
+                                            raw_records,
+                                        ))
+                                    })
+                                    .await;
+                                    match stage_res {
+                                        Ok(Ok((staged_lsn, raw_records))) => {
+                                            let durable_lsn = staged_lsn.max(batch_max_lsn);
+                                            let applied_so_far = pipelined
+                                                .shared_applied_lsn
+                                                .load(AtomicOrdering::Acquire);
+                                            since_lsn = durable_lsn;
+                                            pending_ack_lsn = Some(durable_lsn);
+                                            let ack_res = acknowledge_replica_cursor(
+                                                &mut client,
+                                                &request_auth,
+                                                self,
+                                                &replica_id,
+                                                applied_so_far,
+                                                durable_lsn,
+                                                Some(&ack_tx),
+                                            )
+                                            .await;
+                                            let msg = StageApplyMsg::Batch {
+                                                changes,
+                                                raw_records,
+                                                primary_lsn,
+                                                oldest_available_lsn,
+                                                bidi_ack_tx: Some(ack_tx),
+                                            };
+                                            match pipelined.tx.try_send(msg) {
+                                                Ok(()) => {
+                                                    has_pipelined_inflight = true;
+                                                }
+                                                Err(std::sync::mpsc::TrySendError::Full(msg)) => {
+                                                    let tx_bg = pipelined.tx.clone();
+                                                    let _ = tokio::task::spawn_blocking(move || {
+                                                        let _ = tx_bg.send(msg);
+                                                    })
+                                                    .await;
+                                                    has_pipelined_inflight = true;
+                                                }
+                                                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                                                    active_stream = None;
+                                                }
+                                            }
+                                            if ack_res.is_ok() {
+                                                pending_ack_lsn = None;
+                                                health_writer.publish();
+                                                continue 'replay;
+                                            }
+                                            active_stream = None;
+                                            persist_health(
+                                                "ack_error",
+                                                "primary ack_replica_lsn request failed",
+                                                current_lsn,
+                                                oldest_available_lsn,
+                                            );
+                                            if !cancellable_sleep(
+                                                std::time::Duration::from_millis(poll_ms),
+                                                &stopped,
+                                                &shutdown_notify,
+                                            )
+                                            .await
+                                            {
+                                                break 'replay;
+                                            }
+                                            continue 'replay;
+                                        }
+                                        Ok(Err(err)) => {
+                                            active_stream = None;
+                                            prefetched = None;
+                                            persist_health(
+                                                "relay_error",
+                                                &format!(
+                                                    "failed to persist replica stage WAL: {err}"
+                                                ),
+                                                current_lsn,
+                                                oldest_available_lsn,
+                                            );
+                                            if !cancellable_sleep(
+                                                std::time::Duration::from_millis(poll_ms),
+                                                &stopped,
+                                                &shutdown_notify,
+                                            )
+                                            .await
+                                            {
+                                                break 'replay;
+                                            }
+                                            continue 'replay;
+                                        }
+                                        Err(_) => break 'replay,
+                                    }
+                                }
+                            }
+                        }
+                        // Barrier: drain any in-flight Stage-2 batches before executing
+                        // a non-plain op (DDL / Transaction / Refresh / error / idle sync).
+                        if has_pipelined_inflight {
+                            if let Some(ref pipelined) = pipelined_applier {
+                                match pipelined.drain().await {
+                                    Ok(applied) => {
+                                        since_lsn = since_lsn.max(applied);
+                                    }
+                                    Err(_) => {
+                                        since_lsn =
+                                            self.config_u64("replication.last_applied_lsn", 0);
+                                        active_stream = None;
+                                        prefetched = None;
+                                        has_pipelined_inflight = false;
+                                        continue 'replay;
+                                    }
+                                }
+                            }
+                            has_pipelined_inflight = false;
+                        }
                         if !chunk.records.is_empty() {
                             // One durable relay slot per replica. A later commit may
                             // reuse it only after the prior file has been verified.
@@ -2186,12 +2879,16 @@ impl RedDBRuntime {
                             }
                         }
                         {
+                            let mut replayed_wal = *shared_replayed_wal.lock();
                             let mut batch_applied_lsn = None;
                             let mut applied_relay_records: Vec<(u64, &[u8])> = Vec::new();
                             let mut progress_publication = None;
                             let mut relay_deferral =
                                 super::impl_primary_replica_file::RelayDeferral::Synced;
                             let mut batch_fast_applied = false;
+                            let mut sync_progress_error: Option<String> = None;
+                            {
+                                let applier = shared_applier.lock();
                             if !chunk.records.is_empty() {
                                 let decoded: Option<Vec<ChangeRecord>> = chunk
                                     .records
@@ -2366,24 +3063,8 @@ impl RedDBRuntime {
                                         | crate::replication::logical::ApplyOutcome::Skipped,
                                     ) => {}
                                     Err(err) if progress_publication == Some(false) => {
-                                        active_stream = None;
-                                        prefetched = None;
-                                        persist_health(
-                                            "relay_error",
-                                            &format!("failed to persist replica replay progress: {err}"),
-                                            current_lsn,
-                                            oldest_available_lsn,
-                                        );
-                                        if !cancellable_sleep(
-                                            std::time::Duration::from_millis(poll_ms),
-                                            &stopped,
-                                            &shutdown_notify,
-                                        )
-                                        .await
-                                        {
-                                            break 'replay;
-                                        }
-                                        continue 'replay;
+                                        sync_progress_error = Some(err.to_string());
+                                        break;
                                     }
                                     Err(err) => {
                                         self.inner.replica_apply_metrics.record(err.kind());
@@ -2461,6 +3142,28 @@ impl RedDBRuntime {
                                 applied_relay_records.push((change.lsn, &record.data));
                             }
                             }
+                            }
+                            *shared_replayed_wal.lock() = replayed_wal;
+                            if let Some(err) = sync_progress_error {
+                                active_stream = None;
+                                prefetched = None;
+                                persist_health(
+                                    "relay_error",
+                                    &format!("failed to persist replica replay progress: {err}"),
+                                    current_lsn,
+                                    oldest_available_lsn,
+                                );
+                                if !cancellable_sleep(
+                                    std::time::Duration::from_millis(poll_ms),
+                                    &stopped,
+                                    &shutdown_notify,
+                                )
+                                .await
+                                {
+                                    break 'replay;
+                                }
+                                continue 'replay;
+                            }
                             let rejected = applied_relay_records.len() != chunk.records.len();
                             if rejected {
                                 // Both receive slots are past the rejected record. Retry from
@@ -2530,6 +3233,11 @@ impl RedDBRuntime {
                                     // On storage failure pull the same records again, even if the
                                     // in-memory applier already accepted them.
                                     since_lsn = applied_lsn;
+                                    if let Some(ref pipelined) = pipelined_applier {
+                                        pipelined
+                                            .shared_applied_lsn
+                                            .fetch_max(applied_lsn, AtomicOrdering::AcqRel);
+                                    }
                                     if advanced {
                                         self.publish_replica_watermark(
                                             replayed_wal
@@ -2616,6 +3324,7 @@ impl RedDBRuntime {
                                             self,
                                             &replica_id,
                                             applied_lsn,
+                                            applied_lsn,
                                             bidi_ack_tx.as_ref(),
                                         )
                                         .await?;
@@ -2696,6 +3405,9 @@ impl RedDBRuntime {
                         }
                     }
                 }
+            }
+            if let Some(pipelined) = pipelined_applier.take() {
+                pipelined.shutdown().await;
             }
             while let Some(result) = relay_files.join_next().await {
                 let _ = result;

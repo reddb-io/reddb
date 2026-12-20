@@ -1835,6 +1835,9 @@ mod receipt_tests {
         let primary = rt.primary_replication().unwrap();
         let head = primary.current_logical_lsn();
         assert_eq!(head, base_lsn + 80);
+        // Drain the ordered background projection worker before inspecting the
+        // on-disk `LogicalWalSpool` file directly.
+        primary.sync_durable_projections().unwrap();
         let spool = primary.logical_wal_spool.as_ref().unwrap();
         let records = spool.read_since(base_lsn, 200).unwrap();
         assert_eq!(records.len(), 80);
