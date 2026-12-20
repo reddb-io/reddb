@@ -523,6 +523,12 @@ impl EmbeddedRpcSession {
         }
     }
 
+    /// Connection identifier installed on the runtime while this session
+    /// handles requests (shared by FFI handle-scoped SQL transactions).
+    pub fn connection_id(&self) -> u64 {
+        self.conn_id
+    }
+
     /// Handle one request line and return the single-line JSON response plus
     /// whether it was the `close` method (the caller should then drop the
     /// session). Never panics: handler panics are reported as
