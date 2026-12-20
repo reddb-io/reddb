@@ -13,6 +13,9 @@ pub mod aggregate;
 pub mod filter;
 pub mod project;
 
-pub use aggregate::{batch_aggregate, AggregateSpec};
-pub use filter::{batch_filter, Predicate};
+pub use aggregate::{
+    aggregate_morsel_into, batch_aggregate, finalize_group_map, AggregateOp, AggregateResult,
+    AggregateRow, AggregateSpec, GroupKeyPart, PartialAggregateState,
+};
+pub use filter::{batch_filter, evaluate_predicate_range, Literal, Predicate};
 pub use project::batch_project;

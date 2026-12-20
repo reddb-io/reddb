@@ -255,6 +255,157 @@ pub fn column_batch_from_block(
     Ok(ColumnBatch::new(schema, columns))
 }
 
+/// Decode and aggregate multiple sealed `RDCC` columnar blocks in parallel
+/// using Umbra/DuckDB-style work-stealing morsels (`M-14` Pillar 5).
+///
+/// - Only the column IDs listed in `projection` are decoded from each block.
+/// - Single-block inputs delegate directly to [`super::parallel::morsel_parallel_aggregate`]
+///   so a single large `RDCC` block still partitions into L2-resident row morsels.
+/// - Multi-block inputs distribute block decoding, optional predicate filtering,
+///   and thread-local partial aggregation across `plan.workers` scoped threads
+///   with zero shared lock contention and one final deterministic merge.
+pub fn morsel_scan_and_aggregate_blocks(
+    blocks: &[&[u8]],
+    projection: &[u32],
+    group_columns: &[usize],
+    specs: &[super::operators::aggregate::AggregateSpec],
+    predicate: Option<&super::operators::filter::Predicate>,
+    plan: crate::utils::hardware_envelope::MorselExecutionPlan,
+) -> Result<
+    (
+        Vec<super::operators::aggregate::AggregateRow>,
+        super::parallel::MorselAggregateStats,
+    ),
+    ColumnarScanError,
+> {
+    use indexmap::IndexMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::operators::aggregate::{
+        aggregate_morsel_into, finalize_group_map, GroupKeyPart, PartialAggregateState,
+    };
+    use super::operators::filter::evaluate_predicate_range;
+    use super::parallel::{
+        merge_partial_group_maps, morsel_parallel_aggregate, MorselAggregateStats,
+    };
+
+    if blocks.is_empty() {
+        return Ok((
+            Vec::new(),
+            MorselAggregateStats {
+                total_rows: 0,
+                morsels_processed: 0,
+                workers_used: 1,
+                fell_back_single_threaded: true,
+            },
+        ));
+    }
+
+    if blocks.len() == 1 {
+        let batch = column_batch_from_block(blocks[0], projection)?;
+        return Ok(morsel_parallel_aggregate(
+            std::slice::from_ref(&batch),
+            group_columns,
+            specs,
+            predicate,
+            None,
+            plan,
+        ));
+    }
+
+    if cfg!(target_family = "wasm") || plan.workers <= 1 {
+        let mut local: IndexMap<Vec<GroupKeyPart>, Vec<PartialAggregateState>> = IndexMap::new();
+        let mut total_rows = 0usize;
+        for &bytes in blocks {
+            let batch = column_batch_from_block(bytes, projection)?;
+            let len = batch.len();
+            total_rows += len;
+            let mask = predicate.map(|pred| evaluate_predicate_range(&batch, 0..len, pred));
+            aggregate_morsel_into(
+                &batch,
+                0..len,
+                mask.as_deref(),
+                group_columns,
+                specs,
+                &mut local,
+            );
+        }
+        return Ok((
+            finalize_group_map(local, specs),
+            MorselAggregateStats {
+                total_rows,
+                morsels_processed: blocks.len(),
+                workers_used: 1,
+                fell_back_single_threaded: true,
+            },
+        ));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let active_workers = plan.workers.min(blocks.len()).max(1);
+        let cursor = AtomicUsize::new(0);
+        let total_rows = AtomicUsize::new(0);
+        let worker_results: Vec<
+            Result<IndexMap<Vec<GroupKeyPart>, Vec<PartialAggregateState>>, ColumnarScanError>,
+        > = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(active_workers);
+            for _ in 0..active_workers {
+                let cursor_ref = &cursor;
+                let total_rows_ref = &total_rows;
+                handles.push(scope.spawn(move || {
+                    let mut local: IndexMap<Vec<GroupKeyPart>, Vec<PartialAggregateState>> =
+                        IndexMap::new();
+                    loop {
+                        let idx = cursor_ref.fetch_add(1, Ordering::Relaxed);
+                        if idx >= blocks.len() {
+                            break;
+                        }
+                        let batch = column_batch_from_block(blocks[idx], projection)?;
+                        let len = batch.len();
+                        total_rows_ref.fetch_add(len, Ordering::Relaxed);
+                        let mask =
+                            predicate.map(|pred| evaluate_predicate_range(&batch, 0..len, pred));
+                        aggregate_morsel_into(
+                            &batch,
+                            0..len,
+                            mask.as_deref(),
+                            group_columns,
+                            specs,
+                            &mut local,
+                        );
+                    }
+                    Ok(local)
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("columnar block morsel worker panicked"))
+                .collect()
+        });
+
+        let mut partials = Vec::with_capacity(worker_results.len());
+        for res in worker_results {
+            partials.push(res?);
+        }
+        let merged = merge_partial_group_maps(partials);
+        Ok((
+            finalize_group_map(merged, specs),
+            MorselAggregateStats {
+                total_rows: total_rows.load(Ordering::Relaxed),
+                morsels_processed: blocks.len(),
+                workers_used: active_workers,
+                fell_back_single_threaded: false,
+            },
+        ))
+    }
+
+    #[cfg(target_family = "wasm")]
+    {
+        unreachable!("wasm branch returns above")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -389,5 +540,75 @@ mod tests {
              ratio {:.2}x (batch/row)",
             batch_ns / row_ns
         );
+    }
+
+    #[test]
+    fn morsel_scan_and_aggregate_blocks_matches_single_threaded() {
+        use super::super::operators::aggregate::{AggregateOp, AggregateSpec};
+        use super::super::operators::filter::{Literal, Predicate};
+        use crate::utils::hardware_envelope::MorselExecutionPlan;
+
+        let owned_blocks: Vec<Vec<u8>> = (0..8).map(|_| sealed_columnar_chunk(2_048)).collect();
+        let block_refs: Vec<&[u8]> = owned_blocks.iter().map(Vec::as_slice).collect();
+        let projection = [COLUMNAR_TS_COLUMN_ID, COLUMNAR_VALUE_COLUMN_ID];
+        let specs = [
+            AggregateSpec {
+                column: 0,
+                op: AggregateOp::Count,
+            },
+            AggregateSpec {
+                column: 1,
+                op: AggregateOp::Sum,
+            },
+            AggregateSpec {
+                column: 1,
+                op: AggregateOp::Avg,
+            },
+            AggregateSpec {
+                column: 1,
+                op: AggregateOp::Min,
+            },
+            AggregateSpec {
+                column: 1,
+                op: AggregateOp::Max,
+            },
+        ];
+        let pred = Predicate::GtEq {
+            column: 1,
+            value: Literal::Float64(95.5),
+        };
+
+        let (seq_rows, seq_stats) = morsel_scan_and_aggregate_blocks(
+            &block_refs,
+            &projection,
+            &[1],
+            &specs,
+            Some(&pred),
+            MorselExecutionPlan::single_threaded(),
+        )
+        .expect("single-threaded block scan ok");
+        assert!(seq_stats.fell_back_single_threaded);
+        assert_eq!(seq_stats.total_rows, 8 * 2_048);
+
+        let (par_rows, par_stats) = morsel_scan_and_aggregate_blocks(
+            &block_refs,
+            &projection,
+            &[1],
+            &specs,
+            Some(&pred),
+            MorselExecutionPlan::new(4, 2_048, 8_192),
+        )
+        .expect("parallel block scan ok");
+        assert!(!par_stats.fell_back_single_threaded);
+        assert_eq!(par_stats.workers_used, 4);
+        assert_eq!(par_stats.total_rows, seq_stats.total_rows);
+        assert_eq!(seq_rows.len(), par_rows.len());
+        for (s, p) in seq_rows.iter().zip(par_rows.iter()) {
+            assert_eq!(s.key, p.key);
+            for (sr, pr) in s.results.iter().zip(p.results.iter()) {
+                assert_eq!(sr.count, pr.count);
+                assert_eq!(sr.value.to_bits(), pr.value.to_bits());
+            }
+        }
     }
 }

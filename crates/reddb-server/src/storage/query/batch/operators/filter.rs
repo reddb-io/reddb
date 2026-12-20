@@ -6,6 +6,8 @@
 //! combinators) without dragging the full SQL AST into the batch
 //! module.
 
+use std::ops::Range;
+
 use super::super::column_batch::{ColumnBatch, ColumnVector};
 
 #[derive(Debug, Clone)]
@@ -31,7 +33,7 @@ pub enum Literal {
 }
 
 pub fn batch_filter(batch: &ColumnBatch, predicate: &Predicate) -> ColumnBatch {
-    let mask = evaluate(batch, predicate);
+    let mask = evaluate_predicate_range(batch, 0..batch.len(), predicate);
     let indices: Vec<usize> = mask
         .iter()
         .enumerate()
@@ -40,20 +42,44 @@ pub fn batch_filter(batch: &ColumnBatch, predicate: &Predicate) -> ColumnBatch {
     batch.take(&indices)
 }
 
-fn evaluate(batch: &ColumnBatch, predicate: &Predicate) -> Vec<bool> {
-    let n = batch.len();
+/// Evaluate `predicate` over the half-open row slice `range` of `batch`,
+/// returning a compact L2-resident boolean selection mask of length
+/// `end.saturating_sub(start)`. Zero batch copying.
+pub fn evaluate_predicate_range(
+    batch: &ColumnBatch,
+    range: Range<usize>,
+    predicate: &Predicate,
+) -> Vec<bool> {
+    let start = range.start.min(batch.len());
+    let end = range.end.min(batch.len());
+    let n = end.saturating_sub(start);
+    if n == 0 {
+        return Vec::new();
+    }
     match predicate {
         Predicate::All => vec![true; n],
-        Predicate::Eq { column, value } => cmp_vec(batch, *column, value, |a, b| a == b),
-        Predicate::NotEq { column, value } => cmp_vec(batch, *column, value, |a, b| a != b),
-        Predicate::Lt { column, value } => cmp_vec(batch, *column, value, |a, b| a < b),
-        Predicate::LtEq { column, value } => cmp_vec(batch, *column, value, |a, b| a <= b),
-        Predicate::Gt { column, value } => cmp_vec(batch, *column, value, |a, b| a > b),
-        Predicate::GtEq { column, value } => cmp_vec(batch, *column, value, |a, b| a >= b),
+        Predicate::Eq { column, value } => {
+            cmp_vec_range(batch, start..end, *column, value, |a, b| a == b)
+        }
+        Predicate::NotEq { column, value } => {
+            cmp_vec_range(batch, start..end, *column, value, |a, b| a != b)
+        }
+        Predicate::Lt { column, value } => {
+            cmp_vec_range(batch, start..end, *column, value, |a, b| a < b)
+        }
+        Predicate::LtEq { column, value } => {
+            cmp_vec_range(batch, start..end, *column, value, |a, b| a <= b)
+        }
+        Predicate::Gt { column, value } => {
+            cmp_vec_range(batch, start..end, *column, value, |a, b| a > b)
+        }
+        Predicate::GtEq { column, value } => {
+            cmp_vec_range(batch, start..end, *column, value, |a, b| a >= b)
+        }
         Predicate::And(children) => {
             let mut acc = vec![true; n];
             for child in children {
-                let m = evaluate(batch, child);
+                let m = evaluate_predicate_range(batch, start..end, child);
                 for (i, value) in acc.iter_mut().enumerate().take(n) {
                     *value = *value && m.get(i).copied().unwrap_or(false);
                 }
@@ -63,7 +89,7 @@ fn evaluate(batch: &ColumnBatch, predicate: &Predicate) -> Vec<bool> {
         Predicate::Or(children) => {
             let mut acc = vec![false; n];
             for child in children {
-                let m = evaluate(batch, child);
+                let m = evaluate_predicate_range(batch, start..end, child);
                 for (i, value) in acc.iter_mut().enumerate().take(n) {
                     *value = *value || m.get(i).copied().unwrap_or(false);
                 }
@@ -71,21 +97,27 @@ fn evaluate(batch: &ColumnBatch, predicate: &Predicate) -> Vec<bool> {
             acc
         }
         Predicate::Not(inner) => {
-            let m = evaluate(batch, inner);
+            let m = evaluate_predicate_range(batch, start..end, inner);
             m.iter().map(|b| !b).collect()
         }
     }
 }
 
-fn cmp_vec<F>(batch: &ColumnBatch, column: usize, value: &Literal, op: F) -> Vec<bool>
+fn cmp_vec_range<F>(
+    batch: &ColumnBatch,
+    range: Range<usize>,
+    column: usize,
+    value: &Literal,
+    op: F,
+) -> Vec<bool>
 where
     F: Fn(std::cmp::Ordering, std::cmp::Ordering) -> bool,
 {
-    let n = batch.len();
+    let n = range.end.saturating_sub(range.start);
     let Some(col) = batch.columns.get(column) else {
         return vec![false; n];
     };
-    (0..n)
+    range
         .map(|i| {
             if !col.is_valid(i) {
                 return false;

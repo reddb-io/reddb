@@ -2869,6 +2869,35 @@ impl RadixScatterAccumulator {
     }
 }
 
+/// Resolve the live morsel-driven HTAP execution plan for `row_count` from the
+/// attached [`crate::RedDBRuntime`]'s `HardwareEnvelope` + `HardwareGovernor`
+/// (`M-12` / `M-14` Pillar 5).
+///
+/// Under `HardwareGreedMode::Yielding` or small scans (`< 8,192` rows) this
+/// returns `workers = 1` so OLTP tail latency is never disturbed; under
+/// `Balanced`/`Greedy` it scales smoothly across `effective_vcpus` (`1..=32`).
+fn resolve_htap_morsel_plan(
+    db: &RedDB,
+    row_count: usize,
+) -> crate::utils::hardware_envelope::MorselExecutionPlan {
+    if let Some(rt) = db.runtime.get().and_then(|weak| weak.upgrade()) {
+        return rt
+            .auto_tuning_plan()
+            .morsel_execution_plan(row_count, rt.hardware_governor().mode());
+    }
+    let workers = crate::storage::query::batch::default_htap_workers();
+    let plan = crate::utils::hardware_envelope::MorselExecutionPlan::new(
+        workers,
+        crate::utils::hardware_envelope::HTAP_DEFAULT_MORSEL_ROWS,
+        crate::utils::hardware_envelope::HTAP_MIN_PARALLEL_ROWS,
+    );
+    if plan.should_parallelize(row_count) {
+        plan
+    } else {
+        crate::utils::hardware_envelope::MorselExecutionPlan::single_threaded()
+    }
+}
+
 fn try_execute_parallel_single_col_numeric_aggs(
     db: &RedDB,
     query: &TableQuery,
@@ -2964,8 +2993,11 @@ fn try_execute_parallel_single_col_numeric_aggs(
     let max_groups = crate::runtime::materialization_limit::max_materialized_rows(db)?;
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
     let hasher = crate::runtime::fast_hash::SeededFastBuildHasher::new();
-    // Both radix finish paths spawn threads. Keep WASM on the serial path.
+    let morsel_plan = resolve_htap_morsel_plan(db, manager.count());
+    // Both radix finish paths spawn threads. Keep WASM and Yielding / small
+    // scans (`morsel_plan.workers == 1`) strictly on the serial path.
     let use_radix = !cfg!(target_family = "wasm")
+        && morsel_plan.workers > 1
         && numeric_slots <= INLINE_NUMERIC_SLOTS
         && manager.count() >= RADIX_AGG_MIN_ROWS;
 
@@ -3217,11 +3249,8 @@ fn try_execute_parallel_single_col_numeric_aggs(
         }
 
         let partitions = scattered.partitions;
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .clamp(1, 8);
-        let chunk_size = RADIX_AGG_PARTITIONS.div_ceil(workers);
+        let workers = morsel_plan.workers.min(RADIX_AGG_PARTITIONS).max(1);
+        let next_part = std::sync::atomic::AtomicUsize::new(0);
         let outputs_ref = &outputs;
         let output_slots_ref = &output_slots;
         let output_schema_ref = &output_schema;
@@ -3229,13 +3258,15 @@ fn try_execute_parallel_single_col_numeric_aggs(
         let mut total_groups = 0usize;
         std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(workers);
-            for slice in partitions.chunks(chunk_size) {
+            for _ in 0..workers {
+                let next_part_ref = &next_part;
+                let partitions_ref = &partitions;
                 let handle = scope.spawn(move || {
                     let mut map = crate::runtime::fast_hash::FastHashMap::with_capacity_and_hasher(
                         512, hasher,
                     );
                     let mut out = Vec::new();
-                    for part_chunks in slice {
+                    loop {
                         if cancel_ref.is_active()
                             && (cancelled_ref.load(std::sync::atomic::Ordering::Acquire)
                                 || cancel_ref.check().is_err())
@@ -3243,6 +3274,12 @@ fn try_execute_parallel_single_col_numeric_aggs(
                             cancelled_ref.store(true, std::sync::atomic::Ordering::Release);
                             return out;
                         }
+                        let part_idx =
+                            next_part_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if part_idx >= partitions_ref.len() {
+                            break;
+                        }
+                        let part_chunks = &partitions_ref[part_idx];
                         let total_entries: usize = part_chunks.iter().map(Vec::len).sum();
                         if total_entries == 0 {
                             continue;
@@ -3404,24 +3441,23 @@ fn try_execute_parallel_single_col_numeric_aggs(
             return Ok(None);
         }
 
-        // Stage 2 (finish): aggregate each partition independently in parallel
-        // using a single reusable L1/L2-hot FastHashMap per worker thread.
+        // Stage 2 (finish): work-stealing morsel aggregation across all
+        // `effective_vcpus` (`1..=32`) using one L1/L2-hot FastHashMap per thread.
         let partitions = scattered.partitions;
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .clamp(1, 8);
-        let chunk_size = RADIX_AGG_PARTITIONS.div_ceil(workers);
+        let workers = morsel_plan.workers.min(RADIX_AGG_PARTITIONS).max(1);
+        let next_part = std::sync::atomic::AtomicUsize::new(0);
         let mut results = Vec::new();
         std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(workers);
-            for slice in partitions.chunks(chunk_size) {
+            for _ in 0..workers {
+                let next_part_ref = &next_part;
+                let partitions_ref = &partitions;
                 let handle = scope.spawn(move || {
                     let mut map = crate::runtime::fast_hash::FastHashMap::with_capacity_and_hasher(
                         256, hasher,
                     );
                     let mut out = Vec::new();
-                    for part_chunks in slice {
+                    loop {
                         if cancel_ref.is_active()
                             && (cancelled_ref.load(std::sync::atomic::Ordering::Acquire)
                                 || cancel_ref.check().is_err())
@@ -3429,6 +3465,12 @@ fn try_execute_parallel_single_col_numeric_aggs(
                             cancelled_ref.store(true, std::sync::atomic::Ordering::Release);
                             return out;
                         }
+                        let part_idx =
+                            next_part_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if part_idx >= partitions_ref.len() {
+                            break;
+                        }
+                        let part_chunks = &partitions_ref[part_idx];
                         let total_entries: usize = part_chunks.iter().map(Vec::len).sum();
                         if total_entries == 0 {
                             continue;
@@ -3466,6 +3508,64 @@ fn try_execute_parallel_single_col_numeric_aggs(
             cancel.check()?;
         }
         results
+    } else if morsel_plan.workers <= 1 {
+        // Stress-first governor guard (`M-12`): when `Yielding` or below the
+        // `8,192`-row threshold, stay strictly single-threaded instead of
+        // waking the Rayon pool inside `scan_fold_parallel_mut`.
+        let mut local = FastNumericGroupAccumulator {
+            groups: crate::runtime::fast_hash::FastHashMap::with_hasher(hasher),
+            unsupported_value: false,
+            scanned: 0,
+        };
+        let mut cancel_err: Option<RedDBError> = None;
+        manager.scan_for_each(snapshot.as_ref(), |entity| {
+            if cancel.is_active() {
+                local.scanned = local.scanned.wrapping_add(1);
+                if (local.scanned & 255) == 0 {
+                    if let Err(err) = cancel.check() {
+                        cancel_err = Some(err);
+                        return false;
+                    }
+                }
+            }
+            let Some(value_cow) = group_accessor.get_value(entity) else {
+                local.unsupported_value = true;
+                return false;
+            };
+            let Some(key) = SingleGroupKey::from_value(value_cow.as_ref()) else {
+                local.unsupported_value = true;
+                return false;
+            };
+            let group = local
+                .groups
+                .entry(key)
+                .or_insert_with(|| FastNumericGroupState::new(numeric_slots));
+            group.rows += 1;
+
+            for output in &outputs {
+                match output {
+                    FastAggOutput::Sum { slot, accessor, .. }
+                    | FastAggOutput::Avg { slot, accessor, .. } => {
+                        let Some(value) = accessor.get_value(entity) else {
+                            continue;
+                        };
+                        let Some(num) = super::aggregate_value_to_f64(value.as_ref()) else {
+                            continue;
+                        };
+                        group.add_slot(*slot, num);
+                    }
+                    FastAggOutput::Group { .. } | FastAggOutput::CountStar { .. } => {}
+                }
+            }
+            true
+        });
+        if let Some(err) = cancel_err {
+            return Err(err);
+        }
+        if local.unsupported_value {
+            return Ok(None);
+        }
+        local.groups.into_iter().collect()
     } else {
         let cancelled_flag = std::sync::atomic::AtomicBool::new(false);
         let cancel_ref = &cancel;
@@ -3757,17 +3857,98 @@ fn columnar_range_state(
     }
     let mut state = SlottedAggState::new(plan);
     let mut sum = 0.0;
-    for block in &proof.blocks {
-        let Some(bytes) = block.upgrade() else {
-            return Ok(None);
-        };
-        crate::runtime::query_budget::charge(0)?;
-        let Ok((count, partial)) = aggregate_column_block_range(&bytes, start, end, need_sum)
-        else {
-            return Ok(None);
-        };
-        state.count += count as u64;
-        sum += partial.unwrap_or_default();
+    let morsel_plan = resolve_htap_morsel_plan(db, proof.rows as usize);
+    if !cfg!(target_family = "wasm") && morsel_plan.workers > 1 && proof.blocks.len() >= 2 {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+            let mut upgraded = Vec::with_capacity(proof.blocks.len());
+            for block in &proof.blocks {
+                let Some(bytes) = block.upgrade() else {
+                    return Ok(None);
+                };
+                upgraded.push(bytes);
+            }
+            let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
+            cancel.check()?;
+            let active_workers = morsel_plan.workers.min(upgraded.len()).max(1);
+            let cursor = AtomicUsize::new(0);
+            let failed = AtomicBool::new(false);
+            let cancelled = AtomicBool::new(false);
+            let partials: Vec<(u64, f64)> = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(active_workers);
+                for _ in 0..active_workers {
+                    let cursor_ref = &cursor;
+                    let failed_ref = &failed;
+                    let cancelled_ref = &cancelled;
+                    let cancel_ref = &cancel;
+                    let blocks_ref = &upgraded;
+                    handles.push(scope.spawn(move || {
+                        let mut local_count = 0u64;
+                        let mut local_sum = 0.0f64;
+                        loop {
+                            if failed_ref.load(Ordering::Acquire)
+                                || cancelled_ref.load(Ordering::Acquire)
+                            {
+                                break;
+                            }
+                            if cancel_ref.is_active() && cancel_ref.check().is_err() {
+                                cancelled_ref.store(true, Ordering::Release);
+                                break;
+                            }
+                            let idx = cursor_ref.fetch_add(1, Ordering::Relaxed);
+                            if idx >= blocks_ref.len() {
+                                break;
+                            }
+                            match aggregate_column_block_range(
+                                &blocks_ref[idx],
+                                start,
+                                end,
+                                need_sum,
+                            ) {
+                                Ok((count, partial)) => {
+                                    local_count += count as u64;
+                                    local_sum += partial.unwrap_or_default();
+                                }
+                                Err(_) => {
+                                    failed_ref.store(true, Ordering::Release);
+                                    break;
+                                }
+                            }
+                        }
+                        (local_count, local_sum)
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("columnar range morsel worker panicked"))
+                    .collect()
+            });
+            if cancelled.load(Ordering::Acquire) {
+                cancel.check()?;
+            }
+            if failed.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            for (c, s) in partials {
+                state.count += c;
+                sum += s;
+            }
+        }
+    } else {
+        for block in &proof.blocks {
+            let Some(bytes) = block.upgrade() else {
+                return Ok(None);
+            };
+            crate::runtime::query_budget::charge(0)?;
+            let Ok((count, partial)) = aggregate_column_block_range(&bytes, start, end, need_sum)
+            else {
+                return Ok(None);
+            };
+            state.count += count as u64;
+            sum += partial.unwrap_or_default();
+        }
     }
     crate::runtime::query_budget::charge(0)?;
     if need_sum {
@@ -4091,6 +4272,105 @@ mod parallel_group_by_tests {
             "expected at least one group record"
         );
         assert!(total > 0, "expected some rows past filter");
+    }
+
+    #[test]
+    fn morsel_radix_group_by_matches_legacy_and_honors_yielding_posture() {
+        use crate::utils::hardware_governor::{HardwareGreedMode, HostPressureSample, PsiMetric};
+
+        let rt = mk_runtime();
+        rt.execute_query("CREATE TABLE events (id INT, region TEXT, score INT, weight FLOAT)")
+            .unwrap();
+        let regions = ["us", "eu", "ap", "sa", "af", "me", "oc", "ca"];
+        // Seed 70,000 rows (>= RADIX_AGG_MIN_ROWS = 65,536) in compact multi-row batches
+        // to exercise both work-stealing Stage-2 radix aggregation and Yielding fallback.
+        let total_rows = 70_000usize;
+        for base in (0..total_rows).step_by(1_000) {
+            let end = (base + 1_000).min(total_rows);
+            let values = (base..end)
+                .map(|i| {
+                    let r = if i % 4 == 0 {
+                        regions[0]
+                    } else {
+                        regions[i % regions.len()]
+                    };
+                    let score = (i % 100) as i64;
+                    let weight = ((i % 40) as f64) * 0.25;
+                    format!("({i}, '{r}', {score}, {weight})")
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            rt.execute_query(&format!(
+                "INSERT INTO events (id, region, score, weight) VALUES {values}"
+            ))
+            .unwrap();
+        }
+
+        let extract = |sql: &str| -> Vec<(String, i64, f64, f64)> {
+            let res = rt.execute_query(sql).expect("group by ok");
+            let mut out: Vec<(String, i64, f64, f64)> = res
+                .result
+                .records
+                .iter()
+                .map(|rec| {
+                    let Value::Text(region) = rec.get("region").unwrap() else {
+                        panic!("region should be text");
+                    };
+                    let cnt = match rec.get("cnt").unwrap() {
+                        Value::Integer(n) => *n,
+                        Value::UnsignedInteger(n) => *n as i64,
+                        other => panic!("unexpected cnt {other:?}"),
+                    };
+                    (
+                        region.to_string(),
+                        cnt,
+                        number(rec.get("sum_score").unwrap()),
+                        number(rec.get("avg_weight").unwrap()),
+                    )
+                })
+                .collect();
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            out
+        };
+
+        let fast_unordered = extract(
+            "SELECT region, COUNT(*) AS cnt, SUM(score) AS sum_score, AVG(weight) AS avg_weight \
+             FROM events GROUP BY region",
+        );
+        let fast_ordered = extract(
+            "SELECT region, COUNT(*) AS cnt, SUM(score) AS sum_score, AVG(weight) AS avg_weight \
+             FROM events GROUP BY region ORDER BY region",
+        );
+        // HAVING forces the single-threaded legacy route as our correctness oracle.
+        let legacy = extract(
+            "SELECT region, COUNT(*) AS cnt, SUM(score) AS sum_score, AVG(weight) AS avg_weight \
+             FROM events GROUP BY region HAVING COUNT(*) > 0 ORDER BY region",
+        );
+        assert_eq!(fast_unordered, legacy);
+        assert_eq!(fast_ordered, legacy);
+
+        // Push the live HardwareGovernor into Yielding via high CPU PSI and verify
+        // resolve_htap_morsel_plan drops to 1 worker while SQL results remain identical.
+        let _ = rt.hardware_governor().evaluate_sample(
+            HostPressureSample {
+                cpu_psi: Some(PsiMetric {
+                    some_avg10: 55.0,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            0.25,
+            2.0,
+        );
+        assert_eq!(rt.hardware_governor().mode(), HardwareGreedMode::Yielding);
+        let yielding_plan = super::resolve_htap_morsel_plan(&rt.db(), total_rows);
+        assert_eq!(yielding_plan.workers, 1);
+
+        let yielded = extract(
+            "SELECT region, COUNT(*) AS cnt, SUM(score) AS sum_score, AVG(weight) AS avg_weight \
+             FROM events GROUP BY region",
+        );
+        assert_eq!(yielded, legacy);
     }
 }
 

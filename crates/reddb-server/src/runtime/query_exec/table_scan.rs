@@ -224,8 +224,178 @@ fn attempt(
     let inputs = inputs(&manifest, query, filter, projections, plan)?;
     stats.reason = "invalid frame";
     let mut state = SlottedAggState::new(plan);
+    let total_groups = manifest.rows.div_ceil(BATCH_SIZE);
+    let morsel_plan = rt
+        .auto_tuning_plan()
+        .morsel_execution_plan(manifest.rows, rt.hardware_governor().mode());
+
+    if !cfg!(target_family = "wasm") && morsel_plan.workers > 1 && total_groups >= 2 {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+            struct WorkerAccum {
+                sums: Vec<i128>,
+                sum_agg_counts: Vec<u64>,
+                count_only: Vec<u64>,
+                count: u64,
+                rows: usize,
+                batches: usize,
+                skipped: usize,
+                columns: BTreeMap<String, (usize, usize)>,
+            }
+
+            let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
+            if cancel.check().is_err() {
+                return None;
+            }
+            let active_workers = morsel_plan.workers.min(total_groups).max(1);
+            let cursor = AtomicUsize::new(0);
+            let failed = AtomicBool::new(false);
+            let sum_slots = state.sums.len();
+            let sum_count_slots = state.sum_agg_counts.len();
+            let count_only_slots = state.count_only.len();
+
+            let worker_results: Vec<Option<WorkerAccum>> = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(active_workers);
+                for _ in 0..active_workers {
+                    let cursor_ref = &cursor;
+                    let failed_ref = &failed;
+                    let cancel_ref = &cancel;
+                    let inputs_ref = &inputs;
+                    let manifest_rows = manifest.rows;
+                    handles.push(scope.spawn(move || {
+                        let mut acc = WorkerAccum {
+                            sums: vec![0i128; sum_slots],
+                            sum_agg_counts: vec![0u64; sum_count_slots],
+                            count_only: vec![0u64; count_only_slots],
+                            count: 0,
+                            rows: 0,
+                            batches: 0,
+                            skipped: 0,
+                            columns: BTreeMap::new(),
+                        };
+                        let mut selected = vec![true; BATCH_SIZE];
+                        'group: loop {
+                            if failed_ref.load(Ordering::Acquire) {
+                                return None;
+                            }
+                            if cancel_ref.is_active() && cancel_ref.check().is_err() {
+                                failed_ref.store(true, Ordering::Release);
+                                return None;
+                            }
+                            let group = cursor_ref.fetch_add(1, Ordering::Relaxed);
+                            if group >= total_groups {
+                                break;
+                            }
+                            let rows = (manifest_rows - group * BATCH_SIZE).min(BATCH_SIZE);
+                            let mask = &mut selected[..rows];
+                            mask.fill(true);
+                            let mut matched = rows;
+                            for input in inputs_ref {
+                                let frame = &input.column.frames[group];
+                                if let Some((lo, hi)) = input.range {
+                                    if frame.nulls == rows || hi < frame.min || lo > frame.max {
+                                        acc.skipped += 1;
+                                        continue 'group;
+                                    }
+                                }
+                                let Some((values, valid)) = frame.read(db, input.column, rows)
+                                else {
+                                    failed_ref.store(true, Ordering::Release);
+                                    return None;
+                                };
+                                let io = acc.columns.entry(input.column.name.clone()).or_default();
+                                io.0 += frame.pages();
+                                io.1 += frame.bytes();
+                                if let Some((lo, hi)) = input.range {
+                                    matched = 0;
+                                    for i in 0..rows {
+                                        mask[i] = valid[i] != 0 && (lo..=hi).contains(&values[i]);
+                                        matched += usize::from(mask[i]);
+                                    }
+                                    if matched == 0 {
+                                        acc.rows += rows;
+                                        acc.batches += 1;
+                                        continue 'group;
+                                    }
+                                }
+                                if input.sum.is_some() || input.count.is_some() {
+                                    let mut n = 0u64;
+                                    let mut sum = 0i128;
+                                    for i in 0..rows {
+                                        if mask[i] && valid[i] != 0 {
+                                            n += 1;
+                                            if input.sum.is_some() {
+                                                sum += i128::from(values[i]);
+                                            }
+                                        }
+                                    }
+                                    if let Some(i) = input.sum {
+                                        acc.sums[i] += sum;
+                                        acc.sum_agg_counts[i] += n;
+                                    }
+                                    if let Some(i) = input.count {
+                                        acc.count_only[i] += n;
+                                    }
+                                }
+                            }
+                            acc.rows += rows;
+                            acc.batches += 1;
+                            acc.count += matched as u64;
+                        }
+                        Some(acc)
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join()
+                            .expect("columnar table_scan morsel worker panicked")
+                    })
+                    .collect()
+            });
+
+            if failed.load(Ordering::Acquire) {
+                return None;
+            }
+            let mut total_sums = vec![0i128; sum_slots];
+            for res in worker_results {
+                let acc = res?;
+                for (dst, src) in total_sums.iter_mut().zip(acc.sums.into_iter()) {
+                    *dst += src;
+                }
+                for (dst, src) in state
+                    .sum_agg_counts
+                    .iter_mut()
+                    .zip(acc.sum_agg_counts.into_iter())
+                {
+                    *dst += src;
+                }
+                for (dst, src) in state.count_only.iter_mut().zip(acc.count_only.into_iter()) {
+                    *dst += src;
+                }
+                state.count += acc.count;
+                stats.rows += acc.rows;
+                stats.batches += acc.batches;
+                stats.skipped += acc.skipped;
+                for (col_name, (pages, bytes)) in acc.columns {
+                    let io = stats.columns.entry(col_name).or_default();
+                    io.0 += pages;
+                    io.1 += bytes;
+                }
+            }
+            for (dst, sum) in state.sums.iter_mut().zip(total_sums.into_iter()) {
+                *dst += sum as f64;
+            }
+            stats.plan = "columnar";
+            stats.reason = "";
+            return Some(state);
+        }
+    }
+
     let mut selected = vec![true; BATCH_SIZE];
-    'group: for group in 0..manifest.rows.div_ceil(BATCH_SIZE) {
+    'group: for group in 0..total_groups {
         crate::runtime::query_budget::charge(0).ok()?;
         let rows = (manifest.rows - group * BATCH_SIZE).min(BATCH_SIZE);
         let mask = &mut selected[..rows];

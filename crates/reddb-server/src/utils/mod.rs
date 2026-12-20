@@ -12,7 +12,8 @@ pub mod time;
 pub use env_secret::{conflicting_secret_env, env_with_file_fallback};
 pub use hardware_envelope::{
     apply_background_thread_priority, AutoTuningPlan, CpuQuotaSource, HardwareEnvelope,
-    StorageHardwareProbe, StorageTier,
+    MorselExecutionPlan, StorageHardwareProbe, StorageTier, HTAP_DEFAULT_MORSEL_ROWS,
+    HTAP_MAX_MORSEL_ROWS, HTAP_MAX_PARALLEL_WORKERS, HTAP_MIN_PARALLEL_ROWS,
 };
 pub use hardware_governor::{
     BottleneckHint, HardwareGovernor, HardwareGovernorPosture, HardwareGovernorSnapshot,

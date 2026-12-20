@@ -6,6 +6,8 @@
 //! primitive; the SQL dispatch layer converts it to a result batch
 //! as part of the B5 (projections) sprint.
 
+use std::ops::Range;
+
 use indexmap::IndexMap;
 
 use super::super::column_batch::{ColumnBatch, ColumnVector, ValueRef};
@@ -92,24 +94,95 @@ pub fn batch_aggregate(
     if batch.is_empty() {
         return Vec::new();
     }
-    // IndexMap (insertion-order iteration) instead of HashMap (#630): the
-    // output is sorted by key below, but using HashMap also makes the
-    // *intermediate* group-discovery order randomized per-process, which
-    // is the shape the original bug report attributed to non-deterministic
-    // column ordering. IndexMap pins that intermediate order too.
-    let mut groups: IndexMap<GroupKey, Vec<Accumulator>> = IndexMap::new();
-    for row in 0..batch.len() {
+    let mut groups: IndexMap<GroupKey, Vec<PartialAggregateState>> = IndexMap::new();
+    aggregate_morsel_into(
+        batch,
+        0..batch.len(),
+        None,
+        group_columns,
+        specs,
+        &mut groups,
+    );
+    finalize_group_map(groups, specs)
+}
+
+/// Zero-copy morsel aggregation into a thread-local `groups` map over the
+/// half-open row slice `range` of `batch`.
+///
+/// When `selection` is provided, it must align either to `range.len()` (a
+/// morsel-local mask from [`super::filter::evaluate_predicate_range`]) or to
+/// `batch.len()` (a full-batch MVCC visibility bitmap); rows with `false` are
+/// skipped without materializing a filtered [`ColumnBatch`].
+pub fn aggregate_morsel_into(
+    batch: &ColumnBatch,
+    range: Range<usize>,
+    selection: Option<&[bool]>,
+    group_columns: &[usize],
+    specs: &[AggregateSpec],
+    groups: &mut IndexMap<GroupKey, Vec<PartialAggregateState>>,
+) {
+    let start = range.start.min(batch.len());
+    let end = range.end.min(batch.len());
+    if start >= end {
+        return;
+    }
+    let morsel_len = end - start;
+    let selection_is_local = selection.is_some_and(|mask| mask.len() == morsel_len);
+
+    // Un-grouped fast path: avoid constructing an empty Vec<GroupKeyPart> per row.
+    if group_columns.is_empty() {
+        let mut any_selected = false;
+        let mut local_accs: Option<&mut Vec<PartialAggregateState>> = None;
+        for row in start..end {
+            if let Some(mask) = selection {
+                let mask_idx = if selection_is_local { row - start } else { row };
+                if !mask.get(mask_idx).copied().unwrap_or(false) {
+                    continue;
+                }
+            }
+            if !any_selected {
+                any_selected = true;
+                local_accs = Some(
+                    groups
+                        .entry(Vec::new())
+                        .or_insert_with(|| specs.iter().map(PartialAggregateState::new).collect()),
+                );
+            }
+            if let Some(accs) = local_accs.as_deref_mut() {
+                for (idx, spec) in specs.iter().enumerate() {
+                    accs[idx].observe_batch_row(batch, row, spec);
+                }
+            }
+        }
+        return;
+    }
+
+    for row in start..end {
+        if let Some(mask) = selection {
+            let mask_idx = if selection_is_local { row - start } else { row };
+            if !mask.get(mask_idx).copied().unwrap_or(false) {
+                continue;
+            }
+        }
         let key: GroupKey = group_columns
             .iter()
             .map(|c| group_key_part(batch, row, *c))
             .collect();
         let accs = groups
             .entry(key)
-            .or_insert_with(|| specs.iter().map(Accumulator::new).collect());
+            .or_insert_with(|| specs.iter().map(PartialAggregateState::new).collect());
         for (idx, spec) in specs.iter().enumerate() {
-            accs[idx].observe(batch, row, spec);
+            accs[idx].observe_batch_row(batch, row, spec);
         }
     }
+}
+
+/// Convert accumulated per-group partial states into deterministically sorted
+/// [`AggregateRow`]s.
+pub fn finalize_group_map(
+    groups: IndexMap<GroupKey, Vec<PartialAggregateState>>,
+    specs: &[AggregateSpec],
+) -> Vec<AggregateRow> {
     let mut out: Vec<AggregateRow> = groups
         .into_iter()
         .map(|(key, accs)| {
@@ -121,8 +194,7 @@ pub fn batch_aggregate(
             AggregateRow { key, results }
         })
         .collect();
-    // Deterministic output ordering simplifies test assertions.
-    out.sort_by(|a, b| compare_keys(&a.key, &b.key));
+    out.sort_by(|a, b| compare_group_keys(&a.key, &b.key));
     out
 }
 
@@ -136,56 +208,154 @@ fn group_key_part(batch: &ColumnBatch, row: usize, column: usize) -> GroupKeyPar
     }
 }
 
+/// Thread-local partial aggregate accumulator merged once across parallel
+/// morsels without intermediate `AVG` rounding drift.
+///
+/// Tracks an exact `i128` sum whenever all observed numeric inputs are `Int64`
+/// (strictly associative and commutative across arbitrary morsel scheduling)
+/// and Neumaier compensated `(sum, sum_comp)` summation for `Float64` inputs.
 #[derive(Debug, Clone)]
-struct Accumulator {
+pub struct PartialAggregateState {
     count: u64,
     sum: f64,
+    sum_comp: f64,
+    sum_i128: i128,
+    all_exact_int: bool,
     min: f64,
     max: f64,
     any_observed: bool,
 }
 
-impl Accumulator {
-    fn new(_spec: &AggregateSpec) -> Self {
+impl PartialAggregateState {
+    pub fn new(_spec: &AggregateSpec) -> Self {
         Self {
             count: 0,
             sum: 0.0,
+            sum_comp: 0.0,
+            sum_i128: 0,
+            all_exact_int: true,
             min: f64::INFINITY,
             max: f64::NEG_INFINITY,
             any_observed: false,
         }
     }
 
-    fn observe(&mut self, batch: &ColumnBatch, row: usize, spec: &AggregateSpec) {
+    #[inline]
+    fn add_f64_neumaier(&mut self, value: f64) {
+        let t = self.sum + value;
+        if self.sum.abs() >= value.abs() {
+            self.sum_comp += (self.sum - t) + value;
+        } else {
+            self.sum_comp += (value - t) + self.sum;
+        }
+        self.sum = t;
+    }
+
+    #[inline]
+    fn effective_sum(&self) -> f64 {
+        if self.all_exact_int {
+            self.sum_i128 as f64
+        } else {
+            self.sum + self.sum_comp
+        }
+    }
+
+    #[inline]
+    pub fn observe_batch_row(&mut self, batch: &ColumnBatch, row: usize, spec: &AggregateSpec) {
         match spec.op {
             AggregateOp::Count => {
                 self.count += 1;
             }
             AggregateOp::Sum | AggregateOp::Avg | AggregateOp::Min | AggregateOp::Max => {
-                if let Some(v) = numeric_value(batch, row, spec.column) {
-                    self.count += 1;
-                    self.sum += v;
-                    if v < self.min {
-                        self.min = v;
+                let Some(col) = batch.columns.get(spec.column) else {
+                    return;
+                };
+                if !col.is_valid(row) {
+                    return;
+                }
+                match col {
+                    ColumnVector::Int64 { data, .. } => {
+                        let raw = data[row];
+                        let v = raw as f64;
+                        self.count += 1;
+                        if self.all_exact_int {
+                            self.sum_i128 += i128::from(raw);
+                        } else {
+                            self.add_f64_neumaier(v);
+                        }
+                        if !self.any_observed || v < self.min {
+                            self.min = v;
+                        }
+                        if !self.any_observed || v > self.max {
+                            self.max = v;
+                        }
+                        self.any_observed = true;
                     }
-                    if v > self.max {
-                        self.max = v;
+                    ColumnVector::Float64 { data, .. } => {
+                        let v = data[row];
+                        if self.all_exact_int {
+                            self.sum = self.sum_i128 as f64;
+                            self.sum_comp = 0.0;
+                            self.all_exact_int = false;
+                        }
+                        self.count += 1;
+                        self.add_f64_neumaier(v);
+                        if !self.any_observed || v < self.min {
+                            self.min = v;
+                        }
+                        if !self.any_observed || v > self.max {
+                            self.max = v;
+                        }
+                        self.any_observed = true;
                     }
-                    self.any_observed = true;
+                    _ => {}
                 }
             }
         }
     }
 
-    fn finalize(self, spec: &AggregateSpec) -> AggregateResult {
+    /// Merge another worker's partial state into `self` with exact `(sum, count)`
+    /// preservation for `AVG`, exact `i128` addition for integer columns, and
+    /// empty-observation handling for `MIN`/`MAX`.
+    pub fn merge(&mut self, other: &Self) {
+        self.count += other.count;
+        if !other.any_observed {
+            return;
+        }
+        if self.all_exact_int && other.all_exact_int {
+            self.sum_i128 += other.sum_i128;
+        } else {
+            if self.all_exact_int {
+                self.sum = self.sum_i128 as f64;
+                self.sum_comp = 0.0;
+                self.all_exact_int = false;
+            }
+            if other.all_exact_int {
+                self.add_f64_neumaier(other.sum_i128 as f64);
+            } else {
+                self.add_f64_neumaier(other.sum);
+                self.add_f64_neumaier(other.sum_comp);
+            }
+        }
+        if !self.any_observed || other.min < self.min {
+            self.min = other.min;
+        }
+        if !self.any_observed || other.max > self.max {
+            self.max = other.max;
+        }
+        self.any_observed = true;
+    }
+
+    pub fn finalize(self, spec: &AggregateSpec) -> AggregateResult {
+        let sum = self.effective_sum();
         let value = match spec.op {
             AggregateOp::Count => self.count as f64,
-            AggregateOp::Sum => self.sum,
+            AggregateOp::Sum => sum,
             AggregateOp::Avg => {
                 if self.count == 0 {
                     0.0
                 } else {
-                    self.sum / self.count as f64
+                    sum / self.count as f64
                 }
             }
             AggregateOp::Min => {
@@ -212,19 +382,7 @@ impl Accumulator {
     }
 }
 
-fn numeric_value(batch: &ColumnBatch, row: usize, column: usize) -> Option<f64> {
-    let col = batch.columns.get(column)?;
-    if !col.is_valid(row) {
-        return None;
-    }
-    match col {
-        ColumnVector::Int64 { data, .. } => Some(data[row] as f64),
-        ColumnVector::Float64 { data, .. } => Some(data[row]),
-        _ => None,
-    }
-}
-
-fn compare_keys(a: &[GroupKeyPart], b: &[GroupKeyPart]) -> std::cmp::Ordering {
+pub(crate) fn compare_group_keys(a: &[GroupKeyPart], b: &[GroupKeyPart]) -> std::cmp::Ordering {
     for (x, y) in a.iter().zip(b.iter()) {
         let ord = compare_key_part(x, y);
         if ord != std::cmp::Ordering::Equal {

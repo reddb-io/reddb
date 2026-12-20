@@ -1,202 +1,229 @@
-//! Parallel scan coordinator — Fase 4 P5 building block.
+//! Morsel-driven parallel scan coordinator (`M-14` Pillar 5 / Fase 4 P5).
 //!
-//! Generic worker-pool helper for chunked collection scans.
-//! Mirrors PG's `nodeGather.c` + `execParallel.c` at a much
-//! smaller scale: splits an input into equal chunks, processes
-//! each chunk on a separate OS thread, and funnels results
-//! back to the caller in a single ordered Vec.
+//! Zero-copy work-stealing helper for chunked collection scans and reductions:
 //!
-//! The module intentionally doesn't depend on `rayon` —
-//! reddb avoids large transitive dep graphs and `rayon` is
-//! overkill for the single-query-level parallelism we need
-//! here. A plain `std::thread::spawn` + `mpsc::channel`
-//! approach gives us enough throughput for the scan sizes
-//! that matter (1k-10m rows per query).
-//!
-//! Usage pattern:
-//!
-//! ```text
-//! let out = parallel_scan(
-//!     &records,
-//!     num_cpus(),
-//!     |chunk| chunk.iter().filter(|r| matches(r)).cloned().collect(),
-//! );
-//! ```
-//!
-//! The closure runs on each chunk; its output is a Vec that
-//! the coordinator concatenates in chunk order, preserving
-//! input ordering for the merged result.
-//!
-//! This module is **not yet wired** into any executor. The
-//! full-scan path in `runtime/query_exec/table.rs` is the
-//! obvious first call site once the planner learns to flag
-//! scans as "parallel-eligible" (size > threshold, no
-//! side-effecting filters).
-//!
-//! ## Parallelism decisions
-//!
-//! Parallelism overhead dominates at small sizes — thread
-//! spawn + channel setup is ~1 µs per thread. The coordinator
-//! falls back to sequential execution when:
-//!
-//! - `chunk_count == 1` (no parallelism available)
-//! - Input length < `min_parallel_rows` (tuned constant,
-//!   default 4096)
-//!
-//! Above the threshold the input is sliced into roughly
-//! `chunk_count` equal pieces and each piece ships to a
-//! worker thread. The main thread joins and concatenates.
+//! - Uses `std::thread::scope` + an `AtomicUsize` work-stealing morsel cursor
+//!   over borrowed `&[T]` L2-resident slices (`2,048–4,096` rows) — **zero
+//!   `input[idx..end].to_vec()` chunk cloning**!
+//! - Scales worker count cleanly from cgroup-aware `effective_vcpus` up to
+//!   `32` (`HTAP_MAX_PARALLEL_WORKERS`), and couples directly with
+//!   [`MorselExecutionPlan`] (`workers = 1` under `HardwareGreedMode::Yielding`
+//!   or `< 8,192` rows so OLTP tail latency is never disturbed).
+//! - Preserves exact input ordering on [`parallel_scan`] and
+//!   [`morsel_parallel_scan`], and supports zero-allocation thread-local
+//!   reductions via [`morsel_parallel_fold`].
 
-use std::sync::mpsc;
-use std::thread;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// Minimum input length below which parallel execution falls
-/// back to sequential. Tuned so the overhead of thread spawn
-/// + channel setup (~3-5 µs) doesn't dominate the filter cost.
+use crate::utils::hardware_envelope::{
+    MorselExecutionPlan, HTAP_DEFAULT_MORSEL_ROWS, HTAP_MAX_PARALLEL_WORKERS,
+};
+
+/// Minimum input length below which [`parallel_scan`] / [`parallel_count`]
+/// falls back to sequential execution.
 pub const MIN_PARALLEL_ROWS: usize = 4096;
 
-/// Execute `worker` across `input` in parallel using
-/// `chunk_count` threads. Preserves input order in the
-/// output: chunk 0's results come first, chunk 1's next, etc.
+/// Execute `worker` across `input` in parallel using up to `chunk_count`
+/// scoped worker threads stealing zero-copy L2-resident morsels (`&[T]`).
+/// Preserves exact input order in the output.
 ///
-/// - `T` — the input row type. Must be `Send + Sync` so chunks
-///   can be passed to worker threads.
-/// - `U` — the output row type from a single worker. Must be
-///   `Send`.
-/// - `F` — the worker closure. Must be `Send + Sync + 'static`
-///   and take a slice reference to the chunk.
-///
-/// Falls back to sequential execution when the input is
-/// smaller than `MIN_PARALLEL_ROWS` or when `chunk_count <= 1`.
+/// Falls back to sequential inline execution when the input is smaller than
+/// `MIN_PARALLEL_ROWS`, when `chunk_count <= 1`, or on `wasm32`.
 pub fn parallel_scan<T, U, F>(input: &[T], chunk_count: usize, worker: F) -> Vec<U>
 where
-    T: Send + Sync + Clone + 'static,
-    U: Send + 'static,
-    F: Fn(&[T]) -> Vec<U> + Send + Sync + 'static,
+    T: Send + Sync,
+    U: Send,
+    F: Fn(&[T]) -> Vec<U> + Send + Sync,
 {
-    if chunk_count <= 1 || input.len() < MIN_PARALLEL_ROWS {
+    let plan = MorselExecutionPlan::new(chunk_count, HTAP_DEFAULT_MORSEL_ROWS, MIN_PARALLEL_ROWS);
+    morsel_parallel_scan(input, plan, worker)
+}
+
+/// Zero-copy morsel-driven parallel scan governed by [`MorselExecutionPlan`].
+///
+/// Splits `input` into `plan.morsel_rows`-sized borrowed slices (`&[T]`) with
+/// dynamic work stealing via an `AtomicUsize` cursor, placing each morsel's
+/// output into its exact original index slot before flattening in input order.
+pub fn morsel_parallel_scan<T, U, F>(input: &[T], plan: MorselExecutionPlan, worker: F) -> Vec<U>
+where
+    T: Send + Sync,
+    U: Send,
+    F: Fn(&[T]) -> Vec<U> + Send + Sync,
+{
+    if cfg!(target_family = "wasm") || !plan.should_parallelize(input.len()) {
         return worker(input);
     }
 
-    // Divide the input into roughly-equal slices. Slice
-    // boundaries may not fall on clean chunk_size multiples
-    // so the last chunk absorbs the remainder.
-    let chunk_size = input.len().div_ceil(chunk_count);
-    let mut chunks: Vec<Vec<T>> = Vec::with_capacity(chunk_count);
-    let mut idx = 0;
-    while idx < input.len() {
-        let end = (idx + chunk_size).min(input.len());
-        chunks.push(input[idx..end].to_vec());
-        idx = end;
-    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let morsel_rows = plan.morsel_rows.max(1);
+        let morsel_count = input.len().div_ceil(morsel_rows);
+        if morsel_count <= 1 {
+            return worker(input);
+        }
+        let active_workers = plan.workers.min(morsel_count).max(1);
+        let cursor = AtomicUsize::new(0);
+        let worker_ref = &worker;
 
-    // Spawn one worker per chunk. Each worker sends its
-    // output through the mpsc channel along with its chunk
-    // index so the main thread can concatenate in order.
-    let (tx, rx) = mpsc::channel();
-    let worker = std::sync::Arc::new(worker);
-    let mut handles = Vec::with_capacity(chunks.len());
-    for (chunk_idx, chunk) in chunks.into_iter().enumerate() {
-        let tx = tx.clone();
-        let worker = worker.clone();
-        let handle = thread::spawn(move || {
-            let result = worker(&chunk);
-            // Send (chunk_idx, result) so the coordinator can
-            // put the results back in order. We ignore errors
-            // because the receiver side outlives every sender
-            // — if it's gone, drop silently.
-            let _ = tx.send((chunk_idx, result));
+        let worker_buckets: Vec<Vec<(usize, Vec<U>)>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(active_workers);
+            for _ in 0..active_workers {
+                let cursor_ref = &cursor;
+                handles.push(scope.spawn(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        let idx = cursor_ref.fetch_add(1, Ordering::Relaxed);
+                        if idx >= morsel_count {
+                            break;
+                        }
+                        let start = idx * morsel_rows;
+                        let end = (start + morsel_rows).min(input.len());
+                        local.push((idx, worker_ref(&input[start..end])));
+                    }
+                    local
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("morsel scan worker panicked"))
+                .collect()
         });
-        handles.push(handle);
-    }
-    // Drop the parent tx so the channel closes when the last
-    // worker finishes.
-    drop(tx);
 
-    // Collect all results into an indexed Vec, then flatten
-    // in chunk order.
-    let mut indexed: Vec<Option<Vec<U>>> = (0..handles.len()).map(|_| None).collect();
-    while let Ok((idx, result)) = rx.recv() {
-        indexed[idx] = Some(result);
-    }
-    // Join every worker so panics propagate deterministically.
-    for handle in handles {
-        let _ = handle.join();
+        let mut indexed: Vec<Option<Vec<U>>> = (0..morsel_count).map(|_| None).collect();
+        let mut total_out = 0usize;
+        for bucket in worker_buckets {
+            for (idx, chunk_out) in bucket {
+                total_out += chunk_out.len();
+                indexed[idx] = Some(chunk_out);
+            }
+        }
+        let mut out = Vec::with_capacity(total_out);
+        for chunk_result in indexed.into_iter().flatten() {
+            out.extend(chunk_result);
+        }
+        out
     }
 
-    // Flatten in chunk order.
-    let mut out: Vec<U> = Vec::new();
-    for chunk_result in indexed.into_iter().flatten() {
-        out.extend(chunk_result);
+    #[cfg(target_family = "wasm")]
+    {
+        worker(input)
     }
-    out
 }
 
-/// Count-only variant of `parallel_scan` that avoids
-/// materialising the intermediate Vec. The worker returns
-/// a usize (number of matching rows in its chunk), and the
-/// coordinator sums them.
-///
-/// Used by `SELECT COUNT(*) FROM t WHERE filter` where the
-/// full row payload is irrelevant.
+/// Zero-copy morsel-driven parallel fold with thread-local accumulators merged
+/// once at completion (ZERO shared lock contention during scan).
+pub fn morsel_parallel_fold<T, A, FInit, FFold, FReduce>(
+    input: &[T],
+    plan: MorselExecutionPlan,
+    init: FInit,
+    fold: FFold,
+    reduce: FReduce,
+) -> A
+where
+    T: Send + Sync,
+    A: Send,
+    FInit: Fn() -> A + Send + Sync,
+    FFold: Fn(&mut A, &[T]) + Send + Sync,
+    FReduce: Fn(A, A) -> A,
+{
+    if cfg!(target_family = "wasm") || !plan.should_parallelize(input.len()) {
+        let mut acc = init();
+        if !input.is_empty() {
+            fold(&mut acc, input);
+        }
+        return acc;
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let morsel_rows = plan.morsel_rows.max(1);
+        let morsel_count = input.len().div_ceil(morsel_rows);
+        if morsel_count <= 1 {
+            let mut acc = init();
+            if !input.is_empty() {
+                fold(&mut acc, input);
+            }
+            return acc;
+        }
+        let active_workers = plan.workers.min(morsel_count).max(1);
+        let cursor = AtomicUsize::new(0);
+        let init_ref = &init;
+        let fold_ref = &fold;
+
+        let partials: Vec<A> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(active_workers);
+            for _ in 0..active_workers {
+                let cursor_ref = &cursor;
+                handles.push(scope.spawn(move || {
+                    let mut local = init_ref();
+                    loop {
+                        let idx = cursor_ref.fetch_add(1, Ordering::Relaxed);
+                        if idx >= morsel_count {
+                            break;
+                        }
+                        let start = idx * morsel_rows;
+                        let end = (start + morsel_rows).min(input.len());
+                        fold_ref(&mut local, &input[start..end]);
+                    }
+                    local
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("morsel fold worker panicked"))
+                .collect()
+        });
+
+        let mut iter = partials.into_iter();
+        let Some(first) = iter.next() else {
+            return init();
+        };
+        iter.fold(first, reduce)
+    }
+
+    #[cfg(target_family = "wasm")]
+    {
+        let mut acc = init();
+        if !input.is_empty() {
+            fold(&mut acc, input);
+        }
+        acc
+    }
+}
+
+/// Count-only variant of `parallel_scan` that avoids materialising intermediate
+/// output vectors and copies zero input rows.
 pub fn parallel_count<T, F>(input: &[T], chunk_count: usize, counter: F) -> u64
 where
-    T: Send + Sync + Clone + 'static,
-    F: Fn(&[T]) -> u64 + Send + Sync + 'static,
+    T: Send + Sync,
+    F: Fn(&[T]) -> u64 + Send + Sync,
 {
-    if chunk_count <= 1 || input.len() < MIN_PARALLEL_ROWS {
-        return counter(input);
-    }
-    let chunk_size = input.len().div_ceil(chunk_count);
-    let mut chunks: Vec<Vec<T>> = Vec::with_capacity(chunk_count);
-    let mut idx = 0;
-    while idx < input.len() {
-        let end = (idx + chunk_size).min(input.len());
-        chunks.push(input[idx..end].to_vec());
-        idx = end;
-    }
-    let (tx, rx) = mpsc::channel();
-    let counter = std::sync::Arc::new(counter);
-    let mut handles = Vec::with_capacity(chunks.len());
-    for chunk in chunks {
-        let tx = tx.clone();
-        let counter = counter.clone();
-        let handle = thread::spawn(move || {
-            let n = counter(&chunk);
-            let _ = tx.send(n);
-        });
-        handles.push(handle);
-    }
-    drop(tx);
-    let mut total = 0u64;
-    while let Ok(n) = rx.recv() {
-        total += n;
-    }
-    for handle in handles {
-        let _ = handle.join();
-    }
-    total
+    let plan = MorselExecutionPlan::new(chunk_count, HTAP_DEFAULT_MORSEL_ROWS, MIN_PARALLEL_ROWS);
+    morsel_parallel_fold(
+        input,
+        plan,
+        || 0u64,
+        |acc, morsel| *acc += counter(morsel),
+        |a, b| a + b,
+    )
 }
 
-/// Number of worker threads to use by default. Currently
-/// clamped to `num_cpus().min(8)` — more than 8 workers for
-/// a single query tends to thrash the buffer pool.
+/// Number of worker threads to use by default — derived from cgroup-aware
+/// `effective_vcpus` clamped to `1..=32` (`HTAP_MAX_PARALLEL_WORKERS`),
+/// respecting container CPU quotas while scaling cleanly on multi-socket
+/// servers.
 pub fn default_parallelism() -> usize {
-    std::thread::available_parallelism()
-        .map(|n| n.get().min(8))
-        .unwrap_or(1)
+    let (vcpus, _, _) = crate::utils::cgroup_cpu::resolve_effective_vcpus();
+    (vcpus.floor() as usize).clamp(1, HTAP_MAX_PARALLEL_WORKERS)
 }
 
 /// Phase 3.4 wiring entry point. Calls `parallel_scan` with
-/// `default_parallelism()` worker count. Used by the runtime
-/// scan executor when its planner cost model decides parallel
-/// is profitable (input size > MIN_PARALLEL_ROWS). Saves the
-/// caller from manually threading the worker count through.
+/// `default_parallelism()` worker count.
 pub fn parallel_scan_default<T, U, F>(input: &[T], worker: F) -> Vec<U>
 where
-    T: Send + Sync + Clone + 'static,
-    U: Send + 'static,
-    F: Fn(&[T]) -> Vec<U> + Send + Sync + 'static,
+    T: Send + Sync,
+    U: Send,
+    F: Fn(&[T]) -> Vec<U> + Send + Sync,
 {
     parallel_scan(input, default_parallelism(), worker)
 }
@@ -205,8 +232,8 @@ where
 /// scan. Same default parallelism as `parallel_scan_default`.
 pub fn parallel_count_default<T, F>(input: &[T], counter: F) -> u64
 where
-    T: Send + Sync + Clone + 'static,
-    F: Fn(&[T]) -> u64 + Send + Sync + 'static,
+    T: Send + Sync,
+    F: Fn(&[T]) -> u64 + Send + Sync,
 {
     parallel_count(input, default_parallelism(), counter)
 }
@@ -216,37 +243,10 @@ where
 /// Default number of rows processed per pulled batch. Sized so the
 /// per-batch working set stays well under one engine page worth of
 /// row payload for typical row widths, while amortising the
-/// per-batch closure-call overhead. The streaming chunk producer
-/// (S1) re-buffers these into page-aligned wire chunks downstream,
-/// so this is purely the executor's internal pull granularity.
+/// per-batch closure-call overhead.
 pub const DEFAULT_SCAN_BATCH_ROWS: usize = 256;
 
 /// Lazily-evaluated, pull-based counterpart to [`parallel_scan`].
-///
-/// Where [`parallel_scan`] eagerly processes the whole input and
-/// concatenates every worker's output into a single `Vec<U>`,
-/// `ScanBatches` holds a borrow of the input and yields **one
-/// processed batch at a time** on demand. Only the rows of the
-/// current batch are materialised; the caller (the S1
-/// [`ChunkProducer`](crate::server::output_stream::ChunkProducer))
-/// drains each batch into the wire buffer before the next batch is
-/// pulled, so server-side memory tracks the chunk-buffer working
-/// set rather than the full result-set cardinality.
-///
-/// Ordering is preserved: batch *k* covers input rows
-/// `[k·batch_rows, (k+1)·batch_rows)`, so flattening the yielded
-/// batches reproduces the exact order (and contents) of
-/// `parallel_scan`'s `Vec<U>` — this is the parity contract the S9
-/// golden tests assert.
-///
-/// Parallelism note: the eager [`parallel_scan`] spreads work
-/// across worker threads, which is profitable for a one-shot
-/// collect. A pull-based scan that must yield rows *in order* to a
-/// single downstream consumer is inherently sequential at the
-/// boundary, so this iterator runs the worker on the consumer's
-/// thread. Bounded read-ahead parallelism (a Gather-style sync
-/// channel) is a future enhancement; it does not change this wire
-/// contract.
 pub struct ScanBatches<'a, T, U, F>
 where
     F: Fn(&[T]) -> Vec<U>,
@@ -323,9 +323,6 @@ mod tests {
 
     #[test]
     fn scan_stream_yields_batches_in_order_and_matches_eager_collect() {
-        // Acceptance #3 / #5: parity with the materialising path on a
-        // small fixture — flattening the pulled batches reproduces the
-        // exact Vec `parallel_scan` would have built.
         let input: Vec<u64> = (0..1000).collect();
         let eager = parallel_scan(&input, default_parallelism(), copy_worker);
         let streamed: Vec<u64> = parallel_scan_rows(&input, 64, copy_worker).collect();
@@ -335,8 +332,6 @@ mod tests {
 
     #[test]
     fn scan_stream_applies_filter_worker_with_parity() {
-        // A filtering worker (the WHERE-clause shape) must stream the
-        // same surviving rows, in the same order, as the eager path.
         let input: Vec<u64> = (0..500).collect();
         let even =
             |chunk: &[u64]| -> Vec<u64> { chunk.iter().copied().filter(|n| n % 2 == 0).collect() };
@@ -356,9 +351,6 @@ mod tests {
 
     #[test]
     fn scan_stream_materialises_at_most_one_batch_at_a_time() {
-        // Acceptance #1: bounded memory. The worker asserts it is never
-        // handed more than `batch_rows` rows, so no call path can
-        // smuggle the full input through in one materialised slice.
         let input: Vec<u64> = (0..10_000).collect();
         const BATCH: usize = 128;
         let bounded = |chunk: &[u64]| -> Vec<u64> {
@@ -371,5 +363,70 @@ mod tests {
         };
         let total: usize = parallel_scan_rows(&input, BATCH, bounded).count();
         assert_eq!(total, input.len());
+    }
+
+    #[test]
+    fn morsel_parallel_scan_preserves_exact_order_and_zero_copy_on_large_input() {
+        // Non-Clone row struct proves zero-copy borrowed `&[T]` morsel slicing!
+        struct NonCloneRow {
+            id: u64,
+            keep: bool,
+        }
+        let input: Vec<NonCloneRow> = (0..25_000)
+            .map(|id| NonCloneRow {
+                id,
+                keep: id % 3 == 0,
+            })
+            .collect();
+        let expected: Vec<u64> = input.iter().filter(|r| r.keep).map(|r| r.id).collect();
+        let par = morsel_parallel_scan(
+            &input,
+            MorselExecutionPlan::new(8, 2_048, 8_192),
+            |morsel| morsel.iter().filter(|r| r.keep).map(|r| r.id).collect(),
+        );
+        assert_eq!(par, expected);
+
+        let count = parallel_count(&input, 8, |morsel| {
+            morsel.iter().filter(|r| r.keep).count() as u64
+        });
+        assert_eq!(count, expected.len() as u64);
+    }
+
+    #[test]
+    fn morsel_parallel_fold_matches_single_threaded_sum_and_group_counts() {
+        let input: Vec<u64> = (0..32_768).collect();
+        let seq = morsel_parallel_fold(
+            &input,
+            MorselExecutionPlan::single_threaded(),
+            || [0u64; 8],
+            |buckets, morsel| {
+                for &v in morsel {
+                    buckets[(v % 8) as usize] += v;
+                }
+            },
+            |mut a, b| {
+                for i in 0..8 {
+                    a[i] += b[i];
+                }
+                a
+            },
+        );
+        let par = morsel_parallel_fold(
+            &input,
+            MorselExecutionPlan::new(8, 2_048, 8_192),
+            || [0u64; 8],
+            |buckets, morsel| {
+                for &v in morsel {
+                    buckets[(v % 8) as usize] += v;
+                }
+            },
+            |mut a, b| {
+                for i in 0..8 {
+                    a[i] += b[i];
+                }
+                a
+            },
+        );
+        assert_eq!(seq, par);
     }
 }
