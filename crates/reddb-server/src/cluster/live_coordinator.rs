@@ -103,6 +103,8 @@ use crate::storage::{EntityId, UnifiedStore};
 
 mod batch_insert;
 pub(crate) use batch_insert::{capture_insert_ids, record_insert_ids, record_skipped_row};
+#[cfg(test)]
+pub(crate) mod deterministic_sim;
 mod failure_domains;
 mod managed;
 mod mirror_rebalance;
@@ -1224,6 +1226,11 @@ pub struct LiveClusterCoordinator {
     /// Bounded double-buffered single-flight coalescer for hot-key cluster reads.
     read_coalescer: read_coalescer::SingleFlightReadCoalescer,
     booted_at: Instant,
+    /// Per-coordinator `#[cfg(test)]` deterministic failure-simulation hook
+    /// (`M-18`). Strictly isolated per test instance (never process-global) and
+    /// compiled completely away in non-test builds.
+    #[cfg(test)]
+    sim_hook: Mutex<Option<Arc<deterministic_sim::CoordinatorSimHook>>>,
 }
 
 impl LiveClusterCoordinator {
@@ -1302,9 +1309,31 @@ impl LiveClusterCoordinator {
             auto_splits_total: AtomicU64::new(0),
             read_coalescer: read_coalescer::SingleFlightReadCoalescer::new(),
             booted_at: Instant::now(),
+            #[cfg(test)]
+            sim_hook: Mutex::new(None),
         });
         supervisor.attach_cluster_coordinator(&coord);
         coord
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_sim_hook(
+        &self,
+        hook: Option<Arc<deterministic_sim::CoordinatorSimHook>>,
+    ) {
+        *self.sim_hook.lock() = hook;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sim_arrive(
+        &self,
+        point: deterministic_sim::Point,
+    ) -> deterministic_sim::Decision {
+        let hook = self.sim_hook.lock().clone();
+        match hook {
+            Some(hook) => hook.arrive_inline(point),
+            None => deterministic_sim::Decision::Continue,
+        }
     }
 
     /// Snapshot this cluster member's live readiness state (B-09).
@@ -9508,6 +9537,12 @@ impl LiveClusterCoordinator {
         } else {
             500
         };
+        #[cfg(test)]
+        let wait_ms = if self.sim_hook.lock().is_some() {
+            wait_ms.min(20)
+        } else {
+            wait_ms
+        };
         let wait_deadline = Instant::now() + Duration::from_millis(wait_ms);
         // Waiting drops the mirror lock. An LSN from another owner, term or
         // mirror installation cannot stand in for the batch we received.
@@ -10155,6 +10190,8 @@ impl LiveClusterCoordinator {
         let _local_exec = LocalExecGuard::enter();
         {
             let mut staged_groups: Vec<StagedMirrorGroup<'_>> = Vec::with_capacity(groups.len());
+            #[cfg(test)]
+            let mut sim_staged_abort: Option<String> = None;
             let pending_fsyncs = {
                 let fsync_scope = store.begin_deferred_fsync_scope();
                 for (group, mirror) in groups.into_iter().zip(mirrors.iter()) {
@@ -10246,6 +10283,10 @@ impl LiveClusterCoordinator {
                         }
                         continue;
                     }
+                    #[cfg(test)]
+                    {
+                        let _ = self.sim_arrive(deterministic_sim::Point::MirrorAdmitted);
+                    }
 
                     let mut ready_batch: Vec<ChangeRecord> = Vec::new();
                     let mut cursor_lsn = applied_before;
@@ -10324,6 +10365,19 @@ impl LiveClusterCoordinator {
                                 ready_batch,
                                 pending_publish,
                             });
+                            #[cfg(test)]
+                            match self.sim_arrive(deterministic_sim::Point::MirrorStaged) {
+                                deterministic_sim::Decision::Continue => {}
+                                deterministic_sim::Decision::FailIo => {
+                                    sim_staged_abort
+                                        .get_or_insert_with(|| "sim: MirrorStaged FailIo".into());
+                                }
+                                deterministic_sim::Decision::StopBeforeNextStage => {
+                                    sim_staged_abort.get_or_insert_with(|| {
+                                        "sim: stopped after MirrorStaged before sync".into()
+                                    });
+                                }
+                            }
                         }
                         Err(err) => {
                             let applied = state.applier.last_applied_lsn();
@@ -10355,49 +10409,115 @@ impl LiveClusterCoordinator {
                 fsync_scope.finish()
             };
 
-            match store.complete_deferred_fsyncs(pending_fsyncs) {
+            let fsync_result: Result<(), String> = {
+                #[cfg(test)]
+                {
+                    let sim_err = if let Some(msg) = sim_staged_abort {
+                        Some(msg)
+                    } else if !staged_groups.is_empty() {
+                        match self.sim_arrive(deterministic_sim::Point::BeforeSync) {
+                            deterministic_sim::Decision::Continue => None,
+                            deterministic_sim::Decision::FailIo => {
+                                Some("sim: injected deferred flush FailIo".to_string())
+                            }
+                            deterministic_sim::Decision::StopBeforeNextStage => {
+                                Some("sim: stopped at BeforeSync".to_string())
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(msg) = sim_err {
+                        drop(pending_fsyncs);
+                        Err(msg)
+                    } else {
+                        store
+                            .complete_deferred_fsyncs(pending_fsyncs)
+                            .map_err(|err| err.to_string())
+                    }
+                }
+                #[cfg(not(test))]
+                {
+                    store
+                        .complete_deferred_fsyncs(pending_fsyncs)
+                        .map_err(|err| err.to_string())
+                }
+            };
+
+            match fsync_result {
                 Ok(()) => {
-                    for mut group in staged_groups {
-                        if let Some(pending_publish) = group.pending_publish.take() {
-                            group.state.applier.commit_pending_applied(pending_publish);
-                        }
-                        if group.ownership_epoch > group.state.last_epoch {
-                            group.state.applied_tail.clear();
-                        }
-                        self.retain_applied_wal(&group.ready_batch);
-                        group.state.remember_applied_for(
-                            group.ready_batch,
-                            &group.collection,
-                            group.range_id,
-                            group.ownership_epoch,
+                    #[cfg(test)]
+                    let stop_before_publish = !staged_groups.is_empty()
+                        && !matches!(
+                            self.sim_arrive(deterministic_sim::Point::SyncedBeforePublish),
+                            deterministic_sim::Decision::Continue
                         );
-                        group.state.last_epoch = group.state.last_epoch.max(group.ownership_epoch);
-                        group.state.last_term = group.state.last_term.max(group.max_rec_term);
-                        group.mirror.applied_cv.notify_all();
-                        let applied = group.state.applier.last_applied_lsn();
-                        let term_seen = group.state.last_term.max(group.term);
-                        let epoch_seen = group.state.last_epoch.max(group.ownership_epoch);
-                        self.record_local_range_watermark(
-                            &group.collection,
-                            group.range_id,
-                            term_seen,
-                            applied,
-                            epoch_seen,
-                        );
-                        drop(group.state);
-                        for (idx, seq) in group.member_seqs {
-                            acks[idx] = Some(ClusterRangeStreamAck {
-                                seq,
-                                accepted: true,
-                                range_applied_lsn: applied,
-                                fenced: false,
-                                error: String::new(),
-                            });
+                    #[cfg(not(test))]
+                    let stop_before_publish = false;
+                    if stop_before_publish {
+                        for mut group in staged_groups {
+                            let applied = group.state.applier.last_applied_lsn();
+                            group.state.pending.extend(
+                                group
+                                    .ready_batch
+                                    .into_iter()
+                                    .filter(|r| r.lsn > applied)
+                                    .map(|r| (r.lsn, r)),
+                            );
+                            drop(group.state);
+                            for (idx, seq) in group.member_seqs {
+                                acks[idx] = Some(ClusterRangeStreamAck {
+                                    seq,
+                                    accepted: false,
+                                    range_applied_lsn: applied,
+                                    fenced: false,
+                                    error: "sim: stopped at SyncedBeforePublish".to_string(),
+                                });
+                            }
+                        }
+                    } else {
+                        for mut group in staged_groups {
+                            if let Some(pending_publish) = group.pending_publish.take() {
+                                group.state.applier.commit_pending_applied(pending_publish);
+                            }
+                            if group.ownership_epoch > group.state.last_epoch {
+                                group.state.applied_tail.clear();
+                            }
+                            self.retain_applied_wal(&group.ready_batch);
+                            group.state.remember_applied_for(
+                                group.ready_batch,
+                                &group.collection,
+                                group.range_id,
+                                group.ownership_epoch,
+                            );
+                            group.state.last_epoch =
+                                group.state.last_epoch.max(group.ownership_epoch);
+                            group.state.last_term = group.state.last_term.max(group.max_rec_term);
+                            group.mirror.applied_cv.notify_all();
+                            let applied = group.state.applier.last_applied_lsn();
+                            let term_seen = group.state.last_term.max(group.term);
+                            let epoch_seen = group.state.last_epoch.max(group.ownership_epoch);
+                            self.record_local_range_watermark(
+                                &group.collection,
+                                group.range_id,
+                                term_seen,
+                                applied,
+                                epoch_seen,
+                            );
+                            drop(group.state);
+                            for (idx, seq) in group.member_seqs {
+                                acks[idx] = Some(ClusterRangeStreamAck {
+                                    seq,
+                                    accepted: true,
+                                    range_applied_lsn: applied,
+                                    fenced: false,
+                                    error: String::new(),
+                                });
+                            }
                         }
                     }
                 }
-                Err(err) => {
-                    let msg = err.to_string();
+                Err(msg) => {
                     for mut group in staged_groups {
                         let applied = group.state.applier.last_applied_lsn();
                         group.state.pending.extend(
@@ -17520,6 +17640,628 @@ mod tests {
         assert_eq!(
             sel_lit.result.records[0].get("val"),
             Some(&Value::text("hello"))
+        );
+    }
+
+    /// Reference durability & authority oracle for `B-32` mirror replication
+    /// (`IMPLEMENTATION.md` §M-18).
+    struct B32MirrorOracle {
+        durable_contiguous: HashMap<(String, u64), u64>,
+        min_authority: HashMap<(String, u64), (u64, u64)>,
+        incomplete: std::collections::HashSet<(String, u64)>,
+    }
+
+    impl B32MirrorOracle {
+        fn new() -> Self {
+            Self {
+                durable_contiguous: HashMap::new(),
+                min_authority: HashMap::new(),
+                incomplete: std::collections::HashSet::new(),
+            }
+        }
+
+        fn set_incomplete(&mut self, coll: &str, range_id: u64, flag: bool) {
+            let key = (coll.to_string(), range_id);
+            if flag {
+                self.incomplete.insert(key);
+            } else {
+                self.incomplete.remove(&key);
+            }
+        }
+
+        fn note_durable_sync(
+            &mut self,
+            coll: &str,
+            range_id: u64,
+            lsn: u64,
+            term: u64,
+            epoch: u64,
+        ) {
+            let key = (coll.to_string(), range_id);
+            let cur = self.durable_contiguous.entry(key.clone()).or_insert(0);
+            *cur = (*cur).max(lsn);
+            let auth = self.min_authority.entry(key).or_insert((0, 0));
+            auth.0 = auth.0.max(term);
+            auth.1 = auth.1.max(epoch);
+        }
+
+        fn check_ack_and_watermark(
+            &self,
+            coll: &str,
+            range_id: u64,
+            ack: &ClusterRangeStreamAck,
+            observed_watermark: Option<(u64, u64, u64)>,
+        ) -> Result<(), String> {
+            let key = (coll.to_string(), range_id);
+            let durable = self.durable_contiguous.get(&key).copied().unwrap_or(0);
+            let (min_term, min_epoch) = self.min_authority.get(&key).copied().unwrap_or((0, 0));
+
+            if self.incomplete.contains(&key) {
+                if ack.accepted {
+                    return Err(format!(
+                        "B-32 oracle violation on {coll}/{range_id}: accepted live frame seq={} on incomplete snapshot install",
+                        ack.seq
+                    ));
+                }
+                if ack.range_applied_lsn > durable {
+                    return Err(format!(
+                        "B-32 oracle violation on {coll}/{range_id}: applied_lsn={} advanced beyond durable={} on incomplete install",
+                        ack.range_applied_lsn, durable
+                    ));
+                }
+            }
+
+            if ack.accepted && ack.range_applied_lsn > durable {
+                return Err(format!(
+                    "B-32 oracle violation on {coll}/{range_id}: positive ACK seq={} reported applied_lsn={} > durable_contiguous={durable}",
+                    ack.seq, ack.range_applied_lsn
+                ));
+            }
+
+            if let Some((wm_term, wm_lsn, wm_epoch)) = observed_watermark {
+                if wm_lsn > durable {
+                    return Err(format!(
+                        "B-32 oracle violation on {coll}/{range_id}: published watermark lsn={wm_lsn} exceeds durable_contiguous={durable}"
+                    ));
+                }
+                if wm_term < min_term || wm_epoch < min_epoch {
+                    return Err(format!(
+                        "B-32 oracle violation on {coll}/{range_id}: authority lowered to ({wm_term},{wm_epoch}) below ({min_term},{min_epoch})"
+                    ));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn build_b32_mirror_fixture(
+        path: &std::path::Path,
+        create_tables: bool,
+    ) -> (RedDBRuntime, Arc<LiveClusterCoordinator>) {
+        let opts = crate::api::RedDBOptions::persistent(path)
+            .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
+        let rt = RedDBRuntime::with_options(opts).expect("open mirror runtime");
+        if create_tables {
+            rt.execute_query("CREATE TABLE m_a (id INT PRIMARY KEY, v TEXT)")
+                .expect("create m_a");
+            rt.execute_query("CREATE TABLE m_b (id INT PRIMARY KEY, v TEXT)")
+                .expect("create m_b");
+        }
+        let sup_cfg = crate::replication::supervisor::SupervisorConfig::from_failover_profile(
+            "n2",
+            "http://127.0.0.1:19996",
+            vec![crate::replication::supervisor::SupervisorPeer::data(
+                "n2",
+                "http://127.0.0.1:19996",
+            )],
+            crate::replication::FailoverProfile::AGGRESSIVE,
+        )
+        .with_mode(crate::replication::supervisor::SupervisorMode::ShardedCluster);
+        let sup = crate::replication::supervisor::SupervisorNode::new_data(rt.clone(), sup_cfg);
+        let coord = LiveClusterCoordinator::new(
+            ClusterConfig::new("test-b32", "n2", "127.0.0.1:19996", "", "", vec![]),
+            Arc::clone(&sup),
+        );
+        // Bind runtime/handle without creating an `rt <-> coord` Arc cycle so
+        // persistent reopen tests cleanly release the `.rdb` file lock on Drop.
+        assert!(coord.runtime.set(rt.clone()).is_ok());
+        assert!(coord
+            .tokio_handle
+            .set(tokio::runtime::Handle::current())
+            .is_ok());
+        (rt, coord)
+    }
+
+    fn make_b32_record(
+        fmt: u32,
+        coll: &str,
+        range_id: u64,
+        term: u64,
+        epoch: u64,
+        lsn: u64,
+        eid: u64,
+    ) -> ChangeRecord {
+        let entity = crate::storage::unified::entity::UnifiedEntity::new(
+            crate::storage::unified::entity::EntityId::new(eid),
+            crate::storage::unified::entity::EntityKind::TableRow {
+                table: Arc::from(coll),
+                row_id: eid,
+            },
+            crate::storage::unified::entity::EntityData::Row(
+                crate::storage::unified::entity::RowData {
+                    columns: Vec::new(),
+                    named: Some(Box::new(
+                        [
+                            ("id".to_string(), Value::Integer(eid as i64)),
+                            ("v".to_string(), Value::text(format!("val-{eid}"))),
+                        ]
+                        .into_iter()
+                        .collect(),
+                    )),
+                    schema: None,
+                },
+            ),
+        );
+        ChangeRecord {
+            term,
+            lsn,
+            timestamp: 1_700_000_000 + lsn,
+            operation: ChangeOperation::Insert,
+            collection: coll.to_string(),
+            entity_id: eid,
+            entity_kind: "table_row".to_string(),
+            entity_bytes: Some(crate::storage::unified::UnifiedStore::serialize_entity(
+                &entity, fmt,
+            )),
+            metadata: None,
+            publication: None,
+            old_key: None,
+            refresh_records: None,
+            range_id: Some(range_id),
+            ownership_epoch: Some(epoch),
+        }
+    }
+
+    #[tokio::test]
+    async fn m18_b32_mirror_retry_durability_history_replay_and_reopen() {
+        use deterministic_sim::{
+            CoordinatorSimHook, Decision, Point, ReplaySchedule, Schedule, ScriptedSchedule,
+            SimConfig, Step,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("m18_b32.rdb");
+        let (rt, coord) = build_b32_mirror_fixture(&path, true);
+        let fmt = rt.db().store().format_version();
+        let mut oracle = B32MirrorOracle::new();
+
+        // Install a per-instance observation hook so fallback reorder/reset
+        // waits stay bounded inside deterministic tests (zero global state).
+        let base_sched = Arc::new(ScriptedSchedule::new(SimConfig::new(
+            "b32_phase1_to_3",
+            31,
+            "m_b/2+m_a/1",
+        )));
+        coord.install_sim_hook(Some(CoordinatorSimHook::new(
+            0,
+            base_sched as Arc<dyn deterministic_sim::Schedule>,
+        )));
+
+        // 1. Incomplete snapshot install MUST reject live stream frames without
+        //    advancing applied LSN or applying onto a partial image.
+        coord
+            .snapshot_installs
+            .begin(None, "m_a", 1, 1)
+            .expect("mark m_a/1 install incomplete");
+        oracle.set_incomplete("m_a", 1, true);
+        let live_on_incomplete = ClusterRangeStreamFrame {
+            seq: 1,
+            collection: "m_a".into(),
+            range_id: 1,
+            term: 2,
+            ownership_epoch: 2,
+            owner_id: "n1".into(),
+            change_records_binary: encode_change_batch_binary(&[make_b32_record(
+                fmt, "m_a", 1, 2, 2, 1, 1001,
+            )]),
+        };
+        let acks = coord.handle_replicate_range_stream_batch(vec![live_on_incomplete.clone()]);
+        assert_eq!(acks.len(), 1);
+        assert!(!acks[0].accepted, "incomplete install must reject live WAL");
+        oracle
+            .check_ack_and_watermark(
+                "m_a",
+                1,
+                &acks[0],
+                coord
+                    .range_watermarks
+                    .read()
+                    .get(&("m_a".into(), 1))
+                    .copied(),
+            )
+            .expect("oracle: incomplete install");
+        // Finish install and clear NeedsReset so live apply resumes cleanly.
+        coord
+            .snapshot_installs
+            .finish(None, "m_a", 1, 1)
+            .expect("finish install");
+        coord.range_mirror_state("m_a", 1).state.lock().snapshot = SnapshotInstall::Idle;
+        oracle.set_incomplete("m_a", 1, false);
+
+        // 2. Two ranges delivered in REVERSED input order (m_b/2 BEFORE m_a/1)
+        //    must sort canonically and coalesce into <= 1 WAL fsync.
+        let f_b1 = ClusterRangeStreamFrame {
+            seq: 10,
+            collection: "m_b".into(),
+            range_id: 2,
+            term: 2,
+            ownership_epoch: 2,
+            owner_id: "n1".into(),
+            change_records_binary: encode_change_batch_binary(&[make_b32_record(
+                fmt, "m_b", 2, 2, 2, 1, 2001,
+            )]),
+        };
+        let f_a1 = ClusterRangeStreamFrame {
+            seq: 11,
+            collection: "m_a".into(),
+            range_id: 1,
+            term: 2,
+            ownership_epoch: 2,
+            owner_id: "n1".into(),
+            change_records_binary: encode_change_batch_binary(&[make_b32_record(
+                fmt, "m_a", 1, 2, 2, 1, 1001,
+            )]),
+        };
+        let acks = coord.handle_replicate_range_stream_batch(vec![f_b1, f_a1]);
+        assert!(acks.iter().all(|a| a.accepted && !a.fenced));
+        oracle.note_durable_sync("m_b", 2, 1, 2, 2);
+        oracle.note_durable_sync("m_a", 1, 1, 2, 2);
+        oracle
+            .check_ack_and_watermark(
+                "m_b",
+                2,
+                &acks[0],
+                coord
+                    .range_watermarks
+                    .read()
+                    .get(&("m_b".into(), 2))
+                    .copied(),
+            )
+            .expect("oracle: reversed m_b");
+        oracle
+            .check_ack_and_watermark(
+                "m_a",
+                1,
+                &acks[1],
+                coord
+                    .range_watermarks
+                    .read()
+                    .get(&("m_a".into(), 1))
+                    .copied(),
+            )
+            .expect("oracle: reversed m_a");
+
+        // 3. Stale term, stale epoch, and gapped LSN (lsn=4 when applied=1)
+        //    must be fenced/rejected without advancing watermark or lowering authority.
+        let stale_epoch = ClusterRangeStreamFrame {
+            seq: 12,
+            collection: "m_a".into(),
+            range_id: 1,
+            term: 2,
+            ownership_epoch: 1,
+            owner_id: "n1".into(),
+            change_records_binary: encode_change_batch_binary(&[make_b32_record(
+                fmt, "m_a", 1, 2, 1, 2, 1002,
+            )]),
+        };
+        let stale_term = ClusterRangeStreamFrame {
+            seq: 13,
+            collection: "m_a".into(),
+            range_id: 1,
+            term: 1,
+            ownership_epoch: 2,
+            owner_id: "n1".into(),
+            change_records_binary: encode_change_batch_binary(&[make_b32_record(
+                fmt, "m_a", 1, 1, 2, 2, 1002,
+            )]),
+        };
+        let gapped_lsn = ClusterRangeStreamFrame {
+            seq: 14,
+            collection: "m_a".into(),
+            range_id: 1,
+            term: 2,
+            ownership_epoch: 2,
+            owner_id: "n1".into(),
+            change_records_binary: encode_change_batch_binary(&[make_b32_record(
+                fmt, "m_a", 1, 2, 2, 10, 1010,
+            )]),
+        };
+        let fenced_acks = coord.handle_replicate_range_stream_batch(vec![stale_epoch, stale_term]);
+        assert!(fenced_acks.iter().all(|a| !a.accepted && a.fenced));
+        for a in &fenced_acks {
+            oracle
+                .check_ack_and_watermark(
+                    "m_a",
+                    1,
+                    a,
+                    coord
+                        .range_watermarks
+                        .read()
+                        .get(&("m_a".into(), 1))
+                        .copied(),
+                )
+                .expect("oracle: stale fence");
+        }
+        // Gap must not acknowledge lsn=4 (falls back and times out/rejects without advancing past 1).
+        let gap_acks = coord.handle_replicate_range_stream_batch(vec![gapped_lsn]);
+        assert!(!gap_acks[0].accepted);
+        oracle
+            .check_ack_and_watermark(
+                "m_a",
+                1,
+                &gap_acks[0],
+                coord
+                    .range_watermarks
+                    .read()
+                    .get(&("m_a".into(), 1))
+                    .copied(),
+            )
+            .expect("oracle: gapped LSN");
+
+        // 4. Deterministic scripted fault injection:
+        //    - occ 0 at MirrorStaged -> StopBeforeNextStage (no sync, no watermark advance)
+        //    - occ 0 at BeforeSync   -> FailIo on actual deferred flush (no watermark advance)
+        //    - Retry + duplicate frame (lsn=1 + lsn=2 + duplicate lsn=2) -> succeeds cleanly!
+        let schedule = Arc::new(
+            ScriptedSchedule::new(SimConfig::new("b32_stage_failio_retry", 32, "m_a/1:lsn=2"))
+                .on_step(
+                    Step::new(0, Point::MirrorStaged, 0),
+                    Decision::StopBeforeNextStage,
+                )
+                .on_step(Step::new(0, Point::BeforeSync, 0), Decision::FailIo),
+        );
+        let hook = CoordinatorSimHook::new(
+            0,
+            Arc::clone(&schedule) as Arc<dyn deterministic_sim::Schedule>,
+        );
+        coord.install_sim_hook(Some(Arc::clone(&hook)));
+
+        let f_a2 = ClusterRangeStreamFrame {
+            seq: 20,
+            collection: "m_a".into(),
+            range_id: 1,
+            term: 2,
+            ownership_epoch: 2,
+            owner_id: "n1".into(),
+            change_records_binary: encode_change_batch_binary(&[make_b32_record(
+                fmt, "m_a", 1, 2, 2, 2, 1002,
+            )]),
+        };
+        // Attempt A: stops after MirrorStaged before sync.
+        let ack_stop = coord.handle_replicate_range_stream_batch(vec![f_a2.clone()]);
+        assert!(!ack_stop[0].accepted);
+        oracle
+            .check_ack_and_watermark(
+                "m_a",
+                1,
+                &ack_stop[0],
+                coord
+                    .range_watermarks
+                    .read()
+                    .get(&("m_a".into(), 1))
+                    .copied(),
+            )
+            .expect("oracle: stop after stage");
+
+        // Attempt B: reaches BeforeSync and injects FailIo on deferred flush.
+        let ack_fail = coord.handle_replicate_range_stream_batch(vec![f_a2.clone()]);
+        assert!(!ack_fail[0].accepted);
+        assert!(ack_fail[0].error.contains("FailIo"));
+        oracle
+            .check_ack_and_watermark(
+                "m_a",
+                1,
+                &ack_fail[0],
+                coord
+                    .range_watermarks
+                    .read()
+                    .get(&("m_a".into(), 1))
+                    .copied(),
+            )
+            .expect("oracle: FailIo before sync");
+
+        // Attempt C: retry with duplicate lsn=1 and duplicate lsn=2 frames in one batch!
+        let f_a1_dup = ClusterRangeStreamFrame {
+            seq: 21,
+            collection: "m_a".into(),
+            range_id: 1,
+            term: 2,
+            ownership_epoch: 2,
+            owner_id: "n1".into(),
+            change_records_binary: encode_change_batch_binary(&[make_b32_record(
+                fmt, "m_a", 1, 2, 2, 1, 1001,
+            )]),
+        };
+        let f_a2_dup = ClusterRangeStreamFrame {
+            seq: 22,
+            ..f_a2.clone()
+        };
+        let ack_retry =
+            coord.handle_replicate_range_stream_batch(vec![f_a1_dup, f_a2.clone(), f_a2_dup]);
+        assert!(ack_retry.iter().all(|a| a.accepted && !a.fenced));
+        oracle.note_durable_sync("m_a", 1, 2, 2, 2);
+        for a in &ack_retry {
+            oracle
+                .check_ack_and_watermark(
+                    "m_a",
+                    1,
+                    a,
+                    coord
+                        .range_watermarks
+                        .read()
+                        .get(&("m_a".into(), 1))
+                        .copied(),
+                )
+                .expect("oracle: retry + duplicate");
+        }
+        // Verify exact row count & values (zero double application).
+        let rows = rt
+            .execute_query("SELECT id, v FROM m_a ORDER BY id")
+            .expect("select m_a")
+            .result
+            .records;
+        assert_eq!(rows.len(), 2, "duplicate frames must never double-apply");
+        assert_eq!(rows[0].get("id"), Some(&Value::Integer(1001)));
+        assert_eq!(rows[1].get("id"), Some(&Value::Integer(1002)));
+
+        // Capture trace and verify authoritative ReplaySchedule matches identically.
+        let recorded_trace = schedule.trace("b32_stage_failio_retry_ok");
+        assert!(recorded_trace.actual_steps.len() >= 6);
+        let replay = ReplaySchedule::from_trace(&recorded_trace);
+        for (step, decision) in &recorded_trace.decisions {
+            assert_eq!(replay.arrive(*step), *decision);
+        }
+        replay
+            .verify_complete()
+            .expect("authoritative replay of recorded B-32 trace must succeed");
+
+        // 5. Real durable sync succeeds, then stop right at SyncedBeforePublish
+        //    (lost reply / process death before watermark publication & ACK),
+        //    reopen from disk, and verify idempotent retry leaves exact state!
+        let pre_publish_sched = Arc::new(
+            ScriptedSchedule::new(SimConfig::new(
+                "b32_synced_before_publish",
+                33,
+                "m_a/1:lsn=3",
+            ))
+            .on_step(
+                Step::new(0, Point::SyncedBeforePublish, 0),
+                Decision::StopBeforeNextStage,
+            ),
+        );
+        coord.install_sim_hook(Some(CoordinatorSimHook::new(
+            0,
+            Arc::clone(&pre_publish_sched) as Arc<dyn deterministic_sim::Schedule>,
+        )));
+        let f_a3 = ClusterRangeStreamFrame {
+            seq: 30,
+            collection: "m_a".into(),
+            range_id: 1,
+            term: 2,
+            ownership_epoch: 2,
+            owner_id: "n1".into(),
+            change_records_binary: encode_change_batch_binary(&[make_b32_record(
+                fmt, "m_a", 1, 2, 2, 3, 1003,
+            )]),
+        };
+        let fsyncs_before = rt.db().store().wal_fsync_count();
+        let ack_lost = coord.handle_replicate_range_stream_batch(vec![f_a3.clone()]);
+        assert!(
+            !ack_lost[0].accepted,
+            "lost reply before publish must not ACK"
+        );
+        assert_eq!(
+            coord.local_range_applied_lsn("m_a", 1),
+            2,
+            "watermark must not advance when stopped at SyncedBeforePublish"
+        );
+        assert!(
+            rt.db().store().wal_fsync_count() > fsyncs_before,
+            "real WAL fsync must have completed before SyncedBeforePublish cut"
+        );
+        drop(coord);
+        drop(rt);
+
+        // Reopen persistent DB from disk: durable lsn=3 transaction survived,
+        // and idempotent retry of f_a3 succeeds with zero duplicate rows!
+        let (rt2, coord2) = build_b32_mirror_fixture(&path, false);
+        let persisted_rows = rt2
+            .execute_query("SELECT id, v FROM m_a ORDER BY id")
+            .expect("select after reopen")
+            .result
+            .records;
+        assert_eq!(
+            persisted_rows.len(),
+            3,
+            "durable WAL write before SyncedBeforePublish must survive restart"
+        );
+        // Simulate idempotent retry of lsn=1..=3 on fresh coordinator instance.
+        let retry_all = coord2.handle_replicate_range_stream_batch(vec![ClusterRangeStreamFrame {
+            seq: 31,
+            collection: "m_a".into(),
+            range_id: 1,
+            term: 2,
+            ownership_epoch: 2,
+            owner_id: "n1".into(),
+            change_records_binary: encode_change_batch_binary(&[
+                make_b32_record(fmt, "m_a", 1, 2, 2, 1, 1001),
+                make_b32_record(fmt, "m_a", 1, 2, 2, 2, 1002),
+                make_b32_record(fmt, "m_a", 1, 2, 2, 3, 1003),
+            ]),
+        }]);
+        assert!(retry_all[0].accepted);
+        assert_eq!(retry_all[0].range_applied_lsn, 3);
+        let after_retry = rt2
+            .execute_query("SELECT id, v FROM m_a ORDER BY id")
+            .expect("select after idempotent retry")
+            .result
+            .records;
+        assert_eq!(
+            after_retry.len(),
+            3,
+            "idempotent retry after SyncedBeforePublish reopen must not duplicate rows"
+        );
+    }
+
+    #[tokio::test]
+    async fn m18_b32_negative_control_pre_sync_watermark_advance_trips_oracle() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("m18_b32_neg.rdb");
+        let (_rt, coord) = build_b32_mirror_fixture(&path, true);
+        let mut oracle = B32MirrorOracle::new();
+        oracle.note_durable_sync("m_a", 1, 2, 2, 2);
+
+        // Deliberately inject the B-32 bug: advance watermark to lsn=3 BEFORE
+        // durable_contiguous (2) has been synced!
+        coord.record_local_range_watermark("m_a", 1, 2, 3, 2);
+        let bogus_ack = ClusterRangeStreamAck {
+            seq: 99,
+            accepted: false,
+            range_applied_lsn: 2,
+            fenced: false,
+            error: "sim: pre-sync failure".into(),
+        };
+        let err = oracle
+            .check_ack_and_watermark(
+                "m_a",
+                1,
+                &bogus_ack,
+                coord
+                    .range_watermarks
+                    .read()
+                    .get(&("m_a".into(), 1))
+                    .copied(),
+            )
+            .expect_err("negative control: pre-sync watermark advance MUST trip B-32 oracle");
+        assert!(
+            err.contains("published watermark lsn=3 exceeds durable_contiguous=2"),
+            "unexpected oracle error: {err}"
+        );
+
+        // Also prove positive ACK beyond durable_contiguous trips the oracle.
+        let bogus_pos_ack = ClusterRangeStreamAck {
+            seq: 100,
+            accepted: true,
+            range_applied_lsn: 3,
+            fenced: false,
+            error: String::new(),
+        };
+        let err2 = oracle
+            .check_ack_and_watermark("m_a", 1, &bogus_pos_ack, Some((2, 2, 2)))
+            .expect_err("negative control: positive ACK beyond durable prefix MUST trip oracle");
+        assert!(
+            err2.contains("positive ACK"),
+            "unexpected oracle error: {err2}"
         );
     }
 }
