@@ -68,6 +68,34 @@ pub(super) struct PostingApplyTiming {
     pub(super) removed: usize,
     pub(super) insert: std::time::Duration,
     pub(super) remove: std::time::Duration,
+    pub(super) bulk_trees: u64,
+    pub(super) sorted_trees: u64,
+}
+
+/// True iff `sorted_keys` is strictly increasing (no duplicates) AND its first
+/// key is strictly greater than every existing key in `tree`.
+///
+/// Proves in ONE `cursor_seek` descent (`~3` page reads) both that every key in
+/// `sorted_keys` is absent from `tree` and that `BTree::bulk_insert_sorted` can
+/// append every key along the rightmost leaf chain without binary searches,
+/// slot-array shifting, or root re-descents (`M-14` `c3`).
+fn is_strictly_past_tree_tail<T>(
+    tree: &BTree,
+    sorted_keys: &[(Vec<u8>, T)],
+) -> Result<bool, StoreError> {
+    let Some((first_key, _)) = sorted_keys.first() else {
+        return Ok(false);
+    };
+    if !sorted_keys.windows(2).all(|w| w[0].0 < w[1].0) {
+        return Ok(false);
+    }
+    let mut cursor = tree
+        .cursor_seek(first_key)
+        .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+    let next = cursor
+        .next()
+        .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+    Ok(next.is_none())
 }
 
 impl<'a> PostingPlan<'a> {
@@ -160,7 +188,8 @@ impl<'a> PostingPlan<'a> {
                     }
                 }
             }
-            if !bucket.added.is_empty() {
+            if !bucket.added.is_empty() && !is_strictly_past_tree_tail(bucket.tree, &bucket.added)?
+            {
                 let mut probe = bucket.tree.sorted_probe();
                 for (key, _) in &bucket.added {
                     let found = probe
@@ -259,7 +288,17 @@ impl<'a> PostingPlan<'a> {
             }
             if !bucket.added.is_empty() {
                 let started = std::time::Instant::now();
-                bucket.tree.insert_sorted(&bucket.added).map_err(failed)?;
+                if bucket.added.len() > 1 && is_strictly_past_tree_tail(bucket.tree, &bucket.added)?
+                {
+                    bucket
+                        .tree
+                        .bulk_insert_sorted(&bucket.added)
+                        .map_err(failed)?;
+                    timing.bulk_trees += 1;
+                } else {
+                    bucket.tree.insert_sorted(&bucket.added).map_err(failed)?;
+                    timing.sorted_trees += 1;
+                }
                 timing.insert += started.elapsed();
                 timing.inserted += bucket.added.len();
             }
@@ -484,191 +523,250 @@ impl UnifiedStore {
 
         let prep_started = std::time::Instant::now();
         let dense_rows = self.dense_checkpoint_rows(collection);
-        // Snapshot only lightweight WAL references under a brief read lock and
-        // drop `checkpoint_durable_rows` IMMEDIATELY so concurrent writers
-        // calling `remember_precomputed_checkpoint_rows` (`write()`) never
-        // block behind off-lock delta preparation!
-        let mut row_work: Vec<(
-            EntityId,
-            Option<super::checkpoint_wal::WalRowReference>,
-            Option<Vec<u8>>,
-        )> = {
-            let retained = self.checkpoint_durable_rows.read();
-            let has_cached_rows = retained.has_cached_rows();
-            let mut work = Vec::with_capacity(ids.len());
-            for id in ids {
-                // Only pre-verify strictly append-only rows above `base_max_id`
-                // so updates/deletes/deferred rows pass through authoritative
-                // under-lock handling without extra base B-tree reads off-lock.
-                if !base_max_id.is_some_and(|max_id| id.raw() > max_id)
-                    || pending_vault.contains(&id)
-                {
-                    continue;
-                }
-                let reference = retained.get_reference(collection, id);
-                let cached = if has_cached_rows {
-                    retained.get_cached_row(collection, id).cloned()
-                } else {
-                    None
-                };
-                if reference.is_some() || cached.is_some() {
-                    work.push((id, reference, cached));
-                }
-            }
-            work
-        };
-        // Sort by `(lane, offset)` so `CheckpointWalReader` reads the WAL file
-        // in one sequential forward sweep even when concurrent writer threads
-        // enqueued batches out of EntityId order.
-        row_work.sort_unstable_by_key(|(id, reference, _)| match reference {
-            Some(r) => (0u8, r.lane, r.offset, id.raw()),
-            None => (1u8, 0u8, 0u64, id.raw()),
-        });
-
+        let mut snapshot_revisions = snapshot_revisions;
         // Off-lock WAL reads re-verify generation after reading so a concurrent
         // checkpoint truncation cleanly aborts preparation instead of erroring.
         let mut wal_reader = super::checkpoint_wal::CheckpointWalReader::new(self, true);
 
-        let mut rows = HashMap::with_capacity(row_work.len());
+        let mut rows = HashMap::with_capacity(ids.len());
         let slot_count = 1 + secondary_handles.len();
         let mut pre_verified_postings: Vec<Vec<(Vec<u8>, EntityId)>> = (0..slot_count)
             .map(|slot| {
                 if slot == 0 && !keys_indexed {
                     Vec::new()
                 } else {
-                    Vec::with_capacity(row_work.len())
+                    Vec::with_capacity(ids.len())
                 }
             })
             .collect();
         let mut used_bytes = 0usize;
         let mut changed_xid_high_water_mark = 0u64;
         let mut secondary_after: Vec<Option<Vec<u8>>> = Vec::with_capacity(secondary_handles.len());
+        let mut superseded_during_prep: std::collections::HashSet<EntityId> =
+            std::collections::HashSet::new();
 
-        for (id, reference, cached) in row_work {
-            let metadata = manager.get_metadata(id);
-            let plain_record = reference.map_or_else(
-                || {
-                    cached.as_ref().is_some_and(|bytes| {
-                        reddb_file::NativeEntityRecordFrame::has_plain_header(bytes)
-                    })
-                },
-                |proof| proof.plain_record,
-            );
-            secondary_after.clear();
-            let mut secondary_err = None;
-            let row_info = manager.get_with(id, |entity| {
-                if !classified_row(entity)
-                    || excluded_xids.contains(&entity.xmin)
-                    || (entity.xmax != 0 && excluded_xids.contains(&entity.xmax))
-                    || entity.branch_version().is_some()
-                {
-                    return None;
+        const MAX_SPARSE_OFF_LOCK_CATCHUP_PASSES: usize = 2;
+        const SPARSE_CATCHUP_MIN_ROWS: usize = 64;
+        let mut pending_ids = ids;
+
+        for pass in 0..=MAX_SPARSE_OFF_LOCK_CATCHUP_PASSES {
+            // Snapshot only lightweight WAL references under a brief read lock and
+            // drop `checkpoint_durable_rows` IMMEDIATELY so concurrent writers
+            // calling `remember_precomputed_checkpoint_rows` (`write()`) never
+            // block behind off-lock delta preparation!
+            let mut row_work: Vec<(
+                EntityId,
+                Option<super::checkpoint_wal::WalRowReference>,
+                Option<Vec<u8>>,
+            )> = {
+                let retained = self.checkpoint_durable_rows.read();
+                let has_cached_rows = retained.has_cached_rows();
+                let mut work = Vec::with_capacity(pending_ids.len());
+                for id in pending_ids {
+                    // Only pre-verify strictly append-only rows above `base_max_id`
+                    // so updates/deletes/deferred rows pass through authoritative
+                    // under-lock handling without extra base B-tree reads off-lock.
+                    if !base_max_id.is_some_and(|max_id| id.raw() > max_id)
+                        || pending_vault.contains(&id)
+                        || superseded_during_prep.contains(&id)
+                    {
+                        continue;
+                    }
+                    let reference = retained.get_reference(collection, id);
+                    let cached = if has_cached_rows {
+                        retained.get_cached_row(collection, id).cloned()
+                    } else {
+                        None
+                    };
+                    if reference.is_some() || cached.is_some() {
+                        work.push((id, reference, cached));
+                    }
                 }
-                let raw = if plain_record {
-                    reddb_engine::storage::metadata_codec::serialize_entity_record(
-                        entity,
-                        metadata.as_ref(),
-                        format_version,
-                    )
-                } else {
-                    Self::serialize_entity_record(entity, metadata.as_ref(), format_version)
-                };
-                let compression = dense_rows.as_ref().and_then(|select| select(entity));
-                let projected = if plain_record || compression.is_some() {
-                    let encoded = serialize_paged_entity_record_with_compression(
-                        entity,
-                        metadata.as_ref(),
-                        format_version,
-                        compression,
-                    );
-                    (encoded != raw).then_some(encoded)
-                } else {
-                    None
-                };
-                let paged_proof = plain_record && compression.is_none();
-                let key_p = if keys_indexed {
-                    key_posting(entity)
-                } else {
-                    None
-                };
-                for (_, _, _, _, projector) in &secondary_handles {
-                    match posting(projector.as_ref(), entity) {
-                        Ok(p) => secondary_after.push(p),
-                        Err(err) => {
-                            secondary_err = Some(err);
-                            return None;
+                work
+            };
+            // Sort by `(lane, offset)` so `CheckpointWalReader` reads the WAL file
+            // in one sequential forward sweep even when concurrent writer threads
+            // enqueued batches out of EntityId order.
+            row_work.sort_unstable_by_key(|(id, reference, _)| match reference {
+                Some(r) => (0u8, r.lane, r.offset, id.raw()),
+                None => (1u8, 0u8, 0u64, id.raw()),
+            });
+
+            let mut pass_added = 0usize;
+            for (id, reference, cached) in row_work {
+                let metadata = manager.get_metadata(id);
+                let plain_record = reference.map_or_else(
+                    || {
+                        cached.as_ref().is_some_and(|bytes| {
+                            reddb_file::NativeEntityRecordFrame::has_plain_header(bytes)
+                        })
+                    },
+                    |proof| proof.plain_record,
+                );
+                secondary_after.clear();
+                let mut secondary_err = None;
+                let row_info = manager.get_with(id, |entity| {
+                    if !classified_row(entity)
+                        || excluded_xids.contains(&entity.xmin)
+                        || (entity.xmax != 0 && excluded_xids.contains(&entity.xmax))
+                        || entity.branch_version().is_some()
+                    {
+                        return None;
+                    }
+                    let raw = if plain_record {
+                        reddb_engine::storage::metadata_codec::serialize_entity_record(
+                            entity,
+                            metadata.as_ref(),
+                            format_version,
+                        )
+                    } else {
+                        Self::serialize_entity_record(entity, metadata.as_ref(), format_version)
+                    };
+                    let compression = dense_rows.as_ref().and_then(|select| select(entity));
+                    let projected = if plain_record || compression.is_some() {
+                        let encoded = serialize_paged_entity_record_with_compression(
+                            entity,
+                            metadata.as_ref(),
+                            format_version,
+                            compression,
+                        );
+                        (encoded != raw).then_some(encoded)
+                    } else {
+                        None
+                    };
+                    let paged_proof = plain_record && compression.is_none();
+                    let key_p = if keys_indexed {
+                        key_posting(entity)
+                    } else {
+                        None
+                    };
+                    for (_, _, _, _, projector) in &secondary_handles {
+                        match posting(projector.as_ref(), entity) {
+                            Ok(p) => secondary_after.push(p),
+                            Err(err) => {
+                                secondary_err = Some(err);
+                                return None;
+                            }
                         }
                     }
+                    Some((
+                        raw,
+                        projected,
+                        paged_proof,
+                        key_p,
+                        entity.max_transaction_id(),
+                    ))
+                });
+                if let Some(err) = secondary_err {
+                    return Err(err);
                 }
-                Some((
-                    raw,
-                    projected,
-                    paged_proof,
-                    key_p,
-                    entity.max_transaction_id(),
-                ))
-            });
-            if let Some(err) = secondary_err {
-                return Err(err);
-            }
-            let Some(Some((raw, projected, paged_proof, key_p, max_xid))) = row_info else {
-                continue;
-            };
-            let alternative = projected.as_ref().filter(|_| paged_proof);
-            let verified = if cached.as_ref() == Some(&raw)
-                || alternative.is_some_and(|bytes| cached.as_ref() == Some(bytes))
-            {
-                true
-            } else if let Some(reference) = reference {
-                match wal_reader.checkpoint_row_matches(reference, &raw) {
-                    Ok(true) => true,
-                    Ok(false) => match alternative {
-                        Some(bytes) => wal_reader.checkpoint_row_matches(reference, bytes)?,
-                        None => false,
+                let Some(Some((raw, projected, paged_proof, key_p, max_xid))) = row_info else {
+                    continue;
+                };
+                let alternative = projected.as_ref().filter(|_| paged_proof);
+                let verified = if cached.as_ref() == Some(&raw)
+                    || alternative.is_some_and(|bytes| cached.as_ref() == Some(bytes))
+                {
+                    true
+                } else if let Some(reference) = reference {
+                    match wal_reader.checkpoint_row_matches(reference, &raw) {
+                        Ok(true) => true,
+                        Ok(false) => match alternative {
+                            Some(bytes) => wal_reader.checkpoint_row_matches(reference, bytes)?,
+                            None => false,
+                        },
+                        Err(_) => {
+                            // A concurrent WAL truncation or transient mismatch aborts
+                            // speculative off-lock prep cleanly; in-lock validation
+                            // remains authoritative.
+                            return Ok(None);
+                        }
+                    }
+                } else {
+                    false
+                };
+                if !verified {
+                    continue;
+                }
+                let final_bytes = projected.unwrap_or(raw);
+                let row_cost = final_bytes.capacity()
+                    + key_p.as_ref().map_or(0, Vec::capacity)
+                    + secondary_after
+                        .iter()
+                        .map(|p| p.as_ref().map_or(0, Vec::capacity))
+                        .sum::<usize>()
+                    + 72;
+                if used_bytes.saturating_add(row_cost) > max_bytes {
+                    break;
+                }
+                used_bytes = used_bytes.saturating_add(row_cost);
+                changed_xid_high_water_mark = changed_xid_high_water_mark.max(max_xid);
+                rows.insert(
+                    id,
+                    super::checkpoint_delta::PreverifiedSparseRow {
+                        key: id.raw().to_be_bytes().to_vec(),
+                        bytes: final_bytes,
+                        is_insert: true,
                     },
-                    Err(_) => {
-                        // A concurrent WAL truncation or transient mismatch aborts
-                        // speculative off-lock prep cleanly; in-lock validation
-                        // remains authoritative.
-                        return Ok(None);
+                );
+                if let Some(kp) = key_p {
+                    pre_verified_postings[0].push((kp, id));
+                }
+                for (idx, p) in secondary_after.iter_mut().enumerate() {
+                    if let Some(pk) = p.take() {
+                        pre_verified_postings[idx + 1].push((pk, id));
                     }
                 }
-            } else {
-                false
-            };
-            if !verified {
-                continue;
+                pass_added += 1;
             }
-            let final_bytes = projected.unwrap_or(raw);
-            let row_cost = final_bytes.capacity()
-                + key_p.as_ref().map_or(0, Vec::capacity)
-                + secondary_after
-                    .iter()
-                    .map(|p| p.as_ref().map_or(0, Vec::capacity))
-                    .sum::<usize>()
-                + 64;
-            if used_bytes.saturating_add(row_cost) > max_bytes {
+            if pass > 0 && pass_added > 0 {
+                self.volume_deltas.note_off_lock_catchup(pass_added);
+            }
+            if pass == MAX_SPARSE_OFF_LOCK_CATCHUP_PASSES || used_bytes >= max_bytes {
                 break;
             }
-            used_bytes = used_bytes.saturating_add(row_cost);
-            changed_xid_high_water_mark = changed_xid_high_water_mark.max(max_xid);
-            rows.insert(
-                id,
-                super::checkpoint_delta::PreverifiedSparseRow {
-                    bytes: final_bytes,
-                    is_insert: true,
-                },
-            );
-            if let Some(kp) = key_p {
-                pre_verified_postings[0].push((kp, id));
+            // Linearizable bounded off-lock catch-up: capture `next_revisions`
+            // BEFORE reading `checkpoint_mutations_since(&snapshot_revisions)`
+            // so `tail_ids` is a superset of `(snapshot_revisions, next_revisions]`.
+            // Any ID already pre-verified in an earlier pass is stripped from
+            // `rows` + `pre_verified_postings` and left for authoritative
+            // under-lock validation; new append-only tail rows are pre-verified
+            // right here off-lock so `off_lock_tail_rows` shrinks near zero.
+            let next_revisions = manager.checkpoint_revisions();
+            if next_revisions == snapshot_revisions {
+                break;
             }
-            for (idx, p) in secondary_after.iter_mut().enumerate() {
-                if let Some(pk) = p.take() {
-                    pre_verified_postings[idx + 1].push((pk, id));
+            let Some(mut tail_ids) = manager.checkpoint_mutations_since(&snapshot_revisions) else {
+                break;
+            };
+            tail_ids.sort_unstable();
+            tail_ids.dedup();
+            if tail_ids.len() < SPARSE_CATCHUP_MIN_ROWS
+                || rows.len().saturating_add(tail_ids.len())
+                    > crate::storage::unified::segment::CHECKPOINT_MUTATIONS_MAX
+            {
+                break;
+            }
+            let mut next_batch = Vec::with_capacity(tail_ids.len());
+            for id in tail_ids {
+                if rows.remove(&id).is_some() {
+                    superseded_during_prep.insert(id);
+                } else {
+                    next_batch.push(id);
                 }
             }
+            snapshot_revisions = next_revisions;
+            if next_batch.is_empty() {
+                break;
+            }
+            pending_ids = next_batch;
         }
         drop(wal_reader);
+        if !superseded_during_prep.is_empty() {
+            for postings in &mut pre_verified_postings {
+                postings.retain(|(_, id)| !superseded_during_prep.contains(id));
+            }
+        }
         let verify_ms = prep_started.elapsed().as_millis() as u64;
 
         if rows.is_empty() {
@@ -681,7 +779,10 @@ impl UnifiedStore {
         for postings in &mut pre_verified_postings {
             postings.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         }
-        if keys_indexed && !pre_verified_postings[0].is_empty() {
+        if keys_indexed
+            && !pre_verified_postings[0].is_empty()
+            && !is_strictly_past_tree_tail(&keys_tree, &pre_verified_postings[0])?
+        {
             let mut probe = keys_tree.sorted_probe();
             for (key, _) in &pre_verified_postings[0] {
                 if probe
@@ -694,7 +795,7 @@ impl UnifiedStore {
         }
         for (idx, (_, _, sec_tree, _, _)) in secondary_handles.iter().enumerate() {
             let postings = &pre_verified_postings[idx + 1];
-            if postings.is_empty() {
+            if postings.is_empty() || is_strictly_past_tree_tail(sec_tree, postings)? {
                 continue;
             }
             let mut probe = sec_tree.sorted_probe();
@@ -1199,23 +1300,49 @@ impl UnifiedStore {
                             let posting_timing = postings.apply(batch_removals)?;
                             let finished = std::time::Instant::now();
                             let held_ms = finished.duration_since(started).as_millis() as u64;
+                            let validate_ms = projecting.duration_since(started).as_millis() as u64;
+                            let data_ms =
+                                updating_indexes.duration_since(projecting).as_millis() as u64;
+                            let postings_ms =
+                                finished.duration_since(updating_indexes).as_millis() as u64;
+                            self.volume_deltas.record_sparse_delta_phases(
+                                validate_ms,
+                                data_ms,
+                                postings_ms,
+                                posting_timing.bulk_trees,
+                                posting_timing.sorted_trees,
+                            );
                             if held_ms >= super::impl_pages::CHECKPOINT_PHASES_REPORTED_FROM_MS {
                                 tracing::info!(
                                     collection,
                                     held_ms,
-                                    validate_ms =
-                                        projecting.duration_since(started).as_millis() as u64,
-                                    data_ms =
-                                        updating_indexes.duration_since(projecting).as_millis()
-                                            as u64,
-                                    postings_ms =
-                                        finished.duration_since(updating_indexes).as_millis()
-                                            as u64,
+                                    validate_ms,
+                                    data_ms,
+                                    postings_ms,
                                     posting_changes,
                                     posting_inserts = posting_timing.inserted,
                                     posting_removes = posting_timing.removed,
                                     posting_insert_us = posting_timing.insert.as_micros() as u64,
                                     posting_remove_us = posting_timing.remove.as_micros() as u64,
+                                    bulk_trees = posting_timing.bulk_trees,
+                                    sorted_trees = posting_timing.sorted_trees,
+                                    batch_removals,
+                                    "checkpoint applied cold delta"
+                                );
+                            } else {
+                                tracing::debug!(
+                                    collection,
+                                    held_ms,
+                                    validate_ms,
+                                    data_ms,
+                                    postings_ms,
+                                    posting_changes,
+                                    posting_inserts = posting_timing.inserted,
+                                    posting_removes = posting_timing.removed,
+                                    posting_insert_us = posting_timing.insert.as_micros() as u64,
+                                    posting_remove_us = posting_timing.remove.as_micros() as u64,
+                                    bulk_trees = posting_timing.bulk_trees,
+                                    sorted_trees = posting_timing.sorted_trees,
                                     batch_removals,
                                     "checkpoint applied cold delta"
                                 );
