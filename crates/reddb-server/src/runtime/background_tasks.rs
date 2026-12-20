@@ -6,11 +6,16 @@ use std::sync::{
 use std::thread::{Builder, JoinHandle};
 
 use super::RuntimeInner;
-use crate::storage::unified::store::FirstPublicationHandoff;
+use crate::storage::unified::store::{FirstPublicationHandoff, VolumeDeltaHandoff};
+
+enum PublicationJob {
+    FirstPublication(FirstPublicationHandoff),
+    VolumeDelta(VolumeDeltaHandoff),
+}
 
 #[derive(Default)]
 struct FirstPublicationQueue {
-    pending: parking_lot::Mutex<Vec<FirstPublicationHandoff>>,
+    pending: parking_lot::Mutex<Vec<PublicationJob>>,
     notify: parking_lot::Condvar,
 }
 
@@ -28,6 +33,63 @@ impl RuntimeBackgroundTasks {
         self.stopped.load(Ordering::Acquire)
     }
 
+    fn ensure_publication_queue(
+        &self,
+        inner: &Arc<RuntimeInner>,
+    ) -> Option<Arc<FirstPublicationQueue>> {
+        if self.stopped.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut slot = self.first_publication_queue.lock();
+        if self.stopped.load(Ordering::Acquire) {
+            return None;
+        }
+        if let Some(existing) = slot.as_ref() {
+            return Some(Arc::clone(existing));
+        }
+        let queue = Arc::new(FirstPublicationQueue::default());
+        let worker_queue = Arc::clone(&queue);
+        let shutdown_queue = Arc::clone(&queue);
+        let weak: Weak<RuntimeInner> = Arc::downgrade(inner);
+        self.register_shutdown_hook(move || {
+            let mut pending = shutdown_queue.pending.lock();
+            pending.clear();
+            shutdown_queue.notify.notify_all();
+        });
+        let spawned = {
+            let mut workers = self.workers.lock();
+            if self.stopped.load(Ordering::Acquire) {
+                false
+            } else {
+                let stopped = Arc::clone(&self.stopped);
+                let builder = Builder::new()
+                    .name("reddb-first-publication".into())
+                    .stack_size(8 * 1024 * 1024);
+                match builder.spawn(move || {
+                    run_first_publication_worker(weak, worker_queue, stopped);
+                }) {
+                    Ok(worker) => {
+                        workers.push(worker);
+                        true
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            target: "reddb::checkpoint",
+                            %err,
+                            "failed to spawn off-lock publication worker"
+                        );
+                        false
+                    }
+                }
+            }
+        };
+        if !spawned {
+            return None;
+        }
+        *slot = Some(Arc::clone(&queue));
+        Some(queue)
+    }
+
     /// Coalesce an eligible volume-only first-publication intent onto a single
     /// lazy background worker per runtime so foreground statements never take
     /// `vault_publication_lock` for initial table staging (`M-14` Stage 1).
@@ -38,65 +100,34 @@ impl RuntimeBackgroundTasks {
         inner: &Arc<RuntimeInner>,
         handoff: FirstPublicationHandoff,
     ) -> Result<(), FirstPublicationHandoff> {
-        if self.stopped.load(Ordering::Acquire) {
+        let Some(queue) = self.ensure_publication_queue(inner) else {
             return Err(handoff);
-        }
-        let queue = {
-            let mut slot = self.first_publication_queue.lock();
-            if self.stopped.load(Ordering::Acquire) {
-                return Err(handoff);
-            }
-            if let Some(existing) = slot.as_ref() {
-                Arc::clone(existing)
-            } else {
-                let queue = Arc::new(FirstPublicationQueue::default());
-                let worker_queue = Arc::clone(&queue);
-                let shutdown_queue = Arc::clone(&queue);
-                let weak: Weak<RuntimeInner> = Arc::downgrade(inner);
-                self.register_shutdown_hook(move || {
-                    let mut pending = shutdown_queue.pending.lock();
-                    pending.clear();
-                    shutdown_queue.notify.notify_all();
-                });
-                let spawned = {
-                    let mut workers = self.workers.lock();
-                    if self.stopped.load(Ordering::Acquire) {
-                        false
-                    } else {
-                        let stopped = Arc::clone(&self.stopped);
-                        let builder = Builder::new()
-                            .name("reddb-first-publication".into())
-                            .stack_size(8 * 1024 * 1024);
-                        match builder.spawn(move || {
-                            run_first_publication_worker(weak, worker_queue, stopped);
-                        }) {
-                            Ok(worker) => {
-                                workers.push(worker);
-                                true
-                            }
-                            Err(err) => {
-                                tracing::warn!(
-                                    target: "reddb::checkpoint",
-                                    %err,
-                                    "failed to spawn off-lock first-publication worker"
-                                );
-                                false
-                            }
-                        }
-                    }
-                };
-                if !spawned {
-                    return Err(handoff);
-                }
-                *slot = Some(Arc::clone(&queue));
-                queue
-            }
         };
         let mut pending = queue.pending.lock();
         if self.stopped.load(Ordering::Acquire) {
             return Err(handoff);
         }
-        pending.push(handoff);
+        pending.push(PublicationJob::FirstPublication(handoff));
+        queue.notify.notify_one();
+        Ok(())
+    }
+
+    /// Coalesce an eligible volume-only post-publication delta intent onto the
+    /// same lazy background worker so foreground statements never stall on
+    /// off-lock delta preparation (`M-14` `c3`).
+    pub(super) fn enqueue_volume_delta(
+        &self,
+        inner: &Arc<RuntimeInner>,
+        handoff: VolumeDeltaHandoff,
+    ) -> Result<(), VolumeDeltaHandoff> {
+        let Some(queue) = self.ensure_publication_queue(inner) else {
+            return Err(handoff);
+        };
+        let mut pending = queue.pending.lock();
+        if self.stopped.load(Ordering::Acquire) {
+            return Err(handoff);
+        }
+        pending.push(PublicationJob::VolumeDelta(handoff));
         queue.notify.notify_one();
         Ok(())
     }
@@ -191,7 +222,20 @@ fn run_first_publication_worker(
             background_tasks: None,
             inner,
         };
-        runtime.execute_off_lock_first_publication(batch, &stopped);
+        let mut first_pubs = Vec::new();
+        let mut volume_deltas = Vec::new();
+        for job in batch {
+            match job {
+                PublicationJob::FirstPublication(handoff) => first_pubs.push(handoff),
+                PublicationJob::VolumeDelta(handoff) => volume_deltas.push(handoff),
+            }
+        }
+        if !first_pubs.is_empty() {
+            runtime.execute_off_lock_first_publication(first_pubs, &stopped);
+        }
+        if !volume_deltas.is_empty() {
+            runtime.execute_off_lock_volume_delta(volume_deltas, &stopped);
+        }
     }
 }
 
