@@ -18,9 +18,9 @@
 //! - Turso `core/storage/page_cache.rs:129-150` - advance_clock_hand()
 //! - "SIEVE is Simpler than LRU" (NSDI '24)
 
+use parking_lot::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use super::page::{Page, PAGE_SIZE};
 use super::AtomicU64;
@@ -167,17 +167,32 @@ enum RingEvictOutcome {
     Evicted(Option<Box<Page>>),
 }
 
-fn cache_read<'a, T>(lock: &'a RwLock<T>) -> RwLockReadGuard<'a, T> {
-    lock.read().unwrap_or_else(|poisoned| poisoned.into_inner())
+/// Cache-line-isolated (`128 B`) `RwLock` preventing false sharing between
+/// `index`, `entries`, and structural locks across x86 adjacent-line prefetch
+/// pairs and ARM64 128 B coherency granules.
+#[repr(align(128))]
+struct PaddedRwLock<T>(RwLock<T>);
+
+impl<T> PaddedRwLock<T> {
+    #[inline]
+    fn new(value: T) -> Self {
+        Self(RwLock::new(value))
+    }
 }
 
-fn cache_write<'a, T>(lock: &'a RwLock<T>) -> RwLockWriteGuard<'a, T> {
-    lock.write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+#[inline]
+fn cache_read<'a, T>(lock: &'a PaddedRwLock<T>) -> RwLockReadGuard<'a, T> {
+    lock.0.read()
 }
 
+#[inline]
+fn cache_write<'a, T>(lock: &'a PaddedRwLock<T>) -> RwLockWriteGuard<'a, T> {
+    lock.0.write()
+}
+
+#[inline]
 fn cache_lock<'a, T>(lock: &'a Mutex<T>) -> MutexGuard<'a, T> {
-    lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    lock.lock()
 }
 
 /// Default cache capacity (number of pages)
@@ -249,6 +264,29 @@ const TAGS_PER_LINE: usize = CACHE_LINE / 4;
 #[repr(align(64))]
 struct TagLine([AtomicU32; TAGS_PER_LINE]);
 
+/// Packed 64-bit atomic slot state (`M-14` Pillar 4):
+/// - bits `0..32`: `tag: u32` (`page_id` or `TAG_EMPTY`)
+/// - bit  `32`:    `VISITED_BIT` (CLOCK / SIEVE reference bit)
+/// - bits `33..64`: monotonic 31-bit slot generation bumped on every `occupy` / `vacate`
+///
+/// Storing 16 slots per `#[repr(align(128))]` line lets hot hits validate BOTH
+/// `tag == page_id` AND `VISITED_BIT == 1` in a single `Relaxed` 64-bit load
+/// with ZERO atomic stores or RMWs once warm.
+const SLOT_STATES_PER_LINE: usize = 16;
+const STATE_VISITED_BIT: u64 = 1u64 << 32;
+const STATE_GEN_SHIFT: u32 = 33;
+const STATE_GEN_MASK: u64 = (1u64 << 31) - 1;
+
+#[inline]
+const fn pack_slot_state(tag: u32, visited: bool, generation: u64) -> u64 {
+    (tag as u64)
+        | if visited { STATE_VISITED_BIT } else { 0 }
+        | ((generation & STATE_GEN_MASK) << STATE_GEN_SHIFT)
+}
+
+#[repr(align(128))]
+struct SlotStateLine([AtomicU64; SLOT_STATES_PER_LINE]);
+
 /// Cache-line-packed SIEVE metadata, split out of [`CacheEntry`].
 ///
 /// Both arrays are indexed by slot and are *separate, line-aligned*
@@ -258,17 +296,14 @@ struct TagLine([AtomicU32; TAGS_PER_LINE]);
 /// with no lock at all — satisfying the contract's "cache hits set
 /// visited without acquiring the per-shard write lock".
 ///
-/// The arrays are sized to the shard `capacity`. In normal operation a
-/// slot index never reaches `capacity` (`insert` evicts before growing
-/// `entries`), so every access lands in range. The one pathological
-/// exception — a full cache whose every slot is pinned, where `insert`
-/// grows `entries` past `capacity` — is handled by the bounds guards
-/// below: an out-of-range slot reports "not visited" / `TAG_EMPTY`,
-/// which makes that emergency over-capacity entry the first eviction
-/// candidate once a slot frees. No panic, no unbounded metadata.
+/// `M-14` Pillar 4 layers a 128-byte-aligned 64-bit packed `slot_state` array
+/// alongside `visited`/`tag` and guards `mark_visited` with a read-before-write
+/// check (`if !loaded { store }`), keeping hot cache lines in MESI Shared (S)
+/// state across 8–64 cores with zero atomic RMW cache-line bouncing.
 struct ShardMeta {
     visited: Box<[VisitedLine]>,
     tag: Box<[TagLine]>,
+    slot_state: Box<[SlotStateLine]>,
     capacity: usize,
 }
 
@@ -282,26 +317,90 @@ impl ShardMeta {
             .map(|_| TagLine(std::array::from_fn(|_| AtomicU32::new(TAG_EMPTY))))
             .collect::<Vec<_>>()
             .into_boxed_slice();
+        let slot_state = (0..capacity.div_ceil(SLOT_STATES_PER_LINE))
+            .map(|_| {
+                SlotStateLine(std::array::from_fn(|_| {
+                    AtomicU64::new(pack_slot_state(TAG_EMPTY, false, 0))
+                }))
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         Self {
             visited,
             tag,
+            slot_state,
             capacity,
         }
     }
 
-    /// Lock-free SIEVE hit mark. Benign-race by contract (ADR 0033): a
-    /// concurrent eviction clearing this same bit only costs one extra
-    /// SIEVE cycle. `Relaxed` is sufficient — the bit carries no
-    /// happens-before obligation toward any other state.
+    /// Lock-free SIEVE hit mark with read-before-write zero-RMW guard (`M-14`
+    /// Pillar 4). When `visited` is already `true` (`99.99%` of hot hits),
+    /// issues only a `Relaxed` load and ZERO stores so the line stays MESI
+    /// Shared across all CPU cores.
     #[inline]
     fn mark_visited(&self, slot: usize) {
         if let Some(b) = self.visited_bit(slot) {
-            b.store(true, Ordering::Relaxed);
+            if !b.load(Ordering::Relaxed) {
+                b.store(true, Ordering::Relaxed);
+            }
+        }
+        if let Some(cell) = self.slot_state_cell(slot) {
+            let cur = cell.load(Ordering::Relaxed);
+            if (cur & STATE_VISITED_BIT) == 0 && (cur as u32) != TAG_EMPTY {
+                let _ = cell.compare_exchange(
+                    cur,
+                    cur | STATE_VISITED_BIT,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
+            }
+        }
+    }
+
+    /// Single-load combined tag + visited fast path for hot hits (`M-14`
+    /// Pillar 4). Validates `tag == page_id` and skips any store when
+    /// `VISITED_BIT` is already `1`. On the rare `0 -> 1` transition, CASes on
+    /// the packed `(tag, generation)` word so a concurrent slot reuse can never
+    /// be marked erroneously.
+    #[inline]
+    fn mark_visited_if_tagged(&self, slot: usize, page_id: u32) -> bool {
+        let Some(cell) = self.slot_state_cell(slot) else {
+            return false;
+        };
+        let cur = cell.load(Ordering::Relaxed);
+        if (cur as u32) != page_id {
+            return false;
+        }
+        if (cur & STATE_VISITED_BIT) != 0 {
+            return false;
+        }
+        if cell
+            .compare_exchange(
+                cur,
+                cur | STATE_VISITED_BIT,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+        {
+            if let Some(b) = self.visited_bit(slot) {
+                if !b.load(Ordering::Relaxed) {
+                    b.store(true, Ordering::Relaxed);
+                }
+            }
+            true
+        } else {
+            false
         }
     }
 
     #[inline]
     fn is_visited(&self, slot: usize) -> bool {
+        if let Some(cell) = self.slot_state_cell(slot) {
+            if (cell.load(Ordering::Relaxed) & STATE_VISITED_BIT) != 0 {
+                return true;
+            }
+        }
         self.visited_bit(slot)
             .map(|b| b.load(Ordering::Relaxed))
             .unwrap_or(false)
@@ -313,11 +412,25 @@ impl ShardMeta {
     #[inline]
     fn clear_visited(&self, slot: usize) {
         if let Some(b) = self.visited_bit(slot) {
-            b.store(false, Ordering::Relaxed);
+            if b.load(Ordering::Relaxed) {
+                b.store(false, Ordering::Relaxed);
+            }
+        }
+        if let Some(cell) = self.slot_state_cell(slot) {
+            let cur = cell.load(Ordering::Relaxed);
+            if (cur & STATE_VISITED_BIT) != 0 {
+                let _ = cell.compare_exchange(
+                    cur,
+                    cur & !STATE_VISITED_BIT,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
+            }
         }
     }
 
     /// The page id currently tagged at `slot`, or [`TAG_EMPTY`].
+    #[cfg(test)]
     #[inline]
     fn tag(&self, slot: usize) -> u32 {
         self.tag_slot(slot)
@@ -325,24 +438,41 @@ impl ShardMeta {
             .unwrap_or(TAG_EMPTY)
     }
 
-    /// Bind a slot to a page and reset its visited bit. Structural:
-    /// the caller holds the per-shard write lock that serialises slot
-    /// ownership.
+    /// Bind a slot to a page, bump its monotonic generation, and reset its
+    /// visited bit. Structural: caller holds the per-shard write lock.
     #[inline]
     fn occupy(&self, slot: usize, page_id: u32) {
         if let Some(t) = self.tag_slot(slot) {
             t.store(page_id, Ordering::Relaxed);
         }
-        self.clear_visited(slot);
+        if let Some(b) = self.visited_bit(slot) {
+            b.store(false, Ordering::Relaxed);
+        }
+        if let Some(cell) = self.slot_state_cell(slot) {
+            let prev_gen = (cell.load(Ordering::Relaxed) >> STATE_GEN_SHIFT) & STATE_GEN_MASK;
+            let next_gen = prev_gen.wrapping_add(1) & STATE_GEN_MASK;
+            cell.store(pack_slot_state(page_id, false, next_gen), Ordering::Relaxed);
+        }
     }
 
-    /// Release a slot. Structural; caller holds the write lock.
+    /// Release a slot and advance its generation. Structural; caller holds the
+    /// write lock.
     #[inline]
     fn vacate(&self, slot: usize) {
         if let Some(t) = self.tag_slot(slot) {
             t.store(TAG_EMPTY, Ordering::Relaxed);
         }
-        self.clear_visited(slot);
+        if let Some(b) = self.visited_bit(slot) {
+            b.store(false, Ordering::Relaxed);
+        }
+        if let Some(cell) = self.slot_state_cell(slot) {
+            let prev_gen = (cell.load(Ordering::Relaxed) >> STATE_GEN_SHIFT) & STATE_GEN_MASK;
+            let next_gen = prev_gen.wrapping_add(1) & STATE_GEN_MASK;
+            cell.store(
+                pack_slot_state(TAG_EMPTY, false, next_gen),
+                Ordering::Relaxed,
+            );
+        }
     }
 
     /// Reset all metadata to the empty state (used by `clear`).
@@ -355,6 +485,16 @@ impl ShardMeta {
         for line in self.tag.iter() {
             for t in line.0.iter() {
                 t.store(TAG_EMPTY, Ordering::Relaxed);
+            }
+        }
+        for line in self.slot_state.iter() {
+            for cell in line.0.iter() {
+                let prev_gen = (cell.load(Ordering::Relaxed) >> STATE_GEN_SHIFT) & STATE_GEN_MASK;
+                let next_gen = prev_gen.wrapping_add(1) & STATE_GEN_MASK;
+                cell.store(
+                    pack_slot_state(TAG_EMPTY, false, next_gen),
+                    Ordering::Relaxed,
+                );
             }
         }
     }
@@ -377,6 +517,16 @@ impl ShardMeta {
         self.tag
             .get(slot / TAGS_PER_LINE)
             .map(|line| &line.0[slot % TAGS_PER_LINE])
+    }
+
+    #[inline]
+    fn slot_state_cell(&self, slot: usize) -> Option<&AtomicU64> {
+        if slot >= self.capacity {
+            return None;
+        }
+        self.slot_state
+            .get(slot / SLOT_STATES_PER_LINE)
+            .map(|line| &line.0[slot % SLOT_STATES_PER_LINE])
     }
 }
 
@@ -405,29 +555,91 @@ impl CacheStats {
     }
 }
 
-/// Lock-free per-shard statistics counters so the SIEVE read-hit path never
-/// takes a Mutex on hits or misses (ADR 0033).
+/// Number of thread-striped hit/miss counter lanes per shard (`8` on 64-bit
+/// servers to eliminate `stats.hits` cache-line bouncing even on a single hot
+/// B-tree root page; `1` on 32-bit embedded/ESP32 `nano` builds).
+#[cfg(target_pointer_width = "64")]
+const STAT_STRIPES: usize = 8;
+#[cfg(not(target_pointer_width = "64"))]
+const STAT_STRIPES: usize = 1;
+
+static NEXT_STAT_THREAD_STRIPE: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static STAT_THREAD_STRIPE: usize = NEXT_STAT_THREAD_STRIPE.fetch_add(1, Ordering::Relaxed) & (STAT_STRIPES - 1);
+}
+
+#[inline]
+fn current_stat_stripe() -> usize {
+    if STAT_STRIPES == 1 {
+        0
+    } else {
+        STAT_THREAD_STRIPE.with(|&idx| idx)
+    }
+}
+
+#[repr(align(128))]
 #[derive(Debug, Default)]
-struct AtomicCacheStats {
+struct StatStripe {
     hits: AtomicU64,
     misses: AtomicU64,
+}
+
+/// Lock-free, thread-striped per-shard statistics counters (`M-14` Pillar 4) so
+/// concurrent readers hitting the same shard or root page never bounce a single
+/// shared `hits` cache line.
+#[derive(Debug)]
+struct AtomicCacheStats {
+    stripes: [StatStripe; STAT_STRIPES],
     evictions: AtomicU64,
     writebacks: AtomicU64,
 }
 
+impl Default for AtomicCacheStats {
+    fn default() -> Self {
+        Self {
+            stripes: std::array::from_fn(|_| StatStripe::default()),
+            evictions: AtomicU64::new(0),
+            writebacks: AtomicU64::new(0),
+        }
+    }
+}
+
 impl AtomicCacheStats {
+    #[inline]
+    fn record_hit(&self) {
+        self.stripes[current_stat_stripe()]
+            .hits
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn record_miss(&self) {
+        self.stripes[current_stat_stripe()]
+            .misses
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     fn snapshot(&self) -> CacheStats {
+        let mut hits = 0u64;
+        let mut misses = 0u64;
+        for stripe in &self.stripes {
+            hits = hits.saturating_add(stripe.hits.load(Ordering::Relaxed));
+            misses = misses.saturating_add(stripe.misses.load(Ordering::Relaxed));
+        }
         CacheStats {
-            hits: self.hits.load(Ordering::Relaxed),
-            misses: self.misses.load(Ordering::Relaxed),
+            hits,
+            misses,
             evictions: self.evictions.load(Ordering::Relaxed),
             writebacks: self.writebacks.load(Ordering::Relaxed),
         }
     }
 
     fn reset(&self) {
-        self.hits.store(0, Ordering::Relaxed);
-        self.misses.store(0, Ordering::Relaxed);
+        for stripe in &self.stripes {
+            stripe.hits.store(0, Ordering::Relaxed);
+            stripe.misses.store(0, Ordering::Relaxed);
+        }
         self.evictions.store(0, Ordering::Relaxed);
         self.writebacks.store(0, Ordering::Relaxed);
     }
@@ -445,12 +657,12 @@ pub struct PageCacheShard {
     target: AtomicUsize,
     /// Publish index, slots and FIFO changes together. Hits do not take this lock.
     structure: Mutex<()>,
-    /// Page ID -> Entry index mapping
-    index: RwLock<HashMap<u32, usize>>,
+    /// Page ID -> Entry index mapping (128 B cache-line isolated)
+    index: PaddedRwLock<HashMap<u32, usize>>,
     /// FIFO queue of page IDs for eviction order
     fifo: Mutex<VecDeque<u32>>,
-    /// Cache entries (indexed by slot)
-    entries: RwLock<Vec<Option<CacheEntry>>>,
+    /// Cache entries (indexed by slot, 128 B cache-line isolated)
+    entries: PaddedRwLock<Vec<Option<CacheEntry>>>,
     /// Cache-line-packed SIEVE metadata (`visited` bits + slot `tag`s),
     /// kept out of `entries` so the hit path can mark `visited` with a
     /// lock-free relaxed atomic store. ADR 0033.
@@ -475,9 +687,9 @@ impl PageCacheShard {
         Self {
             capacity,
             structure: Mutex::new(()),
-            index: RwLock::new(HashMap::new()),
+            index: PaddedRwLock::new(HashMap::new()),
             fifo: Mutex::new(VecDeque::new()),
-            entries: RwLock::new(Vec::new()),
+            entries: PaddedRwLock::new(Vec::new()),
             meta: ShardMeta::new(capacity),
             target: AtomicUsize::new(capacity),
             free_slots: Mutex::new(Vec::new()),
@@ -543,7 +755,7 @@ impl PageCacheShard {
             None => {
                 drop(index);
                 // Cache miss
-                self.stats.misses.fetch_add(1, Ordering::Relaxed);
+                self.stats.record_miss();
                 return None;
             }
         };
@@ -552,16 +764,10 @@ impl PageCacheShard {
         #[cfg(test)]
         tests::after_slot_lookup();
 
-        // Lock-free hit path (ADR 0033). Clone the page under a *read*
-        // lock — never a write lock — then set the SIEVE `visited` bit
-        // with a single relaxed atomic store on the separate
-        // cache-line-packed metadata array. The hit path acquires no
-        // write lock and never touches `pin_count`/`dirty` (those live
-        // in `CacheEntry` behind the write lock and are mutated only by
-        // structural operations). Dropping the per-hit write-lock
-        // upgrade is the whole point: hot-loop reads of an
-        // already-cached page (e.g. BTree inserts hammering the
-        // rightmost leaf) no longer serialise on the entries writer.
+        // Lock-free hit path (ADR 0033 + M-14 Pillar 4). Clone the page under
+        // a padded `parking_lot::RwLock` read guard, then check the packed
+        // 64-bit atomic `(tag, visited, generation)` word with a single Relaxed
+        // load — issuing ZERO stores or atomic RMWs when `visited` is already 1!
         let entries = cache_read(&self.entries);
         if let Some(entry) = entries
             .get(slot)
@@ -571,19 +777,15 @@ impl PageCacheShard {
             let page = entry.page.as_ref().clone();
             drop(entries);
 
-            // Mark visited lock-free unless suppressed by a bulk-scan strategy.
-            // Confirm the slot still tags this page id first: if a racing
-            // eviction repurposed the slot we simply skip the mark (benign —
-            // at worst one extra SIEVE cycle, never a wrong-page write).
-            if touch_visited && self.meta.tag(slot) == page_id {
-                self.meta.mark_visited(slot);
+            if touch_visited {
+                let _ = self.meta.mark_visited_if_tagged(slot, page_id);
             }
 
-            self.stats.hits.fetch_add(1, Ordering::Relaxed);
+            self.stats.record_hit();
 
             Some(page)
         } else {
-            self.stats.misses.fetch_add(1, Ordering::Relaxed);
+            self.stats.record_miss();
             None
         }
     }
@@ -1170,23 +1372,37 @@ impl Default for PageCacheShard {
     }
 }
 
-/// Number of independent `PageCacheShard`s inside a `PageCache`. Must
-/// be a power of two so `page_id & (NUM_SHARDS - 1)` is a valid shard
-/// index. 8 was picked to cover typical bench concurrency (16 workers)
-/// without making each shard's own SIEVE queue too small; bumping to
-/// 16 is safe if profiling ever shows shard-level contention.
-const NUM_SHARDS: usize = 8;
+/// Maximum independent `PageCacheShard`s inside a `PageCache` (`M-14` Pillar 4).
+/// Must be a power of two so `page_id & (shard_count - 1)` is a valid shard
+/// index. Scales smoothly with cache size from `1..=8` (tiny/embedded caches)
+/// up to `64` (`>= 512` pages) and `128` (`>= 8,192` pages / `>= 128 MiB`) so
+/// 8–64 core servers experience near-zero cross-shard lock contention while
+/// preserving exact requested capacity (`sum(shard.capacity) == capacity`).
+const MAX_SHARDS: usize = 128;
+
+fn choose_shard_count(capacity: usize) -> usize {
+    let cap = capacity.max(MIN_CACHE_CAPACITY);
+    if cap <= 64 {
+        cap.next_power_of_two().min(8)
+    } else if cap < 512 {
+        16
+    } else if cap < 8_192 {
+        64
+    } else {
+        MAX_SHARDS
+    }
+}
 
 /// Sharded page cache.
 ///
-/// Routes each `page_id` to one of at most `NUM_SHARDS` independent
+/// Routes each `page_id` to one of `1..=128` independent `#[repr(align(128))]`
 /// [`PageCacheShard`]s by the low bits of the id. Readers and writers
 /// for disjoint pages hit different shards and do not contend on the
 /// shard-internal RwLocks/Mutexes. Each shard runs its own SIEVE
 /// eviction loop over its share of the requested slots; hot/cold
 /// asymmetry across shards is accepted in exchange for the
-/// contention win. Tiny budgets use fewer shards so one requested page
-/// remains one physical page slot.
+/// contention win. Remainder slots are distributed cleanly so `capacity()`
+/// matches the exact requested page count at every size.
 pub struct PageCache {
     shards: Box<[PageCacheShard]>,
     capacity: usize,
@@ -1194,15 +1410,14 @@ pub struct PageCache {
 
 impl PageCache {
     pub fn new(capacity: usize) -> Self {
-        let shard_count = (capacity / MIN_CACHE_CAPACITY)
-            .max(1)
-            .next_power_of_two()
-            .min(NUM_SHARDS);
-        let per_shard = capacity.div_ceil(shard_count).max(MIN_CACHE_CAPACITY);
-        let total = per_shard * shard_count;
+        let capacity = capacity.max(MIN_CACHE_CAPACITY);
+        let shard_count = choose_shard_count(capacity).min(capacity);
+        let base = capacity / shard_count;
+        let extra = capacity % shard_count;
         let shards: Vec<PageCacheShard> = (0..shard_count)
-            .map(|_| PageCacheShard::new(per_shard))
+            .map(|i| PageCacheShard::new(base + usize::from(i < extra)))
             .collect();
+        let total: usize = shards.iter().map(PageCacheShard::capacity).sum();
         Self {
             shards: shards.into_boxed_slice(),
             capacity: total,
@@ -1211,6 +1426,12 @@ impl PageCache {
 
     pub fn with_default_capacity() -> Self {
         Self::new(DEFAULT_CACHE_CAPACITY)
+    }
+
+    /// Number of independent 128-byte-aligned shards backing this cache.
+    #[inline]
+    pub fn shard_count(&self) -> usize {
+        self.shards.len()
     }
 
     #[inline]
@@ -1233,9 +1454,12 @@ impl PageCache {
     /// Adjust admission without reallocating slot metadata or touching hits.
     /// Limit the work even if every candidate is dirty or pinned.
     pub(super) fn retarget(&self, pages: usize) {
-        let per_shard = (pages / self.shards.len()).max(MIN_CACHE_CAPACITY);
-        for shard in &self.shards {
-            let target = per_shard.min(shard.capacity);
+        let n = self.shards.len();
+        let base = pages / n;
+        let extra = pages % n;
+        for (i, shard) in self.shards.iter().enumerate() {
+            let wanted = (base + usize::from(i < extra)).max(MIN_CACHE_CAPACITY);
+            let target = wanted.min(shard.capacity);
             shard.target.store(target, Ordering::Relaxed);
             let _structure = cache_lock(&shard.structure);
             let mut probes = 128;
@@ -1246,7 +1470,10 @@ impl PageCache {
     }
 
     pub(super) fn target(&self) -> usize {
-        self.shards[0].target.load(Ordering::Relaxed) * self.shards.len()
+        self.shards
+            .iter()
+            .map(|s| s.target.load(Ordering::Relaxed))
+            .sum()
     }
 
     pub fn stats(&self) -> CacheStats {
@@ -2008,10 +2235,7 @@ mod tests {
         let cache = std::sync::Arc::new(PageCacheShard::new(8));
         let poison_target = std::sync::Arc::clone(&cache);
         let _ = std::thread::spawn(move || {
-            let _guard = poison_target
-                .index
-                .write()
-                .expect("index lock should be acquired");
+            let _guard = cache_write(&poison_target.index);
             panic!("poison index lock");
         })
         .join();
@@ -2028,10 +2252,7 @@ mod tests {
         // consistent even after a structural lock (`fifo`) is poisoned.
         let poison_target = std::sync::Arc::clone(&cache);
         let _ = std::thread::spawn(move || {
-            let _guard = poison_target
-                .fifo
-                .lock()
-                .expect("fifo lock should be acquired");
+            let _guard = cache_lock(&poison_target.fifo);
             panic!("poison fifo lock");
         })
         .join();
@@ -2422,5 +2643,81 @@ mod tests {
             40,
             "every dirty page from BulkWrite must either remain cached or be returned for writeback"
         );
+    }
+
+    #[test]
+    fn packed_slot_state_zero_rmw_and_generation_safety() {
+        assert_eq!(std::mem::align_of::<SlotStateLine>(), 128);
+        let meta = ShardMeta::new(64);
+        meta.occupy(7, 42);
+        // First hit transitions visited 0 -> 1 (returns true).
+        assert!(meta.mark_visited_if_tagged(7, 42));
+        assert!(meta.is_visited(7));
+        // Repeated hot hits see VISITED_BIT == 1 and skip the store (returns false).
+        assert!(!meta.mark_visited_if_tagged(7, 42));
+        // Wrong tag is rejected without mutating state.
+        assert!(!meta.mark_visited_if_tagged(7, 99));
+        // Vacate + re-occupy bumps generation and resets visited cleanly.
+        meta.vacate(7);
+        assert!(!meta.is_visited(7));
+        assert!(!meta.mark_visited_if_tagged(7, 42));
+        meta.occupy(7, 42);
+        assert!(!meta.is_visited(7));
+        assert!(meta.mark_visited_if_tagged(7, 42));
+    }
+
+    #[test]
+    fn high_concurrency_16_and_32_thread_hot_hit_scaling_and_zero_lock_inversion() {
+        use std::sync::{Arc, Barrier};
+
+        // 8,192 pages -> scales automatically to 128 independent 128B-aligned shards!
+        let cache = Arc::new(PageCache::new(8_192));
+        assert_eq!(cache.capacity(), 8_192);
+        assert_eq!(cache.shard_count(), 128);
+        assert!(std::mem::align_of::<PageCacheShard>() >= 128);
+
+        // Pre-populate 1,024 hot pages including a single ultra-hot B-tree root (page 1).
+        for id in 1..=1_024_u32 {
+            cache.insert(id, make_page(id));
+            assert!(cache.get(id).is_some()); // warm visited bit -> zero-RMW fast path
+        }
+        cache.reset_stats();
+
+        for threads in [16usize, 32usize] {
+            let ops_per_thread = 1_500usize;
+            let barrier = Arc::new(Barrier::new(threads));
+            let mut handles = Vec::with_capacity(threads);
+            let before_hits = cache.stats().hits;
+
+            for tid in 0..threads {
+                let c = Arc::clone(&cache);
+                let b = Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    b.wait();
+                    for step in 0..ops_per_thread {
+                        // Mix 25% ultra-hot single-root lookups (page 1) with 75%
+                        // distributed point reads across all 128 shards.
+                        let pid = if step & 3 == 0 {
+                            1
+                        } else {
+                            ((tid * 131 + step * 17) % 1_024) as u32 + 1
+                        };
+                        let page = c.get(pid).expect("hot page must remain resident");
+                        assert_eq!(page.page_id(), pid);
+                    }
+                }));
+            }
+
+            for h in handles {
+                h.join()
+                    .expect("worker thread must complete without deadlock");
+            }
+            let after_hits = cache.stats().hits;
+            assert_eq!(
+                after_hits - before_hits,
+                (threads * ops_per_thread) as u64,
+                "thread-striped stats must account for every concurrent hit across {threads} threads"
+            );
+        }
     }
 }

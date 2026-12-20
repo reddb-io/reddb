@@ -241,6 +241,39 @@ const SERVERLESS_POLICY: BudgetSharePolicy = BudgetSharePolicy {
     ],
 };
 
+/// Big-RAM mid tier (`4 GiB <= budget < 16 GiB`, `M-14` Pillar 4): shifts
+/// idle RAM into the sharded lock-free `PageCache` (`45%`) and L2/query caches
+/// (`10%`) while preserving `5%` unnamed headroom (`Σ = 9,500 bp <= 10,000`).
+const BIG_RAM_MID_POLICY: BudgetSharePolicy = BudgetSharePolicy {
+    basis_points: [
+        4_500, // page_cache (45%)
+        500,   // blob_cache_l1 (5%)
+        2_000, // segment_arena (20%)
+        800,   // index_memory (8%)
+        700,   // wal_buffers (7%)
+        1_000, // query_buffers (10%)
+    ],
+};
+
+/// Big-RAM server tier (`budget >= 16 GiB`, e.g., `32 GiB` / `128 GiB`, `M-14`
+/// Pillar 4): scales `PageCache` up to `65%` and query/L2 cache up to `15%` so
+/// large-memory servers behave like true in-RAM monsters while elastic pool
+/// borrowing still lets write-heavy or blob-heavy bursts borrow unused headroom
+/// safely (`Σ = 9,500 bp <= 10,000`).
+const BIG_RAM_LARGE_POLICY: BudgetSharePolicy = BudgetSharePolicy {
+    basis_points: [
+        6_500, // page_cache (65%)
+        100,   // blob_cache_l1 (1%)
+        800,   // segment_arena (8%)
+        400,   // index_memory (4%)
+        200,   // wal_buffers (2%)
+        1_500, // query_buffers (15%)
+    ],
+};
+
+const BIG_RAM_MID_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const BIG_RAM_LARGE_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
 impl BudgetSharePolicy {
     /// The one policy for a deployment profile.
     pub const fn for_profile(profile: DeployProfile) -> Self {
@@ -248,6 +281,25 @@ impl BudgetSharePolicy {
             DeployProfile::Serverless => SERVERLESS_POLICY,
             DeployProfile::Embedded | DeployProfile::PrimaryReplica | DeployProfile::Cluster => {
                 DEFAULT_POLICY
+            }
+        }
+    }
+
+    /// Big-RAM-aware share policy (`M-14` Pillar 4): preserves razor-lean
+    /// defaults for Serverless (`256 MiB`) and small `< 4 GiB` containers
+    /// (such as Raspberry Pi 4), and scales `PageCache` up to `65%` and
+    /// `QueryBuffers` up to `15%` when `budget_bytes >= 4 GiB`.
+    pub const fn for_profile_and_budget(profile: DeployProfile, budget_bytes: u64) -> Self {
+        match profile {
+            DeployProfile::Serverless => SERVERLESS_POLICY,
+            DeployProfile::Embedded | DeployProfile::PrimaryReplica | DeployProfile::Cluster => {
+                if budget_bytes >= BIG_RAM_LARGE_THRESHOLD_BYTES {
+                    BIG_RAM_LARGE_POLICY
+                } else if budget_bytes >= BIG_RAM_MID_THRESHOLD_BYTES {
+                    BIG_RAM_MID_POLICY
+                } else {
+                    DEFAULT_POLICY
+                }
             }
         }
     }
@@ -286,8 +338,20 @@ impl BudgetShares {
     /// rather than a rounding accident. The cost is at most 9_999 bytes of
     /// unallocated remainder per pool.
     pub fn resolve(budget: MemoryBudget, profile: DeployProfile) -> Self {
-        let policy = BudgetSharePolicy::for_profile(profile);
+        Self::resolve_with_policy(budget, BudgetSharePolicy::for_profile(profile))
+    }
 
+    /// Divide a resolved budget using Big-RAM auto-scaling (`>= 4 GiB` scales
+    /// `PageCache` up to `65%` and `QueryBuffers` up to `15%`, while keeping
+    /// `< 4 GiB` and Serverless strictly bounded).
+    pub fn resolve_adaptive(budget: MemoryBudget, profile: DeployProfile) -> Self {
+        Self::resolve_with_policy(
+            budget,
+            BudgetSharePolicy::for_profile_and_budget(profile, budget.resolved_bytes),
+        )
+    }
+
+    fn resolve_with_policy(budget: MemoryBudget, policy: BudgetSharePolicy) -> Self {
         // Pair assertion: the policy claims a positive but not-more-than-whole
         // fraction of the budget. Both halves, because a policy summing to 0
         // is as broken as one summing to 12_000 and neither is caught by the
@@ -1385,6 +1449,37 @@ mod tests {
             "expected <= 64 shared flushes for 32,000 batched ops, got {}",
             accounting.ledger_flushes_total()
         );
+    }
+
+    #[test]
+    fn big_ram_adaptive_policy_scales_page_cache_to_65_pct_while_preserving_sum_le_budget() {
+        // Small Pi 4 (3 GiB) and Serverless (256 MiB) stay razor-lean.
+        let pi = BudgetShares::resolve_adaptive(budget(3 * GIB), DeployProfile::Cluster);
+        assert_eq!(pi.policy().basis_points(MemoryPool::PageCache), 2_000);
+        assert!(pi.total_share_bytes() <= 3 * GIB);
+
+        let sl = BudgetShares::resolve_adaptive(budget(256 * MIB), DeployProfile::Serverless);
+        assert_eq!(sl.policy().basis_points(MemoryPool::PageCache), 250);
+        assert!(sl.total_share_bytes() <= 256 * MIB);
+
+        // 8 GiB mid-tier -> 45% PageCache, 10% QueryBuffers.
+        let mid = BudgetShares::resolve_adaptive(budget(8 * GIB), DeployProfile::Cluster);
+        assert_eq!(mid.policy().basis_points(MemoryPool::PageCache), 4_500);
+        assert_eq!(mid.policy().basis_points(MemoryPool::QueryBuffers), 1_000);
+        assert_eq!(mid.policy().total_basis_points(), 9_500);
+        assert!(mid.total_share_bytes() <= 8 * GIB);
+
+        // 32 GiB & 128 GiB monster tiers -> 65% PageCache, 15% QueryBuffers!
+        for big in [32 * GIB, 128 * GIB] {
+            let shares = BudgetShares::resolve_adaptive(budget(big), DeployProfile::Cluster);
+            assert_eq!(shares.policy().basis_points(MemoryPool::PageCache), 6_500);
+            assert_eq!(
+                shares.policy().basis_points(MemoryPool::QueryBuffers),
+                1_500
+            );
+            assert_eq!(shares.policy().total_basis_points(), 9_500);
+            assert!(shares.total_share_bytes() <= big);
+        }
     }
 
     proptest::proptest! {
