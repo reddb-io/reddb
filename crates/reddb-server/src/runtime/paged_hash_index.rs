@@ -22,28 +22,198 @@ use std::sync::{Arc, Weak};
 mod join;
 pub(super) use join::{join_hash_key, join_storage_name, PROBE_KEYS_MAX, PROBE_ROW_BYTES_MAX};
 
-/// Resident changes since the published index was built, keyed like the
-/// lookup: the full raw key, not its digest. Mirrors the paged BTREE overlay
-/// and is fed by the same index hooks, so a lookup never has to walk the
-/// collection's resident rows.
+/// Number of cache-line-padded shards for the paged HASH overlay (`M-14`).
+const OVERLAY_SHARDS: usize = 64;
+
+/// Per-shard touched threshold below which the global cap cannot be reached
+/// unless another shard already tripped `near_cap`.
+const OVERLAY_TOUCHED_FAST_CHECK_THRESHOLD: usize =
+    (OVERLAY_TOUCHED_MAX / OVERLAY_SHARDS).saturating_sub(2048);
+
+#[repr(align(128))]
+struct CacheAligned<T>(T);
+
+impl<T: Default> Default for CacheAligned<T> {
+    fn default() -> Self {
+        Self(T::default())
+    }
+}
+
+/// Compact sorted postings list for a single key in the paged HASH overlay.
+/// Single-ID PK buckets stay inline with zero heap allocation (`M-14`).
+enum OverlayPostings {
+    One(EntityId),
+    Many(Vec<EntityId>),
+}
+
+impl OverlayPostings {
+    #[inline]
+    fn insert(&mut self, id: EntityId) -> bool {
+        match self {
+            Self::One(existing) => {
+                if *existing == id {
+                    false
+                } else {
+                    let prev = *existing;
+                    *self = if prev < id {
+                        Self::Many(vec![prev, id])
+                    } else {
+                        Self::Many(vec![id, prev])
+                    };
+                    true
+                }
+            }
+            Self::Many(ids) => match ids.binary_search(&id) {
+                Ok(_) => false,
+                Err(pos) => {
+                    ids.insert(pos, id);
+                    true
+                }
+            },
+        }
+    }
+
+    /// Remove `id`, returning `(was_present, is_now_empty)`.
+    #[inline]
+    fn remove(&mut self, id: EntityId) -> (bool, bool) {
+        match self {
+            Self::One(existing) => {
+                if *existing == id {
+                    (true, true)
+                } else {
+                    (false, false)
+                }
+            }
+            Self::Many(ids) => match ids.binary_search(&id) {
+                Ok(pos) => {
+                    ids.remove(pos);
+                    if ids.len() == 1 {
+                        let only = ids[0];
+                        *self = Self::One(only);
+                    }
+                    (true, false)
+                }
+                Err(_) => (false, false),
+            },
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[EntityId] {
+        match self {
+            Self::One(id) => std::slice::from_ref(id),
+            Self::Many(ids) => ids.as_slice(),
+        }
+    }
+}
+
+#[repr(align(128))]
 #[derive(Default)]
-struct OverlayHash {
-    postings: std::collections::HashMap<Vec<u8>, std::collections::BTreeSet<EntityId>>,
-    /// Rows whose key could not be captured; they force the scanning lookup.
-    scan_required: std::collections::HashSet<EntityId>,
-    /// Too many rows changed without a publication: the overlay stopped
-    /// tracking and every lookup scans until the next one rebuilds it.
-    overflowed: bool,
+struct OverlayPostingsShard {
+    map: parking_lot::RwLock<std::collections::HashMap<Vec<u8>, OverlayPostings>>,
+    bytes: std::sync::atomic::AtomicUsize,
+}
+
+#[derive(Default)]
+struct OverlayTouchedInner {
     /// Every row changed since publication and its current key, if any. A
     /// published posting of a touched row is superseded by the overlay.
     touched: std::collections::HashMap<EntityId, Option<Vec<u8>>>,
+    /// Rows whose key could not be captured; they force the scanning lookup.
+    scan_required: std::collections::HashSet<EntityId>,
+}
+
+#[repr(align(128))]
+#[derive(Default)]
+struct OverlayTouchedShard {
+    inner: parking_lot::RwLock<OverlayTouchedInner>,
+    touched_len: std::sync::atomic::AtomicUsize,
+    bytes: std::sync::atomic::AtomicUsize,
+}
+
+#[inline]
+fn overlay_key_shard(key: &[u8]) -> usize {
+    if key.len() == 8 {
+        let k = u64::from_le_bytes([
+            key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7],
+        ]);
+        (k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize
+    } else {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in key {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        ((h ^ (h >> 32)) as usize) & (OVERLAY_SHARDS - 1)
+    }
+}
+
+#[inline]
+fn overlay_id_shard(id: EntityId) -> usize {
+    (id.raw().wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize
+}
+
+#[inline]
+fn sub_atomic_sat(atom: &std::sync::atomic::AtomicUsize, delta: usize) {
+    let _ = atom.fetch_update(
+        std::sync::atomic::Ordering::Relaxed,
+        std::sync::atomic::Ordering::Relaxed,
+        |cur| Some(cur.saturating_sub(delta)),
+    );
+}
+
+/// Resident changes since the published index was built, keyed like the
+/// lookup: the full raw key, not its digest. Sharded across 64 cache-line-padded
+/// buckets (`M-14`) so concurrent point reads, single writes, updates, and
+/// parallel multi-row batch inserts never serialize on a single overlay lock.
+///
+/// Lock hierarchy (deadlock-free): `overflow_lock` -> `touched[0..64]` ->
+/// `postings[0..64]`. Never acquire `touched` while holding `postings`.
+struct OverlayHash {
+    postings: Box<[OverlayPostingsShard; OVERLAY_SHARDS]>,
+    touched: Box<[OverlayTouchedShard; OVERLAY_SHARDS]>,
     /// The overlay was seeded with every row of a collection that had no
     /// disk base yet, so it answers lookups alone until the first
     /// publication. Cleared with the overlay.
-    holds_every_row: bool,
-    /// Bytes held, kept current by every change: memory accounting asks on
-    /// every statement and must not walk the overlay to answer.
-    bytes: usize,
+    holds_every_row: CacheAligned<std::sync::atomic::AtomicBool>,
+    /// Too many rows changed without a publication: the overlay stopped
+    /// tracking and every lookup scans until the next one rebuilds it.
+    overflowed: CacheAligned<std::sync::atomic::AtomicBool>,
+    /// Set once any shard approaches `OVERLAY_TOUCHED_MAX / OVERLAY_SHARDS` so
+    /// subsequent admissions sum all 64 shard counts for an exact cap check.
+    near_cap: CacheAligned<std::sync::atomic::AtomicBool>,
+    /// Total rows across all shards in `scan_required`.
+    scan_required_count: CacheAligned<std::sync::atomic::AtomicUsize>,
+    /// Serializes the rare overflow transition across all 64 shards.
+    overflow_lock: parking_lot::Mutex<()>,
+}
+
+impl Default for OverlayHash {
+    fn default() -> Self {
+        let postings: Box<[OverlayPostingsShard; OVERLAY_SHARDS]> = (0..OVERLAY_SHARDS)
+            .map(|_| OverlayPostingsShard::default())
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+            .try_into()
+            .ok()
+            .expect("exact overlay postings shard count");
+        let touched: Box<[OverlayTouchedShard; OVERLAY_SHARDS]> = (0..OVERLAY_SHARDS)
+            .map(|_| OverlayTouchedShard::default())
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+            .try_into()
+            .ok()
+            .expect("exact overlay touched shard count");
+        Self {
+            postings,
+            touched,
+            holds_every_row: CacheAligned(std::sync::atomic::AtomicBool::new(false)),
+            overflowed: CacheAligned(std::sync::atomic::AtomicBool::new(false)),
+            near_cap: CacheAligned(std::sync::atomic::AtomicBool::new(false)),
+            scan_required_count: CacheAligned(std::sync::atomic::AtomicUsize::new(0)),
+            overflow_lock: parking_lot::Mutex::new(()),
+        }
+    }
 }
 
 /// Accounting weights of the overlay's entries.
@@ -57,115 +227,523 @@ const OVERLAY_TOUCHED_MAX: usize = 1_000_000;
 
 impl OverlayHash {
     /// True while postings plus this overlay answer a lookup on their own.
+    #[inline]
     fn is_authoritative(&self) -> bool {
-        !self.overflowed && self.scan_required.is_empty()
+        use std::sync::atomic::Ordering;
+        !self.overflowed.0.load(Ordering::Acquire)
+            && self.scan_required_count.0.load(Ordering::Acquire) == 0
     }
 
-    /// Stops tracking once too many rows changed. Returns whether tracking
-    /// is still on.
-    fn admit(&mut self, entity_id: EntityId) -> bool {
-        if self.overflowed {
-            return false;
-        }
-        if self.touched.len() >= OVERLAY_TOUCHED_MAX && !self.touched.contains_key(&entity_id) {
-            *self = Self {
-                overflowed: true,
-                ..Self::default()
-            };
-            return false;
-        }
-        true
+    #[inline]
+    fn holds_every_row(&self) -> bool {
+        self.holds_every_row
+            .0
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    fn remove_current(&mut self, entity_id: EntityId) {
-        if self.scan_required.remove(&entity_id) {
-            self.release(OVERLAY_ROW_BYTES);
+    #[inline]
+    fn set_holds_every_row(&self, value: bool) {
+        self.holds_every_row
+            .0
+            .store(value, std::sync::atomic::Ordering::Release);
+    }
+
+    #[inline]
+    fn is_overflowed(&self) -> bool {
+        self.overflowed.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[inline]
+    fn total_touched_count(&self) -> usize {
+        self.touched
+            .iter()
+            .map(|s| s.touched_len.load(std::sync::atomic::Ordering::Relaxed))
+            .sum()
+    }
+
+    fn trigger_overflow(&self) {
+        use std::sync::atomic::Ordering;
+        let _guard = self.overflow_lock.lock();
+        if self.overflowed.0.swap(true, Ordering::AcqRel) {
+            return;
         }
-        let Some(previous) = self.touched.remove(&entity_id) else {
+        self.holds_every_row.0.store(false, Ordering::Release);
+        self.near_cap.0.store(false, Ordering::Relaxed);
+        for t in self.touched.iter() {
+            let mut inner = t.inner.write();
+            inner.touched.clear();
+            inner.scan_required.clear();
+            t.touched_len.store(0, Ordering::Relaxed);
+            t.bytes.store(0, Ordering::Relaxed);
+        }
+        self.scan_required_count.0.store(0, Ordering::Release);
+        for p in self.postings.iter() {
+            p.map.write().clear();
+            p.bytes.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// Check whether adding a brand-new row to `t_shard` would exceed `OVERLAY_TOUCHED_MAX`.
+    #[inline]
+    fn would_overflow_for_new_row(&self, local_len: usize) -> bool {
+        use std::sync::atomic::Ordering;
+        if local_len >= OVERLAY_TOUCHED_FAST_CHECK_THRESHOLD {
+            self.near_cap.0.store(true, Ordering::Relaxed);
+            return self.total_touched_count() >= OVERLAY_TOUCHED_MAX;
+        }
+        if self.near_cap.0.load(Ordering::Relaxed) {
+            return self.total_touched_count() >= OVERLAY_TOUCHED_MAX;
+        }
+        false
+    }
+
+    fn remove_current_in_shard(
+        &self,
+        t_inner: &mut OverlayTouchedInner,
+        t_shard: &OverlayTouchedShard,
+        entity_id: EntityId,
+    ) {
+        use std::sync::atomic::Ordering;
+        if t_inner.scan_required.remove(&entity_id) {
+            self.scan_required_count.0.fetch_sub(1, Ordering::AcqRel);
+            sub_atomic_sat(&t_shard.bytes, OVERLAY_ROW_BYTES);
+        }
+        let Some(previous) = t_inner.touched.remove(&entity_id) else {
             return;
         };
-        self.release(OVERLAY_ROW_BYTES);
+        t_shard
+            .touched_len
+            .store(t_inner.touched.len(), Ordering::Relaxed);
+        sub_atomic_sat(&t_shard.bytes, OVERLAY_ROW_BYTES);
         let Some(key) = previous else {
             return;
         };
-        self.release(key.len());
-        let Some(ids) = self.postings.get_mut(&key) else {
+        sub_atomic_sat(&t_shard.bytes, key.len());
+        let p_shard = &self.postings[overlay_key_shard(&key)];
+        let mut p_map = p_shard.map.write();
+        let Some(ids) = p_map.get_mut(&key) else {
             return;
         };
-        let removed = ids.remove(&entity_id);
-        let emptied = ids.is_empty();
+        let (removed, emptied) = ids.remove(entity_id);
         if removed {
-            self.release(OVERLAY_ID_BYTES);
+            sub_atomic_sat(&p_shard.bytes, OVERLAY_ID_BYTES);
         }
         if emptied {
-            self.postings.remove(&key);
-            self.release(key.len() + OVERLAY_POSTING_BYTES);
+            p_map.remove(&key);
+            sub_atomic_sat(&p_shard.bytes, key.len() + OVERLAY_POSTING_BYTES);
         }
     }
 
-    fn release(&mut self, bytes: usize) {
-        self.bytes = self.bytes.saturating_sub(bytes);
-    }
-
-    fn insert(&mut self, key: Vec<u8>, entity_id: EntityId) {
-        if !self.admit(entity_id) {
+    fn insert(&self, key: Vec<u8>, entity_id: EntityId) {
+        use std::sync::atomic::Ordering;
+        if self.overflowed.0.load(Ordering::Acquire) {
             return;
         }
-        self.remove_current(entity_id);
-        if !self.postings.contains_key(&key) {
-            self.bytes += key.len() + OVERLAY_POSTING_BYTES;
+        let t_shard = &self.touched[overlay_id_shard(entity_id)];
+        let mut t_inner = t_shard.inner.write();
+        if self.overflowed.0.load(Ordering::Acquire) {
+            return;
         }
-        if self
-            .postings
-            .entry(key.clone())
-            .or_default()
-            .insert(entity_id)
+        if !t_inner.touched.contains_key(&entity_id)
+            && self.would_overflow_for_new_row(t_inner.touched.len())
         {
-            self.bytes += OVERLAY_ID_BYTES;
-        }
-        self.bytes += OVERLAY_ROW_BYTES + key.len();
-        self.touched.insert(entity_id, Some(key));
-    }
-
-    fn remove(&mut self, entity_id: EntityId) {
-        if !self.admit(entity_id) {
+            drop(t_inner);
+            self.trigger_overflow();
             return;
         }
-        self.remove_current(entity_id);
-        self.bytes += OVERLAY_ROW_BYTES;
-        self.touched.insert(entity_id, None);
+        self.remove_current_in_shard(&mut t_inner, t_shard, entity_id);
+        let key_len = key.len();
+        let p_shard = &self.postings[overlay_key_shard(&key)];
+        {
+            let mut p_map = p_shard.map.write();
+            if let Some(ids) = p_map.get_mut(&key) {
+                if ids.insert(entity_id) {
+                    p_shard.bytes.fetch_add(OVERLAY_ID_BYTES, Ordering::Relaxed);
+                }
+            } else {
+                p_map.insert(key.clone(), OverlayPostings::One(entity_id));
+                p_shard.bytes.fetch_add(
+                    key_len + OVERLAY_POSTING_BYTES + OVERLAY_ID_BYTES,
+                    Ordering::Relaxed,
+                );
+            }
+        }
+        t_inner.touched.insert(entity_id, Some(key));
+        t_shard
+            .touched_len
+            .store(t_inner.touched.len(), Ordering::Relaxed);
+        t_shard
+            .bytes
+            .fetch_add(OVERLAY_ROW_BYTES + key_len, Ordering::Relaxed);
     }
 
-    fn require_scan(&mut self, entity_id: EntityId) {
-        if !self.admit(entity_id) {
+    fn remove(&self, entity_id: EntityId) {
+        use std::sync::atomic::Ordering;
+        if self.overflowed.0.load(Ordering::Acquire) {
             return;
         }
-        self.remove_current(entity_id);
-        if self.scan_required.insert(entity_id) {
-            self.bytes += OVERLAY_ROW_BYTES;
+        let t_shard = &self.touched[overlay_id_shard(entity_id)];
+        let mut t_inner = t_shard.inner.write();
+        if self.overflowed.0.load(Ordering::Acquire) {
+            return;
         }
-        self.bytes += OVERLAY_ROW_BYTES;
-        self.touched.insert(entity_id, None);
+        if !t_inner.touched.contains_key(&entity_id)
+            && self.would_overflow_for_new_row(t_inner.touched.len())
+        {
+            drop(t_inner);
+            self.trigger_overflow();
+            return;
+        }
+        self.remove_current_in_shard(&mut t_inner, t_shard, entity_id);
+        t_inner.touched.insert(entity_id, None);
+        t_shard
+            .touched_len
+            .store(t_inner.touched.len(), Ordering::Relaxed);
+        t_shard
+            .bytes
+            .fetch_add(OVERLAY_ROW_BYTES, Ordering::Relaxed);
+    }
+
+    fn require_scan(&self, entity_id: EntityId) {
+        use std::sync::atomic::Ordering;
+        if self.overflowed.0.load(Ordering::Acquire) {
+            return;
+        }
+        let t_shard = &self.touched[overlay_id_shard(entity_id)];
+        let mut t_inner = t_shard.inner.write();
+        if self.overflowed.0.load(Ordering::Acquire) {
+            return;
+        }
+        if !t_inner.touched.contains_key(&entity_id)
+            && self.would_overflow_for_new_row(t_inner.touched.len())
+        {
+            drop(t_inner);
+            self.trigger_overflow();
+            return;
+        }
+        self.remove_current_in_shard(&mut t_inner, t_shard, entity_id);
+        if t_inner.scan_required.insert(entity_id) {
+            self.scan_required_count.0.fetch_add(1, Ordering::AcqRel);
+            t_shard
+                .bytes
+                .fetch_add(OVERLAY_ROW_BYTES, Ordering::Relaxed);
+        }
+        t_inner.touched.insert(entity_id, None);
+        t_shard
+            .touched_len
+            .store(t_inner.touched.len(), Ordering::Relaxed);
+        t_shard
+            .bytes
+            .fetch_add(OVERLAY_ROW_BYTES, Ordering::Relaxed);
+    }
+
+    /// Insert a batch of packed raw keys paired with freshly allocated `ids`,
+    /// grouping by shard so each touched shard and postings shard is locked at
+    /// most once (`M-14`).
+    fn insert_packed_batch(
+        &self,
+        buf: &[u8],
+        ranges: &[(usize, usize)],
+        ids: &[EntityId],
+        key_bytes_max: usize,
+    ) {
+        use std::sync::atomic::Ordering;
+        if ranges.is_empty() || self.overflowed.0.load(Ordering::Acquire) {
+            return;
+        }
+        // Check if any key exceeds key_bytes_max or would approach the global cap;
+        // if so, fall back to per-row insert/require_scan for exact cap semantics.
+        if self.near_cap.0.load(Ordering::Relaxed)
+            || ranges.iter().any(|&(s, e)| e - s > key_bytes_max)
+        {
+            for (&(start, end), &id) in ranges.iter().zip(ids.iter()) {
+                let key = &buf[start..end];
+                if key.len() > key_bytes_max {
+                    self.require_scan(id);
+                } else {
+                    self.insert(key.to_vec(), id);
+                }
+            }
+            return;
+        }
+
+        // Phase 1: batch-insert into `touched` shards (grouped by id_shard).
+        let mut by_id: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+        for (idx, &id) in ids.iter().enumerate() {
+            by_id.push((overlay_id_shard(id), idx));
+        }
+        by_id.sort_unstable_by_key(|&(shard, _)| shard);
+        let mut fallback_indices: Vec<usize> = Vec::new();
+        let mut pos = 0usize;
+        while pos < by_id.len() {
+            let shard_idx = by_id[pos].0;
+            let run_start = pos;
+            while pos < by_id.len() && by_id[pos].0 == shard_idx {
+                pos += 1;
+            }
+            let t_shard = &self.touched[shard_idx];
+            let mut t_inner = t_shard.inner.write();
+            if self.overflowed.0.load(Ordering::Acquire) {
+                return;
+            }
+            if t_inner.touched.len() + (pos - run_start) >= OVERLAY_TOUCHED_FAST_CHECK_THRESHOLD {
+                self.near_cap.0.store(true, Ordering::Relaxed);
+                drop(t_inner);
+                for &(_, idx) in &by_id[run_start..] {
+                    let (start, end) = ranges[idx];
+                    self.insert(buf[start..end].to_vec(), ids[idx]);
+                }
+                // Still publish postings for any entries inserted before this run.
+                by_id.truncate(run_start);
+                break;
+            }
+            let mut added_bytes = 0usize;
+            for &(_, idx) in &by_id[run_start..pos] {
+                let eid = ids[idx];
+                if t_inner.touched.contains_key(&eid) {
+                    fallback_indices.push(idx);
+                    continue;
+                }
+                let (start, end) = ranges[idx];
+                let key = buf[start..end].to_vec();
+                added_bytes += OVERLAY_ROW_BYTES + key.len();
+                t_inner.touched.insert(eid, Some(key));
+            }
+            t_shard
+                .touched_len
+                .store(t_inner.touched.len(), Ordering::Relaxed);
+            if added_bytes > 0 {
+                t_shard.bytes.fetch_add(added_bytes, Ordering::Relaxed);
+            }
+        }
+
+        // Phase 2: batch-insert into `postings` shards (grouped by key_shard).
+        let mut by_key: Vec<(usize, usize)> = Vec::with_capacity(by_id.len());
+        for &(_, idx) in &by_id {
+            if !fallback_indices.is_empty() && fallback_indices.contains(&idx) {
+                continue;
+            }
+            let (start, end) = ranges[idx];
+            by_key.push((overlay_key_shard(&buf[start..end]), idx));
+        }
+        by_key.sort_unstable_by_key(|&(shard, _)| shard);
+        let mut kpos = 0usize;
+        while kpos < by_key.len() {
+            let shard_idx = by_key[kpos].0;
+            let run_start = kpos;
+            while kpos < by_key.len() && by_key[kpos].0 == shard_idx {
+                kpos += 1;
+            }
+            let p_shard = &self.postings[shard_idx];
+            let mut p_map = p_shard.map.write();
+            if self.overflowed.0.load(Ordering::Acquire) {
+                return;
+            }
+            let mut added_bytes = 0usize;
+            for &(_, idx) in &by_key[run_start..kpos] {
+                let (start, end) = ranges[idx];
+                let slice = &buf[start..end];
+                let eid = ids[idx];
+                if let Some(existing) = p_map.get_mut(slice) {
+                    if existing.insert(eid) {
+                        added_bytes += OVERLAY_ID_BYTES;
+                    }
+                } else {
+                    p_map.insert(slice.to_vec(), OverlayPostings::One(eid));
+                    added_bytes += slice.len() + OVERLAY_POSTING_BYTES + OVERLAY_ID_BYTES;
+                }
+            }
+            if added_bytes > 0 {
+                p_shard.bytes.fetch_add(added_bytes, Ordering::Relaxed);
+            }
+        }
+
+        for idx in fallback_indices {
+            let (start, end) = ranges[idx];
+            self.insert(buf[start..end].to_vec(), ids[idx]);
+        }
+    }
+
+    #[inline]
+    fn is_touched(&self, entity_id: EntityId) -> bool {
+        self.touched[overlay_id_shard(entity_id)]
+            .inner
+            .read()
+            .touched
+            .contains_key(&entity_id)
+    }
+
+    #[inline]
+    fn contains_key(&self, key: &[u8]) -> bool {
+        self.postings[overlay_key_shard(key)]
+            .map
+            .read()
+            .contains_key(key)
+    }
+
+    #[inline]
+    fn with_postings<R>(&self, key: &[u8], visit: impl FnOnce(&[EntityId]) -> R) -> R {
+        let p_map = self.postings[overlay_key_shard(key)].map.read();
+        let slice = p_map.get(key).map_or(&[][..], OverlayPostings::as_slice);
+        visit(slice)
+    }
+
+    fn any_key_present_packed(&self, buf: &[u8], ranges: &[(usize, usize)]) -> bool {
+        if ranges.is_empty() {
+            return false;
+        }
+        let mut grouped: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+        for (idx, &(start, end)) in ranges.iter().enumerate() {
+            grouped.push((overlay_key_shard(&buf[start..end]), idx));
+        }
+        grouped.sort_unstable_by_key(|&(shard, _)| shard);
+        let mut pos = 0usize;
+        while pos < grouped.len() {
+            let shard_idx = grouped[pos].0;
+            let run_start = pos;
+            while pos < grouped.len() && grouped[pos].0 == shard_idx {
+                pos += 1;
+            }
+            let p_map = self.postings[shard_idx].map.read();
+            for &(_, key_idx) in &grouped[run_start..pos] {
+                let (start, end) = ranges[key_idx];
+                if p_map.contains_key(&buf[start..end]) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn clear_all(&self) {
+        use std::sync::atomic::Ordering;
+        self.holds_every_row.0.store(false, Ordering::Release);
+        self.overflowed.0.store(false, Ordering::Release);
+        self.near_cap.0.store(false, Ordering::Relaxed);
+        for t in self.touched.iter() {
+            let mut inner = t.inner.write();
+            inner.touched.clear();
+            inner.scan_required.clear();
+            t.touched_len.store(0, Ordering::Relaxed);
+            t.bytes.store(0, Ordering::Relaxed);
+        }
+        self.scan_required_count.0.store(0, Ordering::Release);
+        for p in self.postings.iter() {
+            p.map.write().clear();
+            p.bytes.store(0, Ordering::Relaxed);
+        }
+    }
+
+    fn retain_deferred(&self, rows: &std::collections::HashSet<EntityId>) {
+        use std::sync::atomic::Ordering;
+        let was_overflowed = self.overflowed.0.load(Ordering::Acquire);
+        self.holds_every_row.0.store(false, Ordering::Release);
+        let mut retained_touched: Vec<(EntityId, Option<Vec<u8>>)> = Vec::new();
+        let mut retained_scan: Vec<EntityId> = Vec::new();
+        for t in self.touched.iter() {
+            let mut inner = t.inner.write();
+            for (id, key) in inner.touched.drain() {
+                if rows.contains(&id) {
+                    retained_touched.push((id, key));
+                }
+            }
+            for id in inner.scan_required.drain() {
+                if rows.contains(&id) {
+                    retained_scan.push(id);
+                }
+            }
+            t.touched_len.store(0, Ordering::Relaxed);
+            t.bytes.store(0, Ordering::Relaxed);
+        }
+        self.scan_required_count.0.store(0, Ordering::Release);
+        for p in self.postings.iter() {
+            p.map.write().clear();
+            p.bytes.store(0, Ordering::Relaxed);
+        }
+        self.near_cap.0.store(false, Ordering::Relaxed);
+        if was_overflowed {
+            // An overlay that stopped tracking cannot say what the deferred
+            // rows' keys are: lookups keep scanning.
+            self.overflowed.0.store(true, Ordering::Release);
+            return;
+        }
+        self.overflowed.0.store(false, Ordering::Release);
+        for (id, key) in retained_touched {
+            match key {
+                Some(key) => self.insert(key, id),
+                None => self.remove(id),
+            }
+        }
+        for id in retained_scan {
+            self.require_scan(id);
+        }
     }
 
     fn memory_bytes(&self) -> usize {
-        self.bytes
+        use std::sync::atomic::Ordering;
+        let postings_bytes: usize = self
+            .postings
+            .iter()
+            .map(|p| p.bytes.load(Ordering::Relaxed))
+            .sum();
+        let touched_bytes: usize = self
+            .touched
+            .iter()
+            .map(|t| t.bytes.load(Ordering::Relaxed))
+            .sum();
+        postings_bytes.saturating_add(touched_bytes)
     }
 
     /// The same total, recounted from the entries.
     #[cfg(test)]
     fn recounted_bytes(&self) -> usize {
-        let postings = self
+        let postings: usize = self
             .postings
             .iter()
-            .map(|(key, ids)| key.len() + OVERLAY_POSTING_BYTES + ids.len() * OVERLAY_ID_BYTES)
-            .sum::<usize>();
-        let touched = self
+            .map(|shard| {
+                shard
+                    .map
+                    .read()
+                    .iter()
+                    .map(|(key, ids)| {
+                        key.len() + OVERLAY_POSTING_BYTES + ids.as_slice().len() * OVERLAY_ID_BYTES
+                    })
+                    .sum::<usize>()
+            })
+            .sum();
+        let touched: usize = self
             .touched
-            .values()
-            .map(|key| key.as_ref().map_or(0, Vec::len) + OVERLAY_ROW_BYTES)
-            .sum::<usize>();
-        postings + touched + self.scan_required.len() * OVERLAY_ROW_BYTES
+            .iter()
+            .map(|shard| {
+                let inner = shard.inner.read();
+                let t: usize = inner
+                    .touched
+                    .values()
+                    .map(|key| key.as_ref().map_or(0, Vec::len) + OVERLAY_ROW_BYTES)
+                    .sum();
+                t + inner.scan_required.len() * OVERLAY_ROW_BYTES
+            })
+            .sum();
+        postings + touched
+    }
+
+    #[cfg(test)]
+    fn touched_is_empty(&self) -> bool {
+        self.touched
+            .iter()
+            .all(|s| s.inner.read().touched.is_empty())
+    }
+
+    #[cfg(test)]
+    fn postings_is_empty(&self) -> bool {
+        self.postings.iter().all(|s| s.map.read().is_empty())
+    }
+
+    #[cfg(test)]
+    fn scan_required_is_empty(&self) -> bool {
+        self.touched
+            .iter()
+            .all(|s| s.inner.read().scan_required.is_empty())
     }
 }
 
@@ -350,12 +928,13 @@ struct RuntimeHashIndex {
     /// Rows removed since the published index was built. Their postings
     /// dangle by construction and say nothing about the rest of the index.
     retired: parking_lot::RwLock<std::collections::HashSet<EntityId>>,
-    overlay: parking_lot::RwLock<OverlayHash>,
-    /// Bumped before a checkpoint resets `retired` and `overlay` for the
-    /// index it published. A lookup that reads the published index without
-    /// the publication lock checks it around its reads of both: an unchanged
-    /// generation means the overlay it saw belongs with the tree it read.
-    generation: std::sync::atomic::AtomicU64,
+    retired_count: CacheAligned<std::sync::atomic::AtomicUsize>,
+    overlay: OverlayHash,
+    /// Seqlock generation: even when stable, odd while `clear_retired` is
+    /// resetting `retired` and `overlay` after a checkpoint publication.
+    /// Unfenced lookups verify `g1 == g2 && (g1 & 1) == 0` around reading the
+    /// tree/overlay so they never mix pre- and post-checkpoint state (`M-14`).
+    generation: CacheAligned<std::sync::atomic::AtomicU64>,
 }
 
 /// Attempts of a lookup without the publication lock before it takes it.
@@ -397,62 +976,60 @@ fn storage_error(error: StoreError) -> HashIndexError {
 
 impl PagedHashIndex for RuntimeHashIndex {
     fn note_retired(&self, entity_id: EntityId) {
-        self.retired.write().insert(entity_id);
+        let mut retired = self.retired.write();
+        if retired.insert(entity_id) {
+            self.retired_count
+                .0
+                .store(retired.len(), std::sync::atomic::Ordering::Release);
+        }
     }
 
     fn clear_retired(&self, deferred: crate::storage::unified::hash_index::DeferredRows<'_>) {
         use crate::storage::unified::hash_index::DeferredRows;
-        if !matches!(deferred, DeferredRows::Unknown) {
-            self.generation
-                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        use std::sync::atomic::Ordering;
+        if matches!(deferred, DeferredRows::Unknown) {
+            return;
         }
+        // Seqlock write begin: transition generation to odd so lock-free readers
+        // retry instead of mixing pre- and post-checkpoint overlay state.
+        self.generation.0.fetch_add(1, Ordering::AcqRel);
         match deferred {
             DeferredRows::None => {
-                self.retired.write().clear();
-                *self.overlay.write() = OverlayHash::default();
+                let mut retired = self.retired.write();
+                retired.clear();
+                self.retired_count.0.store(0, Ordering::Release);
+                drop(retired);
+                self.overlay.clear_all();
             }
-            DeferredRows::Unknown => {}
+            DeferredRows::Unknown => unreachable!(),
             DeferredRows::Rows(rows) => {
-                self.retired.write().retain(|id| rows.contains(id));
-                let mut overlay = self.overlay.write();
-                let previous = std::mem::take(&mut *overlay);
-                // An overlay that stopped tracking cannot say what the
-                // deferred rows' keys are: lookups keep scanning.
-                overlay.overflowed = previous.overflowed;
-                for (id, key) in previous.touched {
-                    if !rows.contains(&id) {
-                        continue;
-                    }
-                    match key {
-                        Some(key) => overlay.insert(key, id),
-                        None => overlay.remove(id),
-                    }
-                }
-                for id in previous.scan_required {
-                    if rows.contains(&id) {
-                        overlay.require_scan(id);
-                    }
-                }
+                let mut retired = self.retired.write();
+                retired.retain(|id| rows.contains(id));
+                self.retired_count.0.store(retired.len(), Ordering::Release);
+                drop(retired);
+                self.overlay.retain_deferred(rows);
             }
         }
+        // Seqlock write end: transition generation back to even.
+        self.generation.0.fetch_add(1, Ordering::Release);
     }
 
     fn overlay_insert(&self, entity_id: EntityId, fields: &[(String, reddb_types::Value)]) {
         match self.projection.raw_key_from_fields(fields) {
-            Ok(Some(key)) => self.overlay.write().insert(key, entity_id),
+            Ok(Some(key)) => self.overlay.insert(key, entity_id),
             // A partial snapshot says nothing about the whole key.
             Ok(None) => {}
-            Err(_) => self.overlay.write().require_scan(entity_id),
+            Err(_) => self.overlay.require_scan(entity_id),
         }
     }
 
     fn overlay_delete(&self, entity_id: EntityId, fields: &[(String, reddb_types::Value)]) {
         match self.projection.raw_key_from_fields(fields) {
-            Ok(Some(_)) => self.overlay.write().remove(entity_id),
+            Ok(Some(_)) => self.overlay.remove(entity_id),
             // Update hooks also publish one changed column at a time; a partial
             // key must not erase the full-row projection `overlay_update` set.
             Ok(None) => {}
-            Err(_) => self.overlay.write().require_scan(entity_id),
+            Err(_) => self.overlay.require_scan(entity_id),
         }
     }
 
@@ -466,10 +1043,100 @@ impl PagedHashIndex for RuntimeHashIndex {
         let new_key = self.projection.raw_key_from_fields(new_fields);
         match (old_key, new_key) {
             (Ok(old), Ok(new)) if old == new => {}
-            (_, Ok(Some(key))) => self.overlay.write().insert(key, entity_id),
-            (_, Ok(None)) => self.overlay.write().remove(entity_id),
-            (_, Err(_)) => self.overlay.write().require_scan(entity_id),
+            (_, Ok(Some(key))) => self.overlay.insert(key, entity_id),
+            (_, Ok(None)) => self.overlay.remove(entity_id),
+            (_, Err(_)) => self.overlay.require_scan(entity_id),
         }
+    }
+
+    fn try_lookup_fast_with(&self, key: &[u8], visit: &mut dyn FnMut(&[EntityId])) -> bool {
+        use std::sync::atomic::Ordering;
+        let g1 = self.generation.0.load(Ordering::Acquire);
+        if (g1 & 1) != 0 || !self.overlay.holds_every_row() || !self.overlay.is_authoritative() {
+            return false;
+        }
+        let mut stack_ids = [EntityId::new(0); 4];
+        let mut stack_len = 0usize;
+        let mut spill: Option<Vec<EntityId>> = None;
+        self.overlay.with_postings(key, |slice| {
+            if slice.len() <= stack_ids.len() {
+                stack_ids[..slice.len()].copy_from_slice(slice);
+                stack_len = slice.len();
+            } else {
+                spill = Some(slice.to_vec());
+            }
+        });
+        if self.generation.0.load(Ordering::Acquire) != g1 {
+            return false;
+        }
+        if let Some(ref v) = spill {
+            visit(v);
+        } else {
+            visit(&stack_ids[..stack_len]);
+        }
+        true
+    }
+
+    fn try_contains_key(&self, key: &[u8]) -> Option<bool> {
+        use std::sync::atomic::Ordering;
+        let g1 = self.generation.0.load(Ordering::Acquire);
+        if (g1 & 1) != 0 || !self.overlay.holds_every_row() || !self.overlay.is_authoritative() {
+            return None;
+        }
+        let present = self.overlay.contains_key(key);
+        if self.generation.0.load(Ordering::Acquire) != g1 {
+            return None;
+        }
+        Some(present)
+    }
+
+    fn try_any_key_present_packed(&self, buf: &[u8], ranges: &[(usize, usize)]) -> Option<bool> {
+        use std::sync::atomic::Ordering;
+        let g1 = self.generation.0.load(Ordering::Acquire);
+        if (g1 & 1) != 0 || !self.overlay.is_authoritative() {
+            return None;
+        }
+        if self.overlay.any_key_present_packed(buf, ranges) {
+            return Some(true);
+        }
+        if self.overlay.holds_every_row() {
+            return (self.generation.0.load(Ordering::Acquire) == g1).then_some(false);
+        }
+        // Post-checkpoint: pin the published secondary index once for the batch
+        // and verify none of the packed keys collide in the published tree.
+        let inner = self.runtime.upgrade()?;
+        let runtime = RedDBRuntime {
+            inner,
+            background_tasks: None,
+        };
+        let store = runtime.db().store();
+        let index = store.secondary_index_unfenced(&self.collection, &self.name, &self.identity)?;
+        for &(start, end) in ranges {
+            let digest = self.projection.digest(&buf[start..end]);
+            let mut cursor = index.candidates(&digest).ok()?;
+            if cursor.next_id().ok()?.is_some() {
+                return Some(true);
+            }
+        }
+        drop(index);
+        (self.generation.0.load(Ordering::Acquire) == g1).then_some(false)
+    }
+
+    fn overlay_insert_raw(&self, key: &[u8], entity_id: EntityId) {
+        if key.len() > self.projection.key_bytes_max {
+            self.overlay.require_scan(entity_id);
+        } else {
+            self.overlay.insert(key.to_vec(), entity_id);
+        }
+    }
+
+    fn overlay_delete_raw(&self, entity_id: EntityId) {
+        self.overlay.remove(entity_id);
+    }
+
+    fn overlay_insert_packed_batch(&self, buf: &[u8], ranges: &[(usize, usize)], ids: &[EntityId]) {
+        self.overlay
+            .insert_packed_batch(buf, ranges, ids, self.projection.key_bytes_max);
     }
 
     fn memory_bytes(&self) -> usize {
@@ -488,7 +1155,7 @@ impl PagedHashIndex for RuntimeHashIndex {
             + self.projection.schema.as_ref().map_or(0, |schema| {
                 schema.iter().map(|s| s.len() + 24).sum::<usize>()
             })
-            + self.overlay.read().memory_bytes()
+            + self.overlay.memory_bytes()
     }
 
     fn lookup(&self, key: &[u8]) -> Result<HashCandidates, HashIndexError> {
@@ -618,62 +1285,121 @@ impl RuntimeHashIndex {
         read_bytes_max: usize,
     ) -> Result<Unfenced, HashIndexError> {
         use std::sync::atomic::Ordering;
-        let generation = self.generation.load(Ordering::Acquire);
-        let Some(index) =
-            store.secondary_index_unfenced(&self.collection, &self.name, &self.identity)
-        else {
-            return Ok(Unfenced::Fenced);
-        };
-        let mut candidates = Vec::new();
-        {
-            let mut cursor = index
-                .candidates(&self.projection.digest(key))
-                .map_err(storage_error)?;
-            while let Some(id) = cursor.next_id().map_err(storage_error)? {
-                candidates.try_reserve(1).map_err(read_error)?;
-                candidates.push(id);
-            }
+        let generation = self.generation.0.load(Ordering::Acquire);
+        if (generation & 1) != 0 {
+            return Ok(Unfenced::Retry);
         }
-        drop(index);
-        let (untouched_published, retired) = {
-            let overlay = self.overlay.read();
-            if !overlay.is_authoritative() {
-                return Ok(Unfenced::Fenced);
-            }
-            candidates.retain(|id| !overlay.touched.contains_key(id));
-            let untouched_published = candidates.len();
-            if let Some(ids) = overlay.postings.get(key) {
-                candidates.try_reserve(ids.len()).map_err(read_error)?;
-                candidates.extend(ids.iter().copied());
-            }
-            let retired = self.retired.read();
-            let retired: Vec<EntityId> = candidates
-                .iter()
-                .copied()
-                .filter(|id| retired.contains(id))
-                .collect();
-            (untouched_published, retired)
-        };
-        if self.generation.load(Ordering::Acquire) != generation {
+        // Before the first checkpoint, the sharded overlay holds 100% of every
+        // row in the collection: answer directly without taking
+        // `vault_publication_lock`, opening the pager, or hashing with SHA-256.
+        let mut candidates = Vec::new();
+        let (untouched_published, retired) =
+            if self.overlay.holds_every_row() && no_rows_on_disk(manager) {
+                if !self.overlay.is_authoritative() {
+                    return Ok(Unfenced::Fenced);
+                }
+                let mut reserve_err = None;
+                self.overlay.with_postings(key, |ids| {
+                    if let Err(err) = candidates.try_reserve(ids.len()) {
+                        reserve_err = Some(err);
+                    } else {
+                        candidates.extend_from_slice(ids);
+                    }
+                });
+                if let Some(err) = reserve_err {
+                    return Err(read_error(err));
+                }
+                (0usize, Vec::new())
+            } else {
+                let Some(index) =
+                    store.secondary_index_unfenced(&self.collection, &self.name, &self.identity)
+                else {
+                    return Ok(Unfenced::Fenced);
+                };
+                {
+                    let mut cursor = index
+                        .candidates(&self.projection.digest(key))
+                        .map_err(storage_error)?;
+                    while let Some(id) = cursor.next_id().map_err(storage_error)? {
+                        candidates.try_reserve(1).map_err(read_error)?;
+                        candidates.push(id);
+                    }
+                }
+                drop(index);
+                if !self.overlay.is_authoritative() {
+                    return Ok(Unfenced::Fenced);
+                }
+                candidates.retain(|id| !self.overlay.is_touched(*id));
+                let untouched_published = candidates.len();
+                let mut reserve_err = None;
+                self.overlay.with_postings(key, |ids| {
+                    if let Err(err) = candidates.try_reserve(ids.len()) {
+                        reserve_err = Some(err);
+                    } else {
+                        candidates.extend_from_slice(ids);
+                    }
+                });
+                if let Some(err) = reserve_err {
+                    return Err(read_error(err));
+                }
+                let retired: Vec<EntityId> =
+                    if self.retired_count.0.load(Ordering::Acquire) == 0 || candidates.is_empty() {
+                        Vec::new()
+                    } else {
+                        let retired = self.retired.read();
+                        candidates
+                            .iter()
+                            .copied()
+                            .filter(|id| retired.contains(id))
+                            .collect()
+                    };
+                (untouched_published, retired)
+            };
+        if self.generation.0.load(Ordering::Acquire) != generation {
             return Ok(Unfenced::Retry);
         }
         let mut ids = Vec::new();
         for (position, id) in candidates.iter().enumerate() {
-            match manager
-                .try_get(*id, read_bytes_max)
-                .map_err(storage_error)?
-            {
-                Some(entity) if position < untouched_published && entity.xmax != 0 => {
-                    return Ok(Unfenced::Fenced);
+            // Borrow resident entities zero-copy via `get_with`; fall back to
+            // `try_get` only when the row is cold on disk.
+            enum ProbeOutcome {
+                Fenced,
+                Matched(EntityId),
+                Skipped,
+            }
+            let resident = manager.get_with(*id, |entity| {
+                if position < untouched_published && entity.xmax != 0 {
+                    Ok(ProbeOutcome::Fenced)
+                } else if matches(entity)? {
+                    Ok(ProbeOutcome::Matched(entity.id))
+                } else {
+                    Ok(ProbeOutcome::Skipped)
                 }
-                Some(entity) => {
-                    if matches(&entity)? {
-                        ids.try_reserve(1).map_err(read_error)?;
-                        ids.push(entity.id);
+            });
+            match resident {
+                Some(Ok(ProbeOutcome::Fenced)) => return Ok(Unfenced::Fenced),
+                Some(Ok(ProbeOutcome::Matched(matched_id))) => {
+                    ids.try_reserve(1).map_err(read_error)?;
+                    ids.push(matched_id);
+                }
+                Some(Ok(ProbeOutcome::Skipped)) => {}
+                Some(Err(err)) => return Err(err),
+                None => match manager
+                    .try_get(*id, read_bytes_max)
+                    .map_err(storage_error)?
+                {
+                    Some(entity) if position < untouched_published && entity.xmax != 0 => {
+                        return Ok(Unfenced::Fenced);
                     }
-                }
-                None if retired.contains(id) => {}
-                None => return Ok(Unfenced::Fenced),
+                    Some(entity) => {
+                        if matches(&entity)? {
+                            ids.try_reserve(1).map_err(read_error)?;
+                            ids.push(entity.id);
+                        }
+                    }
+                    None if retired.contains(id) => {}
+                    None => return Ok(Unfenced::Fenced),
+                },
             }
         }
         Ok(Unfenced::Found(ids))
@@ -782,7 +1508,7 @@ impl RuntimeHashIndex {
         // the first publication there is no published index and no row on
         // disk: every row is resident and in the overlay.
         let overlay_alone =
-            index.is_none() && no_rows_on_disk(&manager) && self.overlay.read().holds_every_row;
+            index.is_none() && no_rows_on_disk(&manager) && self.overlay.holds_every_row();
         if index.is_some() || overlay_alone {
             let mut candidates = Vec::new();
             if let Some(index) = &index {
@@ -796,19 +1522,23 @@ impl RuntimeHashIndex {
             }
             // Published postings the overlay has not seen change come first.
             let mut untouched_published = 0;
-            let mut authoritative = {
-                let overlay = self.overlay.read();
-                if overlay.is_authoritative() {
-                    candidates.retain(|id| !overlay.touched.contains_key(id));
-                    untouched_published = candidates.len();
-                    if let Some(ids) = overlay.postings.get(key) {
-                        candidates.try_reserve(ids.len()).map_err(read_error)?;
-                        candidates.extend(ids.iter().copied());
+            let mut authoritative = if self.overlay.is_authoritative() {
+                candidates.retain(|id| !self.overlay.is_touched(*id));
+                untouched_published = candidates.len();
+                let mut reserve_err = None;
+                self.overlay.with_postings(key, |ids| {
+                    if let Err(err) = candidates.try_reserve(ids.len()) {
+                        reserve_err = Some(err);
+                    } else {
+                        candidates.extend_from_slice(ids);
                     }
-                    true
-                } else {
-                    false
+                });
+                if let Some(err) = reserve_err {
+                    return Err(read_error(err));
                 }
+                true
+            } else {
+                false
             };
             let mut ids = Vec::new();
             for (position, id) in candidates.iter().enumerate() {
@@ -1041,7 +1771,7 @@ impl RedDBRuntime {
         // postings, so it starts from the rows resident now: the ones recovery
         // replayed from the WAL, and, for a collection without a disk base,
         // all of them. Later changes reach it through the index hooks.
-        let mut overlay = OverlayHash::default();
+        let overlay = OverlayHash::default();
         // The rows removed before this open are retired too: the published
         // postings still name them, and nothing else remembers they left.
         let mut retired = std::collections::HashSet::new();
@@ -1057,8 +1787,9 @@ impl RedDBRuntime {
                 }
                 true
             });
-            overlay.holds_every_row = no_rows_on_disk(&manager) && !overlay.overflowed;
+            overlay.set_holds_every_row(no_rows_on_disk(&manager) && !overlay.is_overflowed());
         }
+        let retired_len = retired.len();
         prepared.hash.install_paged(
             &index.collection,
             &index.name,
@@ -1070,8 +1801,9 @@ impl RedDBRuntime {
                 projection,
                 join_index,
                 retired: parking_lot::RwLock::new(retired),
-                overlay: parking_lot::RwLock::new(overlay),
-                generation: std::sync::atomic::AtomicU64::new(0),
+                retired_count: CacheAligned(std::sync::atomic::AtomicUsize::new(retired_len)),
+                overlay,
+                generation: CacheAligned(std::sync::atomic::AtomicU64::new(0)),
             }),
         );
         Ok(())
@@ -1758,7 +2490,7 @@ mod tests {
 
     #[test]
     fn overlay_memory_is_kept_current_without_recounting() {
-        let mut overlay = OverlayHash::default();
+        let overlay = OverlayHash::default();
         let mut state = 0x9e3779b97f4a7c15_u64;
         let mut next = || {
             state ^= state << 13;
@@ -1788,7 +2520,7 @@ mod tests {
 
     #[test]
     fn overlay_gives_up_instead_of_growing_without_bound() {
-        let mut overlay = OverlayHash::default();
+        let overlay = OverlayHash::default();
         for id in 0..OVERLAY_TOUCHED_MAX as u64 {
             overlay.insert(id.to_be_bytes().to_vec(), EntityId::new(id + 1));
         }
@@ -1800,10 +2532,10 @@ mod tests {
         // send lookups to the scan until a publication rebuilds the overlay.
         overlay.insert(b"over".to_vec(), EntityId::new(u64::MAX));
         assert!(!overlay.is_authoritative());
-        assert!(overlay.touched.is_empty() && overlay.postings.is_empty());
+        assert!(overlay.touched_is_empty() && overlay.postings_is_empty());
         overlay.insert(b"later".to_vec(), EntityId::new(7));
         overlay.require_scan(EntityId::new(8));
-        assert!(overlay.touched.is_empty() && overlay.scan_required.is_empty());
+        assert!(overlay.touched_is_empty() && overlay.scan_required_is_empty());
     }
 
     #[test]
@@ -2448,8 +3180,9 @@ mod tests {
                 projection,
                 join_index: None,
                 retired: parking_lot::RwLock::new(std::collections::HashSet::new()),
-                overlay: parking_lot::RwLock::new(OverlayHash::default()),
-                generation: std::sync::atomic::AtomicU64::new(0),
+                retired_count: CacheAligned(std::sync::atomic::AtomicUsize::new(0)),
+                overlay: OverlayHash::default(),
+                generation: CacheAligned(std::sync::atomic::AtomicU64::new(0)),
             }),
         );
         assert_eq!(lookup(&runtime, "alpha").len(), 1);

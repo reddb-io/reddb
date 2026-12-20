@@ -27,7 +27,13 @@ impl RedDBRuntime {
             .write()
             .retain(|(name, _), _| name != table);
         self.inner.rls_requires_policy.write().remove(table);
-        self.inner.rls_enabled_tables.write().remove(table);
+        {
+            let mut tables = self.inner.rls_enabled_tables.write();
+            tables.remove(table);
+            self.inner
+                .rls_enabled_count
+                .store(tables.len(), std::sync::atomic::Ordering::Release);
+        }
         Ok(())
     }
 
@@ -83,7 +89,13 @@ impl RedDBRuntime {
                 }
             } else if let Some(table) = key.strip_prefix("rls.enabled.") {
                 if matches!(value, Some(Value::Boolean(true))) {
-                    self.inner.rls_enabled_tables.write().insert(table.into());
+                    {
+                        let mut tables = self.inner.rls_enabled_tables.write();
+                        tables.insert(table.into());
+                        self.inner
+                            .rls_enabled_count
+                            .store(tables.len(), std::sync::atomic::Ordering::Release);
+                    }
                     self.inner.rls_requires_policy.write().insert(table.into());
                     continue;
                 }
@@ -272,10 +284,13 @@ impl RedDBRuntime {
             (table.to_string(), "__tenant_iso".to_string()),
             Arc::new(policy),
         );
-        self.inner
-            .rls_enabled_tables
-            .write()
-            .insert(table.to_string());
+        {
+            let mut tables = self.inner.rls_enabled_tables.write();
+            tables.insert(table.to_string());
+            self.inner
+                .rls_enabled_count
+                .store(tables.len(), std::sync::atomic::Ordering::Release);
+        }
     }
 
     /// Auto-create the hash index that backs the tenant-iso RLS predicate.
@@ -517,7 +532,11 @@ impl RedDBRuntime {
             .keys()
             .any(|(t, _)| t == table);
         if !has_other_policies && !self.inner.rls_requires_policy.read().contains(table) {
-            self.inner.rls_enabled_tables.write().remove(table);
+            let mut tables = self.inner.rls_enabled_tables.write();
+            tables.remove(table);
+            self.inner
+                .rls_enabled_count
+                .store(tables.len(), std::sync::atomic::Ordering::Release);
         }
     }
 

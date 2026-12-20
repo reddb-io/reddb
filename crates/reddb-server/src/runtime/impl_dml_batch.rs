@@ -592,7 +592,14 @@ impl RedDBRuntime {
             return Ok(false);
         };
         let store = self.db().store();
+        // When `WalDurableGrouped` runs with zero timer linger (`window_ms == 0`,
+        // the default NVMe/SSD auto-tuned profile), bypass the serial
+        // `RowPublicationQueue` (which holds `vault_publication_lock` across
+        // `fdatasync`) so `persist_applied_entity_mutations` enqueues directly
+        // into `XLogFlushPipelined` and drops `vault_publication_lock` BEFORE
+        // awaiting `fdatasync` (`M-14`).
         if !store.can_group_row_updates()
+            || store.config().group_commit.window_ms == 0
             || previous.branch_version().is_some()
             || item.entity.branch_version().is_some()
             || !self

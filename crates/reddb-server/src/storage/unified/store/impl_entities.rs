@@ -1469,6 +1469,135 @@ impl UnifiedStore {
         Ok(ids)
     }
 
+    /// Parallel-prep split-phase bulk insert (`M-14` Pillar 1A): caller has
+    /// already assigned contiguous `entity.id`, `row_id`, `logical_id`, and
+    /// `sequence_id` values and pre-serialized WAL records OUTSIDE all locks.
+    ///
+    /// Holds `vault_publication_lock` ONLY for `manager.bulk_insert_preserving_sequence`
+    /// plus WAL group-commit ring enqueue (~12 µs for 100 rows), then drops
+    /// `vault_publication_lock` and returns any pending durability handle so the
+    /// caller can populate indexes and drop collection constraint locks BEFORE
+    /// awaiting the coalesced `fdatasync` via [`Self::complete_preserialized_batch_commit`].
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn bulk_insert_preserialized_enqueued(
+        &self,
+        collection: &str,
+        manager: &Arc<SegmentManager>,
+        entities: Vec<UnifiedEntity>,
+        pre_serialized: Option<Vec<Vec<u8>>>,
+    ) -> Result<
+        (
+            Vec<EntityId>,
+            Option<(super::commit::PendingResultCacheAppend, Vec<StoreWalAction>)>,
+        ),
+        StoreError,
+    > {
+        let collection = Self::canonical_collection(collection);
+        let publication = self.vault_publication_lock.lock();
+        let ids = manager.bulk_insert_preserving_sequence(entities)?;
+        let immutable_base = self.immutable_paged_base()?;
+        let needs_btree =
+            !Self::deferred_store_wal_capture_active() && !immutable_base && self.pager.is_some();
+
+        if needs_btree {
+            if let (Some(pager), Some(records)) = (&self.pager, pre_serialized.as_ref()) {
+                let batch: Vec<(Vec<u8>, Vec<u8>)> = ids
+                    .iter()
+                    .zip(records.iter())
+                    .map(|(id, rec)| (id.raw().to_be_bytes().to_vec(), rec.clone()))
+                    .collect();
+                let mut btree_indices = self.btree_indices.write();
+                let btree = btree_indices
+                    .entry(collection.to_string())
+                    .or_insert_with(|| Arc::new(BTree::new(Arc::clone(pager))));
+                let root_before = btree.root_page_id();
+                let _ = btree.bulk_insert_sorted(&batch);
+                if root_before != btree.root_page_id() {
+                    self.mark_paged_registry_dirty();
+                }
+            }
+        }
+
+        let actions = if let Some(records) = pre_serialized {
+            vec![StoreWalAction::BulkUpsertEntityRecords {
+                collection: collection.to_string(),
+                records,
+            }]
+        } else {
+            Vec::new()
+        };
+
+        let pending_grouped = if !actions.is_empty() {
+            self.enqueue_grouped_actions_with_projection(&actions, immutable_base)
+        } else {
+            Ok(None)
+        };
+        match pending_grouped {
+            Ok(Some(pending)) => {
+                drop(publication);
+                Ok((ids, Some((pending, actions))))
+            }
+            Ok(None) => {
+                let res = self.finish_paged_write_for_projection(actions, immutable_base);
+                if let Err(error) = res {
+                    for id in &ids {
+                        let _ = self.apply_replayed_action(
+                            &StoreWalAction::DeleteEntityRecord {
+                                collection: collection.to_string(),
+                                entity_id: id.raw(),
+                            },
+                            true,
+                        );
+                    }
+                    return Err(error);
+                }
+                Ok((ids, None))
+            }
+            Err(error) => {
+                for id in &ids {
+                    let _ = self.apply_replayed_action(
+                        &StoreWalAction::DeleteEntityRecord {
+                            collection: collection.to_string(),
+                            entity_id: id.raw(),
+                        },
+                        true,
+                    );
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Complete the coalesced group-commit `fdatasync` for a batch enqueued by
+    /// [`Self::bulk_insert_preserialized_enqueued`] AFTER collection constraint
+    /// and publication locks have been dropped, rolling back resident rows on I/O
+    /// failure.
+    pub(crate) fn complete_preserialized_batch_commit(
+        &self,
+        collection: &str,
+        ids: &[EntityId],
+        mut pending: super::commit::PendingResultCacheAppend,
+        actions: Vec<StoreWalAction>,
+    ) -> Result<(), StoreError> {
+        let collection = Self::canonical_collection(collection);
+        let res = self.complete_grouped_actions_with_resident(&mut pending, &actions, true);
+        drop(pending);
+        if let Err(error) = res {
+            let _rollback_publication = self.vault_publication_lock.lock();
+            for id in ids {
+                let _ = self.apply_replayed_action(
+                    &StoreWalAction::DeleteEntityRecord {
+                        collection: collection.to_string(),
+                        entity_id: id.raw(),
+                    },
+                    true,
+                );
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
     /// Insert an entity, creating collection if needed
     pub fn insert_auto(
         &self,

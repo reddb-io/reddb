@@ -163,6 +163,37 @@ pub(crate) trait PagedHashIndex: Send + Sync {
         _new_fields: &[(String, reddb_types::Value)],
     ) {
     }
+    /// Fast sharded overlay lookup when all rows are resident in the overlay
+    /// (zero publication lock, zero SHA-256, zero entity clone, `M-14`).
+    /// Returns `true` when `visit` was invoked with an authoritative slice.
+    fn try_lookup_fast_with(&self, _key: &[u8], _visit: &mut dyn FnMut(&[EntityId])) -> bool {
+        false
+    }
+    /// Fast sharded overlay existence probe for single-PK uniqueness admission.
+    /// Returns `None` when the index cannot answer from the overlay alone.
+    fn try_contains_key(&self, _key: &[u8]) -> Option<bool> {
+        None
+    }
+    /// Fast batch disjointness check across packed raw keys (`M-14`).
+    /// Returns `Some(false)` only when every key is proven absent across both
+    /// the sharded overlay and any published tree; `Some(true)` on a hit;
+    /// `None` when the caller must fall back to full MVCC uniqueness checks.
+    fn try_any_key_present_packed(&self, _buf: &[u8], _ranges: &[(usize, usize)]) -> Option<bool> {
+        None
+    }
+    /// Insert a pre-encoded raw single-column key directly into the sharded
+    /// overlay (`M-14` fast update path).
+    fn overlay_insert_raw(&self, _key: &[u8], _entity_id: EntityId) {}
+    /// Mark a superseded/rolled-back row removed in the sharded overlay (`M-14`).
+    fn overlay_delete_raw(&self, _entity_id: EntityId) {}
+    /// Insert a batch of pre-encoded raw keys into the sharded overlay (`M-14`).
+    fn overlay_insert_packed_batch(
+        &self,
+        _buf: &[u8],
+        _ranges: &[(usize, usize)],
+        _ids: &[EntityId],
+    ) {
+    }
 }
 
 /// Numeric join keys and fixed-width digests of textual join keys.
@@ -791,13 +822,14 @@ pub(crate) trait HashCandidateAdmission: Send + Sync {
     fn reserve(&self, bytes: usize) -> Result<Box<dyn Send + Sync>, HashIndexError>;
 }
 
-/// Number of cache-line-padded lock shards inside each [`ShardedHashIndex`].
-/// Power of two so key routing is a single multiply-shift for 8-byte keys or
-/// bitmask for variable keys, cutting mixed OLTP reader/writer lock contention
-/// and cross-core `RwLock` MESI bouncing by 16x.
-pub const HASH_INDEX_SHARDS: usize = 16;
+/// Number of cache-line-pair-padded (`#[repr(align(128))]`) lock shards inside
+/// each [`ShardedHashIndex`]. Power of two so key routing is a single
+/// multiply-shift for 8-byte keys or bitmask for variable keys, cutting mixed
+/// OLTP reader/writer lock contention and cross-core `RwLock` MESI bouncing by
+/// 64x on multi-core hosts (`M-14`).
+pub const HASH_INDEX_SHARDS: usize = 64;
 
-#[repr(align(64))]
+#[repr(align(128))]
 struct CachePaddedHashShard(RwLock<HashIndex>);
 
 /// Sharded, cache-line-padded concurrent wrapper around [`HashIndex`].
@@ -836,8 +868,9 @@ impl ShardedHashIndex {
     #[inline]
     fn shard_index(key: &[u8]) -> usize {
         if let Some(k) = key_as_u64(key) {
-            // 1-cycle Fibonacci hash mix for 8-byte integer/bigint primary keys.
-            (k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 60) as usize
+            // 1-cycle Fibonacci hash mix for 8-byte integer/bigint primary keys
+            // (top 6 bits -> 0..64).
+            (k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize
         } else {
             let mut h: u64 = 0xcbf2_9ce4_8422_2325;
             for &b in key {
@@ -846,6 +879,188 @@ impl ShardedHashIndex {
             }
             ((h ^ (h >> 32)) as usize) & (HASH_INDEX_SHARDS - 1)
         }
+    }
+
+    /// Borrow resident postings directly from a cached `Arc<ShardedHashIndex>`
+    /// without touching `HashIndexManager::indices` (`M-14`). For paged indexes
+    /// whose rows are all in the sharded overlay (pre-checkpoint), delegates to
+    /// [`PagedHashIndex::try_lookup_fast_with`].
+    #[inline]
+    pub(crate) fn lookup_resident_with<R>(
+        &self,
+        key: &[u8],
+        visit: impl FnOnce(&[EntityId]) -> R,
+    ) -> Option<R> {
+        if let Some(provider) = &self.paged {
+            let mut out = None;
+            let mut visit = Some(visit);
+            if provider.try_lookup_fast_with(key, &mut |slice| {
+                if let Some(f) = visit.take() {
+                    out = Some(f(slice));
+                }
+            }) {
+                return out;
+            }
+            return None;
+        }
+        let shard = self.shard_for(key).read();
+        Some(visit(shard.get(key)))
+    }
+
+    /// Owned candidate lookup directly on a cached `Arc<ShardedHashIndex>`
+    /// (works for both resident and post-checkpoint paged indexes, `M-14`).
+    pub(crate) fn lookup_owned_direct(&self, key: &[u8]) -> Result<HashCandidates, HashIndexError> {
+        if let Some(provider) = &self.paged {
+            return provider.lookup(key);
+        }
+        let shard = self.shard_for(key).read();
+        Ok(shard.get(key).to_vec().into())
+    }
+
+    /// Check whether ANY packed key in `ranges` already has a posting in this
+    /// sharded hash index (or its paged provider), locking each touched shard's
+    /// read lock at most once (`M-14`). Returns `true` if any key is present or
+    /// the paged provider cannot prove absence.
+    pub(crate) fn any_key_present_packed(&self, buf: &[u8], ranges: &[(usize, usize)]) -> bool {
+        if let Some(provider) = &self.paged {
+            return provider
+                .try_any_key_present_packed(buf, ranges)
+                .unwrap_or(true);
+        }
+        if ranges.is_empty() {
+            return false;
+        }
+        let mut grouped: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+        for (idx, &(start, end)) in ranges.iter().enumerate() {
+            grouped.push((Self::shard_index(&buf[start..end]), idx));
+        }
+        grouped.sort_unstable_by_key(|&(shard, _)| shard);
+        let mut pos = 0usize;
+        while pos < grouped.len() {
+            let shard_idx = grouped[pos].0;
+            let run_start = pos;
+            while pos < grouped.len() && grouped[pos].0 == shard_idx {
+                pos += 1;
+            }
+            let guard = self.shards[shard_idx].0.read();
+            for &(_, key_idx) in &grouped[run_start..pos] {
+                let (start, end) = ranges[key_idx];
+                if guard.contains_key(&buf[start..end]) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Insert a batch of packed `(range_start, range_end)` keys paired with
+    /// `ids` into this sharded hash index (or its paged sharded overlay),
+    /// acquiring each touched shard's write lock once (`M-14`).
+    pub(crate) fn insert_packed_batch(
+        &self,
+        buf: &[u8],
+        ranges: &[(usize, usize)],
+        ids: &[EntityId],
+    ) -> Result<(), HashIndexError> {
+        debug_assert_eq!(ranges.len(), ids.len());
+        if ranges.is_empty() {
+            return Ok(());
+        }
+        if let Some(provider) = &self.paged {
+            provider.overlay_insert_packed_batch(buf, ranges, ids);
+            return Ok(());
+        }
+        let mut grouped: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+        for (idx, &(start, end)) in ranges.iter().enumerate() {
+            grouped.push((Self::shard_index(&buf[start..end]), idx));
+        }
+        grouped.sort_unstable_by_key(|&(shard, _)| shard);
+        let mut pos = 0usize;
+        while pos < grouped.len() {
+            let shard_idx = grouped[pos].0;
+            let run_start = pos;
+            while pos < grouped.len() && grouped[pos].0 == shard_idx {
+                pos += 1;
+            }
+            let mut guard = self.shards[shard_idx].0.write();
+            for &(_, idx) in &grouped[run_start..pos] {
+                let (start, end) = ranges[idx];
+                guard.insert_slice(&buf[start..end], ids[idx])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove a batch of packed `(range_start, range_end)` keys paired with
+    /// `ids` across their shards (rollback helper on WAL I/O failure).
+    pub(crate) fn remove_packed_batch(
+        &self,
+        buf: &[u8],
+        ranges: &[(usize, usize)],
+        ids: &[EntityId],
+    ) {
+        debug_assert_eq!(ranges.len(), ids.len());
+        if ranges.is_empty() {
+            return;
+        }
+        if let Some(provider) = &self.paged {
+            for &id in ids {
+                provider.overlay_delete_raw(id);
+            }
+            return;
+        }
+        let mut grouped: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+        for (idx, &(start, end)) in ranges.iter().enumerate() {
+            grouped.push((Self::shard_index(&buf[start..end]), idx));
+        }
+        grouped.sort_unstable_by_key(|&(shard, _)| shard);
+        let mut pos = 0usize;
+        while pos < grouped.len() {
+            let shard_idx = grouped[pos].0;
+            let run_start = pos;
+            while pos < grouped.len() && grouped[pos].0 == shard_idx {
+                pos += 1;
+            }
+            let mut guard = self.shards[shard_idx].0.write();
+            for &(_, idx) in &grouped[run_start..pos] {
+                let (start, end) = ranges[idx];
+                guard.remove(&buf[start..end], ids[idx]);
+            }
+        }
+    }
+
+    /// Publish `new_id` under `key` before committing an MVCC update (`M-14`).
+    /// Works identically on resident and paged sharded overlays.
+    pub(crate) fn insert_for_update(
+        &self,
+        key: &[u8],
+        new_id: EntityId,
+    ) -> Result<(), HashIndexError> {
+        if let Some(provider) = &self.paged {
+            provider.overlay_insert_raw(key, new_id);
+            return Ok(());
+        }
+        self.shard_for(key).write().insert_slice(key, new_id)
+    }
+
+    /// Retire superseded `old_id` under `key` immediately after committing an
+    /// MVCC update (`M-14`). Works identically on resident and paged indexes.
+    pub(crate) fn remove_for_update(&self, key: &[u8], old_id: EntityId) {
+        if let Some(provider) = &self.paged {
+            provider.overlay_delete_raw(old_id);
+            provider.note_retired(old_id);
+            return;
+        }
+        self.shard_for(key).write().remove(key, old_id);
+    }
+
+    /// Fast sharded existence check for single-PK admission (`M-14`).
+    /// Returns `None` when a post-checkpoint paged index requires full probe.
+    pub(crate) fn try_contains_key(&self, key: &[u8]) -> Option<bool> {
+        if let Some(provider) = &self.paged {
+            return provider.try_contains_key(key);
+        }
+        Some(self.shard_for(key).read().contains_key(key))
     }
 
     #[inline]
@@ -941,9 +1156,32 @@ pub struct HashIndexManager {
     /// Fast atomic flag tracking whether any paged hash index has ever been
     /// installed, letting hot insert/delete paths skip `indices.read()` scans.
     has_paged: std::sync::atomic::AtomicBool,
+    /// Monotonic generation incremented on every index-directory change (DDL,
+    /// rebuild, paged handoff, clear) so cached `Arc<ShardedHashIndex>` handles
+    /// validate with a single atomic load (`M-14`).
+    topology_generation: std::sync::atomic::AtomicU64,
 }
 
 impl HashIndexManager {
+    #[inline]
+    pub(crate) fn topology_generation(&self) -> u64 {
+        self.topology_generation
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn index_handle(
+        &self,
+        collection: &str,
+        index_name: &str,
+    ) -> Option<Arc<ShardedHashIndex>> {
+        self.indices
+            .read()
+            .get(collection)
+            .and_then(|indexes| indexes.get(index_name))
+            .cloned()
+    }
+
     #[inline]
     fn get_index_handle(
         &self,
@@ -973,6 +1211,8 @@ impl HashIndexManager {
             self.has_paged
                 .store(true, std::sync::atomic::Ordering::Release);
         }
+        self.topology_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
     /// Publish a fully built collection under the runtime topology fence.
@@ -988,12 +1228,16 @@ impl HashIndexManager {
             self.has_paged
                 .store(true, std::sync::atomic::Ordering::Release);
         }
+        self.topology_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
     pub(crate) fn clear(&self) {
         self.indices.write().clear();
         self.has_paged
             .store(false, std::sync::atomic::Ordering::Release);
+        self.topology_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
     /// Create a new manager
@@ -1002,6 +1246,7 @@ impl HashIndexManager {
             indices: RwLock::new(HashMap::new()),
             candidate_admission: OnceLock::new(),
             has_paged: std::sync::atomic::AtomicBool::new(false),
+            topology_generation: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -1015,6 +1260,8 @@ impl HashIndexManager {
                 config.name.clone(),
                 Arc::new(ShardedHashIndex::new(config.unique)),
             );
+        self.topology_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         Ok(())
     }
 
@@ -1027,6 +1274,10 @@ impl HashIndexManager {
             .is_some();
         if indices.get(collection).is_some_and(HashMap::is_empty) {
             indices.remove(collection);
+        }
+        if removed {
+            self.topology_generation
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
         }
         removed
     }
@@ -1111,6 +1362,8 @@ impl HashIndexManager {
             .insert(name.into(), Arc::new(ShardedHashIndex::new_paged(provider)));
         self.has_paged
             .store(true, std::sync::atomic::Ordering::Release);
+        self.topology_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
     pub(crate) fn has_paged_providers(&self) -> bool {
@@ -1433,14 +1686,15 @@ impl HashIndexManager {
             // Multi-key union path: lock only the distinct shards touched by
             // `keys` in ascending shard index order (deadlock-free) so posting
             // counts stay frozen between admission reservation and copy.
-            let mut shard_mask: u16 = 0;
+            const _: () = assert!(HASH_INDEX_SHARDS <= 64);
+            let mut shard_mask: u64 = 0;
             for key in keys.clone() {
-                shard_mask |= 1u16 << ShardedHashIndex::shard_index(key.as_ref());
+                shard_mask |= 1u64 << ShardedHashIndex::shard_index(key.as_ref());
             }
             let mut guards: [Option<parking_lot::RwLockReadGuard<'_, HashIndex>>;
                 HASH_INDEX_SHARDS] = std::array::from_fn(|_| None);
             for (idx, slot) in guards.iter_mut().enumerate() {
-                if (shard_mask & (1u16 << idx)) != 0 {
+                if (shard_mask & (1u64 << idx)) != 0 {
                     *slot = Some(handle.shards[idx].0.read());
                 }
             }
@@ -1871,7 +2125,7 @@ mod tests {
             let shard = idx.shard_for(&k42).read();
             assert!(matches!(shard.entries, HashIndexEntries::Fixed8Unique(_)));
         });
-        assert_eq!(std::mem::align_of::<CachePaddedHashShard>(), 64);
+        assert_eq!(std::mem::align_of::<CachePaddedHashShard>(), 128);
         // Non-matching old_id leaves the slot untouched and returns false.
         assert!(!mgr
             .replace_entity_id(

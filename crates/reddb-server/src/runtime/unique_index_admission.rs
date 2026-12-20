@@ -186,22 +186,15 @@ impl RedDBRuntime {
             return Some(Ok(None));
         }
         let idx_store = self.index_store_ref();
-        if idx_store.hash.is_paged(collection, pocket) {
-            return None;
-        }
         let mut stack = [0u8; 16];
         let key = super::index_store::value_to_bytes_cow(value, &mut stack);
-        let mut found_index = false;
-        let mut maybe_conflict = false;
+        let mut maybe_conflict: Option<bool> = None;
         idx_store.hash.with_index(collection, pocket, |opt_idx| {
             if let Some(hash_idx) = opt_idx {
-                found_index = true;
-                maybe_conflict = hash_idx.contains_key(&key);
+                maybe_conflict = hash_idx.try_contains_key(&key);
             }
         });
-        if !found_index {
-            return None;
-        }
+        let maybe_conflict = maybe_conflict?;
         if !maybe_conflict {
             return Some(Ok(None));
         }

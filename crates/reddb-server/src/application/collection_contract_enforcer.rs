@@ -530,6 +530,17 @@ mod write_adapter {
             schema: &[String],
             row: &mut Vec<Value>,
         ) -> RedDBResult<bool> {
+            self.normalize_columnar_rows_in_place(schema, std::slice::from_mut(row))
+        }
+
+        /// Normalize a batch of columnar rows in place against the table
+        /// contract without touching storage or uniqueness indexes, enabling
+        /// lock-free parallel normalization across cores (`M-14`).
+        pub(crate) fn normalize_columnar_rows_in_place(
+            &self,
+            schema: &[String],
+            rows: &mut [Vec<Value>],
+        ) -> RedDBResult<bool> {
             if self.default_ttl_plan().ttl_ms.is_some() {
                 return Ok(false);
             }
@@ -541,7 +552,7 @@ mod write_adapter {
             if let Some(normalizer) =
                 InsertNormalizer::new(&contract, self.collection, now_ms, default_time_ms)?
             {
-                return Ok(normalizer.normalize_columnar_batch(schema, std::slice::from_mut(row))?);
+                return Ok(normalizer.normalize_columnar_batch(schema, rows)?);
             }
             Ok(true)
         }
