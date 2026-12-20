@@ -657,9 +657,12 @@ async fn run_commands<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
+    // Keep per-session socket buffers at FRAME_KEEP (16 KiB) rather than 64 KiB
+    // so 1,000 idle sessions pin 32 MiB instead of 128 MiB; multi-row result
+    // bursts scale up to 64 KiB via `AdaptiveWireSendBuf` and trim back on flush.
     let mut stream = tokio::io::BufWriter::with_capacity(
-        64 * 1024,
-        tokio::io::BufReader::with_capacity(64 * 1024, stream),
+        crate::wire::adaptive_buf::FRAME_KEEP,
+        tokio::io::BufReader::with_capacity(crate::wire::adaptive_buf::FRAME_KEEP, stream),
     );
     let mut prepared: HashMap<String, PgPreparedStatement> = HashMap::new();
     let mut portals: HashMap<String, PgPortal> = HashMap::new();
@@ -3225,7 +3228,8 @@ where
         remaining_rows.min(max_rows as usize)
     };
     if let Some(columns) = result_columns {
-        let mut frame = Vec::new();
+        let mut send = crate::wire::adaptive_buf::AdaptiveWireSendBuf::new();
+        send.reserve_batch(rows_to_emit.saturating_mul(columns.len().saturating_mul(16).max(32)));
         for row in result
             .result
             .records
@@ -3236,12 +3240,16 @@ where
             let fields = columns
                 .iter()
                 .map(|col| (Some(col), record_get(row, &col.name)));
-            super::returning::encode_row(&mut frame, fields)?;
-            stream
-                .write_all(&frame)
-                .await
-                .map_err(|err| err.to_string())?;
+            super::returning::append_encoded_row(send.as_mut_vec(), fields)?;
+            if send.len() >= crate::wire::adaptive_buf::WIRE_BUF_MAX {
+                send.flush_chunk(stream)
+                    .await
+                    .map_err(|err| err.to_string())?;
+            }
         }
+        send.flush_chunk(stream)
+            .await
+            .map_err(|err| err.to_string())?;
     } else {
         emit_result_data_rows_range(stream, &result.result, row_offset, rows_to_emit)
             .await
@@ -3437,15 +3445,20 @@ where
     } else {
         &result.columns
     };
-    let mut frame = Vec::new();
+    let mut send = crate::wire::adaptive_buf::AdaptiveWireSendBuf::new();
+    send.reserve_batch(row_count.saturating_mul(columns.len().saturating_mul(16).max(32)));
     for record in result.records.iter().skip(row_offset).take(row_count) {
         let fields = columns
             .iter()
             .enumerate()
             .map(|(index, col)| (None, result_column_value(record, index, col)));
-        super::returning::encode_row(&mut frame, fields).map_err(PgWireError::Protocol)?;
-        stream.write_all(&frame).await?;
+        super::returning::append_encoded_row(send.as_mut_vec(), fields)
+            .map_err(PgWireError::Protocol)?;
+        if send.len() >= crate::wire::adaptive_buf::WIRE_BUF_MAX {
+            send.flush_chunk(stream).await?;
+        }
     }
+    send.flush_chunk(stream).await?;
 
     Ok(())
 }

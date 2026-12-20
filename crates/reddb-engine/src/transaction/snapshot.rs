@@ -114,10 +114,11 @@ impl TxnContext {
 /// or `aborted` so they look like already-committed transactions to
 /// every snapshot — identical visibility semantics to the legacy
 /// `begin()/commit()` pair (which also leaves the xid in neither set).
-/// Cache-line-padded wrapper (`#[repr(align(64))]`) preventing cross-core L1/L2
-/// MESI false sharing between write-hot transaction allocators and read-hot
-/// MVCC snapshot state.
-#[repr(align(64))]
+/// 128-byte cache-line-pair padded wrapper (`#[repr(align(128))]`) preventing
+/// cross-core L1/L2 MESI false sharing (including x86 adjacent-line prefetchers
+/// and ARM64 128B L2 lines) between write-hot transaction allocators and
+/// read-hot MVCC snapshot state.
+#[repr(align(128))]
 struct CachePadded<T>(T);
 
 impl<T> CachePadded<T> {
@@ -163,6 +164,15 @@ pub struct SnapshotManager {
     /// Maintained under `state.write()` with `SeqCst` paired with `aborted_count`
     /// so `try_autocommit_point_visible` resolves committed rows with zero locks.
     min_active_xid: CachePadded<AtomicU64>,
+    /// Bumped on every autocommit pool issuance (`allocate_committed_xid`).
+    /// Paired with `visibility_revision` + `active_count` for lock-free
+    /// speculative read-snapshot reuse with a `Relaxed` pre-check.
+    autocommit_issued: CachePadded<AtomicU64>,
+    /// Speculative cached idle `ReadSnapshot` reused across concurrent readers
+    /// between commits. Writers NEVER touch this field (zero MESI bounce under
+    /// write-heavy stress); readers validate `(visibility_revision, autocommit_issued)`
+    /// after a `Relaxed` `active_count == 0` pre-check.
+    cached_read_snapshot: CachePadded<parking_lot::RwLock<Option<(u64, u64, Arc<Snapshot>)>>>,
     /// Condition variable notified on writer commit/rollback so waiters wake
     /// in microseconds instead of sleeping on the OS timer quantum.
     active_wait_mu: parking_lot::Mutex<u64>,
@@ -281,6 +291,8 @@ impl SnapshotManager {
             active_count: CachePadded::new(AtomicU64::new(0)),
             aborted_count: CachePadded::new(AtomicU64::new(0)),
             min_active_xid: CachePadded::new(AtomicU64::new(u64::MAX)),
+            autocommit_issued: CachePadded::new(AtomicU64::new(0)),
+            cached_read_snapshot: CachePadded::new(parking_lot::RwLock::new(None)),
             active_wait_mu: parking_lot::Mutex::new(0),
             active_wait_cv: parking_lot::Condvar::new(),
         }
@@ -405,8 +417,60 @@ impl SnapshotManager {
     /// Used for RMW pre-image reads that must always observe the latest
     /// committed row version rather than a pinned statement snapshot.
     pub fn fresh_read_snapshot(&self) -> Snapshot {
+        // Fast reuse when writers are idle: avoid touching `state` and
+        // `autocommit_pool` locks across concurrent read waves.
+        if self.active_count.load(Ordering::Relaxed) == 0 {
+            let snap = self.fresh_read_snapshot_arc();
+            return (*snap).clone();
+        }
         let state = self.state.read();
         self.fresh_read_snapshot_locked(&state)
+    }
+
+    /// Capture a fresh read-committed snapshot as a shared `Arc<Snapshot>`.
+    ///
+    /// Uses a `Relaxed` `active_count == 0` pre-check before touching the
+    /// speculative snapshot cache so write-heavy stress pays zero MESI
+    /// coherence bounce on `cached_read_snapshot`. Between commits, concurrent
+    /// readers share the exact same `Arc<Snapshot>` without acquiring `state`
+    /// or `autocommit_pool` locks or cloning `in_progress`.
+    pub fn fresh_read_snapshot_arc(&self) -> Arc<Snapshot> {
+        if self.active_count.load(Ordering::Relaxed) == 0 {
+            let vis = self.visibility_revision.load(Ordering::Acquire);
+            let issued = self.autocommit_issued.load(Ordering::Acquire);
+            if let Some(hit) =
+                self.cached_read_snapshot
+                    .read()
+                    .as_ref()
+                    .and_then(|(c_vis, c_issued, snap)| {
+                        (*c_vis == vis && *c_issued == issued).then(|| Arc::clone(snap))
+                    })
+            {
+                if self.active_count.load(Ordering::Acquire) == 0
+                    && self.visibility_revision.load(Ordering::Acquire) == vis
+                    && self.autocommit_issued.load(Ordering::Acquire) == issued
+                {
+                    return hit;
+                }
+            }
+            let snap = {
+                let state = self.state.read();
+                Arc::new(self.fresh_read_snapshot_locked(&state))
+            };
+            // Speculative publish only if no writer moved the epoch while we
+            // captured the snapshot, using `try_write` to avoid reader stalls.
+            if self.active_count.load(Ordering::Relaxed) == 0
+                && self.visibility_revision.load(Ordering::Acquire) == vis
+                && self.autocommit_issued.load(Ordering::Acquire) == issued
+            {
+                if let Some(mut cache) = self.cached_read_snapshot.try_write() {
+                    *cache = Some((vis, issued, Arc::clone(&snap)));
+                }
+            }
+            return snap;
+        }
+        let state = self.state.read();
+        Arc::new(self.fresh_read_snapshot_locked(&state))
     }
 
     fn fresh_read_snapshot_locked(&self, state: &ManagerState) -> Snapshot {
@@ -683,6 +747,7 @@ impl SnapshotManager {
         }
         let xid = pool.next;
         pool.next += 1;
+        self.autocommit_issued.fetch_add(1, Ordering::Release);
         xid
     }
 
@@ -1033,10 +1098,12 @@ impl SnapshotManager {
                 Ordering::Relaxed,
                 Ordering::Relaxed,
             ) {
-                Ok(_) => return,
+                Ok(_) => break,
                 Err(actual) => current = actual,
             }
         }
+        // Invalidate any idle cached read snapshot that excluded `xid`.
+        self.autocommit_issued.fetch_add(1, Ordering::Release);
     }
 
     /// Prune outcomes only after the caller has removed or normalized every
@@ -1571,16 +1638,47 @@ mod tests {
 
     #[test]
     fn snapshot_manager_isolates_hot_write_and_read_cache_lines() {
-        assert_eq!(std::mem::align_of::<SnapshotManager>(), 64);
+        assert_eq!(std::mem::align_of::<SnapshotManager>(), 128);
         let mgr = SnapshotManager::new();
         let next_xid_addr = &mgr.next_xid as *const _ as usize;
         let pool_addr = &mgr.autocommit_pool as *const _ as usize;
         let vis_addr = &mgr.visibility_revision as *const _ as usize;
         let state_addr = &mgr.state as *const _ as usize;
-        assert_ne!(next_xid_addr / 64, pool_addr / 64);
-        assert_ne!(pool_addr / 64, vis_addr / 64);
-        assert_ne!(vis_addr / 64, state_addr / 64);
-        assert_ne!(next_xid_addr / 64, state_addr / 64);
+        let cache_addr = &mgr.cached_read_snapshot as *const _ as usize;
+        assert_ne!(next_xid_addr / 128, pool_addr / 128);
+        assert_ne!(pool_addr / 128, vis_addr / 128);
+        assert_ne!(vis_addr / 128, state_addr / 128);
+        assert_ne!(next_xid_addr / 128, state_addr / 128);
+        assert_ne!(vis_addr / 128, cache_addr / 128);
+    }
+
+    #[test]
+    fn fresh_read_snapshot_arc_reuses_cached_snapshot_when_idle_and_invalidates_on_write() {
+        let mgr = SnapshotManager::new();
+        let s1 = mgr.fresh_read_snapshot_arc();
+        let s2 = mgr.fresh_read_snapshot_arc();
+        assert!(
+            Arc::ptr_eq(&s1, &s2),
+            "idle readers must reuse the same Arc<Snapshot>"
+        );
+
+        // Autocommit pool issuance invalidates cached snapshot immediately.
+        let c1 = mgr.allocate_committed_xid();
+        let s3 = mgr.fresh_read_snapshot_arc();
+        assert!(!Arc::ptr_eq(&s2, &s3));
+        assert!(s3.sees(c1, XID_NONE));
+
+        // Active writer bypasses cache via Relaxed pre-check without polluting it.
+        let active = mgr.begin();
+        let s4 = mgr.fresh_read_snapshot_arc();
+        assert!(!Arc::ptr_eq(&s3, &s4));
+        assert!(!s4.sees(active, XID_NONE));
+        mgr.commit(active);
+
+        let s5 = mgr.fresh_read_snapshot_arc();
+        let s6 = mgr.fresh_read_snapshot_arc();
+        assert!(Arc::ptr_eq(&s5, &s6));
+        assert!(s5.sees(active, XID_NONE));
     }
 
     #[test]

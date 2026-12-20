@@ -11,6 +11,7 @@ use portable_atomic::AtomicU64;
 use std::sync::atomic::AtomicU64;
 
 pub mod btree;
+pub mod bump_arena;
 pub mod crc32;
 pub mod entity;
 pub mod entity_codec;

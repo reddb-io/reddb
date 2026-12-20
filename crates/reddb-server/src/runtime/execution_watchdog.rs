@@ -52,7 +52,7 @@ fn monotonic_ms_now() -> u64 {
 ///
 /// Aligned to a full 64-byte cache line so concurrent sessions never suffer
 /// MESI false sharing when arming/disarming adjacent slots.
-#[repr(align(64))]
+#[repr(align(128))]
 #[derive(Debug)]
 pub(crate) struct FastWatchdogSlot {
     deadline_ms: AtomicU64,
@@ -865,6 +865,6 @@ mod tests {
         drop(guard);
         assert!(watchdog.is_ready(), "dropping guard must restore readiness");
         assert_eq!(watchdog.overdue_executions().0, 0);
-        assert_eq!(std::mem::align_of::<FastWatchdogSlot>(), 64);
+        assert_eq!(std::mem::align_of::<FastWatchdogSlot>(), 128);
     }
 }

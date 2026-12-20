@@ -32,6 +32,10 @@ use reddb_types::encoding::json_escape;
 #[path = "vcs_impact/mod.rs"]
 mod vcs_impact;
 
+#[cfg(all(feature = "mimalloc-allocator", not(target_family = "wasm"), not(test)))]
+#[global_allocator]
+static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 // ---------------------------------------------------------------------------
 // JSON output helpers
 // ---------------------------------------------------------------------------

@@ -213,31 +213,50 @@ pub(super) fn encode_row<'a>(
     fields: impl ExactSizeIterator<Item = (Option<&'a ColumnDescriptor>, Option<&'a Value>)>,
 ) -> Result<(), String> {
     out.clear();
-    let count = u16::try_from(fields.len()).map_err(|_| "too many PostgreSQL result columns")?;
-    // Header plus a length and a typical four-byte value per column.
-    out.reserve(7 + 8 * usize::from(count));
-    out.extend_from_slice(&[b'D', 0, 0, 0, 0]);
-    out.extend_from_slice(&count.to_be_bytes());
-    for (column, value) in fields {
-        let offset = out.len();
-        out.extend_from_slice(&(-1i32).to_be_bytes());
-        let Some(value) = value else { continue };
-        if matches!(value, Value::Null) {
-            continue;
+    append_encoded_row(out, fields)
+}
+
+/// Append one complete PostgreSQL `DataRow` frame directly into `out` without
+/// clearing prior batched rows. On error, `out` is truncated back to its
+/// pre-row length so partial frames can never reach the socket.
+pub(super) fn append_encoded_row<'a>(
+    out: &mut Vec<u8>,
+    fields: impl ExactSizeIterator<Item = (Option<&'a ColumnDescriptor>, Option<&'a Value>)>,
+) -> Result<(), String> {
+    let frame_start = out.len();
+    let res = (|| -> Result<(), String> {
+        let count =
+            u16::try_from(fields.len()).map_err(|_| "too many PostgreSQL result columns")?;
+        // Header plus a length and a typical four-byte value per column.
+        out.reserve(7 + 8 * usize::from(count));
+        out.extend_from_slice(&[b'D', 0, 0, 0, 0]);
+        out.extend_from_slice(&count.to_be_bytes());
+        for (column, value) in fields {
+            let offset = out.len();
+            out.extend_from_slice(&(-1i32).to_be_bytes());
+            let Some(value) = value else { continue };
+            if matches!(value, Value::Null) {
+                continue;
+            }
+            let present = match column {
+                Some(col) if col.format != 0 => append_binary(out, col, value)?,
+                _ => append_text(out, value),
+            };
+            if present.is_some() {
+                let len = i32::try_from(out.len() - offset - 4)
+                    .map_err(|_| "PostgreSQL field too large")?;
+                out[offset..offset + 4].copy_from_slice(&len.to_be_bytes());
+            }
         }
-        let present = match column {
-            Some(col) if col.format != 0 => append_binary(out, col, value)?,
-            _ => append_text(out, value),
-        };
-        if present.is_some() {
-            let len =
-                i32::try_from(out.len() - offset - 4).map_err(|_| "PostgreSQL field too large")?;
-            out[offset..offset + 4].copy_from_slice(&len.to_be_bytes());
-        }
+        let len = i32::try_from(out.len() - frame_start - 1)
+            .map_err(|_| "PostgreSQL DataRow too large")?;
+        out[frame_start + 1..frame_start + 5].copy_from_slice(&len.to_be_bytes());
+        Ok(())
+    })();
+    if res.is_err() {
+        out.truncate(frame_start);
     }
-    let len = i32::try_from(out.len() - 1).map_err(|_| "PostgreSQL DataRow too large")?;
-    out[1..5].copy_from_slice(&len.to_be_bytes());
-    Ok(())
+    res
 }
 
 fn append_binary(

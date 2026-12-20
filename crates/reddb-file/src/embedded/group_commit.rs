@@ -15,9 +15,14 @@ pub struct EmbeddedGroupCommitOptions {
     pub max_wal_bytes: u64,
 }
 
-type Completion = Arc<Mutex<Option<RdbFileResult<EmbeddedRdbOpen>>>>;
+#[derive(Clone)]
+struct Completion {
+    seq: u64,
+    result: Arc<Mutex<Option<RdbFileResult<EmbeddedRdbOpen>>>>,
+}
 
 struct PendingAppend {
+    seq: u64,
     payloads: Vec<Vec<u8>>,
     bytes: u64,
     completion: Completion,
@@ -29,14 +34,28 @@ struct PendingAppend {
 struct GroupState {
     pending: VecDeque<PendingAppend>,
     pending_bytes: u64,
+    next_seq: u64,
+    /// Highest `seq` absorbed into the currently in-flight `fdatasync` wave.
+    /// Waiters with `seq <= flushing_max_seq` are already covered and park on
+    /// `changed`; the first uncovered waiter (`seq > flushing_max_seq`) claims
+    /// the single-leader `next_leader` handoff baton so wave `N+1` starts
+    /// immediately on wave `N` completion before waking wave `N`'s followers.
+    flushing_max_seq: u64,
+    durable_seq: u64,
+    handoff_waiters: usize,
     flushing: bool,
     failure: Option<RdbFileError>,
 }
 
+#[repr(align(128))]
 #[derive(Default)]
 struct GroupCommit {
     state: Mutex<GroupState>,
     changed: Condvar,
+    /// Dedicated single-leader handoff baton (`XLogFlushPipelined` pattern):
+    /// woken FIRST with `notify_one()` for the lowest uncovered waiter when
+    /// wave `N` completes while wave `N+1` is already queued.
+    next_leader: Condvar,
     predictor: BurstLingerPredictor,
 }
 
@@ -103,8 +122,10 @@ impl FlushBatch<'_> {
                 state.failure = Some(copy_error(error));
             }
         }
+        let mut max_batch_seq = 0_u64;
         for request in &self.requests {
-            *lock(&request.completion) = Some(match &result {
+            max_batch_seq = max_batch_seq.max(request.seq);
+            *lock(&request.completion.result) = Some(match &result {
                 Ok(open) => Ok(open.clone()),
                 Err(error) => Err(copy_error(error)),
             });
@@ -113,6 +134,7 @@ impl FlushBatch<'_> {
         // publication latency into the lock-free EWMA burst predictor.
         let now = Instant::now();
         if result.is_ok() {
+            state.durable_seq = state.durable_seq.max(max_batch_seq);
             self.group.predictor.record_flush(
                 self.requests.len(),
                 state.pending.len(),
@@ -123,7 +145,18 @@ impl FlushBatch<'_> {
             self.group.predictor.reset();
         }
         state.flushing = false;
+        state.flushing_max_seq = 0;
         self.completed = true;
+        // XLogFlushPipelined handoff: wake the single uncovered wave N+1
+        // leader FIRST so the next fdatasync starts before waking wave N's
+        // covered followers.
+        if state.handoff_waiters > 0 {
+            if !state.pending.is_empty() && result.is_ok() {
+                self.group.next_leader.notify_one();
+            } else {
+                self.group.next_leader.notify_all();
+            }
+        }
         self.group.changed.notify_all();
     }
 }
@@ -169,7 +202,7 @@ impl GroupCommit {
             RdbFileError::InvalidOperation("embedded group commit window is too large".into())
         })?;
         let bytes = EmbeddedRdbArtifact::wal_payloads_encoded_len(&payloads)?;
-        let completion = Arc::new(Mutex::new(None));
+        let result_slot = Arc::new(Mutex::new(None));
         let mut state = lock(&self.state);
         if let Some(error) = &state.failure {
             return Err(copy_error(error));
@@ -191,10 +224,17 @@ impl GroupCommit {
         state.pending_bytes = state.pending_bytes.checked_add(bytes).ok_or_else(|| {
             RdbFileError::InvalidOperation("embedded group commit byte count overflow".into())
         })?;
+        state.next_seq = state.next_seq.saturating_add(1);
+        let seq = state.next_seq;
+        let completion = Completion {
+            seq,
+            result: result_slot,
+        };
         state.pending.push_back(PendingAppend {
+            seq,
             payloads,
             bytes,
-            completion: Arc::clone(&completion),
+            completion: completion.clone(),
             options,
             deadline,
         });
@@ -207,9 +247,12 @@ impl GroupCommit {
         completion: &Completion,
         mut write: impl FnMut(&[Vec<u8>]) -> RdbFileResult<EmbeddedRdbOpen>,
     ) -> RdbFileResult<EmbeddedRdbOpen> {
+        let seq = completion.seq;
         loop {
             let mut state = lock(&self.state);
-            if let Some(result) = lock(completion).as_ref() {
+            // Absorb fast-path: if an earlier leader wave already confirmed
+            // durability for our request, return immediately without flushing.
+            if let Some(result) = lock(&completion.result).as_ref() {
                 return match result {
                     Ok(open) => Ok(open.clone()),
                     Err(error) => Err(copy_error(error)),
@@ -217,18 +260,30 @@ impl GroupCommit {
             }
             if let Some(error) = state.failure.as_ref().map(copy_error) {
                 for pending in state.pending.drain(..) {
-                    *lock(&pending.completion) = Some(Err(copy_error(&error)));
+                    *lock(&pending.completion.result) = Some(Err(copy_error(&error)));
                 }
                 state.pending_bytes = 0;
+                self.next_leader.notify_all();
                 self.changed.notify_all();
                 continue;
             }
             if state.flushing {
-                drop(
-                    self.changed
+                let uncovered = seq > state.flushing_max_seq;
+                if uncovered && state.handoff_waiters == 0 {
+                    state.handoff_waiters = state.handoff_waiters.saturating_add(1);
+                    let mut next = self
+                        .next_leader
                         .wait(state)
-                        .unwrap_or_else(|poisoned| poisoned.into_inner()),
-                );
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    next.handoff_waiters = next.handoff_waiters.saturating_sub(1);
+                    drop(next);
+                } else {
+                    drop(
+                        self.changed
+                            .wait(state)
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+                    );
+                }
                 continue;
             }
             state.flushing = true;
@@ -305,6 +360,7 @@ impl GroupCommit {
                 let request = state.pending.pop_front().expect("pending front exists");
                 batch_bytes = batch_bytes.saturating_add(request.bytes);
                 state.pending_bytes -= request.bytes;
+                state.flushing_max_seq = state.flushing_max_seq.max(request.seq);
                 batch.requests.push(request);
             }
             self.changed.notify_all();
@@ -344,6 +400,7 @@ impl EmbeddedGroupCommitSession {
                 "logical write interrupted before durability confirmation",
             )));
         }
+        self.group.next_leader.notify_all();
         self.group.changed.notify_all();
     }
     pub fn check(&self) -> RdbFileResult<()> {
@@ -618,7 +675,7 @@ mod tests {
                     .expect("second publication")
             });
             let limit = Instant::now() + Duration::from_secs(5);
-            while !lock(&group.state).flushing && lock(&second).is_none() {
+            while !lock(&group.state).flushing && lock(&second.result).is_none() {
                 assert!(Instant::now() < limit, "leader did not enter publication");
                 std::thread::yield_now();
             }
@@ -956,5 +1013,44 @@ mod tests {
             "a concurrent fence forbids a successful acknowledgment"
         );
         assert!(session.check().is_err());
+    }
+
+    #[test]
+    fn xlog_flush_pipelined_32_writers_preserves_every_payload_strict_acid() {
+        use std::sync::Barrier;
+
+        assert!(std::mem::align_of::<GroupCommit>() >= 128);
+        let directory = tempfile::tempdir().expect("directory");
+        let path = directory.path().join("pipelined_32t.rdb");
+        EmbeddedRdbArtifact::create(&path).expect("artifact");
+        let _session = EmbeddedRdbArtifact::group_commit_session(&path);
+
+        const WRITERS: usize = 32;
+        const ROUNDS: usize = 8;
+        let barrier = Arc::new(Barrier::new(WRITERS));
+        let mut handles = Vec::with_capacity(WRITERS);
+        for w in 0..WRITERS {
+            let path = path.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for r in 0..ROUNDS {
+                    let payload = format!("w{w:02}_r{r:02}").into_bytes();
+                    EmbeddedRdbArtifact::append_wal_payloads_grouped(&path, &[payload], options())
+                        .expect("strict durable append");
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("writer thread");
+        }
+
+        let reopened = EmbeddedRdbArtifact::open(&path).expect("reopen");
+        let recovered = EmbeddedRdbArtifact::read_wal_payloads(&reopened).expect("read wal");
+        assert_eq!(
+            recovered.len(),
+            WRITERS * ROUNDS,
+            "every single committed payload across 32 concurrent writers must be durable"
+        );
     }
 }

@@ -188,8 +188,15 @@ reddb-rql = { workspace = true }
 # via reddb-server, so this is for the bin only.
 tokio = { version = "1.53.3", features = ["rt-multi-thread", "time"] }
 
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+# High-concurrency global allocator for the `red` server/CLI binary (Wave 5F-B).
+# `no_thp` disables Linux Transparent Huge Pages so container RSS stays tight
+# under 256 MiB–2 GiB cgroup ceilings (Raspberry Pi & serverless pods).
+mimalloc = { version = "0.1", default-features = false, features = ["no_thp"], optional = true }
+
 [features]
-default = []
+default = ["mimalloc-allocator"]
+mimalloc-allocator = ["dep:mimalloc"]
 http-tls-pq = ["reddb-server/http-tls-pq"]
 backend-s3 = ["reddb-server/backend-s3"]
 backend-turso = ["reddb-server/backend-turso"]
