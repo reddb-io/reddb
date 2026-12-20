@@ -113,14 +113,26 @@ impl RedDBRuntime {
 
     pub(super) async fn observe_volumes(
         self,
-        mut client: RedDbClient<Channel>,
+        mut client_rx: tokio::sync::watch::Receiver<RedDbClient<Channel>>,
         auth: ReplicaRequestAuth,
         id: String,
         endpoint: String,
     ) {
+        let mut client = client_rx.borrow_and_update().clone();
         loop {
             // Keep filesystem calls off the WAL executor. A legacy primary may not implement this RPC.
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                changed = client_rx.changed() => {
+                    match changed {
+                        Ok(()) => client = client_rx.borrow_and_update().clone(),
+                        Err(_) => return,
+                    }
+                }
+            }
+            if client_rx.has_changed().unwrap_or(false) {
+                client = client_rx.borrow_and_update().clone();
+            }
             let runtime = self.clone();
             let local = id.clone();
             let Ok(report) = tokio::task::spawn_blocking(move || {
@@ -139,7 +151,17 @@ impl RedDBRuntime {
                         Some((endpoint.clone(), at, reply.into_inner()));
                 }
                 Err(status) if status.code() == tonic::Code::Unimplemented => return,
-                Err(_) => continue,
+                Err(_) => {
+                    // Pick up a rotated channel from the WAL loop or re-dial fresh DNS
+                    // if the primary Pod IP changed (`B-49`).
+                    if client_rx.has_changed().unwrap_or(false) {
+                        client = client_rx.borrow_and_update().clone();
+                    } else if let Ok(fresh) =
+                        super::impl_replica_loop::connect_replica_client(&endpoint).await
+                    {
+                        client = fresh;
+                    }
+                }
             }
         }
     }
