@@ -698,6 +698,88 @@ pub(crate) fn render_resource_metrics(body: &mut String, runtime: &RedDBRuntime)
         oom.statements_condemned_total
     );
 
+    let shield = runtime.execution_admission().shield_snapshot();
+    let _ = writeln!(
+        body,
+        "# HELP reddb_admission_txn_active Currently active tenant transactions holding a transaction-grain permit."
+    );
+    let _ = writeln!(body, "# TYPE reddb_admission_txn_active gauge");
+    let _ = writeln!(
+        body,
+        "reddb_admission_txn_active {}",
+        shield.transaction.active
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_admission_txn_limit Configured concurrent tenant transaction-grain permit limit."
+    );
+    let _ = writeln!(body, "# TYPE reddb_admission_txn_limit gauge");
+    let _ = writeln!(
+        body,
+        "reddb_admission_txn_limit {}",
+        shield.transaction.active_max
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_admission_txn_queued Tenant transactions waiting in the bounded FIFO transaction gate."
+    );
+    let _ = writeln!(body, "# TYPE reddb_admission_txn_queued gauge");
+    let _ = writeln!(
+        body,
+        "reddb_admission_txn_queued {}",
+        shield.transaction.queued
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_admission_txn_admin_active Active admin/health bypass transactions."
+    );
+    let _ = writeln!(body, "# TYPE reddb_admission_txn_admin_active gauge");
+    let _ = writeln!(
+        body,
+        "reddb_admission_txn_admin_active {}",
+        shield.transaction.admin_active
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_admission_txn_rejected_total Transactions rejected due to transaction admission saturation."
+    );
+    let _ = writeln!(body, "# TYPE reddb_admission_txn_rejected_total counter");
+    let _ = writeln!(
+        body,
+        "reddb_admission_txn_rejected_total {}",
+        shield.transaction.rejected_total
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_admission_pre_auth_active Active pre-auth handshakes currently executing."
+    );
+    let _ = writeln!(body, "# TYPE reddb_admission_pre_auth_active gauge");
+    let _ = writeln!(
+        body,
+        "reddb_admission_pre_auth_active {}",
+        shield.pre_auth.active
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_admission_pre_auth_queued Pre-auth handshakes queued behind the storm shield."
+    );
+    let _ = writeln!(body, "# TYPE reddb_admission_pre_auth_queued gauge");
+    let _ = writeln!(
+        body,
+        "reddb_admission_pre_auth_queued {}",
+        shield.pre_auth.queued
+    );
+    let _ = writeln!(
+        body,
+        "# HELP reddb_admission_pre_auth_shed_total Pre-auth handshakes shed due to reconnect storm saturation."
+    );
+    let _ = writeln!(body, "# TYPE reddb_admission_pre_auth_shed_total counter");
+    let _ = writeln!(
+        body,
+        "reddb_admission_pre_auth_shed_total {}",
+        shield.pre_auth.shed_total
+    );
+
     let cpu_usage = sample_cgroup_cpu_usage();
     if let Some(usage_secs) = cpu_usage.usage_seconds {
         let _ = writeln!(

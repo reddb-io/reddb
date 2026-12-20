@@ -18,6 +18,8 @@ pub(crate) enum OverloadReason {
     ExecutionQueueFull,
     ExecutionQueueTimeout,
     HandlerDeadlineExceeded,
+    TransactionQueueFull,
+    PreAuthStormShed,
 }
 
 impl OverloadReason {
@@ -28,6 +30,8 @@ impl OverloadReason {
             Self::ExecutionQueueFull => "execution_queue_full",
             Self::ExecutionQueueTimeout => "execution_queue_timeout",
             Self::HandlerDeadlineExceeded => "handler_deadline_exceeded",
+            Self::TransactionQueueFull => "transaction_queue_full",
+            Self::PreAuthStormShed => "pre_auth_storm_shed",
         }
     }
 
@@ -36,6 +40,8 @@ impl OverloadReason {
             Self::GlobalInflightExhausted | Self::HealthReserveExhausted => "request_admission",
             Self::ExecutionQueueFull | Self::ExecutionQueueTimeout => "execution_queue",
             Self::HandlerDeadlineExceeded => "engine_execution",
+            Self::TransactionQueueFull => "transaction_admission",
+            Self::PreAuthStormShed => "pre_auth_handshake",
         }
     }
 
@@ -45,6 +51,8 @@ impl OverloadReason {
             Self::HealthReserveExhausted => "health_inflight_requests",
             Self::ExecutionQueueFull | Self::ExecutionQueueTimeout => "engine_execution_slots",
             Self::HandlerDeadlineExceeded => "handler_deadline_ms",
+            Self::TransactionQueueFull => "active_transactions",
+            Self::PreAuthStormShed => "pre_auth_handshake_slots",
         }
     }
 
@@ -55,6 +63,8 @@ impl OverloadReason {
             Self::ExecutionQueueFull => "engine execution queue is full",
             Self::ExecutionQueueTimeout => "request deadline expired while waiting to execute",
             Self::HandlerDeadlineExceeded => "request deadline expired during engine execution",
+            Self::TransactionQueueFull => "transaction admission queue is full",
+            Self::PreAuthStormShed => "pre-auth handshake storm queue is full",
         }
     }
 
@@ -159,6 +169,46 @@ fn insert_usize(map: &mut Map<String, JsonValue>, key: &str, value: usize) {
     map.insert(key.to_string(), JsonValue::Number(value as f64));
 }
 
+/// Render a canonical HTTP 503 overload problem body for a saturated
+/// transaction-grain admission queue (`error_code = "transaction_queue_full"`).
+pub fn render_transaction_overload_problem(
+    txn: super::execution_admission::TransactionAdmissionSnapshot,
+    retry_after_secs: u64,
+) -> String {
+    problem_json(
+        OverloadReason::TransactionQueueFull,
+        OverloadSnapshot {
+            limit: txn.active_max.saturating_add(txn.queued_max),
+            current: txn.active.saturating_add(txn.queued),
+            execution_active_limit: txn.active_max,
+            execution_active: txn.active,
+            execution_queue_limit: txn.queued_max,
+            execution_queued: txn.queued,
+        },
+        retry_after_secs,
+    )
+}
+
+/// Render a canonical HTTP 503 overload problem body for a shed pre-auth
+/// reconnect storm (`error_code = "pre_auth_storm_shed"`).
+pub fn render_pre_auth_overload_problem(
+    pre_auth: super::execution_admission::PreAuthAdmissionSnapshot,
+    retry_after_secs: u64,
+) -> String {
+    problem_json(
+        OverloadReason::PreAuthStormShed,
+        OverloadSnapshot {
+            limit: pre_auth.active_max.saturating_add(pre_auth.queued_max),
+            current: pre_auth.active.saturating_add(pre_auth.queued),
+            execution_active_limit: pre_auth.active_max,
+            execution_active: pre_auth.active,
+            execution_queue_limit: pre_auth.queued_max,
+            execution_queued: pre_auth.queued,
+        },
+        retry_after_secs,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -209,5 +259,46 @@ mod tests {
         assert_eq!(parsed["retryable"], JsonValue::Bool(false));
         assert!(parsed.get("retry_after_secs").is_none());
         assert!(parsed.get("retry_after_ms").is_none());
+    }
+
+    #[test]
+    fn transaction_and_pre_auth_overload_bodies_expose_stable_codes() {
+        let txn_body = render_transaction_overload_problem(
+            super::super::execution_admission::TransactionAdmissionSnapshot {
+                active: 16,
+                active_max: 16,
+                queued: 64,
+                queued_max: 64,
+                admin_active: 1,
+                admin_reserve: 4,
+                admitted_total: 100,
+                rejected_total: 5,
+            },
+            2,
+        );
+        let parsed: JsonValue = crate::json::from_str(&txn_body).expect("txn JSON");
+        assert_eq!(
+            parsed["error_code"],
+            JsonValue::String("transaction_queue_full".to_string())
+        );
+        assert_eq!(parsed["retryable"], JsonValue::Bool(true));
+
+        let pre_body = render_pre_auth_overload_problem(
+            super::super::execution_admission::PreAuthAdmissionSnapshot {
+                active: 8,
+                active_max: 8,
+                queued: 32,
+                queued_max: 32,
+                admitted_total: 40,
+                shed_total: 120,
+            },
+            1,
+        );
+        let parsed_pre: JsonValue = crate::json::from_str(&pre_body).expect("pre-auth JSON");
+        assert_eq!(
+            parsed_pre["error_code"],
+            JsonValue::String("pre_auth_storm_shed".to_string())
+        );
+        assert_eq!(parsed_pre["retryable"], JsonValue::Bool(true));
     }
 }
